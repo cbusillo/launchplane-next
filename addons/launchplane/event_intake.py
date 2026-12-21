@@ -255,7 +255,7 @@ def reconcile_publications(
     for number in sorted(changes.closed):
         deliver(f"preview-{number}", None)
     own_changes = (row for row in changes.opened if row.same_repository)
-    for change in sorted(own_changes, key=lambda row: (row.number not in registered, row.number)):
+    for change in sorted(own_changes, key=lambda row: (row.number in registered, row.number)):
         if build := open_preview_publication(registry, product, product_id, git, change, waiting):
             deliver(f"preview-{change.number}", build)
     if build := git.testing():

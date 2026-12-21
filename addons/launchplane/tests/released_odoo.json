@@ -1,0 +1,38 @@
+{
+  "description": {
+    "publisher": null,
+    "health_path": "/",
+    "port": 80,
+    "database": {
+      "image": "postgres:18"
+    },
+    "background_service": null,
+    "odoo": {
+      "repository": "owner/site",
+      "workflow": ".github/workflows/build.yml",
+      "image": "fixture",
+      "addons_path": [
+        "/odoo/addons"
+      ],
+      "modules": [
+        "website"
+      ],
+      "attachment": "testing",
+      "sha256": "9c7752f2cc8f7c3e922dd3c0fafa78aaf400f2be54cbb4aecf5e55334eb5fa28",
+      "update": [],
+      "first_start": {
+        "attachment": "Rmlyc3QgdGVzdGluZyBhdHRhY2htZW50"
+      },
+      "testing": {
+        "parameters": {},
+        "credentials": {},
+        "jobs": [],
+        "sign_in_providers": {},
+        "endpoints": [],
+        "anonymize": {},
+        "safe_fields": {}
+      }
+    }
+  },
+  "revision": "2c7ea73b8d62b6d323df27d95090bbc3ff562ae110db8fc2ecd020a761f429cb"
+}
