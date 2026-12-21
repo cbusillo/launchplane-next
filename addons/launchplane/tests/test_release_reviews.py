@@ -63,7 +63,7 @@ from launchplane.product import Database
 from launchplane.product import Product as ProductDescription
 from launchplane.proxy import route_text
 from launchplane.record import RELEASE_HELD, Asked, Gate, Held, Interrupted, RecordError, Refused, Stands, key_digest, put_back_told
-from launchplane.secret_boundary import JsonValue
+from launchplane.secret_boundary import SECRET_REMOVED, JsonValue
 from launchplane.sizing import SIZE_SETTING
 from launchplane.steps import MoveResult, Outcome, PrepareBuild, PutBack, RestoreDataSet, RetireOutcome, Switch, Switched
 from launchplane.telling import NOBODY, Witness
@@ -4705,6 +4705,14 @@ class TestReleaseReviews(HttpCase):
         fixture = self._rollback_fixture()
         director = self._director()
         self.assertFalse(fixture.target["release_review_id"].with_user(director).has_access("read"))
+        fixture.original["release_review_id"].write({"changes": "Add pickup dates\nMore details."})
+        fixture.original.ended_at = datetime(2026, 12, 19, 20, 12, tzinfo=UTC).replace(tzinfo=None)
+        fixture.target["release_review_id"].write(
+            {
+                "changes": SECRET_REMOVED,
+                "source_link": "https://example.invalid/project/commit/1234567890abcdef1234567890abcdef12345678",
+            }
+        )
         lane = self.env["launchplane.lane"].with_user(director).new({"lane": "production", "product_id": self.product.id})
         observed = {
             "lanes": [],
@@ -4721,8 +4729,14 @@ class TestReleaseReviews(HttpCase):
             ],
         }
         with patch.object(lane_models, "read_inventory", return_value=observed):
-            self.assertEqual(lane["director_actions"]["current"]["number"], fixture.original.id)
-            self.assertEqual(lane["director_actions"]["earlier"]["number"], fixture.target.id)
+            actions = lane["director_actions"]
+            self.assertEqual(actions["current"]["number"], fixture.original.id)
+            self.assertEqual(actions["current"]["name"], "Add pickup dates")
+            self.assertIn("3:12 PM ET", actions["current"]["since"])
+            self.assertEqual(actions["earlier"]["number"], fixture.target.id)
+            self.assertEqual(actions["earlier"]["name"], "12345678")
+            self.assertTrue(actions["rollback_pauses"])
+            self.assertFalse(actions["settings"])
             self.assertFalse(lane.with_user(self.client)["director_actions"])
 
     def test_director_routes_refuse_agents_and_rollback_cancel_checks_the_request_type(self) -> None:

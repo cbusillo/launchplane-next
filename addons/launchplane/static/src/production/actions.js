@@ -33,46 +33,57 @@ class ProductionActions extends Component {
         const [title, body] = pending
             ? this.cancelPrompt(pending)
             : this.startPrompt(kind, data.settings);
+        const operation = pending
+            ? title
+            : this.pendingTitle({ kind, target: kind === "rollback" ? this.actions.earlier : tested });
         this.dialog.add(ConfirmationDialog, {
             title,
             body,
             confirmLabel: title,
             cancelLabel: _t("Go back"),
             cancel: () => undefined,
-
-            confirm: () => this.submit(url, starting ? data : {}, pending),
+            confirm: () => this.submit(url, starting ? data : {}, pending, operation),
         });
     }
 
     startPrompt(kind, folder) {
-        const { current, tested, earlier } = this.actions;
-        if (kind === "hotfix") {
+        const { current, tested, earlier, rollback_pauses, hotfix_pauses } = this.actions;
+        if (kind === "bot-settings") {
             return [
-                _t("Start hotfix"),
-                _t("The live site will move from request %s to the build on testing in request %s. The Client reviews it after it goes live.", current.number, tested.number),
+                _t("Apply bot settings"),
+                _t("The bot keeps %s and starts using the private folder %s.", current.name, folder),
             ];
         }
-        if (kind === "rollback") {
-            return [
-                _t("Roll back"),
-                _t("The site will move from request %s to the earlier build from request %s. It keeps today's data.", current.number, earlier.number),
-            ];
+        const rollback = kind === "rollback";
+        const next = rollback ? earlier : tested;
+        const change = rollback
+            ? _t("%s is live now. Launchplane will put %s back and keep today's data.", current.name, next.name)
+            : _t("%s is live now. Launchplane will put %s on the live site before the Client decides.", current.name, next.name);
+        const pause = (rollback ? rollback_pauses : hotfix_pauses)
+            ? _t("Visitors may see the back soon page while Launchplane switches builds.")
+            : _t("Visitors may see the back soon page if the new build fails its public check.");
+        return [rollback ? _t("Roll back") : _t("Start hotfix"), `${change} ${pause}`];
+    }
+
+    pendingTitle(move) {
+        if (move.kind === "rollback") {
+            return _t("Rolling back to %s", move.target.name);
         }
-        return [
-            _t("Apply bot settings"),
-            _t("The bot keeps the build from request %s and starts using the private folder %s.", current.number, folder),
-        ];
+        if (move.kind === "hotfix") {
+            return _t("Starting hotfix %s", move.target.name);
+        }
+        return _t("Changing bot settings");
     }
 
     cancelPrompt(pending) {
         const title = pending.kind === "rollback" ? _t("Cancel rollback") : _t("Cancel settings change");
         return [
             title,
-            _t("Stop request %s if it can still be stopped. If it stops, the site keeps its current build and settings.", pending.number),
+            _t("If Launchplane can stop this change, the site will keep its current build and settings."),
         ];
     }
 
-    async submit(url, data, pending) {
+    async submit(url, data, pending, operation) {
         this.state.busy = true;
         this.state.result = null;
         const body = new URLSearchParams({ ...data, csrf_token: odoo.csrf_token });
@@ -89,6 +100,7 @@ class ProductionActions extends Component {
             const answer = await response.json();
             const request = /^\/requests\/(\d+)$/.exec(response.headers.get("Location"))?.[1];
             this.state.result = {
+                operation,
                 number: request ?? pending?.number,
                 text: answer.error || answer.wait_reason || answer.waiting || (pending
                     ? answer.stands === "cancelled" ? _t("Cancelled. The site keeps its build and settings.") : _t("Waiting for the worker to stop the request.")
@@ -101,6 +113,7 @@ class ProductionActions extends Component {
             }
         } catch {
             this.state.result = {
+                operation,
                 text: _t("Could not confirm the result. Try the same action again to check."),
                 failed: true,
             };
