@@ -4337,6 +4337,7 @@ class TestReleaseReviews(HttpCase):
         row = self._queue_prelaunch_rollback(fixture, self.env(user=director.ids[0], su=False))
         self.product.sudo().write({"production_use": LIVE})
         self.assertEqual(self.store.release_permission(str(row.generation)), NO_EARLIER_ACCEPTANCE)
+        self.assertIsNotNone(self.store.accepted_release(str(row.generation)))
 
     def test_hotfix_and_rollback_refuse_a_historical_prelaunch_fallback(self) -> None:
         director = self._director()
@@ -4510,9 +4511,10 @@ class TestReleaseReviews(HttpCase):
         taken = self.store.take_up(row.ids[0])
         if taken is None:
             raise AssertionError("The rollback worker did not take the request.")
-        self.product["client_id"] = self.other["partner_id"]
         generation = str(row.generation)
-        self.assertTrue(self.store.release_permission(generation))
+        self.assertIsNone(self.store.release_permission(generation))
+        self.product["client_id"] = self.other["partner_id"]
+        self.assertEqual(self.store.release_permission(generation), NO_EARLIER_ACCEPTANCE)
         lanes = BedLanes(Mock(), Mock(), self.store)
         storage = Mock()
         storage.open.return_value = nullcontext(Mock())
@@ -4522,7 +4524,6 @@ class TestReleaseReviews(HttpCase):
         ):
             self.assertEqual(lanes.clean_up(str(self.product.name), "production", generation, taken.attempt, logins=True), [])
         cleanup.assert_called_once()
-        self.assertTrue(self.store.release_permission(generation))
 
     def test_rollback_stops_and_names_the_director_when_the_earlier_build_fails_on_current_data(self) -> None:
         fixture = self._rollback_fixture()
