@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import re
 from ast import literal_eval
 from collections import defaultdict
 from collections.abc import Mapping
@@ -24,12 +25,12 @@ from psycopg2.errors import QueryCanceled
 from launchplane.act import OutsideWriterWaiting
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.docker_answers import ContainerHostError
-from launchplane.down_alert import confirm_outcome, post_notice
+from launchplane.down_alert import confirm_outcome, post_notice, production_notice
 from launchplane.host_backup import control_backup_subject, read_status
 from launchplane.instance import InstanceState, web_address_of
 from launchplane.judge import Condition, Kind, Standing, Work
 from launchplane.proxy import public_lane_url
-from launchplane.public_check import Outcome, Result, Target, check_products
+from launchplane.public_check import SITE_UNREACHABLE, Outcome, Result, Target, check_products
 from launchplane.record import Stands
 from launchplane.running import InstanceAnswer, LaneAnswer, RunningAnswer, WebAddressJudged
 
@@ -41,6 +42,7 @@ from .description import product_description
 from .event_intake import oldest_wake
 from .executor import executor_running
 from .hosts import HostRecord, default_host_record, host_connection
+from .merges import note_title
 from .models import DataHealth, data_health, human_age, latest_moves
 from .people import has_group, is_watch_viewer
 from .preview_idle import is_idle_pause, latest_preview_move, preview_link
@@ -55,6 +57,9 @@ CHECK_FRESHNESS = timedelta(seconds=2 * PUBLIC_CHECK_INTERVAL)
 UNREAD_NOTICE_AFTER = timedelta(minutes=2)
 HOST_UNREAD = "Launchplane could not read the production host."
 LANE_UNVERIFIED = "The host answered, but Launchplane could not verify the production lane."
+RELEASE_IDENTIFIER = re.compile(
+    r"(?i)\b(?:sha256:[a-f0-9]+|[a-f0-9]{7,64}|(?:request|PR|commit)\s+#?\d+|\d{4}-\d{2}-\d{2}T\d{2}:\d{2})\b"
+)
 WATCH_ORIGIN = "https://launchplane-testing.shinycomputers.com"
 WATCH_DAY = Path("/volumes/data/.launchplane-home-day")
 ALERT_WEBHOOK_FILE = Path("/run/secrets/launchplane-alerts/discord-webhook")
@@ -103,7 +108,7 @@ class ManagedTarget(Target):
 
 @dataclass(frozen=True)
 class ManagedCheck(Result):
-    build: str | None = None
+    generation: str | None = None
 
 
 def production_targets(env: api.Environment) -> dict[int, Target]:
@@ -133,19 +138,21 @@ def alert_values(row: PublicCheck | None, result: Result, gap: bool, at: datetim
         "confirmed_outcome": confirm_outcome(confirmed, sample, failed_before).value,
         "notified_outcome": row.notified_outcome if row else False,
     }
-    if isinstance(result, ManagedCheck):
-        continuous = row and row.outcome == sample and bool(row.reason) == bool(result.reason) and not gap
-        values["previous_observed"] = (row.previous_observed or row.observed) if row and continuous else at
+    continuous = (
+        row and row.outcome == sample and not gap and (sample is not Outcome.STUCK or bool(row.reason) == bool(result.reason))
+    )
+    values["previous_observed"] = (row.previous_observed or row.observed) if row and continuous else at
     return values
 
 
 def save_public_checks(
     env: api.Environment, targets: Mapping[int, Target], results: Mapping[int, Result], previous_sweep: datetime | None = None
-) -> None:
+) -> dict[int, timedelta]:
     model = records(env, PublicCheck)
     latest = latest_public_checks(env, list(results))
     current = production_targets(env)
     new: list[dict[str, Any]] = []
+    downtime: dict[int, timedelta] = {}
     for number, result in results.items():
         target = targets[number]
         if current.get(number) != target:
@@ -175,6 +182,16 @@ def save_public_checks(
             not row or not same or row.outcome != result.outcome or (gap and row.outcome != Outcome.STUCK)
         ):
             new.append(values | {"previous_observed": previous if same else False})
+        if (
+            row
+            and same
+            and not gap
+            and result.outcome is Outcome.HEALTHY
+            and row.outcome == Outcome.DOWN
+            and Outcome.DOWN in notified_outcomes(row)
+            and (since := row.previous_observed)
+        ):
+            downtime[number] = at - since
         latest_values = values | alert_values(row if same else None, result, gap, at)
         if row:
             row.write(latest_values)
@@ -182,6 +199,7 @@ def save_public_checks(
             new.append(latest_values | {"latest": True})
     if new:
         model.create(new)
+    return downtime
 
 
 def read_alert_webhook() -> str:
@@ -211,19 +229,52 @@ def notice_due(row: PublicCheck, result: Result, notified: set[str]) -> bool:
     return row.confirmed_outcome == outcome
 
 
-def deliver_production_notice(env: api.Environment, row: PublicCheck, result: Result, webhook: str, origin: str) -> bool:
-    number = row["product_id"].id
-    if isinstance(result, ManagedCheck):
-        link = urljoin(origin, f"{HOME}?product={number}") if origin else ""
-        since = (row.previous_observed or result.at).replace(tzinfo=UTC).isoformat(timespec="seconds")
-        release = result.build or "could not be verified"
-        detail = f"{result.reason} Since {since}. Production release: {release}."
-        return post_notice(webhook, row["product_id"].display_name, result.outcome, link=link, detail=detail)
-    link = urljoin(origin, product_form_path(env, number)) if origin else ""
-    return post_notice(webhook, row["product_id"].display_name, result.outcome, link=link)
+def notified_outcomes(row: PublicCheck) -> set[str]:
+    return set((row.notified_outcome or "").split(",")) & {Outcome.DOWN, Outcome.STUCK}
 
 
-def send_public_notices(registry: Registry, results: Mapping[int, Result], stopped: Event) -> None:
+def live_release_title(env: api.Environment, number: int, generation: str | None) -> str:
+    if generation is None:
+        return ""
+    move = records(env, MoveRequest).search(
+        [("product_id", "=", number), ("lane", "=", "production"), ("generation", "=", generation)], limit=1
+    )
+    if not move:
+        return ""
+    review = move["release_review_id"]
+    for note in (review["changes"] if review and not review["temporary_hotfix"] else "", move["saved_release_changes"]):
+        title = note_title(str(note or ""))
+        if title and not RELEASE_IDENTIFIER.search(title):
+            return title
+    return ""
+
+
+def deliver_production_notice(
+    env: api.Environment, row: PublicCheck, result: Result, webhook: str, origin: str, down_for: timedelta | None
+) -> bool:
+    product = row["product_id"]
+    number = product.id
+    managed = isinstance(result, ManagedCheck)
+    path = f"{HOME}?product={number}" if managed else product_form_path(env, number)
+    reason = ""
+    title = ""
+    if result.outcome is Outcome.DOWN:
+        if managed or result.reason == SITE_UNREACHABLE:
+            reason = "It stopped answering."
+        if managed:
+            title = live_release_title(env, number, result.generation)
+    elif result.outcome is Outcome.STUCK and result.reason == HOST_UNREAD:
+        reason = f"It can't reach the server {product.display_name} runs on."
+    since = (row.previous_observed or result.at).replace(tzinfo=UTC)
+    message = production_notice(
+        product.display_name, result.outcome, since, datetime.now(UTC), reason=reason, title=title, down_for=down_for
+    )
+    return post_notice(webhook, product.display_name, result.outcome, link=urljoin(origin, path) if origin else "", message=message)
+
+
+def send_public_notices(
+    registry: Registry, results: Mapping[int, Result], stopped: Event, downtime: Mapping[int, timedelta] | None = None
+) -> None:
     if not (webhook := read_alert_webhook()):
         return
     origin = environ.get("LAUNCHPLANE_NOTICE_ORIGIN", "")
@@ -240,10 +291,10 @@ def send_public_notices(registry: Registry, results: Mapping[int, Result], stopp
                 isinstance(result, ManagedCheck) and datetime.now(UTC) - result.at >= CHECK_FRESHNESS
             ):
                 continue
-            notified = set((row.notified_outcome or "").split(",")) & {Outcome.DOWN, Outcome.STUCK}
+            notified = notified_outcomes(row)
             if not notice_due(row, result, notified):
                 continue
-            if deliver_production_notice(env, row, result, webhook, origin):
+            if deliver_production_notice(env, row, result, webhook, origin, downtime.get(number) if downtime else None):
                 row.notified_outcome = False if result.outcome is Outcome.HEALTHY else ",".join(sorted(notified | {result.outcome}))
                 cursor.commit()
             else:
@@ -259,8 +310,8 @@ def record_production_checks(
 ) -> None:
     if results and not stopped.is_set():
         with registry.cursor() as cursor:
-            save_public_checks(api.Environment(cursor, SUPERUSER_ID, {}), targets, results, previous_sweep)
-        send_public_notices(registry, results, stopped)
+            downtime = save_public_checks(api.Environment(cursor, SUPERUSER_ID, {}), targets, results, previous_sweep)
+        send_public_notices(registry, results, stopped, downtime)
 
 
 def sample_public_checks(registry: Registry, stopped: Event, previous_sweep: datetime | None = None) -> None:
@@ -381,14 +432,14 @@ def managed_check(snapshot: inventory.Snapshot, check: LaneCheck | None, number:
     if lane.a_move_is_at_work or lane.in_maintenance or check.paused or (address and address.shows_back_soon_page):
         return ManagedCheck(Outcome.STUCK, at=check.at)
     owner = snapshot.owners.get((lane.product, lane.lane, str(active.generation))) if active else None
-    build = active.build if active and owner == number else None
+    generation = active.generation if active and owner == number and isinstance(active.generation, str) else None
     if active and active.state is InstanceState.PAUSED:
-        return ManagedCheck(Outcome.STUCK, LANE_UNVERIFIED, check.at, build)
+        return ManagedCheck(Outcome.STUCK, LANE_UNVERIFIED, check.at, generation)
     if address_down(check):
-        return ManagedCheck(Outcome.DOWN, "Production stopped answering.", check.at, build)
+        return ManagedCheck(Outcome.DOWN, at=check.at, generation=generation)
     if check.serving:
-        return ManagedCheck(Outcome.HEALTHY, "Production is answering again.", check.at, build)
-    return ManagedCheck(Outcome.STUCK, LANE_UNVERIFIED, check.at, build)
+        return ManagedCheck(Outcome.HEALTHY, at=check.at, generation=generation)
+    return ManagedCheck(Outcome.STUCK, LANE_UNVERIFIED, check.at, generation)
 
 
 def read_managed_checks(env: api.Environment, host_id: int, lanes: Mapping[int, Target]) -> dict[int, ManagedCheck]:

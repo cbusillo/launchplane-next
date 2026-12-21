@@ -564,8 +564,7 @@ class TestHome(TransactionCase):
             with patch.object(home, "ALERT_WEBHOOK_FILE", webhook):
                 for index, (outcome, calls) in enumerate(samples):
                     result = {number: Result(outcome, at=at + timedelta(seconds=30 * index))}
-                    home.save_public_checks(self.env, home.public_targets(self.env), result)
-                    home.send_public_notices(registry, result, stop)
+                    home.record_production_checks(registry, home.public_targets(self.env), result, stop)
                     self.assertEqual(post.call_count, calls)
         return product
 
@@ -592,6 +591,7 @@ class TestHome(TransactionCase):
         samples = [(Outcome.DOWN, 0), (Outcome.DOWN, 1), (Outcome.HEALTHY, 2)]
         with patch.object(home, "post_notice", return_value=True) as post:
             self._send_alert_samples(samples, post, origin="")
+        self.assertIn("It was down 1 minute.", post.call_args.kwargs["message"])
         self.assertEqual(
             [(notice.args[-1], notice.kwargs["link"]) for notice in post.call_args_list],
             [
@@ -610,6 +610,24 @@ class TestHome(TransactionCase):
     def test_live_production_notices_distinguish_down_unread_and_recovery(self) -> None:
         product = self._product("managed-bot")
         product.label = "Managed Bot"
+        title = "Add pickup dates"
+        move = self._move(product, generation="accepted", saved_release_changes="Original request note")
+        testing_request = self._move(product, lane="testing")
+        move["release_review_id"] = self.env["launchplane.release.review"].create(
+            {
+                "product_id": product.id,
+                "client_id": product["client_id"].id,
+                "testing_id": testing_request.id,
+                "build": move.build,
+                "changes": f"{title}\nUpdated the pickup screen.",
+                "invited_at": datetime.now(UTC).replace(tzinfo=None),
+            }
+        )
+        later = self._move(product, build="sha256:" + "a" * 64, saved_release_changes="Later change")
+        self.assertEqual(home.live_release_title(self.env, product.ids[0], str(later.generation)), later.saved_release_changes)
+        for identifier in (later.build, f"Request {later.id}", "2026-12-21T07:00:00Z"):
+            later.saved_release_changes = str(identifier)
+            self.assertFalse(home.live_release_title(self.env, product.ids[0], str(later.generation)))
         host = self._external_host()
         lanes = records(self.env, LaneRegistration).sudo()
         lanes.create({"product_id": product.ids[0], "name": "production", "host_id": host.ids[0]})
@@ -705,8 +723,10 @@ class TestHome(TransactionCase):
                 self.assertEqual(post.call_count, int(step == 6), guard)
             self.assertEqual(read.call_args.args[1], {product.ids[0]})
             self.assertEqual(post.call_args.args, ("fixture-sender", product.display_name, Outcome.DOWN))
-            self.assertIn(str(instance.build), post.call_args.kwargs["detail"])
-            self.assertIn(first_down_at.isoformat(), post.call_args.kwargs["detail"])
+            message = post.call_args.kwargs["message"]
+            self.assertIn(f"Live version: {title}.", message)
+            self.assertNotIn(str(instance.build), message)
+            self.assertNotIn(first_down_at.isoformat(), message)
             self.assertEqual(post.call_args.kwargs["link"], f"https://control.example.invalid{home.HOME}?product={product.ids[0]}")
 
             at += timedelta(seconds=home.PUBLIC_CHECK_INTERVAL)
@@ -721,6 +741,7 @@ class TestHome(TransactionCase):
                 home.record_production_checks(registry, targets, samples, Event())
                 self.assertEqual(post.call_count, 1 + int(timedelta(seconds=elapsed) >= home.UNREAD_NOTICE_AFTER))
             self.assertEqual(post.call_args.args[-1], Outcome.STUCK)
+            self.assertIn(f"It can't reach the server {product.display_name} runs on.", post.call_args.kwargs["message"])
 
             at += home.UNREAD_NOTICE_AFTER + timedelta(seconds=2 * home.PUBLIC_CHECK_INTERVAL)
             for _ in range(2):
