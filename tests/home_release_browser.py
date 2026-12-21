@@ -85,7 +85,7 @@ def reply(_registry, call):
         return operations.Reply(status=200, body=[])
     return operations.Reply(status=404, body={})
 
-print(json.dumps({"serving": serving.display_name, "failed": failed.id}), flush=True)
+print(json.dumps({"serving": serving.display_name, "failed": failed.id, "product": product.id}), flush=True)
 with patch.object(operations, "perform", reply):
     operations.serve_operations(env.registry)
 """
@@ -160,8 +160,9 @@ def check_release_home(origin: str, password: str, fixture: dict[str, str | int]
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch()
         page = sign_in(context_for(browser, origin, "desktop"), origin, password)
-        page.goto(f"{origin}/odoo/{HOME}")
+        page.goto(f"{origin}/odoo/{HOME}?product={fixture['product']}")
         row = page.get_by_role("article").filter(has_text=PRODUCT)
+        expect(row.locator("button.lp_home_toggle")).to_have_attribute("aria-expanded", "true")
         reason = row.get_by_role("link", name=REASON)
         expect(row.get_by_text("Release failed", exact=True)).to_be_visible()
         nav = page.locator(".o_main_navbar")

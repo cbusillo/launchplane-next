@@ -1,8 +1,10 @@
 import asyncio
 import json
 import logging
+import re
 from ast import literal_eval
 from collections import defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from os import environ
@@ -22,12 +24,13 @@ from psycopg2.errors import QueryCanceled
 
 from launchplane.act import OutsideWriterWaiting
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
-from launchplane.down_alert import confirm_outcome, post_notice
+from launchplane.docker_answers import ContainerHostError
+from launchplane.down_alert import confirm_outcome, post_notice, production_notice
 from launchplane.host_backup import control_backup_subject, read_status
 from launchplane.instance import InstanceState, web_address_of
 from launchplane.judge import Condition, Kind, Standing, Work
 from launchplane.proxy import public_lane_url
-from launchplane.public_check import Outcome, Result, Target, check_products
+from launchplane.public_check import SITE_UNREACHABLE, Outcome, Result, Target, check_products
 from launchplane.record import Stands
 from launchplane.running import InstanceAnswer, LaneAnswer, RunningAnswer, WebAddressJudged
 
@@ -38,16 +41,25 @@ from .decisions import Question, is_director_session
 from .description import product_description
 from .event_intake import oldest_wake
 from .executor import executor_running
-from .hosts import default_host_record
+from .hosts import HostRecord, default_host_record, host_connection
+from .merges import note_title
 from .models import DataHealth, data_health, human_age, latest_moves
 from .people import has_group, is_watch_viewer
 from .preview_idle import is_idle_pause, latest_preview_move, preview_link
 from .reports import LIVE, PRODUCTION_USES, Product
 from .requests import PREVIEW, LaneRegistration, MoveRequest, records
 from .reviews import open_rejection_incidents
+from .signin import HOME
 
 type LaneKey = tuple[int, str]
 PUBLIC_CHECK_INTERVAL = 30
+CHECK_FRESHNESS = timedelta(seconds=2 * PUBLIC_CHECK_INTERVAL)
+UNREAD_NOTICE_AFTER = timedelta(minutes=2)
+HOST_UNREAD = "Launchplane could not read the production host."
+LANE_UNVERIFIED = "The host answered, but Launchplane could not verify the production lane."
+RELEASE_IDENTIFIER = re.compile(
+    r"(?i)\b(?:sha256:[a-f0-9]+|[a-f0-9]{7,64}|(?:request|PR|commit)\s+#?\d+|\d{4}-\d{2}-\d{2}T\d{2}:\d{2})\b"
+)
 WATCH_ORIGIN = "https://launchplane-testing.shinycomputers.com"
 WATCH_DAY = Path("/volumes/data/.launchplane-home-day")
 ALERT_WEBHOOK_FILE = Path("/run/secrets/launchplane-alerts/discord-webhook")
@@ -89,24 +101,58 @@ def public_targets(env: api.Environment) -> dict[int, Target]:
     }
 
 
+@dataclass(frozen=True)
+class ManagedTarget(Target):
+    host_id: int
+
+
+@dataclass(frozen=True)
+class ManagedCheck(Result):
+    generation: str | None = None
+
+
+def production_targets(env: api.Environment) -> dict[int, Target]:
+    targets = public_targets(env)
+    lanes = records(env, LaneRegistration).search(
+        [("name", "=", "production"), ("product_id.production_use", "=", LIVE), ("product_id.name", "!=", CONTROL_PRODUCT)]
+    )
+    default = default_host_record(env)
+    for lane in lanes:
+        host: HostRecord = lane["host_id"] or default
+        host_id = host.ids[0] if host else 0
+        targets[lane["product_id"].id] = ManagedTarget(f"host:{host_id}", "production", host_id)
+    return targets
+
+
 def same_target(row: PublicCheck | None, target: Target) -> bool:
     return bool(row and row.address == target.address and row.health_path == target.health_path)
 
 
-def alert_values(row: PublicCheck | None, sample: Outcome, gap: bool) -> dict[str, str | bool]:
+def alert_values(row: PublicCheck | None, result: Result, gap: bool, at: datetime) -> dict[str, Any]:
+    sample = result.outcome
     confirmed = Outcome(row.confirmed_outcome or Outcome.HEALTHY) if row else Outcome.HEALTHY
     failed_before = bool(row and row.outcome == Outcome.DOWN and not gap)
-    return {
+    if isinstance(result, ManagedCheck) and sample is Outcome.DOWN and not failed_before:
+        confirmed = Outcome.HEALTHY
+    values: dict[str, Any] = {
         "confirmed_outcome": confirm_outcome(confirmed, sample, failed_before).value,
         "notified_outcome": row.notified_outcome if row else False,
     }
+    continuous = (
+        row and row.outcome == sample and not gap and (sample is not Outcome.STUCK or bool(row.reason) == bool(result.reason))
+    )
+    values["previous_observed"] = (row.previous_observed or row.observed) if row and continuous else at
+    return values
 
 
-def save_public_checks(env: api.Environment, targets: dict[int, Target], results: dict[int, Result]) -> None:
+def save_public_checks(
+    env: api.Environment, targets: Mapping[int, Target], results: Mapping[int, Result], previous_sweep: datetime | None = None
+) -> dict[int, timedelta]:
     model = records(env, PublicCheck)
     latest = latest_public_checks(env, list(results))
-    current = public_targets(env)
+    current = production_targets(env)
     new: list[dict[str, Any]] = []
+    downtime: dict[int, timedelta] = {}
     for number, result in results.items():
         target = targets[number]
         if current.get(number) != target:
@@ -127,16 +173,33 @@ def save_public_checks(env: api.Environment, targets: dict[int, Target], results
             "observed": at,
             "checked": previous_check if result.outcome is Outcome.STUCK else at,
         }
-        gap = isinstance(previous, datetime) and at - previous > timedelta(seconds=2 * PUBLIC_CHECK_INTERVAL)
-        if not row or not same or row.outcome != result.outcome or (gap and row.outcome != Outcome.STUCK):
+        gap = isinstance(previous, datetime) and (
+            previous.replace(tzinfo=UTC) < previous_sweep
+            if isinstance(target, ManagedTarget) and previous_sweep is not None
+            else at - previous > CHECK_FRESHNESS
+        )
+        if not isinstance(target, ManagedTarget) and (
+            not row or not same or row.outcome != result.outcome or (gap and row.outcome != Outcome.STUCK)
+        ):
             new.append(values | {"previous_observed": previous if same else False})
-        latest_values = values | alert_values(row if same else None, result.outcome, gap)
+        if (
+            row
+            and same
+            and not gap
+            and result.outcome is Outcome.HEALTHY
+            and row.outcome == Outcome.DOWN
+            and Outcome.DOWN in notified_outcomes(row)
+            and (since := row.previous_observed)
+        ):
+            downtime[number] = at - since
+        latest_values = values | alert_values(row if same else None, result, gap, at)
         if row:
             row.write(latest_values)
         else:
             new.append(latest_values | {"latest": True})
     if new:
         model.create(new)
+    return downtime
 
 
 def read_alert_webhook() -> str:
@@ -149,72 +212,157 @@ def read_alert_webhook() -> str:
         return ""
 
 
-def send_public_notices(registry: Registry, results: dict[int, Result], stopped: Event) -> None:
+def notice_due(row: PublicCheck, result: Result, notified: set[str]) -> bool:
+    outcome = result.outcome
+    if outcome in notified:
+        return False
+    if outcome is Outcome.STUCK:
+        since = row.previous_observed
+        return (
+            isinstance(result, ManagedCheck)
+            and bool(result.reason)
+            and isinstance(since, datetime)
+            and result.at.replace(tzinfo=None) - since >= UNREAD_NOTICE_AFTER
+        )
+    if outcome is Outcome.HEALTHY:
+        return bool(notified)
+    return row.confirmed_outcome == outcome
+
+
+def notified_outcomes(row: PublicCheck) -> set[str]:
+    return set((row.notified_outcome or "").split(",")) & {Outcome.DOWN, Outcome.STUCK}
+
+
+def live_release_title(env: api.Environment, number: int, generation: str | None) -> str:
+    if generation is None:
+        return ""
+    move = records(env, MoveRequest).search(
+        [("product_id", "=", number), ("lane", "=", "production"), ("generation", "=", generation)], limit=1
+    )
+    if not move:
+        return ""
+    review = move["release_review_id"]
+    for note in (review["changes"] if review and not review["temporary_hotfix"] else "", move["saved_release_changes"]):
+        title = note_title(str(note or ""))
+        if title and not RELEASE_IDENTIFIER.search(title):
+            return title
+    return ""
+
+
+def deliver_production_notice(
+    env: api.Environment, row: PublicCheck, result: Result, webhook: str, origin: str, down_for: timedelta | None
+) -> bool:
+    product = row["product_id"]
+    number = product.id
+    managed = isinstance(result, ManagedCheck)
+    path = f"{HOME}?product={number}" if managed else product_form_path(env, number)
+    reason = ""
+    title = ""
+    if result.outcome is Outcome.DOWN:
+        if managed or result.reason == SITE_UNREACHABLE:
+            reason = "It stopped answering."
+        if isinstance(result, ManagedCheck):
+            title = live_release_title(env, number, result.generation)
+    elif result.outcome is Outcome.STUCK and result.reason == HOST_UNREAD:
+        reason = f"It can't reach the server {product.display_name} runs on."
+    since = (row.previous_observed or result.at).replace(tzinfo=UTC)
+    message = production_notice(
+        product.display_name, result.outcome, since, datetime.now(UTC), reason=reason, title=title, down_for=down_for
+    )
+    return post_notice(webhook, product.display_name, result.outcome, link=urljoin(origin, path) if origin else "", message=message)
+
+
+def send_public_notices(
+    registry: Registry, results: Mapping[int, Result], stopped: Event, downtime: Mapping[int, timedelta] | None = None
+) -> None:
     if not (webhook := read_alert_webhook()):
         return
     origin = environ.get("LAUNCHPLANE_NOTICE_ORIGIN", "")
     with registry.cursor() as cursor:
         env = api.Environment(cursor, SUPERUSER_ID, {})
-        due = [number for number, result in results.items() if result.outcome is not Outcome.STUCK]
-        rows = latest_public_checks(env, due)
-        targets = public_targets(env)
-        for number, row in rows.items():
+        targets = production_targets(env)
+        for number, row in latest_public_checks(env, list(results)).items():
             if stopped.is_set():
                 break
-            target = targets.get(number)
-            if target is None or not same_target(row, target) or row.observed != results[number].at.replace(tzinfo=None):
+            target, result = targets.get(number), results[number]
+            if target is None or not same_target(row, target) or row.observed != result.at.replace(tzinfo=None):
                 continue
-            name = row["product_id"].name
-            outcome = Outcome(row.confirmed_outcome)
-            if outcome != results[number].outcome:
+            if row["product_id"].name == CONTROL_PRODUCT or (
+                isinstance(result, ManagedCheck) and datetime.now(UTC) - result.at >= CHECK_FRESHNESS
+            ):
                 continue
-            if name == CONTROL_PRODUCT or outcome == (row.notified_outcome or Outcome.HEALTHY):
+            notified = notified_outcomes(row)
+            if not notice_due(row, result, notified):
                 continue
-            link = urljoin(origin, product_form_path(env, number)) if origin else ""
-            if post_notice(webhook, name, outcome, link=link):
-                row.notified_outcome = outcome.value
+            if deliver_production_notice(env, row, result, webhook, origin, downtime.get(number) if downtime else None):
+                row.notified_outcome = False if result.outcome is Outcome.HEALTHY else ",".join(sorted(notified | {result.outcome}))
                 cursor.commit()
             else:
-                _logger.warning("Could not deliver the public check notice for product %s. The next check will retry.", number)
+                _logger.warning("Could not deliver the production check notice for product %s. The next check will retry.", number)
 
 
-def sample_public_checks(registry: Registry, stopped: Event) -> None:
+def record_production_checks(
+    registry: Registry,
+    targets: Mapping[int, Target],
+    results: Mapping[int, Result],
+    stopped: Event,
+    previous_sweep: datetime | None = None,
+) -> None:
+    if results and not stopped.is_set():
+        with registry.cursor() as cursor:
+            downtime = save_public_checks(api.Environment(cursor, SUPERUSER_ID, {}), targets, results, previous_sweep)
+        send_public_notices(registry, results, stopped, downtime)
+
+
+def sample_public_checks(registry: Registry, stopped: Event, previous_sweep: datetime | None = None) -> None:
     with registry.cursor() as cursor:
         env = api.Environment(cursor, SUPERUSER_ID, {})
-        targets = public_targets(env)
+        targets = production_targets(env)
         last_attempt = {
             number: at.replace(tzinfo=UTC)
             for number, row in latest_public_checks(env, list(targets)).items()
             if (at := row.observed)
         }
-        order = sorted(targets, key=lambda number: last_attempt.get(number, datetime.min.replace(tzinfo=UTC)))
-    if not targets or stopped.is_set():
-        return
-    try:
-        results = asyncio.run(check_products({number: targets[number] for number in order}))
-    except Exception:
-        _logger.exception("The public production sweep failed.")
-        results = {number: Result(Outcome.STUCK, "Public check unavailable") for number in targets}
-    if results and not stopped.is_set():
+    public: dict[int, Target] = {number: target for number, target in targets.items() if not isinstance(target, ManagedTarget)}
+    if public and not stopped.is_set():
+        order = sorted(public, key=lambda number: last_attempt.get(number, datetime.min.replace(tzinfo=UTC)))
+        # noinspection PyBroadException
+        try:
+            results = asyncio.run(check_products({number: public[number] for number in order}))
+        except Exception:
+            _logger.exception("The public production sweep failed.")
+            results = {number: Result(Outcome.STUCK, "Public check unavailable") for number in public}
+        record_production_checks(registry, public, results, stopped)
+    by_host: dict[int, dict[int, Target]] = defaultdict(dict)
+    for number, target in targets.items():
+        if isinstance(target, ManagedTarget):
+            by_host[target.host_id][number] = target
+    for host_id, lanes in by_host.items():
+        if stopped.is_set():
+            break
         with registry.cursor() as cursor:
-            save_public_checks(api.Environment(cursor, SUPERUSER_ID, {}), targets, results)
-        send_public_notices(registry, results, stopped)
+            env = api.Environment(cursor, SUPERUSER_ID, {})
+            managed_results = read_managed_checks(env, host_id, lanes)
+        record_production_checks(registry, lanes, managed_results, stopped, previous_sweep)
 
 
-def sweep_public_checks(registry: Registry, stopped: Event) -> None:
+def sweep_public_checks(registry: Registry, stopped: Event, previous_sweep: datetime | None = None) -> None:
     with registry.cursor() as lock:
         lock.execute("SELECT pg_try_advisory_xact_lock(3, 1)")  # pyright: ignore[reportUnknownMemberType]
         if lock.fetchone() == (True,):
-            sample_public_checks(registry, stopped)
+            sample_public_checks(registry, stopped, previous_sweep)
 
 
 def run_public_checks(registry: Registry, stopped: Event) -> None:
+    previous_sweep = datetime.now(UTC)
     while not stopped.is_set():
         next_sweep = monotonic() + PUBLIC_CHECK_INTERVAL
+        started = datetime.now(UTC)
         try:
-            sweep_public_checks(registry, stopped)
+            sweep_public_checks(registry, stopped, previous_sweep)
         except Exception:
             _logger.exception("Could not read or save public production checks.")
+        previous_sweep = started
         stopped.wait(max(0, next_sweep - monotonic()))
 
 
@@ -265,18 +413,53 @@ def observe(snapshot: inventory.Snapshot | None) -> Observed:
             and address.standing is Standing.GOOD
             and snapshot.serving_builds.get(key)
         )
-        paused = (
-            lane.lane.startswith("preview-")
-            and any(finding.kind is Kind.ROUTE_DISABLED for finding in lane.findings)
-            and any(
-                part.state is InstanceState.PAUSED and snapshot.owners.get((*key, str(part.generation))) == owner
-                for part in instances.values()
-            )
+        paused = any(finding.kind is Kind.ROUTE_DISABLED for finding in lane.findings) and any(
+            (part.product, part.lane) == key
+            and part.state is InstanceState.PAUSED
+            and snapshot.owners.get((*key, str(part.generation))) == owner
+            for part in instances.values()
         )
         result.checks[owner, lane.lane] = LaneCheck(
             lane, address, active, snapshot.lane_read_at.get(key, answer.read_at), serving, paused
         )
     return result
+
+
+def managed_check(snapshot: inventory.Snapshot, check: LaneCheck | None, number: int, now: datetime) -> ManagedCheck:
+    if check is None or now - check.at >= CHECK_FRESHNESS:
+        return ManagedCheck(Outcome.STUCK, LANE_UNVERIFIED, at=now)
+    lane, address, active = check.lane, check.address, check.active
+    if lane.a_move_is_at_work or lane.in_maintenance or check.paused or (address and address.shows_back_soon_page):
+        return ManagedCheck(Outcome.STUCK, at=check.at)
+    owner = snapshot.owners.get((lane.product, lane.lane, str(active.generation))) if active else None
+    generation = active.generation if active and owner == number and isinstance(active.generation, str) else None
+    if active and active.state is InstanceState.PAUSED:
+        return ManagedCheck(Outcome.STUCK, LANE_UNVERIFIED, check.at, generation)
+    if address_down(check):
+        return ManagedCheck(Outcome.DOWN, at=check.at, generation=generation)
+    if check.serving:
+        return ManagedCheck(Outcome.HEALTHY, at=check.at, generation=generation)
+    return ManagedCheck(Outcome.STUCK, LANE_UNVERIFIED, check.at, generation)
+
+
+def read_managed_checks(env: api.Environment, host_id: int, lanes: Mapping[int, Target]) -> dict[int, ManagedCheck]:
+    host = records(env, HostRecord).browse(host_id).exists()
+    snapshot = None
+    observed = Observed()
+    if host:
+        # noinspection PyBroadException
+        try:
+            snapshot = inventory.read_inventory(env, set(lanes), host_connection(host))
+            observed = observe(snapshot)
+        except ContainerHostError, inventory.InventoryUnavailable:
+            snapshot = None
+        except Exception:
+            _logger.exception("The production host check failed for host %s.", host_id)
+            snapshot = None
+    now = datetime.now(UTC)
+    if snapshot is None:
+        return {number: ManagedCheck(Outcome.STUCK, HOST_UNREAD, now) for number in lanes}
+    return {number: managed_check(snapshot, observed.checks.get((number, "production")), number, now) for number in lanes}
 
 
 def failed_over_previous(check: LaneCheck | None, last: MoveRequest, serving: MoveRequest) -> bool:
@@ -310,12 +493,16 @@ def move_surface(move: MoveRequest) -> Surface | None:
     return None
 
 
+def address_down(check: LaneCheck | None) -> bool:
+    return bool(
+        check and not check.paused and check.address and check.address.answers is False and not check.address.shows_back_soon_page
+    )
+
+
 def lane_surface(check: LaneCheck | None, unread: bool, move: MoveRequest, data: DataHealth, failed: MoveRequest | None) -> Surface:
-    address = check.address if check else None
-    paused = check and check.paused
-    if paused and not failed:
+    if check and check.paused and not failed:
         return Surface("Paused")
-    if not paused and address and address.answers is False and not address.shows_back_soon_page:
+    if address_down(check):
         return Surface("Down", "Site unreachable")
     surface = move_surface(move)
     if surface and surface.label != "Scheduled":

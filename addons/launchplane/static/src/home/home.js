@@ -1,4 +1,4 @@
-import { Component, onMounted, onWillDestroy, proxy, useListener } from "@odoo/owl";
+import { Component, onMounted, onPatched, onWillDestroy, proxy, useListener } from "@odoo/owl";
 import { registry } from "@web/core/registry";
 import { useService } from "@web/core/utils/hooks";
 
@@ -58,6 +58,13 @@ class Home extends Component {
             this.visibleSince = undefined;
             this.lookSaved = false;
             this.update();
+        });
+        this.linkedProduct = Number(new URLSearchParams(window.location.search).get("product"));
+        onPatched(() => {
+            if (this.linkedProduct && this.state.open === this.linkedProduct) {
+                document.getElementById(`lp_home_product_${this.linkedProduct}`)?.scrollIntoView({ block: "nearest" });
+                this.linkedProduct = 0;
+            }
         });
         const timer = window.setInterval(() => this.update(), 1000);
         onWillDestroy(() => window.clearInterval(timer));
@@ -142,6 +149,9 @@ class Home extends Component {
             this.lookAt = data.lookAt;
             this.state.look = data.look || null;
             this.state.rows = data.rows;
+            if (this.linkedProduct && data.rows.some((row) => row.id === this.linkedProduct)) {
+                this.state.open = this.linkedProduct;
+            }
             this.state.questions = data.questions;
             this.state.certificateWarnings = data.certificateWarnings || [];
             this.state.oldestWake = data.oldestWake || "";
