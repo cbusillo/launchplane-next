@@ -44,6 +44,7 @@ RELEASE_COPY_LABEL: Final = "launchplane.release-copy"
 GATEWAY_MODE_OPTION: Final = "com.docker.network.bridge.gateway_mode_ipv4"
 QUIET_GATEWAY_MODE: Final = "isolated"
 MOST_READS: Final = 3
+NO_REPLY: Final = (DockerException, requests.RequestException, ConnectionError)
 
 type DockerState = Literal["created", "running", "paused", "restarting", "removing", "exited", "dead"]
 type Part = Literal["web", "update", "background-service", "database", "copier", "initializer"]
@@ -99,7 +100,7 @@ def attempting(action: str, address: str) -> Generator[None]:
         yield
     except APIError as error:
         raise ContainerHostRefused(f"{action} on {address} was refused: {error}") from error
-    except (DockerException, requests.RequestException) as error:
+    except NO_REPLY as error:
         raise ContainerHostError(f"{action} on {address} failed: {error}") from error
 
 
@@ -118,7 +119,7 @@ def sent(by: Witness, verb: Verb, container: str, *, already: bool = False) -> G
             ) from error
         answered(Said.REFUSED, str(error))
         raise
-    except (DockerException, requests.RequestException) as error:
+    except NO_REPLY as error:
         answered(None, str(error))
         raise
     answered(Said.ALREADY if already else Said.CHANGED, None)

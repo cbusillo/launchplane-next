@@ -87,6 +87,7 @@ class Ending:
     error: str | None = None
     verdict: Verdict = Verdict.NONE
     wait: Exception | None = None
+    unexpected: bool = False
     # A database server refused to remove a login. The request ends on that, and the removal is not sent again.
     write_refused: bool = False
 
@@ -357,31 +358,34 @@ class Worker:
         def refuse_cancel(why: str) -> None:
             self.record.refuse_cancel(request.id, why)
 
-        kept = self.record.read(request.id) if again else None
-        stopped = parts_commanded(kept, "stop")
-        outside_ready, outside_placed = outside_handoff(kept)
-        look = self.reading_back(kept, attempt) if kept else NOBODY.look
-        asked = partial(self.record.cancel_asked, request.id)
-        return Witness(
+        witness = Witness(
             tell,
             hold,
-            asked,
+            partial(self.record.cancel_asked, request.id),
             refuse_cancel,
             request.generation,
             attempt,
-            look=look,
             write=written,
             wait_for_read=wait_for_read,
-            previous_stops=stopped,
+            observe_pause=self.pause_observer(attempt),
+        )
+        return self.with_history(witness, request.id) if again else witness
+
+    def with_history(self, witness: Witness, request: int) -> Witness:
+        kept = self.record.read(request)
+        if kept is None:
+            return witness
+        outside_ready, outside_placed = outside_handoff(kept)
+        return replace(
+            witness,
+            look=self.reading_back(kept, witness.attempt),
+            previous_stops=parts_commanded(kept, "stop"),
             failed_bot_restarts=failed_bot_restarts(kept),
             outside_ready=outside_ready,
             outside_placed=outside_placed,
             moved_backup_task=moved_backup_task(kept),
-            observe_pause=self.pause_observer(attempt),
-            capacity_checks=(
-                frozenset(event.did for event in kept.events if not event.error and event.did.startswith(CAPACITY_CHECK))
-                if kept
-                else frozenset()
+            capacity_checks=frozenset(
+                event.did for event in kept.events if not event.error and event.did.startswith(CAPACITY_CHECK)
             ),
         )
 
@@ -397,6 +401,9 @@ class Worker:
             why = f"{ending.error or 'It was done.'} It is not ended yet: {error}"
             return replace(ending, wait=error, error=why)
         if verdict is Verdict.COMMITTED and ending.stands is Stands.FAILED:
+            if ending.unexpected:
+                witness.hold()
+                ending = self.ending_of(request, attempt, self.with_history(witness, request.id), again=True)
             return replace(ending, verdict=verdict)
         if verdict is not Verdict.NONE and not ending.write_refused:
             why = f"The gate answers {verdict} for this release, so it is not ended on: {ending.error or 'done'}"
@@ -487,8 +494,8 @@ class Worker:
                 cleaned(request.attempted(), secrets),
                 cleaned(traceback.format_exc(), secrets),
             )
-            why = f"{request.attempted()} failed in a way Launchplane does not know: {error!r}"
-            return Ending(Stands.FAILED, error=why)
+            why = f"{request.attempted()} failed unexpectedly: {error!r}"
+            return Ending(Stands.FAILED, error=why, unexpected=True)
         if isinstance(answer, RetireResult):
             return retirement_ending(answer, request.delete_data_set, self.record.read(request.id))
         failed = answer.outcome in NOT_A_SUCCESS
