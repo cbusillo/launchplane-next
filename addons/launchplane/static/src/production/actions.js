@@ -57,8 +57,8 @@ class ProductionActions extends Component {
         const rollback = kind === "rollback";
         const next = rollback ? earlier : tested;
         const change = rollback
-            ? _t("%s is live now. Launchplane will put %s back and keep today's data.", current.name, next.name)
-            : _t("%s is live now. Launchplane will put %s on the live site before the Client decides.", current.name, next.name);
+            ? _t("“%s” is live now. Launchplane will put “%s” back and keep today's data.", current.name, next.name)
+            : _t("“%s” is live now. Launchplane will put “%s” on the live site before the Client decides.", current.name, next.name);
         const pause = (rollback ? rollback_pauses : hotfix_pauses)
             ? _t("Visitors may see the back soon page while Launchplane switches builds.")
             : _t("Visitors may see the back soon page if the new build fails its public check.");

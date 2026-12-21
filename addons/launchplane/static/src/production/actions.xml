@@ -22,7 +22,7 @@
                     <p class="mb-2">
                         Put <strong t-out="actions.earlier.name"/> back on the site and keep today's data.
                         <t t-if="actions.earlier.since">It went live <t t-out="actions.earlier.since"/>.</t>
-                        <a class="small text-nowrap" t-attf-href="/odoo/launchplane-requests/#{actions.earlier.number}">Request <t t-out="actions.earlier.number"/></a>
+                        <a class="small ms-1 text-nowrap" t-attf-href="/odoo/launchplane-requests/#{actions.earlier.number}">Request <t t-out="actions.earlier.number"/></a>
                     </p>
                     <button type="button" class="btn btn-primary" t-att-disabled="state.busy" t-on-click="() => this.confirm('rollback')">Roll back</button>
                 </div>
@@ -31,7 +31,7 @@
                     <p class="mb-2">
                         Put <strong t-out="actions.tested.name"/> on the live site before the Client decides.
                         <t t-if="actions.tested.since">On testing since <t t-out="actions.tested.since"/>.</t>
-                        <a class="small text-nowrap" t-attf-href="/odoo/launchplane-requests/#{actions.tested.number}">Request <t t-out="actions.tested.number"/></a>
+                        <a class="small ms-1 text-nowrap" t-attf-href="/odoo/launchplane-requests/#{actions.tested.number}">Request <t t-out="actions.tested.number"/></a>
                     </p>
                     <label for="lp_hotfix_reason">Reason for the hotfix</label>
                     <textarea id="lp_hotfix_reason" class="form-control mb-2" rows="2" t-model.proxy="this.state.reason"/>
