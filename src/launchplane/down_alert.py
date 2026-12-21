@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, replace
+from datetime import datetime, timedelta
 from enum import StrEnum
 from fcntl import LOCK_EX, flock
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
@@ -8,8 +9,12 @@ from json import dumps, loads
 from pathlib import Path
 from sys import argv
 from time import time
+from typing import Final
 from urllib.parse import urljoin, urlsplit
+from zoneinfo import ZoneInfo
 
+EASTERN: Final = "America/New_York"
+NOTICE_TITLE_LIMIT: Final = 160
 TIMEOUT = 5
 RELEASE_GRACE = 10 * 60
 RELEASE_CLOSED = "Release in progress."
@@ -32,12 +37,55 @@ def confirm_outcome(confirmed: Outcome, sample: Outcome, failed_before: bool, *,
     return sample
 
 
-def post_notice(webhook: str, subject: str, outcome: Outcome, *, link: str) -> bool:
+def eastern_time(at: datetime, now: datetime) -> str:
+    zone = ZoneInfo(EASTERN)
+    local, today = at.astimezone(zone), now.astimezone(zone)
+    clock = f"{local.hour % 12 or 12}:{local.minute:02d} {'PM' if local.hour >= 12 else 'AM'} ET"
+    if local.date() == today.date():
+        return clock
+    day = f"{local:%b} {local.day}"
+    if local.year != today.year:
+        day = f"{day}, {local.year}"
+    return f"{day} at {clock}"
+
+
+def production_notice(
+    subject: str,
+    outcome: Outcome,
+    since: datetime,
+    now: datetime,
+    *,
+    reason: str = "",
+    title: str = "",
+    down_for: timedelta | None = None,
+) -> str:
+    opening = {
+        Outcome.DOWN: f"{subject} is down",
+        Outcome.HEALTHY: f"{subject} is back",
+        Outcome.STUCK: f"Launchplane can't tell whether {subject} is up",
+    }[outcome]
+    parts = [f"{opening} since {eastern_time(since, now)}."]
+    if reason:
+        parts.append(reason)
+    if outcome is Outcome.DOWN and title:
+        if len(title) > NOTICE_TITLE_LIMIT:
+            title = title[: NOTICE_TITLE_LIMIT - 1].rstrip() + "…"
+        ending = "" if title.endswith((".", "!", "?", "…")) else "."
+        parts.append(f"Live version: {title}{ending}")
+    if outcome is Outcome.HEALTHY and down_for is not None:
+        minutes = int(down_for.total_seconds() // 60)
+        duration = "less than a minute" if minutes < 1 else f"{minutes} {'minute' if minutes == 1 else 'minutes'}"
+        parts.append(f"It was down {duration}.")
+    return " ".join(parts)
+
+
+def post_notice(webhook: str, subject: str, outcome: Outcome, *, link: str, message: str = "") -> bool:
     try:
         url = urlsplit(webhook)
         if url.scheme != "https" or url.netloc not in {"discord.com", "discordapp.com"} or not url.path.startswith("/api/webhooks/"):
             return False
-        content = f"{subject} · {'Down' if outcome is Outcome.DOWN else 'Recovered'}"
+        label = {Outcome.DOWN: "Down", Outcome.HEALTHY: "Recovered", Outcome.STUCK: "Cannot tell"}[outcome]
+        content = message or f"{subject} · {label}"
         if link:
             content += f"\n{link}"
         payload = dumps({"content": content, "allowed_mentions": {"parse": []}})

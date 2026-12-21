@@ -31,7 +31,7 @@
 
     <t t-name="launchplane.HomeRow">
         <article class="lp_home_product" t-att-class="{'lp_home_down': row.production.label === 'Down'}"
-                 t-att-data-product="row.name" t-att-data-state="row.state.label">
+                 t-att-id="'lp_home_product_' + row.id" t-att-data-product="row.name" t-att-data-state="row.state.label">
             <button type="button" class="lp_home_grid lp_home_toggle" t-att-aria-expanded="this.state.open === row.id ? 'true' : 'false'"
                     t-att-aria-controls="'lp_home_detail_' + group + '_' + row.id" t-on-click="() => this.toggle(row.id)">
                 <span class="lp_home_changed" t-att-title="row.changed ? this.sinceTitle.replace('Since ', 'Changed since ') : undefined">
