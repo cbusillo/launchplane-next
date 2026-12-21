@@ -15,7 +15,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import cache
-from typing import Any, Concatenate, Literal
+from typing import Any, Concatenate, Literal, TypeGuard
 from urllib.parse import parse_qs, urlsplit, urlunsplit
 from uuid import uuid4
 
@@ -108,6 +108,40 @@ def resolve_bed_clients(addresses: Mapping[str, str] | None = None) -> Generator
         yield
 
 
+class BedResponseError(ValueError):
+    pass
+
+
+def response_details(request: urllib.request.Request, response: http.client.HTTPResponse | urllib.error.HTTPError) -> str:
+    path = urlsplit(request.full_url).path or "/"
+    media = response.headers.get_content_type() if response.headers and response.headers.get("Content-Type") else "missing"
+    return f"{request.get_method()} {path!r} returned HTTP {response.status} (media type {media!r})"
+
+
+def is_json_object(value: object) -> TypeGuard[dict[str, Any]]:
+    return isinstance(value, dict)
+
+
+def read_bed_json(
+    request: urllib.request.Request, response: http.client.HTTPResponse | urllib.error.HTTPError
+) -> tuple[str, dict[str, Any]]:
+    detail = response_details(request, response)
+    try:
+        payload = response.read()
+    except http.client.HTTPException as error:
+        error.add_note(detail)
+        raise
+    try:
+        answer = json.loads(payload)
+    except json.JSONDecodeError:
+        raise BedResponseError(f"{detail}: could not read a JSON response.") from None
+    except UnicodeDecodeError:
+        raise ValueError(f"{detail}: could not decode JSON text.") from None
+    if not is_json_object(answer):
+        raise UnexpectedAnswer(f"{detail}: expected a JSON object.")
+    return detail, answer
+
+
 def ask(
     path: str, body: dict[str, Any] | None = None, timeout: float = 60, headers: dict[str, str] | None = None
 ) -> tuple[int, dict[str, Any]]:
@@ -118,12 +152,14 @@ def ask(
     request = urllib.request.Request(f"{LAUNCHPLANE_URL}{path}", data=data, headers=headers)  # noqa: S310
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
-            answer = json.loads(response.read())
+            detail, answer = read_bed_json(request, response)
             if response.status == 202:
-                assert response.headers.get("Location") == f"/requests/{answer['id']}"
+                assert "id" in answer and response.headers.get("Location") == f"/requests/{answer['id']}", detail
             return response.status, answer
     except urllib.error.HTTPError as error:
-        return error.code, json.loads(error.read())
+        with error:
+            _, answer = read_bed_json(request, error)
+            return error.code, answer
 
 
 def ask_for_admission(
@@ -222,7 +258,7 @@ def launchplane_answers() -> bool:
     try:
         expected = 200 if os.getenv("LAUNCHPLANE_TEST_BEARER") else 401
         return ask("/requests", timeout=2)[0] == expected
-    except OSError, json.JSONDecodeError:
+    except OSError, BedResponseError:
         return False
 
 
@@ -370,7 +406,7 @@ def read_running(*, complete: bool = False, complete_parts: bool = False, second
     while (started := time.monotonic()) < deadline:
         try:
             status, body = ask("/running", timeout=min(25, deadline - started))
-        except (TimeoutError, urllib.error.URLError, json.JSONDecodeError) as error:
+        except (TimeoutError, urllib.error.URLError, BedResponseError) as error:
             problem = str(error)
         else:
             if status == 200:
