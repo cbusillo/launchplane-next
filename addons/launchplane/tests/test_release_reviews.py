@@ -4750,11 +4750,11 @@ class TestReleaseReviews(HttpCase):
             review["testing_id"].write({"release_changes": "Add pickup dates"})
             fixture.target["release_review_id"].write({"changes": "Add pickup dates"})
             lane.invalidate_recordset(["director_actions"])
-            current = lane["director_actions"]["current"]["name"]
-            earlier = lane["director_actions"]["earlier"]["name"]
-            self.assertTrue(current.startswith("Add pickup dates"))
-            self.assertTrue(earlier.startswith("Add pickup dates"))
-            self.assertNotEqual(current, earlier)
+            live_label = lane["director_actions"]["current"]["name"]
+            earlier_label = lane["director_actions"]["earlier"]["name"]
+            self.assertTrue(live_label.startswith("Add pickup dates"))
+            self.assertTrue(earlier_label.startswith("Add pickup dates"))
+            self.assertNotEqual(live_label, earlier_label)
 
     def test_director_routes_refuse_agents_and_rollback_cancel_checks_the_request_type(self) -> None:
         release = self._rollback_fixture().original
