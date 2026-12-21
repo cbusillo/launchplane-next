@@ -16,6 +16,7 @@ from typing import Any, LiteralString, cast
 from unittest import TestCase
 from unittest.mock import patch
 
+from markupsafe import Markup
 from odoo import fields, models
 from odoo.exceptions import AccessError, UserError, ValidationError
 from odoo.tests import HttpCase, TransactionCase, new_test_user  # pyright: ignore[reportUnknownVariableType]
@@ -358,12 +359,26 @@ class TestDecisions(TransactionCase):
                 self._write(self.question, leaked, user)
         with TestCase.assertRaisesRegex(self, UserError, "looks like it contains a secret"):
             self.decisions.create({"question_id": self.question.id, "reading": leaked, "turn_id": self._capture("Fine.")[0].id})
+        with TestCase.assertRaisesRegex(self, UserError, "looks like it contains a secret"):
+            self.questions.create(self._question_values(why=leaked))
+        hidden_link = Markup('<p>See <a href="https://relay.westline-logistics.net/webhooks/%s">the hook</a></p>') % invented_token(
+            36
+        )
+        with TestCase.assertRaisesRegex(self, UserError, "looks like it contains a secret"):
+            self._write(self.question, hidden_link)  # pyright: ignore[reportArgumentType]
         self.assertFalse(self.question.sudo()["message_ids"].filtered_domain([("message_type", "=", "comment")]))
         self.assertFalse(records(self.env, decisions.Turn).sudo().search([("question_id", "=", self.question.id)]))
 
     def test_a_seat_cannot_write_as_the_director_or_record_a_decision(self) -> None:
-        with TestCase.assertRaises(self, AccessError), self._session(self.agent.ids[0]):
-            self.question.message_post(body="Release it.", message_type="comment", author_id=self.director["partner_id"].id)
+        director = self.director["partner_id"].id
+        for forged in (
+            {"message_type": "comment", "author_id": director},
+            {"message_type": "notification"},
+            {"message_type": "comment", "date": "2020-01-01 00:00:00"},
+            {"message_type": "comment", "attachment_ids": [1]},
+        ):
+            with self.subTest(fields=tuple(forged)), TestCase.assertRaises(self, AccessError), self._session(self.agent.ids[0]):
+                self.question.message_post(body="Release it.", **forged)
         turn, _ = self._capture("Fine.")
         values = {"question_id": self.question.id, "reading": "Keep both", "turn_id": turn.id}
         for forged in ({"state": "decided"}, {"confirmed_by": self.director.id}, {"message_id": False}):
@@ -373,6 +388,23 @@ class TestDecisions(TransactionCase):
         with TestCase.assertRaises(self, AccessError):
             reading.write({"state": "decided"})
         self.assertEqual(self._waiting_on(self.question), "you")
+
+    def test_a_button_on_a_page_opened_before_a_reading_arrived_is_refused(self) -> None:
+        self._write(self.question, "short one")
+        words = records(self.env, decisions.Turn).sudo().search([("question_id", "=", self.question.id)])
+        self.decisions.create({"question_id": self.question.id, "reading": "Use the short name.", "turn_id": words.id})
+        for action in ("action_answer_yes", "action_not_quite"):
+            with self.subTest(action=action), TestCase.assertRaises(self, UserError):
+                self._press(self.question, action, reading_id=False)
+        self.assertEqual(self._waiting_on(self.question), "you")
+
+    def test_staff_cannot_search_the_conversation_on_a_question(self) -> None:
+        self._write(self.question, "Private words for the seat")
+        staff = self._user("staff", "base.group_user", "launchplane.group_staff")
+        messages = self.env["mail.message"].with_user(staff)
+        self.assertFalse(messages.search([("body", "ilike", "Private words")]))
+        with TestCase.assertRaises(self, AccessError):
+            messages.search([("model", "=", "launchplane.question")])
 
     def test_messages_on_a_question_cannot_be_edited(self) -> None:
         message = self._write(self.question, "Original words")
@@ -436,8 +468,10 @@ class TestDecisions(TransactionCase):
 
 class TestSeatApi(HttpCase):
     def test_a_seat_asks_reads_replies_and_reads_the_answer_through_json2(self) -> None:
+        # noinspection PyUnnecessaryCast
         agent = cast(models.BaseModel, new_test_user(self.env, login="decisions-api-seat", groups="launchplane.group_agent"))  # pyright: ignore[reportUnknownArgumentType]
         groups = "base.group_user,launchplane.group_director"
+        # noinspection PyUnnecessaryCast
         director = cast(models.BaseModel, new_test_user(self.env, login="decisions-api-director", groups=groups))  # pyright: ignore[reportUnknownArgumentType]
         keys = self.env["res.users.apikeys"].with_user(agent)
         # noinspection PyProtectedMember,PyUnresolvedReferences

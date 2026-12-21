@@ -6,7 +6,7 @@
                 <field name="product_id"/>
                 <field name="subject"/>
                 <field name="answer" optional="hide"/>
-                <field name="since" widget="date"/>
+                <field name="since" options="{'show_time': false}"/>
             </list>
         </field>
     </record>
@@ -18,7 +18,7 @@
                     <t t-name="card">
                         <div class="d-flex justify-content-between text-muted small">
                             <field name="product_id"/>
-                            <field name="since" widget="date"/>
+                            <field name="since" options="{'show_time': false}"/>
                         </div>
                         <field name="subject" class="fw-bold"/>
                         <field name="answer" class="text-muted"/>
@@ -43,10 +43,10 @@
                     <div class="mt-3"><span class="fw-bold">Recommended: </span><field name="recommendation" class="d-inline"/></div>
                     <div class="mt-1 text-muted"><span>If not: </span><field name="otherwise" class="d-inline"/></div>
                     <div class="mt-4 d-flex flex-wrap gap-2" invisible="waiting_on != 'you' or reading_id">
-                        <button name="action_answer_yes" type="object" class="btn btn-primary" context="{'current_id': current_id}">
+                        <button name="action_answer_yes" type="object" class="btn btn-primary" context="{'current_id': current_id, 'reading_id': reading_id}">
                             <field name="yes_label"/>
                         </button>
-                        <button name="action_answer_no" type="object" class="btn btn-secondary" context="{'current_id': current_id}">
+                        <button name="action_answer_no" type="object" class="btn btn-secondary" context="{'current_id': current_id, 'reading_id': reading_id}">
                             <field name="no_label"/>
                         </button>
                     </div>
@@ -57,17 +57,18 @@
                         <field name="reading" class="d-block fw-bold my-2"/>
                         <button name="action_confirm_reading" type="object" class="btn btn-primary me-2" string="That's right"
                                 context="{'current_id': current_id, 'reading_id': reading_id}"/>
-                        <button name="action_not_quite" type="object" class="btn btn-secondary" string="Not quite"/>
+                        <button name="action_not_quite" type="object" class="btn btn-secondary" string="Not quite"
+                                context="{'current_id': current_id, 'reading_id': reading_id}"/>
                     </div>
                     <div class="mt-4" invisible="waiting_on != 'seat'">You wrote back. This returns to your list when the seat replies.</div>
                     <div class="mt-4" invisible="not current_id">
                         <span>You answered: </span><field name="answer" class="fw-bold d-inline"/>
                         <div class="d-flex flex-wrap align-items-center gap-1" invisible="waiting_on != 'answered'">
                             <span class="text-muted">Change to:</span>
-                            <button name="action_answer_yes" type="object" class="btn btn-link px-1" context="{'current_id': current_id}">
+                            <button name="action_answer_yes" type="object" class="btn btn-link px-1" context="{'current_id': current_id, 'reading_id': reading_id}">
                                 <field name="yes_label"/>
                             </button>
-                            <button name="action_answer_no" type="object" class="btn btn-link px-1" context="{'current_id': current_id}">
+                            <button name="action_answer_no" type="object" class="btn btn-link px-1" context="{'current_id': current_id, 'reading_id': reading_id}">
                                 <field name="no_label"/>
                             </button>
                         </div>

@@ -1,3 +1,4 @@
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from functools import partial
 from hashlib import sha256
@@ -23,6 +24,7 @@ QUESTION_FIELDS = {"subject", "why", "recommendation", "otherwise", "yes_label",
 PROPOSAL_FIELDS = {"question_id", "reading", "turn_id"}
 TURNS = [("you", "Needs you"), ("seat", "With a seat"), ("answered", "Answered")]
 REFUSED_MESSAGE = "This message looks like it contains a secret. Send it again without the secret."
+SEAT_POST_FIELDS = {"body", "message_type", "subtype_xmlid"}
 
 
 def is_director_session(env: api.Environment) -> bool:
@@ -167,6 +169,17 @@ def plain_text(body: object) -> str:
     return body if isinstance(body, str) else ""
 
 
+def refuse_secrets(env: api.Environment, *texts: str) -> None:
+    try:
+        found = transcript_matches("\n".join(texts), "")
+    except SecretScanUnavailable:
+        # noinspection PyProtectedMember
+        unchecked = env._("The words could not be checked for secrets. Send them again when the scanner is available.")  # pyright: ignore[reportUnknownMemberType]
+        raise UserError(unchecked) from None
+    if found:
+        raise UserError(REFUSED_MESSAGE)
+
+
 class Question(models.Model):
     _name = "launchplane.question"
     _inherit = "mail.thread"
@@ -203,6 +216,7 @@ class Question(models.Model):
         for model in ("mail.message", "launchplane.decision", "launchplane.question"):
             self.env[model].flush_model()
         query = SQL(LATEST_MESSAGES, ids, ids)
+        # noinspection PyUnnecessaryCast
         rows = cast(list[tuple[int, int | None, int | None, int | None, int | None]], self.env.execute_query(query))  # pyright: ignore[reportUnknownMemberType]
         return {row[0]: whose_turn(*row[1:]) for row in rows}
 
@@ -225,7 +239,7 @@ class Question(models.Model):
     def _search_waiting_on(self, operator: str, value: object) -> fields.Domain:
         if operator not in ("in", "not in", "=", "!="):
             return NotImplemented
-        wanted = {value} if isinstance(value, str) else set(cast(list[str], value))
+        wanted = [value] if isinstance(value, str) else list(value) if isinstance(value, Iterable) else []  # pyright: ignore[reportUnknownArgumentType, reportUnknownVariableType]
         matching = [question for question, turn in self._turns(None).items() if turn.waiting_on in wanted]
         return fields.Domain("id", "not in" if operator in ("not in", "!=") else "in", matching)
 
@@ -248,42 +262,60 @@ class Question(models.Model):
         if any(set(values) - QUESTION_FIELDS for values in vals_list):
             # noinspection PyProtectedMember
             raise AccessError(self.env._("Only the question, its reasons, the two answers and the scope can be submitted."))  # pyright: ignore[reportUnknownMemberType]
+        for values in vals_list:
+            refuse_secrets(self.env, *(str(values.get(name) or "") for name in QUESTION_FIELDS - {"product_id"}))
         # The source line says who asked and when; Odoo's creation log would read the company as the seat.
         quiet = self.with_context({"mail_create_nolog": True, "mail_create_nosubscribe": True})  # pyright: ignore[reportUnknownMemberType]
         return super(Question, quiet).create(vals_list)  # pyright: ignore[reportUnknownMemberType]
 
     # noinspection PyMethodOverriding
     def message_post(self, **kwargs: object) -> models.BaseModel:
-        post = super().message_post  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
-        if kwargs.get("message_type") != "comment":
-            return cast(models.BaseModel, post(**kwargs))
-        self.ensure_one()
         if kwargs.keys() & {"author_id", "email_from"}:
             # noinspection PyProtectedMember
             raise AccessError(self.env._("A message on a question is always from the person who sends it."))  # pyright: ignore[reportUnknownMemberType]
-        text = plain_text(kwargs.get("body"))
-        try:
-            if self.env.uid == self.sudo()["create_uid"].id:
-                if transcript_matches(text, ""):
-                    raise CarriesASecret(REFUSED_MESSAGE)
-                # A seat posts the way Odoo's chatter does: as itself, once its access to the question is checked.
-                seat_post = super(Question, self.sudo()).message_post  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
-                return cast(models.BaseModel, seat_post(**kwargs))
-            _director_session(self.sudo(False).env)
-            with self.env.cr.savepoint():
-                message = cast(models.BaseModel, post(**kwargs))
-                if text:
-                    self._keep_words(message, text)
-            return message
-        except CarriesASecret:
-            raise UserError(REFUSED_MESSAGE) from None
-        except SecretScanUnavailable:
+        if kwargs.get("message_type") != "comment" and not self.env.su:
             # noinspection PyProtectedMember
-            unchecked = self.env._("The message could not be checked for secrets. Send it again when the scanner is available.")  # pyright: ignore[reportUnknownMemberType]
-            raise UserError(unchecked) from None
+            raise AccessError(self.env._("Write on a question with a comment."))  # pyright: ignore[reportUnknownMemberType]
+        post = super().message_post  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
+        if kwargs.get("message_type") != "comment":
+            # noinspection PyUnnecessaryCast
+            return cast(models.BaseModel, post(**kwargs))
+        self.ensure_one()
+        body = kwargs.get("body")
+        text = plain_text(body)
+        seat = self.env.uid == self.sudo()["create_uid"].id
+        if not seat:
+            _director_session(self.sudo(False).env)
+        refuse_secrets(self.env, text, body if isinstance(body, str) else "")
+        if seat:
+            return self._post_as_seat(kwargs)
+        with self.env.cr.savepoint():
+            # noinspection PyUnnecessaryCast
+            message = cast(models.BaseModel, post(**kwargs))
+            if text:
+                self._keep_words(message, text)
+        return message
+
+    def _post_as_seat(self, kwargs: dict[str, object]) -> models.BaseModel:
+        self.sudo(False).check_access("read")
+        if extra := set(kwargs) - SEAT_POST_FIELDS:
+            # noinspection PyProtectedMember
+            raise AccessError(self.env._("A seat sends only a body: %s is not accepted.", ", ".join(sorted(extra))))  # pyright: ignore[reportUnknownMemberType]
+        # A seat posts the way Odoo's chatter does: as itself, once its access to the question is checked.
+        seat_post = super(Question, self.sudo()).message_post  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
+        # noinspection PyUnnecessaryCast
+        return cast(models.BaseModel, seat_post(**kwargs))
 
     def _keep_words(self, message: models.BaseModel, text: str) -> None:
         said: datetime = message["date"]
+        try:
+            self._create_turn(message, text, said)
+        except CarriesASecret:
+            raise UserError(REFUSED_MESSAGE) from None
+        except SecretScanUnavailable:
+            refuse_secrets(self.env, text)
+
+    def _create_turn(self, message: models.BaseModel, text: str, said: datetime) -> None:
         records(self.env, Turn).sudo().create(
             {
                 "harness": "launchplane",
@@ -314,10 +346,13 @@ class Question(models.Model):
         self.ensure_one()
         self.check_access("read")
         self.env.cr.execute("SELECT id FROM launchplane_question WHERE id = %s FOR NO KEY UPDATE", (self.ids[0],))  # pyright: ignore[reportUnknownMemberType]
-        self.invalidate_recordset(["current_id", "reading_id", "waiting_on"])
+        self.invalidate_recordset(["decision_ids", "current_id", "reading_id", "waiting_on"])
         if (self["current_id"].id or False) != self._from_page("current_id"):
             # noinspection PyProtectedMember
             raise UserError(self.env._("The answer changed while this page was open. Reopen the question."))  # pyright: ignore[reportUnknownMemberType]
+        if (self["reading_id"].id or False) != self._from_page("reading_id"):
+            # noinspection PyProtectedMember
+            raise UserError(self.env._("The seat's reading changed while this page was open. Reopen the question."))  # pyright: ignore[reportUnknownMemberType]
 
     def action_answer_yes(self) -> bool:
         self._lock_for_answer()
@@ -332,14 +367,14 @@ class Question(models.Model):
     def action_confirm_reading(self) -> bool:
         self._lock_for_answer()
         reading = records(self.env, Decision).browse(self["reading_id"].ids)
-        if not reading or reading.id != self._from_page("reading_id"):
+        if not reading:
             # noinspection PyProtectedMember
             raise UserError(self.env._("The seat's reading changed while this page was open. Reopen the question."))  # pyright: ignore[reportUnknownMemberType]
         records(self.env, Decision)._decide(self, str(reading.reading), reading)  # pyright: ignore[reportPrivateUsage]
         return True
 
     def action_not_quite(self) -> bool:
-        _director_session(self.env)
+        self._lock_for_answer()
         # noinspection PyProtectedMember
         self.message_post(body=self.env._("Not quite."), message_type="comment", subtype_xmlid="mail.mt_comment")  # pyright: ignore[reportUnknownMemberType]
         return True
@@ -370,13 +405,13 @@ class Decision(models.Model):
         rows = self.browse()
         for values in vals_list:
             question = self._question_read(values)
-            turn = self.env["launchplane.turn"].sudo().browse(values.get("turn_id") or []).exists()
+            turn_id = values.get("turn_id")
+            turn = self.env["launchplane.turn"].sudo().browse(turn_id if type(turn_id) is int else []).exists()
             if not turn or turn["question_id"] not in (question, question.browse()):
                 # noinspection PyProtectedMember
                 raise ValidationError(self.env._("Name the turn that holds the Director's words for this question."))  # pyright: ignore[reportUnknownMemberType]
             reading = str(values.get("reading") or "")
-            if transcript_matches(reading, ""):
-                raise UserError(REFUSED_MESSAGE)
+            refuse_secrets(self.env, reading)
             # noinspection PyProtectedMember
             message = question._log(self.env._("I took that as: %s", reading))  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType]
             proposed = values | {"state": "proposed", "message_id": message}
