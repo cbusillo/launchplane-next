@@ -398,13 +398,8 @@ def check_event(
     domain = lane_request_domain(product.ids[0], asked.lane)
     last = requests.search(domain, order="id desc", limit=1)
     if asked.work == Work.RETIRE:
-        if (
-            not active
-            and not observed.route.names
-            and not observed.instances
-            and not observed.background_services
-            and (not last or (last.work == Work.RETIRE and last.stands == Stands.DONE))
-        ):
+        vacant = not active and not observed.route.names and not observed.instances and not observed.background_services
+        if vacant and (not last or (last.work == Work.RETIRE and last.stands == Stands.DONE)):
             raise EventUnchanged()
         return
     if publication is None or publication.run != asked.run:
@@ -424,6 +419,8 @@ def check_event(
         if proof and str(proof.run) == str(publication.run):
             raise EventUnchanged()
     if PREVIEW.fullmatch(asked.lane):
+        if last.stands == Stands.CANCELLED and (last.run, last.build) == (str(publication.run), publication.build):
+            raise EventUnchanged()
         check_preview_limit(env, product, asked.lane)
 
 
@@ -445,22 +442,24 @@ def reopen_preview(env: api.Environment, product: str, product_id: int, source: 
 
 
 def affects_reservation(row: MoveRequest) -> bool:
-    return row.stands not in ENDED or row.stands == Stands.DONE or row.release_verdict == Verdict.COMMITTED
+    if row.stands == Stands.FAILED:
+        return row.release_verdict not in (Verdict.NONE, Verdict.ABANDONED)
+    return row.stands not in (Stands.CANCELLED, Stands.REPLACED)
 
 
-def reserved_previews(env: api.Environment, product_id: int) -> set[str]:
+def reserved_previews(env: api.Environment, product_id: int, *, slots: bool = False) -> set[str]:
     registrations = records(env, LaneRegistration).search([("product_id", "=", product_id)])
     previews = {str(row.name) for row in registrations if PREVIEW.fullmatch(str(row.name))}
     requests = records(env, MoveRequest).search([("product_id", "=", product_id), ("lane", "in", list(previews))], order="id desc")
     for name, history in requests.grouped("lane").items():
-        latest = next((row for row in history if affects_reservation(row)), None)
+        latest = next((row for row in history if not slots or affects_reservation(row)), None)
         if not latest or (latest.work == Work.RETIRE and latest.stands == Stands.DONE):
             previews.discard(name)
     return previews
 
 
 def check_preview_limit(env: api.Environment, product: ProductRecord, lane: str) -> None:
-    reserved = reserved_previews(env, product.ids[0])
+    reserved = reserved_previews(env, product.ids[0], slots=True)
     if len(reserved - {lane}) < PREVIEW_LIMIT:
         return
     if lane in reserved and records(env, MoveRequest).search_count(lane_request_domain(product.ids[0], lane), limit=1):
