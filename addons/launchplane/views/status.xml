@@ -21,10 +21,10 @@
             <form create="0" edit="0" delete="0"><sheet>
                 <group>
                     <field name="product"/><field name="lane"/><field name="serving_build" invisible="director_routed"/>
-                    <field name="condition"/><field name="work"/><field name="last_move_id" string="Last move result" invisible="not last_move_id"/>
+                    <field name="condition"/><field name="work" invisible="not work"/><field name="last_move_id" string="Last move result" invisible="not last_move_id"/>
                     <field name="staff_testing" widget="badge" invisible="not staff_testing"/>
                     <field name="backup_status" string="Testing copy status" widget="badge" decoration-warning="backup_status" invisible="not backup_status"/>
-                    <field name="last_backup" string="Latest testing copy"/>
+                    <field name="last_backup" string="Latest testing copy" invisible="lane != 'testing'"/>
                 </group>
                 <group invisible="not problems"><field name="problems"/></group>
                 <field name="director_actions" invisible="1"/>

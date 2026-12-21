@@ -2,29 +2,29 @@
     <t t-name="launchplane.ProductionActions">
         <t t-set="actions" t-value="this.actions"/>
         <t t-set="state" t-value="this.state"/>
-        <section t-if="actions" class="mt-3" aria-label="Production actions">
+        <section t-if="actions" class="lp_production_actions mt-3" aria-label="Production actions">
             <h2 class="h4">Production actions</h2>
             <div t-if="state.result" class="alert py-2" t-att-class="state.result.failed ? 'alert-warning' : 'alert-info'" role="status">
-                <a t-if="state.result.number" t-attf-href="/odoo/launchplane-requests/#{state.result.number}">Request <t t-esc="state.result.number"/></a>
-                <div t-esc="state.result.text"/>
-                <div t-if="state.result.actor">Next <t t-esc="state.result.actor"/></div>
+                <a t-if="state.result.number" t-attf-href="/odoo/launchplane-requests/#{state.result.number}">Request <t t-out="state.result.number"/></a>
+                <div t-out="state.result.text"/>
+                <div t-if="state.result.actor">Next <t t-out="state.result.actor"/></div>
             </div>
             <p t-if="actions.current.number">
                 On production now
-                <a t-attf-href="/odoo/launchplane-requests/#{actions.current.number}">Request <t t-esc="actions.current.number"/></a>
+                <a t-attf-href="/odoo/launchplane-requests/#{actions.current.number}">Request <t t-out="actions.current.number"/></a>
             </p>
             <p t-else="">The current production request could not be confirmed.</p>
             <div class="row gy-3">
                 <div t-if="actions.current.number &amp;&amp; actions.tested.number" class="col-12 col-lg-4">
                     <h3 class="h6 mb-1">Temporary hotfix</h3>
-                    <p class="mb-2">Put the build from <a t-attf-href="/odoo/launchplane-requests/#{actions.tested.number}">testing request <t t-esc="actions.tested.number"/></a> on the live site before the Client decides.</p>
+                    <p class="mb-2">Put the build from <a t-attf-href="/odoo/launchplane-requests/#{actions.tested.number}">testing request <t t-out="actions.tested.number"/></a> on the live site before the Client decides.</p>
                     <label for="lp_hotfix_reason">Reason for the hotfix</label>
                     <textarea id="lp_hotfix_reason" class="form-control mb-2" rows="2" t-model.proxy="this.state.reason"/>
                     <button type="button" class="btn btn-primary" t-att-disabled="state.busy || !state.reason.trim()" t-on-click="() => this.confirm('hotfix')">Start hotfix</button>
                 </div>
                 <div t-if="actions.earlier.number" class="col-12 col-lg-4">
                     <h3 class="h6 mb-1">Earlier build</h3>
-                    <p class="mb-2">Put the build from <a t-attf-href="/odoo/launchplane-requests/#{actions.earlier.number}">request <t t-esc="actions.earlier.number"/></a> back on the site. Keep today's data.</p>
+                    <p class="mb-2">Put the build from <a t-attf-href="/odoo/launchplane-requests/#{actions.earlier.number}">request <t t-out="actions.earlier.number"/></a> back on the site. Keep today's data.</p>
                     <button type="button" class="btn btn-secondary" t-att-disabled="state.busy" t-on-click="() => this.confirm('rollback')">Roll back</button>
                 </div>
                 <div t-if="actions.settings" class="col-12 col-lg-4">
@@ -38,19 +38,19 @@
             <details t-if="actions.current.number" class="mt-3">
                 <summary>Build details</summary>
                 <dl class="mt-2 mb-0">
-                    <dt>Production</dt><dd class="text-break" t-esc="actions.current.build"/>
+                    <dt>Production</dt><dd class="text-break" t-out="actions.current.build"/>
                     <t t-if="actions.tested.number">
-                        <dt>Testing</dt><dd class="text-break" t-esc="actions.tested.build"/>
+                        <dt>Testing</dt><dd class="text-break" t-out="actions.tested.build"/>
                     </t>
                     <t t-if="actions.earlier.number">
-                        <dt>Earlier build</dt><dd class="text-break" t-esc="actions.earlier.build"/>
+                        <dt>Earlier build</dt><dd class="text-break" t-out="actions.earlier.build"/>
                     </t>
                 </dl>
             </details>
             <div t-foreach="actions.pending" t-as="move" t-key="move.number" class="border-top py-2 mt-3">
-                <a t-attf-href="/odoo/launchplane-requests/#{move.number}">Request <t t-esc="move.number"/></a>
-                <p class="mb-2" t-if="move.wait" t-esc="move.wait"/>
-                <p class="mb-2" t-if="move.actor">Next <t t-esc="move.actor"/></p>
+                <a t-attf-href="/odoo/launchplane-requests/#{move.number}">Request <t t-out="move.number"/></a>
+                <p class="mb-2" t-if="move.wait" t-out="move.wait"/>
+                <p class="mb-2" t-if="move.actor">Next <t t-out="move.actor"/></p>
                 <p t-if="move.kind !== 'hotfix' &amp;&amp; (move.cancel_requested || state.cancelled[move.number])" class="mb-1">Cancellation requested.</p>
                 <button t-elif="move.kind !== 'hotfix'" type="button" class="btn btn-secondary" t-att-disabled="state.busy" t-on-click="() => this.confirm(move.kind, move)">
                     <t t-if="move.kind === 'rollback'">Cancel rollback</t>
