@@ -406,11 +406,14 @@ class LaneReading:
     network_quiet: Mapping[str, bool] = field(default_factory=dict[str, bool])
     web_address_failure: PageFailure | None = None
 
-    def is_unopened(self, generation: str | None = None, *, set_aside: frozenset[str] = frozenset()) -> bool:
+    def is_unopened(self, generation: str | None = None) -> bool:
         kept = {
             item.data_set
             for item in self.data_sets
-            if item.set_aside and isinstance(item.generation, str) and item.generation in set_aside
+            if item.set_aside
+            and not item.other_generations
+            and not item.storage_error
+            and (item.writers_stopped or (item.first_start_generation and not item.initializer))
         }
         return (
             self.route.file is None

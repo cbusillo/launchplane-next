@@ -58,7 +58,6 @@ class RetireResult(Result):
     retired_containers: list[str] = []
     deleted_data_set: str | None = None
     kept_data_sets: list[str] = []
-    set_aside_generation: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class MaintenanceOutcome(StrEnum):
