@@ -1,4 +1,4 @@
-import { Component, useState } from "@odoo/owl";
+import { Component, proxy, useProps } from "@odoo/owl";
 import { ConfirmationDialog } from "@web/core/confirmation_dialog/confirmation_dialog";
 import { _t } from "@web/core/l10n/translation";
 import { registry } from "@web/core/registry";
@@ -7,11 +7,11 @@ import { standardWidgetProps } from "@web/views/widgets/standard_widget_props";
 
 class ProductionActions extends Component {
     static template = "launchplane.ProductionActions";
-    static props = { ...standardWidgetProps };
+    props = useProps(standardWidgetProps);
 
     setup() {
         this.dialog = useService("dialog");
-        this.state = useState({ reason: "", folder: "", busy: false, result: null, cancelled: {} });
+        this.state = proxy({ reason: "", folder: "", busy: false, result: null, cancelled: {} });
         this.keys = new Map();
     }
 
