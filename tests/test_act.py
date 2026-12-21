@@ -2,10 +2,12 @@ from collections.abc import Callable
 from unittest.mock import Mock, patch
 
 import pytest
+from docker.errors import APIError
+from requests import Request, Response
 
 from launchplane.act import MOST_STEPS, CouldNotPutBack, Lanes, OutsideWriterWaiting, Stopped, Waiting
 from launchplane.container_host import ContainerHost, Lane
-from launchplane.docker_answers import ContainerHostError
+from launchplane.docker_answers import ContainerHostError, ContainerHostRefused
 from launchplane.gate import Answer as GateAnswer
 from launchplane.gate import GateError, Verdict
 from launchplane.instance import (
@@ -362,13 +364,33 @@ def switch_worker(lanes: Lanes) -> tuple[Worker, Mock]:
     return Worker(record, lanes, Mock(secrets_seen=Mock(return_value=frozenset()))), record
 
 
-def test_a_reset_reading_docker_output_after_the_switch_is_reconciled_without_a_second_switch() -> None:
+def test_a_refused_exec_start_is_still_a_confirmed_refusal() -> None:
+    client = Mock()
+    client.api.exec_create.return_value = {"Id": "switch"}
+    response = Response()
+    response.status_code = 403
+    response.request = Request("POST", "https://docker.example/exec/switch/start").prepare()
+    client.api.exec_start.side_effect = APIError("Not allowed", response=response)
+    host = ContainerHost(client, "fixture", restricted=True)
+    with pytest.raises(ContainerHostRefused):
+        TraefikProxy(host).switch(WEB_ADDRESS, GENERATION, 1, "b")
+
+
+@pytest.mark.parametrize("lost", ["socket", "exit_code"])
+def test_a_lost_docker_result_after_the_switch_is_reconciled_without_a_second_switch(lost: str) -> None:
     lanes, proxy = lanes_serving(BUILD_A, "a")
     worker, record = switch_worker(lanes)
     client = Mock()
     switch = proxy.switch
-    transport = TraefikProxy(ContainerHost(client, "fixture"))
-    client.containers.get.return_value.exec_run.side_effect = ConnectionResetError
+    transport = TraefikProxy(ContainerHost(client, "fixture", restricted=True))
+    client.api.exec_create.return_value = {"Id": "switch"}
+    if lost == "socket":
+        client.api.exec_start.side_effect = ConnectionResetError
+    else:
+        response = Response()
+        response.status_code = 404
+        response.request = Request("GET", "https://docker.example/exec/switch/json").prepare()
+        client.api.exec_inspect.side_effect = APIError("No such exec", response=response)
 
     def lose_reply(address: str, generation: str, attempt: int, candidate: str, port: int, **_options: object) -> GateAnswer:
         switch(address, generation, attempt, candidate, port)

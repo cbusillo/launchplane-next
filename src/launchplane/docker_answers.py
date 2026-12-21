@@ -94,6 +94,11 @@ def observing() -> Generator[None]:
         raise ContainerHostError(str(error)) from error
 
 
+def refused_read(error: APIError) -> bool:
+    request = error.response.request if error.response is not None else None
+    return request is not None and request.method == "GET"
+
+
 @contextmanager
 def attempting(action: str, address: str) -> Generator[None]:
     try:
@@ -112,7 +117,7 @@ def sent(by: Witness, verb: Verb, container: str, *, already: bool = False) -> G
         yield
     except APIError as error:
         # Docker's client reads a container back once Docker has made it. A refusal of that read is no answer to the make.
-        if verb == "make" and error.response is not None and error.response.request.method == "GET":
+        if verb == "make" and refused_read(error):
             answered(None, str(error))
             raise ContainerHostError(
                 f"Docker was sent the make of {container} and did not describe what it made: {error}"
@@ -511,7 +516,12 @@ class CommandResult:
 
 
 def command_result(container: Container, command: list[str]) -> CommandResult:
-    result = container.exec_run(command)
+    try:
+        result = container.exec_run(command)
+    except APIError as error:
+        if not refused_read(error):
+            raise
+        raise ContainerHostError(f"Docker could not read the result of {command[0]} in {container.name}: {error}") from error
     exit_code, output = result.exit_code, result.output
     if exit_code is None or not isinstance(output, bytes):
         raise ContainerHostError(f"Running {command[0]} in {container.name} returned before the command finished.")
