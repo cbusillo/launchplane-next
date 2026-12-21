@@ -18,6 +18,7 @@ from .release_reviews import (
     ReleaseReading,
     ReviewNotReady,
     check_original,
+    last_switch,
     observe,
     publish_review,
     reply_for,
@@ -97,6 +98,7 @@ def decide_hotfix(env: api.Environment, review: ReleaseReview, decision: str, re
     if decision == "reject":
         return admit_rollback(env, product, row.ids[0], rejection_key(review), env.uid, rejection=reason)
     actor, number = env.uid, review.ids[0]
+    observed_after = last_switch(review["product_id"])
     store, active = observe_hotfix(env, review)
     with store.transaction() as transaction:
         client = transaction(user=actor, su=False)
@@ -109,7 +111,7 @@ def decide_hotfix(env: api.Environment, review: ReleaseReview, decision: str, re
         lock_lane(transaction, product, "production")
         if not try_lane_turn(transaction, product, "production"):
             raise ReviewNotReady("Waiting for the production lane worker to finish.", "Lane worker")
-        check_original(row, str(active.generation), str(active.build), "Client")
+        check_original(row, str(active.generation), str(active.build), observed_after, "Client")
         review._save_decision(actor, decision, reason)  # pyright: ignore[reportPrivateUsage]
         return reply_for(review)
 

@@ -2023,6 +2023,7 @@ class TestReleaseReviews(HttpCase):
             raise AssertionError("The fixture idempotency key is invalid.")
         with TestCase.assertRaises(cast(TestCase, self), Refused):
             self.store.admit_bot_settings(name, number, "next", key, self.client.ids[0])
+        newer = original.copy({"generation": "newer", "stands": Stands.DONE, "release_verdict": Verdict.COMMITTED})
         asked = self.store.admit_bot_settings(name, number, "next", key, director.ids[0])
         self.assertEqual(self.store.admit_bot_settings(name, number, "next", key, director.ids[0]), asked)
         with TestCase.assertRaises(cast(TestCase, self), Refused):
@@ -2034,6 +2035,15 @@ class TestReleaseReviews(HttpCase):
         self.assertEqual(release.invitation.build, BASELINE)
         self.assertEqual(release.baseline_generation, original.generation)
         self.assertEqual(release.description.bot_settings, "next")
+        lanes = BedLanes(Mock(), Mock(), self.store)
+        active = self.production_source.model_copy(update={"generation": newer.generation, "data_set": None})
+        check = Mock()
+        with cast(TestCase, self).assertRaises(Stopped):
+            lanes.require_release_start(release, active, asked.generation, check)
+        check.assert_not_called()
+        restored = active.model_copy(update={"generation": original.generation})
+        lanes.require_release_start(release, restored, asked.generation, check)
+        check.assert_called_once()
         self.assertNotIn("bot_settings", lane["settings"] or {})
         self.assertIsNone(self.store.release_permission(asked.generation))
         failed = records(self.env, MoveRequest).browse(asked.id)
@@ -2837,6 +2847,45 @@ class TestReleaseReviews(HttpCase):
                 lanes.switch_refresh(request, self.proof.snapshot, settings, action, NOBODY), Switched("candidate", True)
             )
             self.assertFalse(held)
+
+    def test_a_restored_release_can_be_reviewed_only_while_the_host_confirms_it(self) -> None:
+        fixture = self._rollback_fixture()
+        original = fixture.target
+        restored = self.production_source.model_copy(update={"generation": original.generation, "build": original.build})
+        proof = self._rollback_proof(restored, BASELINE, "restored")
+        testing = self._testing_request(BASELINE, requested=False)
+        testing.stands = Stands.DONE
+        written = WrittenRoute(restored.container, datetime.now(UTC), "", str(restored.generation))
+        route = LaneRoute(LoadedRoute(restored.container, RouteStatus.ENABLED), written)
+        lane = LaneReading(restored.product, "production", route, instances=(restored,))
+        attached = Mock(address="tcp://scratch.example", id=0, is_default=True)
+        attached.connect.return_value.secrets_seen.return_value = frozenset()
+        source = Mock()
+        source.open.return_value = nullcontext(Mock())
+        observed = Mock()
+        observed.testing_for_invitation.return_value.active = fixture.active.model_copy(update={"generation": testing.generation})
+        observed.tested_proof.return_value = (proof, [])
+        with (
+            patch.object(self.env.cr, "rollback"),
+            patch.object(release_reviews, "lane_host", return_value=attached),
+            patch.object(ProductionStorage, "for_product", return_value=source),
+            patch.object(release_reviews, "BedLanes", return_value=observed),
+            patch.object(release_reviews, "Lanes") as production,
+        ):
+            production.return_value.read.return_value.lane.return_value = lane
+            reading = release_reviews.observe(self.env, self.product, BASELINE)
+        review = release_reviews.publish_review(self.env, self.product, reading, "Repair after restore")
+        self.assertEqual(review["baseline_id"], original)
+        replacement = self._checked_release(review, proof, "replacement")
+        with cast(TestCase, self).assertRaises(ReviewNotReady) as stale:
+            release_reviews.publish_review(self.env, self.product, reading, "Stale observation")
+        self.assertEqual(stale.exception.actor, "Release requester")
+        original.record_end(Stands.DONE)
+        fixture.original.record_end(Stands.DONE)
+        self.env.flush_all()
+        older = snapshot_retention.older_releases(replacement, fixture.original | original)
+        self.assertNotIn(original.generation, older)
+        self.assertNotIn(fixture.original.generation, older)
 
     def test_review_publication_rechecks_after_production_changes_and_sends_no_notice(self) -> None:
         row = self._testing_request(BUILD)
@@ -4171,7 +4220,7 @@ class TestReleaseReviews(HttpCase):
                     patch.object(rollback, "read_production", side_effect=confirm) as read,
                     patch.object(rollback, "decision_reason_store", return_value=self.store),
                 ):
-                    with patch.object(RequestStore, "production_changed_since", return_value=True):
+                    with patch.object(release_reviews, "last_switch", return_value=number + 1):
                         stale = self._post("accept", number=review_number)
                     self.assertEqual(stale.status_code, 409, stale.text)
                     self.assertEqual(stale.json()["next_actor"], "Client")

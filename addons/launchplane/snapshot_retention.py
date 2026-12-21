@@ -25,19 +25,15 @@ _logger = logging.getLogger(__name__)
 
 def older_releases(current: MoveRequest, history: MoveRequest) -> dict[str, ReleaseWindow]:
     RequestStore.checked_data(current)
-    previous = next(
-        (
-            row
-            for row in history
-            if row.stands == Stands.DONE
-            and row.release_verdict == Verdict.COMMITTED
-            and (row["rollback_to_id"] or row)["release_review_id"].decision == "accept"
-        ),
-        None,
-    )
-    if previous:
-        RequestStore.checked_data(previous)
-        previous = previous["rollback_to_id"] or previous
+    baseline: MoveRequest = current["release_review_id"]["baseline_id"]
+    for row in history:
+        accepted = row["rollback_to_id"] or row
+        if RequestStore.production_switch(row, Stands.DONE) and accepted["release_review_id"].decision == "accept":
+            RequestStore.checked_data(row)
+            history -= accepted
+            if baseline and baseline.ids[0] < row.ids[0]:
+                history -= RequestStore.checked_acceptance(baseline)
+            break
     return {
         str(row.generation): ReleaseWindow(
             str(row.build),
@@ -45,7 +41,7 @@ def older_releases(current: MoveRequest, history: MoveRequest) -> dict[str, Rele
             int(row.ended_at.replace(tzinfo=UTC).timestamp()),
         )
         for row in history
-        if row != previous and row.ended_at and row.build == row.accepted_build
+        if row.ended_at and row.build == row.accepted_build
     }
 
 

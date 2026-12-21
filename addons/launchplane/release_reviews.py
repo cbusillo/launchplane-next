@@ -94,6 +94,7 @@ class ReleaseReading:
     baseline: str
     original: str
     hosts: tuple[int, int]
+    observed_after: int = 0
 
 
 def assignments(env: api.Environment, product: Product) -> tuple[int, int]:
@@ -119,6 +120,7 @@ def observe(
     if testing is None:
         raise Refused("Testing has no attached host.")
     hosts = assignments(env, product)
+    observed_after = last_switch(product)
     use = product["production_use"]
     first_production = inviting and use == PRELAUNCH
     registry, registration = env.registry, product.ids[0]
@@ -154,7 +156,7 @@ def observe(
         proof = invitation_evidence(
             lanes, serving, original, registration, build, stateless=stateless, inviting=inviting, invited_at=invited_at
         )
-        return ReleaseReading(store, proof, str(active.generation), original_build, str(original.generation), hosts)
+        return ReleaseReading(store, proof, str(active.generation), original_build, str(original.generation), hosts, observed_after)
 
 
 def check_prelaunch_testing(lanes: BedLanes, odoo: Odoo | None, testing: LaneReading) -> None:
@@ -209,11 +211,17 @@ def prepare_review(env: api.Environment, product: Product, build: str, changes: 
         return review.ids[0]
 
 
-def check_original(row: MoveRequest, generation: str, build: str, actor: str) -> None:
-    registration = row["product_id"].ids[0]
-    if (row.generation, row.build) != (generation, build) or RequestStore.production_changed_since(
-        row.env, registration, row.ids[0]
-    ):
+def last_switch(product: Product) -> int:
+    scope = fields.Domain([("product_id", "=", product.id), ("lane", "=", "production")])
+    scope &= fields.Domain(
+        ["|", ("release_verdict", "=", Verdict.COMMITTED), "&", ("work", "=", Work.RETIRE), ("stands", "=", Stands.DONE)]
+    )
+    latest = records(product.env, MoveRequest).search(scope, order="id desc", limit=1)
+    return next(iter(latest.ids), 0)
+
+
+def check_original(row: MoveRequest, generation: str, build: str, observed_after: int, actor: str) -> None:
+    if (row.generation, row.build) != (generation, build) or last_switch(row["product_id"]) > max(row.ids[0], observed_after):
         raise ReviewNotReady("Production changed. Check the current release and retry.", actor)
 
 
@@ -224,7 +232,9 @@ def review_baseline(env: api.Environment, product: Product, reading: ReleaseRead
             raise ReviewNotReady("Production already has a release. Confirm the serving build.", "Production operator")
         return model.browse()
     baseline = completed(model, product, "production", reading.original)
-    check_original(baseline, reading.original, reading.baseline, "Director" if hotfix else "Release requester")
+    check_original(
+        baseline, reading.original, reading.baseline, reading.observed_after, "Director" if hotfix else "Release requester"
+    )
     return baseline
 
 

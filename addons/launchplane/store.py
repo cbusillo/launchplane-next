@@ -738,12 +738,7 @@ class RequestStore:
                 raise Refused("These private settings require a single-instance bot.")
             if (description.bot_settings or INITIAL_BOT_SETTINGS) == settings:
                 raise Refused("Production already uses these private settings.")
-            registration = product.ids[0]
-            if (
-                self.production_changed_since(env, registration, number)
-                or not self.matches_host(source["host_id"].id)
-                or source["lane_id"]["host_id"] != source["host_id"]
-            ):
+            if not self.matches_host(source["host_id"].id) or source["lane_id"]["host_id"] != source["host_id"]:
                 raise Refused("Production changed. Check the serving request before changing its settings.")
             if source.search_count(
                 [("product_id", "=", product.id), ("lane", "=", "production"), ("stands", "in", ["waiting", "working"])],
@@ -1895,23 +1890,6 @@ class RequestStore:
         )
         request.replaced_by_id = row
         return row
-
-    @staticmethod
-    def production_changed_since(env: api.Environment, registration: int, number: int) -> bool:
-        return bool(
-            records(env, MoveRequest).search_count(
-                [
-                    ("product_id", "=", registration),
-                    ("lane", "=", "production"),
-                    ("stands", "=", Stands.DONE),
-                    ("id", ">", number),
-                    "|",
-                    ("work", "=", Work.RETIRE),
-                    ("release_verdict", "=", Verdict.COMMITTED),
-                ],
-                limit=1,
-            )
-        )
 
     def cancel(self, request: int, by: int) -> Request | None:
         with self.transaction() as env:
