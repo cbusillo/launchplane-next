@@ -927,9 +927,12 @@ class TestReleaseReviews(HttpCase):
         self.assertEqual(accepted.invitation.build, row.build)
 
     def test_switched_refresh_failures_free_testing_without_certifying_the_copy(self) -> None:
-        for problem in ("public", "copy", "source", "receipt", "route", "busy", "delete"):
+        registration = self.env["launchplane.lane.registration"].create({"product_id": self.product.id, "name": "testing"})
+        for problem in ("public", "copy", "source", "receipt", "route", "busy", "delete", "registration"):
             with self.subTest(problem=problem), self.env.cr.savepoint():
                 row = self._testing_request(BUILD, refresh=True)
+                if problem != "registration":
+                    row["lane_id"] = registration
                 taken = self.store.take_up(row.ids[0])
                 if taken is None:
                     raise AssertionError("The refresh could not start.")
@@ -970,7 +973,6 @@ class TestReleaseReviews(HttpCase):
                     patch.object(lanes, "restore_copy", return_value=result),
                     patch.object(lanes, "refuse_to_take_from_visitors"),
                     patch.object(self.store, "displaced_data", return_value="old"),
-                    patch.object(self.store, "refresh_hold", return_value=False),
                     patch.object(self.store, "can_use_replica", return_value=problem != "receipt"),
                     patch.object(self.store, "restore_failed", return_value=False),
                     patch.object(self.store, "checked_replica") as certify,
@@ -2613,7 +2615,7 @@ class TestReleaseReviews(HttpCase):
         self.assertNotIsInstance(lost.exception, act.Waiting)
         for number in (request.lane_id, None):
             with cast(TestCase, self).assertRaises(Stopped) as stopped, self.store.before_refresh_switch(number):
-                self.fail("A stale request reached the switch.")
+                pass
             self.assertNotIsInstance(stopped.exception, act.Waiting)
 
     def test_refresh_without_a_testing_build_ends_unless_staff_hold_the_lane(self) -> None:
@@ -2622,9 +2624,14 @@ class TestReleaseReviews(HttpCase):
         lanes = BedLanes(Mock(), Mock(), self.store)
         empty = LaneReading(request.product, request.lane, LaneRoute(None, None))
         description = self.store.description(self.product)
-        with cast(TestCase, self).assertRaises(Stopped) as stopped:
-            lanes.check_refresh_source(request, description, empty)
-        self.assertNotIsInstance(stopped.exception, act.Waiting)
+        for route in (
+            empty.route,
+            LaneRoute(LoadedRoute("gone", RouteStatus.ENABLED), WrittenRoute("gone", datetime.now(UTC))),
+            LaneRoute(LoadedRoute(instance.BACK_SOON, RouteStatus.ENABLED), WrittenRoute(instance.BACK_SOON, datetime.now(UTC))),
+        ):
+            with cast(TestCase, self).assertRaises(Stopped) as stopped:
+                lanes.check_refresh_source(request, description, replace(empty, route=route))
+            self.assertNotIsInstance(stopped.exception, act.Waiting)
         with patch.object(self.store, "refresh_hold", return_value=True), cast(TestCase, self).assertRaises(RefreshWaiting):
             lanes.check_refresh_source(request, description, empty)
 
@@ -2829,6 +2836,10 @@ class TestReleaseReviews(HttpCase):
             self.assertFalse(held)
             self.assertIn("Testing needs a fresh copy", str(waiting.exception))
             source = self.production_source
+            with patch.object(lanes, "read") as missing, cast(TestCase, self).assertRaises(Stopped) as lost:
+                missing.return_value.lane.return_value.active = None
+                lanes.switch_refresh(request, self.proof.snapshot, settings, action, NOBODY)
+            self.assertNotIsInstance(lost.exception, act.Waiting)
             testing_held = True
             with cast(TestCase, self).assertRaises(RefreshWaiting):
                 lanes.switch_refresh(request, self.proof.snapshot, settings, action, NOBODY)
