@@ -261,7 +261,7 @@ def deliver_production_notice(
     if result.outcome is Outcome.DOWN:
         if managed or result.reason == SITE_UNREACHABLE:
             reason = "It stopped answering."
-        if managed:
+        if isinstance(result, ManagedCheck):
             title = live_release_title(env, number, result.generation)
     elif result.outcome is Outcome.STUCK and result.reason == HOST_UNREAD:
         reason = f"It can't reach the server {product.display_name} runs on."

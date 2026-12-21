@@ -9,10 +9,12 @@ from json import dumps, loads
 from pathlib import Path
 from sys import argv
 from time import time
+from typing import Final
 from urllib.parse import urljoin, urlsplit
 from zoneinfo import ZoneInfo
 
-EASTERN = ZoneInfo("America/New_York")
+EASTERN: Final = "America/New_York"
+NOTICE_TITLE_LIMIT: Final = 160
 TIMEOUT = 5
 RELEASE_GRACE = 10 * 60
 RELEASE_CLOSED = "Release in progress."
@@ -36,7 +38,8 @@ def confirm_outcome(confirmed: Outcome, sample: Outcome, failed_before: bool, *,
 
 
 def eastern_time(at: datetime, now: datetime) -> str:
-    local, today = at.astimezone(EASTERN), now.astimezone(EASTERN)
+    zone = ZoneInfo(EASTERN)
+    local, today = at.astimezone(zone), now.astimezone(zone)
     clock = f"{local.hour % 12 or 12}:{local.minute:02d} {'PM' if local.hour >= 12 else 'AM'} ET"
     if local.date() == today.date():
         return clock
@@ -56,16 +59,18 @@ def production_notice(
     title: str = "",
     down_for: timedelta | None = None,
 ) -> str:
-    state = {
+    opening = {
         Outcome.DOWN: f"{subject} is down",
         Outcome.HEALTHY: f"{subject} is back",
         Outcome.STUCK: f"Launchplane can't tell whether {subject} is up",
     }[outcome]
-    parts = [f"{state} since {eastern_time(since, now)}."]
+    parts = [f"{opening} since {eastern_time(since, now)}."]
     if reason:
         parts.append(reason)
     if outcome is Outcome.DOWN and title:
-        ending = "" if title.endswith((".", "!", "?")) else "."
+        if len(title) > NOTICE_TITLE_LIMIT:
+            title = title[: NOTICE_TITLE_LIMIT - 1].rstrip() + "…"
+        ending = "" if title.endswith((".", "!", "?", "…")) else "."
         parts.append(f"Live version: {title}{ending}")
     if outcome is Outcome.HEALTHY and down_for is not None:
         minutes = int(down_for.total_seconds() // 60)

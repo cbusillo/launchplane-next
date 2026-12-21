@@ -179,6 +179,15 @@ def test_discord_posts_the_product_link_with_the_notice(
         assert payload["content"] == f"{expected}\n{link}"
 
 
+def test_a_long_title_keeps_the_outage_reason_readable() -> None:
+    at = datetime(2026, 7, 9, 6, tzinfo=UTC)
+    title = "Add pickup dates " * 250
+    notice = production_notice("OPW", Outcome.DOWN, at, at, reason="It stopped answering.", title=title)
+    assert notice.startswith("OPW is down since 2:00 AM ET. It stopped answering. Live version: Add pickup dates")
+    assert notice.endswith("…")
+    assert len(notice) < 500
+
+
 def test_notice_uses_the_date_in_eastern_time() -> None:
     at = datetime(2026, 1, 1, 2, tzinfo=UTC)
     assert production_notice("Site", Outcome.DOWN, at, at + timedelta(hours=1)) == "Site is down since 9:00 PM ET."
