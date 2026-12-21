@@ -327,6 +327,7 @@ class TestDecisions(TransactionCase):
 
     def test_no_message_on_a_question_sends_an_email_or_an_inbox_notice(self) -> None:
         follower = self._user("follower", "base.group_user", "launchplane.group_director")
+        # noinspection PyUnresolvedReferences
         self.question.sudo().message_subscribe(partner_ids=follower["partner_id"].ids)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
         for user in (self.director, self.agent):
             message = self._write(self.question, f"A note from {user['name']}", user)

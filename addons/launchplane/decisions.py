@@ -288,6 +288,7 @@ class Question(models.Model):
             text = words.get(str(message.id)) or plain_text(message["body"])
             mine = message["author_id"] != seat
             who = self.env._("You") if mine else str(seat["name"])  # pyright: ignore[reportUnknownMemberType]
+            # noinspection PyStringConversionWithoutDunderMethod
             when = format_datetime(self.env, message["date"], tz=str(self.env.tz), dt_format="MMM d, h:mm a")
             lines.append(_line(text, f"{who} · {when}", message["message_type"], mine=mine))
         return lines
