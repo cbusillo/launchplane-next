@@ -1343,7 +1343,14 @@ class TestReleaseReviews(HttpCase):
         if not resumed:
             raise AssertionError("The interrupted retirement could not resume.")
         host.stop_database.side_effect = stop_database
-        result = lanes.retire(name, "production", witness=Witness(generation=str(retry.generation), attempt=resumed.attempt))
+        retry_witness = Witness(generation=str(retry.generation), attempt=resumed.attempt)
+        with (
+            patch.object(host.open_guest_backup.return_value, "checked_archives", return_value=[]),
+            cast(TestCase, self).assertRaisesRegex(Stopped, "backup"),
+        ):
+            lanes.retire(name, "production", witness=retry_witness)
+        host.mark_set_aside.assert_not_called()
+        result = lanes.retire(name, "production", witness=retry_witness)
         proxy.edit.assert_called_once()
         self.assertEqual(result.kept_data_sets, [data.data_set])
         host.delete_data_set.assert_not_called()

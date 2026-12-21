@@ -410,7 +410,10 @@ class LaneReading:
         kept = {
             item.data_set
             for item in self.data_sets
-            if item.set_aside and item.writers_stopped and not item.other_generations and not item.storage_error
+            if item.set_aside
+            and not item.other_generations
+            and not item.storage_error
+            and (item.writers_stopped or (item.first_start_generation and not item.initializer))
         }
         return (
             self.route.file is None

@@ -448,7 +448,6 @@ def test_first_production_leaves_a_failed_odoo_pair_and_starts_fresh(same_reques
             "generation": old_generation,
             "first_start_generation": old_generation,
             "set_aside": "marker",
-            "databases": (),
         }
     )
     proxy.host.data_sets[old.data_set] = old

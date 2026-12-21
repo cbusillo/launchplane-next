@@ -197,11 +197,10 @@ class BedLanes(Lanes):
         )
         if bot and not before.is_unopened():
             self.confirm_returned_bot(before)
-        elif before.route.file is not None:
-            if not active or active.other_image:
-                raise Stopped("Confirm the serving Prelaunch instance before retirement.")
-            if data:
-                self.require_retirement_copy(registration, active, before, witness)
+        elif before.route.file is not None and (not active or active.other_image):
+            raise Stopped("Confirm the serving Prelaunch instance before retirement.")
+        if data:
+            self.require_retirement_copy(registration, data, before, witness)
 
         def decide(judged: Judgement, done: tuple[HostEvent, ...], cancel: Cancel | None) -> Step[RetireResult] | StepBack:
             current = judged.lane
@@ -237,19 +236,33 @@ class BedLanes(Lanes):
             return action
         return self.take(action, by)
 
-    def require_retirement_copy(self, registration: int, active: RunningInstance, lane: LaneReading, by: Witness) -> None:
+    def require_retirement_copy(self, registration: int, data: str, lane: LaneReading, by: Witness) -> None:
+        active = lane.active
+        if not active and lane.instances:
+            if len(lane.instances) != 1:
+                raise Stopped("Confirm which Prelaunch instance used the data before retirement.")
+            active = lane.instances[0]
+        if active and (active.other_image or active.data_set != data):
+            raise Stopped("Confirm the Prelaunch instance and its data before retirement.")
         try:
             guest = self.scratch.open_guest_backup()
             if guest is None:
                 raise Stopped("Connect the production PBS backup before retirement.")
             guest.bind_data_volume(self.scratch.lane_storage().filesystem())
-            copies = [copy for copy in guest.checked_archives(registration) if copy.is_from_production(active)]
+            copies = [
+                copy
+                for copy in guest.checked_archives(registration)
+                if (copy.facts.product, copy.facts.lane, copy.facts.data_set) == (lane.product, lane.lane, data)
+                and (active is None or copy.is_from_production(active))
+            ]
         except (GuestBackupError, ContainerHostError, OSError) as error:
             raise Stopped(f"Could not verify the production backup for retirement. {error}") from error
         for copy in copies:
             self.store.record_replica(registration, copy)
         if self.store.eligible_replica(registration, copies):
             return
+        if not active:
+            raise Stopped(f"Confirm a checked PBS backup of {data} before retiring the remaining data.")
         target = LaneBuild(
             product=lane.product, lane=lane.lane, build=active.build or "", settings_revision=active.settings_revision
         )
