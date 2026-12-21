@@ -4167,7 +4167,18 @@ class TestReleaseReviews(HttpCase):
             }
         )
         original.write({"asked_by_id": director.id})
+        third = f"fixture@sha256:{'c' * 64}"
+        proof = self._rollback_proof(fixture.active, third, "followup")
+        testing = self._testing_request(third)
+        testing.stands = Stands.DONE
+        reading = replace(fixture.reading, proof=proof, testing=str(testing.generation))
+        followup = release_reviews.publish_review(self.env, self.product, reading, "Ordinary fix", testing)
+        self._sign_in(self.client)
+        page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+        self.assertIn(str(followup.changes), page.text)
+        self.assertIn(str(review.changes), page.text)
         row = self._reject_hotfix(review, fixture.active)
+        self.assertFalse(followup.decision)
         self.assertEqual((row.build, row["rollback_to_id"], row["rollback_of_id"]), (fixture.target.build, fixture.target, original))
         self.assertIsNone(self.store.release_permission(str(row.generation)))
         self.assertIsNotNone(self.store.release_permission(str(original.generation)))
@@ -4288,6 +4299,7 @@ class TestReleaseReviews(HttpCase):
             }
         )
         self.assertEqual(self.store.rollback_target(row), fixture.target)
+        self.assertFalse(review._is_current())  # pyright: ignore[reportPrivateUsage]
 
     def _first_live_rollback_fixture(self, director: models.BaseModel) -> RollbackFixture:
         fixture = self._rollback_fixture()
