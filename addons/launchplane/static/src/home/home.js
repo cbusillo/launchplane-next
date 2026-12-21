@@ -1,4 +1,4 @@
-import { Component, onMounted, onWillDestroy, proxy, useListener } from "@odoo/owl";
+import { Component, onMounted, onWillDestroy, proxy, useEffect, useListener } from "@odoo/owl";
 import { registry } from "@web/core/registry";
 import { useService } from "@web/core/utils/hooks";
 
@@ -59,9 +59,23 @@ class Home extends Component {
             this.lookSaved = false;
             this.update();
         });
+        const linkedProduct = Number(new URLSearchParams(window.location.search).get("product"));
+        useEffect(
+            (ready) => {
+                if (ready) {
+                    document.getElementById(`lp_home_product_${linkedProduct}`)?.scrollIntoView({ block: "nearest" });
+                }
+            },
+            () => [linkedProduct && !this.state.loading && this.state.open === linkedProduct],
+        );
         const timer = window.setInterval(() => this.update(), 1000);
         onWillDestroy(() => window.clearInterval(timer));
-        onMounted(() => this.refresh());
+        onMounted(async () => {
+            await this.refresh();
+            if (this.state.rows.some((row) => row.id === linkedProduct)) {
+                this.state.open = linkedProduct;
+            }
+        });
     }
 
     update() {

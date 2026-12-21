@@ -38,7 +38,7 @@ For a product registered without a host, set **Public production address** on it
 
 An anonymous access refusal or a redirect to a known sign-in page on the same site counts as answering.
 
-With the worker's Discord sender configured, two consecutive Down results send one notice to the Director. One fresh Healthy result confirms recovery. Stuck and missed checks send nothing. This covers public checks for products registered without a host or lane. Managed lanes use the status on Home.
+With the worker's Discord sender configured, two consecutive Down results send one notice to the Director. One fresh Healthy result confirms recovery. Public checks cover products registered without a host or lane. Managed checks use fresh host inventory for Live production lanes, including the private heartbeat for bots. Releases, paused lanes, maintenance and stale observations stay quiet. An unreadable production host sends one Cannot tell notice after two minutes of continuous failed reads. Managed notices identify the product, observation time and verified release when available. The link opens the product row on Home.
 
 ## Known limits
 

@@ -607,6 +607,139 @@ class TestHome(TransactionCase):
         post.assert_called_once()
         self.assertEqual(post.call_args.args, ("test-sender", "External site", Outcome.DOWN))
 
+    def test_live_production_notices_distinguish_down_unread_and_recovery(self) -> None:
+        product = self._product("managed-bot")
+        product.label = "Managed Bot"
+        host = self._external_host()
+        lanes = records(self.env, LaneRegistration).sudo()
+        lanes.create({"product_id": product.ids[0], "name": "production", "host_id": host.ids[0]})
+        prelaunch = self._product("prelaunch-site")
+        prelaunch.production_use = reports.PRELAUNCH
+        lanes.create({"product_id": prelaunch.id, "name": "production", "host_id": host.ids[0]})
+        testing = self._product("testing-site")
+        for name in ("testing", "preview-1"):
+            lanes.create({"product_id": testing.id, "name": name, "host_id": host.ids[0]})
+        registry = MagicMock(spec=Registry)
+        registry.cursor.side_effect = lambda: nullcontext(self.env.cr)
+        start = datetime.now(UTC).replace(microsecond=0)
+        key: tuple[str, str] = str(product.name), "production"
+        instance = InstanceAnswer(
+            container="managed-bot-web",
+            product=key[0],
+            lane=key[1],
+            state=InstanceState.STOPPED,
+            generation="accepted",
+            build="fixture:accepted",
+            receives_visitors_for=web_address_of(*key),
+            networks=(),
+        )
+        lane = LaneAnswer(
+            product=key[0],
+            lane=key[1],
+            condition=Condition.GOOD,
+            work=None,
+            a_move_is_at_work=False,
+            in_maintenance=False,
+            in_maintenance_since=None,
+            findings=[],
+            problems=[],
+            release_under_way=[],
+            left_unfinished=[],
+            parts={},
+        )
+        address = WebAddressJudged(
+            web_address=web_address_of(*key),
+            product=key[0],
+            lane=key[1],
+            sends_to_container=instance.container,
+            answers=False,
+            shows_back_soon_page=False,
+            error=None,
+            says="",
+            standing=Standing.WRONG,
+        )
+
+        def snapshot(at: datetime) -> Snapshot:
+            answer = RunningAnswer(
+                read_at=at,
+                instances=[instance],
+                background_services=[],
+                data_sets=[],
+                networks=[],
+                web_addresses=[address],
+                lanes=[lane],
+                requests=[],
+                cancels=[],
+            )
+            builds: dict[tuple[str, str], str] = {key: instance.build} if address.answers and instance.build else {}
+            return Snapshot(
+                answer.model_dump_json().encode(), {(*key, "accepted"): product.ids[0]}, {key: product.ids[0]}, builds, {}, {}
+            )
+
+        with (
+            patch.object(self.env.cr, "commit"),
+            patch.dict(os.environ, {"LAUNCHPLANE_NOTICE_ORIGIN": "https://control.example.invalid"}),
+            patch.object(home, "read_alert_webhook", return_value="fixture-sender"),
+            patch.object(home, "host_connection"),
+            patch.object(inventory, "read_inventory") as read,
+            patch.object(home, "post_notice", return_value=True) as post,
+        ):
+            at = start
+            for step, guard in enumerate(("maintenance", "release", "paused", "stale", "", "")):
+                at = start + timedelta(seconds=step * home.PUBLIC_CHECK_INTERVAL)
+                lane.in_maintenance = guard == "maintenance"
+                lane.a_move_is_at_work = guard == "release"
+                state = InstanceState.PAUSED if guard == "paused" else InstanceState.STOPPED
+                instance = instance.model_copy(update={"state": state})
+                read.return_value = snapshot(start - home.CHECK_FRESHNESS if guard == "stale" else at)
+                home.sweep_public_checks(registry, Event())
+                self.assertEqual(post.call_count, int(step == 5), guard)
+            self.assertEqual(read.call_count, 6)
+            self.assertEqual(read.call_args.args[1], {product.ids[0]})
+            self.assertEqual(post.call_args.args, ("fixture-sender", product.display_name, Outcome.DOWN))
+            self.assertIn(str(instance.build), post.call_args.kwargs["detail"])
+            self.assertIn((at - timedelta(seconds=home.PUBLIC_CHECK_INTERVAL)).isoformat(), post.call_args.kwargs["detail"])
+            self.assertEqual(post.call_args.kwargs["link"], f"https://control.example.invalid{home.HOME}?product={product.ids[0]}")
+
+            at += timedelta(seconds=home.PUBLIC_CHECK_INTERVAL)
+            for elapsed in range(
+                0, int(home.UNREAD_NOTICE_AFTER.total_seconds()) + 2 * home.PUBLIC_CHECK_INTERVAL, home.PUBLIC_CHECK_INTERVAL
+            ):
+                unread = home.ManagedCheck(Outcome.STUCK, home.HOST_UNREAD, at + timedelta(seconds=elapsed))
+                samples: dict[int, Result] = {product.ids[0]: unread}
+                home.record_production_checks(registry, home.production_targets(self.env), samples, Event())
+                self.assertEqual(post.call_count, 1 + int(timedelta(seconds=elapsed) >= home.UNREAD_NOTICE_AFTER))
+            self.assertEqual(post.call_args.args[-1], Outcome.STUCK)
+
+            at += home.UNREAD_NOTICE_AFTER + timedelta(seconds=2 * home.PUBLIC_CHECK_INTERVAL)
+            for _ in range(2):
+                read.return_value = snapshot(at)
+                home.sweep_public_checks(registry, Event())
+                at += timedelta(seconds=home.PUBLIC_CHECK_INTERVAL)
+                self.assertEqual(post.call_count, 2)
+            instance = instance.model_copy(update={"state": InstanceState.RUNNING})
+            address.answers, address.standing = True, Standing.GOOD
+            for _ in range(2):
+                read.return_value = snapshot(at)
+                home.sweep_public_checks(registry, Event())
+                at += timedelta(seconds=home.PUBLIC_CHECK_INTERVAL)
+                self.assertEqual(post.call_count, 3)
+            self.assertEqual(post.call_args.args[-1], Outcome.HEALTHY)
+
+    def test_failed_host_read_remains_unconfirmed(self) -> None:
+        product = self._product("unread-host-site")
+        host = self._external_host()
+        records(self.env, LaneRegistration).sudo().create(
+            {"product_id": product.ids[0], "name": "production", "host_id": host.ids[0]}
+        )
+        with (
+            patch.object(home, "host_connection"),
+            patch.object(inventory, "read_inventory", side_effect=InventoryUnavailable("unreachable")),
+        ):
+            result = home.read_managed_checks(self.env, host.ids[0], home.production_targets(self.env))[product.ids[0]]
+        self.assertEqual(result.outcome, Outcome.STUCK)
+        self.assertTrue(result.reason)
+
     def test_a_recovered_check_preserves_the_observation_gap(self) -> None:
         product = self._product("external")
         product.public_address = "https://example.com"

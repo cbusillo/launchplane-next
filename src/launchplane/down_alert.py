@@ -32,12 +32,15 @@ def confirm_outcome(confirmed: Outcome, sample: Outcome, failed_before: bool, *,
     return sample
 
 
-def post_notice(webhook: str, subject: str, outcome: Outcome, *, link: str) -> bool:
+def post_notice(webhook: str, subject: str, outcome: Outcome, *, link: str, detail: str = "") -> bool:
     try:
         url = urlsplit(webhook)
         if url.scheme != "https" or url.netloc not in {"discord.com", "discordapp.com"} or not url.path.startswith("/api/webhooks/"):
             return False
-        content = f"{subject} · {'Down' if outcome is Outcome.DOWN else 'Recovered'}"
+        label = {Outcome.DOWN: "Down", Outcome.HEALTHY: "Recovered", Outcome.STUCK: "Cannot tell"}[outcome]
+        content = f"{subject} · {label}"
+        if detail:
+            content += f"\n{detail}"
         if link:
             content += f"\n{link}"
         payload = dumps({"content": content, "allowed_mentions": {"parse": []}})
