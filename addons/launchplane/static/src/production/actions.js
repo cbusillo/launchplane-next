@@ -38,6 +38,8 @@ class ProductionActions extends Component {
             body,
             confirmLabel: title,
             cancelLabel: _t("Go back"),
+            cancel: () => undefined,
+
             confirm: () => this.submit(url, starting ? data : {}, pending),
         });
     }
