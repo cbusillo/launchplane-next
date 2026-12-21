@@ -1889,7 +1889,7 @@ class TestReleaseReviews(HttpCase):
             with (
                 patch.object(self_move.ProductionStorage, "for_product", return_value=connection),
                 patch.object(self.store, "release_permission", return_value=None) as permission,
-                patch.object(lanes, "release_route", side_effect=Reached),
+                patch.object(lanes, "release_verdict", side_effect=Reached),
             ):
                 with cast(TestCase, self).assertRaisesRegex(OutsideWriterWaiting, "beside production"):
                     lanes.accepted_move(target, accepted, Witness())
@@ -1917,6 +1917,20 @@ class TestReleaseReviews(HttpCase):
             ):
                 lanes.accepted_move(target, accepted, Witness())
 
+    def test_empty_first_production_needs_no_proxy_but_a_stopped_live_proxy_must_answer(self) -> None:
+        proxy = Mock()
+        proxy.is_running.return_value = False
+        proxy.gate.verdict.return_value.verdict = Verdict.ABANDONED
+        production = Lanes(Mock(), proxy)
+        reading = Mock()
+        reading.proxy.route_of.return_value = LaneRoute(None, None, proxy_runs=False)
+        witness = Witness(generation="release")
+        with patch.object(production, "read", return_value=reading):
+            self.assertEqual(BedLanes.release_verdict(production, "site", witness, first=True), Verdict.NONE)
+            proxy.start.assert_not_called()
+            self.assertEqual(BedLanes.release_verdict(production, "site", witness), Verdict.ABANDONED)
+        proxy.start.assert_called_once()
+
     def test_a_retry_after_the_gate_switched_to_the_moved_bot_waits_for_its_backup_without_running_the_move(self) -> None:
         target = LaneBuild(product=self.proof.product, lane="production", build=BUILD)
         proof = FirstProductionInvitation(self.proof.registration, self.proof.product, BUILD, self.proof.invited_at)
@@ -1926,18 +1940,25 @@ class TestReleaseReviews(HttpCase):
         connection = Mock(spec=self_move.ProductionStorage)
         connection.open.return_value = nullcontext(scratch)
         lanes = BedLanes(scratch, Mock(), self.store)
+        proxy = connection.proxy.return_value
+        proxy.is_running.return_value = False
+        proxy.gate.verdict.return_value.verdict = Verdict.COMMITTED
+        written = WrittenRoute("serving", datetime.now(UTC))
+        reading = Mock()
+        reading.proxy.route_of.return_value = LaneRoute(None, written, proxy_runs=False)
         waiting = RefreshWaiting("Waiting for the moved state's PBS backup.", "Launchplane")
         with (
             patch.object(self_move.ProductionStorage, "for_product", return_value=connection),
             patch.object(self.store, "accepted_release", return_value=accepted),
             patch.object(self.store, "check_writer_host"),
-            patch.object(lanes, "release_route", return_value=(Mock(), Verdict.COMMITTED)),
-            patch.object(self_move.Lanes, "read"),
+            patch.object(Lanes, "read", return_value=reading),
             patch.object(self_move, "await_moved_backup", side_effect=waiting) as awaited,
             patch.object(lanes, "accepted_move", side_effect=AssertionError("The release move ran again.")),
             cast(TestCase, self).assertRaisesRegex(RefreshWaiting, "PBS backup"),
         ):
             lanes.move(target, "a" * 32, 3, Witness(generation="a" * 32, outside_placed=True))
+        proxy.start.assert_called_once()
+        proxy.gate.verdict.assert_called_once_with(instance.web_address_of(target.product, target.lane), "a" * 32)
         awaited.assert_called_once()
 
     def test_a_first_bot_release_without_the_outside_writer_folder_waits_instead_of_starting_a_second_bot(self) -> None:
