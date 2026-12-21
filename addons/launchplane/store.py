@@ -81,7 +81,7 @@ from .backups import (
 from .description import product_description
 from .people import is_director
 from .provenance import resolve
-from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH
+from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, has_client_release
 from .reports import Product as ProductRecord
 from .requests import (
     PREVIEW,
@@ -221,60 +221,20 @@ def is_testing_held(env: api.Environment, product: int) -> bool:
     )
 
 
-def is_bot_release(release: MoveRequest) -> bool:
-    description = release["accepted_description"]
-    return bool(description and product_description(description).single_instance)
-
-
-def check_bot_retirement_source(product: ProductRecord, release: MoveRequest) -> None:
-    answer: dict[str, object] = release["answer"] or {}
-    if (
-        not RequestStore.description(product).single_instance
-        or release.work != Work.MOVE
-        or release["host_id"] != release["lane_id"]["host_id"]
-        or answer.get("build") != release.build
-        or (release.stands, answer.get("outcome"))
-        not in ((Stands.DONE, Outcome.SWITCHED), (Stands.FAILED, Outcome.PUBLIC_CHECK_FAILED))
-    ):
-        raise Refused("Confirm the switched production bot release before retiring it.")
-
-
-def retirement_source(product: ProductRecord, number: int, actor: int, current: MoveRequest | None = None) -> MoveRequest:
+def check_retirement(product: ProductRecord, current: MoveRequest | None = None) -> None:
     env = product.env
-    if not actor or not is_director(env(user=actor, su=False)):
-        raise Refused("Retirement needs the signed-in Director.")
     lock_testing_admission(env, product)
     lock_lane(env, str(product.name), "production")
-    if product.name == CONTROL_PRODUCT:
-        raise Refused("The control lane cannot be retired.")
+    if product.name == CONTROL_PRODUCT or product.production_use != PRELAUNCH or has_client_release(product):
+        raise Refused("Only a Prelaunch production lane can be retired.")
     requests = records(env, MoveRequest)
-    production = fields.Domain([("product_id", "=", product.id), ("lane", "=", "production")])
+    production = lane_request_domain(product.ids[0], "production")
     pending = requests.search(production & fields.Domain("stands", "in", [Stands.WAITING, Stands.WORKING]))
     if pending != (current or requests.browse()) or is_testing_held(env, product.ids[0]):
         raise Refused("Finish production work and clear any staff testing hold before retirement.")
-    committed = requests.search(production & fields.Domain("release_verdict", "=", Verdict.COMMITTED), order="id desc")
-    if not committed or committed[0].id != number or number < RequestStore.last_retirement(env, product.ids[0]):
-        raise Refused("Confirm the current production release.")
-    release = committed[0]
-    bot = is_bot_release(release)
-    if bot:
-        check_bot_retirement_source(product, release)
-    elif product.production_use != PRELAUNCH or any(
-        (row["rollback_to_id"] or row)["release_review_id"].production_use != PRELAUNCH for row in committed
-    ):
-        raise Refused("Only a never-live product with uninterrupted Prelaunch history can be retired.")
-    lane = release["lane_id"]
-    if (
-        release.product != product.name
-        or lane["product_id"] != product
-        or lane.name != "production"
-        or not lane["host_id"]
-        or lane.hold_since
-    ):
+    lane = records(env, LaneRegistration).search([("product_id", "=", product.id), ("name", "=", "production")])
+    if lane.hold_since:
         raise Refused("Confirm the attached production lane is free of holds.")
-    if not bot:
-        RequestStore.checked_data(release)
-    return release
 
 
 def replace_waiting(active: MoveRequest, work: Work, *, agent: bool) -> MoveRequest:
@@ -357,6 +317,11 @@ def automatic_request(row: MoveRequest) -> bool:
 
 
 def lock_admission(env: api.Environment, product: ProductRecord, asked: Asked, *, protect_testing: bool) -> None:
+    if asked.lane == "production" and asked.work == Work.RETIRE:
+        if asked.delete_data_set is not None:
+            raise Refused("Production retirement always keeps the data.")
+        check_retirement(product)
+        return
     if protect_testing:
         lock_testing_admission(env, product)
     if PREVIEW.fullmatch(asked.lane):
@@ -770,8 +735,7 @@ class RequestStore:
                 raise Refused("Production already uses these private settings.")
             registration = product.ids[0]
             if (
-                self.has_completed_production(env, registration, after=number)
-                or self.last_retirement(env, registration) > number
+                self.production_changed_since(env, registration, number)
                 or not self.matches_host(source["host_id"].id)
                 or source["lane_id"]["host_id"] != source["host_id"]
             ):
@@ -1930,65 +1894,21 @@ class RequestStore:
         return row
 
     @staticmethod
-    def last_retirement(env: api.Environment, registration: int) -> int:
-        last = records(env, MoveRequest).search(
-            [("product_id", "=", registration), ("retire_release_id", "!=", False), ("stands", "=", Stands.DONE)],
-            order="id desc",
-            limit=1,
-        )
-        return next(iter(last.ids), 0)
-
-    @staticmethod
-    def retired_on(env: api.Environment, registration: int, host: int) -> bool:
-        number = RequestStore.last_retirement(env, registration)
-        if not number:
-            return False
-        retirement = records(env, MoveRequest).browse(number)
-        return (
-            retirement["host_id"].id == host
-            and retirement["product_id"].production_use == PRELAUNCH
-            and not RequestStore.has_completed_production(env, registration, after=number)
-        )
-
-    @staticmethod
-    def has_completed_production(env: api.Environment, registration: int, *, after: int | None = None) -> bool:
+    def production_changed_since(env: api.Environment, registration: int, number: int) -> bool:
         return bool(
             records(env, MoveRequest).search_count(
                 [
                     ("product_id", "=", registration),
                     ("lane", "=", "production"),
                     ("stands", "=", Stands.DONE),
+                    ("id", ">", number),
+                    "|",
+                    ("work", "=", Work.RETIRE),
                     ("release_verdict", "=", Verdict.COMMITTED),
-                    ("id", ">", RequestStore.last_retirement(env, registration) if after is None else after),
                 ],
                 limit=1,
             )
         )
-
-    def ended_first_releases(self, registration: int) -> frozenset[str]:
-        with self.transaction() as env:
-            failed = records(env, MoveRequest).search(
-                [
-                    ("product_id", "=", registration),
-                    ("lane", "=", "production"),
-                    ("release_review_id.production_use", "=", PRELAUNCH),
-                    ("release_review_id.baseline_id", "=", False),
-                    ("stands", "in", [Stands.FAILED.value, Stands.CANCELLED.value]),
-                ]
-            )
-            return self.retired_generations(env, registration) | frozenset(str(row.generation) for row in failed)
-
-    @staticmethod
-    def retired_generations(env: api.Environment, registration: int) -> frozenset[str]:
-        retired = records(env, MoveRequest).search(
-            [("product_id", "=", registration), ("retire_release_id", "!=", False), ("stands", "=", Stands.DONE)]
-        )
-        generations: set[str] = set()
-        for row in retired:
-            answer: dict[str, object] = row["saved_answer"] or {}
-            if isinstance(generation := answer.get("set_aside_generation"), str):
-                generations.add(generation)
-        return frozenset(generations)
 
     def cancel(self, request: int, by: int) -> Request | None:
         with self.transaction() as env:

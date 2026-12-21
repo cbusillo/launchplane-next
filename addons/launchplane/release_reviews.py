@@ -141,7 +141,7 @@ def observe(
             lane = production.lane(name, "production")
             host.read_secrets()
             source.read_secrets()
-        if first_production and lane.is_unopened(set_aside=store.ended_first_releases(registration)):
+        if first_production and lane.is_unopened():
             check_prelaunch_testing(lanes, description.odoo, serving)
             proof = FirstProductionInvitation(registration, name, build, datetime.now(UTC))
             return ReleaseReading(store, proof, str(active.generation), "", "", hosts)
@@ -211,10 +211,8 @@ def prepare_review(env: api.Environment, product: Product, build: str, changes: 
 
 def check_original(row: MoveRequest, generation: str, build: str, actor: str) -> None:
     registration = row["product_id"].ids[0]
-    if (
-        (row.generation, row.build) != (generation, build)
-        or RequestStore.has_completed_production(row.env, registration, after=row.ids[0])
-        or RequestStore.last_retirement(row.env, registration) > row.ids[0]
+    if (row.generation, row.build) != (generation, build) or RequestStore.production_changed_since(
+        row.env, registration, row.ids[0]
     ):
         raise ReviewNotReady("Production changed. Check the current release and retry.", actor)
 
@@ -222,7 +220,7 @@ def check_original(row: MoveRequest, generation: str, build: str, actor: str) ->
 def review_baseline(env: api.Environment, product: Product, reading: ReleaseReading, hotfix: bool) -> MoveRequest:
     model = records(env, MoveRequest)
     if isinstance(reading.proof, FirstProductionInvitation):
-        if hotfix or product["production_use"] != PRELAUNCH or reading.store.has_completed_production(env, product.ids[0]):
+        if hotfix or product["production_use"] != PRELAUNCH:
             raise ReviewNotReady("Production already has a release. Confirm the serving build.", "Production operator")
         return model.browse()
     baseline = completed(model, product, "production", reading.original)
@@ -337,15 +335,7 @@ def reusable_decision(review: ReleaseReview, latest_review: ReleaseReview, basel
         return (
             review.ids == latest_review.ids and reviewed_baseline.ids == baseline.ids and str(review.baseline) == str(baseline.build)
         )
-    if review.production_use == LIVE:
-        return move.stands in (Stands.WAITING, Stands.WORKING)
-    if (
-        move
-        and review.production_use == PRELAUNCH
-        and move.ids[0] < RequestStore.last_retirement(review.env, review["product_id"].id)
-    ):
-        return False
-    return move.stands in (Stands.WAITING, Stands.WORKING, Stands.DONE)
+    return move.stands in (Stands.WAITING, Stands.WORKING)
 
 
 def has_current_client(intent: MoveRequest) -> bool:

@@ -345,7 +345,6 @@ class Move:
     backup_registration: int | None = None
     backup_capture: str | None = None
     first_production: bool = False
-    first_remainders: frozenset[str] = frozenset()
     first_live_release: bool = False
     original: Product | None = None
     rollback_verified: bool = False
@@ -803,7 +802,7 @@ def decide_move(move: Move, cancel: Cancel | None = None) -> Step[MoveResult] | 
         return put_lane_back(move)
     if move.gate.verdict is Verdict.COMMITTED:
         return TooLate(too_late_to_cancel(move.lane.web_address)) if asked else finish_committed(move)
-    if move.first_production and not move.lane.is_unopened(move.generation, set_aside=move.first_remainders):
+    if move.first_production and not move.lane.is_unopened(move.generation):
         return Stop("Production gained a route or data outside this first release.")
     if asked:
         return Abandon(move.lane.web_address, move.generation) if move.lane.route.proxy_runs else StartProxy()

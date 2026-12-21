@@ -30,6 +30,7 @@ from .hosts import Host, HostRecord, attached_hosts, default_host_record, host_c
 from .operations import OperationsUnavailable, call_operation, is_reader
 from .people import can_read_host, visible_products
 from .provenance import resolve
+from .reports import PRELAUNCH, Product
 from .requests import MoveRequest, records
 from .status import Owners, lane_owners, part_generations, part_owner
 from .store import RequestStore
@@ -474,10 +475,7 @@ def offline_rehearsals(status: Status, owners: dict[tuple[str, str], int | None]
         if any(finding.kind != Kind.NO_VISITORS for finding in check.findings):
             continue
         owner = owners.get((lane.product, lane.lane))
-        if owner and all(
-            (data.set_aside or data.release_copy) and data.writers_stopped and not data.other_generations and not data.storage_error
-            for data in lane.data_sets
-        ):
+        if owner and lane.is_unopened() and all(data.writers_stopped for data in lane.data_sets):
             candidates[owner] = lane
     return candidates
 
@@ -488,12 +486,9 @@ def site_inventory(status: Status, owners: dict[tuple[str, str], int | None], st
     if not candidates or not store.host_id:
         return answer
     with store.transaction() as env:
-        reader = env(su=True)
-        for number, lane in candidates.items():
-            if not store.retired_on(reader, number, store.host_id):
-                continue
-            if not lane.is_unopened(set_aside=store.retired_generations(reader, number)):
-                continue
+        products = records(env(su=True), Product).search([("id", "in", list(candidates)), ("production_use", "=", PRELAUNCH)])
+        for number in products.ids:
+            lane = candidates[number]
             answer.lanes = [row for row in answer.lanes if (row.product, row.lane) != (lane.product, lane.lane)]
             answer.web_addresses = [row for row in answer.web_addresses if row.web_address != lane.web_address]
     return answer

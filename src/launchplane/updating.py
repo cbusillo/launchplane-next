@@ -290,7 +290,7 @@ def finish_step(move: Move, cancel: steps.Cancel | None) -> Decided:
     route = move.lane.route
     protected = move.target.lane == "production" and move.backup_registration is not None
     if move.first_production and route.file is None:
-        if move.lane.is_unopened(set_aside=move.first_remainders | {move.generation}):
+        if move.lane.is_unopened():
             return Done(
                 move.answer(outcome=Outcome.PUBLIC_CHECK_FAILED, error="The first release did not pass. Production is closed.")
             )

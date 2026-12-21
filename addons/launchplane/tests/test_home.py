@@ -346,8 +346,8 @@ class TestHome(TransactionCase):
                 remaining = replace(empty, body=answer.model_copy(update={"data_sets": [stored]}).model_dump_json().encode())
                 with patch.object(inventory, "read_snapshot", return_value=remaining):
                     self.assertTrue(warning())
-                move.write({"release_verdict": "committed"})
-                self.assertTrue(warning())
+                move.write({"release_verdict": "committed", "stands": "done"})
+                self.assertFalse(warning())
 
     def test_verified_testing_copy_does_not_prove_the_host_backup(self) -> None:
         product = self._product("unbound-backup")
