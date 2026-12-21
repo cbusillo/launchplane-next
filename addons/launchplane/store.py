@@ -812,12 +812,9 @@ class RequestStore:
     @staticmethod
     def client_rejected_hotfix(row: MoveRequest) -> bool:
         hotfix: ReleaseReview = row["rollback_of_id"]["release_review_id"]
-        return bool(
-            hotfix.temporary_hotfix
-            and hotfix.decision == "reject"
-            and hotfix["decided_by_id"] == row["asked_by_id"]
-            and hotfix["client_id"] == row["product_id"]["client_id"]
-        )
+        if not hotfix.temporary_hotfix or hotfix.decision != "reject":
+            return False
+        return (hotfix["decided_by_id"], hotfix["client_id"]) == (row["asked_by_id"], row["release_client_id"])
 
     @classmethod
     def resolve_release(cls, row: MoveRequest) -> AcceptedRelease | None:
@@ -830,18 +827,17 @@ class RequestStore:
         original: MoveRequest = row["rollback_of_id"]
         if bool(original) != bool(row["rollback_to_id"]):
             raise Refused("A rollback needs both verified production releases.")
-        if original and not row["asked_by_id"]:
-            raise Refused("The rollback needs a recorded start from the Director.")
         authority: MoveRequest = row["rollback_to_id"] or row
         review = cls.review_binding(authority)
         if not product or (backup and backup["product_id"] != product):
             raise Refused("The accepted backup belongs to a different product.")
         if original and (
-            authority != cls.rollback_target(original)
+            not row["asked_by_id"]
             or original["product_id"] != product
+            or authority["product_id"] != product
             or authority.build != row.build
             or row["release_review_id"]
-            or row["release_client_id"] != product["client_id"]
+            or row["release_client_id"] != review["client_id"]
         ):
             raise Refused("The rollback does not match its earlier Client-accepted release.")
         invited = row.invited_at
@@ -932,8 +928,11 @@ class RequestStore:
         if not product:
             return "Production needs a recorded Client decision."
         review_lock(product)
+        original = row["rollback_of_id"]
         try:
             release = self.resolve_release(row)
+            if original and row["rollback_to_id"] != self.rollback_target(original):
+                return NO_EARLIER_ACCEPTANCE
         except Refused as error:
             return str(error)
         if release is None:
@@ -941,7 +940,6 @@ class RequestStore:
         if release.settings_change:
             return self.check_bot_settings_request(row, product)
         review = records(env, ReleaseReview).browse(release.review_id)
-        original = row["rollback_of_id"]
         if original:
             if not self.client_rejected_hotfix(row) and not is_director(env(user=row["asked_by_id"].ids[0], su=False)):
                 return "The rollback needs a recorded start from the Director or the Client's hotfix rejection."

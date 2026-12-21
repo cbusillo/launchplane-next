@@ -258,7 +258,7 @@ def retry_hotfix_rollback(
     review = review_for(original.env(user=actor, su=False), original["release_review_id"].id)
     if (
         rejection is None
-        or check_client_decision(review, accepting=False) != original
+        or check_client_decision(review) != original
         or not existing_decision(review, actor, "reject", rejection)
         or row["rollback_to_id"] != target
     ):
@@ -293,7 +293,7 @@ def save_hotfix_rejection(store: RequestStore, original: MoveRequest, actor: int
     from .hotfix import check_client_decision
 
     hotfix = review_for(original.env(user=actor, su=False), original["release_review_id"].id)
-    if hotfix.decision or check_client_decision(hotfix, accepting=False) != original:
+    if hotfix.decision or check_client_decision(hotfix) != original:
         raise Refused("This temporary hotfix has already been reviewed or replaced.")
     store.gate.refuse(reason)
     hotfix._save_decision(actor, "reject", reason)  # pyright: ignore[reportPrivateUsage]
