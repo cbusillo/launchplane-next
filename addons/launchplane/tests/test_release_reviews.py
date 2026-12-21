@@ -2709,6 +2709,89 @@ class TestReleaseReviews(HttpCase):
         ):
             self.assertEqual(lanes.backup_for_refresh(request, NOBODY), fresh)
 
+    def test_a_stopped_testing_proxy_starts_before_selecting_preview_data(self) -> None:
+        proxy = Mock()
+        proxy.is_running.return_value = False
+        lanes = BedLanes(Mock(), proxy, self.store)
+        route = LaneRoute(None, None, proxy_runs=False)
+        lane = LaneReading(self.proof.product, "testing", route)
+        with patch("odoo.addons.launchplane.hosts.lane_host", return_value=None), patch.object(lanes, "read") as read:
+            read.return_value.lane.return_value = lane
+            proxy.start.side_effect = lambda: setattr(
+                read.return_value.lane, "return_value", replace(lane, route=LaneRoute(None, None))
+            )
+            self.assertIsNone(lanes.preview_source(self.proof.product))
+        proxy.start.assert_called_once()
+
+    def test_a_cancelled_preview_does_not_wait_for_a_deleted_products_maintenance_route(self) -> None:
+        target = LaneBuild(product=self.proof.product, lane="preview-42", build=BUILD)
+        witness = Witness(generation="orphan", cancel_asked=lambda: True)
+        route = LaneRoute(
+            LoadedRoute(instance.BACK_SOON, RouteStatus.ENABLED),
+            WrittenRoute(instance.BACK_SOON, datetime.now(UTC), "maintenance", witness.generation),
+        )
+        lane = LaneReading(target.product, target.lane, route)
+        host = Mock(storage=None)
+        lanes = BedLanes(host, Mock(), self.store)
+        gate = Mock()
+        gate.abandon.return_value.verdict = Verdict.ABANDONED
+        with (
+            patch.object(lanes, "gate", return_value=gate),
+            patch.object(lanes, "judging", return_value=(lambda: lane, Mock(return_value=Mock(lane=lane)))),
+            patch.object(lanes, "take") as take,
+            cast(TestCase, self).assertRaises(CouldNotPutBack),
+        ):
+            lanes.move(target, witness.generation, 1, witness)
+        take.assert_not_called()
+
+    def test_a_transient_host_wait_during_orphan_cleanup_does_not_discard_data(self) -> None:
+        target = LaneBuild(product=self.proof.product, lane="preview-42", build=BUILD)
+        host, proxy = Mock(), Mock()
+        lanes = BedLanes(host, proxy, self.store)
+        proxy.gate.abandon.return_value.verdict = Verdict.ABANDONED
+        witness = Witness(generation="orphan", cancel_asked=lambda: True)
+        with (
+            patch.object(lanes, "read", side_effect=act.Waiting("Proxy restarting")),
+            cast(TestCase, self).assertRaises(act.Waiting),
+        ):
+            lanes.move(target, witness.generation, 1, witness)
+        host.discard_restores.assert_not_called()
+
+    def test_an_unreadable_preview_route_fails_without_attempting_a_restore(self) -> None:
+        target = LaneBuild(product=self.proof.product, lane="preview-42", build=BUILD)
+        reading = Mock()
+        reading.lane.return_value.route = LaneRoute(None, instance.Unread(asked="route", why="missing target"))
+        lanes = BedLanes(Mock(), Mock(), self.store)
+        with (
+            patch.object(lanes, "read", return_value=reading),
+            patch.object(lanes, "new_preview") as restore,
+            cast(TestCase, self).assertRaises(Stopped) as stopped,
+        ):
+            lanes.move(target, "generation", 1, NOBODY)
+        self.assertNotIsInstance(stopped.exception, act.Waiting)
+        restore.assert_not_called()
+
+    def test_an_unverifiable_preview_candidate_ends_without_switching(self) -> None:
+        target = LaneBuild(product=self.proof.product, lane="preview-42", build=BUILD)
+        request = self.store.admit(Asked(product=target.product, lane=target.lane, build=BUILD, work=Work.MOVE), self.env.uid, "bad")
+        part = self.production_source.model_copy(update={"generation": request.generation, "lane": target.lane, "build": BASELINE})
+        reading = instance.Reading(datetime.now(UTC), instance.ProxySeen(True, True), instance.OnHost([part], [], []))
+        with cast(TestCase, self).assertRaises(Stopped) as stopped:
+            self.store.prove_preview(request.generation, reading, target)
+        self.assertNotIsInstance(stopped.exception, act.Waiting)
+
+    def test_a_preview_with_a_missing_testing_copy_does_not_wait_for_the_old_route(self) -> None:
+        lanes = BedLanes(Mock(), Mock(), self.store)
+        route = LaneRoute(LoadedRoute("gone", RouteStatus.ENABLED), WrittenRoute("gone", datetime.now(UTC)))
+        with (
+            patch("odoo.addons.launchplane.hosts.lane_host", return_value=None),
+            patch.object(lanes, "read") as reading,
+            cast(TestCase, self).assertRaises(Stopped) as stopped,
+        ):
+            reading.return_value.lane.return_value = LaneReading(self.proof.product, "testing", route)
+            lanes.preview_source(self.proof.product)
+        self.assertNotIsInstance(stopped.exception, act.Waiting)
+
     def test_preview_holds_testing_only_while_copying_its_files(self) -> None:
         host = Mock()
         lanes = BedLanes(host, Mock(), self.store)
@@ -2745,7 +2828,7 @@ class TestReleaseReviews(HttpCase):
         with (
             patch.object(self.store, "turn", turn),
             patch.object(lanes, "operation_product", return_value=Mock(settings_revision="revision")),
-            patch.object(lanes, "testing_source", return_value=source) as read_source,
+            patch.object(lanes, "preview_source", return_value=source) as read_source,
             patch.object(lanes, "check_deployment_room"),
             patch.object(lanes, "take", side_effect=taking),
             patch.object(self_move, "settle", exercise),
@@ -2772,9 +2855,10 @@ class TestReleaseReviews(HttpCase):
         witness = replace(NOBODY, cancel_asked=lambda: True, tell=told)
         cancelled = Cancelled(PutBack(data_sets_kept=["private-restore", "previous"]))
         gate = Mock(verdict=Mock(return_value=Mock(verdict=Verdict.ABANDONED)))
+        gate.abandon.return_value.verdict = Verdict.ABANDONED
 
         with (
-            patch.object(lanes, "cancel_unregistered_preview", return_value=None),
+            patch.object(lanes, "operation_product", return_value=ProductDescription()),
             patch.object(self.store, "check_writer_host"),
             patch.object(lanes, "gate", return_value=gate),
             patch.object(Lanes, "move", side_effect=cancelled),
@@ -2807,6 +2891,22 @@ class TestReleaseReviews(HttpCase):
             lanes.clean_up(*preview, 1, logins=True)
             host.discard_restores.assert_called_once_with(*preview, on_result=ANY)
 
+    def test_a_registered_preview_waiting_for_put_back_keeps_its_restore(self) -> None:
+        host, proxy = Mock(), Mock()
+        lanes = BedLanes(host, proxy, self.store)
+        target = LaneBuild(product=self.proof.product, lane="preview-42", build=BUILD)
+        witness = replace(NOBODY, cancel_asked=lambda: True)
+        proxy.gate.abandon.return_value.verdict = Verdict.ABANDONED
+        with (
+            patch.object(lanes, "operation_product", return_value=ProductDescription()),
+            patch.object(self.store, "check_writer_host") as check,
+            patch.object(Lanes, "move", side_effect=act.Waiting("Route reload pending")),
+            cast(TestCase, self).assertRaises(act.Waiting),
+        ):
+            lanes.move(target, "generation", 1, witness)
+        check.assert_called_once_with(target.product)
+        host.discard_restores.assert_not_called()
+
     def test_failed_preview_cancellation_still_discards_its_unused_restore(self) -> None:
         host = Mock()
         host.discard_restores.return_value = {"private-restore"}
@@ -2814,9 +2914,10 @@ class TestReleaseReviews(HttpCase):
         target = LaneBuild(product=self.proof.product, lane="preview-42", build=BUILD)
         witness = replace(NOBODY, cancel_asked=lambda: True)
         gate = Mock(verdict=Mock(return_value=Mock(verdict=Verdict.ABANDONED)))
+        gate.abandon.return_value.verdict = Verdict.ABANDONED
 
         with (
-            patch.object(lanes, "cancel_unregistered_preview", return_value=None),
+            patch.object(lanes, "operation_product", return_value=ProductDescription()),
             patch.object(self.store, "check_writer_host"),
             patch.object(lanes, "gate", return_value=gate),
             patch.object(Lanes, "move", side_effect=CouldNotPutBack("Another part is still present.")),

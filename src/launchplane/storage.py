@@ -256,12 +256,14 @@ class Storage:
         self.overlay("save-preview", facts.data_set, "record", f"{facts.product}/testing", snapshot_record(snapshot))
 
     def testing_preview(self, product: str, registration: int, data_set: str) -> Snapshot | None:
-        entry = read_snapshot(self.overlay("preview-source", data_set, "record"))
-        return (
-            entry
-            if entry and (entry.facts.product, entry.facts.registration, entry.facts.data_set) == (product, registration, data_set)
-            else None
-        )
+        raw = self.overlay("preview-source", data_set, "record")
+        try:
+            entry = read_snapshot(raw)
+        except ContainerHostError as error:
+            raise ContainerHostRefused("Refresh testing to replace its unreadable preview receipt.") from error
+        if entry and (entry.facts.product, entry.facts.registration, entry.facts.data_set) == (product, registration, data_set):
+            return entry
+        return None
 
     def keep(self, found: DataSet) -> None:
         self.overlay("keep", found.data_set, "record", f"{found.product}/{found.lane}")
