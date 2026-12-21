@@ -130,6 +130,7 @@ class TestPreviewIdle(TransactionCase):
     def test_only_the_current_unheld_idle_route_can_clear_after_its_instance_disappears(self) -> None:
         pause = self._request_pause()
         pause.stands = Stands.DONE
+        pause.flush_recordset(["stands"])
         route = LaneRoute(
             LoadedRoute(BACK_SOON, RouteStatus.ENABLED), WrittenRoute(BACK_SOON, datetime.now(UTC), "idle", str(pause.generation))
         )
@@ -163,6 +164,7 @@ class TestPreviewIdle(TransactionCase):
             lanes.preview_lane(target, witness.generation, witness)
         proxy.edit.assert_not_called()
         pause.stands = Stands.DONE
+        pause.flush_recordset(["stands"])
         with patch.object(lanes, "new_preview", return_value=Mock()) as rebuild:
             lanes.move(target, witness.generation, witness.attempt, witness)
         rebuild.assert_called_once()

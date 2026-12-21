@@ -2632,6 +2632,19 @@ class TestReleaseReviews(HttpCase):
             lanes.move(target, witness.generation, 1, witness)
         take.assert_not_called()
 
+    def test_a_transient_host_wait_during_orphan_cleanup_does_not_discard_data(self) -> None:
+        target = LaneBuild(product=self.proof.product, lane="preview-42", build=BUILD)
+        host, proxy = Mock(), Mock()
+        lanes = BedLanes(host, proxy, self.store)
+        proxy.gate.abandon.return_value.verdict = Verdict.ABANDONED
+        witness = Witness(generation="orphan", cancel_asked=lambda: True)
+        with (
+            patch.object(lanes, "read", side_effect=act.Waiting("Proxy restarting")),
+            cast(TestCase, self).assertRaises(act.Waiting),
+        ):
+            lanes.move(target, witness.generation, 1, witness)
+        host.discard_restores.assert_not_called()
+
     def test_an_unreadable_preview_route_fails_without_attempting_a_restore(self) -> None:
         target = LaneBuild(product=self.proof.product, lane="preview-42", build=BUILD)
         reading = Mock()

@@ -57,7 +57,7 @@ from launchplane.instance import (
 )
 from launchplane.judge import Judgement, Work, serving_data_set
 from launchplane.plan import Step, StepBack, decide_retire, own_part_step, put_back_or_what_is_left
-from launchplane.product import Product, ProductError
+from launchplane.product import MissingProductRegistration, Product, ProductError
 from launchplane.proxy import TraefikProxy
 from launchplane.record import Asked, Interrupted, Refused, Request
 from launchplane.refreshing import Decision
@@ -814,8 +814,10 @@ class BedLanes(Lanes):
             if witness.cancel_asked() and self.gate(witness).abandon(address, generation).verdict is Verdict.ABANDONED:
                 try:
                     self.operation_product(target.product, generation)
-                except ProductError:
+                except MissingProductRegistration:
                     return self.put_back_preview(target, generation, attempt, witness)
+                except ProductError as error:
+                    raise CouldNotPutBack(str(error)) from error
             self.store.check_writer_host(target.product)
             if not witness.cancel_asked():
                 lane = self.preview_lane(target, generation, witness)
@@ -864,6 +866,7 @@ class BedLanes(Lanes):
         if isinstance(route.file, Unread):
             raise Stopped(str(route.file))
         if route.in_maintenance and not lane.instances and not witness.cancel_asked():
+            self.gate(witness)
             action = EditRoute(lane.web_address, None, route.installed, BACK_SOON)
             if not isinstance(taken_and_told(action, self.take, witness, back=False), EditRoute):
                 raise Stopped("The preview route changed. Retry the move.")
@@ -1198,10 +1201,7 @@ class BedLanes(Lanes):
             move = self.release(judged, done, target, product, generation, attempt, witness)
             return own_part_step(move, repairs=True) or put_back_or_what_is_left(judged, generation)
 
-        try:
-            return settle(*self.judging(target.product, target.lane, product, Work.MOVE), next_step, self.take, witness)
-        except Stopped as error:
-            raise CouldNotPutBack(str(error)) from error
+        return settle(*self.judging(target.product, target.lane, product, Work.MOVE), next_step, self.take, witness)
 
     @override
     def abandon(self, product: str, lane: str, generation: str) -> str | None:
