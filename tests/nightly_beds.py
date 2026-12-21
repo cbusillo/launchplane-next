@@ -257,8 +257,33 @@ def historical_durations(path: Path | None) -> dict[str, float]:
     return readings
 
 
+def estimated_duration(group: Group, durations: dict[str, float]) -> float:
+    return sum(durations.get(case, 30.0) for case in group.cases)
+
+
 def longest_first(groups: Iterable[Group], durations: dict[str, float]) -> list[Group]:
-    return sorted(groups, key=lambda group: -sum(durations.get(case, 30.0) for case in group.cases))
+    return sorted(groups, key=lambda group: -estimated_duration(group, durations))
+
+
+def qualification_groups(groups: list[Group], durations: dict[str, float]) -> list[Group]:
+    isolated: list[Group] = []
+    assignment: dict[str, int] = {}
+    loads = [0.0, 0.0]
+    for group in longest_first(groups, durations):
+        if "::" in group.name:
+            isolated.append(group)
+            continue
+        slot = loads.index(min(loads))
+        assignment[group.name] = slot
+        loads[slot] += estimated_duration(group, durations)
+
+    batches: list[list[str]] = [[] for _ in loads]
+    for group in groups:
+        if group.name in assignment:
+            batches[assignment[group.name]].extend(group.cases)
+
+    ordinary = (Group(f"ordinary batch {number}", cases) for number, cases in enumerate(batches, start=1) if cases)
+    return longest_first([*ordinary, *isolated], durations)
 
 
 def save_durations(output: Path) -> None:
@@ -323,9 +348,11 @@ def main() -> int:
         names = args.group or list(planned)
         if len(set(names)) != len(names) or set(names) - planned.keys() or not names:
             parser.error("Choose distinct groups named by the full bed collection.")
-        groups = [Group(name, planned[name]) for name in (reversed(names) if args.reverse else names)]
+        groups = [Group(name, planned[name]) for name in names]
         if args.qualify:
-            groups = longest_first(groups, historical_durations(args.durations))
+            groups = qualification_groups(groups, historical_durations(args.durations))
+        elif args.reverse:
+            groups.reverse()
         if not run_groups(args.host, args.identity, args.output, groups, full=bool(args.qualify)):
             return 1
         if args.qualify:

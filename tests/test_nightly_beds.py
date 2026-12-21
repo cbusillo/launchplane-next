@@ -1,5 +1,6 @@
 import json
 import sys
+from collections import Counter
 from collections.abc import Generator
 from contextlib import contextmanager
 from io import StringIO
@@ -14,7 +15,16 @@ from tests import backup_fixture, bed_host, nightly_beds
 from tests.backup_fixture import Bed
 from tests.bed_booking import run_while_booked
 from tests.bed_host import Guest
-from tests.nightly_beds import Allocation, Booking, Group, historical_durations, longest_first, read_group_plan, run_queue
+from tests.nightly_beds import (
+    Allocation,
+    Booking,
+    Group,
+    historical_durations,
+    longest_first,
+    qualification_groups,
+    read_group_plan,
+    run_queue,
+)
 from tests.nightly_results import FullCollection, group_plan_file
 
 
@@ -193,3 +203,34 @@ def test_waiting_for_headroom_does_not_consume_a_group_or_an_allocation(monkeypa
     assert lease.allocate() == reply
     assert [call.args for call in requests.call_args_list] == [("allocate",), ("allocate",)]
     pause.assert_called_once()
+
+
+def test_qualifying_batches_balance_whole_modules_and_preserve_collection_order() -> None:
+    light = Group("tests/test_light.py", ["light-first", "light-second"])
+    heavy = Group("tests/test_heavy.py", ["heavy"])
+    medium = Group("tests/test_medium.py", ["medium"])
+    disruptive = Group("tests/test_light.py::test_disruptive", ["disruptive"])
+    groups = qualification_groups(
+        [light, heavy, disruptive, medium],
+        {"light-first": 1, "light-second": 1, "heavy": 8, "medium": 6, "disruptive": 4},
+    )
+    assert [group.cases for group in groups] == [
+        ["heavy"],
+        ["light-first", "light-second", "medium"],
+        disruptive.cases,
+    ]
+
+
+@pytest.mark.parametrize("recorded", [None, "9.0s call ordinary\n"])
+def test_qualification_keeps_new_cases_with_missing_timings(tmp_path: Path, recorded: str | None) -> None:
+    ordinary = Group("tests/test_ordinary.py", ["ordinary", "new-ordinary"])
+    other = Group("tests/test_other.py", ["other"])
+    isolated = Group("tests/test_ordinary.py::test_new_disruptive", ["new-disruptive"])
+    timings = tmp_path / "timings.txt"
+    if recorded is not None:
+        timings.write_text(recorded)
+
+    collected = [ordinary, other, isolated]
+    groups = qualification_groups(collected, historical_durations(timings))
+    assert Counter(case for group in groups for case in group.cases) == Counter(case for group in collected for case in group.cases)
+    assert isolated in groups
