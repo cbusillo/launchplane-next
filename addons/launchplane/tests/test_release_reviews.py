@@ -1007,6 +1007,8 @@ class TestReleaseReviews(HttpCase):
         row = records(self.env, MoveRequest).search([("rollback_of_id", "=", fixture.original.id)])
         self.assertEqual(row["rollback_to_id"], fixture.target)
         self.assertIsNotNone(self.store.accepted_release(str(row.generation)))
+        row.record_end(Stands.FAILED, {"release_verdict": Verdict.COMMITTED})
+        self.assertEqual(self.store.checked_acceptance(row), fixture.target)
 
     def test_a_failed_serving_release_allows_a_fix_and_is_never_the_hotfix_fallback(self) -> None:
         fixture = self._rollback_fixture()
@@ -2029,6 +2031,11 @@ class TestReleaseReviews(HttpCase):
         self.assertEqual(release.description.bot_settings, "next")
         self.assertNotIn("bot_settings", lane["settings"] or {})
         self.assertIsNone(self.store.release_permission(asked.generation))
+        failed = records(self.env, MoveRequest).browse(asked.id)
+        failed.record_end(Stands.FAILED, {"release_verdict": Verdict.COMMITTED})
+        repair = self.store.admit_bot_settings(name, asked.id, "corrected", "correct-settings", director.ids[0])
+        self.assertEqual(self.store.checked_acceptance(failed), original)
+        self.assertIsNone(self.store.release_permission(repair.generation))
         lane["settings"] = {"bot_settings": "next"}
         self.assertEqual(self.store.set_settings(name, "production", {SIZE_SETTING: None}), {"bot_settings": "next"})
         original["lane_id"] = False

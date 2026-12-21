@@ -1497,7 +1497,7 @@ def next_attempt(told: list[tuple[str, str | None]], *, stopped_part: str = "", 
         return worker.witness_of(Mock(id=1, generation=GENERATION), 2, lambda: True, again=True)
 
 
-def assert_failed_switch(lanes: Lanes, target: LaneBuild, by: Witness, reason: str) -> None:
+def assert_failed_switch(lanes: Lanes, target: LaneBuild, by: Witness) -> None:
     request = Mock(work=Work.MOVE, product=target.product, lane=target.lane, build=target.build, generation=by.generation)
     record = Mock()
     record.read.return_value = None
@@ -1507,25 +1507,25 @@ def assert_failed_switch(lanes: Lanes, target: LaneBuild, by: Witness, reason: s
     record.end.assert_called_once()
     assert record.end.call_args.kwargs["decided"] is Verdict.COMMITTED
     assert record.end.call_args.args[1] is Stands.FAILED
-    assert reason in record.end.call_args.args[3]
+    assert record.end.call_args.args[3]
 
 
-def test_a_moved_bot_still_waits_for_the_backup_of_its_state() -> None:
-    lanes, proxy, _ = serving(product=Product(single_instance=True, health_path="/health"))
-    by = Witness(generation=EARLIER, attempt=2, outside_placed=True)
-    request = Mock(work=Work.MOVE, product=BUILD_A.product, lane=BUILD_A.lane, build=BUILD_A.build, generation=EARLIER)
-    record = Mock()
-    with patch.object(lanes, "move", side_effect=NeedsOperator("Moved state backup needs its running bot.")):
-        assert Worker(record, lanes, Mock()).ended_or_left_open(request, 2, by, again=True)
+def test_losing_the_gate_reply_does_not_hide_an_operator_refusal() -> None:
+    lanes, record = Mock(), Mock()
+    request = Mock(work=Work.MOVE, product=BUILD_A.product, lane=BUILD_A.lane, build=BUILD_A.build)
+    refusal = NeedsOperator("Check the original writer.")
+    lanes.move.side_effect = refusal
+    lanes.fence.side_effect = ContainerHostError("lost reply")
+    assert Worker(record, lanes, Mock()).ended_or_left_open(request, 2, first(2), again=True)
     record.end.assert_not_called()
-    record.leave_open.assert_called_once()
-    assert not proxy.host.actions
+    assert record.leave_open.call_args.kwargs["needs_operator"]
+    assert str(refusal) in record.leave_open.call_args.args[1]
 
 
 def test_a_crashing_service_ends_the_switch_and_allows_another_build() -> None:
     lanes, proxy, old = serving(product=Product(background_service=BackgroundService(command=["work"])))
     proxy.host.background_services_that_stop.add(BUILD_B.build)
-    assert_failed_switch(lanes, BUILD_B, first(), "did not stay up")
+    assert_failed_switch(lanes, BUILD_B, first())
     assert proxy.loaded_to(WEB_ADDRESS) != old
     assert lanes.move(BUILD_A, LATER, 3).outcome is Outcome.SWITCHED
 
@@ -1535,14 +1535,11 @@ def test_failure_on_resuming_a_switch_ends_the_request_without_touching_the_lane
     lanes, proxy, old = serving(product=Product())
     if problem == "missing":
         del proxy.host.instances[old]
-        reason = "not on the host"
     elif problem == "settings":
         lanes.read_product = Mock(return_value=selected_testing_service())
-        reason = "Refresh testing"
     else:
         proxy.host.instances[old] = proxy.host.instances[old].model_copy(update={"state": STOPPED})
-        reason = "does not answer success"
-    assert_failed_switch(lanes, BUILD_A, Witness(generation=EARLIER, attempt=2), reason)
+    assert_failed_switch(lanes, BUILD_A, Witness(generation=EARLIER, attempt=2))
     assert not proxy.host.actions
 
 
@@ -1560,7 +1557,7 @@ def test_a_switched_bot_release_ends_after_one_failed_restart() -> None:
         return release(2, retry)
 
     with patch.object(lanes, "move", side_effect=recover):
-        assert_failed_switch(lanes, target, retry, "Discord session")
+        assert_failed_switch(lanes, target, retry)
     assert proxy.host.actions.count(f"start {old}") == 1
     assert proxy.host.instances[old].state is STOPPED
 

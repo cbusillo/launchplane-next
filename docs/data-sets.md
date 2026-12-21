@@ -118,6 +118,8 @@ If the background service fails after the switch, the request ends `failed`. Rea
 
 The other outcomes are those of [the move](the-move.md). `data_set` in the answer is the data set of the instance receiving visitors. After an interruption the request is taken up again, reads the host and goes on from what is there.
 
+If a testing refresh cannot safely retire displaced data, the failed request names the data set. Check its users and holds before deleting it by name at the next lane retirement.
+
 ## Retiring a lane with data
 
 Retiring removes the route, then the background services, then the instances, then the logins no container holds. It keeps the lane's data sets and lists them in `kept_data_sets`. To delete one, name it:

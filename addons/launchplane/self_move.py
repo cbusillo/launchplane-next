@@ -1123,12 +1123,12 @@ class BedLanes(Lanes):
         lane = self.read(Scope(lane=(request.product, request.lane), storage=False)).lane(request.product, request.lane)
         active = lane.active
         if active is None or active.data_set != result.data_set:
-            raise NeedsOperator("Testing's new route could not be confirmed before retiring displaced data.")
+            raise NeedsOperator(f"Testing's new route could not be confirmed. The displaced data set {name} was kept.")
         found = lane.data_set(name)
         if found is None:
             return
         if any(part.data_set == name for part in (*lane.instances, *lane.background_services)):
-            raise NeedsOperator("A part still uses the displaced testing data. It was kept.")
+            raise NeedsOperator(f"A part still uses the displaced testing data set {name}. It was kept.")
         witness.hold()
         try:
             storage = self.scratch.lane_storage()
@@ -1140,7 +1140,9 @@ class BedLanes(Lanes):
                 self.refuse_to_take_from_visitors(DeleteDataSet(found))
                 self.scratch.delete_data_set(found, automatic=True)
         except ContainerHostError as error:
-            raise NeedsOperator(f"Testing serves its new data. Displaced data could not be retired or secured: {error}") from error
+            raise NeedsOperator(
+                f"Testing serves its new data. Displaced data set {name} could not be retired or secured: {error}"
+            ) from error
 
     def confirm_refresh(self, request: Request, result: MoveResult, witness: Witness) -> None:
         lane = self.scratch.read_for_move((request.product, request.lane))

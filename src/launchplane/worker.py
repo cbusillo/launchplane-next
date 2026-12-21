@@ -386,7 +386,7 @@ class Worker:
         )
 
     def fenced_ending(self, request: Request, attempt: int, witness: Witness, ending: Ending) -> Ending:
-        if ending.wait and (witness.outside_placed or not isinstance(ending.wait, NeedsOperator)):
+        if ending.wait and not isinstance(ending.wait, NeedsOperator):
             return ending
         lane = (request.product, request.lane, request.generation, attempt)
         try:
@@ -399,7 +399,7 @@ class Worker:
                 return self.cleaned_up(request.id, ending, lane, witness)
         except STOPPED as error:
             why = f"{ending.error or 'It was done.'} It is not ended yet: {error}"
-            return replace(ending, wait=error, error=why)
+            return replace(ending, wait=ending.wait or error, error=why)
         if verdict is not Verdict.NONE and not ending.write_refused:
             why = f"The gate answers {verdict} for this release, so it is not ended on: {ending.error or 'done'}"
             return replace(ending, wait=Waiting(why), error=why)
@@ -477,7 +477,7 @@ class Worker:
         except STOPPED as error:
             if isinstance(error, (Waiting, *HOST_UNREAD)) and not isinstance(error, ContainerHostRefused):
                 return Ending(Stands.FAILED, error=str(error), wait=error)
-            why = f"{request.attempted()} stopped, and is safe to ask again: {error}"
+            why = f"{request.attempted()} stopped: {error}"
             return Ending(Stands.FAILED, error=why, write_refused=isinstance(error, LoginRemovalRefused))
         # Neither is the request's own failure: it stays working, and is taken up again as interrupted.
         except Interrupted, RecordError:
@@ -489,7 +489,7 @@ class Worker:
                 cleaned(request.attempted(), secrets),
                 cleaned(traceback.format_exc(), secrets),
             )
-            why = f"{request.attempted()} failed in a way Launchplane does not know, and is safe to ask again: {error!r}"
+            why = f"{request.attempted()} failed in a way Launchplane does not know: {error!r}"
             return Ending(Stands.FAILED, error=why)
         if isinstance(answer, RetireResult):
             return retirement_ending(answer, request.delete_data_set, self.record.read(request.id))

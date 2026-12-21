@@ -8,7 +8,7 @@ from stat import S_ISDIR
 from typing import Final
 from uuid import NAMESPACE_URL, uuid5
 
-from launchplane.act import NeedsOperator, OutsideWriterWaiting, RefreshWaiting, Stopped
+from launchplane.act import OutsideWriterWaiting, RefreshWaiting, Stopped
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.container_host import BOT_CHECKPOINT, ContainerHost
 from launchplane.docker_answers import ContainerHostError, attempting
@@ -165,9 +165,10 @@ def await_moved_backup(host: ContainerHost, facts: BackupFacts, lane: LaneReadin
                 container_receiving_visitors=None,
                 error="The bot was returned to its outside writer before its moved state's backup. Nothing more was done.",
             )
-        raise NeedsOperator(
+        raise RefreshWaiting(
             "The moved bot does not run, so its state's backup is not taken. Nothing was started or retired. Start it "
-            "again on its host, or return to the outside writer."
+            "again on its host, or return to the outside writer.",
+            OutsideWriterWaiting.operator,
         )
     result = MoveResult(
         product=lane.product,
