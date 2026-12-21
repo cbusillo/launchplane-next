@@ -354,13 +354,18 @@ WORKING = Kept(
 )
 
 
-def test_a_reset_reading_docker_output_after_the_switch_is_reconciled_without_a_second_switch() -> None:
-    lanes, proxy = lanes_serving(BUILD_A, "a")
-    record, client = Mock(), Mock()
+def switch_worker(lanes: Lanes) -> tuple[Worker, Mock]:
+    record = Mock()
     record.about_to.return_value = 1
     record.read.return_value = WORKING
     record.cancel_asked.return_value = False
-    worker = Worker(record, lanes, Mock(secrets_seen=Mock(return_value=frozenset())))
+    return Worker(record, lanes, Mock(secrets_seen=Mock(return_value=frozenset()))), record
+
+
+def test_a_reset_reading_docker_output_after_the_switch_is_reconciled_without_a_second_switch() -> None:
+    lanes, proxy = lanes_serving(BUILD_A, "a")
+    worker, record = switch_worker(lanes)
+    client = Mock()
     switch = proxy.switch
     transport = TraefikProxy(ContainerHost(client, "fixture"))
     client.containers.get.return_value.exec_run.side_effect = ConnectionResetError
@@ -392,10 +397,7 @@ def test_a_reset_reading_docker_output_after_the_switch_is_reconciled_without_a_
 @pytest.mark.parametrize("persistent", [False, True])
 def test_an_unknown_error_on_a_switched_lane_gets_one_fresh_read_even_after_an_earlier_attempt(persistent: bool) -> None:
     lanes, proxy = lanes_serving(BUILD_A, "a")
-    record = Mock()
-    record.read.return_value = WORKING
-    record.cancel_asked.return_value = False
-    worker = Worker(record, lanes, Mock(secrets_seen=Mock(return_value=frozenset())))
+    worker, record = switch_worker(lanes)
     failure = RuntimeError("unexpected read failure")
     target = lanes.move(BUILD_B, GENERATION, 1).container_receiving_visitors
     read = proxy.read
@@ -421,6 +423,43 @@ def test_an_unknown_error_on_a_switched_lane_gets_one_fresh_read_even_after_an_e
     else:
         assert stands is Stands.DONE and answer["container_receiving_visitors"] == target
     assert proxy.loaded_to(WEB_ADDRESS) == target
+
+
+def test_rechecking_a_switch_keeps_the_changes_from_both_passes_in_order() -> None:
+    lanes, proxy = lanes_serving(BUILD_A, "a")
+    worker, record = switch_worker(lanes)
+    attempt = Attempt(id=1, number=1, began_at=SINCE, ended_at=None, ended=None)
+    kept = WORKING.model_copy(update={"attempts": [attempt], "events": []})
+    read = proxy.read
+    interrupted = False
+
+    def lose_read() -> ProxySeen:
+        nonlocal interrupted
+        if not interrupted and proxy.gate.of(GENERATION).committed:
+            interrupted = True
+            _, did, sent = record.about_to.call_args.args
+            _, _, outcome, error = record.complete.call_args.args
+            kept.events.append(Event(id=1, at=SINCE, attempt=1, did=did, action=sent, outcome=outcome, error=error))
+            raise RuntimeError("unexpected failure after the switch")
+        return read()
+
+    def stop_proxy(_request: int) -> Kept:
+        if len(kept.events) == 1:
+            proxy.running = False
+        return kept
+
+    def note(number: int, did: str, error: str | None) -> None:
+        if interrupted:
+            kept.events.append(Event(id=len(kept.events) + 1, at=SINCE, attempt=number, did=did, error=error))
+
+    record.read.side_effect = stop_proxy
+    record.note.side_effect = note
+    with patch.object(proxy, "read", side_effect=lose_read):
+        by = worker.witness_of(WORKING, 1, lambda: True, again=False)
+        worker.ended_or_left_open(WORKING, 1, by, again=False)
+    _, stands, answer, _ = record.end.call_args.args
+    assert stands is Stands.DONE
+    assert answer["did"][:2] == [event.did for event in kept.events[:2]]
 
 
 def test_a_request_taken_up_or_ended_while_the_host_is_read_is_at_work_on_what_was_read() -> None:

@@ -1,8 +1,6 @@
 from typing import Final
 
 import docker
-import requests
-from docker.errors import DockerException
 from pydantic import TypeAdapter, ValidationError
 
 from launchplane.data_set import (
@@ -25,6 +23,7 @@ from launchplane.data_set import (
 from launchplane.docker_answers import (
     DATA_SET_LABEL,
     DOCKER_CONTAINER_DETAILS,
+    NO_REPLY,
     PRODUCT_LABEL,
     CommandResult,
     ContainerHostError,
@@ -126,7 +125,7 @@ class HostLogins:
         answered = by.sending(verb, database, login)
         try:
             result = command_result(self.client.containers.get(database), psql_command(ask, login=login, **variables))
-        except (DockerException, requests.RequestException, ContainerHostError) as error:
+        except (*NO_REPLY, ContainerHostError) as error:
             answered(None, str(error))
             raise
         refused = Said.REFUSED if result.exit_code == PSQL_STATEMENT_REFUSED else None

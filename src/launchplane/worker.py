@@ -117,9 +117,9 @@ def is_change(event: Event) -> bool:
     return event.is_own if event.action or event.command else event.error is None and not event.did.startswith(LOOKS)
 
 
-# A move's account is its saved lines, whatever its attempts. A change with no line keeps the words of its one attempt.
-def of_every_attempt(answer: MoveResult, kept: Kept) -> MoveResult:
-    told = iter(answer.did if len(kept.attempts) < 2 else ())
+# Only a single pass can match the planner's descriptions to the recorded changes in order.
+def of_every_attempt(answer: MoveResult, kept: Kept, *, rechecked: bool = False) -> MoveResult:
+    told = iter(() if rechecked or len(kept.attempts) > 1 else answer.did)
     did = [event.did if event.command is not None else next(told, event.did) for event in kept.events if is_change(event)]
     unanswered = kept.commands_not_answered()
     outcome = answer.outcome
@@ -198,14 +198,11 @@ def parts_commanded(kept: Kept | None, verb: Verb) -> tuple[str, ...]:
 
 
 def failed_bot_restarts(kept: Kept | None) -> frozenset[str]:
-    return (
-        frozenset(
-            event.did.removeprefix(BOT_RESTART_REFUSED)
-            for event in kept.events
-            if event.error is not None and event.did.startswith(BOT_RESTART_REFUSED)
-        )
-        if kept
-        else frozenset[str]()
+    events = kept.events if kept else []
+    return frozenset(
+        event.did.removeprefix(BOT_RESTART_REFUSED)
+        for event in events
+        if event.error is not None and event.did.startswith(BOT_RESTART_REFUSED)
     )
 
 
@@ -333,9 +330,6 @@ class Worker:
         return observe_pause
 
     def witness_of(self, request: Request, attempt: int, held: Held, *, again: bool) -> Witness:
-        def tell(did: str, refusal: str | None) -> None:
-            self.record.note(attempt, did, refusal)
-
         def written(did: str, sent: Sent | Command) -> Answered:
             line = self.record.about_to(attempt, did, sent)
 
@@ -355,14 +349,11 @@ class Worker:
                 raise Interrupted(f"The worker stopped while waiting to read the clone for request {request.id}.")
             self.sleep(SECONDS_BEFORE_TAKING_UP_AGAIN)
 
-        def refuse_cancel(why: str) -> None:
-            self.record.refuse_cancel(request.id, why)
-
         witness = Witness(
-            tell,
+            partial(self.record.note, attempt),
             hold,
             partial(self.record.cancel_asked, request.id),
-            refuse_cancel,
+            partial(self.record.refuse_cancel, request.id),
             request.generation,
             attempt,
             write=written,
@@ -401,9 +392,6 @@ class Worker:
             why = f"{ending.error or 'It was done.'} It is not ended yet: {error}"
             return replace(ending, wait=error, error=why)
         if verdict is Verdict.COMMITTED and ending.stands is Stands.FAILED:
-            if ending.unexpected:
-                witness.hold()
-                ending = self.ending_of(request, attempt, self.with_history(witness, request.id), again=True)
             return replace(ending, verdict=verdict)
         if verdict is not Verdict.NONE and not ending.write_refused:
             why = f"The gate answers {verdict} for this release, so it is not ended on: {ending.error or 'done'}"
@@ -414,6 +402,11 @@ class Worker:
         came_to = self.ending_of(request, attempt, witness, again)
         if came_to.verdict is Verdict.NONE and request.work.switches_route:
             came_to = self.fenced_ending(request, attempt, witness, came_to)
+        recheck = came_to.unexpected and came_to.verdict is Verdict.COMMITTED
+        if recheck:
+            witness.hold()
+            result = self.ending_of(request, attempt, self.with_history(witness, request.id), again=True)
+            came_to = replace(result, verdict=Verdict.COMMITTED) if result.verdict is Verdict.NONE else result
         if wait := came_to.wait:
             self.record.leave_open(
                 attempt,
@@ -427,13 +420,12 @@ class Worker:
         # The account is built here and nowhere else, once cleaning up has written its lines.
         answer = came_to.answer
         if isinstance(answer, MoveResult) and (history := self.record.read(request.id)) is not None:
-            answer = of_every_attempt(answer, history)
+            answer = of_every_attempt(answer, history, rechecked=recheck)
         elif isinstance(answer, MaintenanceResult) and answer.outcome is MaintenanceOutcome.NOT_IN_MAINTENANCE:
             answer = ended_by(answer, self.record.read(request.id))
         saved = None if answer is None else answer.model_dump(mode="json")
-        if self.record.end(attempt, came_to.stands, saved, error, decided=came_to.verdict):
-            return True
-        return self.cancel_carried_to_the_gate(request, attempt)
+        ended = self.record.end(attempt, came_to.stands, saved, error, decided=came_to.verdict)
+        return ended or self.cancel_carried_to_the_gate(request, attempt)
 
     # The failure stands whatever cleaning up after it could not read or was refused, and its error says which.
     def cleaned_up(self, request: int, came_to: Ending, lane: tuple[str, str, str, int], witness: Witness) -> Ending:

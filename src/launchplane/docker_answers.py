@@ -44,7 +44,7 @@ RELEASE_COPY_LABEL: Final = "launchplane.release-copy"
 GATEWAY_MODE_OPTION: Final = "com.docker.network.bridge.gateway_mode_ipv4"
 QUIET_GATEWAY_MODE: Final = "isolated"
 MOST_READS: Final = 3
-NO_REPLY: Final = (DockerException, requests.RequestException, ConnectionError)
+NO_REPLY: Final = (DockerException, requests.RequestException, ConnectionError, TimeoutError)
 
 type DockerState = Literal["created", "running", "paused", "restarting", "removing", "exited", "dead"]
 type Part = Literal["web", "update", "background-service", "database", "copier", "initializer"]
