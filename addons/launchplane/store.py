@@ -540,20 +540,14 @@ class RequestStore:
             product = self.registration(env, instance.product, registration)
             if not isinstance(instance.generation, str):
                 raise NeedsOperator("The original instance does not identify a registered release.")
-            row = records(env, MoveRequest).search(
-                [
-                    ("product_id", "=", product.id),
-                    ("lane", "=", instance.lane),
-                    ("generation", "=", instance.generation),
-                    ("work", "=", Work.MOVE),
-                ],
-                limit=1,
-            )
-            if not row:
+            row = records(env, MoveRequest).search([("generation", "=", instance.generation)])
+            if not row or (row["product_id"], row.lane, row.work) != (product, instance.lane, Work.MOVE):
                 raise NeedsOperator("The running production release does not belong to this registration. Its data was left alone.")
             saved = row["accepted_description"]
             description = product_description(saved) if saved else self.description(product)
-            if instance.settings_revision != description.settings_revision:
+            if instance.settings_revision != description.settings_revision and (
+                not saved or instance.settings_revision != description.revision(exclude_unset=True)
+            ):
                 raise NeedsOperator("The original instance's released description could not be verified.")
             try:
                 return description.model_copy(update={"sizing": Size.from_mark(instance.size_mark)})
@@ -740,12 +734,7 @@ class RequestStore:
                 raise Refused("These private settings require a single-instance bot.")
             if (description.bot_settings or INITIAL_BOT_SETTINGS) == settings:
                 raise Refused("Production already uses these private settings.")
-            registration = product.ids[0]
-            if (
-                self.production_changed_since(env, registration, number)
-                or not self.matches_host(source["host_id"].id)
-                or source["lane_id"]["host_id"] != source["host_id"]
-            ):
+            if not self.matches_host(source["host_id"].id) or source["lane_id"]["host_id"] != source["host_id"]:
                 raise Refused("Production changed. Check the serving request before changing its settings.")
             if source.search_count(
                 [("product_id", "=", product.id), ("lane", "=", "production"), ("stands", "in", ["waiting", "working"])],
@@ -1897,23 +1886,6 @@ class RequestStore:
         )
         request.replaced_by_id = row
         return row
-
-    @staticmethod
-    def production_changed_since(env: api.Environment, registration: int, number: int) -> bool:
-        return bool(
-            records(env, MoveRequest).search_count(
-                [
-                    ("product_id", "=", registration),
-                    ("lane", "=", "production"),
-                    ("stands", "=", Stands.DONE),
-                    ("id", ">", number),
-                    "|",
-                    ("work", "=", Work.RETIRE),
-                    ("release_verdict", "=", Verdict.COMMITTED),
-                ],
-                limit=1,
-            )
-        )
 
     def cancel(self, request: int, by: int) -> Request | None:
         with self.transaction() as env:
