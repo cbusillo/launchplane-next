@@ -998,13 +998,11 @@ class TestReleaseReviews(HttpCase):
     def test_an_older_release_keeps_its_settings_revision_when_an_empty_default_is_added(self) -> None:
         self.product.description = ODOO_DESCRIPTION
         fixture = self._rollback_fixture()
-        saved = dict(fixture.original["accepted_description"])
-        saved["odoo"]["testing"].pop("retired_columns")
+        released = json.loads(Path(__file__).with_name("released_odoo.json").read_text())
+        saved = released["description"]
         fixture.original["accepted_description"] = saved
-        facts = {key: value for key, value in saved.items() if key != "publisher"}
-        revision = sha256(json.dumps([facts, {}], sort_keys=True).encode()).hexdigest()
-        serving = fixture.active.model_copy(update={"settings_revision": revision})
-        self.assertEqual(self.store.released_product(serving), ProductDescription.model_validate(ODOO_DESCRIPTION))
+        serving = fixture.active.model_copy(update={"settings_revision": released["revision"]})
+        self.assertEqual(self.store.released_product(serving), ProductDescription.model_validate(saved))
         fixture.original["accepted_description"] = saved | {"health_path": "/different"}
         with cast(TestCase, self).assertRaises(NeedsOperator):
             self.store.released_product(serving)
