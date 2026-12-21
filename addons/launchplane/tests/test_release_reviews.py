@@ -4151,7 +4151,7 @@ class TestReleaseReviews(HttpCase):
             self.assertEqual((review.decision, review.reason, review["decided_by_id"]), ("reject", reason, self.client))
         return records(self.env, MoveRequest).browse(rejected.json()["request"])
 
-    def test_client_rejecting_a_hotfix_queues_the_earlier_accepted_build_without_another_director_decision(self) -> None:
+    def _hotfix_with_followup(self) -> tuple[RollbackFixture, ReleaseReview, InvitationBackup]:
         fixture = self._rollback_fixture()
         director = self._director()
         original = fixture.original
@@ -4167,6 +4167,32 @@ class TestReleaseReviews(HttpCase):
             }
         )
         original.write({"asked_by_id": director.id})
+        third = f"fixture@sha256:{'c' * 64}"
+        proof = self._rollback_proof(fixture.active, third, "followup")
+        testing = self._testing_request(third)
+        testing.stands = Stands.DONE
+        reading = replace(fixture.reading, proof=proof, testing=str(testing.generation))
+        followup = release_reviews.publish_review(self.env, self.product, reading, "Ordinary fix", testing)
+        return fixture, followup, proof
+
+    def test_a_followup_switch_ends_the_hotfix_decision(self) -> None:
+        fixture, followup, proof = self._hotfix_with_followup()
+        review: ReleaseReview = fixture.original["release_review_id"]
+        self._sign_in(self.client)
+        with patch.object(release_reviews, "call_operation", self._socket):
+            self._checked_release(followup, proof, "new-production")
+            self.assertEqual(self._post("accept", number=review.ids[0]).status_code, 409)
+            self.assertEqual(self._post("reject", number=review.ids[0], reason="Too late").status_code, 409)
+        self.assertFalse(review.decision)
+
+    def test_client_rejecting_a_hotfix_queues_the_earlier_accepted_build_without_another_director_decision(self) -> None:
+        fixture, followup, _proof = self._hotfix_with_followup()
+        original = fixture.original
+        review: ReleaseReview = original["release_review_id"]
+        self._sign_in(self.client)
+        page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+        self.assertIn(str(followup.changes), page.text)
+        self.assertIn(str(review.changes), page.text)
         row = self._reject_hotfix(review, fixture.active)
         self.assertEqual((row.build, row["rollback_to_id"], row["rollback_of_id"]), (fixture.target.build, fixture.target, original))
         self.assertIsNone(self.store.release_permission(str(row.generation)))
@@ -4288,6 +4314,7 @@ class TestReleaseReviews(HttpCase):
             }
         )
         self.assertEqual(self.store.rollback_target(row), fixture.target)
+        self.assertFalse(review._is_current())  # pyright: ignore[reportPrivateUsage]
 
     def _first_live_rollback_fixture(self, director: models.BaseModel) -> RollbackFixture:
         fixture = self._rollback_fixture()
