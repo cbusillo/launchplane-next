@@ -4704,6 +4704,7 @@ class TestReleaseReviews(HttpCase):
     def test_director_routes_refuse_agents_and_rollback_cancel_checks_the_request_type(self) -> None:
         release = self._rollback_fixture().original
         director = self._director()
+        # noinspection PyUnnecessaryCast
         agent = cast(models.BaseModel, new_test_user(self.env, login="production-actions-agent", groups="launchplane.group_agent"))  # pyright: ignore[reportUnknownArgumentType]
         self._sign_in(agent)
         for route in (
