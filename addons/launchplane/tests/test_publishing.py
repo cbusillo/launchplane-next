@@ -402,6 +402,25 @@ class TestPublishing(TransactionCase):
         with self.raises(Refused):
             self.event_move(asked.lane)
 
+    def test_cancelled_first_starts_release_preview_slots_without_bypassing_the_limit_on_retry(self) -> None:
+        for number in range(1, store.PREVIEW_LIMIT + 1):
+            request = self.event_move(f"preview-{number}")
+            self.store.cancel(request.id, self.env.uid)
+        for number in range(1, store.PREVIEW_LIMIT + 1):
+            self.event_move(f"preview-{100 + number}")
+        with self.raises(Refused):
+            self.event_move("preview-1")
+
+    def test_cancelling_an_update_keeps_the_serving_previews_slot(self) -> None:
+        first = self.event_move("preview-1")
+        records(self.env, store.MoveRequest).browse(first.id).write({"stands": "done"})
+        update = self.event_move(first.lane, run=8)
+        self.store.cancel(update.id, self.env.uid)
+        for number in range(2, store.PREVIEW_LIMIT + 1):
+            self.event_move(f"preview-{number}")
+        with self.raises(Refused):
+            self.event_move("preview-100")
+
     def test_source_preview_limit_counts_waiting_previews_and_releases_retired_slots(self) -> None:
         from ..requests import MoveRequest
 
