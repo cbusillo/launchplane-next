@@ -20,11 +20,12 @@ The accepted mockup is revision 4 on the [Launchplane home mockups](https://clau
 The question page follows the shape the Director tried on December 21, 2026:
 
 - The product, the question as the title, why it matters, **Recommended:** and **If not:**.
-- Two buttons named by the seat, side by side and wrapping on a phone.
-- When the seat has a reading of what he wrote, his words, the reading, **That's right** and **Not quite** take the buttons' place.
-- After he writes back, one line says the question returns when the seat replies. After an answer, **You answered:** and links to change it.
 - A small gray line with the seat, the question number and the date.
-- The conversation below with one **Reply** button. This page has no note, activity or planned activities. An XML extension of the chatter template hides the other buttons for this model only. It adds no JavaScript.
+- The conversation, oldest first, like a text thread: the seat's messages on the left, his on the right, each with who and when. His words show exactly as typed. A seat's reading and each answer show as a line in it.
+- The two buttons named by the seat, or **That's right** and **Not quite** while a reading waits, just above one plain box with the placeholder "Or write back" and **Send**.
+- The page uses no Odoo chatter: no To, Cc, followers, attachments, notes or activities, and no message on a question sends an email or an inbox notice.
+
+The box and **Send** are a small view widget, `launchplane_write_back`, because a native form saves the record before a button runs and the Director cannot write to a question. The same widget reads the question again every 5 seconds while the page is in view, so a seat's reply appears without a reload. Each open question page costs one read of the question and its messages every 5 seconds, and nothing while the page is hidden.
 
 One **Questions** menu holds **Needs you**, **With a seat** and **Answered**. Odoo's top bar opens a menu with entries as a dropdown, so Needs you is its first entry and Home links straight to it. Each is a native list showing product, question and since when. On a phone they show cards.
 

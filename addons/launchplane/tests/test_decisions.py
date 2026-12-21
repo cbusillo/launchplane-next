@@ -314,13 +314,42 @@ class TestDecisions(TransactionCase):
         self._write(self.question, "No, the old one is retired.", self.agent)
         self.assertEqual(self._waiting_on(self.question), "you")
 
+    def test_writing_back_from_the_page_needs_words_and_the_directors_session(self) -> None:
+        question = self.question.with_user(self.director)
+        with self._session(self.director.ids[0]), TestCase.assertRaises(self, UserError):
+            question.action_write_back("   ")
+        admin = self.env.ref("base.user_admin")
+        with self._session(admin.ids[0]), TestCase.assertRaises(self, AccessError):
+            self.question.with_user(admin).action_write_back("Forged")
+        with self._session(self.director.ids[0]):
+            question.action_write_back("Which testers?")
+        self.assertEqual(self._waiting_on(self.question), "seat")
+
+    def test_no_message_on_a_question_sends_an_email_or_an_inbox_notice(self) -> None:
+        follower = self._user("follower", "base.group_user", "launchplane.group_director")
+        self.question.sudo().message_subscribe(partner_ids=follower["partner_id"].ids)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+        for user in (self.director, self.agent):
+            message = self._write(self.question, f"A note from {user['name']}", user)
+            self.assertFalse(message.sudo()["notification_ids"])
+        self.assertFalse(self.env["mail.mail"].sudo().search([("model", "=", "launchplane.question")]))
+
+    def test_the_conversation_reads_oldest_first_with_his_exact_words(self) -> None:
+        typed = "  short one,\n  if the testers agree  "
+        self._write(self.question, typed)
+        self._write(self.question, "They agree.\nAll three.", self.agent)
+        words = records(self.env, decisions.Turn).sudo().search([("question_id", "=", self.question.id)])
+        self.decisions.create({"question_id": self.question.id, "reading": "Use the short name.", "turn_id": words.id})
+        page = str(self.question.with_user(self.director)["conversation"])
+        order = [page.index(typed), page.index("They agree.\nAll three."), page.index("I took that as: Use the short name.")]
+        self.assertEqual(order, sorted(order))
+
     def test_thats_right_records_the_seats_reading_and_quotes_his_whole_message(self) -> None:
         self._write(self.question, "go with the short one, and tell the testers")
         words = records(self.env, decisions.Turn).with_user(self.agent).search([("question_id", "=", self.question.id)])
         reading = self.decisions.create({"question_id": self.question.id, "reading": "Use the short name.", "turn_id": words.id})
         self.assertEqual(self._waiting_on(self.question), "you")
         reviewed = self.question.with_user(self.director)
-        self.assertEqual((reviewed["reading_id"], reviewed["reading_words"]), (reading, words.text))
+        self.assertEqual(reviewed["reading_id"], reading)
         with TestCase.assertRaises(self, UserError):
             self._press(self.question, "action_confirm_reading", reading_id=False)
         self._press(self.question, "action_confirm_reading")
@@ -333,7 +362,7 @@ class TestDecisions(TransactionCase):
     def test_a_reading_can_name_a_captured_chat_turn_but_not_another_questions_words(self) -> None:
         captured, _ = self._capture("Short one is fine.")
         self.decisions.create({"question_id": self.question.id, "reading": "Use the short name.", "turn_id": captured.id})
-        self.assertEqual(self.question.with_user(self.director)["reading_words"], "Short one is fine.")
+        self.assertEqual(self.question.with_user(self.director)["reading_id"]["turn_id"], captured)
         other = self.questions.create(self._question_values(subject="Rename the bucket?"))
         self._write(other, "Rename it.")
         elsewhere = records(self.env, decisions.Turn).sudo().search([("question_id", "=", other.id)])

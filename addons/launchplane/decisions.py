@@ -8,7 +8,8 @@ from typing import Any, NamedTuple, Self, cast
 from markupsafe import Markup
 from odoo import api, fields, http, models
 from odoo.exceptions import AccessError, UserError, ValidationError
-from odoo.tools import SQL, format_date, html2plaintext
+from odoo.tools import SQL, format_date, html2plaintext, plaintext2html
+from odoo.tools.misc import format_datetime
 from pydantic import BaseModel, ConfigDict, Field
 
 from launchplane.record import CarriesASecret
@@ -163,6 +164,17 @@ SELECT q.id,
 """
 
 
+def _line(text: str, meta: str, kind: str, *, mine: bool) -> Markup:
+    if kind != "comment":
+        return Markup('<div class="text-center text-muted small my-3">%s<br/>%s</div>') % (text, meta)
+    side, tone = ("align-items-end", "text-bg-primary") if mine else ("align-items-start", "bg-body-secondary")
+    return Markup(
+        '<div class="d-flex flex-column %s mb-2">'
+        '<div class="%s rounded-3 px-3 py-2" style="max-width: 85%%; white-space: pre-wrap">%s</div>'
+        '<div class="text-muted small mt-1">%s</div></div>'
+    ) % (side, tone, text, meta)
+
+
 def plain_text(body: object) -> str:
     if isinstance(body, Markup):
         return html2plaintext(body, include_references=False)
@@ -201,8 +213,7 @@ class Question(models.Model):
     waiting_on = fields.Selection(TURNS, compute="_compute_turn", search="_search_waiting_on")  # pyright: ignore[reportArgumentType]
     since = fields.Datetime(compute="_compute_turn")
     reading_id = fields.Many2one("launchplane.decision", compute="_compute_turn", ondelete="restrict")
-    reading = fields.Text("I took that as", related="reading_id.reading")
-    reading_words = fields.Text("You wrote", related="reading_id.turn_id.text", groups=DIRECTOR)
+    conversation = fields.Html(compute="_compute_conversation", sanitize=False, groups=DIRECTOR)
     source = fields.Char(compute="_compute_source")
 
     _scope = models.Constraint(
@@ -257,6 +268,28 @@ class Question(models.Model):
             number = f"Q{question.ids[0]}" if question.ids[0] else ""
             question.source = ", ".join(filter(None, [question.sudo()["create_uid"]["name"], number, asked]))
 
+    @api.depends("message_ids")  # pyright: ignore[reportUntypedFunctionDecorator, reportUnknownMemberType]
+    def _compute_conversation(self) -> None:
+        for question in self:
+            question.conversation = Markup("").join(question._lines())
+
+    def _lines(self) -> list[Markup]:
+        if not self.ids[0]:
+            return []
+        seat = self.sudo()["create_uid"]["partner_id"]
+        turns = records(self.env, Turn).sudo().search([("question_id", "=", self.ids[0])])
+        words = {str(turn.entry): str(turn.text) for turn in turns}
+        thread = [("model", "=", "launchplane.question"), ("res_id", "=", self.ids[0])]
+        domain = fields.Domain([*thread, ("message_type", "in", ["comment", "notification"])])
+        lines: list[Markup] = []
+        for message in self.env["mail.message"].sudo().search(domain, order="id"):
+            text = words.get(str(message.id)) or plain_text(message["body"])
+            mine = message["author_id"] != seat
+            who = self.env._("You") if mine else str(seat["name"])  # pyright: ignore[reportUnknownMemberType]
+            when = format_datetime(self.env, message["date"], dt_format="MMM d, h:mm a")
+            lines.append(_line(text, f"{who} · {when}", message["message_type"], mine=mine))
+        return lines
+
     @api.model_create_multi
     def create(self, vals_list: list[dict[str, Any]]) -> Self:
         if any(set(values) - QUESTION_FIELDS for values in vals_list):
@@ -283,6 +316,8 @@ class Question(models.Model):
         self.ensure_one()
         body = kwargs.get("body")
         text = plain_text(body)
+        if isinstance(body, str) and not isinstance(body, Markup):
+            kwargs["body"] = plaintext2html(body)
         seat = self.env.uid == self.sudo()["create_uid"].id
         if not seat:
             _director_session(self.sudo(False).env)
@@ -333,6 +368,10 @@ class Question(models.Model):
         thread: Any = self.sudo()
         return thread._message_log(body=line, author_id=self.env.user["partner_id"].id).id
 
+    def _notify_thread(self, message: models.BaseModel, **kwargs: object) -> list[dict[str, object]]:
+        # A question is answered in Launchplane; no message on it sends an email or an inbox notice.
+        return []
+
     def _check_can_update_message_content(self, messages: models.BaseModel) -> None:
         # noinspection PyProtectedMember
         raise UserError(self.env._("Messages on a question are kept as written. Send a new message instead."))  # pyright: ignore[reportUnknownMemberType]
@@ -371,6 +410,13 @@ class Question(models.Model):
             # noinspection PyProtectedMember
             raise UserError(self.env._("The seat's reading changed while this page was open. Reopen the question."))  # pyright: ignore[reportUnknownMemberType]
         records(self.env, Decision)._decide(self, str(reading.reading), reading)  # pyright: ignore[reportPrivateUsage]
+        return True
+
+    def action_write_back(self, text: object) -> bool:
+        if not isinstance(text, str) or not text.strip():
+            # noinspection PyProtectedMember
+            raise UserError(self.env._("Write a message before sending."))  # pyright: ignore[reportUnknownMemberType]
+        self.message_post(body=text, message_type="comment", subtype_xmlid="mail.mt_comment")  # pyright: ignore[reportUnknownMemberType]
         return True
 
     def action_not_quite(self) -> bool:
