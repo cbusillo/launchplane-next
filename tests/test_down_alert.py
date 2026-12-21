@@ -129,14 +129,17 @@ def test_recovery_discards_an_undelivered_down_without_sending_recovered(tmp_pat
         post.assert_called_once_with(WEBHOOK, "Launchplane public address", Outcome.DOWN, link=ADDRESS + CONTROL_PRODUCT_PAGE)
 
 
-@pytest.mark.parametrize(("outcome", "label"), [(Outcome.DOWN, "Down"), (Outcome.HEALTHY, "Recovered")])
+@pytest.mark.parametrize(
+    ("outcome", "label"), [(Outcome.DOWN, "Down"), (Outcome.HEALTHY, "Recovered"), (Outcome.STUCK, "Cannot tell")]
+)
 def test_discord_posts_the_product_link_with_the_notice(outcome: Outcome, label: str) -> None:
     link = "https://control.example.com/odoo/launchplane-products/23"
+    detail = "Production observation at 12:00 UTC."
     with patch("launchplane.down_alert.HTTPSConnection") as connection:
         connection.return_value.getresponse.return_value.status = 204
-        assert post_notice(WEBHOOK, "Site", outcome, link=link)
+        assert post_notice(WEBHOOK, "Site", outcome, link=link, detail=detail)
         payload = json.loads(connection.return_value.request.call_args.args[2])
-        assert payload["content"] == f"Site · {label}\n{link}"
+        assert payload["content"] == f"Site · {label}\n{detail}\n{link}"
 
 
 def test_discord_posts_without_a_link_when_no_origin_is_configured() -> None:

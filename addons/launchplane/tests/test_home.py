@@ -534,7 +534,7 @@ class TestHome(TransactionCase):
         stop = Event()
         with ThreadPoolExecutor(max_workers=1) as other:
 
-            def overlap(_registry: Registry, _stop: Event) -> None:
+            def overlap(_registry: Registry, _stop: Event, _previous_sweep: datetime | None) -> None:
                 other.submit(home.sweep_public_checks, registry, stop).result(timeout=10)
 
             with patch.object(home, "sample_public_checks", side_effect=overlap) as sample:
@@ -621,7 +621,7 @@ class TestHome(TransactionCase):
             lanes.create({"product_id": testing.id, "name": name, "host_id": host.ids[0]})
         registry = MagicMock(spec=Registry)
         registry.cursor.side_effect = lambda: nullcontext(self.env.cr)
-        start = datetime.now(UTC).replace(microsecond=0)
+        start = datetime.now(UTC).replace(microsecond=0) + timedelta(seconds=home.PUBLIC_CHECK_INTERVAL)
         key: tuple[str, str] = str(product.name), "production"
         instance = InstanceAnswer(
             container="managed-bot-web",
@@ -684,23 +684,29 @@ class TestHome(TransactionCase):
             patch.object(inventory, "read_inventory") as read,
             patch.object(home, "post_notice", return_value=True) as post,
         ):
-            at = start
-            for step, guard in enumerate(("stale", "maintenance", "release", "paused", "", "")):
-                at = start + timedelta(seconds=step * home.PUBLIC_CHECK_INTERVAL)
+            at = previous_sweep = first_down_at = start
+            for step, guard in enumerate(("stale", "maintenance", "release", "paused", "back-soon", "", "")):
+                at = previous_sweep = first_down_at = start + timedelta(seconds=step * home.PUBLIC_CHECK_INTERVAL)
+                if not guard and step == 6:
+                    at += home.CHECK_FRESHNESS
                 lane.in_maintenance = guard == "maintenance"
                 lane.a_move_is_at_work = guard == "release"
                 state = InstanceState.PAUSED if guard == "paused" else InstanceState.STOPPED
                 instance = instance.model_copy(update={"state": state})
-                read.return_value = snapshot(start - home.CHECK_FRESHNESS if guard == "stale" else at)
-                home.sweep_public_checks(registry, Event())
+                address.shows_back_soon_page = guard == "back-soon"
+                read.return_value = snapshot(start - 2 * home.CHECK_FRESHNESS if guard == "stale" else at)
+                home.sweep_public_checks(registry, Event(), previous_sweep)
+                first_down_at = previous_sweep
+                previous_sweep = at
                 saved = home.latest_public_checks(self.env, [product.ids[0]])[product.ids[0]]
                 self.assertEqual(saved.outcome, Outcome.STUCK if guard else Outcome.DOWN, guard)
-                self.assertEqual(post.call_count, int(step == 5), guard)
-            self.assertEqual(read.call_count, 6)
+                if guard in {"maintenance", "release", "back-soon"}:
+                    self.assertFalse(saved.reason, guard)
+                self.assertEqual(post.call_count, int(step == 6), guard)
             self.assertEqual(read.call_args.args[1], {product.ids[0]})
             self.assertEqual(post.call_args.args, ("fixture-sender", product.display_name, Outcome.DOWN))
             self.assertIn(str(instance.build), post.call_args.kwargs["detail"])
-            self.assertIn((at - timedelta(seconds=home.PUBLIC_CHECK_INTERVAL)).isoformat(), post.call_args.kwargs["detail"])
+            self.assertIn(first_down_at.isoformat(), post.call_args.kwargs["detail"])
             self.assertEqual(post.call_args.kwargs["link"], f"https://control.example.invalid{home.HOME}?product={product.ids[0]}")
 
             at += timedelta(seconds=home.PUBLIC_CHECK_INTERVAL)
