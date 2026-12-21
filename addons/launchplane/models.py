@@ -194,7 +194,7 @@ class Lane(models.Model):
         )
         observed = read_inventory(self.env) if lanes else {}
         for lane in self:
-            actions = production_actions(lane["product_id"], observed) if lane in lanes else {}
+            actions = production_actions(lane["product_id"].sudo(), observed) if lane in lanes else {}
             lane.director_actions = actions or False
             lane.director_routed = bool(actions.get("current"))
 

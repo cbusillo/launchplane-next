@@ -4701,6 +4701,30 @@ class TestReleaseReviews(HttpCase):
             review: ReleaseReview = fixture.original["release_review_id"]
             self.assertFalse(review._superseded())  # pyright: ignore[reportPrivateUsage]
 
+    def test_director_lane_can_show_earlier_build_without_release_review_access(self) -> None:
+        fixture = self._rollback_fixture()
+        director = self._director()
+        self.assertFalse(fixture.target["release_review_id"].with_user(director).has_access("read"))
+        lane = self.env["launchplane.lane"].with_user(director).new({"lane": "production", "product_id": self.product.id})
+        observed = {
+            "lanes": [],
+            "instances": [
+                {
+                    "product_id": self.product.id,
+                    "lane": "production",
+                    "receives_visitors_for": "https://fixture.invalid",
+                    "is_update": False,
+                    "other_image": None,
+                    "generation": fixture.active.generation,
+                    "build": fixture.active.build,
+                }
+            ],
+        }
+        with patch.object(lane_models, "read_inventory", return_value=observed):
+            self.assertEqual(lane["director_actions"]["current"]["number"], fixture.original.id)
+            self.assertEqual(lane["director_actions"]["earlier"]["number"], fixture.target.id)
+            self.assertFalse(lane.with_user(self.client)["director_actions"])
+
     def test_director_routes_refuse_agents_and_rollback_cancel_checks_the_request_type(self) -> None:
         release = self._rollback_fixture().original
         director = self._director()
