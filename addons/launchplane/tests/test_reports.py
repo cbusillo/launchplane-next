@@ -149,6 +149,12 @@ class TestReports(HttpCase):
         self.assertIn("error", refused)
         self.assertEqual(product["backup_binding"], "assigned-by-admin")
 
+    def test_ticket_form_rejects_malformed_report_ids(self) -> None:
+        self._sign_in(self.accounts[0][0])
+        for parameter in ("move_request", "product"):
+            with self.subTest(parameter=parameter):
+                self.assertEqual(self._open(f"/new/ticket?{parameter}=not-a-number").status_code, 400)
+
     def test_request_links_file_and_find_only_tickets_for_that_request(self) -> None:
         client, product = self.accounts[0]
         self._sign_in(client)
