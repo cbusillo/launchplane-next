@@ -16,7 +16,7 @@ from psycopg2 import OperationalError  # pyright: ignore[reportMissingModuleSour
 from psycopg2.extensions import make_dsn  # pyright: ignore[reportMissingModuleSource]
 
 import launchplane.git_host as git_host
-from launchplane.act import DATA_UPDATE_EXIT, NeedsOperator, ReleaseWriteCheck
+from launchplane.act import DATA_UPDATE_EXIT, NeedsOperator, ReleaseWriteCheck, Stopped
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.control_release import is_control
@@ -1592,7 +1592,13 @@ class RequestStore:
     def refresh_hold(self, generation: str) -> bool:
         with self.transaction() as env:
             row = records(env, MoveRequest).search([("generation", "=", generation)], limit=1)
-            return bool(row and row["lane_id"]["hold_since"])
+            return bool(self.refresh_lane(row["lane_id"]).hold_since)
+
+    @staticmethod
+    def refresh_lane(lane: LaneRegistration) -> LaneRegistration:
+        if not lane:
+            raise Stopped("The testing registration is gone. Request a new refresh on the current lane.")
+        return lane
 
     def backup_may_have_closed_production(self, request: Request) -> bool:
         kept = self.read(request.id)
@@ -1634,13 +1640,9 @@ class RequestStore:
 
     @contextmanager
     def before_refresh_switch(self, lane_id: int | None) -> Generator[tuple[bool, dict[str, object]]]:
-        if lane_id is None:
-            raise RecordError("The refresh does not have a registered lane.")
         with self.transaction() as env:
             env.cr.execute("SELECT id FROM launchplane_lane_registration WHERE id = %s FOR UPDATE", [lane_id])  # pyright: ignore[reportUnknownMemberType]
-            lane = records(env, LaneRegistration).browse(lane_id).exists()
-            if not lane:
-                raise RecordError("The testing lane registration changed.")
+            lane = self.refresh_lane(records(env, LaneRegistration).browse(lane_id or ()).exists())
             settings: dict[str, object] = lane["settings"] or {}
             yield bool(lane.hold_since), settings
 

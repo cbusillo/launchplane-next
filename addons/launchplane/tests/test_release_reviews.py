@@ -28,6 +28,7 @@ from odoo.tools import SQL
 from pydantic import ValidationError as PayloadError
 from requests import Response
 
+import launchplane.act as act
 import launchplane.git_host as git_host
 import launchplane.instance as instance
 from launchplane.act import (
@@ -936,9 +937,12 @@ class TestReleaseReviews(HttpCase):
         self.assertEqual(accepted.invitation.build, row.build)
 
     def test_switched_refresh_failures_free_testing_without_certifying_the_copy(self) -> None:
-        for problem in ("public", "copy", "source", "receipt", "route", "busy", "delete"):
+        registration = self.env["launchplane.lane.registration"].create({"product_id": self.product.id, "name": "testing"})
+        for problem in ("public", "copy", "source", "receipt", "route", "busy", "delete", "registration"):
             with self.subTest(problem=problem), self.env.cr.savepoint():
                 row = self._testing_request(BUILD, refresh=True)
+                if problem != "registration":
+                    row["lane_id"] = registration
                 taken = self.store.take_up(row.ids[0])
                 if taken is None:
                     raise AssertionError("The refresh could not start.")
@@ -979,7 +983,6 @@ class TestReleaseReviews(HttpCase):
                     patch.object(lanes, "restore_copy", return_value=result),
                     patch.object(lanes, "refuse_to_take_from_visitors"),
                     patch.object(self.store, "displaced_data", return_value="old"),
-                    patch.object(self.store, "refresh_hold", return_value=False),
                     patch.object(self.store, "can_use_replica", return_value=problem != "receipt"),
                     patch.object(self.store, "restore_failed", return_value=False),
                     patch.object(self.store, "checked_replica") as certify,
@@ -2630,6 +2633,62 @@ class TestReleaseReviews(HttpCase):
             lanes.invitation_backup(self.proof.product, BUILD, datetime.now(UTC), defer=True, testing=testing, production=newer)
         self.assertEqual(waiting.exception.asked.build, BUILD)
 
+    def test_refresh_ends_after_its_own_archive_fails_but_can_use_another_checked_copy(self) -> None:
+        request = self.store.admit(Asked(product=self.proof.product, lane="testing", work=Work.REFRESH), self.env.uid, "damaged")
+        failed = replace(
+            self.proof.snapshot,
+            name="failed-copy",
+            guid="failed-copy",
+            facts=self.proof.snapshot.facts.model_copy(update={"generation": request.generation}),
+        )
+        lanes = BedLanes(Mock(), Mock(), self.store)
+        guest = Mock()
+        guest.checked_archives.return_value = [failed]
+        self.store.record_replica(self.product.ids[0], failed)
+        self.store.checked_replica(self.product.ids[0], failed, "Data check failed", restore_failed=True)
+        with (
+            patch.object(lanes, "production_for_testing", return_value=self.production_source),
+            patch.object(lanes, "production_pbs", return_value=nullcontext(guest)),
+            patch.object(lanes, "request_refresh_archive") as capture,
+        ):
+            with cast(TestCase, self).assertRaises(Stopped) as stopped:
+                lanes.backup_for_refresh(request, NOBODY)
+            self.assertNotIsInstance(stopped.exception, act.Waiting)
+            capture.assert_not_called()
+            guest.checked_archives.return_value = [failed, self.proof.snapshot]
+            self.assertEqual(lanes.backup_for_refresh(request, NOBODY), self.proof.snapshot)
+
+    def test_a_refresh_cannot_switch_after_its_testing_registration_is_replaced(self) -> None:
+        request = self.store.admit(Asked(product=self.proof.product, lane="testing", work=Work.REFRESH), self.env.uid, "lost-lane")
+        row = records(self.env, MoveRequest).browse(request.id)
+        lane = row["lane_id"]
+        lane.unlink()
+        self.env["launchplane.lane.registration"].create({"product_id": self.product.id, "name": "testing"})
+        with cast(TestCase, self).assertRaises(Stopped) as lost:
+            self.store.refresh_hold(request.generation)
+        self.assertNotIsInstance(lost.exception, act.Waiting)
+        for number in (request.lane_id, None):
+            with cast(TestCase, self).assertRaises(Stopped) as stopped, self.store.before_refresh_switch(number):
+                pass
+            self.assertNotIsInstance(stopped.exception, act.Waiting)
+
+    def test_refresh_without_a_testing_build_ends_unless_staff_hold_the_lane(self) -> None:
+        self.product.description = ODOO_DESCRIPTION
+        request = self.store.admit(Asked(product=self.proof.product, lane="testing", work=Work.REFRESH), self.env.uid, "gone")
+        lanes = BedLanes(Mock(), Mock(), self.store)
+        empty = LaneReading(request.product, request.lane, LaneRoute(None, None))
+        description = self.store.description(self.product)
+        for route in (
+            empty.route,
+            LaneRoute(LoadedRoute("gone", RouteStatus.ENABLED), WrittenRoute("gone", datetime.now(UTC))),
+            LaneRoute(LoadedRoute(instance.BACK_SOON, RouteStatus.ENABLED), WrittenRoute(instance.BACK_SOON, datetime.now(UTC))),
+        ):
+            with cast(TestCase, self).assertRaises(Stopped) as stopped:
+                lanes.check_refresh_source(request, description, replace(empty, route=route))
+            self.assertNotIsInstance(stopped.exception, act.Waiting)
+        with patch.object(self.store, "refresh_hold", return_value=True), cast(TestCase, self).assertRaises(RefreshWaiting):
+            lanes.check_refresh_source(request, description, empty)
+
     def test_manual_refresh_does_not_reuse_a_recent_copy_of_displaced_production_data(self) -> None:
         request = self.store.admit(Asked(product=self.proof.product, lane="testing", work=Work.REFRESH), self.env.uid, "new-source")
         newer = self.production_source.model_copy(update={"data_set": "new-production"})
@@ -2831,6 +2890,10 @@ class TestReleaseReviews(HttpCase):
             self.assertFalse(held)
             self.assertIn("Testing needs a fresh copy", str(waiting.exception))
             source = self.production_source
+            with patch.object(lanes, "read") as missing, cast(TestCase, self).assertRaises(Stopped) as lost:
+                missing.return_value.lane.return_value.active = None
+                lanes.switch_refresh(request, self.proof.snapshot, settings, action, NOBODY)
+            self.assertNotIsInstance(lost.exception, act.Waiting)
             testing_held = True
             with cast(TestCase, self).assertRaises(RefreshWaiting):
                 lanes.switch_refresh(request, self.proof.snapshot, settings, action, NOBODY)
