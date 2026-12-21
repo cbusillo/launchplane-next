@@ -686,7 +686,7 @@ class TestHome(TransactionCase):
         ):
             at = previous_sweep = first_down_at = start
             for step, guard in enumerate(("stale", "maintenance", "release", "paused", "back-soon", "", "")):
-                at = previous_sweep = first_down_at = start + timedelta(seconds=step * home.PUBLIC_CHECK_INTERVAL)
+                at = start + timedelta(seconds=step * home.PUBLIC_CHECK_INTERVAL)
                 if not guard and step == 6:
                     at += home.CHECK_FRESHNESS
                 lane.in_maintenance = guard == "maintenance"
