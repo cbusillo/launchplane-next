@@ -1940,7 +1940,8 @@ class TestReleaseReviews(HttpCase):
         connection = Mock(spec=self_move.ProductionStorage)
         connection.open.return_value = nullcontext(scratch)
         lanes = BedLanes(scratch, Mock(), self.store)
-        proxy = connection.proxy.return_value
+        proxy = Mock()
+        connection.proxy.return_value = proxy
         proxy.is_running.return_value = False
         proxy.gate.verdict.return_value.verdict = Verdict.COMMITTED
         written = WrittenRoute("serving", datetime.now(UTC))
