@@ -58,7 +58,7 @@ def saved_version_name(row: MoveRequest) -> str:
     testing: MoveRequest = review["testing_id"]
     if review.temporary_hotfix:
         version = testing if testing and testing.build == row.build else row
-        note = note_title(version.release_changes)
+        note = note_title(version.release_changes or "")
         link = version.release_source
     else:
         note = note_title(review.changes or row.release_changes or "")
@@ -169,7 +169,7 @@ def production_actions(product: Product, inventory: dict[str, Any]) -> dict[str,
     current = move_label(source)
     target = move_label(earlier)
     candidate = move_label(tested) if hotfix else {}
-    waiting = [
+    waiting: list[dict[str, Any]] = [
         {
             "number": row.ids[0],
             "kind": "rollback" if row["rollback_to_id"] else "bot-settings" if row["settings_source_id"] else "hotfix",
