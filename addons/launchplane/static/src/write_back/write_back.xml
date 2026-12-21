@@ -1,10 +1,10 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <templates xml:space="preserve">
     <t t-name="launchplane.WriteBack">
-        <div class="d-flex align-items-end gap-2 mt-3">
-            <textarea class="form-control" rows="2" placeholder="Or write back" t-model.proxy="this.state.text"
-                      t-att-disabled="this.state.sending"/>
-            <button type="button" class="btn btn-primary" t-att-disabled="this.state.sending or !this.state.text.trim()"
+        <div class="d-flex align-items-end gap-2 mt-3" t-ref="this.rootRef">
+            <textarea class="form-control" rows="2" placeholder="Or write back" t-att-value="this.draft"
+                      t-on-input="(ev) => this.draft = ev.target.value" t-att-disabled="this.state.sending"/>
+            <button type="button" class="btn btn-primary" t-att-disabled="this.state.sending or !this.draft.trim()"
                     t-on-click="() => this.send()">Send</button>
         </div>
     </t>

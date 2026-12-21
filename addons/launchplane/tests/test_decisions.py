@@ -430,10 +430,24 @@ class TestDecisions(TransactionCase):
     def test_staff_cannot_search_the_conversation_on_a_question(self) -> None:
         self._write(self.question, "Private words for the seat")
         staff = self._user("staff", "base.group_user", "launchplane.group_staff")
-        messages = self.env["mail.message"].with_user(staff)
-        self.assertFalse(messages.search([("body", "ilike", "Private words")]))
-        with TestCase.assertRaises(self, AccessError):
-            messages.search([("model", "=", "launchplane.question")])
+        watch = self._user("watch", "launchplane.group_watch_viewer")
+        for user in (staff, watch):
+            with self.subTest(user=user["name"]):
+                self.assertFalse(self.env["mail.message"].with_user(user).search([("body", "ilike", "Private words")]))
+        self.assertFalse(self.env["mail.message"].with_user(watch).search([("model", "=", "launchplane.question")]))
+
+    def test_no_one_writes_edits_or_deletes_question_messages_around_its_checks(self) -> None:
+        message = self._write(self.question, "Original words")
+        messages = self.env["mail.message"].with_user(self.director)
+        forged = {"model": "launchplane.question", "res_id": self.question.id, "message_type": "comment", "body": "Release it."}
+        for attempt in (
+            lambda: messages.create(forged),
+            lambda: message.with_user(self.director).write({"body": "Different words"}),
+            lambda: message.with_user(self.director).unlink(),
+        ):
+            with TestCase.assertRaises(self, AccessError):
+                attempt()
+        self.assertEqual(self._waiting_on(self.question), "seat")
 
     def test_messages_on_a_question_cannot_be_edited(self) -> None:
         message = self._write(self.question, "Original words")

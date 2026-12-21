@@ -25,7 +25,7 @@ QUESTION_FIELDS = {"subject", "why", "recommendation", "otherwise", "yes_label",
 PROPOSAL_FIELDS = {"question_id", "reading", "turn_id"}
 TURNS = [("you", "Needs you"), ("seat", "With a seat"), ("answered", "Answered")]
 REFUSED_MESSAGE = "This message looks like it contains a secret. Send it again without the secret."
-SEAT_POST_FIELDS = {"body", "message_type", "subtype_xmlid"}
+POST_FIELDS = {"body", "message_type", "subtype_xmlid"}
 
 
 def is_director_session(env: api.Environment) -> bool:
@@ -166,11 +166,12 @@ SELECT q.id,
 
 def _line(text: str, meta: str, kind: str, *, mine: bool) -> Markup:
     if kind != "comment":
-        return Markup('<div class="text-center text-muted small my-3">%s<br/>%s</div>') % (text, meta)
-    side, tone = ("align-items-end", "text-bg-primary") if mine else ("align-items-start", "bg-body-secondary")
+        style = "white-space: pre-wrap; overflow-wrap: anywhere"
+        return Markup('<div class="text-center text-muted small my-3" style="%s">%s\n%s</div>') % (style, text, meta)
+    side, tone = ("align-items-end", "text-bg-primary") if mine else ("align-items-start", "bg-body border")
     return Markup(
         '<div class="d-flex flex-column %s mb-2">'
-        '<div class="%s rounded-3 px-3 py-2" style="max-width: 85%%; white-space: pre-wrap">%s</div>'
+        '<div class="%s rounded-3 px-3 py-2" style="max-width: 85%%; white-space: pre-wrap; overflow-wrap: anywhere">%s</div>'
         '<div class="text-muted small mt-1">%s</div></div>'
     ) % (side, tone, text, meta)
 
@@ -269,6 +270,7 @@ class Question(models.Model):
             question.source = ", ".join(filter(None, [question.sudo()["create_uid"]["name"], number, asked]))
 
     @api.depends("message_ids")  # pyright: ignore[reportUntypedFunctionDecorator, reportUnknownMemberType]
+    @api.depends_context("tz")  # pyright: ignore[reportUntypedFunctionDecorator, reportUnknownMemberType]
     def _compute_conversation(self) -> None:
         for question in self:
             question.conversation = Markup("").join(question._lines())
@@ -286,7 +288,7 @@ class Question(models.Model):
             text = words.get(str(message.id)) or plain_text(message["body"])
             mine = message["author_id"] != seat
             who = self.env._("You") if mine else str(seat["name"])  # pyright: ignore[reportUnknownMemberType]
-            when = format_datetime(self.env, message["date"], dt_format="MMM d, h:mm a")
+            when = format_datetime(self.env, message["date"], tz=str(self.env.tz), dt_format="MMM d, h:mm a")
             lines.append(_line(text, f"{who} · {when}", message["message_type"], mine=mine))
         return lines
 
@@ -316,6 +318,9 @@ class Question(models.Model):
         self.ensure_one()
         body = kwargs.get("body")
         text = plain_text(body)
+        if not text.strip():
+            # noinspection PyProtectedMember
+            raise UserError(self.env._("Write a message before sending."))  # pyright: ignore[reportUnknownMemberType]
         if isinstance(body, str) and not isinstance(body, Markup):
             kwargs["body"] = plaintext2html(body)
         seat = self.env.uid == self.sudo()["create_uid"].id
@@ -323,23 +328,22 @@ class Question(models.Model):
             _director_session(self.sudo(False).env)
         refuse_secrets(self.env, text, body if isinstance(body, str) else "")
         if seat:
-            return self._post_as_seat(kwargs)
+            return self._post(kwargs)
         with self.env.cr.savepoint():
-            # noinspection PyUnnecessaryCast
-            message = cast(models.BaseModel, post(**kwargs))
-            if text:
-                self._keep_words(message, text)
+            message = self._post(kwargs)
+            self._keep_words(message, text)
         return message
 
-    def _post_as_seat(self, kwargs: dict[str, object]) -> models.BaseModel:
+    def _post(self, kwargs: dict[str, object]) -> models.BaseModel:
         self.sudo(False).check_access("read")
-        if extra := set(kwargs) - SEAT_POST_FIELDS:
+        if extra := set(kwargs) - POST_FIELDS:
             # noinspection PyProtectedMember
-            raise AccessError(self.env._("A seat sends only a body: %s is not accepted.", ", ".join(sorted(extra))))  # pyright: ignore[reportUnknownMemberType]
-        # A seat posts the way Odoo's chatter does: as itself, once its access to the question is checked.
-        seat_post = super(Question, self.sudo()).message_post  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
+            refusal = self.env._("A message on a question carries only its words: %s is not accepted.", ", ".join(sorted(extra)))  # pyright: ignore[reportUnknownMemberType]
+            raise AccessError(refusal)
+        # Messages on a question change only here, as the sender, once the checks above pass.
+        post = super(Question, self.sudo()).message_post  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
         # noinspection PyUnnecessaryCast
-        return cast(models.BaseModel, seat_post(**kwargs))
+        return cast(models.BaseModel, post(**kwargs))
 
     def _keep_words(self, message: models.BaseModel, text: str) -> None:
         said: datetime = message["date"]
@@ -366,7 +370,7 @@ class Question(models.Model):
 
     def _log(self, line: str) -> int:
         thread: Any = self.sudo()
-        return thread._message_log(body=line, author_id=self.env.user["partner_id"].id).id
+        return thread._message_log(body=plaintext2html(line), author_id=self.env.user["partner_id"].id).id
 
     def _notify_thread(self, message: models.BaseModel, **kwargs: object) -> list[dict[str, object]]:
         # A question is answered in Launchplane; no message on it sends an email or an inbox notice.
@@ -413,9 +417,6 @@ class Question(models.Model):
         return True
 
     def action_write_back(self, text: object) -> bool:
-        if not isinstance(text, str) or not text.strip():
-            # noinspection PyProtectedMember
-            raise UserError(self.env._("Write a message before sending."))  # pyright: ignore[reportUnknownMemberType]
         self.message_post(body=text, message_type="comment", subtype_xmlid="mail.mt_comment")  # pyright: ignore[reportUnknownMemberType]
         return True
 
@@ -459,7 +460,8 @@ class Decision(models.Model):
             reading = str(values.get("reading") or "")
             refuse_secrets(self.env, reading)
             # noinspection PyProtectedMember
-            message = question._log(self.env._("I took that as: %s", reading))  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType]
+            line = self.env._("From: %(words)s\nI took that as: %(reading)s", words=turn["text"], reading=reading)  # pyright: ignore[reportUnknownMemberType]
+            message = question._log(line)  # pyright: ignore[reportPrivateUsage]
             proposed = values | {"state": "proposed", "message_id": message}
             rows |= super(Decision, self.with_context({})).create([proposed])  # pyright: ignore[reportUnknownMemberType]
         return rows
