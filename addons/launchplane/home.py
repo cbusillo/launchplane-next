@@ -52,7 +52,7 @@ type LaneKey = tuple[int, str]
 PUBLIC_CHECK_INTERVAL = 30
 CHECK_FRESHNESS = timedelta(seconds=2 * PUBLIC_CHECK_INTERVAL)
 UNREAD_NOTICE_AFTER = timedelta(minutes=2)
-HOST_UNREAD = "Launchplane could not read the production host."
+HOST_UNREAD = "Launchplane could not verify production from its host."
 WATCH_ORIGIN = "https://launchplane-testing.shinycomputers.com"
 WATCH_DAY = Path("/volumes/data/.launchplane-home-day")
 ALERT_WEBHOOK_FILE = Path("/run/secrets/launchplane-alerts/discord-webhook")
@@ -160,8 +160,12 @@ def save_public_checks(env: api.Environment, targets: dict[int, Target], results
             "observed": at,
             "checked": previous_check if result.outcome is Outcome.STUCK else at,
         }
-        gap = isinstance(previous, datetime) and at - previous >= CHECK_FRESHNESS
-        if not row or not same or row.outcome != result.outcome or (gap and row.outcome != Outcome.STUCK):
+        gap = isinstance(previous, datetime) and (
+            at - previous >= CHECK_FRESHNESS if isinstance(target, ManagedTarget) else at - previous > CHECK_FRESHNESS
+        )
+        if not isinstance(target, ManagedTarget) and (
+            not row or not same or row.outcome != result.outcome or (gap and row.outcome != Outcome.STUCK)
+        ):
             new.append(values | {"previous_observed": previous if same else False})
         latest_values = values | alert_values(row if same else None, result, gap, at)
         if row:
@@ -208,7 +212,7 @@ def deliver_production_notice(env: api.Environment, row: PublicCheck, result: Re
         detail = f"{result.reason} Since {since}. Production release: {release}."
         return post_notice(webhook, row["product_id"].display_name, result.outcome, link=link, detail=detail)
     link = urljoin(origin, product_form_path(env, number)) if origin else ""
-    return post_notice(webhook, row["product_id"].name, result.outcome, link=link)
+    return post_notice(webhook, row["product_id"].display_name, result.outcome, link=link)
 
 
 def send_public_notices(registry: Registry, results: dict[int, Result], stopped: Event) -> None:
@@ -354,7 +358,7 @@ def observe(snapshot: inventory.Snapshot | None) -> Observed:
 
 def managed_check(snapshot: inventory.Snapshot, check: LaneCheck | None, number: int, now: datetime) -> ManagedCheck:
     if check is None or now - check.at >= CHECK_FRESHNESS:
-        return ManagedCheck(Outcome.STUCK, at=now)
+        return ManagedCheck(Outcome.STUCK, HOST_UNREAD, at=now)
     lane, address, active = check.lane, check.address, check.active
     if (
         lane.a_move_is_at_work
@@ -366,24 +370,29 @@ def managed_check(snapshot: inventory.Snapshot, check: LaneCheck | None, number:
         return ManagedCheck(Outcome.STUCK, at=check.at)
     owner = snapshot.owners.get((lane.product, lane.lane, str(active.generation))) if active else None
     build = active.build if active and owner == number else None
-    if address and address.answers is False:
+    if address_down(check):
         return ManagedCheck(Outcome.DOWN, "Production stopped answering.", check.at, build)
     if check.serving:
         return ManagedCheck(Outcome.HEALTHY, "Production is answering again.", check.at, build)
-    return ManagedCheck(Outcome.STUCK, at=check.at)
+    return ManagedCheck(Outcome.STUCK, HOST_UNREAD, check.at, build)
 
 
 def read_managed_checks(env: api.Environment, host_id: int, lanes: dict[int, Target]) -> dict[int, Result]:
     host = records(env, HostRecord).browse(host_id).exists()
-    try:
-        if not host:
-            raise inventory.InventoryUnavailable(HOST_UNREAD)
-        snapshot = inventory.read_inventory(env, set(lanes), host_connection(host))
-    except ContainerHostError, inventory.InventoryUnavailable:
-        now = datetime.now(UTC)
-        return {number: ManagedCheck(Outcome.STUCK, HOST_UNREAD, now) for number in lanes}
-    observed = observe(snapshot)
+    snapshot = None
+    observed = Observed()
+    if host:
+        try:
+            snapshot = inventory.read_inventory(env, set(lanes), host_connection(host))
+            observed = observe(snapshot)
+        except ContainerHostError, inventory.InventoryUnavailable:
+            snapshot = None
+        except Exception:
+            _logger.exception("The production host check failed for host %s.", host_id)
+            snapshot = None
     now = datetime.now(UTC)
+    if snapshot is None:
+        return {number: ManagedCheck(Outcome.STUCK, HOST_UNREAD, now) for number in lanes}
     return {number: managed_check(snapshot, observed.checks.get((number, "production")), number, now) for number in lanes}
 
 
@@ -418,12 +427,16 @@ def move_surface(move: MoveRequest) -> Surface | None:
     return None
 
 
+def address_down(check: LaneCheck | None) -> bool:
+    return bool(
+        check and not check.paused and check.address and check.address.answers is False and not check.address.shows_back_soon_page
+    )
+
+
 def lane_surface(check: LaneCheck | None, unread: bool, move: MoveRequest, data: DataHealth, failed: MoveRequest | None) -> Surface:
-    address = check.address if check else None
-    paused = check and check.paused
-    if paused and not failed:
+    if check and check.paused and not failed:
         return Surface("Paused")
-    if not paused and address and address.answers is False and not address.shows_back_soon_page:
+    if address_down(check):
         return Surface("Down", "Site unreachable")
     surface = move_surface(move)
     if surface and surface.label != "Scheduled":

@@ -685,7 +685,7 @@ class TestHome(TransactionCase):
             patch.object(home, "post_notice", return_value=True) as post,
         ):
             at = start
-            for step, guard in enumerate(("maintenance", "release", "paused", "stale", "", "")):
+            for step, guard in enumerate(("stale", "maintenance", "release", "paused", "", "")):
                 at = start + timedelta(seconds=step * home.PUBLIC_CHECK_INTERVAL)
                 lane.in_maintenance = guard == "maintenance"
                 lane.a_move_is_at_work = guard == "release"
@@ -693,6 +693,8 @@ class TestHome(TransactionCase):
                 instance = instance.model_copy(update={"state": state})
                 read.return_value = snapshot(start - home.CHECK_FRESHNESS if guard == "stale" else at)
                 home.sweep_public_checks(registry, Event())
+                saved = home.latest_public_checks(self.env, [product.ids[0]])[product.ids[0]]
+                self.assertEqual(saved.outcome, Outcome.STUCK if guard else Outcome.DOWN, guard)
                 self.assertEqual(post.call_count, int(step == 5), guard)
             self.assertEqual(read.call_count, 6)
             self.assertEqual(read.call_args.args[1], {product.ids[0]})
@@ -702,12 +704,15 @@ class TestHome(TransactionCase):
             self.assertEqual(post.call_args.kwargs["link"], f"https://control.example.invalid{home.HOME}?product={product.ids[0]}")
 
             at += timedelta(seconds=home.PUBLIC_CHECK_INTERVAL)
+            targets = home.production_targets(self.env)
+            read.side_effect = InventoryUnavailable("unreachable")
+            unread = home.read_managed_checks(self.env, host.ids[0], targets)[product.ids[0]]
+            read.side_effect = None
             for elapsed in range(
                 0, int(home.UNREAD_NOTICE_AFTER.total_seconds()) + 2 * home.PUBLIC_CHECK_INTERVAL, home.PUBLIC_CHECK_INTERVAL
             ):
-                unread = home.ManagedCheck(Outcome.STUCK, home.HOST_UNREAD, at + timedelta(seconds=elapsed))
-                samples: dict[int, Result] = {product.ids[0]: unread}
-                home.record_production_checks(registry, home.production_targets(self.env), samples, Event())
+                samples = {product.ids[0]: replace(unread, at=at + timedelta(seconds=elapsed))}
+                home.record_production_checks(registry, targets, samples, Event())
                 self.assertEqual(post.call_count, 1 + int(timedelta(seconds=elapsed) >= home.UNREAD_NOTICE_AFTER))
             self.assertEqual(post.call_args.args[-1], Outcome.STUCK)
 
@@ -725,20 +730,7 @@ class TestHome(TransactionCase):
                 at += timedelta(seconds=home.PUBLIC_CHECK_INTERVAL)
                 self.assertEqual(post.call_count, 3)
             self.assertEqual(post.call_args.args[-1], Outcome.HEALTHY)
-
-    def test_failed_host_read_remains_unconfirmed(self) -> None:
-        product = self._product("unread-host-site")
-        host = self._external_host()
-        records(self.env, LaneRegistration).sudo().create(
-            {"product_id": product.ids[0], "name": "production", "host_id": host.ids[0]}
-        )
-        with (
-            patch.object(home, "host_connection"),
-            patch.object(inventory, "read_inventory", side_effect=InventoryUnavailable("unreachable")),
-        ):
-            result = home.read_managed_checks(self.env, host.ids[0], home.production_targets(self.env))[product.ids[0]]
-        self.assertEqual(result.outcome, Outcome.STUCK)
-        self.assertTrue(result.reason)
+        self.assertFalse(records(self.env, home.PublicCheck).search([("product_id", "=", product.ids[0]), ("latest", "=", False)]))
 
     def test_a_recovered_check_preserves_the_observation_gap(self) -> None:
         product = self._product("external")
