@@ -272,12 +272,12 @@ def sample_public_checks(registry: Registry, stopped: Event, previous_sweep: dat
             for number, row in latest_public_checks(env, list(targets)).items()
             if (at := row.observed)
         }
-    public = {number: target for number, target in targets.items() if not isinstance(target, ManagedTarget)}
+    public: dict[int, Target] = {number: target for number, target in targets.items() if not isinstance(target, ManagedTarget)}
     if public and not stopped.is_set():
         order = sorted(public, key=lambda number: last_attempt.get(number, datetime.min.replace(tzinfo=UTC)))
+        # noinspection PyBroadException
         try:
             results = asyncio.run(check_products({number: public[number] for number in order}))
-        # noinspection PyBroadException
         except Exception:
             _logger.exception("The public production sweep failed.")
             results = {number: Result(Outcome.STUCK, "Public check unavailable") for number in public}
@@ -396,12 +396,12 @@ def read_managed_checks(env: api.Environment, host_id: int, lanes: Mapping[int, 
     snapshot = None
     observed = Observed()
     if host:
+        # noinspection PyBroadException
         try:
             snapshot = inventory.read_inventory(env, set(lanes), host_connection(host))
             observed = observe(snapshot)
         except ContainerHostError, inventory.InventoryUnavailable:
             snapshot = None
-        # noinspection PyBroadException
         except Exception:
             _logger.exception("The production host check failed for host %s.", host_id)
             snapshot = None
