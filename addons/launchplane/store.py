@@ -544,20 +544,14 @@ class RequestStore:
             product = self.registration(env, instance.product, registration)
             if not isinstance(instance.generation, str):
                 raise NeedsOperator("The original instance does not identify a registered release.")
-            row = records(env, MoveRequest).search(
-                [
-                    ("product_id", "=", product.id),
-                    ("lane", "=", instance.lane),
-                    ("generation", "=", instance.generation),
-                    ("work", "=", Work.MOVE),
-                ],
-                limit=1,
-            )
-            if not row:
+            row = records(env, MoveRequest).search([("generation", "=", instance.generation)])
+            if not row or (row["product_id"], row.lane, row.work) != (product, instance.lane, Work.MOVE):
                 raise NeedsOperator("The running production release does not belong to this registration. Its data was left alone.")
             saved = row["accepted_description"]
             description = product_description(saved) if saved else self.description(product)
-            if instance.settings_revision != description.settings_revision:
+            if instance.settings_revision != description.settings_revision and (
+                not saved or instance.settings_revision != description.revision(exclude_unset=True)
+            ):
                 raise NeedsOperator("The original instance's released description could not be verified.")
             try:
                 return description.model_copy(update={"sizing": Size.from_mark(instance.size_mark)})
