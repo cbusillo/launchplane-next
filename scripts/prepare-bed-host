@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-if [[ ( $# != 5 && $# != 6 ) || ! $3 =~ ^[a-z0-9][a-z0-9-]{0,62}$ || ! $4 =~ ^[a-z0-9][a-z0-9.-]*\.shiny$ || ! $5 =~ ^[0-9]+$ || ! ${6:-30} =~ ^([1-9]|[12][0-9]|30)$ ]]; then
-    echo 'Usage: prepare-bed-host CONTROL_HELPER SCRATCH_HELPER NAME SCRATCH_ADDRESS CLIENT_DAYS [SERVER_DAYS]' >&2
+if [[ ( $# != 5 && $# != 6 && $# != 7 ) || ! $3 =~ ^[a-z0-9][a-z0-9-]{0,62}$ || ! $4 =~ ^[a-z0-9][a-z0-9.-]*\.shiny$ || ! $5 =~ ^[0-9]+$ || ! ${6:-30} =~ ^([1-9]|[12][0-9]|30)$ ]]; then
+    echo 'Usage: prepare-bed-host CONTROL_HELPER SCRATCH_HELPER NAME SCRATCH_ADDRESS CLIENT_DAYS [SERVER_DAYS [ASSIGNED_IPV4]]' >&2
     exit 2
 fi
 control=$1 scratch=$2 name=$3 address=$4 days=$5 server_days=${6:-30}
@@ -11,14 +11,16 @@ if [[ ${control##*/} != lp-control-tb* || ${scratch##*/} != lp-scratch-tb* || $a
     exit 2
 fi
 scratch_port="tcp://$address:2396"
-scratch_ip=$(uv run --locked python - "$scratch" "$address" <<'PYTHON'
+scratch_ip=$(uv run --locked python - "$scratch" "$address" "${7:-}" <<'PYTHON'
 import os
 import sys
 
 from tests.backup_fixture import verify_bed_address
 from tests.bed_dns import BED_DNS_SERVER, DEFAULT_BED_DNS
 
-print(verify_bed_address("scratch", sys.argv[1], sys.argv[2], os.getenv(BED_DNS_SERVER, DEFAULT_BED_DNS)))
+print(verify_bed_address(
+    "scratch", sys.argv[1], sys.argv[2], os.getenv(BED_DNS_SERVER, DEFAULT_BED_DNS), assigned_ip=sys.argv[3],
+))
 PYTHON
 )
 control_identity=$("$control" 'cat /etc/machine-id')
@@ -36,13 +38,8 @@ install_file() {
     "$helper" "$remote" < "$source"
 }
 
-"$scratch" '
-    set -eu
-    if ! dpkg-query -W haproxy socat >/dev/null 2>&1; then
-        DEBIAN_FRONTEND=noninteractive apt-get -qq install -y --no-install-recommends haproxy socat >&2
-    fi
-    install -d -m 0700 /etc/launchplane-docker-tls /var/lib/launchplane-docker-tls
-'
+./scripts/prepare-bed-packages "$scratch"
+"$scratch" 'install -d -m 0700 /etc/launchplane-docker-tls /var/lib/launchplane-docker-tls'
 install_file "$scratch" /opt/launchplane-host-access.py deploy/odoo/host_access.py
 install_file "$scratch" /etc/systemd/system/launchplane-docker-tls.service deploy/odoo/launchplane-docker-tls.service
 for unit in launchplane-host-trust.service launchplane-host-trust.timer; do

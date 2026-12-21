@@ -316,6 +316,7 @@ def test_the_web_key_cannot_drive_the_renewal_inbox() -> None:
     on_control(f"docker exec {web} test ! -e /run/launchplane/executor-tls")
 
 
+@pytest.mark.isolated_bed
 def test_host_card_names_a_worker_which_is_still_stopped_after_restart(renewal_card: Callable[[int], dict[str, str]]) -> None:
     host = attach()
     address = socket.gethostbyname(PEER_ADDRESS)
@@ -782,6 +783,7 @@ def test_the_timer_renews_with_both_roles_and_refuses_the_old_key_without_interr
 
 
 @optional_bed_fixture(os.getenv("LAUNCHPLANE_DOCKER_RESTART_PROOF") != "1", reason="requires the assigned scratch restart watch")
+@pytest.mark.isolated_bed
 def test_measure_visitor_interruption_during_a_standalone_docker_daemon_restart() -> None:
     host = attach()
     assert peer('docker info --format "{{.LiveRestoreEnabled}}"') == "true"
@@ -806,6 +808,7 @@ def test_measure_visitor_interruption_during_a_standalone_docker_daemon_restart(
         print(f"Docker restart visitors by site (answered, refused, longest refusal in seconds): {counts}")  # noqa: T201
 
 
+@pytest.mark.isolated_bed
 def test_database_aware_outside_monitor_recovers_after_database_stops() -> None:
     def passes() -> bool:
         try:
@@ -855,6 +858,7 @@ def test_database_aware_outside_monitor_recovers_after_database_stops() -> None:
     os.getenv("LAUNCHPLANE_HOST_REBOOT_PROOF") != "1" or not os.getenv("LAUNCHPLANE_SCRATCH_REBOOT_SHELL"),
     reason="requires the seat's Proxmox reboot command for the assigned scratch",
 )
+@pytest.mark.isolated_bed
 def test_a_scratch_reboot_recovers_the_products_and_the_control_worker_starts_after_reboot(
     renewal_card: Callable[[int], dict[str, str]],
 ) -> None:

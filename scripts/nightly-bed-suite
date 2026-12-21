@@ -32,26 +32,11 @@ fi
 
 run=$(mktemp -d "$nightly/nightly-run-XXXXXXXX")
 out="$watch/launchplane-next-$(git rev-parse --short HEAD)-${run:t}"
-beds="$run/beds.txt"
-allocation_log="$run/bed-up.log"
-retire=0
-retire_beds() {
-    local ids
-    ids=$(sed -n 's/^Made beds: \([0-9][0-9 ]*\) on prox-main; finishing each\.$/\1/p' "$allocation_log")
-    if [[ -z $ids ]]; then
-        ids=$(sed -n 's|^http://lp-tb\(3[0-9][02468]\)\.shiny:8701 .*|\1|p' "$beds")
-    fi
-    if [[ -n $ids ]] && ! "$watch/bed-down" "${=ids}"; then
-        echo "Could not retire the beds assigned in $beds. See $allocation_log for allocation details."
-        return 1
-    fi
-}
 finish_run() {
     local result=$?
     trap - EXIT
-    if (( retire )) && ! retire_beds && (( result == 0 )); then
-        result=1
-    fi
+    if [[ -n ${unit_pid:-} ]]; then wait "$unit_pid" || true; fi
+    if [[ -n ${inspection_pid:-} ]]; then wait "$inspection_pid" || true; fi
     if (( result )); then
         echo "FAILED $sha: $out (exit $result; run files in $run)"
     fi
@@ -61,48 +46,46 @@ trap finish_run EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
-printf 'Nightly full bed suite for %s\n' "$sha" > "$run/asked.md"
 export LAUNCHPLANE_BED_REGISTRY_ENV="$HOME/.config/launchplane-next-builder/registry.env"
 unset CHECK_TESTS PYTEST_ADDOPTS LAUNCHPLANE_EXECUTOR_PROOF
-uv run python -m tests.nightly_results --collect "$run/collection.json" "$sha"
-retire=1
-if ! LP_CHECKOUT=$PWD "$watch/bed-up" 2 > "$beds" 2> "$allocation_log"; then
-    cat "$allocation_log" >&2
-    echo "Could not allocate fresh beds. See $allocation_log."
-    exit 1
-fi
-cat "$allocation_log" >&2
-if ! OUT_TAG=${run:t} NO_CHECKER=1 LAUNCHPLANE_NIGHTLY_REPORTS=1 uv run python -m tests.bed_booking prox-main /bin/zsh -es -- \
-    "$watch/run-check.sh" "$checkout" "$run/asked.md" "$beds" <<'BOOKED' || [[ ! -s "$out/DONE" ]]; then
-uv run python - "$4" <<'PYTHON'
-from pathlib import Path
-from shlex import split
-import os
-import sys
-from tests.backup_fixture import Bed
-from tests.bed_dns import BED_DNS_SERVER, DEFAULT_BED_DNS
 
-rows = Path(sys.argv[1]).read_text().splitlines()
-server = os.getenv(BED_DNS_SERVER, DEFAULT_BED_DNS)
-beds = [Bed(*split(row), dns_server=server) for row in rows if row.strip() and not row.startswith("#")]
-if len(beds) != 2 or beds[0].number == beds[1].number:
-    raise SystemExit("The nightly needs two distinct assigned beds.")
-for bed in beds:
-    bed.verify()
-PYTHON
-exec "$@"
-BOOKED
-    echo "The bed suite did not complete successfully."
-    exit 1
+uv run python -m tests.nightly_results --collect "$run/collection.json" "$sha" || exit $?
+(
+    lockf "$watch/.unit-db.lock" env LAUNCHPLANE_TEST_DATABASE=postgresql://postgres:test@127.0.0.1:55432/postgres \
+        uv run pytest -p no:cacheprovider -q > "$run/unit-full.txt" 2>&1
+) &
+unit_pid=$!
+(
+    lockf -t 600 "$watch/.inspect.lock" /bin/sh -c './scripts/inspect || true' > "$run/inspect.txt" 2>&1
+    if grep -q "^UNKNOWN: Another inspection" "$run/inspect.txt"; then exit 1; fi
+) &
+inspection_pid=$!
+timings="$nightly/bed-durations.txt"
+timing_input="$timings"
+if [[ ! -r $timing_input ]]; then timing_input="$watch/bed-durations.txt"; fi
+bed_status=0
+uv run python -m tests.nightly_beds prox-main "$watch/keys/bed_ed25519" "$run/collection.json" "$out" \
+    --qualify "$sha" "${run:t}" --durations "$timing_input" > "$run/receipt.json" || bed_status=$?
+unit_status=0
+inspection_status=0
+wait "$unit_pid" || unit_status=$?
+unit_pid=
+wait "$inspection_pid" || inspection_status=$?
+inspection_pid=
+if (( bed_status )); then exit "$bed_status"; fi
+if (( unit_status )); then
+    echo "The unit suite failed. See $run/unit-full.txt."
+    exit "$unit_status"
 fi
-retire=0
-retire_beds
+if (( inspection_status )); then
+    echo "The nightly could not book its inspection. See $run/inspect.txt."
+    exit "$inspection_status"
+fi
 if [[ $(git rev-parse HEAD) != "$sha" ]] || ! git diff --quiet "$sha"; then
     echo "The tested checkout changed during qualification."
     exit 1
 fi
-record=$(uv run python -m tests.nightly_results "$out" "$run/collection.json" "$sha" "${run:t}")
-blob=$(printf '%s\n' "$record" | git hash-object -w --stdin)
+blob=$(git hash-object -w --stdin < "$run/receipt.json")
 tree=$(printf '100644 blob %s\tbed-suite-pass\n' "$blob" | git mktree)
 parents=(-p "$sha")
 if [[ -n $previous ]] && ! git merge-base --is-ancestor "$previous" "$sha"; then
@@ -113,5 +96,8 @@ receipt=$(git -c user.name='Launchplane nightly' -c user.email='launchplane-nigh
 if ! "$github/git-push-as-bot" --worktree "$checkout" origin "$receipt:$ref"; then
     echo "The passed marker was not published."
     exit 1
+fi
+if ! cp "$out/durations.txt" "$timings.new" || ! mv "$timings.new" "$timings"; then
+    echo "The passed run could not refresh the scheduling timings."
 fi
 echo "PASSED $sha: $out"

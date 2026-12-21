@@ -33,6 +33,10 @@ def write_wrapper(path: Path, name: str, address: str, server: str, keys: Path) 
     address, server = str(IPv4Address(address)), str(ip_address(server))
     if bed_dns_answers(server, name) != [address]:
         raise ValueError(f"DNS at {server} has not confirmed {name} at {address}.")
+    write_guest_wrapper(path, name, address, keys / "bed_ed25519", keys / "known_hosts", "accept-new")
+
+
+def write_guest_wrapper(path: Path, name: str, address: str, identity: Path, known_hosts: Path, checking: str = "yes") -> None:
     ssh = shlex.join(
         [
             "ssh",
@@ -43,14 +47,14 @@ def write_wrapper(path: Path, name: str, address: str, server: str, keys: Path) 
             "-o",
             "IdentitiesOnly=yes",
             "-o",
-            f"IdentityFile={keys / 'bed_ed25519'}",
+            f"IdentityFile={identity}",
             "-o",
-            f"UserKnownHostsFile={keys / 'known_hosts'}",
+            f"UserKnownHostsFile={known_hosts}",
             "-o",
-            "StrictHostKeyChecking=accept-new",
+            f"StrictHostKeyChecking={checking}",
             "-o",
             f"HostKeyAlias={name}",
-            f"root@{address}",
+            f"root@{IPv4Address(address)}",
         ]
     )
     with NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as stream:

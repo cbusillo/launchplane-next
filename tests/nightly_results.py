@@ -27,8 +27,13 @@ def shard_report_args(command: list[str], *, enabled: bool) -> list[str]:
     return [*command, f"--report-log={shards[0].with_suffix('.jsonl')}"]
 
 
+def group_plan_file(collection: Path) -> Path:
+    return collection.with_suffix(".groups.json")
+
+
 class FullCollection:
     cases: dict[str, list[str]]
+    groups: dict[str, list[str]]
 
     def pytest_collection_finish(self, session: pytest.Session) -> None:
         self.cases = {
@@ -39,6 +44,11 @@ class FullCollection:
         }
         if len(self.cases) != len(session.items):
             raise ValueError("The full bed collection contains duplicate cases.")
+        self.groups = {}
+        for item in session.items:
+            node = item.nodeid
+            name = node.partition("[")[0] if item.get_closest_marker("isolated_bed") else node.partition("::")[0]
+            self.groups.setdefault(name, []).append(node)
 
 
 def case_result(node: str, reports: list[tuple[str, str]], skipped: dict[str, str], assignment: Path) -> str | None:
@@ -113,7 +123,9 @@ def main() -> None:
         status = pytest.main(["--collect-only", "-p", "no:cacheprovider", "-q", *modules], plugins=[collection])
         if status != pytest.ExitCode.OK:
             sys.exit(status)
-        Path(sys.argv[2]).write_text(json.dumps(collection.cases))
+        path = Path(sys.argv[2])
+        path.write_text(json.dumps(collection.cases))
+        group_plan_file(path).write_text(json.dumps(collection.groups))
         return
     out, collected, revision, run = sys.argv[1:]
     try:
