@@ -8,7 +8,7 @@ from urllib.parse import quote
 
 import pytest
 
-from launchplane.act import OutsideWriterWaiting, RefreshWaiting, Stopped
+from launchplane.act import NeedsOperator, OutsideWriterWaiting, RefreshWaiting, Stopped
 from launchplane.container_host import ContainerHost
 from launchplane.guest_backup import GuestBackup
 from launchplane.instance import LaneBuild
@@ -657,9 +657,8 @@ def test_a_retry_after_the_moved_bot_serves_only_checks_its_backup_and_never_tou
     )
     host.is_returned.return_value = False
     for lane in changed:
-        with pytest.raises(RefreshWaiting) as waiting:
+        with pytest.raises(NeedsOperator, match="does not run"):
             await_moved_backup(host, facts, lane, by)
-        assert waiting.value.actor == OutsideWriterWaiting.operator
     host.is_returned.return_value = True
     ended = await_moved_backup(host, facts, moved_lane(GENERATION, state="stopped"), by)
     assert (ended.outcome, ended.container_receiving_visitors) == (Outcome.PUBLIC_CHECK_FAILED, None)

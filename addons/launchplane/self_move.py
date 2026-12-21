@@ -1123,12 +1123,12 @@ class BedLanes(Lanes):
         lane = self.read(Scope(lane=(request.product, request.lane), storage=False)).lane(request.product, request.lane)
         active = lane.active
         if active is None or active.data_set != result.data_set:
-            raise NeedsOperator(f"Testing's new route could not be confirmed. The displaced data set {name} was kept.")
+            raise Stopped(f"Testing's new route could not be confirmed. The displaced data set {name} was kept.")
         found = lane.data_set(name)
         if found is None:
             return
         if any(part.data_set == name for part in (*lane.instances, *lane.background_services)):
-            raise NeedsOperator(f"A part still uses the displaced testing data set {name}. It was kept.")
+            raise Stopped(f"A part still uses the displaced testing data set {name}. It was kept.")
         witness.hold()
         try:
             storage = self.scratch.lane_storage()
@@ -1140,7 +1140,7 @@ class BedLanes(Lanes):
                 self.refuse_to_take_from_visitors(DeleteDataSet(found))
                 self.scratch.delete_data_set(found, automatic=True)
         except ContainerHostError as error:
-            raise NeedsOperator(
+            raise Stopped(
                 f"Testing serves its new data. Displaced data set {name} could not be retired or secured: {error}"
             ) from error
 
@@ -1148,13 +1148,13 @@ class BedLanes(Lanes):
         lane = self.scratch.read_for_move((request.product, request.lane))
         pair = next((each for each in lane.data_sets if each.data_set == result.data_set), None)
         if pair is None or pair.generation != request.generation or request.product_id is None:
-            raise NeedsOperator("Could not identify the testing copy that received visitors.")
+            raise Stopped("Could not identify the testing copy that received visitors.")
         storage = self.scratch.lane_storage()
         replica = storage.restored_snapshot(pair.data_set)
         if replica is None or not replica.received or replica.facts.registration != request.product_id:
-            raise NeedsOperator("Could not verify which replica supplied the testing copy that received visitors.")
+            raise Stopped("Could not verify which replica supplied the testing copy that received visitors.")
         if not (self.store.can_use_replica(request.product_id, replica) or self.store.restore_failed(request.product_id, replica)):
-            raise NeedsOperator("The replica that supplied the testing copy no longer has a verified receipt.")
+            raise Stopped("The replica that supplied the testing copy no longer has a verified receipt.")
         self.finish_displaced(request, result, witness)
         self.store.checked_replica(request.product_id, replica, build=result.build, data_set=result.data_set)
 

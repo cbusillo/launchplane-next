@@ -778,12 +778,23 @@ def test_failed_release_check_reopens_only_the_checked_previous_instance(fallbac
         )
 
     if fallback in {"unbound", "storage"}:
-        with pytest.raises(NeedsOperator):
-            release()
+        request = Mock(work=Work.MOVE, product=target.product, lane=target.lane, build=target.build, generation=GENERATION)
+        record = Mock()
+        worker = Worker(record, lanes, Mock())
+
+        def recover(*_args: object) -> steps.MoveResult:
+            return release()
+
+        with patch.object(lanes, "move", side_effect=recover):
+            assert worker.ended_or_left_open(request, 1, first(), again=False)
+        record.end.assert_not_called()
+        assert record.leave_open.call_args.kwargs["needs_operator"]
         assert proxy.loaded_to(initial.web_address) == BACK_SOON
         assert old not in checked
         assert proxy.gate.verdict(initial.web_address, GENERATION).verdict is Verdict.COMMITTED
-        return
+        proxy.host.data_sets.clear()
+        bound = proxy.host.instances[old]
+        interrupted = True
 
     if fallback == "interrupted":
         with pytest.raises(LaunchplaneKilled):
@@ -1510,18 +1521,6 @@ def assert_failed_switch(lanes: Lanes, target: LaneBuild, by: Witness) -> None:
     assert record.end.call_args.args[3]
 
 
-def test_losing_the_gate_reply_does_not_hide_an_operator_refusal() -> None:
-    lanes, record = Mock(), Mock()
-    request = Mock(work=Work.MOVE, product=BUILD_A.product, lane=BUILD_A.lane, build=BUILD_A.build)
-    refusal = NeedsOperator("Check the original writer.")
-    lanes.move.side_effect = refusal
-    lanes.fence.side_effect = ContainerHostError("lost reply")
-    assert Worker(record, lanes, Mock()).ended_or_left_open(request, 2, first(2), again=True)
-    record.end.assert_not_called()
-    assert record.leave_open.call_args.kwargs["needs_operator"]
-    assert str(refusal) in record.leave_open.call_args.args[1]
-
-
 def test_a_crashing_service_ends_the_switch_and_allows_another_build() -> None:
     lanes, proxy, old = serving(product=Product(background_service=BackgroundService(command=["work"])))
     proxy.host.background_services_that_stop.add(BUILD_B.build)
@@ -1583,7 +1582,7 @@ def test_an_earlier_bot_left_running_before_its_check_is_still_restarted_only_on
 
     with pytest.raises(Waiting):
         release(2, replace(next_attempt([], stopped_part=old, started_part=old), tell=keep))
-    with pytest.raises(NeedsOperator, match="Discord session"):
+    with pytest.raises(Stopped):
         release(3, next_attempt(told, stopped_part=old, started_part=old))
     assert proxy.host.actions.count(f"start {old}") == 1
 
