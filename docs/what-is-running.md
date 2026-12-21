@@ -117,7 +117,7 @@ HAProxy reloads gracefully during routine renewal, and Docker keeps running. Fre
 
 Use the shell helpers, URLs and credentials supplied by the person who assigned the throwaway bed. Use the same control and scratch pair throughout the watch.
 
-The Studio allocator calls `uv run --locked python -m tests.bed_dns WRAPPER NAME GUEST_IPV4 KEY_DIRECTORY` with each guest's IPv4 read from Proxmox. It retries until the configured DNS service returns that single A record before the helper is written. The helper connects to that IPv4 using the original SSH host key alias. Retire the pair with the existing `bed-down`, which removes the helpers and their host key entries. Use the same `LAUNCHPLANE_BED_DNS_SERVER` for allocation, setup and qualification if overriding the Studio's Tailscale resolver.
+Use the booked group runner for a new qualification or a focused Studio proof. It dials the address Proxmox reports for each guest. For a manually assigned bed from the standalone `bed-up` helper, the allocator waits for DNS to confirm that same guest address before writing the shell helper. Retire those manual pairs with `bed-down`.
 
 Product lanes on scratch answer on HTTPS port 443. A direct request to the bed keeps the lane hostname in `Host` and accepts the bed proxy's locally presented certificate. The control site keeps its separate listener.
 
@@ -139,7 +139,7 @@ trap './scripts/setup-bed-tests --revoke' EXIT
 
 Setup checks for a recorded publisher and leftover scratch data before it deploys. If it refuses, use a fresh allocated pair or stop the recorded publisher on the assigned bed. After a successful test command, setup checks that `/running` returns a complete inventory within the bed's deadline before reporting success.
 
-The Studio's nightly launcher must run its existing suite command under the same Proxmox booking as the Journey. From the nightly checkout, run `uv run python -m tests.bed_booking PROXMOX_HOST /absolute/path/to/nightly-command`, using the same host as the Journey. Run each shard with `setup-bed-tests -- <suite command>` so the inventory check counts toward qualification. The booking covers the suite and its normal teardown. If the host lock is occupied, the suite does not start.
+The Studio's nightly runner uses the same Proxmox booking as the Journey. It holds that booking through each group's allocation, `setup-bed-tests` command, and verified retirement. The final inventory and bearer revocation still run through `setup-bed-tests`. A busy booking stops the run before it allocates.
 
 Testing refresh on a throwaway bed needs an invented production LXC with a checked PBS archive. Use the prepared production host binding and scoped Proxmox token described in [Copying a lane’s data](copying.md#attach-a-disposable-bed). The scratch guest uses its normal data folder.
 

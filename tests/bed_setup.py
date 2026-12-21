@@ -15,6 +15,8 @@ from launchplane.storage import DATA
 from tests.backup_fixture import (
     BED_ALLOCATION,
     BED_BEARER_FILE,
+    BED_CONTROL_IP,
+    BED_SCRATCH_IP,
     DEPLOY,
     MANAGED_BED,
     Bed,
@@ -32,6 +34,8 @@ ROOT = Path(__file__).resolve().parents[1]
 PROBES = {"LAUNCHPLANE_EXECUTOR_PROOF": "1", "LAUNCHPLANE_FIRST_START_PROBE": "1", "LAUNCHPLANE_PEOPLE_PROOF": "1"}
 FIXTURE_SETTINGS = (
     BED_ALLOCATION,
+    BED_CONTROL_IP,
+    BED_SCRATCH_IP,
     BED_DNS_SERVER,
     "LAUNCHPLANE_FIRST_START_DESCRIPTION",
     "LAUNCHPLANE_RECORDED_GIT_HOST_PORT",
@@ -106,7 +110,7 @@ atomic(Path(sys.argv[1]), sys.stdin.buffer.read())
     on_bed(control, f"cd {DEPLOY} && {shlex.join(['python3', '-c', command, path])}", given=value)
 
 
-def prepare_paired_host(control: list[str], scratch: list[str], address: str, name: str) -> str:
+def prepare_paired_host(control: list[str], scratch: list[str], address: str, name: str, scratch_ip: str = "") -> str:
     slug = shlex.quote(name)
     verify = f"cd {DEPLOY} && ./upgrade-offline --guard python3 host_access.py verify {slug}"
     root = f"{DEPLOY}/tls/hosts/{slug}"
@@ -114,9 +118,10 @@ def prepare_paired_host(control: list[str], scratch: list[str], address: str, na
     if ready != "approved":
         if len(control) != 1 or len(scratch) != 1:
             raise ValueError("Use the assigned single-command test-bed helpers to prepare an attachment.")
-        subprocess.run(  # noqa: S603
-            [ROOT / "scripts/prepare-bed-host", control[0], scratch[0], name, address, "30"], stdout=sys.stderr, check=True
-        )
+        command = [ROOT / "scripts/prepare-bed-host", control[0], scratch[0], name, address, "30"]
+        if scratch_ip:
+            command.extend(["30", scratch_ip])
+        subprocess.run(command, stdout=sys.stderr, check=True)  # noqa: S603
         on_bed(control, f"cd {DEPLOY} && ./upgrade-offline --guard python3 host_access.py attach {slug}")
         on_bed(control, "systemctl start launchplane-host-renewal.service")
     on_bed(control, verify)
@@ -128,6 +133,13 @@ def prepare_paired_host(control: list[str], scratch: list[str], address: str, na
     if on_bed(control, f"cat {root}/storage") != str(DATA):
         write_bed_file(control, f"{root}/storage", str(DATA))
     return docker_address
+
+
+def map_scratch_in_control(control: list[str], bed: Bed) -> None:
+    host = f"{bed.address}={bed.scratch_ip}"
+    services = {service: {"extra_hosts": [host]} for service in ("odoo", "reader", "worker")}
+    source = json.dumps({"services": services})
+    on_bed(control, f"umask 022; mkdir -p {DEPLOY}; cat > {DEPLOY}/compose.override.yaml", given=source)
 
 
 def deploy(env: dict[str, str]) -> dict[str, str]:
@@ -178,6 +190,8 @@ def deployed_settings(
     require_clean_bed(control, scratches, website)
     if bed is not None:
         bed.recover_pending_upgrade()
+        if bed.scratch_ip:
+            map_scratch_in_control(control, bed)
 
     names = deploy(env)
     for role in ("LAUNCHPLANE_CONTROL_CONTAINER", "LAUNCHPLANE_WORKER_CONTAINER"):
@@ -186,7 +200,13 @@ def deployed_settings(
             raise RuntimeError(f"The test probe was not enabled in {names[role]}.")
     worker = names["LAUNCHPLANE_WORKER_CONTAINER"]
     paired = on_bed(control, shlex.join(["docker", "exec", worker, "printenv", "LAUNCHPLANE_DEFAULT_HOST"]))
-    docker_address = prepare_paired_host(control, scratch, env["LAUNCHPLANE_SCRATCH_ADDRESS"], paired)
+    docker_address = prepare_paired_host(
+        control,
+        scratch,
+        env["LAUNCHPLANE_SCRATCH_ADDRESS"],
+        paired,
+        bed.scratch_ip if bed else "",
+    )
     for host in scratches:
         replace_legacy_bed_proxy(host)
     record_bed_proxmox(control, scratch, env, docker_address)
