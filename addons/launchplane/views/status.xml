@@ -20,7 +20,7 @@
         <field name="arch" type="xml">
             <form create="0" edit="0" delete="0"><sheet>
                 <group>
-                    <field name="product"/><field name="lane"/><field name="serving_build" invisible="director_actions and director_actions['current']"/>
+                    <field name="product"/><field name="lane"/><field name="serving_build" invisible="director_routed"/>
                     <field name="condition"/><field name="work"/><field name="last_move_id" string="Last move result" invisible="not last_move_id"/>
                     <field name="staff_testing" widget="badge" invisible="not staff_testing"/>
                     <field name="backup_status" string="Testing copy status" widget="badge" decoration-warning="backup_status" invisible="not backup_status"/>
@@ -28,6 +28,7 @@
                 </group>
                 <group invisible="not problems"><field name="problems"/></group>
                 <field name="director_actions" invisible="1"/>
+                <field name="director_routed" invisible="1"/>
                 <widget name="launchplane_production_actions" invisible="not director_actions"/>
             </sheet></form>
         </field>

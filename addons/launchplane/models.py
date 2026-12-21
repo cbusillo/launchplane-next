@@ -184,6 +184,7 @@ class Lane(models.Model):
     last_backup = fields.Char(compute="_compute_data_health", depends_context=("uid",))
 
     director_actions = fields.Json(compute="_compute_director_actions", depends_context=("uid",))
+    director_routed = fields.Boolean(compute="_compute_director_actions", depends_context=("uid",))
 
     def _compute_director_actions(self) -> None:
         lanes = (
@@ -193,7 +194,9 @@ class Lane(models.Model):
         )
         observed = read_inventory(self.env) if lanes else {}
         for lane in self:
-            lane.director_actions = production_actions(lane["product_id"], observed) if lane in lanes else False
+            actions = production_actions(lane["product_id"], observed) if lane in lanes else {}
+            lane.director_actions = actions or False
+            lane.director_routed = bool(actions.get("current"))
 
     def _compute_data_health(self) -> None:
         facts = data_health(self["product_id"], inventory.read_snapshot(self.env))
