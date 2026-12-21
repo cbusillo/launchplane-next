@@ -30,7 +30,17 @@ from requests import Response
 
 import launchplane.git_host as git_host
 import launchplane.instance as instance
-from launchplane.act import Cancelled, CouldNotPutBack, HostBackupWaiting, Lanes, OutsideWriterWaiting, RefreshWaiting, Stopped, Take
+from launchplane.act import (
+    Cancelled,
+    CouldNotPutBack,
+    HostBackupWaiting,
+    Lanes,
+    NeedsOperator,
+    OutsideWriterWaiting,
+    RefreshWaiting,
+    Stopped,
+    Take,
+)
 from launchplane.backup import FRESHNESS, BackupFacts, Snapshot
 from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, DockerVolumeSummary, data_sets_from
@@ -984,6 +994,18 @@ class TestReleaseReviews(HttpCase):
                 certify.assert_not_called()
                 with cast(TestCase, self).assertRaises(Refused):
                     release_reviews.completed(row, self.product, "testing", request.generation)
+
+    def test_an_older_release_keeps_its_settings_revision_when_an_empty_default_is_added(self) -> None:
+        self.product.description = ODOO_DESCRIPTION
+        fixture = self._rollback_fixture()
+        released = json.loads(Path(__file__).with_name("released_odoo.json").read_text())
+        saved = released["description"]
+        fixture.original["accepted_description"] = saved
+        serving = fixture.active.model_copy(update={"settings_revision": released["revision"]})
+        self.assertEqual(self.store.released_product(serving), ProductDescription.model_validate(saved))
+        fixture.original["accepted_description"] = saved | {"health_path": "/different"}
+        with cast(TestCase, self).assertRaises(NeedsOperator):
+            self.store.released_product(serving)
 
     def test_a_failed_serving_release_can_be_rolled_back_to_the_verified_build(self) -> None:
         fixture = self._rollback_fixture()
