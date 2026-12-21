@@ -23,6 +23,7 @@ from launchplane.act import (
     Take,
     Waiting,
     settle,
+    taken_and_told,
 )
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.bot_handoff import (
@@ -56,7 +57,7 @@ from launchplane.instance import (
 )
 from launchplane.judge import Judgement, Work, serving_data_set
 from launchplane.plan import Step, StepBack, decide_retire, own_part_step, put_back_or_what_is_left
-from launchplane.product import MissingProductRegistration, Product, ProductError
+from launchplane.product import Product, ProductError
 from launchplane.proxy import TraefikProxy
 from launchplane.record import Asked, Interrupted, Refused, Request
 from launchplane.refreshing import Decision
@@ -66,6 +67,7 @@ from launchplane.steps import (
     Cancel,
     CannotPutBack,
     DeleteDataSet,
+    EditRoute,
     FreshNames,
     Initialize,
     MaintenanceResult,
@@ -808,14 +810,17 @@ class BedLanes(Lanes):
 
     def move_preview(self, target: LaneBuild, generation: str, attempt: int, witness: Witness) -> MoveResult:
         try:
-            if (
-                witness.cancel_asked()
-                and (result := self.cancel_unregistered_preview(target, generation, attempt, witness)) is not None
-            ):
-                return result
+            address = web_address_of(target.product, target.lane)
+            if witness.cancel_asked() and self.gate(witness).abandon(address, generation).verdict is Verdict.ABANDONED:
+                try:
+                    return self.put_back_preview(target, generation, attempt, witness)
+                except (Stopped, ProductError) as error:
+                    raise CouldNotPutBack(str(error)) from error
             self.store.check_writer_host(target.product)
-            if not witness.cancel_asked() and (result := self.prepare_preview(target, generation, attempt, witness)) is not None:
-                return result
+            if not witness.cancel_asked():
+                lane = self.preview_lane(target, generation, witness)
+                if lane.is_unopened(generation) and (result := self.new_preview(target, generation, attempt, witness)):
+                    return result
             return super().move(target, generation, attempt, witness, recover_first=target.published)
         except (Cancelled, CouldNotPutBack) as error:
             removed, _ = self.discard_preview_restores(target.product, target.lane, generation, witness, putting_back=True)
@@ -849,40 +854,26 @@ class BedLanes(Lanes):
             removed = set()
         return removed, refusals
 
-    def cancel_unregistered_preview(self, target: LaneBuild, generation: str, attempt: int, witness: Witness) -> MoveResult | None:
-        address = web_address_of(target.product, target.lane)
-        if self.gate(witness).abandon(address, generation).verdict is not Verdict.ABANDONED:
-            return None
-        try:
-            self.operation_product(target.product, generation)
-        except MissingProductRegistration:
-            return self.put_back_preview(target, generation, attempt, witness)
-        except ProductError as error:
-            raise NeedsOperator(str(error)) from error
-        return None
-
-    def prepare_preview(self, target: LaneBuild, generation: str, attempt: int, witness: Witness) -> MoveResult | None:
-        route = self.preview_route(target, generation)
-        if route.file is None and route.loaded is None:
-            return self.new_preview(target, generation, attempt, witness)
-        return None
-
-    def preview_route(self, target: LaneBuild, generation: str) -> LaneRoute:
+    def preview_lane(self, target: LaneBuild, generation: str, witness: Witness) -> LaneReading:
         reading = self.read(
             Scope(lane=(target.product, target.lane)),
             select=partial(self.store.prove_preview, generation, target=target),
         )
-        route = reading.proxy.route_of(web_address_of(target.product, target.lane))
+        lane = reading.lane(target.product, target.lane)
+        route = lane.route
         if isinstance(route.file, Unread):
-            raise Waiting(str(route.file))
-        return route
+            raise Stopped(str(route.file))
+        if route.in_maintenance and not lane.instances and not witness.cancel_asked():
+            action = EditRoute(lane.web_address, None, route.installed, BACK_SOON)
+            if not isinstance(taken_and_told(action, self.take, witness, back=False), EditRoute):
+                raise Stopped("The preview route changed. Retry the move.")
+            self.proxy.await_route(lane.web_address, None)
+            return replace(lane, route=LaneRoute(None, None))
+        return lane
 
     def new_preview(self, target: LaneBuild, generation: str, attempt: int, witness: Witness) -> MoveResult | None:
         product = self.operation_product(target.product, generation)
-        if product.odoo is None:
-            return None
-        source = self.testing_source(target.product)
-        if source is None:
+        if product.odoo is None or (source := self.testing_source(target.product, witness)) is None:
             return None
         self.check_deployment_room(target.product, target.lane, product, witness)
         self.scratch.discard_restores(target.product, target.lane, generation)
@@ -892,7 +883,7 @@ class BedLanes(Lanes):
             if not isinstance(action, RestoreDataSet):
                 return self.take(action, by)
             with self.store.turn(target.product, "testing") as held:
-                if held is None or self.testing_source(target.product) != source or not held():
+                if held is None or self.testing_source(target.product, witness) != source or not held():
                     raise RefreshWaiting("Testing is changing. The preview will retry from the current checked copy.", "Launchplane")
                 self.scratch.restore_data_set(action)
                 if not held():
@@ -920,23 +911,24 @@ class BedLanes(Lanes):
 
         return settle(*self.judging(target.product, target.lane, product, Work.REFRESH), decide, take, witness)
 
-    def testing_source(self, product: str) -> Snapshot | None:
+    def testing_source(self, product: str, witness: Witness = NOBODY) -> Snapshot | None:
         from .hosts import lane_host
 
         with self.store.transaction() as env:
             host = lane_host(env, product, "testing")
         if host is not None and host.address != self.scratch.address:
-            raise Waiting("Place this preview on the testing host to use its checked data.")
+            raise Stopped("Place this preview on the testing host to use its checked data.")
+        self.gate(witness)
         testing = self.read(Scope(lane=(product, "testing"), storage=False)).lane(product, "testing")
         data_set = serving_data_set(testing)
         if isinstance(data_set, Unread):
-            raise Waiting(str(data_set))
+            raise Stopped(str(data_set))
         if data_set is None:
             return None
         try:
             return self.scratch.lane_storage().testing_preview(product, self.store.product_registration(product), data_set)
         except ContainerHostError as error:
-            raise Waiting(str(error)) from error
+            raise Stopped(str(error)) from error
 
     @override
     def refresh(self, request: Request, attempt: int, witness: Witness = NOBODY) -> MoveResult:
@@ -1195,15 +1187,22 @@ class BedLanes(Lanes):
         if lane == "production":
             raise Stopped("Reopen production through the gated release recovery.")
         self.store.check_writer_host(product)
+        if PREVIEW.fullmatch(lane):
+            self.preview_lane(LaneBuild(product=product, lane=lane, build=""), witness.generation, witness)
         return super().end_maintenance(product, lane, witness)
 
     def put_back_preview(self, target: LaneBuild, generation: str, attempt: int, witness: Witness) -> MoveResult:
-        product = Product()
+        try:
+            self.operation_product(target.product, generation)
+        except ProductError:
+            product = Product()
+        else:
+            return super().move(target, generation, attempt, witness, recover_first=target.published)
 
         def next_step(judged: Judgement, done: tuple[HostEvent, ...], _cancel: Cancel | None) -> Step[PutBack] | CannotPutBack:
             lane = judged.lane
             if BACK_SOON in lane.route.names and lane.route.installed_by.partition(" ")[0] == generation:
-                raise NeedsOperator("Restore the preview registration before bringing its original data back from maintenance.")
+                return CannotPutBack("The preview registration is gone. Its original data stays in maintenance.")
             move = self.release(judged, done, target, product, generation, attempt, witness)
             return own_part_step(move, repairs=True) or put_back_or_what_is_left(judged, generation)
 

@@ -16,7 +16,7 @@ from psycopg2 import OperationalError  # pyright: ignore[reportMissingModuleSour
 from psycopg2.extensions import make_dsn  # pyright: ignore[reportMissingModuleSource]
 
 import launchplane.git_host as git_host
-from launchplane.act import DATA_UPDATE_EXIT, NeedsOperator, ReleaseWriteCheck
+from launchplane.act import DATA_UPDATE_EXIT, NeedsOperator, ReleaseWriteCheck, Stopped
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.control_release import is_control
@@ -1137,27 +1137,26 @@ class RequestStore:
     def prove_preview(self, generation: str, reading: Reading, target: LaneBuild) -> Reading:
         with self.transaction() as env:
             request = records(env, MoveRequest).search([("generation", "=", generation)], limit=1)
-            if not request or not request["lane_id"] or not request["product_id"]:
-                raise NeedsOperator("The preview has no request bound to its original product and lane registration.")
+            key = target.product, target.lane
+            if not request["lane_id"] or not request["product_id"] or (request.product, request.lane) != key:
+                raise Stopped("The original preview registration is gone. Request the preview again.")
             resolved = resolve(env, reading, None)
             owners = lane_owners(resolved.reading, resolved.owners)
-            product, lane = target.product, target.lane
-            key = (product, lane)
-            owner = owners.get(key)
-            if owner is not None and owner != request["product_id"].id:
-                raise NeedsOperator(f"The preview at {lane}.{product}.test belongs to a different product registration.")
-            if key in owners and owner is None:
-                raise NeedsOperator(
-                    f"Scratch cannot prove that the existing resources at {lane}.{product}.test belong to this registration."
-                )
-            found = resolved.reading.lane(product, lane)
+            found = resolved.reading.lane(*key)
+            if key in owners and owners[key] != request["product_id"].id:
+                raise Stopped(f"Cannot confirm ownership of {found.web_address}. Its resources were left in place.")
+            if found.route.in_maintenance and not found.instances:
+                stamp = found.route.installed_by.partition(" ")[0]
+                pause = request.search([("generation", "=", stamp)], limit=1)
+                if not pause.preview_idle_before or pause["lane_id"] != request["lane_id"] or pause["lane_id"].hold_since:
+                    raise Stopped("Check the preview's maintenance hold before moving it.")
             if found.route.names - {BACK_SOON, *(part.container for part in found.instances)}:
-                raise NeedsOperator(f"Scratch cannot identify the preview instance routed at {found.web_address}.")
+                raise Stopped(f"Scratch cannot identify the preview instance routed at {found.web_address}.")
             if any(
                 part.generation == generation and (part.other_image is not None or part.build != target.build)
                 for part in found.instances
             ):
-                raise NeedsOperator(f"The preview at {found.web_address} has a candidate whose image cannot be confirmed.")
+                raise Stopped(f"The preview at {found.web_address} has a candidate whose image cannot be confirmed.")
             return resolved.reading
 
     def admit(
