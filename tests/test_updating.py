@@ -517,6 +517,38 @@ def test_first_database_release_switches_only_after_the_guest_backup_check() -> 
     assert moved.data_set
 
 
+@pytest.mark.parametrize("copy", [False, True])
+def test_a_new_rehearsal_can_fail_and_retry_beside_kept_data(copy: bool) -> None:
+    proxy = PretendProxy(PretendHost())
+    proxy.host.unopened_generations.add(GENERATION)
+    product = Product(database=Database(image="postgres:18"))
+    lanes = lanes_on(proxy, product)
+    target = first_database_release_target(product)
+    address = web_address_of(target.product, target.lane)
+    old = data_set_named("earlier", state=None).model_copy(
+        update={"product": target.product, "lane": target.lane, "generation": EARLIER, "set_aside": "marker"}
+    )
+    kept = {old.data_set: old}
+    if copy:
+        kept["offline"] = old.model_copy(
+            update={"data_set": "offline", "set_aside": None, "copy_of": old.data_set, "release_copy": True}
+        )
+    proxy.host.data_sets.update(kept)
+    proxy.not_answering[address] = "Public check failed"
+    writes = ReleaseWriteCheck(lambda _: None, lambda _: None)
+    failed = lanes.move_with_backup(
+        target, GENERATION, 1, first(), backup=(11, lambda _: None), first_production=True, writes=writes
+    )
+    assert failed.outcome == Outcome.PUBLIC_CHECK_FAILED
+    assert address not in proxy.loaded and proxy.host.data_sets == kept
+    proxy.not_answering.clear()
+    retry = lanes.move_with_backup(
+        target, LATER, 2, Witness(generation=LATER, attempt=2), backup=(11, lambda _: None), first_production=True, writes=writes
+    )
+    assert retry.outcome == Outcome.SWITCHED and retry.data_set not in kept
+    assert all(proxy.host.data_sets[name] == pair for name, pair in kept.items())
+
+
 @pytest.mark.parametrize("failure", ["private", "cancel", "public", "public after writes"])
 def test_first_database_release_can_restart_after_a_failed_check_without_losing_writes(failure: str) -> None:
     proxy = PretendProxy(PretendHost())

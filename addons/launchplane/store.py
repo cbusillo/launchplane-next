@@ -172,6 +172,12 @@ def was_review_testing_replaced(review: ReleaseReview) -> bool:
     )
 
 
+def protects_release(row: MoveRequest) -> bool:
+    if row.lane == "testing" and row.stands == Stands.WAITING and row["product_id"].production_use == PRELAUNCH:
+        return False
+    return release_bound(row)
+
+
 def routine_move_wait(env: api.Environment, product: ProductRecord, *, current: MoveRequest | None = None) -> tuple[str, str] | None:
     requests = records(env, MoveRequest)
     active = requests.search(
@@ -181,7 +187,7 @@ def routine_move_wait(env: api.Environment, product: ProductRecord, *, current: 
         active -= current
     lock_requests(active)
     blocker = active.filtered(
-        lambda row: row.stands in ("waiting", "working") and release_bound(row) and not waits_for_release_window(row)
+        lambda row: row.stands in ("waiting", "working") and protects_release(row) and not waits_for_release_window(row)
     )[:1]
     if blocker:
         actor = "Lane worker" if blocker.stands == Stands.WORKING else "Release requester"
@@ -223,15 +229,15 @@ def is_testing_held(env: api.Environment, product: int) -> bool:
 
 def check_retirement(product: ProductRecord, current: MoveRequest | None = None) -> None:
     env = product.env
-    lock_testing_admission(env, product)
+    review_lock(product)
     lock_lane(env, str(product.name), "production")
     if product.name == CONTROL_PRODUCT or product.production_use != PRELAUNCH or has_client_release(product):
         raise Refused("Only a Prelaunch production lane can be retired.")
     requests = records(env, MoveRequest)
     production = lane_request_domain(product.ids[0], "production")
     pending = requests.search(production & fields.Domain("stands", "in", [Stands.WAITING, Stands.WORKING]))
-    if pending != (current or requests.browse()) or is_testing_held(env, product.ids[0]):
-        raise Refused("Finish production work and clear any staff testing hold before retirement.")
+    if pending != (current or requests.browse()):
+        raise Refused("Finish production work before retirement.")
     lane = records(env, LaneRegistration).search([("product_id", "=", product.id), ("name", "=", "production")])
     if lane.hold_since:
         raise Refused("Confirm the attached production lane is free of holds.")
@@ -239,7 +245,7 @@ def check_retirement(product: ProductRecord, current: MoveRequest | None = None)
 
 def replace_waiting(active: MoveRequest, work: Work, *, agent: bool) -> MoveRequest:
     waiting = active.filtered(lambda row: row.stands == "waiting" and (row.work == Work.REFRESH) == (work == Work.REFRESH))
-    if agent and waiting.filtered(release_bound):
+    if agent and waiting.filtered(protects_release):
         raise Refused("Release work is waiting. The release requester acts next. Nothing was changed.")
     waiting.record_end(Stands.REPLACED)
     waiting.flush_recordset(["stands"])

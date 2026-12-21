@@ -1,7 +1,7 @@
 import json
 from datetime import UTC, datetime
 
-from launchplane.instance import web_address_of
+from launchplane.instance import WrittenRoute, web_address_of
 from launchplane.proxy import PROBE_HEADER, lane_visits, route_body, written_route_from_file
 
 
@@ -24,3 +24,10 @@ def test_existing_preview_routes_remain_readable_after_visit_logging_is_added() 
     old = route_body(preview, "fixture-preview", preview, 80, True, visit_log=False)
     current = route_body(preview, "fixture-preview", preview, 80, True)
     assert written_route_from_file(old, preview, written_at) == written_route_from_file(current, preview, written_at)
+
+
+def test_a_prelaunch_route_with_visit_logging_remains_readable_for_retirement() -> None:
+    production = web_address_of("fixture", "production")
+    route = route_body(production, "site", production, 80, True, noindex=True)
+    found = written_route_from_file(route, production, datetime.now(UTC))
+    assert isinstance(found, WrittenRoute) and found.container == "site"

@@ -406,15 +406,13 @@ class LaneReading:
     network_quiet: Mapping[str, bool] = field(default_factory=dict[str, bool])
     web_address_failure: PageFailure | None = None
 
+    def keeps_data(self, item: DataSet) -> bool:
+        if item.set_aside:
+            return True
+        source = self.data_set(item.copy_of) if item.copy_of else None
+        return bool(source and source.set_aside and item.is_offline_release_copy(source.data_set))
+
     def is_unopened(self, generation: str | None = None) -> bool:
-        kept = {
-            item.data_set
-            for item in self.data_sets
-            if item.set_aside
-            and not item.other_generations
-            and not item.storage_error
-            and (item.writers_stopped or (item.first_start_generation and not item.initializer))
-        }
         return (
             self.route.file is None
             and self.route.loaded is None
@@ -423,8 +421,12 @@ class LaneReading:
             )
             and all(
                 (generation is not None and data.generation == generation)
-                or data.data_set in kept
-                or (data.copy_of in kept and data.is_offline_release_copy(data.copy_of))
+                or (
+                    self.keeps_data(data)
+                    and not data.storage_error
+                    and data.overlay_state not in ("mounted", "sealed")
+                    and (data.writers_stopped or (data.first_start_generation and not data.initializer))
+                )
                 for data in self.data_sets
             )
         )

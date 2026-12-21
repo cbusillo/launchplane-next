@@ -206,6 +206,7 @@ def route_text(
         identified,
         events=events,
         noindex=noindex,
+        visit_log=bool(lane and PREVIEW.fullmatch(lane[1])),
         private=private,
         bridge=bridge,
     )
@@ -224,10 +225,6 @@ def probe_rule(web_address: str, events: bool) -> str:
 def tracks_visits(web_address: str, *, prelaunch: bool) -> bool:
     lane = lane_at_address(web_address)
     return bool(lane and (PREVIEW.fullmatch(lane[1]) or (prelaunch and lane[1] == "production")))
-
-
-def logs_visits(route: WrittenRoute, address: str) -> bool:
-    return f'"{address}{PROBE_SUFFIX}"' in route.text
 
 
 def lane_visits(log: str) -> dict[tuple[str, str], datetime]:
