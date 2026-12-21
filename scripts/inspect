@@ -1,4 +1,4 @@
 #!/bin/sh
-CATALOG_COMMIT=79e60d8ec2195bc3fad96436b925b5c65b76f0a5
+CATALOG_COMMIT=4209cb71ea1899557a8f01d316c045562f1ecaf4
 cd "$(dirname "$0")/.." || exit 2
 exec uvx --from "git+https://github.com/cbusillo/agent-catalog@$CATALOG_COMMIT" inspect-python
