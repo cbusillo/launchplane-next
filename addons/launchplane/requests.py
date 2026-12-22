@@ -58,12 +58,13 @@ def wait_fingerprint(error: str) -> str:
 EXPECTED_WORK_SECONDS = 60
 EXPECTED_WORK_SETTING = "launchplane.expected_work_seconds"
 ACTOR_GROUPS = "base.group_system,launchplane.group_director,launchplane.group_staff,launchplane.group_agent"
-ACTOR_LINKS = ("asked_by_id", "cancel_asked_by_id", "release_asked_by_id")
+ACTOR_LINKS = ("asked_by_id", "cancel_asked_by_id")
 REQUEST_LINKS = (
     "product_id",
     "lane_id",
     "blocked_by_id",
     *ACTOR_LINKS,
+    "release_asked_by_id",
     "rollback_of_id",
     "rollback_to_id",
 )
@@ -194,9 +195,7 @@ class MoveRequest(models.Model):
     saved_release_changes = fields.Text(groups=".", copy=False)
     release_source = fields.Char(compute="_compute_diagnostics")
     saved_release_source = fields.Char(groups=".", copy=False)
-    release_asked_by_id = fields.Many2one(
-        "res.users", string="Release requested by", readonly=True, ondelete="restrict", copy=False, groups=ACTOR_GROUPS
-    )
+    release_asked_by_id = fields.Many2one("res.users", string="Release requested by", readonly=True, ondelete="restrict", copy=False)
     release_production_use = fields.Char(readonly=True, copy=False, groups=".")
     release_client_id = fields.Many2one("res.partner", readonly=True, ondelete="restrict", copy=False)
     release_review_id = fields.Many2one("launchplane.release.review", readonly=True, ondelete="restrict", copy=False, index=True)
@@ -516,7 +515,7 @@ def is_routine_lane(lane: str) -> bool:
 def release_bound(row: MoveRequest) -> bool:
     return bool(
         row.sudo()["saved_release_changes"]
-        or row.sudo()["release_asked_by_id"]
+        or row["release_asked_by_id"]
         or row["release_review_id"]
         or row.sudo()["settings_source_id"]
         or row["accepted_backup_id"]
@@ -542,7 +541,7 @@ def can_read_actors(rows: MoveRequest) -> bool:
 def readable_links(rows: MoveRequest) -> dict[str, set[int]]:
     actors = set()
     if can_read_actors(rows):
-        actors = readable_ids(rows["asked_by_id"] | rows["cancel_asked_by_id"] | rows["release_asked_by_id"])
+        actors = readable_ids(rows["asked_by_id"] | rows["cancel_asked_by_id"])
     return {
         "product_id": readable_ids(rows["product_id"]),
         "lane_id": readable_ids(rows["lane_id"]),
@@ -550,6 +549,7 @@ def readable_links(rows: MoveRequest) -> dict[str, set[int]]:
         "rollback_of_id": readable_ids(rows["rollback_of_id"]),
         "rollback_to_id": readable_ids(rows["rollback_to_id"]),
         **dict.fromkeys(ACTOR_LINKS, actors),
+        "release_asked_by_id": readable_ids(rows["release_asked_by_id"]),
     }
 
 
