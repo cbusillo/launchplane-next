@@ -69,7 +69,7 @@ from launchplane.proxy import route_text
 from launchplane.record import RELEASE_HELD, Asked, Gate, Held, Interrupted, RecordError, Refused, Stands, key_digest, put_back_told
 from launchplane.secret_boundary import JsonValue
 from launchplane.sizing import SIZE_SETTING
-from launchplane.steps import MoveResult, Outcome, PrepareBuild, PutBack, RestoreDataSet, RetireOutcome, Switch, Switched
+from launchplane.steps import MoveResult, Outcome, PrepareBuild, PutBack, RestoreDataSet, RetireOutcome, Sent, Switch, Switched
 from launchplane.telling import NOBODY, Witness
 from launchplane.worker import Worker, of_every_attempt
 
@@ -85,7 +85,7 @@ from ..moves import cancellation_permission
 from ..operations import Call, Operation, Reply, perform_for_actor
 from ..release_reviews import ReleaseReading, ReviewNotReady
 from ..reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
-from ..requests import AttemptRecord, MoveRequest, client_time, records
+from ..requests import AttemptRecord, EventRecord, MoveRequest, client_time, records
 from ..reviews import RELEASE_REJECTED, ReleaseReview
 from ..self_move import BedLanes, InvitationRefresh, release_backup_check
 from ..snapshot_retention import prune_snapshots
@@ -2792,6 +2792,40 @@ class TestReleaseReviews(HttpCase):
             switch.assert_called_once_with(candidate, NOBODY)
             production.assert_not_called()
 
+    def _record_testing_pause(self, request: MoveRequest) -> None:
+        attempt: AttemptRecord = request["attempt_ids"][-1]
+        address = instance.web_address_of(str(request.product), "testing")
+        records(self.env, EventRecord).create(
+            {
+                "attempt_id": attempt.id,
+                "did": "Sent the maintenance route",
+                "action": Sent(web_address=address, to=instance.BACK_SOON).model_dump(mode="json"),
+            }
+        )
+
+    def test_ordinary_testing_deploy_retry_does_not_require_a_checked_copy(self) -> None:
+        records(self.env, ReleaseReview).browse(self.number).decision = "reject"
+        model = records(self.env, MoveRequest)
+        with self._routine_publisher() as (_, headers):
+            self.product["description"] = ODOO_DESCRIPTION
+            initial = self._run_move(headers | {"Idempotency-Key": "ordinary-initial"})
+            self.assertEqual(initial.status_code, 202, initial.text)
+            self._finish_testing(model.browse(initial.json()["id"]), self.reading)
+            with patch.object(git_host, "published_build", return_value=BASELINE):
+                failed = self._run_move(headers | {"Idempotency-Key": "ordinary-missing-file"}, run=124)
+                self.assertEqual(failed.status_code, 202, failed.text)
+                stopped = model.browse(failed.json()["id"])
+                self._finish_testing(stopped, self.reading, done=False)
+                self._record_testing_pause(stopped)
+                retry = self._run_move(headers | {"Idempotency-Key": "ordinary-file-restored"}, run=124)
+            self.assertEqual(retry.status_code, 202, retry.text)
+            request = model.browse(retry.json()["id"])
+            self.assertEqual(self.store.product_for_move(str(request.generation)).testing_settings, {})
+            self.assertIsNone(self.store.settings_before_testing_move(str(request.generation)))
+            stopped.record_end(Stands.CANCELLED, {"release_verdict": Verdict.ABANDONED})
+            stopped["applied_settings"] = {SIZE_SETTING: {"cpu_millis": 2000, "memory_mib": 4096}}
+            self.assertIsNone(self.store.settings_before_testing_move(str(request.generation)))
+
     def test_agent_applies_and_undoes_testing_sign_in_without_access_to_production_settings(self) -> None:
         review = records(self.env, ReleaseReview).browse(self.number)
         review.decision = "reject"
@@ -2877,14 +2911,33 @@ class TestReleaseReviews(HttpCase):
             self.url_open(f"{route}/testing/settings", json=selection, headers=headers)  # pyright: ignore[reportUnknownMemberType]
             failed = self._run_move(headers | {"Idempotency-Key": "test-sign-in-failed"})
             self.assertEqual(failed.status_code, 202, failed.text)
-            self._finish_testing(model.browse(failed.json()["id"]), self.reading, done=False)
+            stopped = model.browse(failed.json()["id"])
+            self._finish_testing(stopped, self.reading, done=False)
             self.url_open(f"{route}/testing/settings", json={"sign_in_provider": None}, headers=headers)  # pyright: ignore[reportUnknownMemberType]
             recovery = self._run_move(headers | {"Idempotency-Key": "test-sign-in-recovery"})
             self.assertEqual(recovery.status_code, 202, recovery.text)
             undo = model.browse(recovery.json()["id"])
+            self.assertIsNone(self.store.settings_before_testing_move(str(undo.generation)))
+            self._record_testing_pause(stopped)
             self.assertIsNotNone(self.store.settings_before_testing_move(str(undo.generation)))
-            model.browse(failed.json()["id"]).record_end(Stands.CANCELLED, {"release_verdict": Verdict.ABANDONED})
+            stopped.record_end(Stands.CANCELLED, {"release_verdict": Verdict.ABANDONED})
             self.assertIsNotNone(self.store.settings_before_testing_move(str(undo.generation)))
+            self._finish_testing(undo, self.reading, done=False)
+
+            for lane in ("testing", "preview-7"):
+                automatic = self.store.new_request(
+                    self.env,
+                    Asked(product=str(self.product.name), lane=lane, work=Work.MOVE, run=123),
+                    self.product,
+                    self.store.description(self.product),
+                    self.env.uid,
+                    BUILD,
+                    event=True,
+                    agent_move=True,
+                )
+                self.assertFalse(automatic.testing_settings_move)
+                self.assertEqual(self.store.product_for_move(str(automatic.generation)).testing_settings, {})
+                self.assertIsNone(self.store.settings_before_testing_move(str(automatic.generation)))
 
     def test_manual_refresh_does_not_reuse_a_recent_copy_of_displaced_production_data(self) -> None:
         request = self.store.admit(Asked(product=self.proof.product, lane="testing", work=Work.REFRESH), self.env.uid, "new-source")
