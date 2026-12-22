@@ -472,7 +472,7 @@ def open_copy_result(move: Move, of: Copying) -> Done[MoveResult] | Wait | None:
 
 
 def applying_testing_settings(move: Move) -> bool:
-    return move.target.lane == "testing" and move.original is not None
+    return move.target.lane == "testing" and move.testing_settings_change
 
 
 def decide(move: Move, cancel: steps.Cancel | None = None, inspect: Callable[[DataSet], DataSet] = lambda found: found) -> Decided:

@@ -1026,7 +1026,7 @@ def test_a_same_build_settings_deploy_checks_a_private_copy_and_can_be_reversed(
 
     monkeypatch.setattr(proxy.host, "run_once", check)
     monkeypatch.setattr(lanes, "read_product", Mock(return_value=selected))
-    result = lanes.move_with_backup(BUILD_A, GENERATION, 1, first(), original=original)
+    result = lanes.move_with_backup(BUILD_A, GENERATION, 1, first(), original=original, testing_settings_change=True)
     if not account_matches:
         assert result.outcome == Outcome.NOT_UPDATED
         assert proxy.loaded_to(WEB_ADDRESS) == old
@@ -1035,7 +1035,9 @@ def test_a_same_build_settings_deploy_checks_a_private_copy_and_can_be_reversed(
     assert proxy.loaded_to(WEB_ADDRESS) != old
     monkeypatch.setattr(proxy.host, "run_once", run_once)
     monkeypatch.setattr(lanes, "read_product", Mock(return_value=original))
-    undo = lanes.move_with_backup(BUILD_A, LATER, 1, Witness(generation=LATER, attempt=1), original=selected)
+    undo = lanes.move_with_backup(
+        BUILD_A, LATER, 1, Witness(generation=LATER, attempt=1), original=selected, testing_settings_change=True
+    )
     assert undo.outcome == Outcome.SWITCHED
     receiving = proxy.loaded_to(WEB_ADDRESS)
     assert proxy.host.instances[receiving].settings_revision == original.settings_revision
@@ -1058,10 +1060,10 @@ def test_a_settings_deploy_rechecks_the_merged_copy_after_an_interruption(
 
     monkeypatch.setattr(proxy.host, "overlay_step", interrupted)
     with pytest.raises(LaunchplaneKilled):
-        lanes.move_with_backup(BUILD_A, GENERATION, 1, first(), original=original)
+        lanes.move_with_backup(BUILD_A, GENERATION, 1, first(), original=original, testing_settings_change=True)
     assert proxy.loaded_to(WEB_ADDRESS) == BACK_SOON
     monkeypatch.setattr(proxy.host, "overlay_step", overlay)
-    result = lanes.move_with_backup(BUILD_A, GENERATION, 2, first(2), original=original)
+    result = lanes.move_with_backup(BUILD_A, GENERATION, 2, first(2), original=original, testing_settings_change=True)
     assert result.outcome == Outcome.SWITCHED
     assert proxy.loaded_to(WEB_ADDRESS) != old
 
@@ -1071,7 +1073,7 @@ def test_a_settings_deploy_refuses_unchecked_testing_data(monkeypatch: pytest.Mo
     selected = selected_testing_service()
     monkeypatch.setattr(lanes, "read_product", Mock(return_value=selected))
     with pytest.raises(Stopped, match="checked copy"):
-        lanes.move_with_backup(BUILD_A, GENERATION, 1, first(), original=TK_UPDATING)
+        lanes.move_with_backup(BUILD_A, GENERATION, 1, first(), original=TK_UPDATING, testing_settings_change=True)
     assert proxy.loaded_to(WEB_ADDRESS) == old
 
 

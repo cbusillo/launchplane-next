@@ -346,6 +346,7 @@ class Move:
     first_production: bool = False
     first_live_release: bool = False
     original: Product | None = None
+    testing_settings_change: bool = False
     rollback_verified: bool = False
     original_instance: RunningInstance | None = None
 

@@ -2,7 +2,7 @@ import json
 from base64 import b64encode
 from collections.abc import Callable, Generator
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from hashlib import sha256
@@ -2812,9 +2812,10 @@ class TestReleaseReviews(HttpCase):
             }
         )
         with self._routine_publisher() as (_, headers):
-            description = dict(cast(dict[str, object], self.product["description"]))
-            publisher = cast(dict[str, object], description.pop("publisher"))
-            description["odoo"] = publisher | {
+            publisher = self.store.description(self.product).publisher
+            if publisher is None:
+                raise AssertionError("The test product has no publisher.")
+            odoo = asdict(publisher) | {
                 "addons_path": ["/odoo/addons"],
                 "modules": ["base"],
                 "attachment": "Fixture witness",
@@ -2830,7 +2831,7 @@ class TestReleaseReviews(HttpCase):
                     },
                 },
             }
-            self.product["description"] = description
+            self.product["description"] = {"database": {"image": "postgres:18"}, "odoo": odoo}
             legacy = self.store.admit(
                 Asked(product=str(self.product.name), lane="testing", work=Work.REFRESH, legacy_import="a" * 64),
                 self.env.uid,
