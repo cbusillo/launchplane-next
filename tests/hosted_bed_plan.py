@@ -9,9 +9,7 @@ from tests.nightly_results import group_plan_file
 GROUPS = Path(__file__).parent / "answers" / "hosted-bed-groups.json"
 
 
-def hosted_plan(collection_path: Path, group: str) -> tuple[list[str], list[str]]:
-    collection: dict[str, list[str]] = json.loads(collection_path.read_text(), object_pairs_hook=unique_fields)
-    discovered: dict[str, list[str]] = json.loads(group_plan_file(collection_path).read_text(), object_pairs_hook=unique_fields)
+def hosted_groups(collection: dict[str, list[str]], discovered: dict[str, list[str]]) -> dict[str, list[str]]:
     groups: dict[str, list[str]] = json.loads(GROUPS.read_text(), object_pairs_hook=unique_fields)
     counts = Counter(case for cases in groups.values() for case in cases)
     if duplicates := sorted(case for case, count in counts.items() if count != 1):
@@ -23,8 +21,17 @@ def hosted_plan(collection_path: Path, group: str) -> tuple[list[str], list[str]
     for name, cases in groups.items():
         if not cases or (assigned_isolated.intersection(cases) and frozenset(cases) not in dedicated):
             raise ValueError(f"Hosted shard {name} must keep an isolated scenario on its own pair.")
+    return groups
+
+
+def hosted_plan(collection_path: Path, group: str) -> tuple[list[str], list[str]]:
+    collection: dict[str, list[str]] = json.loads(collection_path.read_text(), object_pairs_hook=unique_fields)
+    discovered: dict[str, list[str]] = json.loads(group_plan_file(collection_path).read_text(), object_pairs_hook=unique_fields)
+    groups = hosted_groups(collection, discovered)
+    assigned_isolated = {case for name, cases in discovered.items() if "::" in name for case in cases}
     public_odoo = [case for case in collection if case.startswith("tests/test_bed_odoo.py::")]
-    if counts.keys() & set(public_odoo):
+    assigned = {case for cases in groups.values() for case in cases}
+    if assigned.intersection(public_odoo):
         raise ValueError("The separate public Odoo experiment repeats a case in the hosted shards.")
     if group.startswith("public-odoo-") and (not public_odoo or assigned_isolated.intersection(public_odoo)):
         raise ValueError("The public Odoo experiment needs a nonempty group without isolated cases.")
@@ -35,7 +42,7 @@ def hosted_plan(collection_path: Path, group: str) -> tuple[list[str], list[str]
         "public-odoo-start-1": first_start[:middle],
         "public-odoo-start-2": first_start[middle:],
     }
-    omitted = sorted(collection.keys() - counts.keys() - set(public_odoo))
+    omitted = sorted(collection.keys() - assigned - set(public_odoo))
     selected = (groups | public_groups)[group]
     if not selected:
         raise ValueError(f"Hosted shard {group} has no cases.")
