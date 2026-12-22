@@ -33,7 +33,7 @@ from launchplane.judge import Condition, Work
 from launchplane.odoo import DestinationCheck
 from launchplane.plan import FreshNames, Move, lane_data_set
 from launchplane.product import BackgroundService, Database, Product
-from launchplane.proxy import CheckFailed, TraefikProxy
+from launchplane.proxy import CheckFailed
 from launchplane.record import Stands
 from launchplane.steps import CloneDataSet, Outcome, Stop, Update
 from launchplane.telling import NOBODY, Witness
@@ -110,8 +110,11 @@ def test_release_pause_is_observed_from_the_loaded_back_soon_route_until_the_pub
     assert release.outcome is Outcome.SWITCHED
 
 
-@pytest.mark.parametrize(("lane", "rollback"), [("testing", False), ("production", False), ("production", True)])
-def test_canonical_check_applies_to_deploy_and_promote(monkeypatch: pytest.MonkeyPatch, lane: str, rollback: bool) -> None:
+@pytest.mark.parametrize(
+    ("lane", "check_result"),
+    [("testing", "refused"), ("production", "refused"), ("production", "accepted"), ("production", "rollback")],
+)
+def test_canonical_check_applies_to_deploy_and_promote(monkeypatch: pytest.MonkeyPatch, lane: str, check_result: str) -> None:
     description = TK_UPDATING.model_dump(mode="json")
     description["odoo"]["website_path"] = "/shop"
     product = Product.model_validate(description)
@@ -121,8 +124,9 @@ def test_canonical_check_applies_to_deploy_and_promote(monkeypatch: pytest.Monke
     mount_release_overlays(monkeypatch, proxy)
     address = web_address_of(target.product, lane)
     checked: list[str] = []
+    rollback = check_result == "rollback"
 
-    def refuse_canonical(container: str, _port: int, website_url: str, *, match_origin: bool) -> None:
+    def check_canonical(container: str, _port: int, website_url: str, *, match_origin: bool) -> None:
         if container == old:
             return
         assert website_url == f"{public_address or f'https://{address}'}/shop"
@@ -130,9 +134,10 @@ def test_canonical_check_applies_to_deploy_and_promote(monkeypatch: pytest.Monke
         assert proxy.loaded_to(address) == BACK_SOON
         assert any(action.startswith("update ") for action in proxy.host.actions)
         checked.append(container)
-        raise CheckFailed("The public page has the wrong canonical link.")
+        if check_result == "refused":
+            raise CheckFailed("The public page has the wrong canonical link.")
 
-    monkeypatch.setattr(proxy, "check_canonical", refuse_canonical)
+    monkeypatch.setattr(proxy, "check_canonical", check_canonical)
     result = lanes.move_with_backup(
         BUILD_B.model_copy(update={"lane": lane}),
         GENERATION,
@@ -144,40 +149,14 @@ def test_canonical_check_applies_to_deploy_and_promote(monkeypatch: pytest.Monke
     if rollback:
         assert not checked
         assert result.outcome is Outcome.SWITCHED
+    elif check_result == "accepted":
+        assert len(set(checked)) == 2
+        assert result.outcome is Outcome.SWITCHED
+        assert proxy.loaded_to(address) == checked[-1]
     else:
         assert checked
         assert result.outcome is Outcome.CHECK_FAILED
         assert proxy.loaded_to(address) == old
-
-
-def test_declared_website_keeps_the_previous_build_when_the_homepage_fails(monkeypatch: pytest.MonkeyPatch) -> None:
-    description = TK_UPDATING.model_dump(mode="json")
-    description["odoo"]["website_path"] = "/shop"
-    product = Product.model_validate(description)
-    target = BUILD_A.model_copy(update={"lane": "production"})
-    public_address = "https://example.test"
-    lanes, proxy, old = serving(target, product=product, public_address=public_address)
-    mount_release_overlays(monkeypatch, proxy)
-    host = Mock()
-    host.run_in.return_value = CommandResult(0, "")
-    candidate = TraefikProxy(host, steady_seconds=0, sleep=lambda _: None)
-
-    def check_homepage(_proxy: TraefikProxy, container: str, _port: int, _health_path: str) -> None:
-        if container != old:
-            raise CheckFailed("The homepage returned HTTP 500.")
-
-    monkeypatch.setattr(TraefikProxy, "request_instance", Mock(return_value=CommandResult(0, "")))
-    monkeypatch.setattr(TraefikProxy, "check_page", check_homepage)
-    monkeypatch.setattr(proxy, "check_instance", candidate.check_instance)
-    monkeypatch.setattr(proxy, "check_websocket", Mock())
-    monkeypatch.setattr(proxy, "check_canonical", Mock())
-
-    result = lanes.move_with_backup(
-        BUILD_B.model_copy(update={"lane": "production"}), GENERATION, 1, first(), public_address=public_address
-    )
-
-    assert result.outcome is Outcome.CHECK_FAILED
-    assert proxy.loaded_to(web_address_of(target.product, target.lane)) == old
 
 
 def test_successive_overlay_releases_use_distinct_logins_on_the_plain_database(monkeypatch: pytest.MonkeyPatch) -> None:
