@@ -129,7 +129,7 @@ env["launchplane.decision"].with_user(seat).create({
     "question_id": questions[1].id, "reading": "Send it Monday, without the paper supplier.", "turn_id": turn.id,
 })
 director_says(questions[2], "How long would the move take?")
-env["launchplane.decision"].with_user(viewer)._decide(questions[3], "Rename it")
+env["launchplane.decision"].with_user(viewer)._decide(questions[3].with_user(viewer), "Rename it")
 env.cr.commit()
 """
 
