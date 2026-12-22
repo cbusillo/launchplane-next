@@ -12,6 +12,9 @@ executor=tests/test_bed_odoo_executor.py
 started=$SECONDS
 cleanup() {
     printf 'Total seconds: %d\n' "$((SECONDS - started))" >> "$out/timing.txt"
+    for guest in "$control" "$scratch"; do
+        { sudo lxc exec "$guest" -- sh -c 'systemctl --failed --no-pager; docker ps -a'; } > "$out/$guest-status.log" 2>&1 || true
+    done
     sudo lxc delete --force "$control" "$scratch" >/dev/null 2>&1 || true
     rm -rf "$scratch_dir"
 }
@@ -25,6 +28,10 @@ jq -r --arg odoo "$odoo" --arg executor "$executor" \
 if ! snap list lxd >/dev/null 2>&1; then sudo snap install lxd --channel=5.21/stable; fi
 sudo lxd waitready --timeout=120
 sudo lxd init --auto --storage-backend dir
+if sudo iptables -S DOCKER-USER >/dev/null 2>&1; then
+    sudo iptables -I DOCKER-USER -i lxdbr0 -j ACCEPT
+    sudo iptables -I DOCKER-USER -o lxdbr0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+fi
 sudo modprobe overlay
 sudo modprobe nf_tables
 sudo modprobe tcp_diag
@@ -43,7 +50,7 @@ prepare() {
         systemctl start docker.service ssh.service
         install -d -m 0700 /root/.ssh
     '
-    sudo lxc file push --mode=0600 "$scratch_dir/key.pub" "$guest/root/.ssh/authorized_keys"
+    sudo lxc file push --uid=0 --gid=0 --mode=0600 "$scratch_dir/key.pub" "$guest/root/.ssh/authorized_keys"
     printf '%s\n' "$allocation" | sudo lxc exec "$guest" -- sh -ec 'umask 077; cat > /etc/launchplane-bed-allocation'
 }
 prepare "$control" &
@@ -93,6 +100,15 @@ printf 'Machine and fixture discovery seconds: %d\n' "$((SECONDS - started))" > 
 test_started=$SECONDS
 status=0
 ./scripts/setup-bed-tests --public-fixtures -- uv run pytest -q -ra --durations=0 \
-    --report-log "$out/reports.jsonl" "${modules[@]}" || status=$?
+    --report-log "$out/reports.jsonl" "${modules[@]}" 2>&1 | tee "$out/pytest.log" || status=$?
 printf 'Test setup and pytest seconds: %d\n' "$((SECONDS - test_started))" >> "$out/timing.txt"
+if ((blocked)); then
+    grep -F "$executor::" "$out/selected.txt" > "$out/reports.args"
+else
+    cp "$out/selected.txt" "$out/reports.args"
+fi
+if ((status == 0)); then
+    uv run python -c 'from pathlib import Path; from tests.nightly_results import shard_results; import sys; shard_results(Path(sys.argv[1]))' \
+        "$out/reports.args" || status=$?
+fi
 ((status == 0 && blocked == 0))

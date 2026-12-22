@@ -10,16 +10,41 @@ jobs:
     runs-on: ubuntu-24.04
     continue-on-error: true
     timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        fault: [baseline, cancel-reply, completed-replay]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - run: uv sync --locked --python 3.14
+      - name: Plant a fault on this disposable runner
+        if: matrix.fault != 'baseline'
+        env:
+          TRIAL_FAULT: ${{ matrix.fault }}
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          if os.environ["TRIAL_FAULT"] == "cancel-reply":
+              path = Path("addons/launchplane/moves.py")
+              original = "    if reason := why_not_cancelled(kept):\n        return error_response(reason, HTTPStatus.CONFLICT)"
+              replacement = original.replace("HTTPStatus.CONFLICT", "HTTPStatus.OK")
+          else:
+              path = Path("addons/launchplane/store.py")
+              original = "        if kept.asked().named() != asked.named():\n            raise key_reused(kept)\n        return kept"
+              replacement = original.replace("return kept", "return None if kept.stands is Stands.DONE else kept")
+          source = path.read_text()
+          assert source.count(original) == 1
+          path.write_text(source.replace(original, replacement))
+          PY
       - name: Run the existing Odoo bed cases on hosted machines
         run: bash scripts/ci-odoo-bed "$RUNNER_TEMP/odoo-bed-report"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
-          name: odoo-bed-report
+          name: odoo-bed-report-${{ matrix.fault }}
           path: ${{ runner.temp }}/odoo-bed-report
