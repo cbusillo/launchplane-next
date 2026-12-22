@@ -10,6 +10,7 @@ from http import HTTPStatus
 from pathlib import Path
 from re import escape
 from runpy import run_path
+from tempfile import TemporaryDirectory
 from threading import Event
 from time import monotonic, sleep
 from types import SimpleNamespace
@@ -60,6 +61,8 @@ from launchplane.instance import (
     WrittenRoute,
 )
 from launchplane.judge import Work
+from launchplane.legacy_import import LEGACY_SOURCE
+from launchplane.odoo import ANONYMIZATION, CHECK_LEGACY_RECORDS, LEGACY_RECORDS, SCRUB_LEGACY_RECORDS
 from launchplane.product import Database
 from launchplane.product import Product as ProductDescription
 from launchplane.proxy import route_text
@@ -2688,6 +2691,87 @@ class TestReleaseReviews(HttpCase):
             self.assertNotIsInstance(stopped.exception, act.Waiting)
         with patch.object(self.store, "refresh_hold", return_value=True), cast(TestCase, self).assertRaises(RefreshWaiting):
             lanes.check_refresh_source(request, description, empty)
+
+    def test_legacy_records_and_unreferenced_files_are_removed_and_checked(self) -> None:
+        partner = self.env["res.partner"].create({"name": "Example Person", "email": "private@example.invalid"})
+        self.env["mail.message"].create({"model": "res.partner", "res_id": partner.id, "body": "Private fixture note"})
+        bank = self.env["res.partner.bank"].create(
+            {
+                "partner_id": partner.id,
+                "account_number": "invented-123",
+                "holder_name": "Private fixture holder",
+            }
+        )
+        payload = b"Public fixture attachment"
+        attachments = self.env["ir.attachment"]
+        with TemporaryDirectory() as folder, patch.object(type(attachments), "_filestore", return_value=folder):
+            marker = attachments.create({"name": "import-marker", "raw": payload})
+            private = attachments.create({"name": "private-note", "raw": b"Private fixture data"})
+            field_file = attachments.create(
+                {
+                    "name": "private-field",
+                    "raw": b"Private binary field",
+                    "res_model": "res.partner",
+                    "res_id": partner.id,
+                    "res_field": "image_1920",
+                }
+            )
+            private_file = Path(folder) / str(private["store_fname"])
+            self.assertTrue(private_file.is_file())
+            context = {
+                "env": self.env,
+                "marker_name": str(marker["name"]),
+                "marker_digest": sha256(payload).hexdigest(),
+                "declared": {"res.partner": {"email": "fixture-{id}@example.invalid"}},
+            }
+            exec(ANONYMIZATION + LEGACY_RECORDS + SCRUB_LEGACY_RECORDS, context)  # noqa: S102 the worker executes this same script
+            self.assertFalse(private.exists())
+            self.assertFalse(field_file.exists())
+            self.assertFalse(private_file.exists())
+            self.assertEqual(bytes(marker["raw"]), payload)
+            self.assertEqual(partner["email"], f"fixture-{partner.id}@example.invalid")
+            self.assertTrue(bank.exists())
+            self.assertEqual(bank["account_number"], f"fixture-{bank.id}")
+            self.assertEqual(bank["holder_name"], "Fixture holder")
+            exec(ANONYMIZATION + LEGACY_RECORDS + CHECK_LEGACY_RECORDS, context)  # noqa: S102 the worker executes this same script
+            partner["email"] = "returned@example.invalid"
+            with cast(TestCase, self).assertRaises(SystemExit):
+                exec(ANONYMIZATION + LEGACY_RECORDS + CHECK_LEGACY_RECORDS, context)  # noqa: S102 the worker executes this same script
+
+    def test_legacy_refresh_replays_its_source_and_switches_without_a_managed_production_lane(self) -> None:
+        digest = sha256(b"checked capture receipt").hexdigest()
+        intent = Asked(product=self.proof.product, lane="testing", work=Work.REFRESH, legacy_import=digest)
+        request = self.store.admit(intent, self.env.uid, "legacy-source")
+        self.assertEqual(self.store.admit(intent, self.env.uid, "legacy-source").legacy_import, digest)
+        lanes = BedLanes(Mock(), Mock(), self.store)
+        source = replace(
+            self.proof.snapshot,
+            guid=digest,
+            name=digest,
+            facts=self.proof.snapshot.facts.model_copy(update={"lane": LEGACY_SOURCE, "generation": request.generation}),
+        )
+        candidate = Switch("testing.fixture.test", "candidate", request.generation, 1)
+        settings: dict[str, object] = {}
+        with (
+            patch.object(lanes, "production_for_testing", side_effect=AssertionError("No managed production")) as production,
+            patch.object(lanes, "production_pbs", side_effect=AssertionError("No production PBS connection")),
+            patch.object(lanes, "read", return_value=Mock(lane=Mock(return_value=Mock(active=Mock(data_set="old-testing"))))),
+            patch.object(self.store, "before_refresh_switch", return_value=nullcontext((True, settings))),
+            patch.object(lanes, "take", return_value=Switched("candidate", True)) as switch,
+        ):
+            with cast(TestCase, self).assertRaises(Stopped):
+                lanes.switch_refresh(request, self.proof.snapshot, {}, candidate, NOBODY)
+            with cast(TestCase, self).assertRaises(RefreshWaiting):
+                lanes.switch_refresh(request, source, {}, candidate, NOBODY)
+            switch.assert_not_called()
+            with (
+                patch.object(self.store, "before_refresh_switch", return_value=nullcontext((False, settings))),
+                patch.object(self.store, "bind_refresh_settings") as bind,
+            ):
+                lanes.switch_refresh(request, source, {}, candidate, NOBODY)
+                bind.assert_called_once_with(request, {}, "old-testing")
+            switch.assert_called_once_with(candidate, NOBODY)
+            production.assert_not_called()
 
     def test_manual_refresh_does_not_reuse_a_recent_copy_of_displaced_production_data(self) -> None:
         request = self.store.admit(Asked(product=self.proof.product, lane="testing", work=Work.REFRESH), self.env.uid, "new-source")

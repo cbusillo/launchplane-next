@@ -51,7 +51,7 @@ want = json.loads({want!r})
 installed = set(env["ir.module.module"].search([("state", "=", "installed")]).mapped("name"))
 if missing := sorted(set(want["modules"]) - installed):
     raise SystemExit(f"The database {{env.cr.dbname}} does not have these modules installed: {{', '.join(missing)}}.")
-read = [hashlib.sha256(each.raw).hexdigest() for each in env["ir.attachment"].search([("name", "=", want["attachment"])])]
+read = [hashlib.sha256(bytes(each.raw)).hexdigest() for each in env["ir.attachment"].search([("name", "=", want["attachment"])])]
 if read != [want["sha256"]]:
     raise SystemExit(f"The attachment {{want['attachment']}} of the database {{env.cr.dbname}} must be there once with the "
                      f"SHA-256 {{want['sha256']}}. Read through Odoo from its file, it has: {{', '.join(read) or 'none'}}.")
@@ -360,7 +360,6 @@ for records, name, pattern in anonymization(rules):
     else:
         for row in records:
             row.write({name: pattern.replace("{id}", str(row.id))})
-env.cr.commit()
 """
 
 SCRUB_URLS: Final = r"""
@@ -505,6 +504,78 @@ if not matches:
 """
 
 
+LEGACY_RECORDS: Final = """\
+import hashlib
+import re
+from pathlib import Path
+
+def rows(model):
+    return env[model].sudo().with_context(active_test=False, tracking_disable=True)
+
+private_models = ("crm.lead", "auth.passkey.key")
+mail_models = ("mail.mail", "mail.message")
+clear_fields = set(rows("res.partner")._fields) & {
+    "email", "phone", "mobile", "street", "street2", "city", "zip", "vat", "ref", "website", "function", "comment",
+}
+banks = rows("res.partner.bank")
+bank_details = dict.fromkeys(
+    ("bank_name", "street", "street2", "city", "zip", "state_id", "country_id", "bank_bic", "allow_out_payment"), False
+) | {"holder_name": "Fixture holder"}
+defaults = {
+    "res.partner": dict.fromkeys(clear_fields, "") | {"name": "Contact {id}"},
+    "res.users": {"login": "fixture-{id}@example.invalid"},
+    "res.partner.bank": {"account_number": "fixture-{id}"},
+}
+rules = declared | {model: baseline | declared.get(model, {}) for model, baseline in defaults.items()}
+attachments = rows("ir.attachment").with_context(skip_res_field_check=True)
+store = Path(attachments._filestore())
+marker = attachments.search([("name", "=", marker_name)])
+if len(marker) != 1 or not re.fullmatch(r"[0-9a-f]{2}/[0-9a-f]{40}", marker.store_fname or ""):
+    raise SystemExit("The legacy copy has no unique file-backed attachment to check.")
+expected = store / marker.store_fname
+if (store.is_symlink() or expected.parent.is_symlink() or expected.is_symlink()
+    or not expected.is_file() or hashlib.sha256(expected.read_bytes()).hexdigest() != marker_digest):
+    raise SystemExit("The legacy database and its attachment file do not match.")
+"""
+
+CHECK_LEGACY_PAIR: Final = """\
+for attachment in attachments.search([("store_fname", "!=", False)]):
+    name = attachment.store_fname
+    if not re.fullmatch(r"[0-9a-f]{2}/[0-9a-f]{40}", name) or not (store / name).is_file():
+        raise SystemExit("A captured attachment is missing from the paired filestore.")
+"""
+
+SCRUB_LEGACY_RECORDS: Final = (
+    "banks.search([]).write(bank_details)\n"
+    + ANONYMIZE
+    + """\
+for model in private_models:
+    if model in env:
+        rows(model).search([]).unlink()
+for model in mail_models:
+    rows(model).search([]).unlink()
+(attachments.search([]) - marker).unlink()
+for path in store.rglob("*"):
+    if path != expected and (path.is_symlink() or not path.is_dir()):
+        path.unlink()
+"""
+)
+
+CHECK_LEGACY_RECORDS: Final = """\
+if any(rows(model).search_count([], limit=1) for model in private_models + mail_models if model in env):
+    raise SystemExit("The legacy testing copy still contains private records.")
+for records, name, pattern in anonymization(rules):
+    if any((row[name] or "") != pattern.replace("{id}", str(row.id)) for row in records):
+        raise SystemExit("The legacy testing copy still contains contact or account details.")
+if any((account[field] or False) != value for account in banks.search([]) for field, value in bank_details.items()):
+    raise SystemExit("The legacy testing copy still contains bank details or allows outgoing payments.")
+if attachments.search_count([], limit=2) != 1 or any(
+    path.is_symlink() or (path != expected and not path.is_dir()) for path in store.rglob("*")
+):
+    raise SystemExit("The legacy testing copy still contains private attachment rows or files.")
+"""
+
+
 class FirstStart(BaseModel, extra="forbid", frozen=True):
     attachment: Base64Bytes
 
@@ -580,8 +651,16 @@ ODOO
             "-ec",
             f"{neutralize}\nexec {self.shell} <<'ODOO'\n{CHECK_REGISTRY}pattern = {CREDENTIAL!r}\n"
             f"rules = {self.testing.anonymize!r}\nretired_columns = {self.testing.retired_columns!r}\n"
-            f"{ANONYMIZATION}{MODEL_CREDENTIALS}{SCRUB_URLS}{SCRUB_CREDENTIALS}{ANONYMIZE}ODOO\n",
+            f"{ANONYMIZATION}{MODEL_CREDENTIALS}{SCRUB_URLS}{SCRUB_CREDENTIALS}{ANONYMIZE}env.cr.commit()\nODOO\n",
         )
+
+    def legacy_records(self, *, check: bool = False, check_pair: bool = False) -> tuple[str, ...]:
+        marker = f"marker_name = {self.attachment!r}\nmarker_digest = {self.sha256!r}\n"
+        pair = CHECK_LEGACY_PAIR if check_pair else ""
+        rules = f"declared = {self.testing.anonymize!r}\n"
+        script = marker + rules + ANONYMIZATION + LEGACY_RECORDS + pair + (CHECK_LEGACY_RECORDS if check else SCRUB_LEGACY_RECORDS)
+        commit = "" if check else "env.cr.commit()\n"
+        return "sh", "-ec", f"exec {self.shell} <<'ODOO'\n{script}{commit}ODOO\n"
 
     def apply_testing(self, decisions: dict[str, object]) -> tuple[str, ...]:
         return self.shell_for_testing(decisions, APPLY_TEST_SETTINGS)

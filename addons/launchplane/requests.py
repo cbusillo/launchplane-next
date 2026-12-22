@@ -182,6 +182,7 @@ class MoveRequest(models.Model):
     lane = fields.Char(string="Lane name", required=True)
     build = fields.Char()
     delete_data_set = fields.Char()
+    legacy_import = fields.Char(readonly=True, copy=False)
     override_reason = fields.Char(compute="_compute_diagnostics")
     saved_override_reason = fields.Char(groups=".")
     applied_settings = fields.Json(readonly=True)
@@ -548,6 +549,7 @@ def as_request(row: MoveRequest, *, links: Mapping[str, set[int]] | None = None)
             "work",
             "build",
             "delete_data_set",
+            "legacy_import",
             "override_reason",
             "release_changes",
             "release_source",
