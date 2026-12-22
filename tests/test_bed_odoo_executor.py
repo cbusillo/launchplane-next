@@ -266,7 +266,8 @@ def drop_switch_reply(pid: int, path: str, monitor: str, build: str) -> None:
         sys.stdout.write(f"{path}: gate returned on scratch, one rename, worker {pid} reply blocked; reset {reset.strip()}\n")
 
 
-def test_a_switch_reply_lost_in_transit_is_reconciled_by_the_same_odoo_worker() -> None:
+@pytest.mark.parametrize("_repeat", range(12))
+def test_a_switch_reply_lost_in_transit_is_reconciled_by_the_same_odoo_worker(_repeat: int) -> None:
     original = server_answering(web(LEFT))
     build = B if original == SERVERS[A] else A
     before, pid = request_ids(LEFT), odoo_pid("worker")
