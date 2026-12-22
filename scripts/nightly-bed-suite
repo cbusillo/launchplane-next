@@ -43,7 +43,7 @@ read_serving() {
 }
 
 follow_release() {
-    local serving_now seen= deadline=$(( SECONDS + 2700 ))
+    local serving_now seen='' deadline=$(( SECONDS + 2700 ))
     echo "Waiting for $sha to answer at $release_page."
     while (( SECONDS < deadline )); do
         if serving_now=$(read_serving) && [[ $serving_now == "$sha" ]]; then
@@ -75,10 +75,11 @@ serving=$(read_serving) || {
     echo "Could not read production at $release_page. Retry when it answers."
     exit 1
 }
-if [[ ! $serving =~ '^[0-9a-f]{40}$' && $serving == 'No release needs attention.' ]]; then
+revision_pattern='^[0-9a-f]{40}$'
+if [[ ! $serving =~ $revision_pattern && $serving == 'No release needs attention.' ]]; then
     serving=${3:-}
 fi
-if [[ ! $serving =~ '^[0-9a-f]{40}$' ]] || ! git merge-base --is-ancestor "$serving" "$sha"; then
+if [[ ! $serving =~ $revision_pattern ]] || ! git merge-base --is-ancestor "$serving" "$sha"; then
     echo 'Choose the serving main commit or a descendant. For an older door, supply its verified serving SHA.'
     exit 1
 fi
