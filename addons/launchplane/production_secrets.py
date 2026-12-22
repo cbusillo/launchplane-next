@@ -11,13 +11,14 @@ from typing import Final
 from aiohttp import web
 from odoo import api, http
 from odoo.orm.registry import Registry
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, TypeAdapter, ValidationError
 
 from launchplane.container_host import private_files
 from launchplane.instance import BOT_SETTINGS_NAME
 from launchplane.product import ProductError
 from launchplane.record import Refused
 from launchplane.secret_boundary import JsonValue
+from launchplane.test_settings import SecretName
 
 from .controllers import browser_problem, current, product_form_path
 from .moves import SLUG
@@ -31,6 +32,7 @@ from .store import RequestStore
 log = logging.getLogger(__name__)
 MAX_VALUE: Final = 4096
 MAX_BUNDLE: Final = 64 * 1024
+PRIVATE_NAME: Final = TypeAdapter(SecretName)
 
 
 class Entry(BaseModel):
@@ -56,7 +58,10 @@ def bundle_folder(root: Path, bundle: str) -> Path:
 
 def bundle_value(previous: Path | None, name: str, supplied: SecretStr | None) -> bytes:
     if supplied is not None:
-        value = supplied.get_secret_value().encode()
+        raw = supplied.get_secret_value()
+        if "\r" in raw or "\n" in raw:
+            raise Refused("Enter each private value on one line.")
+        value = raw.encode()
     elif previous is not None and (source := previous / name).is_file() and not source.is_symlink():
         with source.open("rb") as stream:
             value = stream.read(MAX_VALUE + 1)
@@ -75,7 +80,24 @@ def sync_directory(path: Path) -> None:
         os.close(descriptor)
 
 
-def store_bundle(root: Path, entry: Entry, names: frozenset[str]) -> None:
+def replacement_values(root: Path, entry: Entry, names: frozenset[str], serving: str | None) -> dict[str, bytes]:
+    previous = bundle_folder(root, entry.previous) if entry.previous else None
+    if previous is not None and not previous.is_dir():
+        raise Refused("Choose an existing private bundle for the previous values.")
+    values = {name: bundle_value(previous, name, entry.values.get(name)) for name in names}
+    selected = bundle_folder(root, serving) if serving else None
+    for historical in dict.fromkeys(path for path in (previous, selected) if path is not None):
+        try:
+            for file in historical.iterdir():
+                name = PRIVATE_NAME.validate_python(file.name)
+                if name not in values:
+                    values[name] = bundle_value(historical, name, None)
+        except ValidationError:
+            raise Refused("A previous bundle includes an invalid private file name.") from None
+    return values
+
+
+def store_bundle(root: Path, entry: Entry, names: frozenset[str], *, serving: str | None = None) -> None:
     if not names or entry.values.keys() - names:
         raise Refused("Enter only the values declared for this product.")
     if not entry.values:
@@ -84,8 +106,7 @@ def store_bundle(root: Path, entry: Entry, names: frozenset[str]) -> None:
         raise Refused("The worker could not confirm the product's private directory.")
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     destination = bundle_folder(root, entry.bundle)
-    previous = bundle_folder(root, entry.previous) if entry.previous else None
-    values = {name: bundle_value(previous, name, entry.values.get(name)) for name in names}
+    values = replacement_values(root, entry, names, serving)
     if sum(map(len, values.values())) > MAX_BUNDLE:
         raise Refused("The private bundle is too large.")
     with TemporaryDirectory(dir=root, prefix=".") as staging:
@@ -113,7 +134,13 @@ def save_from_session(env: api.Environment, arguments: dict[str, JsonValue]) -> 
         if not SLUG.fullmatch(entry.product):
             raise Refused("Choose a registered Odoo product.")
         product = RequestStore.registration(env, entry.product)
-        store_bundle(private_files("production") / ".odoo" / entry.product, entry, declared_names(product))
+        serving = RequestStore.production_lane_settings(env, product.ids[0]).get("odoo_bundle")
+        store_bundle(
+            private_files("production") / ".odoo" / entry.product,
+            entry,
+            declared_names(product),
+            serving=serving if isinstance(serving, str) else None,
+        )
     except ValidationError:
         return Reply(status=422, body={"error": "Enter a bundle name and the product's declared private values."})
     except (Refused, ProductError) as error:

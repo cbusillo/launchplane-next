@@ -4175,6 +4175,24 @@ class TestReleaseReviews(HttpCase):
             sweep()
             target.connect.assert_not_called()
 
+    def test_new_acceptance_uses_the_bundle_identified_by_the_production_backup(self) -> None:
+        fixture = self._rollback_fixture()
+        proof = fixture.reading.proof
+        if not isinstance(proof, InvitationBackup):
+            raise AssertionError("The fixture needs a production-backed invitation.")
+        description = ProductDescription.model_validate(
+            ODOO_DESCRIPTION | {"odoo": ODOO_DESCRIPTION["odoo"] | {"production_secrets": ["account"]}}
+        )
+        fixture.original.write(
+            {
+                "accepted_description": description.model_copy(update={"odoo_bundle": "current"}).model_dump(mode="json"),
+                "stands": Stands.FAILED,
+            }
+        )
+        fixture.original["lane_id"]["settings"] = {"odoo_bundle": "previous"}
+        accepted = self.store.accepted_values(self.env, proof, description)
+        self.assertEqual(ProductDescription.model_validate(accepted["accepted_description"]).odoo_bundle, "current")
+
     def _director(self) -> models.BaseModel:
         # noinspection PyUnnecessaryCast
         director = cast(models.BaseModel, new_test_user(self.env, login="rollback-director", groups="base.group_system"))

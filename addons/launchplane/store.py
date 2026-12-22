@@ -572,6 +572,19 @@ class RequestStore:
                 raise Refused("The tested backup could not be confirmed for this acceptance.")
             backup_id, testing_data_set = row.id, proof.data_set
         settings = self.production_lane_settings(env, proof.registration)
+        if description.odoo and description.odoo.production_secrets and isinstance(proof, InvitationBackup):
+            facts = proof.snapshot.facts
+            serving = records(env, MoveRequest).search(
+                [
+                    ("product_id", "=", proof.registration),
+                    ("lane", "=", "production"),
+                    ("generation", "=", facts.generation),
+                    ("build", "=", facts.build),
+                ],
+                limit=1,
+            )
+            if serving and serving["accepted_description"]:
+                settings = settings | {"odoo_bundle": product_description(serving["accepted_description"]).odoo_bundle}
         description = self.with_production_private_settings(description.with_lane_size(settings), settings)
         return {
             "accepted_backup_id": backup_id,
@@ -959,7 +972,7 @@ class RequestStore:
 
     def check_private_settings_request(self, row: MoveRequest, product: ProductRecord) -> str | None:
         if not row["asked_by_id"] or not is_director(row.env(user=row["asked_by_id"].ids[0], su=False)):
-            return "Only the Director can change production bot settings."
+            return "Only the Director can change production settings."
         declared = self.description(product)
         selected = product_description(row["accepted_description"])
         if selected.single_instance and not declared.single_instance:

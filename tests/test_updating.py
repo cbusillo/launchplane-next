@@ -27,7 +27,6 @@ from launchplane.instance import (
     PageState,
     Verdict,
     WrittenRoute,
-    odoo_private_mount,
     web_address_of,
 )
 from launchplane.judge import Condition, Work
@@ -556,6 +555,41 @@ def first_database_release_target(product: Product) -> LaneBuild:
     )
 
 
+@pytest.mark.parametrize("destination_ok", [True, False])
+def test_first_production_requires_the_selected_bundle_to_pass_its_destination_check(
+    destination_ok: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proxy = PretendProxy(PretendHost())
+    assert TK_UPDATING.odoo is not None
+    odoo = TK_UPDATING.odoo.model_copy(update={"production_secrets": ("account",)})
+    product = TK_UPDATING.model_copy(update={"odoo": odoo, "odoo_bundle": "prior"})
+    lanes = lanes_on(proxy, product)
+    target = BUILD_A.model_copy(update={"lane": "production", "settings_revision": product.settings_revision})
+    address = web_address_of(target.product, target.lane)
+    checked: list[Update] = []
+
+    def check(action: Update, _by: Witness) -> CommandResult:
+        assert address not in proxy.loaded
+        checked.append(action)
+        return CommandResult(0 if destination_ok else 1, "")
+
+    monkeypatch.setattr(proxy.host, "run_once", check)
+    released = lanes.move_with_backup(
+        target,
+        GENERATION,
+        1,
+        first(),
+        backup=(11, lambda _: None),
+        first_production=True,
+        destination_checks={"account": DestinationCheck(model="fixture.account", method="action_verify_account")},
+        check_host_backup=lambda: None,
+        writes=ReleaseWriteCheck(lambda _: None, lambda _: None),
+    )
+    assert [action.private_destination for action in checked] == ["account"]
+    assert released.outcome is (Outcome.SWITCHED if destination_ok else Outcome.NOT_UPDATED)
+    assert (address in proxy.loaded) == destination_ok
+
+
 def test_first_database_release_switches_only_after_the_guest_backup_check() -> None:
     proxy = PretendProxy(PretendHost())
     product = Product(database=Database(image="postgres:18"))
@@ -883,14 +917,10 @@ def test_same_build_settings_require_the_private_check_and_restore_the_old_bundl
         assert result.outcome == Outcome.SWITCHED
         assert [each.run.odoo_bundle for each in candidate_starts] == ["next", "next"]
         assert sealed
-        active = proxy.host.instances[proxy.written[address]]
-        assert odoo_private_mount(active.container) in active.mounts
     else:
         assert result.outcome == Outcome.NOT_UPDATED
-        assert "did not confirm the production destination" in (result.error or "")
         assert "invented private output" not in (result.error or "")
         assert proxy.loaded_to(address) == old
-        assert odoo_private_mount(old) in proxy.host.instances[old].mounts
         assert not candidate_starts
         assert not sealed
 

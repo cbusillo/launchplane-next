@@ -57,7 +57,7 @@ from launchplane.instance import (
     web_address_of,
 )
 from launchplane.judge import Judgement, Work, serving_data_set
-from launchplane.odoo import DestinationCheck
+from launchplane.odoo import DestinationCheck, Odoo
 from launchplane.plan import Step, StepBack, decide_retire, own_part_step, put_back_or_what_is_left
 from launchplane.product import MissingProductRegistration, Product, ProductError
 from launchplane.proxy import TraefikProxy
@@ -476,6 +476,7 @@ class BedLanes(Lanes):
                 description,
                 original,
                 required=description.odoo_bundle is not None and verdict != Verdict.COMMITTED and not witness.cancel_asked(),
+                declared=self.store.product(target.product).odoo if odoo_settings else None,
             )
 
             wait, reopened = self.store.release_backup_wait(witness.generation)
@@ -556,17 +557,26 @@ class BedLanes(Lanes):
 
     @staticmethod
     def odoo_destination_checks(
-        host: ContainerHost, target: LaneBuild, description: Product, previous: Product | None, *, required: bool
+        host: ContainerHost,
+        target: LaneBuild,
+        description: Product,
+        previous: Product | None,
+        *,
+        required: bool,
+        declared: Odoo | None = None,
     ) -> dict[str, DestinationCheck]:
         if not required:
             return {}
-        if previous is None or description.odoo is None:
-            raise Stopped("Confirm the serving production settings before moving the private bundle.")
-        old = host.odoo_private_values(target.model_copy(update={"run": previous.run}))
+        if description.odoo is None:
+            raise Stopped("The private production bundle requires an Odoo description.")
+        old = host.odoo_private_values(target.model_copy(update={"run": previous.run})) if previous is not None else {}
         new = host.odoo_private_values(target.model_copy(update={"run": description.run}))
+        destinations = description.odoo.production_destinations
+        if declared is not None:
+            destinations = destinations | declared.production_destinations
         checks: dict[str, DestinationCheck] = {}
-        for name, check in description.odoo.production_destinations.items():
-            if compare_digest(old.get(name, b""), new.get(name, b"")):
+        for name, check in destinations.items():
+            if name not in new or compare_digest(old.get(name, b""), new[name]):
                 continue
             if check is None:
                 raise Stopped(f"Declare a product-side read-only check for the production destination {name}.")

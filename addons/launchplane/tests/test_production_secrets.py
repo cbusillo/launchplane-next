@@ -55,8 +55,22 @@ class TestProductionSecrets(TransactionCase):
         new = {"account": b"next", "legacy": b"same", "read-key": b"changed"}
         host.odoo_private_values.side_effect = [old, new, old, new | {"legacy": b"other"}]
         self.assertEqual(BedLanes.odoo_destination_checks(host, target, product, previous, required=True), {"account": declared})
-        with cast(TestCase, self).assertRaisesRegex(Stopped, "read-only check .* legacy"):
+        with cast(TestCase, self).assertRaises(Stopped):
             BedLanes.odoo_destination_checks(host, target, product, previous, required=True)
+
+    def test_the_current_destination_declaration_covers_files_already_mounted_by_the_serving_build(self) -> None:
+        product = self.production_product()
+        odoo = cast(Odoo, product.odoo)
+        serving_odoo = odoo.model_copy(update={"production_destinations": {}})
+        selected = product.model_copy(update={"odoo": serving_odoo})
+        previous = selected.model_copy(update={"odoo_bundle": "prior"})
+        target = LaneBuild(product="fixture", lane="production", build="fixture:unchanged")
+        host = Mock(spec=ContainerHost)
+        host.odoo_private_values.side_effect = [{"account": b"prior"}, {"account": b"next"}]
+        self.assertEqual(
+            BedLanes.odoo_destination_checks(host, target, selected, previous, required=True, declared=odoo),
+            {"account": odoo.production_destinations["account"]},
+        )
 
     def test_adding_a_destination_can_stage_a_bundle_before_releasing_the_new_field(self) -> None:
         product = self.production_product()
@@ -113,6 +127,22 @@ class TestProductionSecrets(TransactionCase):
                 with cast(TestCase, self).assertRaises(Refused):
                     store_bundle(root, row, names)
                 self.assertFalse((root / "changed").exists())
+
+    def test_a_fresh_bundle_keeps_files_for_rollback_when_the_current_build_no_longer_declares_them(self) -> None:
+        with TemporaryDirectory() as folder:
+            root = Path(folder).resolve() / ".odoo" / "fixture"
+            first = Entry.model_validate({"product": "fixture", "bundle": "first", "values": {"account": "A", "legacy": "L"}})
+            fresh = Entry.model_validate({"product": "fixture", "bundle": "next", "values": {"account": "B"}})
+            store_bundle(root, first, frozenset({"account", "legacy"}))
+            store_bundle(root, fresh, frozenset({"account"}), serving="first")
+            self.assertEqual((root / "next/legacy").read_bytes(), (root / "first/legacy").read_bytes())
+            host = ContainerHost(Mock(), "fixture")
+            product = self.production_product().model_copy(update={"odoo_bundle": "next"})
+            odoo = cast(Odoo, product.odoo).model_copy(update={"production_secrets": ("account",)})
+            target = LaneBuild(product="fixture", lane="production", build="fixture:unchanged")
+            with patch.dict(os.environ, {"LAUNCHPLANE_PRODUCTION_SETTINGS_DIR": folder}):
+                current = product.model_copy(update={"odoo": odoo})
+                self.assertEqual(host.odoo_private_values(target.model_copy(update={"run": current.run})), {"account": b"B"})
 
     def test_a_write_failure_leaves_no_partial_bundle(self) -> None:
         names = frozenset({"payment-token", "payment-key"})

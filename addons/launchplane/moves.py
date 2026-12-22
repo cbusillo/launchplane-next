@@ -279,7 +279,7 @@ def cancel_request(
     if not visible:
         return error_response(f"Launchplane's record holds no request {number}.", HTTPStatus.NOT_FOUND)
     if settings_only and not visible.sudo()["settings_source_id"]:
-        return error_response("Name a production bot settings request.", HTTPStatus.UNPROCESSABLE_CONTENT)
+        return error_response("Name a production settings request.", HTTPStatus.UNPROCESSABLE_CONTENT)
     if problem := cancellation_permission(env, visible, director_session=director_session):
         return error_response(problem, HTTPStatus.FORBIDDEN)
     if forward:

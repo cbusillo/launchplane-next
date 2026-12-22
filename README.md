@@ -216,7 +216,7 @@ On an allocated throwaway bed, `setup-bed-tests` uses the scratch guest's data f
 
 ## Move production Odoo settings
 
-Declare the private file names under `odoo.production_secrets` in the product description. A signed-in Director can open **Production secrets** on the product and save a named bundle. To replace some files, name the earlier bundle and leave the other fields blank. The form confirms the save without displaying values. The worker keeps the earlier bundle.
+Declare the private file names under `odoo.production_secrets` in the product description. A signed-in Director can open **Production secrets** on the product and save a named bundle of single-line values. To replace some files, name the earlier bundle and leave the other fields blank. The worker carries those files forward for rollback and keeps the earlier bundle in its private Docker volume. An Odoo container receives only the files its build declares. The form confirms the save without displaying values.
 
 To apply a bundle, post the serving production request `number` and bundle name as `settings` to `/lanes/<product>/production/odoo-settings` from a signed-in Director session with a CSRF token and an `Idempotency-Key`. The move keeps the serving build, checks its PBS backup and guest snapshot, and gives the Odoo container read-only files at `/run/launchplane-secrets/<name>`. To put an earlier bundle back, post its name with the production request now serving. Cancel a pending change with a signed-in, CSRF-protected POST to `/requests/<number>/odoo-settings/cancel`.
 

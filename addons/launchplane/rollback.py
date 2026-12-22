@@ -227,7 +227,7 @@ def keep_rollback(
         check_original(original, generation, build, observed_after, "Director" if rejection is None else "Client")
         if target.id != target_id:
             raise Refused("The earlier accepted release changed. Read the current production release.")
-        values = rollback_proof(store, env, product, target, reading)
+        values = rollback_proof(store, env, product, target, reading, original=original)
         if (refusal := store.release_refusal(product, review)) and (refusal != RELEASE_HELD or rejection is None):
             raise ReviewNotReady(refusal, "Control administrator" if refusal == RELEASE_HELD else "Director")
         if previous:
@@ -277,10 +277,15 @@ def rollback_proof(
     product: Product,
     target: MoveRequest,
     reading: ReleaseReading | None,
+    *,
+    original: MoveRequest | None = None,
 ) -> dict[str, object]:
     if reading is None:
         description = product_description(target["accepted_description"])
-        description = store.with_production_private_settings(description, store.production_lane_settings(env, product.ids[0]))
+        settings = store.production_lane_settings(env, product.ids[0])
+        if original is not None and description.odoo:
+            settings = settings | {"odoo_bundle": product_description(original["accepted_description"]).odoo_bundle}
+        description = store.with_production_private_settings(description, settings)
         return {
             "accepted_backup_id": target["accepted_backup_id"].id,
             "accepted_build": target.accepted_build,

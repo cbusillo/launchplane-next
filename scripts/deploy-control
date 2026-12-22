@@ -200,7 +200,6 @@ for password in odoo-password postgres-password; do
 done
 
 uid_gid=$(docker run --rm --pull never --network none --entrypoint sh "$candidate" -ec 'printf "%s:%s" "$(id -u)" "$(id -g)"')
-install -d -m 0700 -o "${uid_gid%:*}" -g "${uid_gid#*:}" private/production-settings/.odoo
 if [[ $production == 1 ]]; then
     chown "$uid_gid" private/production-sign-in.json
     chmod 0400 private/production-sign-in.json

@@ -78,6 +78,7 @@ from launchplane.steps import (
     Switched,
     TooLate,
     Update,
+    UpdateRefused,
     Wait,
     completed_updates,
 )
@@ -595,11 +596,10 @@ def prepare(move: Move) -> Step[MoveResult] | CannotPutBack:
     lane, candidate, done = move.lane, move.candidate, move.done
     if (wait := own_named_by_route(move)) is not None:
         return wait
-    refused = next((event for event in done if isinstance(event, CheckRefused)), None)
+    refused = next((event for event in done if isinstance(event, CheckRefused | UpdateRefused)), None)
     if refused is not None:
-        return (
-            Done(move.answer(outcome=Outcome.CHECK_FAILED, error=refused.report)) if candidate is None else discard(move, candidate)
-        )
+        outcome = Outcome.NOT_UPDATED if isinstance(refused, UpdateRefused) else Outcome.CHECK_FAILED
+        return Done(move.answer(outcome=outcome, error=refused.report)) if candidate is None else discard(move, candidate)
     if (step := in_service(move)) is not None:
         return step
     restarted = next((event for event in done if isinstance(event, StartStopped)), None)
@@ -645,9 +645,29 @@ def prepare_instance(move: Move) -> Action | Stop:
     use = prepared(move.judged, data_set, fresh, move.product, move.done, move.generation)
     if not (use is None or isinstance(use, DataSetUse)):
         return use
-    return resolve_first_start(found, move.target, selected=True, odoo=odoo) or StartInstance(
-        move.target, move.fresh.container, use, move.generation
+    return (
+        resolve_first_start(found, move.target, selected=True, odoo=odoo)
+        or (private_destination_step(move, use) if use is not None else None)
+        or StartInstance(move.target, move.fresh.container, use, move.generation)
     )
+
+
+def private_destination_step(move: Move, use: DataSetUse) -> Update | None:
+    if (odoo := move.product.odoo) is None:
+        return None
+    completed = {event.private_destination for event in completed_updates(move.done) if event.use == use}
+    for number, (name, check) in enumerate(move.destination_checks.items()):
+        if name not in completed:
+            return Update(
+                move.target,
+                f"{move.fresh.container}-destination-{number}",
+                use,
+                odoo.verify_production_destination(check),
+                move.generation,
+                testing_endpoints=(check.endpoint,) if check.endpoint else (),
+                private_destination=name,
+            )
+    return None
 
 
 def interrupted_first_start(move: Move, found: DataSet | None, odoo: Odoo | None) -> Initialize | None:

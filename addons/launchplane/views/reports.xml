@@ -83,6 +83,7 @@
                                aria-describedby="lp-secret-previous-help" autocomplete="off" spellcheck="false"/>
                         <div id="lp-secret-previous-help" class="form-text">Optional. Blank values keep their previous value.</div>
                     </div>
+                    <p class="form-text">Enter one line per value.</p>
                     <div t-foreach="names" t-as="name" class="mb-3">
                         <label t-attf-for="lp-secret-#{name}" class="form-label" t-out="name"/>
                         <input type="password" t-attf-id="lp-secret-#{name}" t-att-name="'value_' + name" class="form-control"
