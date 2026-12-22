@@ -3,7 +3,7 @@ from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from math import ceil
-from typing import Any, cast
+from typing import Any, Literal, cast
 from uuid import uuid4
 
 from odoo import api, fields, models
@@ -117,6 +117,11 @@ def lock_requests(rows: models.BaseModel) -> None:
 
 def lock_lane(env: api.Environment, product: str, lane: str) -> None:
     env.cr.execute("SELECT pg_advisory_xact_lock(2, hashtext(%s))", [f"{product}/{lane}"])  # pyright: ignore[reportUnknownMemberType]
+
+
+def writer_hosts(product: ProductRecord, *, replacing: str | None = None) -> set[int | Literal[False]]:
+    lanes = records(product.env, LaneRegistration).search([("product_id", "=", product.id)])
+    return {lane["host_id"].id or False for lane in lanes if lane.name != replacing} | {product["host_id"].id or False}
 
 
 def try_lane_turn(env: api.Environment, product: str, lane: str) -> bool:
@@ -1501,9 +1506,7 @@ class RequestStore:
             product = self.registration(env, name)
             if not self.description(product).single_instance:
                 return
-            lanes = records(env, LaneRegistration).search([("product_id", "=", product.id)])
-            assigned = {lane["host_id"].id or False for lane in lanes} | {product["host_id"].id or False}
-            if not all(self.matches_host(host) for host in assigned):
+            if not all(self.matches_host(host) for host in writer_hosts(product)):
                 raise ProductError("Keep all of a bot's lanes on one host so its identity guard sees every copy.")
 
     def take_up(self, request: int) -> Taken | None:

@@ -8,7 +8,9 @@ from odoo import api
 from launchplane.container_host import ContainerHost, Lane
 from launchplane.control_release import is_control
 from launchplane.docker_answers import LANE_LABEL, PRODUCT_LABEL, ContainerHostError, container_summaries
-from launchplane.instance import InstanceState
+from launchplane.instance import web_address_of
+from launchplane.product import ProductError
+from launchplane.proxy import ProxyError, TraefikProxy
 from launchplane.secret_boundary import JsonValue
 
 from .boundary import process_secrets
@@ -17,7 +19,7 @@ from .operations import Reply
 from .people import can_operate
 from .reports import LIVE, Product
 from .requests import LaneRegistration, MoveRequest, is_routine_lane, records
-from .store import active_lane_request_domain, lock_lane, try_lane_turn
+from .store import RequestStore, active_lane_request_domain, lock_lane, try_lane_turn, writer_hosts
 
 
 def can_place(env: api.Environment, product: Product) -> bool:
@@ -56,17 +58,28 @@ def place_registered_lane(env: api.Environment, product: Product, lane: str, des
     registrations = records(env(su=True), LaneRegistration)
     registered = registrations.search([("product_id", "=", product.id), ("name", "=", lane)], limit=1)
     try:
+        description = RequestStore.description(product)
+    except ProductError:
+        return Reply(status=422, body={"error": "Correct the product's runtime declaration before assigning a host."})
+    try:
         target = host_connection(destination)
         if not (target.credentials.parent / "approved").is_file():
             return Reply(status=422, body={"error": "The chosen host is detached. Attach it before assigning a lane."})
+        allowed = {destination.id, False} if target.is_default else {destination.id}
+        if description.single_instance and (lane != "testing" or not writer_hosts(product.sudo(), replacing=lane) <= allowed):
+            return Reply(
+                status=409, body={"error": "A single-instance product keeps testing on its production host and has no previews."}
+            )
         source = lane_host(env, name, lane)
         if reason := placement_blocker(env, (name, lane), destination, target, source):
             return Reply(status=409, body={"error": reason})
-    except ContainerHostError, DockerException, OSError:
+    except ContainerHostError, DockerException, OSError, ProxyError:
         return Reply(status=503, body={"error": "Could not verify that the current and chosen hosts are ready for placement."})
 
     if not registered:
-        registrations.create({"product_id": product.id, "name": lane, "host_id": destination.id})
+        registrations.create(
+            {"product_id": product.id, "name": lane, "host_id": destination.id, "settings": description.lane_settings()}
+        )
     elif registered["host_id"] != destination:
         registered.write({"host_id": destination.id})
     return Reply(status=200, body={"host": str(destination.name)})
@@ -78,18 +91,21 @@ def placement_blocker(env: api.Environment, lane: Lane, destination: HostRecord,
             return "An agent cannot assign a lane to a host that serves Live production."
         if reason := occupied_lane(connection, lane):
             return reason
-    if source is not None and source != target:
-        with closing(source.connect(process_secrets, reading=True)) as connection:
-            return occupied_lane(connection, lane)
-    return None
+    if source is None or source == target:
+        return None
+    with closing(source.connect(process_secrets, reading=True)) as connection:
+        return occupied_lane(connection, lane)
 
 
 def occupied_lane(host: ContainerHost, lane: Lane) -> str | None:
     observed = host.read_for_move(lane)
-    if any(part.state != InstanceState.STOPPED for part in (*observed.instances, *observed.background_services)):
-        return "The lane still has a running instance. Retire it before changing hosts."
+    if observed.instances or observed.background_services:
+        return "The lane still has an instance or background service. Retire it before changing hosts."
     if observed.data_sets:
         return "The lane still has a data set. Clear it before changing hosts."
+    route = TraefikProxy(host).read().route_of(web_address_of(*lane))
+    if route.loaded is not None or route.file is not None:
+        return "The lane still has a route. Retire it before changing hosts."
     return None
 
 

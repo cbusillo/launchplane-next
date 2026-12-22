@@ -3,18 +3,20 @@
         <div class="lp_lane_placement d-flex flex-wrap gap-2 align-items-end">
             <label class="flex-grow-1">
                 Lane
-                <input type="text" class="form-control" t-model="state.lane" placeholder="testing or preview-123"
-                       t-att-disabled="state.busy"/>
+                <input type="text" class="form-control" t-att-value="this.state.lane" t-on-input="(ev) => this.state.lane = ev.target.value" placeholder="testing or preview-123"
+                       t-att-disabled="this.state.busy"/>
             </label>
             <label class="flex-grow-1">
                 Attached host
-                <select class="form-select" t-model="state.host" t-att-disabled="state.busy">
+                <select class="form-select" t-on-change="(ev) => this.state.host = ev.target.value" t-att-disabled="this.state.busy">
                     <option value="">Choose a host</option>
-                    <option t-foreach="state.hosts" t-as="host" t-key="host.id" t-att-value="host.name" t-esc="host.name"/>
+                    <option t-foreach="this.state.hosts" t-as="host" t-key="host.id" t-att-value="host.name"
+                            t-att-selected="host.name === this.state.host" t-out="host.name"/>
                 </select>
             </label>
-            <button type="button" class="btn btn-primary" t-on-click="assign"
-                    t-att-disabled="state.busy or !state.host or !state.lane.trim()">Assign host</button>
+            <button type="button" class="btn btn-primary" t-on-click="() => this.assign()"
+                    t-att-disabled="this.state.busy or !this.state.host or !this.state.lane.trim()">Assign host</button>
+            <span t-if="this.state.assigned" class="text-success" role="status" t-out="this.state.assigned"/>
         </div>
     </t>
 </templates>

@@ -13,15 +13,20 @@ from requests import Response
 
 from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import ContainerHostError
-from launchplane.instance import DataSet, InstanceState, OnHost, RunningInstance
+from launchplane.instance import DataSet, InstanceState, OnHost, ProxySeen, RunningInstance, Unread, web_address_of
 from launchplane.judge import Work
+from launchplane.proxy import TraefikProxy
+from launchplane.record import Asked, Gate
 from launchplane.secret_boundary import JsonValue
+from launchplane.sizing import SIZE_SETTING, Size
 
 from .. import operations, placement
+from ..boundary import process_secrets
 from ..hosts import Host, HostRecord
 from ..operations import Call, Operation, Reply, authentication, perform_for_actor
 from ..reports import LIVE, Product
 from ..requests import LaneRegistration, MoveRequest, records
+from ..store import RequestStore
 from .test_boundary import reader_key
 
 
@@ -32,7 +37,8 @@ class TestPlacement(HttpCase):
         TestCase.enterContext(self, patch.dict(os.environ, LAUNCHPLANE_CONTAINER_HOST_CREDENTIALS=str(self.files)))
         self.source = self.make_host("source")
         self.target = self.make_host("target")
-        self.product = records(self.env, Product).create({"name": "placement-fixture", "host_id": self.source.id})
+        self.client_partner = self.env["res.partner"].create({"name": "Placement Fixture Client"})
+        self.product = self.make_product("placement-fixture", host_id=self.source.ids[0])
         self.registrations = records(self.env, LaneRegistration)
         self.running = RunningInstance(
             product=str(self.product.name),
@@ -44,15 +50,29 @@ class TestPlacement(HttpCase):
         )
         agent = self.user("placement-agent", "launchplane.group_agent")
         self.user("placement-admin", "base.group_system")
-        self.token = reader_key(self.env, agent.ids[0])
+        self.agent_id = agent.ids[0]
+        self.token = reader_key(self.env, self.agent_id)
         self.connections = {name: Mock(spec=ContainerHost) for name in ("source", "target")}
         for host in self.connections.values():
             host.read_for_move.return_value = OnHost([], [], [])
             host.list_marked.return_value = []
         TestCase.enterContext(self, patch.object(Host, "connect", autospec=True, side_effect=self.connect))
         TestCase.enterContext(self, patch.object(operations, "call_operation", side_effect=self.deliver))
+        self.routes = TestCase.enterContext(self, patch.object(TraefikProxy, "read", return_value=ProxySeen(False, False)))
+
+    def make_product(self, name: str, **values: JsonValue) -> Product:
+        return records(self.env, Product).create(
+            {
+                "name": name,
+                "client_id": self.client_partner.ids[0],
+                "responsible_id": self.env.uid,
+                "description": {"health_path": "/"},
+                **values,
+            }
+        )
 
     def user(self, login: str, groups: str) -> models.BaseModel:
+        # noinspection PyUnnecessaryCast
         return cast(models.BaseModel, new_test_user(self.env, login=login, groups=groups))  # pyright: ignore[reportUnknownMemberType]
 
     def make_host(self, name: str) -> HostRecord:
@@ -67,6 +87,7 @@ class TestPlacement(HttpCase):
     def connect(self, host: Host, *_args: object, **_kwargs: object) -> ContainerHost:
         return self.connections[host.name]
 
+    # noinspection PyUnusedParameter
     @staticmethod
     def deliver(env: api.Environment, operation: Operation, arguments: dict[str, JsonValue], *, seconds: float) -> Reply:
         bearer, session_id = authentication()
@@ -80,14 +101,14 @@ class TestPlacement(HttpCase):
             headers={"Authorization": f"Bearer {token or self.token}", "Content-Type": "application/json"},
         )
 
-    def testing(self) -> LaneRegistration:
+    def _testing(self) -> LaneRegistration:
         return self.registrations.search([("product_id", "=", self.product.id), ("name", "=", "testing")])
 
     def test_agent_assigns_and_repeats_without_changing_product_default_or_production(self) -> None:
         production = self.registrations.create({"product_id": self.product.id, "name": "production", "host_id": self.source.id})
         for _ in range(2):
             self.assertEqual(self.assign().status_code, 200)
-        self.assertEqual(self.testing()["host_id"], self.target)
+        self.assertEqual(self._testing()["host_id"], self.target)
         self.assertEqual(self.product["host_id"], self.source)
         self.assertEqual(production["host_id"], self.source)
 
@@ -112,7 +133,7 @@ class TestPlacement(HttpCase):
         self.assertNotIn("error", response.json())
         preview = self.registrations.search([("product_id", "=", self.product.id), ("name", "=", "preview-17")])
         self.assertEqual(preview["host_id"], self.target)
-        self.assertFalse(self.testing())
+        self.assertFalse(self._testing())
 
     def test_production_and_other_lanes_refuse_placement(self) -> None:
         for lane in ("production", "preview-0", "custom"):
@@ -126,7 +147,7 @@ class TestPlacement(HttpCase):
         reply = self.assign()
         self.assertEqual(reply.status_code, 422)
         self.assertIn("detached", reply.json()["error"])
-        self.assertFalse(self.testing())
+        self.assertFalse(self._testing())
 
     def test_refuses_unfinished_request_before_reading_hosts(self) -> None:
         pending = records(self.env, MoveRequest).create(
@@ -136,14 +157,14 @@ class TestPlacement(HttpCase):
         self.assertEqual(reply.status_code, 409)
         self.assertIn(str(pending.id), reply.json()["error"])
         self.connections["source"].read_for_move.assert_not_called()
-        self.assertFalse(self.testing())
+        self.assertFalse(self._testing())
 
     def test_refuses_a_lane_with_a_worker_turn(self) -> None:
         with patch.object(placement, "try_lane_turn", return_value=False):
             reply = self.assign()
         self.assertEqual(reply.status_code, 409)
         self.assertIn("current work", reply.json()["error"])
-        self.assertFalse(self.testing())
+        self.assertFalse(self._testing())
 
     def test_refuses_running_instance_on_source_or_destination(self) -> None:
         for name in self.connections:
@@ -151,9 +172,57 @@ class TestPlacement(HttpCase):
                 self.connections[name].read_for_move.return_value = OnHost([self.running], [], [])
                 reply = self.assign()
                 self.assertEqual(reply.status_code, 409)
-                self.assertIn("running", reply.json()["error"])
+                self.assertIn("instance", reply.json()["error"])
                 self.connections[name].read_for_move.return_value = OnHost([], [], [])
-        self.assertFalse(self.testing())
+        self.assertFalse(self._testing())
+
+    def test_refuses_a_paused_lane_instead_of_leaving_its_container_behind(self) -> None:
+        paused = self.running.model_copy(update={"state": InstanceState.STOPPED})
+        self.connections["source"].read_for_move.return_value = OnHost([paused], [], [])
+        reply = self.assign()
+        self.assertEqual(reply.status_code, 409)
+        self.assertIn("Retire", reply.json()["error"])
+        self.assertFalse(self._testing())
+
+    def test_refuses_a_retained_route_even_without_an_instance(self) -> None:
+        address = web_address_of(str(self.product.name), "testing")
+        route = Unread(asked="testing route", why="cannot identify the target")
+        self.routes.side_effect = [ProxySeen(False, False), ProxySeen(False, False, written={address: route})]
+        reply = self.assign()
+        self.assertEqual(reply.status_code, 409)
+        self.assertIn("route", reply.json()["error"])
+        self.assertFalse(self._testing())
+
+    def test_bot_keeps_its_testing_lane_with_production_and_has_no_preview(self) -> None:
+        self.product.write({"description": {"single_instance": True, "health_path": "/health"}})
+        for lane in ("testing", "preview-17"):
+            with self.subTest(lane=lane):
+                response = self.assign(lane)
+                self.assertEqual(response.status_code, 409)
+                self.assertIn("single-instance", response.json()["error"])
+        self.assertFalse(self.registrations.search([("product_id", "=", self.product.id)]))
+
+    def test_first_deploy_retains_the_placed_lanes_declared_size(self) -> None:
+        size = Size(cpu_millis=700, memory_mib=512)
+        self.product.write({"description": {SIZE_SETTING: size.model_dump()}})
+        self.assertEqual(self.assign().status_code, 200)
+        store = RequestStore(self.env.registry, Gate(process_secrets), host_id=self.target.ids[0])
+        asked = Asked(product=str(self.product.name), lane="testing", work=Work.MOVE, build="fixture")
+        description = store.description(self.product)
+        selection = store.testing_move_selection(self.product, description)
+        request = store.new_request(
+            self.env,
+            asked,
+            self.product,
+            description,
+            self.agent_id,
+            "fixture",
+            event=False,
+            agent_move=True,
+            testing_selection=selection,
+        )
+        self.assertEqual(request["applied_settings"], {SIZE_SETTING: size.model_dump()})
+        self.assertEqual(description.with_testing_settings(store.move_settings(request)).testing_settings, {})
 
     def test_refuses_retained_lane_data_without_a_running_instance(self) -> None:
         pair = DataSet(product=str(self.product.name), lane="testing", data_set="retained", networks=(), databases=(), volumes=())
@@ -161,19 +230,19 @@ class TestPlacement(HttpCase):
         reply = self.assign()
         self.assertEqual(reply.status_code, 409)
         self.assertIn("data set", reply.json()["error"])
-        self.assertFalse(self.testing())
+        self.assertFalse(self._testing())
 
     def test_agent_cannot_choose_a_live_production_host(self) -> None:
-        live = records(self.env, Product).create({"name": "live-fixture", "production_use": LIVE})
+        live = self.make_product("live-fixture", production_use=LIVE)
         self.registrations.create({"product_id": live.id, "name": "production", "host_id": self.target.id})
         response = self.assign()
         self.assertEqual(response.status_code, 409)
         self.assertIn("Live production", response.json()["error"])
-        self.assertFalse(self.testing())
+        self.assertFalse(self._testing())
 
     def test_non_operator_and_unreadable_host_refuse(self) -> None:
         staff = self.user("placement-staff", "launchplane.group_staff")
         self.assertEqual(self.assign(token=reader_key(self.env, staff.ids[0])).status_code, 403)
         self.connections["target"].read_for_move.side_effect = ContainerHostError("unreadable")
         self.assertEqual(self.assign().status_code, 503)
-        self.assertFalse(self.testing())
+        self.assertFalse(self._testing())
