@@ -4,7 +4,7 @@ from collections import Counter
 from pathlib import Path
 
 from deploy.odoo.production.bed_pass import unique_fields
-from tests.nightly_results import group_plan_file
+from tests.nightly_results import read_group_plan
 
 GROUPS = Path(__file__).parent / "answers" / "hosted-bed-groups.json"
 
@@ -26,7 +26,7 @@ def hosted_groups(collection: dict[str, list[str]], discovered: dict[str, list[s
 
 def hosted_plan(collection_path: Path, group: str) -> tuple[list[str], list[str]]:
     collection: dict[str, list[str]] = json.loads(collection_path.read_text(), object_pairs_hook=unique_fields)
-    discovered: dict[str, list[str]] = json.loads(group_plan_file(collection_path).read_text(), object_pairs_hook=unique_fields)
+    discovered = read_group_plan(collection, collection_path)
     groups = hosted_groups(collection, discovered)
     assigned_isolated = {case for name, cases in discovered.items() if "::" in name for case in cases}
     public_odoo = [case for case in collection if case.startswith("tests/test_bed_odoo.py::")]

@@ -43,6 +43,13 @@ def group_plan_file(collection: Path) -> Path:
     return collection.with_suffix(".groups.json")
 
 
+def read_group_plan(collection: dict[str, list[str]], path: Path) -> dict[str, list[str]]:
+    planned: dict[str, list[str]] = json.loads(group_plan_file(path).read_text(), object_pairs_hook=unique_fields)
+    if Counter(case for group in planned.values() for case in group) != Counter(collection.keys()):
+        raise ValueError("Bed groups must account for every independently collected case exactly once.")
+    return planned
+
+
 class FullCollection:
     cases: dict[str, list[str]]
     groups: dict[str, list[str]]
@@ -112,20 +119,38 @@ def shard_results(shard: Path) -> dict[str, str | None]:
         raise ValueError(f"{shard.name}: {error}") from None
 
 
+def check_named_skips(results: dict[str, str | None], collection: dict[str, list[str]], source: str) -> None:
+    for node, reason in results.items():
+        if reason is not None and reason not in collection[node]:
+            raise ValueError(f"{source}: {node!r} skipped without its named optional fixture ({reason!r}).")
+
+
 def nightly_receipt(
-    out: Path, collection: dict[str, list[str]], revision: str, run: str, modules: Iterable[str], expected_groups: int
+    out: Path,
+    collection: dict[str, list[str]],
+    revision: str,
+    run: str,
+    modules: Iterable[str],
+    expected_groups: int,
+    *,
+    github: dict[str, str | None] | None = None,
 ) -> BedPass:
     assignments = sorted(out.glob("bed-*.args"))
     if len(assignments) != expected_groups:
         raise ValueError(f"The nightly planned {expected_groups} bed groups but found {len(assignments)} assignments.")
     if {file.with_suffix(".jsonl") for file in assignments} != set(out.glob("bed-*.jsonl")):
         raise ValueError("The nightly needs one report per assigned bed group.")
-    results: dict[str, str | None] = {}
+    results = dict(github or {})
     for assignment in assignments:
         group = shard_results(assignment)
         if repeated := group.keys() & results.keys():
-            raise ValueError(f"{assignment.name} reported the same case as another group: {sorted(repeated)}.")
+            raise ValueError(f"Studio {assignment.name} reported the same case as another source: {sorted(repeated)}.")
+        if unexpected := group.keys() - collection.keys():
+            raise ValueError(f"Unexpected cases from Studio {assignment.name}: {sorted(unexpected)}.")
+        check_named_skips(group, collection, f"Studio {assignment.name}")
         results.update(group)
+    if missing := collection.keys() - results.keys():
+        raise ValueError(f"Expected one result for every collected case. Missing from Studio: {sorted(missing)}.")
     receipt: BedPass = {
         "revision": revision,
         "run": run,
@@ -138,32 +163,20 @@ def nightly_receipt(
 
 
 def main() -> None:
-    if sys.argv[1] == "--collect":
-        os.environ[MANAGED_BED] = "1"
-        collection = FullCollection()
-        modules = bed_modules(Path.cwd(), sys.argv[3])
-        if not modules:
-            sys.exit("The nightly could not find any bed test modules.")
-        status = pytest.main(["--collect-only", "-p", "no:cacheprovider", "-q", *modules], plugins=[collection])
-        if status != pytest.ExitCode.OK:
-            sys.exit(status)
-        path = Path(sys.argv[2])
-        path.write_text(json.dumps(collection.cases))
-        group_plan_file(path).write_text(json.dumps(collection.groups))
-        return
-    out, collected, revision, run = sys.argv[1:]
-    try:
-        receipt = nightly_receipt(
-            Path(out),
-            json.loads(Path(collected).read_text(), object_pairs_hook=unique_fields),
-            revision,
-            run,
-            bed_modules(Path.cwd(), revision),
-            expected_groups=2,
-        )
-    except (OSError, ValueError) as error:
-        sys.exit(str(error))
-    sys.stdout.write(json.dumps(receipt, sort_keys=True) + "\n")
+    command, filename, revision = sys.argv[1:]
+    if command != "--collect":
+        sys.exit("Use --collect COLLECTION REVISION.")
+    os.environ[MANAGED_BED] = "1"
+    collection = FullCollection()
+    modules = bed_modules(Path.cwd(), revision)
+    if not modules:
+        sys.exit("The nightly could not find any bed test modules.")
+    status = pytest.main(["--collect-only", "-p", "no:cacheprovider", "-q", *modules], plugins=[collection])
+    if status != pytest.ExitCode.OK:
+        sys.exit(status)
+    path = Path(filename)
+    path.write_text(json.dumps(collection.cases))
+    group_plan_file(path).write_text(json.dumps(collection.groups))
 
 
 if __name__ == "__main__":
