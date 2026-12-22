@@ -69,15 +69,19 @@ def hosted_odoo_product(request: pytest.FixtureRequest) -> Iterator[None]:
         on_control(f"mkdir -p {folder} && cat > {folder}/builds.json", given=json.dumps(builds))
         bed_odoo.serve_recorded_git_host()
 
-    def description(modules: tuple[str, ...] | None = None) -> Product:
+    def first_start_description(modules: tuple[str, ...] | None = None) -> Product:
         return public_product(first_start_product(), modules=modules)
 
     with pytest.MonkeyPatch.context() as fixture:
         fixture.setattr(bed_odoo, "TK", public_product(TK))
         fixture.setattr(bed_odoo, "build_of", builds.__getitem__)
-        fixture.setattr(test_module, "build_of", builds.__getitem__)
-        fixture.setattr(test_module, "describe", describe)
-        fixture.setattr(test_module, "seed", seed)
-        fixture.setattr(test_module, "serve_recorded_git_host", publisher)
-        fixture.setattr(test_module, "watch_description", description)
+        replacements = {
+            "build_of": builds.__getitem__,
+            "describe": describe,
+            "seed": seed,
+            "serve_recorded_git_host": publisher,
+            "watch_description": first_start_description,
+        }
+        for name, replacement in replacements.items():
+            fixture.setattr(test_module, name, replacement)
         yield

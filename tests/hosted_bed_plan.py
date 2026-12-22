@@ -42,9 +42,13 @@ def hosted_plan(collection_path: Path, group: str) -> tuple[list[str], list[str]
     return selected, omitted
 
 
-if __name__ == "__main__":
-    collection, group, output = sys.argv[1:]
-    selected, omitted = hosted_plan(Path(collection), group)
+def main() -> None:
+    collected, name, output = sys.argv[1:]
+    cases, outside_plan = hosted_plan(Path(collected), name)
     path = Path(output)
-    path.write_text("\n".join(selected) + "\n")
-    path.with_name("unassigned.txt").write_text("".join(f"{case}\n" for case in omitted))
+    path.write_text("\n".join(cases) + "\n")
+    path.with_name("unassigned.txt").write_text("".join(f"{case}\n" for case in outside_plan))
+
+
+if __name__ == "__main__":
+    main()
