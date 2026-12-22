@@ -131,14 +131,25 @@ fi
 if (( lock_result )); then exit "$lock_result"; fi
 
 lookup=$state/public-lookup
-if [[ -f $lookup ]] && (( $(date +%s) - $(stat -c %Y "$lookup") < 300 )); then exit 0; fi
-touch "$lookup"
+lookup_delay=0
+if [[ -s $lookup ]] && read -r looked_up wait_seconds < "$lookup" &&
+    [[ $looked_up == "$revision" && $wait_seconds =~ ^[1-9][0-9]{1,2}$ ]]; then
+    if (( $(date +%s) - $(stat -c %Y "$lookup") < wait_seconds )); then exit 0; fi
+    lookup_delay=$wait_seconds
+fi
+lookup_delay=$((lookup_delay ? lookup_delay * 2 : 30))
+if (( lookup_delay > 300 )); then lookup_delay=300; fi
+printf '%s %s\n' "$revision" "$lookup_delay" > "$lookup"
 
 image=$(docker inspect --format '{{.Image}}' "$web")
 answer=$(docker run --rm --pull never --entrypoint /venv/bin/python \
     -v "$runner/git-host.py:/opt/project/src/launchplane/git_host.py:ro" \
     -e LAUNCHPLANE_GIT_HOST "$image" -m launchplane.git_host "$repository" "$registry" "$revision")
-if [[ -z $answer ]]; then exit 0; fi
+if [[ -z $answer ]]; then
+    echo "Next production build lookup in $lookup_delay seconds." >&2
+    exit 0
+fi
+printf '%s %s\n' "$revision" 300 > "$lookup"
 read -r run attempt artifact <<< "$answer"
 [[ $run =~ ^[0-9]+$ && $attempt =~ ^[1-9][0-9]*$ && $artifact == "$registry@"* && ${artifact#*@} =~ ^sha256:[0-9a-f]{64}$ ]]
 stage=$(mktemp -d "$state/stage-XXXXXXXX")
