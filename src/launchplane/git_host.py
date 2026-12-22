@@ -36,6 +36,10 @@ class NotABuild(GitHostError):
     pass
 
 
+class BuildNotPublished(NotABuild):
+    pass
+
+
 class TestMerge(BaseModel):
     commit: str = Field(pattern=r"^[0-9a-f]{40}$")
     tree: str = Field(pattern=r"^[0-9a-f]{40}$")
@@ -200,14 +204,14 @@ class ProductionBuild:
     image: str
 
 
-def production_digest(client: GitHub[Any], repository: str, commit: str, run: int, attempt: int) -> str | None:
+def production_digest(client: GitHub[Any], repository: str, commit: str, run: int, attempt: int) -> str:
     owner, name = repository.split("/")
     jobs = client.rest.actions.list_jobs_for_workflow_run_attempt(owner, name, run, attempt, per_page=100).parsed_data
     if jobs.total_count != len(jobs.jobs):
         raise NotABuild(f"Cannot read every job from run {run}, attempt {attempt}.")
     publishers = [job for job in jobs.jobs if job.name == "publish-production"]
     if not publishers:
-        return None
+        raise BuildNotPublished(f"CI run {run}, attempt {attempt} has no production publishing job.")
     if len(publishers) != 1:
         raise NotABuild(f"Run {run}, attempt {attempt} has more than one production publishing job.")
     job = publishers[0]
@@ -221,11 +225,9 @@ def production_digest(client: GitHub[Any], repository: str, commit: str, run: in
     ):
         raise NotABuild(f"Run {run}, attempt {attempt} does not have one successful production publishing job.")
     steps = job.steps
-    if not isinstance(steps, list):
-        return None
-    markers = [step for step in steps if step.name.startswith("Production image ")]
+    markers = [step for step in steps if step.name.startswith("Production image ")] if isinstance(steps, list) else []
     if not markers:
-        return None
+        raise BuildNotPublished(f"Production publishing run {run}, attempt {attempt} reports no image digest.")
     marker = markers[0]
     digest = re.fullmatch(r"Production image (sha256:[0-9a-f]{64})", marker.name)
     if len(markers) != 1 or marker.status != "completed" or marker.conclusion != "success" or digest is None:
@@ -233,14 +235,14 @@ def production_digest(client: GitHub[Any], repository: str, commit: str, run: in
     return digest[1]
 
 
-def main_build(client: GitHub[Any], source: Publisher, commit: str) -> ProductionBuild | None:
+def main_build(client: GitHub[Any], source: Publisher, commit: str) -> ProductionBuild:
     owner, name = source.repository.split("/")
     actions = client.rest.actions
     runs = actions.list_workflow_runs(
         owner, name, source.workflow.rsplit("/", 1)[-1], branch="main", event="push", head_sha=commit, per_page=1
     ).parsed_data.workflow_runs
     if not runs:
-        return None
+        raise BuildNotPublished("GitHub returned no CI push run for this commit on main.")
     return production_build(client, source, commit, runs[0])
 
 
@@ -257,12 +259,10 @@ def public_build(source: Publisher, number: int) -> str:
         raise GitHostError(
             f"Could not verify public run {number} of {source.repository} ({reason}). Check the run and retry."
         ) from None
-    if build is None:
-        raise NotABuild(f"Run {number} of {source.repository} has no successful public production image digest.")
     return build.image
 
 
-def production_build(client: GitHub[Any], source: Publisher, commit: str, run: WorkflowRun) -> ProductionBuild | None:
+def production_build(client: GitHub[Any], source: Publisher, commit: str, run: WorkflowRun) -> ProductionBuild:
     if (
         (run.event, run.head_branch, run.head_sha, run.path, run.repository.full_name)
         != ("push", "main", commit, source.workflow, source.repository)
@@ -271,12 +271,12 @@ def production_build(client: GitHub[Any], source: Publisher, commit: str, run: W
     ):
         raise NotABuild(f"Run {run.id} is not a push build of the selected main commit.")
     if run.status != "completed" or run.conclusion != "success":
-        return None
+        raise BuildNotPublished(f"CI run {run.id} is {run.conclusion or run.status}.")
     attempt = run.run_attempt
     if not isinstance(attempt, int) or attempt < 1:
         raise NotABuild(f"Run {run.id} does not identify its publishing attempt.")
     digest = production_digest(client, source.repository, commit, run.id, attempt)
-    return ProductionBuild(run.id, attempt, f"{source.image}@{digest}") if digest else None
+    return ProductionBuild(run.id, attempt, f"{source.image}@{digest}")
 
 
 def public_reader() -> GitHub[Any]:
@@ -288,10 +288,12 @@ def print_production_build() -> None:
     try:
         with public_reader() as client:
             build = main_build(client, Publisher(repository, ".github/workflows/ci.yml", image), commit)
+    except BuildNotPublished as error:
+        sys.stderr.write(f"No verified production image for {commit}. {error}\n")
+        return
     except (GitHubException, GitHostError) as error:
         raise SystemExit(f"Could not verify the production build of {commit}: {error}") from None
-    if build is not None:
-        sys.stdout.write(f"{build.run} {build.attempt} {build.image}\n")
+    sys.stdout.write(f"{build.run} {build.attempt} {build.image}\n")
 
 
 @dataclass(frozen=True)

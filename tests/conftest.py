@@ -1,12 +1,14 @@
 import os
 from collections.abc import Generator, Iterator
 from contextlib import ExitStack
+from pathlib import Path
 
 import pytest
 from _pytest.skipping import evaluate_condition
 
 from tests.backup_fixture import MANAGED_BED
 from tests.bed import odoo_exec, reset_worker_restart_budget, resolve_bed_clients
+from tests.nightly_results import case_start_file
 from tests.website_builds import prepare_websites
 
 collect_ignore: list[str] = []
@@ -52,6 +54,15 @@ def required_skip_reason(item: pytest.Item) -> str | None:
             if applies:
                 return reason
     return None
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_protocol(item: pytest.Item) -> None:
+    report = item.config.getoption("report_log", default=None)
+    if managed_bed and isinstance(report, str):
+        started = case_start_file(Path(report))
+        if not started.exists():
+            started.touch()
 
 
 @pytest.hookimpl(wrapper=True, tryfirst=True)

@@ -12,7 +12,8 @@ type Decision = plan.Step[steps.MoveResult] | plan.StepBack | steps.CannotPutBac
 
 def steps_on_copy(move: plan.Move, snapshot: Snapshot, use: DataSetUse, odoo: Odoo) -> tuple[Update, ...]:
     legacy = snapshot.facts.lane == LEGACY_SOURCE
-    commands = [("scrub", odoo.scrub)]
+    testing = odoo.without_anonymization() if legacy else odoo
+    commands = [("scrub", testing.scrub)]
     if legacy:
         commands.append(("remove-private-records", odoo.legacy_records(check_pair=True)))
     commands.append(("restore-check", odoo.check_data([])))
@@ -25,7 +26,7 @@ def steps_on_copy(move: plan.Move, snapshot: Snapshot, use: DataSetUse, odoo: Od
     before = tuple(
         Update(move.target, f"{move.fresh.container}-{name}", use, command, move.generation) for name, command in commands
     )
-    checks = before + odoo.prepare_testing(
+    checks = before + testing.prepare_testing(
         move.target, f"{move.fresh.container}-preview-source", use, move.generation, {}, restored=True
     )
     if legacy:
@@ -62,7 +63,8 @@ def prepare_copy(move: plan.Move, snapshot: Snapshot) -> Action | Stop:
         return use or Stop("The restored data set has no database server.")
     checks = steps_on_copy(move, snapshot, use, product.odoo)
     if product.testing_settings:
-        checks += product.odoo.prepare_testing(
+        testing = product.odoo.without_anonymization() if snapshot.facts.lane == LEGACY_SOURCE else product.odoo
+        checks += testing.prepare_testing(
             move.target, move.fresh.container, use, move.generation, product.testing_settings, restored=True
         )
     for step in checks:
@@ -109,9 +111,10 @@ def decide(move: plan.Move, cancel: steps.Cancel | None, snapshot: Snapshot | No
     for failure in move.done:
         if isinstance(failure, steps.UpdateRefused | steps.CheckRefused | steps.StartRefused):
             return Stop(failure.report)
-    candidate = move.candidate
-    if candidate is not None:
-        return plan.switch_or_check(replace(move, replacement_data_set=move.fresh.data_set), candidate)
+    if (candidate := move.candidate) is not None:
+        return plan.switch_or_check(
+            replace(move, replacement_data_set=move.fresh.data_set), candidate, legacy=snapshot.facts.lane == LEGACY_SOURCE
+        )
     if (left := plan.own_part_step(move, repairs=False)) is not None:
         return left
     if steps.PrepareBuild(move.target) not in move.done:

@@ -526,7 +526,8 @@ if [[ ! -f $activating ]]; then
     fi
     check_private_web
     if "$production_install" && [[ $requested != --restore ]]; then
-        LAUNCHPLANE_ODOO_IMAGE="$image" quiet docker compose run --name "$one_off" --rm --pull never --no-deps -d worker
+        LAUNCHPLANE_ODOO_IMAGE="$image" quiet docker compose run --name "$one_off" --rm --pull never --no-deps \
+            -e LAUNCHPLANE_PRIVATE_WORKER_CHECK=1 -d worker
         check_worker "$one_off"
         docker stop "$one_off" >/dev/null
         trap - ERR
