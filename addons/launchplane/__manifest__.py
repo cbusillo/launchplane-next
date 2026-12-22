@@ -2,7 +2,7 @@
 {  # pyright: ignore[reportUnusedExpression]
     "name": "Launchplane",
     "summary": "Operate lanes and discuss product issues with Clients",
-    "version": "20.0.1.28.0",
+    "version": "20.0.1.29.0",
     "author": "Shiny Computers",
     "license": "LGPL-3",
     "depends": [
@@ -19,7 +19,7 @@
     ],
     "application": True,
     "assets": {
-        "web.assets_backend": ["launchplane/static/src/home/*"],
+        "web.assets_backend": ["launchplane/static/src/home/*", "launchplane/static/src/answer_box/*"],
         "web.assets_frontend": ["launchplane/static/src/preview_entry.scss"],
         "web.assets_unit_tests": ["launchplane/static/tests/home.test.js"],
     },

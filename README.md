@@ -302,7 +302,13 @@ The Authentik groups `Launchplane Clients` and `Launchplane Staff` map to Odoo b
 
 ## Questions and decisions
 
-Agents submit a question with a subject, recommendation and either a product or a step. In **Needs you**, the Director opens the numbered question and chooses **Answer**. The form records the text as submitted. **Change answer** records a new decision and links it from the old one.
+A seat asks the Director a question through the API. It creates a `launchplane.question` with `subject` (the headline), `why`, `choices` (two to four, each with a `label`, an `outcome`, and `recommended` and a `reason` on exactly one), `senior` (what a senior developer would say), optionally `you_do`, `due` and `checked`, and either `product_id` or `step`. Each field's help, read with `fields_get`, says what belongs there. A question that breaks the form is refused with every problem listed.
+
+The Director finds it in **Needs you**. Each choice is a button, and `action_choose` records its label as his answer and tells the seat. It does no other work. Once a question has an answer, the page shows it with **Change answer**, and Launchplane refuses a choice that does not come from that change. The box under the conversation writes back instead. His message is kept exactly as written, never counts as a decision, and moves the question to **With a seat**. It returns to **Needs you** when the seat replies with `message_post`, sending only `body` and `message_type` `comment`. Answered questions are in **Answered**. Once a question has an answer, his follow-up moves it to **With a seat** and the seat's reply returns it to **Answered**. Only a new reading brings it back to **Needs you**. A changed answer is a new decision that replaces the old one.
+
+If his message seemed to decide something, the seat creates a `launchplane.decision` with its `reading` and the `turn_id` that holds his words. A seat reads the turns he wrote on its own questions from `launchplane.turn`. The reading shows as a line in the conversation. **That's right** records the reading as his decision. **Not quite** sends it back to the seat.
+
+A seat reads the result from the question: `waiting_on` (`you`, `seat` or `answered`), `answer`, and `current_id`, the decision in force. Whose turn it is comes from the order of the messages and decisions, so nothing stores it. Only the Director, in a signed-in browser session, can answer or confirm. Clients do not see questions or decisions.
 
 To record a reply from Claude Code, run the capture tool with the scoped `launchplane.capture` bearer in `LAUNCHPLANE_CAPTURE_TOKEN`.
 
@@ -310,11 +316,11 @@ To record a reply from Claude Code, run the capture tool with the scoped `launch
 uv run python -m launchplane.turn_capture <launchplane-url> <transcript.jsonl> <entry-id>
 ```
 
-The tool returns the turn number. For an agent proposal, the Director chooses **Review source and confirm**, selects the turn and checks the agent's message it answered. Enter the quote's start and end in Unicode characters, counting from zero and leaving the end character outside the quote. The preview shows the exact selection. Only the Director sees turns. Clients see decided records for their products.
+The tool returns the turn number. The seat names it as `turn_id` in its reading, and the page quotes the whole reply. Only the Director sees captured turns.
 
 ### Known limits
 
-Transcript capture uses Gitleaks to check both the exact reply and the message it answered for likely secrets before saving. If capture refuses, record the decision again from a conversation that leaves out the credential.
+Launchplane uses Gitleaks to check every question, every message on a question, every reading, and both the reply and the message it answered at capture. A message that looks like it holds a secret is refused with the reason. Send it again without the secret. Messages on a question cannot be edited or deleted, and none sends an email or an inbox notice.
 
 ## Words
 

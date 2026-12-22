@@ -289,7 +289,7 @@ class TestReports(HttpCase):
                 menus["root"]["children"], (launchplane | self.env.ref("helpdesk_mgmt.helpdesk_ticket_main_menu")).ids
             )
             reviews = self.env.ref("launchplane.menu_change_reviews")
-            allowed = self.env.ref("launchplane.menu_decisions") | self.env.ref("launchplane.menu_release_reviews") | reviews
+            allowed = self.env.ref("launchplane.menu_release_reviews") | reviews
             self.assertCountEqual(menus[str(launchplane.id)]["children"], allowed.ids)
             self.assertEqual(self._open("/change-reviews").status_code, 200)
         observer = self._make_user("reports.unassigned", "base.group_user")
