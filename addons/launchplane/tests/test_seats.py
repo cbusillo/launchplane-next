@@ -278,10 +278,11 @@ class TestSeats(HttpCase):
             patch.object(moves, "execution", side_effect=AssertionError("A refused request reached the host reader")),
         ):
             for action in ("cancel", "give-up"):
+                missing = "Launchplane's record holds no request {}." if action == "cancel" else "No request {} exists."
                 for number in (hidden.ids[0], hidden.ids[0] + 100000):
                     unavailable = self._copy_request_action(number, action)
                     self.assertEqual(unavailable.status_code, HTTPStatus.NOT_FOUND)
-                    self.assertEqual(unavailable.json(), {"error": f"Launchplane's record holds no request {number}."})
+                    self.assertEqual(unavailable.json(), {"error": missing.format(number)})
                 self.assertEqual(self._copy_request_action(other.ids[0], action).status_code, HTTPStatus.FORBIDDEN)
                 self.assertEqual(self._copy_request_action(production.ids[0], action).status_code, HTTPStatus.FORBIDDEN)
         other.record_end(Stands.CANCELLED)
@@ -318,12 +319,18 @@ class TestSeats(HttpCase):
             refused = self._copy_post("testing/refresh", {"legacy_import": "a" * 64})
             self.assertEqual(refused.status_code, HTTPStatus.CONFLICT, refused.text)
             self.assertEqual(other.stands, Stands.WAITING)
+            preview_retire = self._copy_request(self.first, self.other, Work.RETIRE, "preview-7")
+            preview_move = self._copy_post("preview-7/move", {"build": "fixture:latest"})
+            self.assertEqual(preview_move.status_code, HTTPStatus.CONFLICT, preview_move.text)
+            self.assertEqual(preview_retire.stands, Stands.WAITING)
             self.env["launchplane.lane.registration"].create(
                 {"product_id": self.first.id, "name": "testing", "hold_since": datetime.now(UTC).replace(tzinfo=None)}
             )
             retire = self._copy_post("testing/retire", {"delete_data_set": "sample-testing-data"})
             self.assertEqual(retire.status_code, HTTPStatus.CONFLICT, retire.text)
             self.assertIn("Staff testing", retire.text)
+            override = self._copy_post("testing/refresh", {"override_reason": "The tester is done."})
+            self.assertEqual(override.status_code, HTTPStatus.FORBIDDEN, override.text)
 
     def test_empty_seat_asks_and_reads_its_own_question_with_the_same_key(self) -> None:
         payload = {

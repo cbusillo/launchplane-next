@@ -172,6 +172,8 @@ def admit_request(env: api.Environment, asked: Asked, key: str) -> http.Response
         return admit_allowed_request(env, asked, key)
     if not env.is_admin() and asked.work is not Work.MOVE and not is_disposable_copy_operation(asked.work, asked.lane):
         return error_response("Only the administrator can operate this lane.", HTTPStatus.FORBIDDEN)
+    if not env.is_admin() and asked.work is Work.REFRESH and asked.override_reason:
+        return error_response("An administrator is required to refresh over a testing hold.", HTTPStatus.FORBIDDEN)
     if asked.lane == "production":
         if asked.work is Work.END_MAINTENANCE:
             return error_response("Reopen production through the gated release recovery.", HTTPStatus.FORBIDDEN)

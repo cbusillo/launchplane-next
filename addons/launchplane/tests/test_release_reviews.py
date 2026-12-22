@@ -2388,6 +2388,52 @@ class TestReleaseReviews(HttpCase):
             set_testing_hold(self.env, self.product, False)
             self.assertEqual(self._run_move(headers, run=125).status_code, 202)
 
+    def test_seat_refresh_preserves_release_review_and_invitation_authority(self) -> None:
+        model = records(self.env, MoveRequest)
+        review = records(self.env, ReleaseReview).browse(self.number)
+        route = f"/lanes/{self.product.name}/testing/refresh"
+        with self._routine_publisher() as (_, headers):
+            open_review = self.url_open(route, headers=headers, json={}, method="POST")  # pyright: ignore[reportUnknownMemberType]
+            self.assertEqual(open_review.status_code, 409, open_review.text)
+            self.assertIn("Client", open_review.json()["error"])
+            review.decision = "reject"
+            admitted = self.url_open(route, headers=headers, json={"legacy_import": "a" * 64})  # pyright: ignore[reportUnknownMemberType]
+            self.assertEqual(admitted.status_code, 202, admitted.text)
+            refresh = model.browse(admitted.json()["id"])
+            release = model.create(
+                {
+                    "product": self.product.name,
+                    "product_id": self.product.id,
+                    "lane": "production",
+                    "work": Work.MOVE,
+                    "build": BUILD,
+                    "release_changes": "New release waiting",
+                }
+            )
+            self.assertIsNone(self.store.take_up(refresh.ids[0]))
+            refresh.invalidate_recordset()
+            self.assertEqual(refresh.stands, Stands.WAITING)
+            self.assertIn("Release work", refresh.error or "")
+
+            # The release has its own request and proof, never the Seat's legacy import.
+            required = self.store.invitation_refresh(
+                self.env, Asked(product=str(self.product.name), lane="testing", work=Work.REFRESH, build=BUILD), self.product.ids[0]
+            )
+            request_id = required["refresh"]
+            if type(request_id) is not int:
+                raise AssertionError("The invitation did not return its refresh request.")
+            release_refresh = model.browse(request_id)
+            self.assertNotEqual(release_refresh, refresh)
+            self.assertFalse(release_refresh.legacy_import)
+            self.assertEqual(release_refresh.build, BUILD)
+            self.assertTrue(release_refresh["asked_by_id"].id == SUPERUSER_ID)
+            for action in ("cancel", "give-up"):
+                refusal = self.url_open(f"/requests/{request_id}/{action}", headers=headers, json={}, method="POST")  # pyright: ignore[reportUnknownMemberType]
+                self.assertEqual(refusal.status_code, 403, refusal.text)
+            blocked = self.url_open(route, headers=headers, json={}, method="POST")  # pyright: ignore[reportUnknownMemberType]
+            self.assertEqual(blocked.status_code, 409, blocked.text)
+            self.assertEqual(release.stands, Stands.WAITING)
+
     def test_an_expired_review_allows_a_new_testing_request_even_when_releases_are_paused(self) -> None:
         self.product.releases_held = True
         with self._routine_publisher() as (_, headers), patch.object(requests, "executor_running", return_value=True):
