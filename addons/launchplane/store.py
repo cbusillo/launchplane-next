@@ -93,6 +93,7 @@ from .requests import (
     applied_settings_request,
     applied_to_lane,
     as_request,
+    is_disposable_copy_operation,
     is_routine_lane,
     readable_links,
     records,
@@ -261,10 +262,12 @@ def check_retirement(product: ProductRecord, current: MoveRequest | None = None)
         raise Refused("Confirm the attached production lane is free of holds.")
 
 
-def replace_waiting(active: MoveRequest, work: Work, *, agent: bool) -> MoveRequest:
+def replace_waiting(active: MoveRequest, work: Work, *, agent: bool, copy_owner: int | None = None) -> MoveRequest:
     waiting = active.filtered(lambda row: row.stands == "waiting" and (row.work == Work.REFRESH) == (work == Work.REFRESH))
     if agent and waiting.filtered(protects_release):
         raise Refused("Release work is waiting. The release requester acts next. Nothing was changed.")
+    if copy_owner is not None and waiting.filtered(lambda row: row["asked_by_id"].id != copy_owner):
+        raise Refused("Another operator has a request waiting on this lane. Nothing was changed.")
     waiting.record_end(Stands.REPLACED)
     waiting.flush_recordset(["stands"])
     return waiting
@@ -1311,7 +1314,9 @@ class RequestStore:
             if event is None and (previous := self.replay(env, digest, asked, product, by)):
                 return previous
             event_testing = event is not None and asked.lane == "testing"
-            routine = event_testing or (agent and (asked.run is not None or bool(asked.release_changes)))
+            copy_work = agent and is_disposable_copy_operation(asked.work, asked.lane)
+            seat_retirement = copy_work and asked.work == Work.RETIRE and asked.lane == "testing"
+            routine = seat_retirement or event_testing or (agent and (asked.run is not None or bool(asked.release_changes)))
             protects_testing = event_testing or (agent and self.shares_testing(asked.lane))
             lock_admission(env, product, asked, protect_testing=protects_testing or bool(asked.release_changes))
             if observation is not None:
@@ -1355,7 +1360,7 @@ class RequestStore:
             )[:1]
             if not matching:
                 check_preview(env, product, asked, description, event=event is not None)
-                waiting = replace_waiting(active, asked.work, agent=agent)
+                waiting = replace_waiting(active, asked.work, agent=agent, copy_owner=by if copy_work else None)
                 matching = self.new_request(
                     env,
                     asked,

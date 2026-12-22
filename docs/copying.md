@@ -63,7 +63,7 @@ uv run scripts/stage-legacy-import.py --catalog "$CATALOG" --volume "$VOLUME" \
   --dump "$DATABASE_DUMP" --filestore "$DATABASE_FILESTORE" --destination "$IMPORT_DIRECTORY"
 ```
 
-Send `{"legacy_import":"<receipt digest>"}` as an administrator to
+Send `{"legacy_import":"<receipt digest>"}` as a Seat holding the product or as an administrator to
 `POST /lanes/<product>/testing/refresh` with a fresh idempotency key. The worker
 checks the receipt and package before the restored database has a listener.
 Use a known synthetic attachment as the paired data check. Import keeps it and the local pictures a signed-out visitor can fetch.

@@ -512,6 +512,10 @@ def is_routine_lane(lane: str) -> bool:
     return lane == "testing" or PREVIEW.fullmatch(lane) is not None
 
 
+def is_disposable_copy_operation(work: Work | str, lane: str) -> bool:
+    return (work == Work.REFRESH and lane == "testing") or (work == Work.RETIRE and is_routine_lane(lane))
+
+
 def release_bound(row: MoveRequest) -> bool:
     return bool(
         row.sudo()["saved_release_changes"]

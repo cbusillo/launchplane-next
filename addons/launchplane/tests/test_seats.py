@@ -1,25 +1,35 @@
 import runpy
+from collections.abc import Mapping
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Protocol, cast
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from odoo import fields, models
+from odoo import api, fields, models
 from odoo.exceptions import AccessDenied, AccessError, ValidationError
 from odoo.tests import HttpCase, TransactionCase
 from requests import Response
 
-from .. import moves
+from launchplane.instance import Verdict
+from launchplane.judge import Work
+from launchplane.record import Gate, Stands
+from launchplane.secret_boundary import JsonValue
+
+from .. import moves, operations
+from ..boundary import process_secrets
 from ..cli.launchplane_seat import manage_seat, seat_parameters
 from ..decisions import Decision, Question, Turn
 from ..hosts import HostRecord
+from ..operations import Call, Operation, Reply, authentication, perform_for_actor
 from ..people import SEAT, SEAT_SCOPE, can_work_on, visible_products
 from ..preview_idle import preview_product
-from ..requests import records
+from ..requests import AttemptRecord, MoveRequest, records
 from ..signin import Users as SignInUsers
+from ..store import RequestStore
 
 
 class Keys(Protocol):
@@ -182,6 +192,127 @@ class TestSeats(HttpCase):
         with cast(TestCase, self).assertRaises(AccessDenied):
             # noinspection PyProtectedMember
             cast(SignInUsers, self.seat)._sync_authentik_groups(self.seat, {}, 1)  # pyright: ignore[reportPrivateUsage]
+
+    def _copy_post(self, suffix: str, body: Mapping[str, object], product: str | None = None) -> Response:
+        return self.url_open(  # pyright: ignore[reportUnknownMemberType]
+            f"/lanes/{product or self.first['name']}/{suffix}", headers=self.headers, json=dict(body), method="POST"
+        )
+
+    def test_seat_admits_refresh_legacy_import_and_retirement_with_data(self) -> None:
+        digest = "a" * 64
+        model = records(self.env, MoveRequest)
+        with (
+            patch.object(moves, "lane_host", return_value=Mock(id=None, is_default=True)),
+            patch.object(moves, "read_admission_gate", return_value=Gate(process_secrets)),
+        ):
+            for suffix, work, body in (
+                ("testing/refresh", Work.REFRESH, {}),
+                ("testing/refresh", Work.REFRESH, {"legacy_import": digest}),
+                ("testing/retire", Work.RETIRE, {"delete_data_set": "sample-testing-data"}),
+                ("preview-7/retire", Work.RETIRE, {"delete_data_set": "sample-preview-data"}),
+            ):
+                with self.subTest(suffix=suffix, body=body):
+                    response = self._copy_post(suffix, body)
+                    self.assertEqual(response.status_code, HTTPStatus.ACCEPTED, response.text)
+                    row = model.browse(response.json()["id"])
+                    self.assertEqual((row["asked_by_id"], row["product_id"], row.work), (self.seat, self.first, work))
+                    self.assertEqual(row.lane, suffix.split("/")[0])
+                    for field, value in body.items():
+                        self.assertEqual(row[field], value)
+
+    def test_copy_endpoints_hide_foreign_products_and_keep_production_closed(self) -> None:
+        with patch.object(moves, "lane_host", side_effect=AssertionError("A refused request reached a host")):
+            for suffix in ("testing/refresh", "testing/retire", "preview-7/retire"):
+                denied = [self._copy_post(suffix, {}, str(product)) for product in (self.second["name"], "missing-fixture")]
+                self.assertEqual(
+                    [(r.status_code, r.json()) for r in denied],
+                    [(HTTPStatus.NOT_FOUND, {"error": "No visible product has this name."})] * 2,
+                )
+            for suffix, body in (
+                ("production/retire", {"delete_data_set": "sample-production-data"}),
+                ("production/refresh", {}),
+                ("preview-7/refresh", {"legacy_import": "a" * 64}),
+            ):
+                response = self._copy_post(suffix, body)
+                self.assertIn(response.status_code, (HTTPStatus.FORBIDDEN, HTTPStatus.NOT_FOUND), response.text)
+
+    def _copy_request(self, product: models.BaseModel, actor: models.BaseModel, work: Work, lane: str) -> MoveRequest:
+        return records(self.env, MoveRequest).create(
+            {
+                "product": product["name"],
+                "product_id": product.id,
+                "asked_by_id": actor.id,
+                "lane": lane,
+                "work": work,
+            }
+        )
+
+    # noinspection PyUnusedParameter
+    @staticmethod
+    def _forwarded(env: api.Environment, operation: Operation, args: dict[str, JsonValue], *, seconds: float) -> Reply:
+        bearer, sid = authentication()
+        call = Call(operation=operation, user=env.uid, context={}, arguments=args, bearer=bearer, session_id=sid)
+        return perform_for_actor(env, call)
+
+    def _copy_request_action(self, request_id: int, action: str) -> Response:
+        return self.url_open(  # pyright: ignore[reportUnknownMemberType]
+            f"/requests/{request_id}/{action}", headers=self.headers, json={}, method="POST"
+        )
+
+    def test_cancel_and_give_up_recheck_the_requester_and_product_in_the_forwarded_door(self) -> None:
+        other = self._copy_request(self.first, self.other, Work.REFRESH, "testing")
+        hidden = self._copy_request(self.second, self.other, Work.RETIRE, "preview-7")
+        production = self._copy_request(self.first, self.seat, Work.MOVE, "production")
+        store = RequestStore(self.env.registry, Gate(process_secrets))
+        with (
+            patch.object(operations, "call_operation", side_effect=self._forwarded),
+            patch.object(moves, "execution", side_effect=AssertionError("A refused request reached the host reader")),
+        ):
+            for action in ("cancel", "give-up"):
+                foreign = self._copy_request_action(hidden.ids[0], action)
+                missing = self._copy_request_action(hidden.ids[0] + 100000, action)
+                self.assertEqual((foreign.status_code, foreign.json()), (missing.status_code, missing.json()))
+                self.assertEqual(foreign.status_code, HTTPStatus.NOT_FOUND)
+                self.assertEqual(self._copy_request_action(other.ids[0], action).status_code, HTTPStatus.FORBIDDEN)
+                self.assertEqual(self._copy_request_action(production.ids[0], action).status_code, HTTPStatus.FORBIDDEN)
+        other.record_end(Stands.CANCELLED)
+
+        host, lanes = Mock(), Mock()
+        lanes.fence.return_value.verdict = Verdict.NONE
+        with (
+            patch.object(operations, "call_operation", side_effect=self._forwarded),
+            patch.object(moves, "request_host", return_value=None),
+            patch.object(moves, "execution", return_value=nullcontext((host, store, lanes))),
+            patch.object(moves, "can_leave_lane", return_value=True) as can_leave,
+        ):
+            for lane, work in (("testing", Work.REFRESH), ("preview-7", Work.RETIRE)):
+                cancelling = self._copy_request(self.first, self.seat, work, lane)
+                response = self._copy_request_action(cancelling.ids[0], "cancel")
+                self.assertEqual(response.status_code, HTTPStatus.OK, response.text)
+                self.assertEqual(response.json()["stands"], Stands.CANCELLED)
+                ending = self._copy_request(self.first, self.seat, work, lane)
+                ending.stands = Stands.WORKING
+                records(self.env, AttemptRecord).create({"request_id": ending.id, "ended": "Stopped before changing the lane."})
+                response = self._copy_request_action(ending.ids[0], "give-up")
+                self.assertEqual(response.status_code, HTTPStatus.OK, response.text)
+                self.assertEqual(response.json()["stands"], Stands.FAILED)
+            self.assertEqual(can_leave.call_count, 2)
+
+    def test_seat_cannot_replace_another_request_or_retire_held_testing(self) -> None:
+        other = self._copy_request(self.first, self.other, Work.REFRESH, "testing")
+        with (
+            patch.object(moves, "lane_host", return_value=Mock(id=None, is_default=True)),
+            patch.object(moves, "read_admission_gate", return_value=Gate(process_secrets)),
+        ):
+            refused = self._copy_post("testing/refresh", {"legacy_import": "a" * 64})
+            self.assertEqual(refused.status_code, HTTPStatus.CONFLICT, refused.text)
+            self.assertEqual(other.stands, Stands.WAITING)
+            self.env["launchplane.lane.registration"].create(
+                {"product_id": self.first.id, "name": "testing", "hold_since": datetime.now(UTC).replace(tzinfo=None)}
+            )
+            retire = self._copy_post("testing/retire", {"delete_data_set": "sample-testing-data"})
+            self.assertEqual(retire.status_code, HTTPStatus.CONFLICT, retire.text)
+            self.assertIn("Staff testing", retire.text)
 
     def test_empty_seat_asks_and_reads_its_own_question_with_the_same_key(self) -> None:
         payload = {

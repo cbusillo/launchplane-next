@@ -35,7 +35,7 @@ from .hosts import Host, default_host, host_connection, lane_host
 from .operations import forward_operation
 from .people import can_hold_testing, can_operate, can_work_on, is_director
 from .reports import Product as ProductRecord
-from .requests import MoveRequest, is_routine_lane, records, release_bound, with_history
+from .requests import MoveRequest, is_disposable_copy_operation, is_routine_lane, records, release_bound, with_history
 from .reviews import ReleaseReview
 from .self_move import BedLanes
 from .store import (
@@ -170,7 +170,7 @@ def admit_request(env: api.Environment, asked: Asked, key: str) -> http.Response
         return error_response("Name a valid product and lane.", HTTPStatus.UNPROCESSABLE_CONTENT)
     if asked.lane == "production" and asked.work == Work.RETIRE and asked.delete_data_set is None:
         return admit_allowed_request(env, asked, key)
-    if not env.is_admin() and asked.work is not Work.MOVE:
+    if not env.is_admin() and asked.work is not Work.MOVE and not is_disposable_copy_operation(asked.work, asked.lane):
         return error_response("Only the administrator can operate this lane.", HTTPStatus.FORBIDDEN)
     if asked.lane == "production":
         if asked.work is Work.END_MAINTENANCE:
@@ -274,12 +274,27 @@ def admit_accepted(store: RequestStore, review: ReleaseReview, proof: ReleaseInv
     return replacement
 
 
+def operator_request(env: api.Environment, number: int) -> MoveRequest:
+    model = records(env, MoveRequest)
+    row = model.search([("id", "=", number)], limit=1)
+    return row if row and can_work_on(env, row["product_id"].id or 0) else model.browse()
+
+
+def owns_disposable_request(env: api.Environment, row: MoveRequest) -> bool:
+    return (
+        is_disposable_copy_operation(str(row.work), str(row.lane))
+        and not is_control(str(row.product), str(row.lane))
+        and row["asked_by_id"].id == env.uid
+        and not release_bound(row)
+    )
+
+
 def cancel_request(
     env: api.Environment, number: int, *, forward: bool = False, director_session: bool = False, settings_only: bool = False
 ) -> http.Response:
     if not can_operate(env):
         return error_response("An operator is required to cancel a move.", HTTPStatus.FORBIDDEN)
-    visible = records(env, MoveRequest).search([("id", "=", number)], limit=1)
+    visible = operator_request(env, number)
     if not visible:
         return error_response(f"Launchplane's record holds no request {number}.", HTTPStatus.NOT_FOUND)
     if settings_only and not visible.sudo()["settings_source_id"]:
@@ -328,6 +343,8 @@ def cancellation_permission(env: api.Environment, row: MoveRequest, *, director_
     if row.lane == "production" and (not env.is_admin() or not row["release_review_id"]):
         return "Only an administrator can cancel an accepted production release."
     if not env.is_admin():
+        if owns_disposable_request(env, row):
+            return ""
         if row.work != Work.MOVE.value or is_control(str(row.product), str(row.lane)) or release_bound(row):
             return "Only the administrator can cancel this operation."
         if row.run and (not is_routine_lane(str(row.lane)) or row["asked_by_id"].id != env.uid):
@@ -336,13 +353,15 @@ def cancellation_permission(env: api.Environment, row: MoveRequest, *, director_
 
 
 def give_up_operation(env: api.Environment, number: int) -> http.Response:
-    if not env.is_admin() or not can_operate(env):
-        return error_response("An administrator is required to give up a request.", HTTPStatus.FORBIDDEN)
-    row = records(env, MoveRequest).search([("id", "=", number)], limit=1)
+    if not can_operate(env):
+        return error_response("An operator is required to give up a request.", HTTPStatus.FORBIDDEN)
+    row = operator_request(env, number)
     if not row:
         return error_response(f"No request {number} exists.", HTTPStatus.NOT_FOUND)
     if row.lane == "production":
         return error_response("Production needs an accepted release.", HTTPStatus.FORBIDDEN)
+    if not env.is_admin() and not owns_disposable_request(env, row):
+        return error_response("Only the requesting seat can give up its refresh or retirement.", HTTPStatus.FORBIDDEN)
     try:
         with execution(env, request_host(row)) as (host, store, lanes):
             host.read_secrets()

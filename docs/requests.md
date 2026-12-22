@@ -133,6 +133,9 @@ Odoo authenticates cancellation before looking up the ID. An anonymous caller re
 
 ## Giving up
 
+A Seat holding the product can refresh testing and retire testing or a numbered preview.
+The Seat can cancel or give up its own such request when the existing checks allow it.
+
 `POST /requests/<id>/give-up` ends a request at work as `failed`. It is no force: it is for a request that has nothing left to do, or has done nothing, and that the host keeps from ending. The rule is the same for a move, a retire, and beginning and ending maintenance. A give-up that is refused leaves the route, the proxy and every part of the lane as they were.
 
 In order:
