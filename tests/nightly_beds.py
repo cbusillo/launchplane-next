@@ -22,7 +22,8 @@ from tests.backup_fixture import Bed, allocated_control_url
 from tests.bed_booking import BookingLost, book_beds, run_while_booked
 from tests.bed_dns import write_guest_wrapper
 from tests.bed_host import ACTIVE_PAIRS, Guest, Pair
-from tests.nightly_results import group_plan_file, has_case_started, nightly_receipt
+from tests.nightly_results import group_plan_file, has_case_started, nightly_receipt, shard_results
+from tests.release_evidence import github_results
 
 PAIR_READY_SECONDS = 30
 BACKUP_MODULE = "tests/test_bed_backup.py"
@@ -220,6 +221,11 @@ def exercise_allocation(
         started = has_case_started(assignment)
         if status and (final or started):
             lease.fail_group(number, status, folder, started=started)
+            if started:
+                try:
+                    shard_results(assignment)
+                except ValueError as error:
+                    sys.stderr.write(f"Studio group {number}: {error}\n")
         if reachable and bed is not None and lease.lock.poll() is None and not lease.cancelled.is_set():
             capture_guest_status(lease, bed, folder)
         return status
@@ -395,8 +401,10 @@ def save_durations(output: Path) -> None:
                         stream.write(f"{entry['duration']:.2f}s {entry['when']} {entry['nodeid']}\n")
 
 
-def write_receipt(output: Path, collection: dict[str, list[str]], revision: str, run: str, group_count: int) -> None:
-    receipt = nightly_receipt(output, collection, revision, run, bed_modules(Path.cwd(), revision), group_count)
+def write_receipt(
+    output: Path, collection: dict[str, list[str]], revision: str, run: str, group_count: int, github: dict[str, str | None]
+) -> None:
+    receipt = nightly_receipt(output, collection, revision, run, bed_modules(Path.cwd(), revision), group_count, github=github)
     backups = {node for node in collection if node.partition("::")[0] == BACKUP_MODULE}
     if not backups or not backups <= set(receipt["passed"]):
         raise ValueError("Every collected backup case must pass.")
@@ -405,6 +413,19 @@ def write_receipt(output: Path, collection: dict[str, list[str]], revision: str,
     except OSError as error:
         sys.stderr.write(f"Could not save group timings: {error}\n")
     sys.stdout.write(json.dumps(receipt, sort_keys=True) + "\n")
+
+
+def qualify(args: argparse.Namespace, groups: list[Group], collection: dict[str, list[str]]) -> bool:
+    revision, run = args.qualify
+    github = github_results(revision, args.collection, args.github_reader) if args.github_reader else {}
+    server = [
+        Group(group.name, remaining) for group in groups if (remaining := [node for node in group.cases if node not in github])
+    ]
+    planned = qualification_groups(server, historical_durations(args.durations))
+    if not run_groups(args.host, args.identity, args.output, planned, full=True):
+        return False
+    write_receipt(args.output, collection, revision, run, len(planned), github)
+    return True
 
 
 def interrupted(number: int, _frame: FrameType | None) -> None:
@@ -431,6 +452,7 @@ def main() -> int:
     mode.add_argument("--retire-template", nargs=2, metavar=("BED_NUMBER", "ALLOCATION_ID"))
     parser.add_argument("--reverse", action="store_true")
     parser.add_argument("--durations", type=Path)
+    parser.add_argument("--github-reader", type=Path, help="Read GitHub case results before booking Studio beds.")
     args = parser.parse_args()
     os.umask(0o077)
     for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
@@ -449,17 +471,12 @@ def main() -> int:
             parser.error("Choose distinct groups named by the full bed collection.")
         groups = [Group(name, planned[name]) for name in names]
         if args.qualify:
-            groups = qualification_groups(groups, historical_durations(args.durations))
-        elif args.reverse:
+            return 0 if qualify(args, groups, collection) else 1
+        if args.reverse:
             groups.reverse()
-        if not run_groups(args.host, args.identity, args.output, groups, full=bool(args.qualify)):
-            return 1
-        if args.qualify:
-            revision, run = args.qualify
-            write_receipt(args.output, collection, revision, run, len(groups))
+        return 0 if run_groups(args.host, args.identity, args.output, groups) else 1
     except (RuntimeError, ValueError, OSError) as error:
         parser.exit(1, f"{error}\n")
-    return 0
 
 
 if __name__ == "__main__":

@@ -1,11 +1,14 @@
+import json
 import os
 import shutil
 import subprocess
 import sys
+from argparse import Namespace
 from pathlib import Path
 
 import pytest
 
+from tests import nightly_beds
 from tests.backup_fixture import MANAGED_BED
 from tests.nightly_results import case_start_file, nightly_receipt, shard_report_args, shard_results
 
@@ -61,6 +64,74 @@ def test_nightly_reports_each_case_and_refuses_omissions_overlap_and_unnamed_ski
         nightly_receipt(tmp_path, collection, revision, run, modules, 3)
 
 
+def test_split_receipt_covers_untimed_studio_cases_and_cannot_count_a_github_case_twice(tmp_path: Path) -> None:
+    module = "test_example.py"
+    (tmp_path / module).write_text("def test_new_case(): assert True\ndef test_hosted(): assert True\n")
+    new, hosted = f"{module}::test_new_case", f"{module}::test_hosted"
+    shard = tmp_path / "bed-1.args"
+    assert run_shard(tmp_path, shard, [new]).returncode == 0
+    required: dict[str, list[str]] = {new: [], hosted: []}
+    revision, run = "a" * 40, "nightly-run-abcdefgh"
+    receipt = nightly_receipt(tmp_path, required, revision, run, [module], 1, github={hosted: None})
+    assert receipt["passed"] == sorted(required)
+    assert run_shard(tmp_path, shard, [new, hosted]).returncode == 0
+    with pytest.raises(ValueError, match="test_hosted"):
+        nightly_receipt(tmp_path, required, revision, run, [module], 1, github={hosted: None})
+
+
+@pytest.mark.parametrize("github_ready", [False, True])
+def test_qualification_reads_github_before_booking_and_only_runs_remaining_groups(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], github_ready: bool
+) -> None:
+    module = "test_example.py"
+    (tmp_path / module).write_text("def test_untimed(): assert True\ndef test_already_counted(): assert True\n")
+    studio, hosted = f"{module}::test_untimed", f"{module}::test_already_counted"
+    required: dict[str, list[str]] = {studio: [], hosted: []}
+    output = tmp_path / "reports"
+    revision, run = "a" * 40, "nightly-run-abcdefgh"
+    arguments = Namespace(
+        qualify=(revision, run),
+        collection=tmp_path / "collection.json",
+        github_reader=tmp_path / "reader",
+        durations=None,
+        host="test-host",
+        identity=tmp_path / "identity",
+        output=output,
+    )
+    groups = [nightly_beds.Group(module, list(required))]
+    calls: list[str] = []
+
+    def from_github(sha: str, collection: Path, _reader: Path) -> dict[str, str | None]:
+        calls.append("github")
+        assert sha == revision and collection == arguments.collection
+        if not github_ready:
+            raise ValueError("GitHub job could not start")
+        return {hosted: None}
+
+    def run_remaining(_host: str, _identity: Path, destination: Path, planned: list[nightly_beds.Group], *, full: bool) -> bool:
+        calls.append("studio")
+        assert full
+        destination.mkdir()
+        assert [node for group in planned for node in group.cases] == [studio]
+        assert run_shard(tmp_path, destination / "bed-1.args", [studio]).returncode == 0
+        return True
+
+    monkeypatch.setattr(nightly_beds, "github_results", from_github)
+    monkeypatch.setattr(nightly_beds, "run_groups", run_remaining)
+    monkeypatch.setattr(nightly_beds, "BACKUP_MODULE", module)
+    monkeypatch.setattr(nightly_beds, "bed_modules", lambda _root, _revision: [module])
+    if github_ready:
+        assert nightly_beds.qualify(arguments, groups, required)
+        receipt = json.loads(capsys.readouterr().out)
+        assert receipt["passed"] == sorted(required)
+        assert calls == ["github", "studio"]
+    else:
+        with pytest.raises(ValueError, match="could not start"):
+            nightly_beds.qualify(arguments, groups, required)
+        assert calls == ["github"]
+        assert not output.exists()
+
+
 def test_a_crash_during_the_first_fixture_already_counts_as_started(tmp_path: Path) -> None:
     case = tmp_path / "test_early_crash.py"
     case.write_text(
@@ -109,7 +180,9 @@ def test_nightly_refuses_xfail_even_if_pytest_returns_success(tmp_path: Path) ->
         shard_results(shard)
 
 
-@pytest.mark.parametrize("failure", ["collection", "unit", "bed", "busy", "inspection", "outside-main", "unpublished", "resume"])
+@pytest.mark.parametrize(
+    "failure", ["collection", "github", "unit", "bed", "busy", "inspection", "outside-main", "unpublished", "resume"]
+)
 def test_launcher_publishes_only_passed_main_commits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
     zsh = shutil.which("zsh")
     if zsh is None:
@@ -172,6 +245,10 @@ uv() {
     if [[ "$4" != tests.nightly_beds ]]; then
         return 99
     fi
+    if [[ "$FAILURE" == github && "$*" == *--github-reader* ]]; then
+        print -u2 'GitHub has no completed bed reports for this commit.'
+        return 1
+    fi
     printf '%s\n' "${LAUNCHPLANE_EXECUTOR_PROOF-unset}" > "$ZDOTDIR/runner-env"
     while (( $# > 1 )) && [[ "$1" != --qualify ]]; do shift; done
     print "$2" > "$ZDOTDIR/tested"
@@ -199,6 +276,11 @@ uv() {
         assert result.returncode == 0 and not published.exists()
         assert not (tmp_path / "tested").exists()
         assert int((tmp_path / "reads").read_text()) > 3
+        return
+    if failure == "github":
+        assert result.returncode != 0 and not published.exists()
+        assert not (tmp_path / "tested").exists()
+        assert "no completed bed reports" in result.stdout
         return
     if failure in {"outside-main", "unpublished"}:
         assert result.returncode != 0
