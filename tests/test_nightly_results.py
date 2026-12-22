@@ -73,11 +73,12 @@ def test_split_receipt_covers_untimed_studio_cases_and_cannot_count_a_github_cas
     assert run_shard(tmp_path, shard, [new]).returncode == 0
     required: dict[str, list[str]] = {new: [], hosted: []}
     revision, run = "a" * 40, "nightly-run-abcdefgh"
-    receipt = nightly_receipt(tmp_path, required, revision, run, [module], 1, github={hosted: None})
+    github: dict[str, str | None] = {hosted: None}
+    receipt = nightly_receipt(tmp_path, required, revision, run, [module], 1, github=github)
     assert receipt["passed"] == sorted(required)
     assert run_shard(tmp_path, shard, [new, hosted]).returncode == 0
     with pytest.raises(ValueError, match="test_hosted"):
-        nightly_receipt(tmp_path, required, revision, run, [module], 1, github={hosted: None})
+        nightly_receipt(tmp_path, required, revision, run, [module], 1, github=github)
 
 
 @pytest.mark.parametrize("github_ready", [False, True])

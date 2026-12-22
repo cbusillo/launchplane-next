@@ -451,7 +451,8 @@ def main() -> int:
     for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, interrupted)
     try:
-        if recovery := args.retire or args.retire_template:
+        recovery = args.retire or args.retire_template
+        if recovery:
             number, label = recovery
             recover(args.host, Pair(int(number), label), template=bool(args.retire_template))
             return 0
