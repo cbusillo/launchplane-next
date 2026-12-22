@@ -1,4 +1,6 @@
 import subprocess
+import sys
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from hashlib import sha256
 from io import BytesIO
@@ -10,8 +12,10 @@ from tarfile import open as tar_open
 from typing import BinaryIO
 
 import pytest
+from requests import Response, Session
 
 from launchplane.legacy_import import CheckedCapture, LegacyImportError, legacy_archive, legacy_snapshot
+from launchplane.odoo import CHECK_WEBSITE_IMAGES
 
 
 @pytest.fixture
@@ -72,3 +76,21 @@ def test_logical_loader_passes_the_dump_header_to_docker(tmp_path: Path, monkeyp
 
     monkeypatch.setattr(subprocess, "run", docker)
     load(dump, tmp_path / "database", "postgres:18")
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_public_image_probe_detects_an_odoo_placeholder(monkeypatch: pytest.MonkeyPatch, missing: bool) -> None:
+    def get(_session: Session, url: str, **_options: object) -> Response:
+        response = Response()
+        response.status_code, response.url = 200, url
+        response.headers["Content-Type"] = "image/png"
+        if url.endswith("/web/image/42") and missing:
+            response.headers["Content-Disposition"] = 'inline; filename="placeholder.png"'
+        response.raw = BytesIO(b'<a href="/items/1">Detail</a>' if url.endswith("/items") else b'<img src="/web/image/42">')
+        return response
+
+    monkeypatch.setattr(Session, "get", get)
+    monkeypatch.setattr(sys, "argv", ["check", "80", "fixture.test", "/items/"])
+    monkeypatch.setattr(sys, "excepthook", sys.excepthook)
+    with pytest.raises(SystemExit, match="missing local picture") if missing else nullcontext():
+        exec(CHECK_WEBSITE_IMAGES, {})  # noqa: S102 the worker executes this same script

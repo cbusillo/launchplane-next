@@ -99,6 +99,11 @@ class TestSignIn(BaseModel, extra="forbid", frozen=True):
         }
 
 
+class PublicPhoto(BaseModel, extra="forbid", frozen=True):
+    field: FieldName
+    parent: FieldName
+
+
 class TestingPolicy(BaseModel, extra="forbid", frozen=True):
     parameters: dict[SettingName, list[str]] = {}
     credentials: dict[SettingName, list[SecretName]] = {}
@@ -108,6 +113,8 @@ class TestingPolicy(BaseModel, extra="forbid", frozen=True):
     anonymize: dict[ModelName, dict[FieldName, str]] = {}
     safe_fields: dict[ModelName, tuple[FieldName, ...]] = {}
     retired_columns: dict[FieldName, tuple[FieldName, ...]] = {}
+    public_photos: dict[ModelName, PublicPhoto] = {}
+    image_detail: str | None = Field(default=None, pattern=r"^/[A-Za-z0-9][A-Za-z0-9._~/-]{0,199}$")
     services: dict[SettingName, TestService] = Field(default_factory=dict, exclude_if=lambda value: not value)
 
     @model_validator(mode="after")
