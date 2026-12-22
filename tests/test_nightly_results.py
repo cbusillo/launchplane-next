@@ -88,13 +88,11 @@ def test_nightly_refuses_xfail_even_if_pytest_returns_success(tmp_path: Path) ->
         shard_results(shard)
 
 
-@pytest.mark.parametrize("failure", ["collection", "unit", "inspection", "bed"])
-def test_launcher_refuses_to_publish_after_a_failed_qualification_stage(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
-) -> None:
+@pytest.mark.parametrize("failure", ["collection", "unit", "bed", "busy", "inspection", "outside-main", "unpublished", "resume"])
+def test_launcher_publishes_only_passed_main_commits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
     zsh = shutil.which("zsh")
     if zsh is None:
-        pytest.skip("the Studio nightly launcher runs in zsh")
+        pytest.skip("the Studio launcher runs in zsh")
     launcher = Path(__file__).resolve().parents[1] / "scripts/nightly-bed-suite"
     script = shutil.copy(launcher, tmp_path)
     (tmp_path / "scripts").mkdir()
@@ -104,18 +102,48 @@ def test_launcher_refuses_to_publish_after_a_failed_qualification_stage(
 cd() { builtin cd "$ZDOTDIR"; }
 git() {
     case "$1" in
-        fetch|checkout|ls-remote|diff) return 0 ;;
-        rev-parse) print fixture ;;
-        *) print "$1" > "$ZDOTDIR/publish-attempt"; exit 99 ;;
+        fetch|checkout|status) return 0 ;;
+        ls-remote) if [[ "$FAILURE" == resume ]]; then print existing-pass; fi ;;
+        merge-base) [[ "$FAILURE" != outside-main || "${@: -1}" != origin/main ]] ;;
+        rev-parse)
+            if [[ "$2" == HEAD || "${@: -1}" == "$CANDIDATE^{commit}" ]]; then print "$CANDIDATE"; else print "$SERVING"; fi ;;
+
+        --no-pager) print 'The requested change' ;;
+        hash-object|mktree|commit-tree|-c) cat >/dev/null; print receipt ;;
+        *) exit 99 ;;
     esac
 }
+curl() {
+    if [[ "$FAILURE" == resume ]]; then
+        local reads=0
+        if [[ -f "$ZDOTDIR/reads" ]]; then reads=$(<"$ZDOTDIR/reads"); fi
+        print $((reads + 1)) > "$ZDOTDIR/reads"
+        case "$reads" in
+            0|2) return 22 ;;
+            *) print "$CANDIDATE" ;;
+        esac
+    elif [[ -e "$ZDOTDIR/published" ]]; then
+        print "$CANDIDATE"
+    else
+        print "$SERVING"
+    fi
+}
+function deploy/odoo/production/release { print "$CANDIDATE"; }
+function "$HOME/Developer/codex-skills/skills/github/scripts/git-push-as-bot" {
+    print "${@: -1}" > "$ZDOTDIR/published"
+}
 mktemp() { print "$ZDOTDIR"; }
+sleep() { :; }
 lockf() {
     [[ "$FAILURE" == unit && "$1" == */.unit-db.lock ]] && return 1
-    [[ "$FAILURE" == inspection && "$*" == *.inspect.lock* ]] && return 1
+    [[ "$FAILURE" == inspection && "$*" == *.inspect.lock* ]] && return 75
     return 0
 }
 uv() {
+    if [[ "$4" == launchplane.git_host ]]; then
+        if [[ "$FAILURE" != unpublished ]]; then print 'Verified build'; fi
+        return
+    fi
     if [[ "$4" == tests.nightly_results && "$5" == --collect ]]; then
         [[ "$FAILURE" != collection ]]
         return
@@ -124,21 +152,48 @@ uv() {
         return 99
     fi
     printf '%s\n' "${LAUNCHPLANE_EXECUTOR_PROOF-unset}" > "$ZDOTDIR/runner-env"
+    while (( $# > 1 )) && [[ "$1" != --qualify ]]; do shift; done
+    print "$2" > "$ZDOTDIR/tested"
+    if [[ "$FAILURE" == busy ]]; then
+        print -u2 'The test servers are already booked.'
+        return 1
+    fi
     [[ "$FAILURE" != bed ]]
 }
 """
     )
+    serving, candidate = "1" * 40, "2" * 40
     monkeypatch.setenv("ZDOTDIR", str(tmp_path))
     monkeypatch.setenv("NIGHTLY_LOCKED", "1")
     monkeypatch.setenv("FAILURE", failure)
     monkeypatch.setenv("LAUNCHPLANE_EXECUTOR_PROOF", "1")
+    monkeypatch.setenv("SERVING", serving)
+    monkeypatch.setenv("CANDIDATE", candidate)
 
-    result = subprocess.run([zsh, str(script)], check=False, timeout=15)  # noqa: S603
-    log = (tmp_path / "nightly-bed-suite.log").read_text()
-    assert result.returncode == 1 and "FAILED fixture:" in log
-    assert not (tmp_path / "publish-attempt").exists()
-    if failure != "collection":
-        assert (tmp_path / "runner-env").read_text().strip() == "unset"
+    result = subprocess.run(  # noqa: S603
+        [zsh, str(script), candidate, "https://control.example"], capture_output=True, text=True, check=False, timeout=15
+    )
+    published = tmp_path / "published"
+    if failure == "resume":
+        assert result.returncode == 0 and not published.exists()
+        assert not (tmp_path / "tested").exists()
+        assert int((tmp_path / "reads").read_text()) > 3
+        return
+    if failure in {"outside-main", "unpublished"}:
+        assert result.returncode != 0
+        assert not (tmp_path / "tested").exists()
+    else:
+        assert "The requested change" in result.stdout
+        if failure != "collection":
+            assert (tmp_path / "runner-env").read_text().strip() == "unset"
+            assert (tmp_path / "tested").read_text().strip() == candidate
+    if failure == "inspection":
+        assert result.returncode == 0 and published.exists()
+        assert f"Production is answering on {candidate}." in result.stdout
+    else:
+        assert result.returncode != 0 and not published.exists()
+    if failure == "busy":
+        assert "already booked" in result.stdout
 
 
 def test_nightly_splitter_collects_the_same_cases_as_the_probed_shard(monkeypatch: pytest.MonkeyPatch) -> None:

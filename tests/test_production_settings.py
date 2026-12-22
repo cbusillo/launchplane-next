@@ -53,7 +53,7 @@ def test_a_release_keeps_the_installed_control_mounts_when_another_selection_is_
         "authentik": {"base_url": "https://signin.example", "client_id": "app", "application_slug": "control"},
     }
     (tmp_path / "production").mkdir()
-    (tmp_path / "production/door.conf").write_text("server_name @SITE@; allow @PROXY@; listen @LISTEN@;")
+    (tmp_path / "production/door.conf").write_text("server_name @SITE@; allow @PROXY@; listen @LISTEN@; return 200 '@REVISION@';")
     (tmp_path / "private").mkdir()
     (tmp_path / "private/control-data.yaml").write_text("services: {}")
     environment = tmp_path / ".env"
@@ -62,6 +62,7 @@ def test_a_release_keeps_the_installed_control_mounts_when_another_selection_is_
         subprocess.run(  # noqa: S603
             [sys.executable, SETTINGS, json.dumps(settings), revision, "sha256:image"], cwd=tmp_path, check=True
         )
+        assert revision in (tmp_path / "private/production-door.conf").read_text()
         return dict(line.split("=", 1) for line in environment.read_text().splitlines())
 
     assert "LAUNCHPLANE_CONTROL_DATA_COMPOSE" not in release("first")
@@ -82,12 +83,16 @@ def test_enabling_the_release_timer_keeps_the_serving_door_access_rules(tmp_path
         "    }"
     )
     serving = f"server {{\n    server_name serving.example;\n    deny all;\n{location}\n}}\n"
-    candidate_location = location.replace("Current status", "Release wait")
+    candidate_location = location.replace("Current status", "@REVISION@")
+    revision = "1" * 40
     installed.write_text(serving)
     template.write_text(f"server {{\n    server_name candidate.example;\n    allow all;\n{candidate_location}\n}}\n")
 
     result = subprocess.run(  # noqa: S603
-        [sys.executable, SETTINGS, "--refresh-release-status", installed, template], capture_output=True, text=True, check=True
+        [sys.executable, SETTINGS, "--refresh-release-status", installed, template, revision],
+        capture_output=True,
+        text=True,
+        check=True,
     )
-    assert result.stdout == serving.replace(location, candidate_location)
+    assert result.stdout == serving.replace(location, candidate_location.replace("@REVISION@", revision))
     assert installed.read_text() == serving
