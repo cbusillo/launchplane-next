@@ -284,7 +284,7 @@ def rollback_proof(
         description = product_description(target["accepted_description"])
         settings = store.production_lane_settings(env, product.ids[0])
         if original is not None and description.odoo:
-            settings = settings | {"odoo_bundle": product_description(original["accepted_description"]).odoo_bundle}
+            settings["odoo_bundle"] = product_description(original["accepted_description"]).odoo_bundle
         description = store.with_production_private_settings(description, settings)
         return {
             "accepted_backup_id": target["accepted_backup_id"].id,

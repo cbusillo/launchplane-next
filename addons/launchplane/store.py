@@ -580,7 +580,7 @@ class RequestStore:
             backup_id, testing_data_set = row.id, proof.data_set
         settings = self.production_lane_settings(env, proof.registration)
         if description.odoo and serving and serving["accepted_description"]:
-            settings = settings | {"odoo_bundle": product_description(serving["accepted_description"]).odoo_bundle}
+            settings["odoo_bundle"] = product_description(serving["accepted_description"]).odoo_bundle
         description = self.with_production_private_settings(description.with_lane_size(settings), settings)
         return {
             "accepted_backup_id": backup_id,
@@ -593,7 +593,7 @@ class RequestStore:
     @staticmethod
     def production_lane_settings(env: api.Environment, registration: int) -> dict[str, object]:
         lane = records(env, LaneRegistration).search([("product_id", "=", registration), ("name", "=", "production")], limit=1)
-        return lane["settings"] or {}
+        return dict(lane["settings"] or {})
 
     @staticmethod
     def with_production_private_settings(description: Product, settings: dict[str, object]) -> Product:
