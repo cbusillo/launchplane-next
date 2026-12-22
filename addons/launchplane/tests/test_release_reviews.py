@@ -2,7 +2,7 @@ import json
 from base64 import b64encode
 from collections.abc import Callable, Generator
 from contextlib import contextmanager, nullcontext
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from hashlib import sha256
@@ -2815,7 +2815,10 @@ class TestReleaseReviews(HttpCase):
             publisher = self.store.description(self.product).publisher
             if publisher is None:
                 raise AssertionError("The test product has no publisher.")
-            odoo = asdict(publisher) | {
+            odoo = {
+                "repository": publisher.repository,
+                "workflow": publisher.workflow,
+                "image": publisher.image,
                 "addons_path": ["/odoo/addons"],
                 "modules": ["base"],
                 "attachment": "Fixture witness",
