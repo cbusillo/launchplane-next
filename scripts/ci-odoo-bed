@@ -47,10 +47,11 @@ prepare() {
         cloud-init status --wait
         apt-get update -qq -o APT::Update::Error-Mode=any
         DEBIAN_FRONTEND=noninteractive apt-get install -yq --no-install-recommends \
-            docker.io docker-buildx docker-compose openssh-server openssl nftables iproute2 curl
+            docker.io docker-cli docker-buildx docker-compose openssh-server openssl nftables iproute2 curl
         openssl version
         openssl x509 -help 2>&1 | grep -F -- -not_after >/dev/null
         systemctl start docker.service ssh.service
+        docker info --format "{{.Name}} {{.ServerVersion}}"
         install -d -m 0700 /root/.ssh
     '
     sudo lxc file push --uid=0 --gid=0 --mode=0600 "$scratch_dir/key.pub" "$guest/root/.ssh/authorized_keys"
@@ -96,6 +97,10 @@ mapfile -t images <<< "$builds"
 if { sudo lxc exec "$scratch" -- bash -ec 'for image; do docker pull "$image"; done' trial "${images[@]}"; } > "$out/tk-pull.log" 2>&1; then
     modules=("$odoo" "$executor")
 else
+    if ! grep -Eiq 'unauthorized|authentication required|access denied|denied:|forbidden' "$out/tk-pull.log"; then
+        cat "$out/tk-pull.log" >&2
+        exit 1
+    fi
     grep -F "$odoo::" "$out/selected.txt" > "$out/blocked-tk.txt"
     blocked=1
 fi
