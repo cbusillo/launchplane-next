@@ -51,7 +51,7 @@ want = json.loads({want!r})
 installed = set(env["ir.module.module"].search([("state", "=", "installed")]).mapped("name"))
 if missing := sorted(set(want["modules"]) - installed):
     raise SystemExit(f"The database {{env.cr.dbname}} does not have these modules installed: {{', '.join(missing)}}.")
-read = [hashlib.sha256(each.raw).hexdigest() for each in env["ir.attachment"].search([("name", "=", want["attachment"])])]
+read = [hashlib.sha256(bytes(each.raw)).hexdigest() for each in env["ir.attachment"].search([("name", "=", want["attachment"])])]
 if read != [want["sha256"]]:
     raise SystemExit(f"The attachment {{want['attachment']}} of the database {{env.cr.dbname}} must be there once with the "
                      f"SHA-256 {{want['sha256']}}. Read through Odoo from its file, it has: {{', '.join(read) or 'none'}}.")
@@ -505,6 +505,58 @@ if not matches:
 """
 
 
+LEGACY_RECORDS: Final = """\
+import hashlib
+import re
+from pathlib import Path
+
+def rows(model):
+    return env[model].sudo().with_context(active_test=False, tracking_disable=True)
+
+private_models = ("crm.lead", "mail.message", "mail.mail", "res.partner.bank", "auth.passkey.key")
+contacts = rows("res.partner")
+clear_fields = set(contacts._fields) & {
+    "email", "phone", "mobile", "street", "street2", "city", "zip", "vat", "ref", "website", "function", "comment",
+}
+attachments = rows("ir.attachment")
+store = Path(attachments._filestore())
+marker = attachments.search([("name", "=", marker_name)])
+if len(marker) != 1 or not re.fullmatch(r"[0-9a-f]{2}/[0-9a-f]{40}", marker.store_fname or ""):
+    raise SystemExit("The legacy copy has no unique file-backed attachment to check.")
+expected = store / marker.store_fname
+if (store.is_symlink() or expected.parent.is_symlink() or expected.is_symlink()
+    or not expected.is_file() or hashlib.sha256(expected.read_bytes()).hexdigest() != marker_digest):
+    raise SystemExit("The legacy database and its attachment file do not match.")
+users = rows("res.users")
+"""
+
+SCRUB_LEGACY_RECORDS: Final = """\
+for model in private_models:
+    if model in env:
+        rows(model).search([]).unlink()
+(attachments.search([]) - marker).unlink()
+for path in store.rglob("*"):
+    if path != expected and (path.is_symlink() or not path.is_dir()):
+        path.unlink()
+if clear_fields:
+    contacts.search([]).write(dict.fromkeys(clear_fields, False))
+for partner in contacts.search([]):
+    partner.name = f"Contact {partner.id}"
+for account in users.search([]):
+    account.login = f"fixture-{account.id}@example.invalid"
+"""
+
+CHECK_LEGACY_RECORDS: Final = """\
+if (any(rows(model).search_count([], limit=1) for model in private_models if model in env)
+    or attachments.search_count([], limit=2) != 1
+    or any(partner.name != f"Contact {partner.id}" or any(partner[field] for field in clear_fields)
+           for partner in contacts.search([]))
+    or any(account.login != f"fixture-{account.id}@example.invalid" for account in users.search([]))
+    or any(path.is_symlink() or (path != expected and not path.is_dir()) for path in store.rglob("*"))):
+    raise SystemExit("The legacy testing copy still contains private records or files.")
+"""
+
+
 class FirstStart(BaseModel, extra="forbid", frozen=True):
     attachment: Base64Bytes
 
@@ -582,6 +634,12 @@ ODOO
             f"rules = {self.testing.anonymize!r}\nretired_columns = {self.testing.retired_columns!r}\n"
             f"{ANONYMIZATION}{MODEL_CREDENTIALS}{SCRUB_URLS}{SCRUB_CREDENTIALS}{ANONYMIZE}ODOO\n",
         )
+
+    def legacy_records(self, *, check: bool = False) -> tuple[str, ...]:
+        marker = f"marker_name = {self.attachment!r}\nmarker_digest = {self.sha256!r}\n"
+        script = marker + LEGACY_RECORDS + (CHECK_LEGACY_RECORDS if check else SCRUB_LEGACY_RECORDS)
+        commit = "" if check else "env.cr.commit()\n"
+        return "sh", "-ec", f"exec {self.shell} <<'ODOO'\n{script}{commit}ODOO\n"
 
     def apply_testing(self, decisions: dict[str, object]) -> tuple[str, ...]:
         return self.shell_for_testing(decisions, APPLY_TEST_SETTINGS)
