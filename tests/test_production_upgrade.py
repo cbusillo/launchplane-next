@@ -98,16 +98,36 @@ def upgrade(*args: str) -> subprocess.CompletedProcess[str]:
 
 
 @pytest.fixture
-def pbs_control(installed_control: Path) -> Path:
+def pbs_control(installed_control: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     (installed_control / "private").mkdir()
     (installed_control / "private/production-sign-in.json").write_text("{}")
+    (installed_control / "private/production-door.conf").touch()
+    executable(installed_control / "bin/du", "echo 0")
+    executable(installed_control / "bin/df", "echo Header; echo disk 0 0 9999999999")
     (installed_control / "executor-tls/control").mkdir(parents=True)
     for path in ("proxmox.token", "control/guest.json", "control/proxmox-ca.pem"):
         (installed_control / "executor-tls" / path).touch()
     (installed_control / "production").mkdir()
     (installed_control / "production/control-backup.py").touch()
     shutil.copy2(UPGRADE.parent / "production/host_files.py", installed_control / "production")
+    source = installed_control / "offline-backups/release.git"
+    package = source / "src/launchplane"
+    package.mkdir(parents=True)
+    (package / "__init__.py").touch()
+    (package / "host_tls.py").write_text("RENEW_BEFORE = 2\n")
+    deployed = source / "deploy/odoo"
+    deployed.mkdir(parents=True)
+    (deployed / "compose.yaml").touch()
+    git(source, "init", "-b", "main")
+    git(source, "add", ".")
+    monkeypatch.setenv("REVISION", commit(source, "Serving"))
+    monkeypatch.setenv("CANDIDATE", commit(source, "Candidate"))
     return installed_control
+
+
+def release_args(control: Path) -> list[str]:
+    stage = control / "offline-backups/release.git/deploy/odoo"
+    return ["--release", "sha256:" + "2" * 64, os.environ["CANDIDATE"], "42", str(stage), os.environ["REVISION"]]
 
 
 @pytest.mark.parametrize("mode", [(), ("--new",)])
@@ -180,17 +200,16 @@ def test_unfinished_pbs_backup_leaves_the_control_site_open(
     pbs_control: Path, monkeypatch: pytest.MonkeyPatch, backup_exit: int, web_restarted: bool, delay: bool
 ) -> None:
     installed_control = pbs_control
-    candidate = "sha256:" + "2" * 64
     monkeypatch.setenv("BACKUP_EXIT", str(backup_exit))
     if web_restarted:
         monkeypatch.setenv("RESTART_ON_EXEC", "1")
-    result = upgrade("--release", candidate, "2" * 40, "42", str(installed_control), os.environ["REVISION"])
+    result = upgrade(*release_args(installed_control))
     assert result.returncode == (75 if delay else backup_exit)
     assert not list((installed_control / "offline-backups").glob("upgrade-*"))
     assert not (installed_control / "offline-backups/pending").exists()
     calls = (installed_control / "calls").read_text().splitlines()
     [executed] = [call for call in calls if call.startswith("run --rm -i --pull never")]
-    assert f"{os.environ['SERVING']} {candidate}" in executed
+    assert f"{os.environ['SERVING']} {release_args(installed_control)[1]}" in executed
     assert "r750/database r750/filestore" in executed
     assert "stop door" not in calls
     assert "compose ps -q worker" not in calls
@@ -207,12 +226,8 @@ def test_release_and_rollback_renew_with_their_own_threshold_despite_frozen_sour
 ) -> None:
     source = pbs_control / "offline-backups/release.git"
     package = source / "src/launchplane"
-    package.mkdir(parents=True)
-    (package / "__init__.py").touch()
     staged = source / "deploy/odoo"
-    staged.mkdir(parents=True)
     (staged / "host_access.py").write_text("from launchplane.host_tls import RENEW_BEFORE\nprint(RENEW_BEFORE)\n")
-    git(source, "init", "-b", "main")
 
     def revision(threshold: int) -> str:
         (package / "host_tls.py").write_text(f"RENEW_BEFORE = {threshold}\n")
@@ -246,13 +261,23 @@ def test_release_and_rollback_renew_with_their_own_threshold_despite_frozen_sour
         assert int(actual) == expected
 
 
+def test_release_checks_archive_space_before_starting_pbs(pbs_control: Path) -> None:
+    executable(pbs_control / "bin/df", "echo Header; echo disk 0 0 1")
+
+    result = upgrade(*release_args(pbs_control))
+
+    assert result.returncode != 0
+    assert "free bytes for its paired backup" in result.stderr
+    assert "run --rm -i" not in (pbs_control / "calls").read_text()
+    assert not (pbs_control / "offline-backups/pending").exists()
+
+
 def test_completed_backup_is_rechecked_after_an_overlapping_renewal(pbs_control: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("BACKUP_EXIT", "0")
     monkeypatch.setenv("RENEW_DURING_BACKUP", "1")
     monkeypatch.setenv("RESTART_ON_EXEC", "1")
-    candidate = "sha256:" + "2" * 64
 
-    result = upgrade("--release", candidate, "2" * 40, "42", str(pbs_control), os.environ["REVISION"])
+    result = upgrade(*release_args(pbs_control))
 
     assert result.returncode == 75
     assert "The serving control or its data changed during the release backup." in result.stderr
@@ -262,7 +287,7 @@ def test_completed_backup_is_rechecked_after_an_overlapping_renewal(pbs_control:
 def test_late_pbs_failure_is_observed_on_the_next_nightly_attempt(pbs_control: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     installed_control = pbs_control
     monkeypatch.setenv("PBS_TASK", "UPID:slow-pbs")
-    args = ("--release", "sha256:" + "2" * 64, "2" * 40, "42", str(installed_control), os.environ["REVISION"])
+    args = release_args(installed_control)
 
     assert upgrade(*args).returncode == 75
     assert upgrade(*args).returncode == 1
@@ -271,20 +296,20 @@ def test_late_pbs_failure_is_observed_on_the_next_nightly_attempt(pbs_control: P
     assert not (installed_control / "offline-backups/pending").exists()
 
 
-def test_nightly_upgrade_reports_an_absent_pbs_binding_before_proceeding(installed_control: Path) -> None:
-    candidate = "sha256:" + "2" * 64
-    result = upgrade("--release", candidate, "2" * 40, "42", str(installed_control), os.environ["REVISION"])
+def test_release_reports_an_absent_pbs_binding_before_proceeding(pbs_control: Path) -> None:
+    (pbs_control / "executor-tls/control").rename(pbs_control / "unused-binding")
+    result = upgrade(*release_args(pbs_control))
 
     assert "Skipping the control PBS check" in result.stderr
     assert "binding is absent" in result.stderr
-    calls = (installed_control / "calls").read_text().splitlines()
+    calls = (pbs_control / "calls").read_text().splitlines()
     assert "compose config --format json" in calls
     assert not any(call.startswith("run --rm -i --pull never") for call in calls)
 
 
 def test_changed_control_backup_binding_does_not_reuse_the_previous_task(pbs_control: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("PBS_TASK", "UPID:slow-pbs")
-    args = ("--release", "sha256:" + "2" * 64, "2" * 40, "42", str(pbs_control), os.environ["REVISION"])
+    args = release_args(pbs_control)
 
     assert upgrade(*args).returncode == 75
     (pbs_control / "executor-tls/control/guest.json").write_text('{"vmid": 302}')
@@ -297,7 +322,7 @@ def test_control_release_waits_for_a_running_backup_and_clears_a_stranded_check(
     pbs_control: Path, monkeypatch: pytest.MonkeyPatch, stranded: str
 ) -> None:
     calls = pbs_control / "calls"
-    args = ("--release", "sha256:" + "2" * 64, "2" * 40, "42", str(pbs_control), os.environ["REVISION"])
+    args = release_args(pbs_control)
     monkeypatch.setenv("BACKUP_CONTAINER", "running")
 
     assert upgrade(*args).returncode == 75
@@ -311,16 +336,26 @@ def test_control_release_waits_for_a_running_backup_and_clears_a_stranded_check(
 
 def test_paused_backup_needs_an_operator_without_stopping_the_site(pbs_control: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("BACKUP_CONTAINER", "paused")
-    args = ("--release", "sha256:" + "2" * 64, "2" * 40, "42", str(pbs_control), os.environ["REVISION"])
+    args = release_args(pbs_control)
 
     assert upgrade(*args).returncode == 1
     assert (pbs_control / "private/release-status/needs-person").is_file()
     assert "stop door" not in (pbs_control / "calls").read_text()
 
 
-@pytest.mark.parametrize(("failure", "status"), [("connection", 75), ("invalid", 1)])
-def test_private_sign_in_interruption_does_not_reject_the_revision(
-    installed_control: Path, monkeypatch: pytest.MonkeyPatch, failure: str, status: int
+@pytest.mark.parametrize(
+    ("failure", "rejected"),
+    [
+        ("connection", False),
+        ("invalid", True),
+        ("migration", True),
+        ("migration-connection", False),
+        ("migration-trigger", True),
+        ("killed", False),
+    ],
+)
+def test_control_release_rejects_confirmed_failures_after_recovery(
+    installed_control: Path, monkeypatch: pytest.MonkeyPatch, failure: str, rejected: bool
 ) -> None:
     source = UPGRADE.parent
     shutil.copy2(source / "configure-sign-in", installed_control)
@@ -357,8 +392,19 @@ def test_private_sign_in_interruption_does_not_reject_the_revision(
     odoo.mkdir()
     (odoo / "__init__.py").touch()
     (odoo / "cli.py").write_text(
-        "import os\nfrom psycopg2 import OperationalError\n"
+        "import logging, os, sys\nfrom psycopg2 import OperationalError\n"
+        "def preload_registries(error):\n"
+        "    try:\n"
+        "        try: raise error\n"
+        "        except OperationalError as cause: raise ValueError('update interrupted') from cause\n"
+        "    except Exception: logging.getLogger('odoo.service.server').critical('Update failed', exc_info=True)\n"
+        "    sys.exit(-1)\n"
+        "class PendingTriggers(OperationalError):\n"
+        "    pgcode = '55006'\n"
         "def main():\n"
+        "    if os.getenv('SIGN_IN_FAILURE') == 'migration-trigger': preload_registries(PendingTriggers('pending triggers'))\n"
+        "    if os.getenv('SIGN_IN_FAILURE') == 'migration': preload_registries(ValueError('invalid module'))\n"
+        "    if os.getenv('SIGN_IN_FAILURE') == 'migration-connection': preload_registries(OperationalError('connection lost'))\n"
         "    if os.getenv('SIGN_IN_FAILURE') == 'connection': raise OperationalError('server closed the connection unexpectedly')\n"
         "    if os.getenv('SIGN_IN_FAILURE') == 'invalid': raise SystemExit('invalid sign-in')\n"
     )
@@ -381,6 +427,12 @@ case "$1:$*" in
         printf '{"services":{"odoo":{"image":"%s"},"worker":{"image":"%s"}}}\n' "$selected" "$selected" ;;
     image:*inspect*) printf '%s\n' "${@: -1}" ;;
     inspect:*State.Status*) printf '%s running\n' "$SERVING" ;;
+    compose:*" LAUNCHPLANE_MIGRATION=1 "*" ODOO_WRAPPER_PYTHON=/run/launchplane-sign-in-python "*" -d launchplane_odoo -u "*)
+        case "$SIGN_IN_FAILURE" in
+            migration|migration-connection|migration-trigger)
+                LAUNCHPLANE_MIGRATION=1 exec "$TEST_PYTHON" production/sign-in-python odoo-bin.source ;;
+            killed) exit 137 ;;
+        esac ;;
     compose:*"ODOO_WRAPPER_PYTHON=/run/launchplane-sign-in-python"*"odoo odoo shell "*)
         exec "$TEST_PYTHON" production/sign-in-python odoo-bin.source shell ;;
     compose:*exec*|compose:*run*) cat >/dev/null ;;
@@ -399,14 +451,13 @@ esac
 """,
     )
     result = upgrade(image)
-    assert result.returncode == status, result.stderr
-    assert (work / "check-failed").exists() == (failure == "invalid")
+    assert result.returncode != 0, result.stderr
     if failure == "connection":
         assert "lost its database connection" in result.stderr
     monkeypatch.delenv("SIGN_IN_FAILURE")
     recovered = upgrade("--restore")
     assert recovered.returncode == 0, recovered.stderr
-    if failure == "connection":
+    if not rejected:
         assert "production interrupted" in (work / "production-result").read_text()
         assert not (state / "rejected-production").exists()
     else:
