@@ -13,7 +13,7 @@ from odoo.tools import email_normalize, single_email_re  # pyright: ignore[repor
 
 from .contact_references import remove_unused_contact
 from .controllers import IncomingHTTP, current
-from .people import Configuration, production_id
+from .people import Configuration, is_seat, production_id
 
 HOME = "/odoo/launchplane-home"
 
@@ -62,6 +62,11 @@ class Users(models.Model):
     _inherit = "res.users"
 
     launchplane_fallback_partner_id = fields.Many2one("res.partner", copy=False, groups=fields.NO_ACCESS)
+
+    def _check_credentials(self, credential: dict[str, Any], env: Any) -> dict[str, Any]:  # noqa: ANN401
+        if is_seat(self.env(user=self, su=False)):
+            raise AccessDenied()
+        return super()._check_credentials(credential, env)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
 
     @api.model
     def auth_oauth(self, provider: int, params: dict[str, str]) -> tuple[str, str, str]:
@@ -165,6 +170,8 @@ class Users(models.Model):
         return contact
 
     def _sync_authentik_groups(self, oauth_user: models.BaseModel, validation: dict[str, Any], provider_id: int) -> bool:
+        if is_seat(oauth_user.env(user=oauth_user, su=False)):
+            raise AccessDenied()
         previous_contact = oauth_user["partner_id"]
         if self._is_client_signup(provider_id, validation):
             new_role = self.env.ref("launchplane.group_client") not in oauth_user["all_group_ids"]

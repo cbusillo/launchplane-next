@@ -51,7 +51,7 @@ want = json.loads({want!r})
 installed = set(env["ir.module.module"].search([("state", "=", "installed")]).mapped("name"))
 if missing := sorted(set(want["modules"]) - installed):
     raise SystemExit(f"The database {{env.cr.dbname}} does not have these modules installed: {{', '.join(missing)}}.")
-read = [hashlib.sha256(each.raw).hexdigest() for each in env["ir.attachment"].search([("name", "=", want["attachment"])])]
+read = [hashlib.sha256(bytes(each.raw)).hexdigest() for each in env["ir.attachment"].search([("name", "=", want["attachment"])])]
 if read != [want["sha256"]]:
     raise SystemExit(f"The attachment {{want['attachment']}} of the database {{env.cr.dbname}} must be there once with the "
                      f"SHA-256 {{want['sha256']}}. Read through Odoo from its file, it has: {{', '.join(read) or 'none'}}.")
@@ -341,26 +341,38 @@ if findings:
 """
 
 ANONYMIZATION: Final = """\
-def anonymization(rules):
+def anonymization(rules, keep_names=()):
     for model, fields in rules.items():
         if model not in env:
             raise SystemExit("An anonymization rule names a model that is not installed.")
-        records = env[model].sudo().with_context(active_test=False)
+        records = env[model].sudo().with_context(active_test=False, tracking_disable=True)
         for name, replacement in fields.items():
             field = records._fields.get(name)
             if field is None or not field.store or field.compute or field.type not in ("char", "text", "html"):
                 raise SystemExit("An anonymization rule needs a stored text field.")
-            yield records.search([]), name, replacement
-"""
+            domain = [("id", "not in", keep_names)] if (model, name) == ("res.partner", "name") else []
+            yield records.search(domain), name, replacement
+def anonymize(rules, keep_names=()):
+    for records, name, pattern in anonymization(rules, keep_names):
+        if "{id}" not in pattern:
+            records.write({name: pattern or False})
+        else:
+            for row in records:
+                row.write({name: pattern.replace("{id}", str(row.id))})
 
-ANONYMIZE: Final = """\
-for records, name, pattern in anonymization(rules):
-    if "{id}" not in pattern:
-        records.write({name: pattern or False})
-    else:
-        for row in records:
-            row.write({name: pattern.replace("{id}", str(row.id))})
-env.cr.commit()
+def public_websites():
+    return env["website"].sudo().search([]).filtered(lambda site: site.user_id._is_public()) if "website.page" in env else ()
+
+def website_company_contacts(sites):
+    if not sites:
+        return env["res.partner"].browse()
+    contacts = {number for field in sites._fields.values()
+                if field.store and field.type == "many2one" and field.comodel_name == "res.partner"
+                for number in sites[field.name].ids}
+    return sites.company_id.filtered(lambda c: c.name == c.partner_id.name).partner_id.with_context(active_test=False).filtered(
+        lambda partner: partner.id not in contacts and not (partner.user_ids or getattr(partner, "employee_ids", ()))
+        and partner.type != "private" and (partner.is_company or not partner.parent_id)
+    )
 """
 
 SCRUB_URLS: Final = r"""
@@ -505,6 +517,249 @@ if not matches:
 """
 
 
+LEGACY_RECORDS: Final = """\
+import hashlib
+import json
+import re
+from pathlib import Path
+
+from odoo.exceptions import AccessError, MissingError
+from odoo.tools import SQL, file_path
+from odoo.tools.mimetypes import guess_file_mimetype, guess_mimetype
+
+def rows(model):
+    return env[model].sudo().with_context(active_test=False, tracking_disable=True)
+
+private_models = ("crm.lead", "auth.passkey.key")
+mail_models = ("mail.mail", "mail.message")
+clear_fields = set(rows("res.partner")._fields) & {
+    "email", "phone", "mobile", "street", "street2", "city", "zip", "vat", "ref", "website", "function", "comment",
+}
+banks = rows("res.partner.bank")
+bank_details = dict.fromkeys(
+    ("bank_name", "street", "street2", "city", "zip", "state_id", "country_id", "bank_bic", "allow_out_payment"), False
+) | {"holder_name": "Fixture holder"}
+defaults = {
+    "res.partner": dict.fromkeys(clear_fields, "") | {"name": "Contact {id}"},
+    "res.users": {"login": "fixture-{id}@example.invalid"},
+    "res.partner.bank": {"account_number": "fixture-{id}"},
+}
+rules = declared | {model: baseline | declared.get(model, {}) for model, baseline in defaults.items()}
+attachments = rows("ir.attachment").with_context(skip_res_field_check=True)
+store = Path(attachments._filestore())
+def paired_file(name):
+    if re.fullmatch(r"[0-9a-f]{2}/[0-9a-f]{40}", name or ""):
+        path = store / name
+        if not (path.parent.is_symlink() or path.is_symlink()) and path.is_file():
+            return path
+
+marker = attachments.search([("name", "=", marker_name)])
+expected = paired_file(marker.store_fname) if len(marker) == 1 and not store.is_symlink() else None
+if not expected or hashlib.sha256(expected.read_bytes()).hexdigest() != marker_digest:
+    raise SystemExit("The legacy database and its attachment file do not match.")
+"""
+
+PUBLIC_PICTURES: Final = """\
+def public_binary(site, attachment):
+    model, number, field = attachment.res_model, attachment.res_id, attachment.res_field
+    if model in ("website", "res.company") and field:
+        return (number == site.id and field in ("logo", "favicon", "social_default_image") if model == "website"
+                else number == site.company_id.id and field == "logo_web")
+    if model in ("website.page", "ir.ui.view") and not field:
+        page_field = "id" if model == "website.page" else "view_id"
+        return attachment.public and bool(rows("website.page").with_context(website_id=site.id).search_count([
+            (page_field, "=", number), ("website_published", "=", True), ("visibility", "in", [False, "public"]),
+            ("group_ids", "=", False),
+        ], limit=1))
+    if model not in env or not (owner := env[model].with_context(website_id=site.id).browse(number).exists()):
+        return False
+    published = owner.product_tmpl_id if model == "product.image" else owner
+    if (not published or "website_published" in published._fields and not published.sudo().website_published
+        or "website_id" in published._fields and published.website_id and published.website_id != site):
+        return False
+    if not field:
+        return owner.with_user(site.user_id).has_access("read") and attachment.with_user(site.user_id)._can_return_content("raw")
+    image_field = owner._fields.get(field)
+    if not image_field or image_field.type != "binary" or not owner.with_user(site.user_id).has_field_access(image_field, "read"):
+        return False
+    try:
+        return bool(owner.env["ir.binary"].with_user(site.user_id)._find_record(res_model=model, res_id=number, field=field))
+    except (AccessError, MissingError):
+        return False
+
+private_owner = re.compile(r"^(mail|res[.]partner|res[.]users|crm|documents?|sign)([.]|$)").match
+
+def product_pictures(sites):
+    allowed = set()
+    for model, rule in photo_rules.items():
+        photos = rows(model).with_context(active_test=True)
+        field, relation = photos._fields[rule["field"]], photos._fields[rule["parent"]]
+        if field.type != "binary" or not field.attachment or relation.type != "many2one":
+            raise SystemExit("A public photo rule needs a stored picture and a listing relation.")
+        parent = rows(relation.comodel_name).with_context(active_test=True)
+        if private_owner(parent._name) or not parent._display_enabled():
+            continue
+        for site in sites:
+            visible = parent.search(parent._visitor_domain(site))
+            selected = photos.search([(rule["parent"], "in", visible.ids), ("active", "=", True), ("mimetype", "!=", False)])
+            allowed.update((model, photo.id, rule["field"]) for photo in selected)
+    return allowed
+
+def static_picture(attachment):
+    url = attachment.url or ""
+    if (attachment.store_fname or attachment.db_datas or ".." in url
+        or not re.fullmatch(r"/[A-Za-z0-9_]+/static/[A-Za-z0-9_./-]+", url)):
+        return False
+    try:
+        return guess_file_mimetype(file_path(url[1:])).startswith("image/")
+    except OSError:
+        return False
+
+def picture_digest(picture):
+    if picture.store_fname:
+        if not (path := paired_file(picture.store_fname)) or not guess_file_mimetype(path).startswith("image/"):
+            return None
+        with path.open("rb") as stream:
+            return hashlib.file_digest(stream, "sha256").hexdigest()
+    data = bytes(picture.raw) if picture.raw else b""
+    return hashlib.sha256(data).hexdigest() if guess_mimetype(data).startswith("image/") else None
+
+def public_pictures():
+    public = env.ref("base.public_user")
+    custom = product_pictures(sites)
+    message_field = rows("mail.message")._fields["attachment_ids"]
+    env.cr.execute(SQL("SELECT DISTINCT %s FROM %s", SQL.identifier(message_field.column2), SQL.identifier(message_field.relation)))
+    private_files = {number for (number,) in env.cr.fetchall()}
+    for model in ("documents.document", "sign.template", "sign.request"):
+        if model in env and "attachment_id" in env[model]._fields:
+            private_files.update(rows(model).attachment_id.ids)
+    env.cr.execute("SELECT res_model, res_id, res_field FROM ir_attachment WHERE res_field <> '' GROUP BY 1,2,3 HAVING count(*) > 1")
+    ambiguous = set(env.cr.fetchall())
+    observed = {}
+    for attachment in attachments.search(["|", ("type", "=", "url"), ("mimetype", "=like", "image/%")]):
+        model = attachment.res_model or ""
+        key = model, attachment.res_id, attachment.res_field
+        if attachment.id in private_files or private_owner(model) or key in ambiguous:
+            continue
+        direct = not attachment.res_id and model in ("", "ir.ui.view", "website")
+        if key not in custom and not (
+            direct and attachment.with_user(public)._can_return_content("raw") or any(
+                (not attachment.website_id or attachment.website_id == site) and public_binary(site, attachment)
+                for site in sites
+            )
+        ):
+            continue
+        if attachment.type == "url" and static_picture(attachment):
+            observed[str(attachment.id)] = None
+        elif attachment.type == "binary" and (digest := picture_digest(attachment)):
+            observed[str(attachment.id)] = digest
+    return observed
+
+sites = public_websites()
+if sites and not image_detail:
+    raise SystemExit("Set a testing image detail path before importing a website.")
+manifest = store.parent / ".launchplane-public-pictures"
+observed = public_pictures()
+names = {str(partner.id): hashlib.sha256(partner.name.encode()).hexdigest() for partner in website_company_contacts(sites)}
+if initial_picture_scrub:
+    manifest.write_text(json.dumps({"pictures": observed, "names": names}))
+else:
+    original = json.loads(manifest.read_text())
+    observed = {key: value for key, value in observed.items() if value is None or original["pictures"].get(key) == value}
+    names = {number: digest for number, digest in names.items() if number in original["names"]}
+    if any(digest != original["names"][number] for number, digest in names.items()):
+        raise SystemExit("A preserved website company name changed during the import.")
+keep_names = [int(number) for number in names]
+retained = attachments.browse([int(number) for number in observed]) | marker
+kept_files = {store / filename for filename in retained.mapped("store_fname") if filename}
+"""
+
+
+SCRUB_LEGACY_RECORDS: Final = """\
+banks.search([]).write(bank_details)
+anonymize(rules, keep_names)
+for model in private_models:
+    if model in env:
+        rows(model).search([]).unlink()
+env.cr.flush()
+for model in mail_models:
+    rows(model).search([]).unlink()
+(attachments.search([]) - retained).unlink()
+for path in store.rglob("*"):
+    if path not in kept_files and (path.is_symlink() or not path.is_dir()):
+        path.unlink()
+"""
+
+CHECK_LEGACY_RECORDS: Final = """\
+if any(rows(model).search_count([], limit=1) for model in private_models + mail_models if model in env):
+    raise SystemExit("The legacy testing copy still contains private records.")
+for records, name, pattern in anonymization(rules, keep_names):
+    if any((row[name] or "") != pattern.replace("{id}", str(row.id)) for row in records):
+        raise SystemExit("The legacy testing copy still contains contact or account details.")
+if any((account[field] or False) != value for account in banks.search([]) for field, value in bank_details.items()):
+    raise SystemExit("The legacy testing copy still contains bank details or allows outgoing payments.")
+if attachments.search([]) - retained or any(
+    path.is_symlink() or (path not in kept_files and not path.is_dir()) for path in store.rglob("*")
+):
+    raise SystemExit("The legacy testing copy still contains private attachment rows or files.")
+manifest.unlink()
+"""
+
+
+CHECK_WEBSITE_IMAGES: Final = r"""import re
+import sys
+from urllib.parse import urljoin, urlsplit
+
+import requests
+from lxml import html
+sys.excepthook = lambda *_: print("The signed-out picture check could not finish.", file=sys.stderr)
+port, host, detail = sys.argv[1:]
+origin = f"http://127.0.0.1:{port}"
+session = requests.Session()
+session.trust_env = False
+def local(path, page):
+    parsed = urlsplit(urljoin("https://" + host + page, path))
+    if not path.startswith("#") and parsed.scheme in ("http", "https") and parsed.netloc == host:
+        return parsed._replace(scheme="", netloc="", fragment="").geturl()
+
+def get(path, *, stream=False):
+    for _ in range(5):
+        response = session.get(origin + path, headers={"Host": host}, timeout=8, allow_redirects=False, stream=stream)
+        if response.status_code == 200:
+            return response
+        response.close()
+        if not response.is_redirect or not (path := local(response.headers["Location"], path)):
+            break
+    raise SystemExit("A testing page or requested local picture did not answer.")
+
+def check(page, document):
+    if document.xpath("//img[@src='' and not(@data-src or @srcset or @data-srcset)]"):
+        raise SystemExit("A testing page rendered an empty picture.")
+    images = document.xpath("//img/@src | //img/@data-src | //*[@data-bg-src]/@data-bg-src")
+    for srcset in document.xpath("//img/@srcset | //source/@srcset | //img/@data-srcset"):
+        if not srcset.lstrip().startswith("data:"):
+            images.extend(part.split()[0] for part in srcset.split(",") if part.strip())
+    images.extend(link for _, attribute, link, _ in document.iterlinks() if attribute == "style")
+    for path in {path for src in images if src and (path := local(src, page))}:
+        with get(path, stream=True) as response:
+            filename = response.headers.get("Content-Disposition", urlsplit(response.url).path).lower()
+            if (not response.headers.get("Content-Type", "").startswith("image/")
+                or re.search(r"[/'=\x22]placeholder[.]png(?:[\x22']|$)", filename)
+                or not next(response.iter_content(512), b"")):
+                raise SystemExit("A testing page requested a missing local picture.")
+
+home = html.fromstring(get("/").content)
+if detail.endswith("/"):
+    index = html.fromstring(get(detail.rstrip("/")).content)
+    detail = next((path for href in index.xpath("//a/@href") if (path := local(href, detail[:-1]))
+                   and path.startswith(detail) and len(urlsplit(path).path) > len(detail)), "")
+if not detail:
+    raise SystemExit("The testing index page has no matching detail link.")
+check("/", home)
+check(detail, html.fromstring(get(detail).content))
+"""
+
+
 class DestinationCheck(BaseModel, extra="forbid", frozen=True):
     model: ModelName
     method: str = Field(pattern=r"^action_(?:verify|check|test)_[a-z][a-z0-9_]*$")
@@ -585,6 +840,9 @@ ODOO
         script = (CURRENT_SCHEMA if schema else "") + CHECK.format(want=json.dumps(expected))
         return "sh", "-c", f"exec {self.shell} <<'CHECK'\n{script}CHECK\n"
 
+    def without_anonymization(self) -> Self:
+        return self.model_copy(update={"testing": self.testing.model_copy(update={"anonymize": {}})})
+
     @property
     def scrub(self) -> tuple[str, ...]:
         neutralize = shlex.join((SERVER, "neutralize", f"--addons-path={self.addon_paths}", "-d", DATABASE_NAME))
@@ -593,8 +851,23 @@ ODOO
             "-ec",
             f"{neutralize}\nexec {self.shell} <<'ODOO'\n{CHECK_REGISTRY}pattern = {CREDENTIAL!r}\n"
             f"rules = {self.testing.anonymize!r}\nretired_columns = {self.testing.retired_columns!r}\n"
-            f"{ANONYMIZATION}{MODEL_CREDENTIALS}{SCRUB_URLS}{SCRUB_CREDENTIALS}{ANONYMIZE}ODOO\n",
+            f"{ANONYMIZATION}{MODEL_CREDENTIALS}{SCRUB_URLS}{SCRUB_CREDENTIALS}anonymize(rules)\nenv.cr.commit()\nODOO\n",
         )
+
+    def legacy_records(self, *, check: bool = False, check_pair: bool = False) -> tuple[str, ...]:
+        marker = f"marker_name = {self.attachment!r}\nmarker_digest = {self.sha256!r}\n"
+        rules = f"declared = {self.testing.anonymize!r}\n"
+        photos = {model: rule.model_dump() for model, rule in self.testing.public_photos.items()}
+        assets = f"photo_rules = {photos!r}\nimage_detail = {self.testing.image_detail!r}\ninitial_picture_scrub = {check_pair!r}\n"
+        script = marker + rules + ANONYMIZATION + LEGACY_RECORDS
+        if check_pair:
+            script += """\
+if any(not paired_file(item.store_fname) for item in attachments.search([("store_fname", "!=", False)])):
+    raise SystemExit("A captured attachment is missing from the paired filestore.")
+"""
+        script += assets + PUBLIC_PICTURES + (CHECK_LEGACY_RECORDS if check else SCRUB_LEGACY_RECORDS)
+        commit = "" if check else "env.cr.commit()\n"
+        return "sh", "-ec", f"exec {self.shell} <<'ODOO'\n{script}{commit}ODOO\n"
 
     def apply_testing(self, decisions: dict[str, object]) -> tuple[str, ...]:
         return self.shell_for_testing(decisions, APPLY_TEST_SETTINGS)

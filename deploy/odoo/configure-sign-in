@@ -79,14 +79,16 @@ if watch:
             "name": "example-watch-shop", "label": "Example Watch Shop",
             "client_id": partner.id, "responsible_id": env.ref("base.user_root").id,
         })
-        question = env["launchplane.question"].create({
-            "subject": "What should the example shop show on its home page?",
-            "recommendation": "Show the sample inventory first.",
+        env["launchplane.question"].create({
+            "subject": "Show the sample inventory on the example shop's home page?",
+            "why": "Visitors see an empty home page today.",
+            "choices": [
+                {"label": "Show it", "outcome": "The sample inventory shows first.", "recommended": True,
+                 "reason": "Visitors see what the shop sells."},
+                {"label": "Not yet", "outcome": "The home page stays empty."},
+            ],
+            "senior": "Show it, and replace the samples before the shop goes live.",
             "product_id": product.id,
-        })
-        env["launchplane.decision"].create({
-            "question_id": question.id,
-            "reading": "Show the sample inventory first.",
         })
 elif production:
     products = env["launchplane.product"]

@@ -38,6 +38,7 @@ viewer = env["res.users"].create({
     ])],
 })
 env["res.users.settings"]._find_or_create_for_user(viewer).dark_mode_device_dependent = True
+products = []
 for slug, label, outcome in (
     ("example-shop", "Example Shop", Outcome.HEALTHY),
     ("example-repairs", "Example Repairs", Outcome.DOWN),
@@ -54,6 +55,82 @@ for slug, label, outcome in (
         "product_id": product.id, "address": address, "health_path": "/", "outcome": outcome,
         "observed": checked, "checked": checked, "latest": True,
     })
+    products.append(product)
+seat = env["res.users"].create({
+    "name": "Example seat", "login": "example-seat",
+    "launchplane_seat_product_ids": [Command.set([product.id for product in products])],
+    "group_ids": [Command.set([env.ref("launchplane.group_agent").id])],
+})
+asks = env["launchplane.question"].with_user(seat)
+questions = asks.create([
+    {
+        "product_id": products[1].id, "subject": "Let the parts desk see which repairs are waiting?",
+        "why": "The job that copies repair tickets into the shop system is switched off, because it signs in "
+        "with a person's account. The desk checks the old system by hand.",
+        "choices": [
+            {"label": "Change the setting", "outcome": "It takes effect at the next release.", "recommended": True,
+             "reason": "The read-only account already exists."},
+            {"label": "Fix the old tool", "outcome": "Cleaner, but it is new work on a tool being retired."},
+            {"label": "Wait for the new tool", "outcome": "No risk, but the desk keeps checking by hand."},
+        ],
+        "senior": "Make the one change. The catch is that it goes around the normal path, so write it down "
+        "and read it back afterwards.",
+        "you_do": "Answer, then accept the next release.",
+        "checked": "The read-only account signs in on testing: https://example-repairs.example.invalid",
+    },
+    {
+        "product_id": products[0].id, "subject": "Send the new price list to the suppliers?",
+        "why": "Three suppliers still quote last year's prices.",
+        "choices": [
+            {"label": "Send Monday", "outcome": "Suppliers get it Monday morning; you see the draft first.",
+             "recommended": True, "reason": "Orders placed this week use the new prices."},
+            {"label": "Hold it", "outcome": "Orders keep arriving at the old prices."},
+        ],
+        "senior": "Send it, but check the paper supplier's contract first; it may fix their prices for the year.",
+    },
+    {
+        "product_id": products[2].id, "subject": "Move the catalog's images to cheaper storage?",
+        "why": "Image storage is most of the catalog's hosting bill.",
+        "choices": [
+            {"label": "Move them", "outcome": "Done over a weekend; visitors see no change.", "recommended": True,
+             "reason": "It halves the bill."},
+            {"label": "Leave them", "outcome": "The bill stays the same."},
+        ],
+        "senior": "Move them, but keep the old copies for a month in case a link was missed.",
+    },
+    {
+        "step": "41", "subject": "Rename the testing bucket?", "why": "Two names confuse the testers.",
+        "choices": [
+            {"label": "Rename it", "outcome": "One name from Friday.", "recommended": True, "reason": "Testers use it."},
+            {"label": "Keep both", "outcome": "Both names stay."},
+        ],
+        "senior": "Rename it, and keep the old name as an alias for a week.",
+    },
+])
+
+
+def say(question, author, text):
+    return env["mail.message"].create({
+        "model": question._name, "res_id": question.id, "body": text, "message_type": "comment",
+        "subtype_id": env.ref("mail.mt_comment").id, "author_id": author.partner_id.id,
+    })
+
+
+def director_says(question, text):
+    words = say(question, viewer, text)
+    return env["launchplane.turn"].create({
+        "harness": "launchplane", "question_id": question.id, "session": str(question.id), "entry": str(words.id),
+        "text": text, "text_sha256": "0" * 64, "said_at": datetime.now().astimezone().isoformat(), "author_id": viewer.id,
+    })
+
+
+turn = director_says(questions[1], "is the draft ready? if so send it monday, but leave out the paper supplier")
+say(questions[1], seat, "Yes, the draft is ready. I'll leave the paper supplier out.")
+env["launchplane.decision"].with_user(seat).create({
+    "question_id": questions[1].id, "reading": "Send it Monday, without the paper supplier.", "turn_id": turn.id,
+})
+director_says(questions[2], "How long would the move take?")
+env["launchplane.decision"].with_user(viewer)._decide(questions[3].with_user(viewer), "Rename it")
 env.cr.commit()
 """
 
@@ -206,23 +283,51 @@ def capture_fixture(origin: str, view: str, ready: str, output: Path, password: 
                     )
                     if not reply.ok or not reply.json().get("result", {}).get("uid"):
                         raise RuntimeError("The screenshot fixture could not sign in to Odoo.")
-                    capture_view(context.new_page(), origin, view, ready, output / f"{view}-{variant}.png", dark=variant == "dark")
+                    target = seat_view(context, origin) if view == "seat" else view
+                    capture_view(
+                        context.new_page(),
+                        origin,
+                        target,
+                        ready,
+                        output / f"{view.replace('/', '-')}-{variant}.png",
+                        dark=variant == "dark",
+                    )
                 finally:
                     context.close()
         finally:
             browser.close()
 
 
+def seat_view(context: BrowserContext, origin: str) -> str:
+    response = context.request.post(
+        f"{origin}/web/dataset/call_kw/res.users/search_read",
+        data={
+            "jsonrpc": "2.0",
+            "method": "call",
+            "params": {
+                "model": "res.users",
+                "method": "search_read",
+                "args": [[["login", "=", "example-seat"]], ["id"]],
+                "kwargs": {},
+            },
+        },
+    )
+    [seat] = response.json()["result"]
+    return f"users/{seat['id']}"
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Capture a Launchplane view from a disposable Odoo fixture.")
-    parser.add_argument("view", help="Home or the Launchplane view name from its /odoo/ URL")
+    parser.add_argument("view", help="Home, Seat, or the Launchplane view name from its /odoo/ URL")
     parser.add_argument("--output", required=True, type=Path, help="Directory for the screenshots")
     parser.add_argument("--ready", help="CSS selector that signals a view has rendered")
     args = parser.parse_args()
-    view = HOME if args.view.casefold() == "home" else args.view
-    if not re.fullmatch(r"launchplane-[a-z0-9-]+", view):
-        parser.error("Use Home or a launchplane-* view name from its /odoo/ URL.")
-    ready = args.ready or (".lp_home_product" if view == HOME else ".o_action")
+    requested: str = args.view
+    view = {"home": HOME, "seat": "seat"}.get(requested.casefold(), requested)
+    if view != "seat" and not re.fullmatch(r"launchplane-[a-z0-9-]+(/[0-9]+)?", view):
+        parser.error("Use Home, Seat, or a launchplane-* view name from its /odoo/ URL.")
+    defaults = {HOME: ".lp_home_product", "seat": '[name="launchplane_seat_product_ids"]'}
+    ready = args.ready or defaults.get(view, ".o_action")
     args.output.mkdir(parents=True, exist_ok=True)
     password = secrets.token_hex()
     with tempfile.TemporaryDirectory(prefix="fixture-", dir=args.output) as scratch, fixture(Path(scratch), password) as origin:

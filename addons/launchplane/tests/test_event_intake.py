@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import json
+import os
 import secrets
 from contextlib import nullcontext
 from datetime import timedelta
@@ -63,7 +64,7 @@ class TestSourceEvents(HttpCase):
             patch.object(lane_worker.signal, "signal"),
             patch.object(executor, "running_executor", side_effect=nullcontext),
             patch.object(hosts, "discover_hosts", return_value=[]),
-            patch.object(home, "run_public_checks"),
+            patch.object(home, "run_public_checks") as public_checks,
             patch.object(event_intake, "WAKE_INTERVAL", 0),
             patch.object(event_intake, "pending_wakes", side_effect=pending_wakes),
             patch.object(event_intake, "reconcile", side_effect=reconcile),
@@ -82,6 +83,32 @@ class TestSourceEvents(HttpCase):
                 watchdog.join()
         self.assertTrue(housekeeping_started.is_set(), "The lane worker did not start housekeeping.")
         self.assertTrue(next_seen.is_set(), "Housekeeping blocked the next source event.")
+        public_checks.assert_called_once()
+
+    def test_private_worker_does_not_start_public_checks_or_serve_production_settings(self) -> None:
+        from .. import executor, home, production_secrets
+        from ..cli import lane_worker
+
+        cancelled = Event()
+        cancelled.set()
+
+        def wait_for_shutdown(_registry: object, stopped: Event) -> None:
+            stopped.wait()
+
+        with (
+            patch.dict(os.environ, {"LAUNCHPLANE_PRIVATE_WORKER_CHECK": "1"}),
+            patch.object(lane_worker, "Registry", return_value=self.env.registry),
+            patch.object(executor, "running_executor", side_effect=nullcontext) as running,
+            patch.object(event_intake, "run_wakes", side_effect=wait_for_shutdown),
+            patch.object(event_intake, "run_housekeeping", side_effect=wait_for_shutdown),
+            patch.object(home, "run_public_checks") as public_checks,
+            patch.object(production_secrets, "serve_private_settings") as private_settings,
+        ):
+            lane_worker.LaneWorker.serve(self.env.registry.db_name, cancelled)
+
+        running.assert_called_once()
+        public_checks.assert_not_called()
+        private_settings.assert_not_called()
 
     def test_receiver_strips_key_file_whitespace_keeps_one_wake_and_rejects_unrelated_workflows(self) -> None:
         admin = self.env.ref("base.user_admin")

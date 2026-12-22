@@ -1,11 +1,17 @@
+import json
+import os
 import shutil
 import subprocess
 import sys
+from argparse import Namespace
 from pathlib import Path
 
 import pytest
 
-from tests.nightly_results import nightly_receipt, shard_report_args, shard_results
+from tests import hosted_bed_plan, nightly_beds
+from tests.backup_fixture import MANAGED_BED
+from tests.nightly_results import case_start_file, nightly_receipt, shard_report_args, shard_results
+from tests.release_evidence import DNS_MODULE
 
 
 def run_shard(directory: Path, shard: Path, nodes: list[str]) -> subprocess.CompletedProcess[str]:
@@ -59,6 +65,88 @@ def test_nightly_reports_each_case_and_refuses_omissions_overlap_and_unnamed_ski
         nightly_receipt(tmp_path, collection, revision, run, modules, 3)
 
 
+def test_split_receipt_covers_untimed_studio_cases_and_cannot_count_a_github_case_twice(tmp_path: Path) -> None:
+    module = "test_example.py"
+    (tmp_path / module).write_text("def test_new_case(): assert True\ndef test_hosted(): assert True\n")
+    new, hosted = f"{module}::test_new_case", f"{module}::test_hosted"
+    shard = tmp_path / "bed-1.args"
+    assert run_shard(tmp_path, shard, [new]).returncode == 0
+    required: dict[str, list[str]] = {new: [], hosted: []}
+    revision, run = "a" * 40, "nightly-run-abcdefgh"
+    github: dict[str, str | None] = {hosted: None}
+    receipt = nightly_receipt(tmp_path, required, revision, run, [module], 1, github=github)
+    assert receipt["passed"] == sorted(required)
+    assert run_shard(tmp_path, shard, [new, hosted]).returncode == 0
+    with pytest.raises(ValueError, match="test_hosted"):
+        nightly_receipt(tmp_path, required, revision, run, [module], 1, github=github)
+
+
+@pytest.mark.parametrize("github_ready", [False, True])
+def test_qualification_requires_exact_github_results_and_only_runs_remaining_groups(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], github_ready: bool
+) -> None:
+    module = "test_example.py"
+    (tmp_path / module).write_text("def test_untimed(): assert True\n")
+    studio, hosted, dns = f"{module}::test_untimed", f"{module}::test_hosted", f"{DNS_MODULE}::test_dns"
+    required: dict[str, list[str]] = {studio: [], hosted: [], dns: []}
+    output = tmp_path / "reports"
+    revision, run = "a" * 40, "nightly-run-abcdefgh"
+    verified = tmp_path / "github.json"
+    verified.write_text(json.dumps({"revision": revision if github_ready else "b" * 40, "results": {hosted: None, dns: None}}))
+    manifest = tmp_path / "assignment.json"
+    manifest.write_text(json.dumps({"ordinary": [hosted]}))
+    monkeypatch.setattr(hosted_bed_plan, "GROUPS", manifest)
+    arguments = Namespace(
+        qualify=(revision, run),
+        github_results=verified,
+        durations=None,
+        host="test-host",
+        identity=tmp_path / "identity",
+        output=output,
+    )
+    groups = [nightly_beds.Group(module, [studio, hosted]), nightly_beds.Group(DNS_MODULE, [dns])]
+
+    def run_remaining(_host: str, _identity: Path, destination: Path, planned: list[nightly_beds.Group], *, full: bool) -> bool:
+        assert full
+        destination.mkdir()
+        assert [node for group in planned for node in group.cases] == [studio]
+        assert run_shard(tmp_path, destination / "bed-1.args", [studio]).returncode == 0
+        return True
+
+    def modules(_root: Path, _revision: str) -> list[str]:
+        return [module, DNS_MODULE]
+
+    monkeypatch.setattr(nightly_beds, "run_groups", run_remaining)
+    monkeypatch.setattr(nightly_beds, "BACKUP_MODULE", module)
+    monkeypatch.setattr(nightly_beds, "bed_modules", modules)
+    if github_ready:
+        assert nightly_beds.qualify(arguments, groups, required)
+        assert json.loads(capsys.readouterr().out)["passed"] == sorted(required)
+    else:
+        with pytest.raises(ValueError, match=revision):
+            nightly_beds.qualify(arguments, groups, required)
+        assert not output.exists()
+
+
+def test_a_crash_during_the_first_fixture_already_counts_as_started(tmp_path: Path) -> None:
+    case = tmp_path / "test_early_crash.py"
+    case.write_text(
+        "import os\nimport pytest\n"
+        "@pytest.fixture\ndef killed(): os._exit(23)\n"
+        "def test_crash(killed): raise AssertionError('the fixture should exit first')\n"
+    )
+    report = tmp_path / "group.jsonl"
+    command = [sys.executable, "-m", "pytest", "-p", "tests.conftest", f"--report-log={report}", str(case)]
+    root = Path(__file__).resolve().parents[1]
+    result = subprocess.run(  # noqa: S603
+        command, cwd=root, env=dict(os.environ) | {MANAGED_BED: "1"}, capture_output=True, text=True, check=False
+    )
+
+    assert result.returncode == 23, result.stderr
+    assert case_start_file(report).is_file()
+    assert '"TestReport"' not in report.read_text()
+
+
 def test_a_failed_group_cannot_qualify_with_a_later_passing_group(tmp_path: Path) -> None:
     (tmp_path / "test_example.py").write_text("def test_first(): assert False\ndef test_later(): assert True\n")
     first, later = "test_example.py::test_first", "test_example.py::test_later"
@@ -88,13 +176,13 @@ def test_nightly_refuses_xfail_even_if_pytest_returns_success(tmp_path: Path) ->
         shard_results(shard)
 
 
-@pytest.mark.parametrize("failure", ["collection", "unit", "inspection", "bed"])
-def test_launcher_refuses_to_publish_after_a_failed_qualification_stage(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
-) -> None:
+@pytest.mark.parametrize(
+    "failure", ["collection", "github", "unit", "bed", "busy", "inspection", "outside-main", "unpublished", "resume"]
+)
+def test_launcher_publishes_only_passed_main_commits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
     zsh = shutil.which("zsh")
     if zsh is None:
-        pytest.skip("the Studio nightly launcher runs in zsh")
+        pytest.skip("the Studio launcher runs in zsh")
     launcher = Path(__file__).resolve().parents[1] / "scripts/nightly-bed-suite"
     script = shutil.copy(launcher, tmp_path)
     (tmp_path / "scripts").mkdir()
@@ -104,41 +192,121 @@ def test_launcher_refuses_to_publish_after_a_failed_qualification_stage(
 cd() { builtin cd "$ZDOTDIR"; }
 git() {
     case "$1" in
-        fetch|checkout|ls-remote|diff) return 0 ;;
-        rev-parse) print fixture ;;
-        *) print "$1" > "$ZDOTDIR/publish-attempt"; exit 99 ;;
+        fetch|checkout|status) return 0 ;;
+        ls-remote) if [[ "$FAILURE" == resume ]]; then print existing-pass; fi ;;
+        merge-base) [[ "$FAILURE" != outside-main || "${@: -1}" != origin/main ]] ;;
+        rev-parse)
+            if [[ "$2" == HEAD || "${@: -1}" == "$CANDIDATE^{commit}" ]]; then print "$CANDIDATE"; else print "$SERVING"; fi ;;
+
+        --no-pager) print 'The requested change' ;;
+        hash-object|mktree|commit-tree|-c) cat >/dev/null; print receipt ;;
+        *) exit 99 ;;
     esac
 }
+curl() {
+    if [[ "$FAILURE" == resume ]]; then
+        local reads=0
+        if [[ -f "$ZDOTDIR/reads" ]]; then reads=$(<"$ZDOTDIR/reads"); fi
+        print $((reads + 1)) > "$ZDOTDIR/reads"
+        case "$reads" in
+            0|2) return 22 ;;
+            *) print "$CANDIDATE" ;;
+        esac
+    elif [[ -e "$ZDOTDIR/published" ]]; then
+        print "$CANDIDATE"
+    else
+        print "$SERVING"
+    fi
+}
+function deploy/odoo/production/release { print "$CANDIDATE"; }
+function "$HOME/Developer/codex-skills/skills/github/scripts/git-push-as-bot" {
+    print "${@: -1}" > "$ZDOTDIR/published"
+}
 mktemp() { print "$ZDOTDIR"; }
+sleep() { :; }
 lockf() {
+    print started >> "$ZDOTDIR/local-checks"
     [[ "$FAILURE" == unit && "$1" == */.unit-db.lock ]] && return 1
-    [[ "$FAILURE" == inspection && "$*" == *.inspect.lock* ]] && return 1
+    [[ "$FAILURE" == inspection && "$*" == *.inspect.lock* ]] && return 75
     return 0
 }
 uv() {
+    if [[ "$4" == launchplane.git_host ]]; then
+        if [[ "$FAILURE" != unpublished ]]; then print 'Verified build'; fi
+        return
+    fi
     if [[ "$4" == tests.nightly_results && "$5" == --collect ]]; then
         [[ "$FAILURE" != collection ]]
         return
+    fi
+    if [[ "$4" == tests.release_evidence ]]; then
+        if [[ "$FAILURE" == github ]]; then
+            print -u2 'GitHub has no completed bed reports for this commit.'
+            return 1
+        fi
+        print -r -- "$6" >> "$ZDOTDIR/github-reads"
+        print -r -- "$6"
+        return 0
     fi
     if [[ "$4" != tests.nightly_beds ]]; then
         return 99
     fi
     printf '%s\n' "${LAUNCHPLANE_EXECUTOR_PROOF-unset}" > "$ZDOTDIR/runner-env"
+    while (( $# > 1 )) && [[ "$1" != --qualify ]]; do shift; done
+    local tested="$2"
+    while (( $# > 1 )) && [[ "$1" != --github-results ]]; do shift; done
+    [[ "$1" == --github-results && -r "$2" && $(<"$2") == "$tested" ]] || return 95
+    print "$tested" > "$ZDOTDIR/tested"
+    if [[ "$FAILURE" == busy ]]; then
+        print -u2 'The test servers are already booked.'
+        return 1
+    fi
     [[ "$FAILURE" != bed ]]
 }
 """
     )
+    serving, candidate = "1" * 40, "2" * 40
     monkeypatch.setenv("ZDOTDIR", str(tmp_path))
     monkeypatch.setenv("NIGHTLY_LOCKED", "1")
     monkeypatch.setenv("FAILURE", failure)
     monkeypatch.setenv("LAUNCHPLANE_EXECUTOR_PROOF", "1")
+    monkeypatch.setenv("SERVING", serving)
+    monkeypatch.setenv("CANDIDATE", candidate)
 
-    result = subprocess.run([zsh, str(script)], check=False, timeout=15)  # noqa: S603
-    log = (tmp_path / "nightly-bed-suite.log").read_text()
-    assert result.returncode == 1 and "FAILED fixture:" in log
-    assert not (tmp_path / "publish-attempt").exists()
-    if failure != "collection":
-        assert (tmp_path / "runner-env").read_text().strip() == "unset"
+    command = [zsh, str(script), candidate, "https://control.example"]
+    result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=15)  # noqa: S603
+    published = tmp_path / "published"
+    if failure == "resume":
+        assert result.returncode == 0 and not published.exists()
+        assert not (tmp_path / "tested").exists()
+        assert int((tmp_path / "reads").read_text()) > 3
+        return
+    if failure == "github":
+        assert result.returncode != 0 and not published.exists()
+        assert not (tmp_path / "tested").exists()
+        assert not (tmp_path / "local-checks").exists()
+        assert "no completed bed reports" in result.stdout
+        return
+    if failure in {"outside-main", "unpublished"}:
+        assert result.returncode != 0
+        assert not (tmp_path / "tested").exists()
+    else:
+        assert "The requested change" in result.stdout
+        if failure != "collection":
+            assert (tmp_path / "runner-env").read_text().strip() == "unset"
+            assert (tmp_path / "tested").read_text().strip() == candidate
+    if failure == "inspection":
+        assert result.returncode == 0 and published.exists()
+        assert f"Production is answering on {candidate}." in result.stdout
+    else:
+        assert result.returncode != 0 and not published.exists()
+    if failure == "busy":
+        assert "already booked" in result.stdout
+    if failure == "bed":
+        second = subprocess.run(command, capture_output=True, text=True, check=False, timeout=15)  # noqa: S603
+        assert second.returncode != 0 and not published.exists()
+        assert f"FAILED {candidate}" in result.stdout and f"FAILED {candidate}" in second.stdout
+        assert (tmp_path / "github-reads").read_text().splitlines() == [candidate, candidate]
 
 
 def test_nightly_splitter_collects_the_same_cases_as_the_probed_shard(monkeypatch: pytest.MonkeyPatch) -> None:

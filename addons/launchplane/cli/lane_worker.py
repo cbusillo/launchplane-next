@@ -1,4 +1,5 @@
 import logging
+import os
 import signal
 from contextlib import ExitStack
 from pathlib import Path
@@ -128,9 +129,14 @@ class LaneWorker(Command):
                 Thread(target=run_wakes, args=(registry, stopped), name="source-events", daemon=True),
                 Thread(target=run_housekeeping, args=(registry, stopped), name="housekeeping", daemon=True),
             )
-            public_checks = Thread(target=run_public_checks, args=(registry, stopped), name="public-checks", daemon=True)
-            private_settings = Thread(target=serve_private_settings, args=(registry, stopped), name="private-settings", daemon=True)
-            start_processors((*processors, public_checks, private_settings), stopped, shutdown)
+            background: tuple[Thread, ...] = processors
+            if os.getenv("LAUNCHPLANE_PRIVATE_WORKER_CHECK") != "1":
+                public_checks = Thread(target=run_public_checks, args=(registry, stopped), name="public-checks", daemon=True)
+                private_settings = Thread(
+                    target=serve_private_settings, args=(registry, stopped), name="private-settings", daemon=True
+                )
+                background = (*processors, public_checks, private_settings)
+            start_processors(background, stopped, shutdown)
             workers: dict[int | None, list[Thread]] = {}
             credentials: dict[tuple[int | None, Path], tuple[int, int, int, int] | None] = {}
             unreachable: set[int] = set()

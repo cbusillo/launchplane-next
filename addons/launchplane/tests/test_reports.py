@@ -220,11 +220,23 @@ class TestReports(HttpCase):
         self.assertIn('name="asked_by"', view)
         self.assertIn('name="cancel_asked_by"', view)
         self.assertNotIn('name="asked_by_id"', view)
+        self.assertNotIn('name="cancel_asked_by_id"', view)
         specification: dict[str, dict[str, object]] = {"asked_by": {}, "cancel_asked_by": {}, "stands": {}}
         before = self._rpc("launchplane.request", "web_read", [row.ids, specification])["result"]
         self.assertEqual(
             before, [{"id": row.id, "asked_by": operator["login"], "cancel_asked_by": operator["login"], "stands": "cancelled"}]
         )
+        self._sign_in(operator)
+        director_view = self._rpc("launchplane.request", "get_views", [[(False, "form")]])["result"]["views"]["form"]["arch"]
+        director_fields: dict[str, dict[str, object]] = {
+            name: {"fields": {"display_name": {}}}
+            for name in ("asked_by_id", "cancel_asked_by_id")
+            if f'name="{name}"' in director_view
+        }
+        internal = self._rpc("launchplane.request", "web_read", [row.ids, director_fields])["result"][0]
+        self.assertEqual(internal["asked_by_id"]["display_name"], operator["name"])
+        self.assertEqual(internal["cancel_asked_by_id"]["display_name"], operator["name"])
+        self._sign_in(client)
         operator.unlink()
         self.assertFalse(row["asked_by_id"] or row["cancel_asked_by_id"])
         self.assertEqual(self._rpc("launchplane.request", "web_read", [row.ids, specification])["result"], before)
@@ -289,7 +301,7 @@ class TestReports(HttpCase):
                 menus["root"]["children"], (launchplane | self.env.ref("helpdesk_mgmt.helpdesk_ticket_main_menu")).ids
             )
             reviews = self.env.ref("launchplane.menu_change_reviews")
-            allowed = self.env.ref("launchplane.menu_decisions") | self.env.ref("launchplane.menu_release_reviews") | reviews
+            allowed = self.env.ref("launchplane.menu_release_reviews") | reviews
             self.assertCountEqual(menus[str(launchplane.id)]["children"], allowed.ids)
             self.assertEqual(self._open("/change-reviews").status_code, 200)
         observer = self._make_user("reports.unassigned", "base.group_user")

@@ -1,7 +1,7 @@
 from typing import Any, Literal, Self
 
 from odoo import api, fields, models
-from odoo.exceptions import AccessError, ValidationError
+from odoo.exceptions import AccessError, UserError, ValidationError
 
 from launchplane.judge import Work
 from launchplane.product import ProductError
@@ -32,6 +32,14 @@ class Product(models.Model):
     backup_binding = fields.Char(string="Host backup binding", groups="base.group_system", copy=False)
     has_production_secrets = fields.Boolean(compute="_compute_has_production_secrets", groups="base.group_system")
     host_id = fields.Many2one("launchplane.host", ondelete="restrict", groups="base.group_system")
+    seat_user_ids = fields.Many2many(
+        "res.users",
+        "launchplane_seat_product_rel",
+        "product_id",
+        "user_id",
+        groups="base.group_system",
+        copy=False,
+    )
     _unique_name = models.Constraint("unique(name)", "A product name identifies one product.")
     client_id = fields.Many2one(
         related="team_id.portal_partner_id", string="Client", readonly=False, store=True, required=True, copy=True
@@ -40,6 +48,18 @@ class Product(models.Model):
         related="team_id.user_id", string="Report owner", readonly=False, store=True, required=True, copy=True
     )
     _unique_team = models.Constraint("UNIQUE(team_id)", "A Helpdesk team can represent only one product.")
+
+    def assign_lane_host(self, lane: str, host: str) -> None:
+        from .operations import OperationsUnavailable, call_operation
+
+        self.ensure_one()
+        try:
+            reply = call_operation(self.env, "placement", {"product": self.ids[0], "lane": lane, "host": host}, seconds=125)
+        except OperationsUnavailable:
+            raise UserError("Could not confirm the placement. Read the lane and retry.") from None
+        if reply.status != 200:
+            problem = reply.body.get("error") if isinstance(reply.body, dict) else None
+            raise UserError(problem if isinstance(problem, str) else "Could not assign the lane host.")
 
     @api.constrains("public_address")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
     def _check_public_address(self) -> None:

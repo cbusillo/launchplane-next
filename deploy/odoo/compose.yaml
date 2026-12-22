@@ -74,6 +74,7 @@ services:
       - *socket
       - ./executor-tls:/run/launchplane/executor-tls:ro
       - ./private/guest-access:/run/launchplane/guest-access:ro
+      - ./private/legacy-imports:/run/launchplane/legacy-imports:ro
       - ./private/production-settings:/run/launchplane/production-settings:ro
       - odoo-private-settings:/run/launchplane/odoo-private-settings
       - operations:/run/launchplane-operations

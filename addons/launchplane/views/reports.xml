@@ -13,6 +13,8 @@
                 <field name="has_production_secrets" groups="base.group_system" invisible="1"/>
                 <button name="action_production_secrets" type="object" string="Production secrets"
                         groups="base.group_system" invisible="not has_production_secrets"/>
+            </group><group string="Testing and preview placement" groups="base.group_system" invisible="not id">
+                <widget name="launchplane_lane_placement" colspan="2"/>
             </group><group string="Lane sizing" groups="base.group_system" invisible="not sizing_lines">
                 <field name="sizing_lines" nolabel="1" readonly="1"/>
             </group></sheet></form>

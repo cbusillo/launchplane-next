@@ -57,12 +57,13 @@ def wait_fingerprint(error: str) -> str:
 
 EXPECTED_WORK_SECONDS = 60
 EXPECTED_WORK_SETTING = "launchplane.expected_work_seconds"
+ACTOR_GROUPS = "base.group_system,launchplane.group_director,launchplane.group_staff,launchplane.group_agent"
+ACTOR_LINKS = ("asked_by_id", "cancel_asked_by_id")
 REQUEST_LINKS = (
     "product_id",
     "lane_id",
     "blocked_by_id",
-    "asked_by_id",
-    "cancel_asked_by_id",
+    *ACTOR_LINKS,
     "release_asked_by_id",
     "rollback_of_id",
     "rollback_to_id",
@@ -81,6 +82,7 @@ class LaneRegistration(models.Model):
     hold_by_id = fields.Many2one("res.users", readonly=True, ondelete="set null")
     hold_since = fields.Datetime(readonly=True)
     settings = fields.Json(readonly=True)
+    placement_only = fields.Boolean(readonly=True, copy=False)
     _unique_lane = models.Constraint("unique(product_id, name)", "This lane already belongs to the product.")
 
     @api.model_create_multi
@@ -182,9 +184,11 @@ class MoveRequest(models.Model):
     lane = fields.Char(string="Lane name", required=True)
     build = fields.Char()
     delete_data_set = fields.Char()
+    legacy_import = fields.Char(readonly=True, copy=False)
     override_reason = fields.Char(compute="_compute_diagnostics")
     saved_override_reason = fields.Char(groups=".")
     applied_settings = fields.Json(readonly=True)
+    testing_settings_move = fields.Boolean(readonly=True, copy=False)
     displaced_data_set = fields.Char(readonly=True)
     accepted_backup_id = fields.Many2one("launchplane.backup", readonly=True, ondelete="restrict")
     release_changes = fields.Text(compute="_compute_diagnostics")
@@ -222,8 +226,10 @@ class MoveRequest(models.Model):
     generation = fields.Char(required=True, default=generate_release)
     lane_id = fields.Many2one("launchplane.lane.registration", readonly=True, index=True)
     host_id = fields.Many2one("launchplane.host", readonly=True, index=True)
-    asked_by_id = fields.Many2one("res.users", string="Requesting user", readonly=True, ondelete="set null")
-    cancel_asked_by_id = fields.Many2one("res.users", string="Cancelling user", readonly=True, ondelete="set null")
+    asked_by_id = fields.Many2one("res.users", string="Requesting user", readonly=True, ondelete="set null", groups=ACTOR_GROUPS)
+    cancel_asked_by_id = fields.Many2one(
+        "res.users", string="Cancelling user", readonly=True, ondelete="set null", groups=ACTOR_GROUPS
+    )
     asked_by = fields.Char(string="Requested by", readonly=True)
     retry_at = fields.Datetime(readonly=True, index=True)
     wait_error_digest = fields.Char(readonly=True, groups="base.group_no_one")
@@ -433,15 +439,18 @@ class MoveRequest(models.Model):
         return {"type": "ir.actions.act_url", "url": f"/my/tickets?search_in=request&search={self.id}", "target": "self"}
 
 
+def applied_settings_request(request: MoveRequest) -> MoveRequest:
+    if request.work == Work.REFRESH:
+        return request
+    source = fields.Domain("work", "=", Work.REFRESH)
+    if request.lane == "testing":
+        source |= fields.Domain("testing_settings_move", "=", True)
+    lane = fields.Domain([("lane_id", "=", request["lane_id"].id), ("release_verdict", "=", Verdict.COMMITTED)])
+    return request.search(lane & source, order="ended_at desc, id desc", limit=1)
+
+
 def applied_to_lane(request: MoveRequest) -> dict[str, object]:
-    applied = request
-    if request.work != Work.REFRESH:
-        applied = request.search(
-            [("lane_id", "=", request["lane_id"].id), ("work", "=", Work.REFRESH), ("release_verdict", "=", Verdict.COMMITTED)],
-            order="id desc",
-            limit=1,
-        )
-    settings: dict[str, object] = applied["applied_settings"] or {}
+    settings: dict[str, object] = applied_settings_request(request)["applied_settings"] or {}
     return settings
 
 
@@ -503,6 +512,10 @@ def is_routine_lane(lane: str) -> bool:
     return lane == "testing" or PREVIEW.fullmatch(lane) is not None
 
 
+def is_disposable_copy_operation(work: Work | str, lane: str) -> bool:
+    return (work == Work.REFRESH and lane == "testing") or (work == Work.RETIRE and is_routine_lane(lane))
+
+
 def release_bound(row: MoveRequest) -> bool:
     return bool(
         row.sudo()["saved_release_changes"]
@@ -525,16 +538,17 @@ def readable_ids(targets: models.BaseModel) -> set[int]:
 
 
 def readable_links(rows: MoveRequest) -> dict[str, set[int]]:
-    actors = readable_ids(rows["asked_by_id"] | rows["cancel_asked_by_id"] | rows["release_asked_by_id"])
+    actors: set[int] = set()
+    if rows.fields_get(["asked_by_id"], ["type"]):
+        actors = readable_ids(rows["asked_by_id"] | rows["cancel_asked_by_id"])
     return {
         "product_id": readable_ids(rows["product_id"]),
         "lane_id": readable_ids(rows["lane_id"]),
         "blocked_by_id": readable_ids(rows["blocked_by_id"]),
         "rollback_of_id": readable_ids(rows["rollback_of_id"]),
         "rollback_to_id": readable_ids(rows["rollback_to_id"]),
-        "asked_by_id": actors,
-        "cancel_asked_by_id": actors,
-        "release_asked_by_id": actors,
+        **dict.fromkeys(ACTOR_LINKS, actors),
+        "release_asked_by_id": readable_ids(rows["release_asked_by_id"]),
     }
 
 
@@ -548,6 +562,7 @@ def as_request(row: MoveRequest, *, links: Mapping[str, set[int]] | None = None)
             "work",
             "build",
             "delete_data_set",
+            "legacy_import",
             "override_reason",
             "release_changes",
             "release_source",
@@ -579,7 +594,7 @@ def as_request(row: MoveRequest, *, links: Mapping[str, set[int]] | None = None)
     data["overdue"] = bool(row.overdue)
     allowed = readable_links(row) if links is None else links
     for link in REQUEST_LINKS:
-        target = row[link].id
+        target = row[link].id if allowed[link] else None
         data[link] = target if target in allowed[link] else None
     return Request.model_validate(data | {"asked_at": data["create_date"], "replaced_by": row["replaced_by_id"].id or None})
 

@@ -139,7 +139,7 @@ trap './scripts/setup-bed-tests --revoke' EXIT
 
 Setup checks for a recorded publisher and leftover scratch data before it deploys. If it refuses, use a fresh allocated pair or stop the recorded publisher on the assigned bed. After a successful test command, setup checks that `/running` returns a complete inventory within the bed's deadline before reporting success.
 
-The Studio's nightly runner uses the same Proxmox booking as the Journey. It holds that booking through each group's allocation, `setup-bed-tests` command, and verified retirement. The final inventory and bearer revocation still run through `setup-bed-tests`. A busy booking stops the run before it allocates.
+The Studio's full-suite runner uses the same Proxmox booking as the Journey. It holds that booking through each group's allocation, `setup-bed-tests` command, and verified retirement. The final inventory and bearer revocation still run through `setup-bed-tests`. A busy booking stops the run before it allocates.
 
 Testing refresh on a throwaway bed needs an invented production LXC with a checked PBS archive. Use the prepared production host binding and scoped Proxmox token described in [Copying a lane’s data](copying.md#attach-a-disposable-bed). The scratch guest uses its normal data folder.
 

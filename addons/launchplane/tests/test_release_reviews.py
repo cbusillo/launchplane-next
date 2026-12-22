@@ -10,6 +10,7 @@ from http import HTTPStatus
 from pathlib import Path
 from re import escape
 from runpy import run_path
+from tempfile import TemporaryDirectory
 from threading import Event
 from time import monotonic, sleep
 from types import SimpleNamespace
@@ -60,13 +61,15 @@ from launchplane.instance import (
     WrittenRoute,
 )
 from launchplane.judge import Work
+from launchplane.legacy_import import LEGACY_SOURCE
+from launchplane.odoo import ANONYMIZATION, CHECK_LEGACY_RECORDS, LEGACY_RECORDS, PUBLIC_PICTURES, SCRUB_LEGACY_RECORDS
 from launchplane.product import Database
 from launchplane.product import Product as ProductDescription
 from launchplane.proxy import route_text
 from launchplane.record import RELEASE_HELD, Asked, Gate, Held, Interrupted, RecordError, Refused, Stands, key_digest, put_back_told
 from launchplane.secret_boundary import JsonValue
 from launchplane.sizing import SIZE_SETTING
-from launchplane.steps import MoveResult, Outcome, PrepareBuild, PutBack, RestoreDataSet, RetireOutcome, Switch, Switched
+from launchplane.steps import MoveResult, Outcome, PrepareBuild, PutBack, RestoreDataSet, RetireOutcome, Sent, Switch, Switched
 from launchplane.telling import NOBODY, Witness
 from launchplane.worker import Worker, of_every_attempt
 
@@ -101,7 +104,7 @@ from ..moves import cancellation_permission
 from ..operations import Call, Operation, Reply, perform_for_actor
 from ..release_reviews import ReleaseReading, ReviewNotReady
 from ..reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
-from ..requests import AttemptRecord, MoveRequest, client_time, records
+from ..requests import AttemptRecord, EventRecord, MoveRequest, client_time, records
 from ..reviews import RELEASE_REJECTED, ReleaseReview
 from ..self_move import BedLanes, InvitationRefresh, release_backup_check
 from ..snapshot_retention import prune_snapshots
@@ -2219,6 +2222,28 @@ class TestReleaseReviews(HttpCase):
         self._finish_testing(row, self.reading)
         review = records(self.env, ReleaseReview).browse(row["answer"]["release_review"]["review"])
         self.assertEqual(review["asked_by_id"], agent)
+        director = self._director()
+        self._sign_in(director)
+        director_view = self.url_open(  # pyright: ignore[reportUnknownMemberType]
+            "/web/dataset/call_kw",
+            json={
+                "jsonrpc": "2.0",
+                "method": "call",
+                "params": {
+                    "model": "launchplane.request",
+                    "method": "web_read",
+                    "args": [row.ids, {"asked_by_id": {"fields": {"display_name": {}}}}],
+                    "kwargs": {},
+                },
+            },
+        )
+        self.assertEqual(director_view.json()["result"][0]["asked_by_id"]["display_name"], agent["name"])
+        client_row = row.with_user(self.client)
+        self.assertTrue(client_row.has_access("read"))
+        client_request = requests.as_request(client_row)
+        self.assertNotIn(agent["name"], client_request.model_dump_json())
+        self.assertIsNone(client_request.asked_by_id)
+        self.assertNotIn("asked_by_id", client_row.fields_get(["asked_by_id"]))
         self.assertEqual(review.build, BUILD)
         self.assertEqual(review.source_link, link)
         self.assertFalse(review.decision)
@@ -2231,6 +2256,7 @@ class TestReleaseReviews(HttpCase):
         }
         # noinspection PyUnnecessaryCast
         agent = cast(models.BaseModel, new_test_user(self.env, login="routine-agent", groups="launchplane.group_agent"))  # pyright: ignore[reportUnknownArgumentType]
+        agent.write({"name": "Routine seat", "launchplane_seat_product_ids": [fields.Command.link(self.product.ids[0])]})
         with (
             patch.object(moves, "lane_host", return_value=Mock(id=None, is_default=True)),
             patch.object(moves, "read_admission_gate", return_value=Gate(process_secrets)),
@@ -2380,6 +2406,79 @@ class TestReleaseReviews(HttpCase):
             self.assertEqual(self._run_move(admin, run=124).status_code, 202)
             set_testing_hold(self.env, self.product, False)
             self.assertEqual(self._run_move(headers, run=125).status_code, 202)
+
+    def test_seat_refresh_preserves_release_review_and_invitation_authority(self) -> None:
+        model = records(self.env, MoveRequest)
+        review = records(self.env, ReleaseReview).browse(self.number)
+        route = f"/lanes/{self.product.name}/testing/refresh"
+        with self._routine_publisher() as (seat, headers):
+            open_review = self.url_open(route, headers=headers, json={}, method="POST")  # pyright: ignore[reportUnknownMemberType]
+            self.assertEqual(open_review.status_code, 409, open_review.text)
+            self.assertIn("Client", open_review.json()["error"])
+            review.decision = "reject"
+            admitted = self.url_open(route, headers=headers, json={}, method="POST")  # pyright: ignore[reportUnknownMemberType]
+            self.assertEqual(admitted.status_code, 202, admitted.text)
+            refresh = model.browse(admitted.json()["id"])
+            release = model.create(
+                {
+                    "product": self.product.name,
+                    "product_id": self.product.id,
+                    "lane": "production",
+                    "work": Work.MOVE,
+                    "build": BUILD,
+                    "release_changes": "New release waiting",
+                }
+            )
+            self.assertIsNone(self.store.take_up(refresh.ids[0]))
+            refresh.invalidate_recordset()
+            self.assertEqual(refresh.stands, Stands.WAITING)
+            self.assertIn("Release work", refresh.error or "")
+
+            # An identical build-less request must still be owned by the release path.
+            required = self.store.invitation_refresh(
+                self.env, Asked(product=str(self.product.name), lane="testing", work=Work.REFRESH), self.product.ids[0]
+            )
+            request_id = required["refresh"]
+            if type(request_id) is not int:
+                raise AssertionError("The invitation did not return its refresh request.")
+            release_refresh = model.browse(request_id)
+            self.assertNotEqual(release_refresh, refresh)
+            self.assertFalse(release_refresh.legacy_import)
+            self.assertFalse(release_refresh.build)
+            self.assertTrue(release_refresh["asked_by_id"].id == SUPERUSER_ID)
+            refusal = self.url_open(f"/requests/{request_id}/cancel", headers=headers, json={}, method="POST")  # pyright: ignore[reportUnknownMemberType]
+            self.assertEqual(refusal.status_code, 403, refusal.text)
+            self.assertEqual(moves.give_up_operation(self.env(user=seat.ids[0], su=False), request_id).status_code, 403)
+            blocked = self.url_open(route, headers=headers, json={}, method="POST")  # pyright: ignore[reportUnknownMemberType]
+            self.assertEqual(blocked.status_code, 409, blocked.text)
+            self.assertEqual(release.stands, Stands.WAITING)
+
+    def test_waiting_release_move_runs_ahead_of_a_seat_refresh(self) -> None:
+        records(self.env, ReleaseReview).browse(self.number).decision = "reject"
+        route = f"/lanes/{self.product.name}/testing/refresh"
+        with self._routine_publisher() as (_, headers):
+            refresh = self.url_open(route, headers=headers, json={}, method="POST")  # pyright: ignore[reportUnknownMemberType]
+            self.assertEqual(refresh.status_code, 202, refresh.text)
+            release = self._run_move(headers, release_changes="Fixture release")
+            self.assertEqual(release.status_code, 202, release.text)
+            head = next(row for row in self.store.next_up() if row.lane == "testing")
+            self.assertEqual(head.id, release.json()["id"])
+            self.assertIsNotNone(self.store.take_up(head.id))
+
+    def test_release_invitation_does_not_reuse_a_working_seat_refresh(self) -> None:
+        records(self.env, ReleaseReview).browse(self.number).decision = "reject"
+        route = f"/lanes/{self.product.name}/testing/refresh"
+        with self._routine_publisher() as (_, headers):
+            response = self.url_open(route, headers=headers, json={}, method="POST")  # pyright: ignore[reportUnknownMemberType]
+            self.assertEqual(response.status_code, 202, response.text)
+        seat_id = response.json()["id"]
+        self.assertIsNotNone(self.store.take_up(seat_id))
+        required = self.store.invitation_refresh(
+            self.env, Asked(product=str(self.product.name), lane="testing", work=Work.REFRESH), self.product.ids[0]
+        )
+        self.assertNotEqual(required["refresh"], seat_id)
+        seat_request = records(self.env, MoveRequest).browse(seat_id)
+        self.assertEqual(seat_request.stands, Stands.WORKING)
 
     def test_an_expired_review_allows_a_new_testing_request_even_when_releases_are_paused(self) -> None:
         self.product.releases_held = True
@@ -2583,6 +2682,7 @@ class TestReleaseReviews(HttpCase):
         records(self.env, ReleaseReview).browse(self.number).unlink()
         # noinspection PyUnnecessaryCast
         agent = cast(models.BaseModel, new_test_user(self.env, login="replay-release", groups="launchplane.group_agent"))  # pyright: ignore[reportUnknownArgumentType]
+        agent.write({"launchplane_seat_product_ids": [fields.Command.link(self.product.ids[0])]})
         body = {
             "build": BUILD,
             "release_changes": "New layout",
@@ -2707,6 +2807,253 @@ class TestReleaseReviews(HttpCase):
             self.assertNotIsInstance(stopped.exception, act.Waiting)
         with patch.object(self.store, "refresh_hold", return_value=True), cast(TestCase, self).assertRaises(RefreshWaiting):
             lanes.check_refresh_source(request, description, empty)
+
+    def test_legacy_records_keep_the_website_company_name_and_remove_private_data(self) -> None:
+        partner = self.env["res.partner"].create({"name": "Example Person", "email": "private@example.invalid"})
+        company, other = self.env["res.company"].create(
+            [{"name": "Website brand", "email": "private@example.invalid"}, {"name": "Other company"}]
+        )
+        note = self.env["mail.message"].create({"model": "res.partner", "res_id": partner.id, "body": "Private fixture note"})
+        bank = self.env["res.partner.bank"].create(
+            {
+                "partner_id": partner.id,
+                "account_number": "invented-123",
+                "holder_name": "Private fixture holder",
+            }
+        )
+        payload = b"Public fixture attachment"
+        attachments = self.env["ir.attachment"]
+        with TemporaryDirectory() as folder, patch.object(type(attachments), "_filestore", return_value=folder):
+            marker = attachments.create({"name": "import-marker", "raw": payload})
+            private = attachments.create({"name": "private-note", "raw": b"Private fixture data"})
+            picture = (Path(__file__).parents[1] / "static/description/icon.png").read_bytes()
+            attrs = {"name": "fixture picture", "raw": picture, "public": True}
+            public, message_photo = attachments.create([attrs, attrs])
+            note["attachment_ids"] = [fields.Command.set(message_photo.ids)]
+            field_file = attachments.create(attrs | {"res_model": "res.partner", "res_id": partner.id, "res_field": "image_1920"})
+            static = self.env.ref("web.image_placeholder")
+            private_file = Path(folder) / str(private["store_fname"])
+            self.assertTrue(private_file.is_file())
+            context: dict[str, object] = {
+                "env": self.env,
+                "marker_name": str(marker["name"]),
+                "marker_digest": sha256(payload).hexdigest(),
+                "declared": {"res.partner": {"function": "Fixture role"}},
+                "photo_rules": {},
+                "image_detail": "/fixture/1",
+                "initial_picture_scrub": True,
+            }
+            exec(ANONYMIZATION, context)  # noqa: S102
+            contacts = cast(Callable[[SimpleNamespace], object], context["website_company_contacts"])
+            context["website_company_contacts"] = Mock(return_value=contacts(SimpleNamespace(company_id=company, _fields={})))
+            scrub = LEGACY_RECORDS + PUBLIC_PICTURES + SCRUB_LEGACY_RECORDS
+            verify = LEGACY_RECORDS + PUBLIC_PICTURES + CHECK_LEGACY_RECORDS
+            exec(scrub, context)  # noqa: S102 the worker executes this same script
+            context["initial_picture_scrub"] = False
+            added = attachments.create(attrs)
+            exec(scrub, context)  # noqa: S102 verify an update cannot add new retained pictures
+            self.assertEqual(company["name"], "Website brand")
+            self.assertFalse(company["email"] or partner["email"])
+            for private_contact in other["partner_id"] | partner:
+                self.assertEqual(private_contact.name, f"Contact {private_contact.id}")
+            self.assertFalse(added.exists())
+            self.assertEqual(bytes(public["raw"]), picture)
+            self.assertTrue(static.exists())
+            self.assertFalse(private.exists())
+            self.assertFalse(field_file.exists())
+            self.assertFalse(message_photo.exists())
+            self.assertFalse(private_file.exists())
+            self.assertEqual(bytes(marker["raw"]), payload)
+            self.assertEqual(partner["function"], "Fixture role")
+            self.assertTrue(bank.exists())
+            self.assertEqual(bank["account_number"], f"fixture-{bank.id}")
+            self.assertEqual(bank["holder_name"], "Fixture holder")
+            with cast(TestCase, self).assertRaisesRegex(SystemExit, "contact or account details"), self.env.cr.savepoint():
+                partner["name"] = "Returned private contact"
+                exec(verify, context)  # noqa: S102 the worker executes this same script
+            exec(verify, context)  # noqa: S102 the worker executes this same script
+
+    def test_legacy_refresh_replays_its_source_and_switches_without_a_managed_production_lane(self) -> None:
+        digest = sha256(b"checked capture receipt").hexdigest()
+        intent = Asked(product=self.proof.product, lane="testing", work=Work.REFRESH, legacy_import=digest)
+        request = self.store.admit(intent, self.env.uid, "legacy-source")
+        self.assertEqual(self.store.admit(intent, self.env.uid, "legacy-source").legacy_import, digest)
+        lanes = BedLanes(Mock(), Mock(), self.store)
+        source = replace(
+            self.proof.snapshot,
+            guid=digest,
+            name=digest,
+            facts=self.proof.snapshot.facts.model_copy(update={"lane": LEGACY_SOURCE, "generation": request.generation}),
+        )
+        candidate = Switch("testing.fixture.test", "candidate", request.generation, 1)
+        settings: dict[str, object] = {}
+        with (
+            patch.object(lanes, "production_for_testing", side_effect=AssertionError("No managed production")) as production,
+            patch.object(lanes, "production_pbs", side_effect=AssertionError("No production PBS connection")),
+            patch.object(lanes, "read", return_value=Mock(lane=Mock(return_value=Mock(active=Mock(data_set="old-testing"))))),
+            patch.object(self.store, "before_refresh_switch", return_value=nullcontext((True, settings))),
+            patch.object(lanes, "take", return_value=Switched("candidate", True)) as switch,
+        ):
+            with cast(TestCase, self).assertRaises(Stopped):
+                lanes.switch_refresh(request, self.proof.snapshot, {}, candidate, NOBODY)
+            with cast(TestCase, self).assertRaises(RefreshWaiting):
+                lanes.switch_refresh(request, source, {}, candidate, NOBODY)
+            switch.assert_not_called()
+            with (
+                patch.object(self.store, "before_refresh_switch", return_value=nullcontext((False, settings))),
+                patch.object(self.store, "bind_refresh_settings") as bind,
+            ):
+                lanes.switch_refresh(request, source, {}, candidate, NOBODY)
+                bind.assert_called_once_with(request, {}, "old-testing")
+            switch.assert_called_once_with(candidate, NOBODY)
+            production.assert_not_called()
+
+    def _record_testing_pause(self, request: MoveRequest) -> None:
+        attempt: AttemptRecord = request["attempt_ids"][-1]
+        address = instance.web_address_of(str(request.product), "testing")
+        records(self.env, EventRecord).create(
+            {
+                "attempt_id": attempt.id,
+                "did": "Sent the maintenance route",
+                "action": Sent(web_address=address, to=instance.BACK_SOON).model_dump(mode="json"),
+            }
+        )
+
+    def test_ordinary_testing_deploy_retry_does_not_require_a_checked_copy(self) -> None:
+        records(self.env, ReleaseReview).browse(self.number).decision = "reject"
+        model = records(self.env, MoveRequest)
+        with self._routine_publisher() as (_, headers):
+            self.product["description"] = ODOO_DESCRIPTION
+            initial = self._run_move(headers | {"Idempotency-Key": "ordinary-initial"})
+            self.assertEqual(initial.status_code, 202, initial.text)
+            self._finish_testing(model.browse(initial.json()["id"]), self.reading)
+            with patch.object(git_host, "published_build", return_value=BASELINE):
+                failed = self._run_move(headers | {"Idempotency-Key": "ordinary-missing-file"}, run=124)
+                self.assertEqual(failed.status_code, 202, failed.text)
+                stopped = model.browse(failed.json()["id"])
+                self._finish_testing(stopped, self.reading, done=False)
+                self._record_testing_pause(stopped)
+                retry = self._run_move(headers | {"Idempotency-Key": "ordinary-file-restored"}, run=124)
+            self.assertEqual(retry.status_code, 202, retry.text)
+            request = model.browse(retry.json()["id"])
+            self.assertEqual(self.store.product_for_move(str(request.generation)).testing_settings, {})
+            self.assertIsNone(self.store.settings_before_testing_move(str(request.generation)))
+            stopped.record_end(Stands.CANCELLED, {"release_verdict": Verdict.ABANDONED})
+            stopped["applied_settings"] = {SIZE_SETTING: {"cpu_millis": 2000, "memory_mib": 4096}}
+            self.assertIsNone(self.store.settings_before_testing_move(str(request.generation)))
+
+    def test_agent_applies_and_undoes_testing_sign_in_without_access_to_production_settings(self) -> None:
+        review = records(self.env, ReleaseReview).browse(self.number)
+        review.decision = "reject"
+        provider = self.env["auth.oauth.provider"].create(
+            {
+                "name": "Fixture sign-in",
+                "body": "Fixture sign-in",
+                "auth_endpoint": "https://old.example.test/authorize",
+                "validation_endpoint": "https://old.example.test/userinfo",
+            }
+        )
+        self.env["ir.model.data"].create(
+            {
+                "module": "launchplane",
+                "name": "fixture_sign_in",
+                "model": "auth.oauth.provider",
+                "res_id": provider.id,
+            }
+        )
+        with self._routine_publisher() as (_, headers):
+            publisher = self.store.description(self.product).publisher
+            if publisher is None:
+                raise AssertionError("The test product has no publisher.")
+            odoo = {
+                "repository": publisher.repository,
+                "workflow": publisher.workflow,
+                "image": publisher.image,
+                "addons_path": ["/odoo/addons"],
+                "modules": ["base"],
+                "attachment": "Fixture witness",
+                "sha256": "a" * 64,
+                "testing": {
+                    "endpoints": [{"hostname": "id.example.test", "address": "192.0.2.40"}],
+                    "sign_in_providers": {
+                        "launchplane.fixture_sign_in": {
+                            "client_id": "test-audience",
+                            "auth_endpoint": "https://id.example.test/authorize",
+                            "validation_endpoint": "https://id.example.test/userinfo",
+                        }
+                    },
+                },
+            }
+            self.product["description"] = {"database": {"image": "postgres:18"}, "odoo": odoo}
+            legacy = self.store.admit(
+                Asked(product=str(self.product.name), lane="testing", work=Work.REFRESH, legacy_import="a" * 64),
+                self.env.uid,
+                "legacy-sign-in-fixture",
+            )
+            model = records(self.env, MoveRequest)
+            self._finish_testing(model.browse(legacy.id), self.reading)
+            route = f"/lanes/{self.product.name}"
+            selection = {"sign_in_provider": "launchplane.fixture_sign_in"}
+            for lane in ("production", "preview-7", "testing"):
+                response = self.url_open(f"{route}/{lane}/settings", json={"sizing": None}, headers=headers)  # pyright: ignore[reportUnknownMemberType]
+                self.assertEqual(response.status_code, 403, response.text)
+            unknown = self.url_open(f"{route}/testing/settings", json={"sign_in_provider": "unknown"}, headers=headers)  # pyright: ignore[reportUnknownMemberType]
+            self.assertEqual(unknown.status_code, 422, unknown.text)
+            saved = self.url_open(f"{route}/testing/settings", json=selection, headers=headers)  # pyright: ignore[reportUnknownMemberType]
+            self.assertEqual(saved.status_code, 200, saved.text)
+            for number, expected in enumerate((selection, {})):
+                admitted = self._run_move(headers | {"Idempotency-Key": f"test-sign-in-{number}"})
+                self.assertEqual(admitted.status_code, 202, admitted.text)
+                deploy = model.browse(admitted.json()["id"])
+                product = self.store.product_for_move(str(deploy.generation))
+                self.assertEqual(product.testing_settings, expected)
+                self.assertIsNotNone(self.store.settings_before_testing_move(str(deploy.generation)))
+                if number == 0:
+                    undone = self.url_open(  # pyright: ignore[reportUnknownMemberType]
+                        f"{route}/testing/settings", json={"sign_in_provider": None}, headers=headers
+                    )
+                    self.assertEqual(undone.status_code, 200, undone.text)
+                    self.assertEqual(self.store.product_for_move(str(deploy.generation)).testing_settings, selection)
+                if product.odoo is None:
+                    raise AssertionError("The testing deploy did not load its Odoo settings.")
+                script = product.odoo.apply_testing(product.testing_settings)[-1].split("<<'ODOO'\n", 1)[1].rsplit("\nODOO", 1)[0]
+                with patch.object(self.env.cr, "commit", side_effect=self.env.cr.flush):
+                    exec(script, {"env": self.env})  # noqa: S102
+                self.assertEqual(bool(provider["enabled"]), bool(expected))
+                self.assertEqual(
+                    provider["validation_endpoint"], "https://id.example.test/userinfo" if expected else "https://disabled.invalid/"
+                )
+                self._finish_testing(deploy, self.reading)
+            self.url_open(f"{route}/testing/settings", json=selection, headers=headers)  # pyright: ignore[reportUnknownMemberType]
+            failed = self._run_move(headers | {"Idempotency-Key": "test-sign-in-failed"})
+            self.assertEqual(failed.status_code, 202, failed.text)
+            stopped = model.browse(failed.json()["id"])
+            self._finish_testing(stopped, self.reading, done=False)
+            self.url_open(f"{route}/testing/settings", json={"sign_in_provider": None}, headers=headers)  # pyright: ignore[reportUnknownMemberType]
+            recovery = self._run_move(headers | {"Idempotency-Key": "test-sign-in-recovery"})
+            self.assertEqual(recovery.status_code, 202, recovery.text)
+            undo = model.browse(recovery.json()["id"])
+            self.assertIsNone(self.store.settings_before_testing_move(str(undo.generation)))
+            self._record_testing_pause(stopped)
+            self.assertIsNotNone(self.store.settings_before_testing_move(str(undo.generation)))
+            stopped.record_end(Stands.CANCELLED, {"release_verdict": Verdict.ABANDONED})
+            self.assertIsNotNone(self.store.settings_before_testing_move(str(undo.generation)))
+            self._finish_testing(undo, self.reading, done=False)
+
+            for lane in ("testing", "preview-7"):
+                automatic = self.store.new_request(
+                    self.env,
+                    Asked(product=str(self.product.name), lane=lane, work=Work.MOVE, run=123),
+                    self.product,
+                    self.store.description(self.product),
+                    self.env.uid,
+                    BUILD,
+                    event=True,
+                    agent_move=True,
+                )
+                self.assertFalse(automatic.testing_settings_move)
+                self.assertEqual(self.store.product_for_move(str(automatic.generation)).testing_settings, {})
+                self.assertIsNone(self.store.settings_before_testing_move(str(automatic.generation)))
 
     def test_manual_refresh_does_not_reuse_a_recent_copy_of_displaced_production_data(self) -> None:
         request = self.store.admit(Asked(product=self.proof.product, lane="testing", work=Work.REFRESH), self.env.uid, "new-source")
@@ -4007,7 +4354,7 @@ class TestReleaseReviews(HttpCase):
             # noinspection PyUnnecessaryCast
             agent = cast(models.BaseModel, new_test_user(self.env, login="release-card-agent", groups="launchplane.group_agent"))  # pyright: ignore[reportUnknownArgumentType]
             for actor in (self.env.ref("base.user_root"), agent):
-                review.write({"asked_by_id": actor.id})
+                review.write({"asked_by_id": actor.id, "relayed_by_id": actor.id})
                 page = document_fromstring(self.url_open("/release-reviews").content)  # pyright: ignore[reportUnknownMemberType]
                 self.assertNotIn(actor["name"], page.text_content())
                 local_time = page.findtext(".//section//time", default="")
