@@ -63,41 +63,55 @@ class FullCollection:
             self.groups.setdefault(name, []).append(node)
 
 
-def case_result(node: str, reports: list[tuple[str, str]], skipped: dict[str, str], assignment: Path) -> str | None:
+def case_result(node: str, reports: list[tuple[str, str]], skipped: dict[str, str], source: str) -> str | None:
+    if len({phase for phase, _ in reports}) != len(reports):
+        raise ValueError(f"{node!r} has duplicate phase results.")
     if reports == PASS:
         return None
     if reports in SKIPS and node in skipped:
         return skipped[node]
-    raise ValueError(f"{assignment.name}: {node} did not pass or report an allowed skip: {reports}")
+    raise ValueError(f"{source}: {node!r} did not pass or report an allowed skip: {reports}")
 
 
-def shard_results(shard: Path) -> dict[str, str | None]:
+def report_results(lines: Iterable[str], expected: Iterable[str], source: str) -> dict[str, str | None]:
     phases: dict[str, list[tuple[str, str]]] = defaultdict(list)
     skipped: dict[str, str] = {}
     exit_status: int | None = None
-    with shard.with_suffix(".jsonl").open() as stream:
-        for line in stream:
-            report: dict[str, Any] = json.loads(line)
-            if report["$report_type"] == "TestReport":
-                if exit_status is not None:
-                    raise ValueError(f"{shard.name} contains case reports after the session finished.")
-                outcome = "xfail" if "wasxfail" in report else report["outcome"]
-                node = report["nodeid"]
-                phases[node].append((report["when"], outcome))
-                if outcome == "skipped" and (reason := report["longrepr"]):
-                    skipped[node] = reason[2].removeprefix("Skipped: ")
-            elif report["$report_type"] == "SessionFinish":
-                status = report["exitstatus"]
-                if exit_status is not None or type(status) is not int:
-                    raise ValueError(f"{shard.name} needs one valid pytest session exit status.")
-                exit_status = status
-    results = {node: case_result(node, reports, skipped, shard) for node, reports in phases.items()}
-    expected = Counter(shard.read_text().splitlines())
-    if not expected or expected != Counter(results.keys()):
-        raise ValueError(f"{shard.name} did not complete every assigned case.")
+    for line in lines:
+        report: dict[str, Any] = json.loads(line, object_pairs_hook=unique_fields)
+        if report["$report_type"] == "TestReport":
+            node = report["nodeid"]
+            if exit_status is not None:
+                raise ValueError(f"{node!r} was reported after the session finished.")
+            outcome = "xfail" if "wasxfail" in report else report["outcome"]
+            phases[node].append((report["when"], outcome))
+            if outcome == "skipped" and (reason := report["longrepr"]):
+                skipped[node] = reason[2].removeprefix("Skipped: ")
+        elif report["$report_type"] == "SessionFinish":
+            status = report["exitstatus"]
+            if exit_status is not None or type(status) is not int:
+                raise ValueError("Expected one valid pytest session exit status.")
+            exit_status = status
+    assigned = set(expected)
+    if unexpected := phases.keys() - assigned:
+        raise ValueError(f"Unexpected cases: {sorted(unexpected)}.")
+    results = {node: case_result(node, reports, skipped, source) for node, reports in phases.items()}
+    if not assigned or assigned != results.keys():
+        raise ValueError(f"The report did not complete every assigned case. Missing: {sorted(assigned - results.keys())}.")
     if exit_status != 0:
-        raise ValueError(f"{shard.name} did not finish successfully (pytest exit: {exit_status}).")
+        raise ValueError(f"Pytest did not finish successfully (exit: {exit_status}).")
     return results
+
+
+def shard_results(shard: Path) -> dict[str, str | None]:
+    try:
+        expected = shard.read_text().splitlines()
+        if repeated := [node for node, count in Counter(expected).items() if count != 1]:
+            raise ValueError(f"Duplicate assignments: {repeated}.")
+        with shard.with_suffix(".jsonl").open() as stream:
+            return report_results(stream, expected, shard.name)
+    except (IndexError, KeyError, TypeError, ValueError, OSError) as error:
+        raise ValueError(f"{shard.name}: {error}") from None
 
 
 def nightly_receipt(

@@ -32,7 +32,19 @@ jobs:
           docker compose exec -T odoo tar -cf - -C /opt/launchplane/addons helpdesk_mgmt/controllers -C /odoo/addons portal/controllers -C /opt/extra_addons authentik_sso/controllers authentik_sso/tests/fixtures | tar -C ../../.venv/odoo-src/odoo/addons -xf -
           ln -s "$GITHUB_WORKSPACE/addons/helpdesk_mgmt_team_portal_scope" ../../.venv/odoo-src/odoo/addons/
       - run: uv run pyright
-      - run: uv run pytest
+      - run: uv run pytest --ignore=tests/test_bed_dns.py
+      - name: Test the bed DNS wrapper
+        run: uv run pytest tests/test_bed_dns.py --report-log "$RUNNER_TEMP/reports.jsonl"
+      - id: bed-report
+        if: ${{ github.event_name == 'push' && !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: bed-report-dns-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/reports.jsonl
+          if-no-files-found: error
+      - name: Bed report ${{ steps.bed-report.outputs.artifact-id }}
+        if: ${{ !cancelled() && steps.bed-report.outputs.artifact-id != '' }}
+        run: ':'
       - run: uv run python -m tests.watch --local-http --project "$COMPOSE_PROJECT_NAME"
       - run: uv run playwright install chromium --only-shell
       - name: Open a failed release on the installed Odoo
