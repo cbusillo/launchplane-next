@@ -2710,7 +2710,7 @@ class TestReleaseReviews(HttpCase):
             picture = (Path(__file__).parents[1] / "static/description/icon.png").read_bytes()
             attrs = {"name": "fixture picture", "raw": picture, "public": True}
             public, message_photo = attachments.create([attrs, attrs])
-            note["attachment_ids"] = [fields.Command.link(cast(int, message_photo.id))]
+            note["attachment_ids"] = [fields.Command.set(message_photo.ids)]
             field_file = attachments.create(attrs | {"res_model": "res.partner", "res_id": partner.id, "res_field": "image_1920"})
             static = self.env.ref("web.image_placeholder")
             private_file = Path(folder) / str(private["store_fname"])
