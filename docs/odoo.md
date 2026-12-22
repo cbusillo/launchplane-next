@@ -87,9 +87,10 @@ On a saved Product form, use **Testing and preview placement**. Enter `testing` 
 such as `preview-17`, select an attached host, and choose **Assign host**. This assigns that lane only.
 
 An operator using the Launchplane bearer can send `POST /lanes/example-shop/testing/host` with
-`{"host":"testing-worker"}`. Repeating the same placement is safe. The reader checks both hosts and
-refuses a lane with a running instance, a data set or an unfinished request. An agent cannot choose
-a host that serves Live production.
+`{"host":"testing-worker"}`. Repeating the same placement is safe. Retire any remaining instance, service
+or route, clear the lane's data, and finish its requests before changing hosts. An agent cannot choose
+a host that serves Live production. A single-instance product keeps testing on its production host and
+has no previews. Placing a preview alone does not reserve an automatic preview slot.
 
 ### Publisher credentials for the addon
 

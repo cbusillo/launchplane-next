@@ -26,7 +26,7 @@ from ..hosts import Host, HostRecord
 from ..operations import Call, Operation, Reply, authentication, perform_for_actor
 from ..reports import LIVE, Product
 from ..requests import LaneRegistration, MoveRequest, records
-from ..store import RequestStore
+from ..store import RequestStore, check_preview_limit, reserved_previews
 from .test_boundary import reader_key
 
 
@@ -223,6 +223,21 @@ class TestPlacement(HttpCase):
         )
         self.assertEqual(request["applied_settings"], {SIZE_SETTING: size.model_dump()})
         self.assertEqual(description.with_testing_settings(store.move_settings(request)).testing_settings, {})
+
+    def test_placing_empty_previews_does_not_reserve_slots_or_enqueue_close_checks(self) -> None:
+        for number in range(1, 7):
+            self.assertEqual(self.assign(f"preview-{number}").status_code, 200)
+        settings_only = self.registrations.create({"product_id": self.product.id, "name": "preview-20", "host_id": self.source.id})
+        for slots in (False, True):
+            self.assertEqual(reserved_previews(self.env, self.product.ids[0], slots=slots), {str(settings_only.name)})
+
+        check_preview_limit(self.env, self.product, "preview-6")
+        store = RequestStore(self.env.registry, Gate(process_secrets), host_id=self.target.ids[0])
+        asked = Asked(product=str(self.product.name), lane="preview-6", work=Work.MOVE, build="fixture")
+        store.new_request(
+            self.env, asked, self.product, store.description(self.product), self.agent_id, "fixture", event=False, agent_move=True
+        )
+        self.assertEqual(reserved_previews(self.env, self.product.ids[0], slots=True), {str(settings_only.name), asked.lane})
 
     def test_refuses_retained_lane_data_without_a_running_instance(self) -> None:
         pair = DataSet(product=str(self.product.name), lane="testing", data_set="retained", networks=(), databases=(), volumes=())

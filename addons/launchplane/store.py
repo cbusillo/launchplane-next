@@ -456,7 +456,7 @@ def affects_reservation(row: MoveRequest) -> bool:
 
 def reserved_previews(env: api.Environment, product_id: int, *, slots: bool = False) -> set[str]:
     registrations = records(env, LaneRegistration).search([("product_id", "=", product_id)])
-    previews = {str(row.name) for row in registrations if PREVIEW.fullmatch(str(row.name))}
+    previews = {str(row.name) for row in registrations if PREVIEW.fullmatch(str(row.name)) and not row.placement_only}
     requests = records(env, MoveRequest).search([("product_id", "=", product_id), ("lane", "in", list(previews))], order="id desc")
     for name, history in requests.grouped("lane").items():
         latest = next((row for row in history if not slots or affects_reservation(row)), None)
@@ -1380,7 +1380,7 @@ class RequestStore:
         agent_move: bool,
         testing_selection: dict[str, object] | None = None,
     ) -> MoveRequest:
-        lanes = env["launchplane.lane.registration"]
+        lanes = records(env, LaneRegistration)
         registration = lanes.search([("product_id", "=", product.id), ("name", "=", asked.lane)], limit=1)
         if not registration:
             if not self.matches_host(product["host_id"].id):
@@ -1397,6 +1397,8 @@ class RequestStore:
             raise Refused("The lane's host changed during admission. Retry the request.")
         elif not registration["host_id"] and self.host_id:
             registration.write({"host_id": self.host_id})
+        if registration.placement_only:
+            registration.placement_only = False
         settings: dict[str, object] = registration["settings"] or {}
         sizing = {SIZE_SETTING: settings[SIZE_SETTING]} if SIZE_SETTING in settings else {}
         return records(env, MoveRequest).create(
@@ -1702,7 +1704,10 @@ class RequestStore:
                 description = description.with_testing_settings(actual)
             description.with_lane_size(actual)
             if lane:
-                lane.write({"settings": actual})
+                values: dict[str, object] = {"settings": actual}
+                if lane.placement_only:
+                    values["placement_only"] = False
+                lane.write(values)
             else:
                 lanes.create({"product_id": product.id, "name": lane_name, "host_id": self.host_id or False, "settings": actual})
             return actual

@@ -78,7 +78,13 @@ def place_registered_lane(env: api.Environment, product: Product, lane: str, des
 
     if not registered:
         registrations.create(
-            {"product_id": product.id, "name": lane, "host_id": destination.id, "settings": description.lane_settings()}
+            {
+                "product_id": product.id,
+                "name": lane,
+                "host_id": destination.id,
+                "settings": description.lane_settings(),
+                "placement_only": lane != "testing",
+            }
         )
     elif registered["host_id"] != destination:
         registered.write({"host_id": destination.id})
