@@ -129,7 +129,17 @@ def qualifying(actions: Actions, downloaded: Callable[[int], bytes] | None = Non
 
 
 def test_only_assigned_cases_count_and_the_same_good_run_can_be_read_twice(actions: Actions) -> None:
-    assert qualifying(actions) == qualifying(actions) == {HOSTED: None, DNS: None}
+    reads: list[int] = []
+
+    def download(artifact: int) -> bytes:
+        reads.append(artifact)
+        return actions.reports[artifact]
+
+    assert qualifying(actions, download) == {HOSTED: None, DNS: None}
+    first = reads.copy()
+    reads.clear()
+    assert qualifying(actions, download) == {HOSTED: None, DNS: None}
+    assert reads == first and len(reads) == len(actions.reports)
 
 
 @pytest.mark.parametrize(
@@ -246,3 +256,13 @@ def test_a_rerun_started_while_reading_cannot_mix_attempts(actions: Actions) -> 
 
     with pytest.raises(ValueError, match="Run 1"):
         qualifying(actions, downloading)
+
+
+def test_a_failed_planner_is_reported_before_missing_matrix_results(actions: Actions) -> None:
+    planner = actions.jobs[1][1]
+    planner["conclusion"] = "failure"
+    actions.jobs[1] = [planner]
+    with pytest.raises(ValueError) as refused:
+        qualifying(actions, lambda _: pytest.fail("A failed plan must not read artifacts."))
+    assert HOSTED not in str(refused.value)
+    assert str(actions.runs[HOSTED_WORKFLOW]["id"]) in str(refused.value)
