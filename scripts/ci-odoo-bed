@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+set -euo pipefail
+[[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]]
+umask 077
+out=$1
+mkdir -p "$out"
+scratch_dir=$(mktemp -d)
+control=lp-tb300
+scratch=lp-tb300-host
+odoo=tests/test_bed_odoo.py
+executor=tests/test_bed_odoo_executor.py
+started=$SECONDS
+cleanup() {
+    printf 'Total seconds: %d\n' "$((SECONDS - started))" >> "$out/timing.txt"
+    sudo lxc delete --force "$control" "$scratch" >/dev/null 2>&1 || true
+    rm -rf "$scratch_dir"
+}
+trap cleanup EXIT
+
+uv run python -m tests.nightly_results --collect "$out/collection.json" "$(git rev-parse HEAD)" > "$out/collect.log"
+jq -r --arg odoo "$odoo" --arg executor "$executor" \
+    'keys[] | select(startswith($odoo + "::") or startswith($executor + "::"))' \
+    "$out/collection.json" > "$out/selected.txt"
+
+if ! snap list lxd >/dev/null 2>&1; then sudo snap install lxd --channel=5.21/stable; fi
+sudo lxd waitready --timeout=120
+sudo lxd init --auto --storage-backend dir
+sudo modprobe overlay
+sudo modprobe nf_tables
+sudo modprobe tcp_diag
+ssh-keygen -q -t ed25519 -N '' -f "$scratch_dir/key"
+allocation=$(python3 -c 'from uuid import uuid4; print(uuid4())')
+
+prepare() {
+    local guest=$1
+    sudo lxc launch ubuntu:24.04 "$guest" \
+        -c security.nesting=true -c security.syscalls.intercept.mknod=true -c security.syscalls.intercept.setxattr=true
+    sudo lxc exec "$guest" -- bash -ec '
+        cloud-init status --wait
+        apt-get update -qq
+        DEBIAN_FRONTEND=noninteractive apt-get install -yq --no-install-recommends \
+            docker.io docker-buildx docker-compose-v2 openssh-server nftables iproute2 curl
+        systemctl start docker.service ssh.service
+        install -d -m 0700 /root/.ssh
+    '
+    sudo lxc file push --mode=0600 "$scratch_dir/key.pub" "$guest/root/.ssh/authorized_keys"
+    printf '%s\n' "$allocation" | sudo lxc exec "$guest" -- sh -ec 'umask 077; cat > /etc/launchplane-bed-allocation'
+}
+prepare "$control" &
+control_pid=$!
+prepare "$scratch"
+wait "$control_pid"
+
+address() {
+    sudo lxc exec "$1" -- ip -4 -o addr show dev eth0 scope global | awk 'NR==1 { split($4, value, "/"); print value[1] }'
+}
+control_ip=$(address "$control")
+scratch_ip=$(address "$scratch")
+test -n "$control_ip" && test -n "$scratch_ip" && test "$control_ip" != "$scratch_ip"
+printf '%s %s.shiny\n%s %s.shiny\n' "$control_ip" "$control" "$scratch_ip" "$scratch" | sudo tee -a /etc/hosts >/dev/null
+printf '%s %s.shiny\n' "$scratch_ip" "$scratch" | sudo lxc exec "$control" -- tee -a /etc/hosts >/dev/null
+for guest in "$control" "$scratch"; do
+    printf '%s.shiny %s\n' "$guest" "$(sudo lxc exec "$guest" -- cut -d ' ' -f 1,2 /etc/ssh/ssh_host_ed25519_key.pub)"
+done > "$scratch_dir/known_hosts"
+
+uv run python - "$scratch_dir" "$control_ip" "$scratch_ip" <<'PY'
+import sys
+from pathlib import Path
+from tests.bed_dns import write_guest_wrapper
+
+folder = Path(sys.argv[1])
+for role, name, address in zip(("control", "scratch"), ("lp-tb300", "lp-tb300-host"), sys.argv[2:], strict=True):
+    write_guest_wrapper(folder / f"lp-{role}-tb300", f"{name}.shiny", address, folder / "key", folder / "known_hosts")
+PY
+export LAUNCHPLANE_URL="http://$control.shiny:8701"
+export LAUNCHPLANE_SCRATCH_ADDRESS="$scratch.shiny"
+export LAUNCHPLANE_CONTROL_SHELL="$scratch_dir/lp-control-tb300"
+export LAUNCHPLANE_SCRATCH_SHELL="$scratch_dir/lp-scratch-tb300"
+export LAUNCHPLANE_BED_CONTROL_IP="$control_ip" LAUNCHPLANE_BED_SCRATCH_IP="$scratch_ip"
+export LAUNCHPLANE_BED_ALLOCATION="$allocation"
+
+modules=("$executor")
+blocked=0
+builds=$(uv run python -c 'from tests.recorded_git_host import RUN, LATER_RUN, build_of; print(build_of(RUN), build_of(LATER_RUN))')
+if sudo lxc exec "$scratch" -- bash -ec 'for image; do docker pull "$image"; done' trial $builds > "$out/tk-pull.log" 2>&1; then
+    modules=("$odoo" "$executor")
+else
+    grep -F "$odoo::" "$out/selected.txt" > "$out/blocked-tk.txt"
+    blocked=1
+fi
+printf 'Machine and fixture discovery seconds: %d\n' "$((SECONDS - started))" > "$out/timing.txt"
+test_started=$SECONDS
+status=0
+./scripts/setup-bed-tests --public-fixtures -- uv run pytest -q -ra --durations=0 \
+    --report-log "$out/reports.jsonl" "${modules[@]}" || status=$?
+printf 'Test setup and pytest seconds: %d\n' "$((SECONDS - test_started))" >> "$out/timing.txt"
+((status == 0 && blocked == 0))
