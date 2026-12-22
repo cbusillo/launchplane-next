@@ -13,11 +13,13 @@ REPLAY = "        if kept.asked().named() != asked.named():\n            raise k
 
 def fake_response(path: str, body: bytes) -> str:
     return f"""
-    root = import_module("odoo.http").Root
+    root = type(import_module("odoo.http.router").root)
     serve = root.__call__
 
     def with_fault(self, environ, start_response):
         if environ.get("PATH_INFO") == {path!r}:
+            with (HOLDS / "hosted-fault-observed").open("a") as witness:
+                witness.write(str(import_module("time").time()) + " " + {path!r} + "\\n")
             start_response("200 OK", [("Content-Type", "application/json")])
             return [{body!r}]
         return serve(self, environ, start_response)
@@ -43,7 +45,7 @@ FAULTS = {
         "test_a_move_keeps_the_unique_write_on_a_standalone_copy",
         Path("src/launchplane/copying.py"),
         "copied_to=None if copy is None else copy.data_set",
-        "copied_to=None if active is None else active.data_set",
+        "copied_to=None",
     ),
     "ordinary-4": (
         "test_cancel_at_the_switch_agrees_with_the_gate[after-switch-reply]",

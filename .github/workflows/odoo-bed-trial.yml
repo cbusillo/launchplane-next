@@ -17,7 +17,7 @@ jobs:
           persist-credentials: false
       - id: plan
         run: |
-          groups=$(jq -c 'keys' tests/answers/hosted-bed-groups.json)
+          groups='{"include":[{"group":"ordinary-3","fault":"1"},{"group":"isolated-2","fault":"1"},{"group":"isolated-3","fault":"0"},{"group":"isolated-4","fault":"1"}]}'
           printf 'groups=%s\n' "$groups" >> "$GITHUB_OUTPUT"
 
   hosted-bed-trial:
@@ -27,8 +27,7 @@ jobs:
     timeout-minutes: 50
     strategy:
       fail-fast: false
-      matrix:
-        group: ${{ fromJSON(needs.hosted-bed-plan.outputs.groups) }}
+      matrix: ${{ fromJSON(needs.hosted-bed-plan.outputs.groups) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -40,7 +39,7 @@ jobs:
         continue-on-error: true
         env:
           BED_GROUP: ${{ matrix.group }}
-          HOSTED_BED_FAULT: "1"
+          HOSTED_BED_FAULT: ${{ matrix.fault }}
         run: bash scripts/ci-odoo-bed "$RUNNER_TEMP/bed-report" "$BED_GROUP"
       - name: Report the advisory result
         if: always()

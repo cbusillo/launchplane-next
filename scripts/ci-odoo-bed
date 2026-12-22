@@ -115,6 +115,9 @@ if [[ $group == public-odoo ]]; then plugins=(-p tests.hosted_odoo_fixture); fi
 ./scripts/setup-bed-tests --public-fixtures -- uv run pytest -q -ra --durations=0 \
     --report-log "$out/reports.jsonl" "${plugins[@]}" "@$out/reports.args" 2>&1 | tee "$out/pytest.log" || status=$?
 printf 'Test setup and pytest seconds: %d\n' "$((SECONDS - test_started))" >> "$out/timing.txt"
+if [[ ${HOSTED_BED_FAULT:-} == 1 ]]; then
+    "$LAUNCHPLANE_CONTROL_SHELL" "test ! -r /opt/launchplane-odoo/deploy/odoo/holds/hosted-fault-observed || cat /opt/launchplane-odoo/deploy/odoo/holds/hosted-fault-observed" > "$out/fault-observed.txt" || true
+fi
 if ((status == 0)); then
     uv run python -c 'from pathlib import Path; from tests.nightly_results import shard_results; import sys; shard_results(Path(sys.argv[1]))' \
         "$out/reports.args" || status=$?
