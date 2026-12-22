@@ -2722,7 +2722,7 @@ class TestReleaseReviews(HttpCase):
                 "env": self.env,
                 "marker_name": str(marker["name"]),
                 "marker_digest": sha256(payload).hexdigest(),
-                "declared": {"res.partner": {"email": "fixture-{id}@example.invalid"}},
+                "declared": {"res.partner": {"function": "Fixture role"}},
                 "photo_rules": {},
                 "image_detail": "/fixture/1",
                 "initial_picture_scrub": True,
@@ -2737,7 +2737,7 @@ class TestReleaseReviews(HttpCase):
             added = attachments.create(attrs)
             exec(scrub, context)  # noqa: S102 verify an update cannot add new retained pictures
             self.assertEqual(company["name"], "Website brand")
-            self.assertFalse(company["email"])
+            self.assertFalse(company["email"] or partner["email"])
             for private_contact in other["partner_id"] | partner:
                 self.assertEqual(private_contact.name, f"Contact {private_contact.id}")
             self.assertFalse(added.exists())
@@ -2748,7 +2748,7 @@ class TestReleaseReviews(HttpCase):
             self.assertFalse(message_photo.exists())
             self.assertFalse(private_file.exists())
             self.assertEqual(bytes(marker["raw"]), payload)
-            self.assertEqual(partner["email"], f"fixture-{partner.id}@example.invalid")
+            self.assertEqual(partner["function"], "Fixture role")
             self.assertTrue(bank.exists())
             self.assertEqual(bank["account_number"], f"fixture-{bank.id}")
             self.assertEqual(bank["holder_name"], "Fixture holder")

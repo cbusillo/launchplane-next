@@ -66,8 +66,7 @@ uv run scripts/stage-legacy-import.py --catalog "$CATALOG" --volume "$VOLUME" \
 Send `{"legacy_import":"<receipt digest>"}` as an administrator to
 `POST /lanes/<product>/testing/refresh` with a fresh idempotency key. The worker
 checks the receipt and package before the restored database has a listener.
-Set the product's normal attachment check to a known synthetic file in the
-paired data. Import keeps the check marker and local pictures available to a signed-out visitor.
+Use a known synthetic attachment as the paired data check. Import keeps it and the local pictures a signed-out visitor can fetch.
 It keeps each served website’s company name because signed-out visitors can see it.
 Name replacement still applies when the company contact is a person’s contact or a user.
 The scrub clears company contact details and other private records, aliases accounts, and disables outgoing payments.

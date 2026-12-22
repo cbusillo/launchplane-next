@@ -370,7 +370,8 @@ def website_company_contacts(sites):
                 if field.store and field.type == "many2one" and field.comodel_name == "res.partner"
                 for number in sites[field.name].ids}
     return sites.company_id.filtered(lambda c: c.name == c.partner_id.name).partner_id.with_context(active_test=False).filtered(
-        lambda partner: partner.id not in contacts and not partner.user_ids and (partner.is_company or not partner.parent_id)
+        lambda partner: partner.id not in contacts and not (partner.user_ids or getattr(partner, "employee_ids", ()))
+        and partner.type != "private" and (partner.is_company or not partner.parent_id)
     )
 """
 
@@ -654,9 +655,9 @@ def public_pictures():
             observed[str(attachment.id)] = digest
     return observed
 
-if "website.page" in env and not image_detail:
-    raise SystemExit("Set a testing image detail path before importing a website.")
 sites = public_websites()
+if sites and not image_detail:
+    raise SystemExit("Set a testing image detail path before importing a website.")
 manifest = store.parent / ".launchplane-public-pictures"
 observed = public_pictures()
 names = {str(partner.id): hashlib.sha256(partner.name.encode()).hexdigest() for partner in website_company_contacts(sites)}
