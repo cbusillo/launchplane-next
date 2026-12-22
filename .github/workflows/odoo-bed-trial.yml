@@ -17,7 +17,7 @@ jobs:
           persist-credentials: false
       - id: plan
         run: |
-          groups='["public-odoo"]'
+          groups=$(jq -c 'keys' tests/answers/hosted-bed-groups.json)
           printf 'groups=%s\n' "$groups" >> "$GITHUB_OUTPUT"
 
   hosted-bed-trial:
@@ -40,6 +40,7 @@ jobs:
         continue-on-error: true
         env:
           BED_GROUP: ${{ matrix.group }}
+          HOSTED_BED_FAULT: "1"
         run: bash scripts/ci-odoo-bed "$RUNNER_TEMP/bed-report" "$BED_GROUP"
       - name: Report the advisory result
         if: always()

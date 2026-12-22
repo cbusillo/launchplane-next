@@ -21,6 +21,11 @@ trap cleanup EXIT
 
 uv run python -m tests.nightly_results --collect "$out/collection.json" "$(git rev-parse HEAD)" > "$out/collect.log"
 uv run python -m tests.hosted_bed_plan "$out/collection.json" "$group" "$out/reports.args"
+if [[ ${HOSTED_BED_FAULT:-} == 1 ]]; then
+    target=$(uv run python -m tests.hosted_bed_faults "$group")
+    grep -Fxq -- "$target" "$out/reports.args"
+    printf '%s\n' "$target" | tee "$out/reports.args" > "$out/planted-fault.txt"
+fi
 
 if ! snap list lxd >/dev/null 2>&1; then sudo snap install lxd --channel=5.21/stable; fi
 sudo lxd waitready --timeout=120
