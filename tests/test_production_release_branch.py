@@ -128,8 +128,10 @@ esac
         runner / "upgrade-offline",
         """
 if [[ ${BACKUP_WAIT:-} ]]; then exit 75; fi
+if [[ ${PREFLIGHT_BROKEN:-} ]]; then exit 1; fi
 state=$LAUNCHPLANE_UPGRADE_DIRECTORY/offline-backups
 if [[ $1 == --restore ]]; then
+    if [[ ${RESTORE_FAILS:-} ]]; then exit 1; fi
     rm "$state/pending"
     touch "$state/recovered"
     exit 0
@@ -201,23 +203,53 @@ printf "LAUNCHPLANE_PRODUCTION_REVISION=%s\n" "$3" > "$LAUNCHPLANE_UPGRADE_DIREC
     monkeypatch.delenv("BACKUP_WAIT")
     (runner.parent / "public-lookup").unlink()
     monkeypatch.setenv("SIGN_IN_INTERRUPTED", "1")
+    monkeypatch.setenv("RESTORE_FAILS", "1")
     interrupted = subprocess.run([release], check=False)  # noqa: S603
     assert interrupted.returncode == 1
+    assert (runner.parent / "pending").exists()
+    monkeypatch.delenv("RESTORE_FAILS")
+    subprocess.run([release], check=True)  # noqa: S603
     assert (runner.parent / "recovered").exists()
-    assert not selected.exists() and not list(runner.parent.glob("*refused"))
+    (runner.parent / "public-lookup").unlink()
+    subprocess.run([release], check=True)  # noqa: S603
+    assert len(visits.read_text().splitlines()) == 3
+    assert not selected.exists()
     monkeypatch.delenv("SIGN_IN_INTERRUPTED")
+    preflight = runner.parent / "preflight-refused"
+    lookup = runner.parent / "public-lookup"
+    clock = tmp_path / "clock"
+    executable(scripts / "date", f"cat {clock}")
+    clock.write_text("10000")
+    preflight.write_text(f"{passed} {serving} 0\n")
+    monkeypatch.setenv("PREFLIGHT_BROKEN", "1")
+    assert subprocess.run([release], check=False).returncode == 1  # noqa: S603
+    _, _, _, retry_at, delay = preflight.read_text().split()
+
+    lookup.unlink()
+    subprocess.run([release], check=True)  # noqa: S603
+    assert len(visits.read_text().splitlines()) == 4
+    assert not selected.exists()
+
+    clock.write_text(retry_at)
+    assert subprocess.run([release], check=False).returncode == 1  # noqa: S603
+    _, _, _, next_retry, next_delay = preflight.read_text().split()
+    assert int(next_delay) > int(delay)
+    assert not selected.exists()
+
+    clock.write_text(next_retry)
+    monkeypatch.delenv("PREFLIGHT_BROKEN")
     executable(production.parent / "upgrade-offline", 'touch "$SELECTED.new"')
     (runner.parent / "public-lookup").unlink()
     future = {"unchanged": tip, "advanced": ahead, "rewritten": outside}[main_after_pull]
     monkeypatch.setenv("MAIN_AFTER_PULL", future)
     subprocess.run([release], check=True)  # noqa: S603
-    assert visits.read_text().splitlines() == [passed, passed, passed, passed]
+    assert visits.read_text().splitlines() == [passed] * 6
     assert git(remote, "rev-parse", "main") == future
     if main_after_pull == "rewritten":
         assert not selected.exists()
         return
     assert selected.read_text().strip() == passed
-    assert not status.exists()
+    assert not status.exists() and not preflight.exists()
     subprocess.run([runner / "upgrade-offline"], check=True)  # noqa: S603
     assert selected.with_suffix(".new").exists()
     assert (runner / "control-backup.py").read_bytes() == (production / "control-backup.py").read_bytes()
