@@ -23,7 +23,10 @@ export class AnswerBox extends Component {
         const resId = this.props.record.resId;
         this.newestMessage().then((newest) => (this.newest[resId] ??= newest), () => {});
         const timer = setInterval(() => this.refresh(), REFRESH_INTERVAL);
-        onWillDestroy(() => (clearInterval(timer), clearTimeout(this.settleTimer)));
+        onWillDestroy(() => {
+            clearInterval(timer);
+            clearTimeout(this.settleTimer);
+        });
     }
 
     get data() {

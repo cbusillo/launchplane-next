@@ -29,7 +29,9 @@ def text_of(data: dict[str, Any], key: str) -> str:
 
 
 def choices_of(value: object) -> list[Choice]:
+    # noinspection PyUnnecessaryCast
     rows = cast(list[object], value) if isinstance(value, list) else []
+    # noinspection PyUnnecessaryCast
     datas = [cast(dict[str, Any], row) if isinstance(row, dict) else {} for row in rows]
     return [
         Choice(position, text_of(data, "label"), text_of(data, "outcome"), data.get("recommended") is True, text_of(data, "reason"))

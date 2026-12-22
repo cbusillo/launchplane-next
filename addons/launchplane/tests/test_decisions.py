@@ -31,7 +31,7 @@ from launchplane.secret_scan import CONFIG, GITLEAKS, LineCounter, SecretScanUna
 from .. import decisions
 from ..requests import records
 
-CHOICES: list[dict[str, object]] = [
+CHOICES: list[dict[str, str | bool]] = [
     {"label": "Use the short name", "outcome": "The bucket is renamed on Friday.", "recommended": True, "reason": "Testers use it."},
     {"label": "Keep both", "outcome": "Both names stay."},
 ]
