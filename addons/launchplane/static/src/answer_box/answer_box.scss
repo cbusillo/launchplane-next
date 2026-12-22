@@ -14,6 +14,7 @@
 
     .lp_answer {
         order: 1;
+        margin-top: 0.75rem;
     }
 
     .lp_write {
@@ -44,8 +45,8 @@
         .lp_conversation {
             display: flex;
             flex-direction: column-reverse;
-            min-height: 12rem;
-            max-height: calc(100vh - 22rem);
+            // Odoo's Sass compiler would read max() as its own function.
+            max-height: unquote("max(12rem, calc(100vh - 22rem))");
             overflow-y: auto;
         }
     }
