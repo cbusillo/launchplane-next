@@ -2,16 +2,17 @@ import json
 import sys
 from collections import Counter
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+from http.client import IncompleteRead
 from io import StringIO
 from pathlib import Path
-from subprocess import PIPE, Popen
+from subprocess import PIPE, Popen, TimeoutExpired
 from threading import Barrier
 from unittest.mock import Mock
 
 import pytest
 
-from tests import backup_fixture, bed_host, nightly_beds
+from tests import backup_fixture, bed_host, nightly_beds, test_bed_copy
 from tests.backup_fixture import Bed
 from tests.bed_booking import run_while_booked
 from tests.bed_host import Guest
@@ -45,6 +46,37 @@ def test_group_plan_rejects_replacing_a_collected_case_with_a_duplicate(tmp_path
     group_plan_file(collection).write_text('{"g1":["first"],"g2":["first"]}')
     with pytest.raises(ValueError, match="every independently collected case"):
         read_group_plan({"first": [], "second": []}, collection)
+
+
+@pytest.mark.parametrize(
+    ("request_read", "worker_read", "expected"),
+    [
+        ((200, {"events": [{"did": "sent the route change"}]}), "worker line", '"did": "sent the route change"'),
+        (TimeoutError(), "worker line", "TimeoutError"),
+        (IncompleteRead(b""), TimeoutExpired("read worker logs", 10, output=b"worker line"), "IncompleteRead"),
+    ],
+)
+def test_copy_resume_timeout_preserves_worker_and_request_evidence(
+    monkeypatch: pytest.MonkeyPatch, request_read: object, worker_read: str | TimeoutExpired, expected: str
+) -> None:
+    ask = Mock(side_effect=[(202, {"id": 41}), request_read])
+    timeout = AssertionError("the bed did not reach the hold")
+    worker = Mock(side_effect=[worker_read])
+    monkeypatch.setattr(test_bed_copy, "ask", ask)
+    monkeypatch.setattr(test_bed_copy, "armed_for_address", Mock(return_value=nullcontext()))
+    monkeypatch.setattr(test_bed_copy, "reached", Mock(side_effect=timeout))
+    monkeypatch.setattr(test_bed_copy, "executor_container", Mock(return_value="test-worker"))
+    monkeypatch.setattr(test_bed_copy, "on_control", worker)
+
+    with pytest.raises(AssertionError) as failed:
+        test_bed_copy.test_losing_the_final_inventory_reply_rechecks_the_existing_clone()
+
+    assert failed.value is timeout
+    assert ask.call_args.args == ("/requests/41",)
+    assert worker.call_args.kwargs["timeout"] > 0
+    notes = "\n".join(failed.value.__notes__)
+    assert "worker line" in notes
+    assert expected in notes
 
 
 def test_host_retires_a_failed_allocation_and_preserves_the_booking_for_another_pair(
