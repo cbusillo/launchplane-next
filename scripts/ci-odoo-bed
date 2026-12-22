@@ -28,6 +28,7 @@ jq -r --arg odoo "$odoo" --arg executor "$executor" \
 if ! snap list lxd >/dev/null 2>&1; then sudo snap install lxd --channel=5.21/stable; fi
 sudo lxd waitready --timeout=120
 sudo lxd init --auto --storage-backend dir
+sudo lxc remote add ci-images https://images.lxd.canonical.com --protocol=simplestreams
 if sudo iptables -S DOCKER-USER >/dev/null 2>&1; then
     sudo iptables -I DOCKER-USER -i lxdbr0 -j ACCEPT
     sudo iptables -I DOCKER-USER -o lxdbr0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
@@ -40,13 +41,15 @@ allocation=$(python3 -c 'from uuid import uuid4; print(uuid4())')
 
 prepare() {
     local guest=$1
-    sudo lxc launch ubuntu:24.04 "$guest" \
+    sudo lxc launch ci-images:debian/13/cloud "$guest" \
         -c security.nesting=true -c security.syscalls.intercept.mknod=true -c security.syscalls.intercept.setxattr=true
     sudo lxc exec "$guest" -- bash -ec '
         cloud-init status --wait
-        apt-get update -qq
+        apt-get update -qq -o APT::Update::Error-Mode=any
         DEBIAN_FRONTEND=noninteractive apt-get install -yq --no-install-recommends \
-            docker.io docker-buildx docker-compose-v2 openssh-server nftables iproute2 curl
+            docker.io docker-buildx docker-compose openssh-server openssl nftables iproute2 curl
+        openssl version
+        openssl x509 -help 2>&1 | grep -F -- -not_after >/dev/null
         systemctl start docker.service ssh.service
         install -d -m 0700 /root/.ssh
     '
