@@ -45,25 +45,17 @@ on an ordinary refresh.
 
 The storage operator reads the production guest's existing PBS catalog through
 the approved storage path. Save the content list's data array privately and use
-its newest archive with successful verification. Restore that exact archive
-stopped. Make no attachment to the production guest. Read the backup's archived
-container mounts to identify the PostgreSQL cluster, its Odoo database and that
-database's filestore. Use only those two data inputs. Recover PostgreSQL with its
-matching major version in isolation, with the storage copy writable and no
-network. Use a trusted PostgreSQL image and generate a custom-format dump of the
-Odoo database with `pg_dump -Fc`. Measure the restore separately. Keep the copied
-guest stopped throughout.
+its newest verified archive. Keep the copied guest stopped and production
+unattached. Read the archived mounts to identify the paired database and
+filestore. Recover PostgreSQL on a writable copy with a trusted image of the
+same major version and no network. Export the database with `pg_dump -Fc` and
+measure the restore separately.
 
-On the assigned isolated control host, as the storage operator, use the testing
-database image already present on the host. Run the stage command with the
-deployment's private `legacy-imports` directory, owned by the worker and mode
-`0700`. The stage command loads into a new PostgreSQL cluster using the normal
-Launchplane database role and access rules. It prints the load and packaging
-times and the receipt digest. Supply the source volume ID and guest ID from the
-checked catalog and the ID of the testing product registration. The operator
-attests that the dump and files both came from that capture. The worker checks
-the capture receipt and bundle digest, and checks that the captured attachment
-paths resolve within the paired files before scrub.
+On the isolated control host, use the configured testing database image and a
+private worker-owned `legacy-imports` directory with mode `0700`. The operator
+attests that both inputs came from the named checked archive. The stage command
+loads a fresh managed cluster and prints the load and packaging times and the
+receipt digest. The worker checks that digest and the paired attachment paths.
 
 ```sh
 uv run scripts/stage-legacy-import.py --catalog "$CATALOG" --volume "$VOLUME" \

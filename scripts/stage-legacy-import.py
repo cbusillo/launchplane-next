@@ -62,7 +62,7 @@ def load_database(dump: Path, database: Path, image: str) -> None:
         "-ec",
         LOAD,
     ]
-    with dump.open("rb") as source:
+    with dump.open("rb", buffering=0) as source:
         if source.read(5) != b"PGDMP":
             raise LegacyImportError("Supply a PostgreSQL custom-format dump of the captured Odoo database.")
         source.seek(0)

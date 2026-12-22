@@ -1,9 +1,13 @@
+import subprocess
 from datetime import UTC, datetime
 from hashlib import sha256
 from io import BytesIO
+from os import read
 from pathlib import Path
+from runpy import run_path
 from tarfile import TarInfo
 from tarfile import open as tar_open
+from typing import BinaryIO
 
 import pytest
 
@@ -55,3 +59,16 @@ def test_changed_pair_is_refused_before_any_bytes_are_delivered(tmp_path: Path, 
     (tmp_path / staged / "plain.tar").write_bytes(b"other database or files")
     with pytest.raises(LegacyImportError, match="no longer match"), legacy_archive(tmp_path, source):
         pytest.fail("The unverified pair was opened for delivery.")
+
+
+def test_logical_loader_passes_the_dump_header_to_docker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    load = run_path(str(Path(__file__).parents[1] / "scripts/stage-legacy-import.py"))["load_database"]
+    dump = tmp_path / "source.dump"
+    dump.write_bytes(b"PGDMP" + bytes(8192))
+
+    def docker(_command: list[str], *, stdin: BinaryIO, **_options: object) -> subprocess.CompletedProcess[bytes]:
+        assert read(stdin.fileno(), 5) == b"PGDMP"
+        return subprocess.CompletedProcess([], 0)
+
+    monkeypatch.setattr(subprocess, "run", docker)
+    load(dump, tmp_path / "database", "postgres:18")
