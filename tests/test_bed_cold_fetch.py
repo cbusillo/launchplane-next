@@ -61,7 +61,7 @@ class Publication:
         finally:
             connection.close()
 
-    def move_by_run(self, image: str, *, actor: str | None = None) -> dict[str, Any]:
+    def move_by_run(self, image: str, *, as_seat: bool = False) -> dict[str, Any]:
         headers = {"Idempotency-Key": uuid4().hex}
         status, admitted = bed.ask(self.move, {"run": self.run}, headers=headers)
         assert status == 202 and admitted["build"] == image
@@ -71,8 +71,8 @@ class Publication:
         assert status == 200
         assert admitted["id"] in {row["id"] for row in queue["unfinished"] + queue["ended"]}
         ended = bed.request_ended(admitted["id"], seconds=600)
-        if actor:
-            assert admitted["asked_by"] == ended["asked_by"] == actor
+        if as_seat:
+            assert admitted["asked_by"] == ended["asked_by"] == "Seat"
             status, replay = bed.ask(self.move, {"run": self.run}, headers=headers)
             assert status == 202 and replay["id"] == ended["id"]
             assert not ended.get("release_changes") and not replay.get("release_changes")
@@ -124,8 +124,8 @@ def check_denial(image: str, previous: str) -> None:
     )
 
 
-def check_delivery(publication: Publication, image: str, *, actor: str | None = None) -> dict[str, Any]:
-    result = publication.move_by_run(image, actor=actor)
+def check_delivery(publication: Publication, image: str, *, as_seat: bool = False) -> dict[str, Any]:
+    result = publication.move_by_run(image, as_seat=as_seat)
     ref = shlex.quote(image)
     received = json.loads(bed.on_scratch(f"docker image inspect --format '{{{{json .RepoDigests}}}}' {ref}"))
     assert image in received
@@ -179,7 +179,7 @@ def test_cold_published_build(website_delivery: tuple[str, dict[str, Any]], monk
         )
         with monkeypatch.context() as identity:
             identity.setenv("LAUNCHPLANE_TEST_BEARER", agent["key"])
-            result = check_delivery(ODOO, odoo, actor=agent["login"])
+            result = check_delivery(ODOO, odoo, as_seat=True)
             for lane, expected in (("production", 403), ("preview-999", 422)):
                 status, refused = bed.ask(f"/lanes/{ODOO.product}/{lane}/move", {"run": ODOO.run})
                 assert status == expected, refused
