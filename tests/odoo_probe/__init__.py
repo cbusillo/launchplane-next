@@ -84,12 +84,9 @@ def record_switch_port(response_socket: Callable[..., Any]) -> Callable[..., Any
     def connected(client: Any, response: Any) -> Any:  # noqa: ANN401
         stream = response_socket(client, response)
         if delayed.get():
-            try:
-                with (HOLDS / "delay-switch.reached").open("r+") as marker:
-                    marker.write(str(stream.getsockname()[1]))
-                    marker.truncate()
-            except FileNotFoundError:
-                return stream
+            port = HOLDS / "delay-switch.port"
+            port.write_text(str(stream.getsockname()[1]))
+            port.replace(HOLDS / "delay-switch.reached")
         return stream
 
     return connected
