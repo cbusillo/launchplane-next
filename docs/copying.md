@@ -57,7 +57,7 @@ guest stopped throughout.
 On the assigned isolated control host, as the storage operator, use the testing
 database image already present on the host. Run the stage command with the
 deployment's private `legacy-imports` directory, owned by the worker and mode
-0700. The stage command loads into a new PostgreSQL cluster using the normal
+`0700`. The stage command loads into a new PostgreSQL cluster using the normal
 Launchplane database role and access rules. It prints the load and packaging
 times and the receipt digest. Supply the source volume ID and guest ID from the
 checked catalog and the ID of the testing product registration. The operator

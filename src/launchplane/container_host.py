@@ -1447,7 +1447,7 @@ class ContainerHost:
             raise ContainerHostRefused("Production data must enter testing through the private scrub path.")
         if restore.snapshot.facts.lane not in ("production", "testing", LEGACY_SOURCE):
             raise ContainerHostRefused("The restore needs a checked production archive or testing preview source.")
-        if (has_legacy_stream) != (restore.snapshot.facts.lane == LEGACY_SOURCE):
+        if has_legacy_stream != (restore.snapshot.facts.lane == LEGACY_SOURCE):
             raise ContainerHostRefused("A legacy restore needs the staged database and filestore.")
 
     def prepare_restore_network(self, restore: RestoreDataSet) -> None:

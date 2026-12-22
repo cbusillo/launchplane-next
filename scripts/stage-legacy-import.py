@@ -41,7 +41,7 @@ def newest_checked(catalog: Path, volume: str, guest: int) -> Archive:
         entry = Archive.model_validate({"vmid": guest} | row)
         if entry.vmid == guest and entry.size > 0 and entry.verification and entry.verification.state == "ok":
             checked.append(entry)
-    chosen = max(checked, key=lambda entry: (entry.ctime, entry.volid), default=None)
+    chosen = max(checked, key=lambda candidate: (candidate.ctime, candidate.volid), default=None)
     if chosen is None or chosen.volid != volume:
         raise LegacyImportError("Restore the newest checked capture of the source guest before staging an import.")
     return chosen
