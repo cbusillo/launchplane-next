@@ -21,7 +21,7 @@
     }
 }
 
-// Wide screens: the question stays in view on the left, the conversation scrolls on the right
+// Wide screens: the question on the left, the conversation and its box held in view on the right; it scrolls
 // and opens at its newest message, and lines stay short enough to read.
 @media (min-width: 1200px) {
     .lp_question {
@@ -36,7 +36,7 @@
             display: block;
         }
 
-        .lp_question_side {
+        .lp_question_talk {
             position: sticky;
             top: 1rem;
         }
@@ -44,7 +44,8 @@
         .lp_conversation {
             display: flex;
             flex-direction: column-reverse;
-            max-height: calc(100vh - 16rem);
+            min-height: 12rem;
+            max-height: calc(100vh - 22rem);
             overflow-y: auto;
         }
     }

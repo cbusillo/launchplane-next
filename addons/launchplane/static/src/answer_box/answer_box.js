@@ -1,4 +1,4 @@
-import { Component, onWillDestroy, proxy, signal, t, useProps } from "@odoo/owl";
+import { Component, onWillDestroy, proxy, t, useProps } from "@odoo/owl";
 import { registry } from "@web/core/registry";
 import { useService } from "@web/core/utils/hooks";
 import { standardWidgetProps } from "@web/views/widgets/standard_widget_props";
@@ -7,25 +7,28 @@ import { standardWidgetProps } from "@web/views/widgets/standard_widget_props";
 const REFRESH_INTERVAL = 5_000;
 // A change can move the buttons; they ignore taps until the page has settled.
 const SETTLE_TIME = 1_500;
+// The answer and the box are two placements of this widget; they share one state per form.
+const shared = new WeakMap();
 
 // Holds the answer and the box to write back. A native form cannot keep "Change answer" open
 // without storing a status, and it saves the record before a button runs, which the Director cannot do.
 export class AnswerBox extends Component {
     static template = "launchplane.AnswerBox";
     props = useProps({ ...standardWidgetProps, part: t.string() });
-    boxRef = signal.ref();
 
     setup() {
         this.orm = useService("orm");
-        this.state = proxy({ drafts: {}, changing: {}, busy: false, settling: false });
+        this.ui = useService("ui");
+        const model = this.props.record.model;
+        shared.set(model, shared.get(model) || proxy({ drafts: {}, changing: {}, newest: {}, busy: false, settling: false }));
+        this.state = shared.get(model);
         this.checking = false;
-        this.newest = {};
         this.settleTimer = null;
         const resId = this.props.record.resId;
         if (this.props.part !== "answer") {
             return;
         }
-        this.newestMessage().then((newest) => (this.newest[resId] ??= newest), () => {});
+        this.newestMessage().then((newest) => (this.state.newest[resId] ??= newest), () => {});
         const timer = setInterval(() => this.refresh(), REFRESH_INTERVAL);
         onWillDestroy(() => {
             clearInterval(timer);
@@ -62,9 +65,8 @@ export class AnswerBox extends Component {
         this.state.changing[this.props.record.resId] = value ? this.answerId : false;
     }
 
-    async newestMessage() {
-        const { record } = this.props;
-        const [row] = await this.orm.read(record.resModel, [record.resId], ["message_ids"]);
+    async newestMessage(resId = this.props.record.resId) {
+        const [row] = await this.orm.read(this.props.record.resModel, [resId], ["message_ids"]);
         return Math.max(0, ...(row?.message_ids || []));
     }
 
@@ -79,11 +81,11 @@ export class AnswerBox extends Component {
             if (this.state.busy || resId !== this.props.record.resId) {
                 return;
             }
-            if (resId in this.newest && newest !== this.newest[resId]) {
+            if (resId in this.state.newest && newest > this.state.newest[resId]) {
                 await this.props.record.load();
                 this.settle();
             }
-            this.newest[resId] = newest;
+            this.state.newest[resId] = newest;
         } catch {
             // The next check tries again; a dropped connection should not open an error dialog every few seconds.
         } finally {
@@ -99,16 +101,17 @@ export class AnswerBox extends Component {
 
     async run(method, kwargs = {}, done = () => {}) {
         const { record } = this.props;
+        const resId = record.resId;
         this.state.busy = true;
         try {
-            await this.orm.call(record.resModel, method, [record.resId], kwargs);
+            await this.orm.call(record.resModel, method, [resId], kwargs);
             done();
-            this.changing = false;
-            await record.load();
-            this.newest[record.resId] = await this.newestMessage();
+            this.state.changing[resId] = false;
         } finally {
             this.state.busy = false;
         }
+        await record.load();
+        this.state.newest[resId] = await this.newestMessage(resId);
     }
 
     get choices() {
@@ -129,20 +132,19 @@ export class AnswerBox extends Component {
         if (this.state.busy || !this.draft.trim()) {
             return;
         }
-        const resId = this.props.record.resId;
-        await this.run("action_write_back", { text: this.draft }, () => (this.state.drafts[resId] = ""));
-        this.boxRef()?.focus();
+        const [resId, sent] = [this.props.record.resId, this.draft];
+        const left = () => this.state.drafts[resId].slice(sent.length).trimStart();
+        await this.run("action_write_back", { text: sent }, () => (this.state.drafts[resId] = left()));
     }
 
-    // On a computer Enter sends and Shift+Enter starts a line; on a phone return starts a line.
+    // On a computer Enter sends and Shift+Enter or Alt+Enter starts a line; on a phone return starts a line.
     onKeydown(ev) {
         if (ev.key !== "Enter") {
             return;
         }
         ev.stopPropagation();
-        const command = ev.metaKey || ev.ctrlKey;
-        const touch = window.matchMedia("(pointer: coarse)").matches;
-        if (ev.isComposing || ev.keyCode === 229 || (!command && (ev.shiftKey || touch))) {
+        const command = (ev.metaKey || ev.ctrlKey) && !ev.altKey;
+        if (ev.isComposing || ev.keyCode === 229 || (!command && (ev.shiftKey || ev.altKey || this.ui.isSmall))) {
             return;
         }
         ev.preventDefault();

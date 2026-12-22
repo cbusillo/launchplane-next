@@ -44,11 +44,11 @@
                             </div>
                             <field name="brief" nolabel="1" class="d-block"/>
                             <field name="source" class="d-block text-muted small mt-2"/>
-                            <widget name="launchplane_answer_box" part="answer" class="lp_answer"/>
+                            <widget name="launchplane_answer_box" part="answer" class="lp_answer" groups="launchplane.group_director"/>
                         </div>
                         <div class="lp_question_talk">
                             <field name="conversation" nolabel="1" class="lp_conversation mt-4"/>
-                            <widget name="launchplane_answer_box" part="write" class="lp_write"/>
+                            <widget name="launchplane_answer_box" part="write" class="lp_write" groups="launchplane.group_director"/>
                         </div>
                     </div>
                 </sheet>
