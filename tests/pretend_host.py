@@ -693,7 +693,6 @@ class PretendProxy:
         port: int = 80,
         *,
         updated_copy: bool = False,
-        check_root: bool = True,
     ) -> None:
         if updated_copy:
             pair = self.host.instances[container].data_set

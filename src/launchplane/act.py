@@ -201,7 +201,6 @@ class Proxy(Protocol):
         port: int = DEFAULT_HTTP_PORT,
         *,
         updated_copy: bool = False,
-        check_root: bool = True,
     ) -> None: ...
     def check_websocket(self, container: str, port: int) -> None: ...
     def check_canonical(self, container: str, port: int, website_url: str, *, match_origin: bool) -> None: ...
@@ -1683,7 +1682,6 @@ class Lanes:
                     check.command,
                     check.port,
                     updated_copy=check.first_process,
-                    check_root=check.website_url is None,
                 )
             if check.events:
                 self.proxy.check_websocket(check.container, check.port)

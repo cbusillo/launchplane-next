@@ -1011,16 +1011,15 @@ wget -q -O - -T "$1" "$2" | awk '
         port: int = DEFAULT_HTTP_PORT,
         *,
         updated_copy: bool = False,
-        check_root: bool = True,
     ) -> None:
         if command and updated_copy:
             # The update committed before this process started. The registry check needs the copy, not a web response.
             with ThreadPoolExecutor(max_workers=1) as checks:
                 kind = checks.submit(self.host.run_in, container, list(command))
-                self.await_steady_http(container, health_path, port, page=check_root)
+                self.await_steady_http(container, health_path, port)
                 ran = kind.result()
         else:
-            self.await_steady_http(container, health_path, port, page=check_root)
+            self.await_steady_http(container, health_path, port)
             if not command:
                 return
             ran = self.host.run_in(container, list(command))
