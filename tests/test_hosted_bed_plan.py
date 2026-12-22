@@ -49,7 +49,7 @@ def test_the_public_odoo_trial_cannot_repeat_a_hosted_case(tmp_path: Path, monke
 
 def test_public_odoo_trial_uses_the_independent_collection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     collection = plan(tmp_path, monkeypatch, {"shard": [ORDINARY], "isolate": [ISOLATED]})
-    cases, omitted = hosted_bed_plan.hosted_plan(collection, "public-odoo")
+    cases, omitted = hosted_bed_plan.hosted_plan(collection, "public-odoo-story")
     assert cases == [PUBLIC_ODOO]
     assert not omitted
 

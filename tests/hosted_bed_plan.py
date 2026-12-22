@@ -26,10 +26,20 @@ def hosted_plan(collection_path: Path, group: str) -> tuple[list[str], list[str]
     public_odoo = [case for case in collection if case.startswith("tests/test_bed_odoo.py::")]
     if counts.keys() & set(public_odoo):
         raise ValueError("The separate public Odoo experiment repeats a case in the hosted shards.")
-    if group == "public-odoo" and (not public_odoo or assigned_isolated.intersection(public_odoo)):
+    if group.startswith("public-odoo-") and (not public_odoo or assigned_isolated.intersection(public_odoo)):
         raise ValueError("The public Odoo experiment needs a nonempty group without isolated cases.")
+    first_start = [case for case in public_odoo if "::test_first_start_" in case]
+    middle = (len(first_start) + 1) // 2
+    public_groups = {
+        "public-odoo-story": [case for case in public_odoo if case not in first_start],
+        "public-odoo-start-1": first_start[:middle],
+        "public-odoo-start-2": first_start[middle:],
+    }
     omitted = sorted(collection.keys() - counts.keys() - set(public_odoo))
-    return (public_odoo if group == "public-odoo" else groups[group]), omitted
+    selected = (groups | public_groups)[group]
+    if not selected:
+        raise ValueError(f"Hosted shard {group} has no cases.")
+    return selected, omitted
 
 
 if __name__ == "__main__":

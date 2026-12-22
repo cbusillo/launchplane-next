@@ -20,7 +20,7 @@ jobs:
       - id: plan
         run: |
           if [[ $GITHUB_EVENT_NAME == workflow_dispatch ]]; then
-            groups='["public-odoo"]'
+            groups='["public-odoo-story","public-odoo-start-1","public-odoo-start-2"]'
           else
             groups=$(jq -c 'keys' tests/answers/hosted-bed-groups.json)
           fi

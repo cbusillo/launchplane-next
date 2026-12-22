@@ -106,7 +106,7 @@ printf 'Machine and fixture discovery seconds: %d\n' "$((SECONDS - started))" > 
 test_started=$SECONDS
 status=0
 plugins=()
-if [[ $group == public-odoo ]]; then plugins=(-p tests.hosted_odoo_fixture); fi
+if [[ $group == public-odoo-* ]]; then plugins=(-p tests.hosted_odoo_fixture); fi
 ./scripts/setup-bed-tests --public-fixtures -- uv run pytest -q -ra --durations=0 \
     --report-log "$out/reports.jsonl" "${plugins[@]}" "@$out/reports.args" 2>&1 | tee "$out/pytest.log" || status=$?
 printf 'Test setup and pytest seconds: %d\n' "$((SECONDS - test_started))" >> "$out/timing.txt"

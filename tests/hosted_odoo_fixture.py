@@ -8,7 +8,7 @@ import pytest
 
 from launchplane.odoo import USER
 from launchplane.product import Product
-from tests import bed_odoo, test_bed_odoo
+from tests import bed_odoo
 from tests.bed import on_control, on_scratch
 from tests.odoo_product import TK, first_start_product
 from tests.recorded_git_host import LATER_RUN, RUN
@@ -50,9 +50,10 @@ def public_product(description: Product, *, modules: tuple[str, ...] | None = No
 
 
 @pytest.fixture(scope="session", autouse=True)
-def hosted_odoo_product() -> Iterator[None]:
+def hosted_odoo_product(request: pytest.FixtureRequest) -> Iterator[None]:
     if os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
         pytest.fail("The public Odoo fixture trial needs its disposable GitHub-hosted runner.")
+    [test_module] = {item.module for item in request.session.items if isinstance(item, pytest.Function)}
     builds = public_builds()
 
     def describe(name: str, description: Product = TK) -> None:
@@ -72,10 +73,11 @@ def hosted_odoo_product() -> Iterator[None]:
         return public_product(first_start_product(), modules=modules)
 
     with pytest.MonkeyPatch.context() as fixture:
+        fixture.setattr(bed_odoo, "TK", public_product(TK))
         fixture.setattr(bed_odoo, "build_of", builds.__getitem__)
-        fixture.setattr(test_bed_odoo, "build_of", builds.__getitem__)
-        fixture.setattr(test_bed_odoo, "describe", describe)
-        fixture.setattr(test_bed_odoo, "seed", seed)
-        fixture.setattr(test_bed_odoo, "serve_recorded_git_host", publisher)
-        fixture.setattr(test_bed_odoo, "watch_description", description)
+        fixture.setattr(test_module, "build_of", builds.__getitem__)
+        fixture.setattr(test_module, "describe", describe)
+        fixture.setattr(test_module, "seed", seed)
+        fixture.setattr(test_module, "serve_recorded_git_host", publisher)
+        fixture.setattr(test_module, "watch_description", description)
         yield
