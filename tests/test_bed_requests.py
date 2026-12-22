@@ -62,6 +62,7 @@ def the_record_answers() -> bool:
 
 
 @pytest.mark.usefixtures("lane_on_a")
+@pytest.mark.isolated_bed
 def test_database_outage_refuses_a_move_and_preserves_the_serving_build() -> None:
     address = f"{LANE}.{PRODUCT}.test"
     serving = server_answering(address)
@@ -100,6 +101,7 @@ def test_database_outage_refuses_a_move_and_preserves_the_serving_build() -> Non
 
 
 @pytest.mark.usefixtures("lane_on_a")
+@pytest.mark.isolated_bed
 def test_a_frozen_control_database_never_returns_a_successful_inventory_or_queue() -> None:
     compose = odoo_compose()
     address = f"{LANE}.{PRODUCT}.test"
@@ -134,6 +136,7 @@ def test_the_same_key_asked_twice_moves_the_lane_once_and_answers_with_the_one_r
 
 @pytest.mark.skipif(not os.getenv("LAUNCHPLANE_EXECUTOR_PROOF"), reason="requires the Odoo worker probe")
 @pytest.mark.usefixtures("lane_on_a")
+@pytest.mark.isolated_bed
 def test_a_crash_loop_leaves_the_executor_stopped_and_the_request_explains_who_can_restart_it() -> None:
     register_bed_website(PRODUCT)
     clear_executor_restarts()
@@ -313,6 +316,7 @@ def test_give_up_fences_a_quiescent_move_but_leaves_a_lane_with_a_candidate_to_i
 
 
 @optional_bed_fixture(not os.getenv("LAUNCHPLANE_UPGRADE_IMAGE"), reason="requires a staged image and a pre-upgrade throwaway bed")
+@pytest.mark.isolated_bed
 def test_the_offline_upgrade_retires_the_prototype_and_preserves_existing_request_and_ticket() -> None:
     candidate = os.environ["LAUNCHPLANE_UPGRADE_IMAGE"]
     assert on_control("systemctl is-active launchplane").strip() == "active"

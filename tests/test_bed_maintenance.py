@@ -144,6 +144,7 @@ def site() -> Iterator[str]:
     assert status == 200, body
 
 
+@pytest.mark.isolated_bed
 def test_a_ledger_lane_in_maintenance_takes_no_write_even_across_a_docker_restart_and_comes_out_with_every_row(
     ledger: LaneView,
 ) -> None:

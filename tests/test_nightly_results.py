@@ -88,9 +88,9 @@ def test_nightly_refuses_xfail_even_if_pytest_returns_success(tmp_path: Path) ->
         shard_results(shard)
 
 
-@pytest.mark.parametrize("fails_at", [None, "suite", "interruption", "allocation verification"])
-def test_nightly_retires_fresh_pairs_after_the_suite_or_a_failed_setup(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fails_at: str | None
+@pytest.mark.parametrize("failure", ["collection", "unit", "inspection", "bed"])
+def test_launcher_refuses_to_publish_after_a_failed_qualification_stage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
     zsh = shutil.which("zsh")
     if zsh is None:
@@ -99,22 +99,6 @@ def test_nightly_retires_fresh_pairs_after_the_suite_or_a_failed_setup(
     script = shutil.copy(launcher, tmp_path)
     (tmp_path / "scripts").mkdir()
     (tmp_path / "scripts" / launcher.name).symlink_to(script)
-    beds = tmp_path / "allocated"
-    bed_ids = ["322", "324"]
-    # noinspection HttpUrlsUsage
-    beds.write_text("".join(f"http://lp-tb{number}.shiny:8701 control scratch address label\n" for number in bed_ids))
-    allocation = (
-        f'echo "Made beds: {" ".join(bed_ids)} on prox-main; finishing each." >&2; exit 1'
-        if fails_at == "allocation verification"
-        else 'cat "$ZDOTDIR/allocated"'
-    )
-    for helper, command in (
-        ("bed-up", f'test "$1" = 2 && test "$LP_CHECKOUT" = "$ZDOTDIR" || exit 1\n{allocation}'),
-        ("bed-down", 'printf "%s\\n" "$@" > "$ZDOTDIR/retired"; echo "retirement finished"'),
-    ):
-        path = tmp_path / helper
-        path.write_text(f"#!/bin/sh\n{command}\n")
-        path.chmod(0o755)
     (tmp_path / ".zshenv").write_text(
         """
 cd() { builtin cd "$ZDOTDIR"; }
@@ -122,48 +106,39 @@ git() {
     case "$1" in
         fetch|checkout|ls-remote|diff) return 0 ;;
         rev-parse) print fixture ;;
-        *) exit 99 ;;
+        *) print "$1" > "$ZDOTDIR/publish-attempt"; exit 99 ;;
     esac
 }
 mktemp() { print "$ZDOTDIR"; }
+lockf() {
+    [[ "$FAILURE" == unit && "$1" == */.unit-db.lock ]] && return 1
+    [[ "$FAILURE" == inspection && "$*" == *.inspect.lock* ]] && return 1
+    return 0
+}
 uv() {
-    case "$4" in
-        tests.nightly_results)
-            [[ "$5" == --collect ]] && return 0
-            [[ -f "$ZDOTDIR/retired" ]] || exit 98
-            exit 55 ;;
-        tests.bed_booking)
-            [[ ! -e "$ZDOTDIR/retired" ]] || exit 97
-            [[ "${@[-1]}" == "$ZDOTDIR/"* ]] || exit 96
-            cat "${@[-1]}" > "$ZDOTDIR/assigned"
-            /bin/sh -c 'printf "%s\n" "${LAUNCHPLANE_EXECUTOR_PROOF-unset}"' > "$ZDOTDIR/runner-env"
-            mkdir -p "$ZDOTDIR/launchplane-next-fixture-${OUT_TAG}"
-            print done > "$ZDOTDIR/launchplane-next-fixture-${OUT_TAG}/DONE"
-            if [[ "$SUITE_STATUS" == 143 ]]; then
-                /bin/sh -c 'kill -TERM "$1"; sleep 0.1' sh "$$"
-            fi
-            return "$SUITE_STATUS" ;;
-        *) exit 99 ;;
-    esac
+    if [[ "$4" == tests.nightly_results && "$5" == --collect ]]; then
+        [[ "$FAILURE" != collection ]]
+        return
+    fi
+    if [[ "$4" != tests.nightly_beds ]]; then
+        return 99
+    fi
+    printf '%s\n' "${LAUNCHPLANE_EXECUTOR_PROOF-unset}" > "$ZDOTDIR/runner-env"
+    [[ "$FAILURE" != bed ]]
 }
 """
     )
     monkeypatch.setenv("ZDOTDIR", str(tmp_path))
     monkeypatch.setenv("NIGHTLY_LOCKED", "1")
-    monkeypatch.setenv("SUITE_STATUS", {"suite": "7", "interruption": "143"}.get(fails_at or "", "0"))
+    monkeypatch.setenv("FAILURE", failure)
     monkeypatch.setenv("LAUNCHPLANE_EXECUTOR_PROOF", "1")
 
     result = subprocess.run([zsh, str(script)], check=False, timeout=15)  # noqa: S603
-    assert (tmp_path / "retired").read_text().splitlines() == bed_ids
-    if fails_at == "allocation verification":
-        assert not (tmp_path / "assigned").exists()
-    else:
-        assert (tmp_path / "assigned").read_text() == beds.read_text()
-        assert (tmp_path / "runner-env").read_text().strip() == "unset"
-    expected_status = 55 if fails_at is None else 143 if fails_at == "interruption" else 1
     log = (tmp_path / "nightly-bed-suite.log").read_text()
-    assert result.returncode == expected_status, log
-    assert log.index("retirement finished") < log.index("FAILED fixture:")
+    assert result.returncode == 1 and "FAILED fixture:" in log
+    assert not (tmp_path / "publish-attempt").exists()
+    if failure != "collection":
+        assert (tmp_path / "runner-env").read_text().strip() == "unset"
 
 
 def test_nightly_splitter_collects_the_same_cases_as_the_probed_shard(monkeypatch: pytest.MonkeyPatch) -> None:
