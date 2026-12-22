@@ -1,6 +1,7 @@
 import hashlib
 import json
 import shlex
+import subprocess
 from collections.abc import Iterator
 from contextlib import ExitStack
 from pathlib import Path
@@ -13,6 +14,7 @@ from tests.bed import (
     ask_and_wait,
     crash_odoo_service,
     describe_bed_product,
+    executor_container,
     needs_test_bed,
     odoo_directory,
     odoo_shell,
@@ -239,13 +241,31 @@ def assert_waiting_for_inventory(number: int) -> None:
     assert point_reached("reread-inventory")
 
 
+def reach_copy_resume(number: int) -> None:
+    try:
+        reached("after-resume")
+    except AssertionError as error:
+        try:
+            status, request = ask(f"/requests/{number}", timeout=5)
+            error.add_note(f"Copy request {number} at after-resume timeout (HTTP {status}): {json.dumps(request)}")
+        except (OSError, ValueError, AssertionError) as unavailable:
+            error.add_note(f"Could not read copy request {number} at after-resume timeout: {type(unavailable).__name__}")
+        try:
+            worker = shlex.quote(executor_container())
+            logs = on_control(f"timeout 8 docker logs --timestamps --tail 100 {worker} 2>&1")
+            error.add_note(f"Worker log at after-resume timeout:\n{logs}")
+        except (OSError, subprocess.SubprocessError) as unavailable:
+            error.add_note(f"Could not read worker log at after-resume timeout: {type(unavailable).__name__}")
+        raise
+
+
 @pytest.mark.usefixtures("lane")
 def test_losing_the_final_inventory_reply_rechecks_the_existing_clone() -> None:
     with ExitStack() as holds:
         with armed_for_address("after-resume", WEB_ADDRESS):
             status, asked = ask(COPY, {})
             assert status == 202, asked
-            reached("after-resume")
+            reach_copy_resume(asked["id"])
             wait_for(lambda: site_status() == "200", seconds=30)
             [mounted] = [copy for copy in copies_of(PRODUCT, LANE) if copy["generation"] == asked["generation"]]
             assert mounted["storage_ready"]
