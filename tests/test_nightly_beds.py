@@ -22,10 +22,9 @@ from tests.nightly_beds import (
     historical_durations,
     longest_first,
     qualification_groups,
-    read_group_plan,
     run_queue,
 )
-from tests.nightly_results import FullCollection, case_start_file, group_plan_file, has_case_started
+from tests.nightly_results import FullCollection, case_start_file, group_plan_file, has_case_started, read_group_plan
 
 
 def test_marked_scenario_has_its_own_group_and_other_cases_keep_their_order() -> None:
@@ -124,6 +123,7 @@ def test_retirement_refuses_to_touch_any_guest_when_the_other_guest_lost_ownersh
 def test_only_pretest_failures_get_one_fresh_pair(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
     started: bool,
     retry_status: int,
     allocations: int,
@@ -151,20 +151,28 @@ def test_only_pretest_failures_get_one_fresh_pair(
     monkeypatch.setattr(nightly_beds, "wait_for_pair", wait)
     monkeypatch.setattr(nightly_beds, "capture_guest_status", capture)
     attempted: list[str] = []
+    case = "tests/test_bed_example.py::test_rejects_a_missing_attachment"
 
     def exercise(_lease: Booking, bed: str, _folder: Path, assignment: Path) -> int:
         attempted.append(bed)
         if bed == "first-bed":
-            assignment.with_suffix(".jsonl").write_text("first attempt report")
+            report = assignment.with_suffix(".jsonl")
             if started:
+                phases = [
+                    {"$report_type": "TestReport", "nodeid": case, "when": phase, "outcome": outcome}
+                    for phase, outcome in (("setup", "passed"), ("call", "failed"), ("teardown", "passed"))
+                ]
+                report.write_text("\n".join(map(json.dumps, [*phases, {"$report_type": "SessionFinish", "exitstatus": 1}])))
                 case_start_file(assignment).touch()
+            else:
+                report.write_text("first attempt report")
             return 1
         assert not assignment.with_suffix(".jsonl").exists()
         return retry_status
 
     monkeypatch.setattr(nightly_beds, "exercise_group", exercise)
     lease = Booking(lock)
-    passed = run_queue(lease, tmp_path / "identity", tmp_path, [Group("first", ["case-1"])], workers=1)
+    passed = run_queue(lease, tmp_path / "identity", tmp_path, [Group("first", [case])], workers=1)
     assert passed == (not started and retry_status == 0)
     assert lease.failed.is_set() == (not passed)
     expected_beds = ["first-bed", "second-bed"][:allocations]
@@ -176,6 +184,7 @@ def test_only_pretest_failures_get_one_fresh_pair(
     expected = ["allocate", "retire 300 first", "allocate", "retire 300 second"]
     assert [call.args[1] for call in operations.call_args_list] == expected[: 2 * allocations]
     assert not list(tmp_path.glob("group-*/connection-*"))
+    assert (case in capsys.readouterr().err) == started
     if unreachable:
         assert "did not answer" in (tmp_path / "group-1-first-attempt/setup-error.txt").read_text()
     elif not started:
