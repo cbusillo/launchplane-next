@@ -19,7 +19,7 @@ jobs:
           persist-credentials: false
       - id: plan
         run: |
-          groups='["ordinary-2"]'
+          groups='["ordinary-7"]'
           printf 'groups=%s\n' "$groups" >> "$GITHUB_OUTPUT"
 
   hosted-bed-trial:

@@ -21,7 +21,7 @@ trap cleanup EXIT
 
 uv run python -m tests.nightly_results --collect "$out/collection.json" "$(git rev-parse HEAD)" > "$out/collect.log"
 uv run python -m tests.hosted_bed_plan "$out/collection.json" "$group" "$out/reports.args"
-target='tests/test_bed_move.py::test_a_serving_copy_stopped_by_hand_shows_stopped_and_its_name_answers_nothing'
+target='tests/test_bed_data_set.py::test_a_quiet_instance_reaches_nothing_outside_until_given_a_way_out'
 grep -Fxq -- "$target" "$out/reports.args"
 printf '%s\n' "$target" > "$out/reports.args"
 
