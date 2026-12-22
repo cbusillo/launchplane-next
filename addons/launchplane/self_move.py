@@ -515,6 +515,7 @@ class BedLanes(Lanes):
                     backup=(proof.registration, verify),
                     first_production=first,
                     public_address=accepted.public_address,
+                    check_website=not accepted.rollback,
                     first_live_release=accepted.first_live_release,
                     check_host_backup=check_host_backup,
                     recover_backup=recovering,
@@ -710,7 +711,7 @@ class BedLanes(Lanes):
         self, accepted: AcceptedRelease, serving: RunningInstance | None, generation: str, check_host_backup: Callable[[], None]
     ) -> ReleaseInvitation:
         invitation = accepted.invitation
-        if (odoo := accepted.description.odoo) and odoo.website_path and not accepted.public_address:
+        if not accepted.rollback and (odoo := accepted.description.odoo) and odoo.website_path and not accepted.public_address:
             raise Stopped(PUBLIC_ADDRESS_REQUIRED)
         if not accepted.first_production and (
             serving is None

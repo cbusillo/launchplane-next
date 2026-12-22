@@ -663,6 +663,7 @@ def test_public_page_must_come_from_the_candidate_and_match_its_content(
         (200, (f"http://{WEB_ADDRESS}/shop",), True, False),
         (200, (f"https://{WEB_ADDRESS}:8443/shop",), True, False),
         (302, (f"https://{WEB_ADDRESS}/shop",), False, False),
+        (200, (f"https://{WEB_ADDRESS}/shop", f"https://{WEB_ADDRESS}/store"), True, False),
     ],
 )
 def test_canonical_page_must_serve_directly_and_matches_the_origin_in_production(

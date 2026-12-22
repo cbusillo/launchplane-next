@@ -109,8 +109,8 @@ def test_release_pause_is_observed_from_the_loaded_back_soon_route_until_the_pub
     assert release.outcome is Outcome.SWITCHED
 
 
-@pytest.mark.parametrize("lane", ["testing", "production"])
-def test_canonical_failure_after_update_keeps_the_earlier_build_serving(monkeypatch: pytest.MonkeyPatch, lane: str) -> None:
+@pytest.mark.parametrize(("lane", "rollback"), [("testing", False), ("production", False), ("production", True)])
+def test_canonical_check_applies_to_deploy_and_promote(monkeypatch: pytest.MonkeyPatch, lane: str, rollback: bool) -> None:
     description = TK_UPDATING.model_dump(mode="json")
     description["odoo"]["website_path"] = "/shop"
     product = Product.model_validate(description)
@@ -137,11 +137,16 @@ def test_canonical_failure_after_update_keeps_the_earlier_build_serving(monkeypa
         GENERATION,
         1,
         first(),
-        public_address=public_address,
+        public_address=None if rollback else public_address,
+        check_website=not rollback,
     )
-    assert checked
-    assert result.outcome is Outcome.CHECK_FAILED
-    assert proxy.loaded_to(address) == old
+    if rollback:
+        assert not checked
+        assert result.outcome is Outcome.SWITCHED
+    else:
+        assert checked
+        assert result.outcome is Outcome.CHECK_FAILED
+        assert proxy.loaded_to(address) == old
 
 
 def test_declared_website_keeps_the_previous_build_when_the_homepage_fails(monkeypatch: pytest.MonkeyPatch) -> None:

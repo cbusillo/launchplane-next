@@ -676,6 +676,7 @@ class Lanes:
         writes: ReleaseWriteCheck | None = None,
         forward: Callable[[], str | None] | None = None,
         public_address: str | None = None,
+        check_website: bool = True,
     ) -> MoveResult:
         product = self.operation_product(target.product, generation)
         write_barrier = self.control_barrier(target, generation, backed=backup is not None)
@@ -730,6 +731,7 @@ class Lanes:
                 original_instance=original_instance,
                 rollback_verified=rollback_verified,
                 public_address=public_address,
+                check_website=check_website,
             )
             step = self.protect_first_start(updating.decide(protected, cancel, self.host.inspect_data), witness)
             if not done and cancel is None and move.gate.verdict is Verdict.NONE and not move.lane.route.in_maintenance:
@@ -1677,11 +1679,7 @@ class Lanes:
                 self.proxy.heartbeat(check.container, check.health_path, check.port, wait=True)
             else:
                 self.proxy.check_instance(
-                    check.container,
-                    check.health_path,
-                    check.command,
-                    check.port,
-                    updated_copy=check.first_process,
+                    check.container, check.health_path, check.command, check.port, updated_copy=check.first_process
                 )
             if check.events:
                 self.proxy.check_websocket(check.container, check.port)

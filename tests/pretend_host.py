@@ -684,15 +684,8 @@ class PretendProxy:
                 if self.loaded_to(address) == container:
                     raise CheckFailed(failure)
 
-    # noinspection PyUnusedParameter
     def check_instance(
-        self,
-        container: str,
-        health_path: str,
-        command: Sequence[str] = (),
-        port: int = 80,
-        *,
-        updated_copy: bool = False,
+        self, container: str, health_path: str, command: Sequence[str] = (), port: int = 80, *, updated_copy: bool = False
     ) -> None:
         if updated_copy:
             pair = self.host.instances[container].data_set

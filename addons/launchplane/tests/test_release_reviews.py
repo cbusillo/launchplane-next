@@ -4698,6 +4698,7 @@ class TestReleaseReviews(HttpCase):
 
     def test_rollback_binds_the_historical_acceptance_to_fresh_testing_and_supersedes_only_on_success(self) -> None:
         fixture = self._rollback_fixture()
+        fixture.target["accepted_description"] = ODOO_DESCRIPTION | {"odoo": ODOO_DESCRIPTION["odoo"] | {"website_path": "/old"}}
         director = self._director()
         self._sign_in(director)
 
