@@ -24,7 +24,9 @@ def hosted_cases(collection_path: Path, group: str) -> list[str]:
         if not cases or (assigned_isolated.intersection(cases) and frozenset(cases) not in dedicated):
             raise ValueError(f"Hosted shard {name} must keep an isolated scenario on its own pair.")
     if group == "public-odoo":
-        cases = discovered["tests/test_bed_odoo.py"]
+        cases = [case for case in collection if case.startswith("tests/test_bed_odoo.py::")]
+        if not cases or assigned_isolated.intersection(cases):
+            raise ValueError("The public Odoo experiment needs a nonempty group without isolated cases.")
         if counts.keys() & set(cases):
             raise ValueError("The separate public Odoo experiment repeats a case in the hosted shards.")
         return cases
