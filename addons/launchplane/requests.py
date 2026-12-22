@@ -81,6 +81,7 @@ class LaneRegistration(models.Model):
     hold_by_id = fields.Many2one("res.users", readonly=True, ondelete="set null")
     hold_since = fields.Datetime(readonly=True)
     settings = fields.Json(readonly=True)
+    placement_only = fields.Boolean(readonly=True, copy=False)
     _unique_lane = models.Constraint("unique(product_id, name)", "This lane already belongs to the product.")
 
     @api.model_create_multi

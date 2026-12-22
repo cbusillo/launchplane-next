@@ -32,6 +32,7 @@ from .boundary import history_for_request, process_secrets, read_admission_gate
 from .controllers import bearer_get, bearer_post, current, has_browser_session, json_response
 from .executor import executor_running, executor_stop
 from .hosts import Host, default_host, host_connection, lane_host
+from .operations import forward_operation
 from .people import can_hold_testing, can_operate, can_work_on, is_director
 from .reports import Product as ProductRecord
 from .requests import MoveRequest, is_routine_lane, records, release_bound, with_history
@@ -286,8 +287,6 @@ def cancel_request(
     if problem := cancellation_permission(env, visible, director_session=director_session):
         return error_response(problem, HTTPStatus.FORBIDDEN)
     if forward:
-        from .operations import forward_operation
-
         return forward_operation(env, "cancel", {"number": number})
     return cancel_on_host(env, visible)
 
@@ -393,6 +392,12 @@ class Moves(http.Controller):
         except ContainerHostError, RecordError, DockerException, OSError:
             return error_response("Could not confirm the request. Retry with the same key.", HTTPStatus.SERVICE_UNAVAILABLE)
         return located(row, row.id)
+
+    @bearer_post("/lanes/<product>/<lane>/host")
+    def place_lane(self, product: str, lane: str, host: JsonValue = None, **other: JsonValue) -> http.Response:
+        if other:
+            return error_response("Name only the attached host.", HTTPStatus.UNPROCESSABLE_CONTENT)
+        return forward_operation(current.env, "placement", {"product": product, "lane": lane, "host": host})
 
     @bearer_post("/lanes/<product>/<lane>/settings")
     def settings(self, product: str, lane: str, **changes: JsonValue) -> http.Response:

@@ -418,6 +418,7 @@ SEAT_RPC_READ_MODELS = {
 }
 SEAT_RPC_READ = {"search", "search_count", "search_read", "read", "fields_get"}
 SEAT_RPC_WRITE = {
+    ("launchplane.product", "assign_lane_host"),
     ("launchplane.question", "create"),
     ("launchplane.question", "message_post"),
     ("launchplane.decision", "create"),
@@ -508,7 +509,10 @@ def seat_rpc_error(error: Exception, path: str) -> http.Response:
     if isinstance(error, (AccessError, AccessDenied, MissingError, NotFound)):
         status = HTTPStatus.FORBIDDEN
         message = "This account cannot access the requested Launchplane record."
-    elif isinstance(error, UserError) and path.startswith(("/json/2/launchplane.question/", "/json/2/launchplane.decision/")):
+    elif isinstance(error, UserError) and (
+        path.startswith(("/json/2/launchplane.question/", "/json/2/launchplane.decision/"))
+        or path == "/json/2/launchplane.product/assign_lane_host"
+    ):
         status = HTTPStatus.UNPROCESSABLE_CONTENT
         message = str(error)
     else:
