@@ -18,10 +18,12 @@ export class AnswerBox extends Component {
         this.orm = useService("orm");
         this.state = proxy({ drafts: {}, changing: {}, busy: false, settling: false });
         this.checking = false;
-        this.newest = null;
-        this.newestMessage().then((newest) => (this.newest ??= newest), () => {});
+        this.newest = {};
+        this.settleTimer = null;
+        const resId = this.props.record.resId;
+        this.newestMessage().then((newest) => (this.newest[resId] ??= newest), () => {});
         const timer = setInterval(() => this.refresh(), REFRESH_INTERVAL);
-        onWillDestroy(() => clearInterval(timer));
+        onWillDestroy(() => (clearInterval(timer), clearTimeout(this.settleTimer)));
     }
 
     get data() {
@@ -40,18 +42,23 @@ export class AnswerBox extends Component {
         this.state.drafts[this.props.record.resId] = text;
     }
 
+    get answerId() {
+        return this.data.current_id?.id || false;
+    }
+
+    // Change answer stays open only for the answer it was opened on; a new answer closes it.
     get changing() {
-        return Boolean(this.state.changing[this.props.record.resId]);
+        return this.answerId !== false && this.state.changing[this.props.record.resId] === this.answerId;
     }
 
     set changing(value) {
-        this.state.changing[this.props.record.resId] = value;
+        this.state.changing[this.props.record.resId] = value ? this.answerId : false;
     }
 
     async newestMessage() {
         const { record } = this.props;
         const [row] = await this.orm.read(record.resModel, [record.resId], ["message_ids"]);
-        return `${record.resId}:${Math.max(0, ...(row?.message_ids || []))}`;
+        return Math.max(0, ...(row?.message_ids || []));
     }
 
     async refresh() {
@@ -59,13 +66,17 @@ export class AnswerBox extends Component {
             return;
         }
         this.checking = true;
+        const resId = this.props.record.resId;
         try {
             const newest = await this.newestMessage();
-            if (this.newest !== null && newest !== this.newest) {
-                this.settle();
-                await this.props.record.load();
+            if (this.state.busy || resId !== this.props.record.resId) {
+                return;
             }
-            this.newest = newest;
+            if (resId in this.newest && newest !== this.newest[resId]) {
+                await this.props.record.load();
+                this.settle();
+            }
+            this.newest[resId] = newest;
         } catch {
             // The next check tries again; a dropped connection should not open an error dialog every few seconds.
         } finally {
@@ -74,18 +85,20 @@ export class AnswerBox extends Component {
     }
 
     settle() {
+        clearTimeout(this.settleTimer);
         this.state.settling = true;
-        setTimeout(() => (this.state.settling = false), SETTLE_TIME);
+        this.settleTimer = setTimeout(() => (this.state.settling = false), SETTLE_TIME);
     }
 
-    async run(method, kwargs = {}) {
+    async run(method, kwargs = {}, done = () => {}) {
         const { record } = this.props;
         this.state.busy = true;
         try {
             await this.orm.call(record.resModel, method, [record.resId], kwargs);
+            done();
             this.changing = false;
             await record.load();
-            this.newest = await this.newestMessage();
+            this.newest[record.resId] = await this.newestMessage();
         } finally {
             this.state.busy = false;
         }
@@ -105,9 +118,9 @@ export class AnswerBox extends Component {
         return this.run(method, { ...kwargs, context });
     }
 
-    async send() {
-        await this.run("action_write_back", { text: this.draft });
-        this.draft = "";
+    send() {
+        const resId = this.props.record.resId;
+        return this.run("action_write_back", { text: this.draft }, () => (this.state.drafts[resId] = ""));
     }
 }
 

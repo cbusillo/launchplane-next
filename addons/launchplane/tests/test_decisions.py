@@ -31,6 +31,11 @@ from launchplane.secret_scan import CONFIG, GITLEAKS, LineCounter, SecretScanUna
 from .. import decisions
 from ..requests import records
 
+CHOICES: list[dict[str, object]] = [
+    {"label": "Use the short name", "outcome": "The bucket is renamed on Friday.", "recommended": True, "reason": "Testers use it."},
+    {"label": "Keep both", "outcome": "Both names stay."},
+]
+
 
 def invented_token(length: int) -> str:
     return "".join(choice(ascii_letters + digits) for _ in range(length))
@@ -80,15 +85,7 @@ class TestDecisions(TransactionCase):
         return {
             "subject": "Use the short name for the bucket?",
             "why": "Two names confuse the testers.",
-            "choices": [
-                {
-                    "label": "Use the short name",
-                    "outcome": "The bucket is renamed on Friday.",
-                    "recommended": True,
-                    "reason": "Testers use it.",
-                },
-                {"label": "Keep both", "outcome": "Both names stay."},
-            ],
+            "choices": CHOICES,
             "senior": "Rename it, but keep the old name as an alias for a week so links still work.",
             "step": "41",
         } | values
@@ -295,6 +292,17 @@ class TestDecisions(TransactionCase):
             "senior is required",
         ):
             self.assertIn(problem, message)
+        twins = [{**row, "label": "Same"} for row in CHOICES]
+        with TestCase.assertRaisesRegex(self, ValidationError, "its own label"):
+            self.questions.create(self._question_values(choices=twins))
+
+    def test_a_headline_names_the_decision_not_a_commit_issue_or_question_number(self) -> None:
+        for subject in ("Close Q4 billing on Friday?", "Rotate the Ed25519 key on scratch?", "Issue 2 sandbox keys?"):
+            with self.subTest(subject=subject):
+                self.questions.create(self._question_values(subject=subject))
+        for subject in ("Follow up on question 12?", "Ship 0b78f77b to testing?", "Close #512?", "Reopen Q1685?"):
+            with self.subTest(subject=subject), TestCase.assertRaises(self, ValidationError):
+                self.questions.create(self._question_values(subject=subject))
 
     def test_a_seat_reads_what_belongs_in_each_part_through_the_api(self) -> None:
         described = self.questions.fields_get(["subject", "why", "choices", "senior", "you_do", "due", "checked"], ["help"])
@@ -454,6 +462,10 @@ class TestDecisions(TransactionCase):
             self.decisions.create({"question_id": self.question.id, "reading": leaked, "turn_id": self._capture("Fine.")[0].id})
         with TestCase.assertRaisesRegex(self, UserError, "looks like it contains a secret"):
             self.questions.create(self._question_values(why=leaked))
+        quoted = f'Set it in the config:\napi_key = "{invented_generic_key()}"'
+        choices = [CHOICES[0], {"label": "Keep both", "outcome": quoted}]
+        with TestCase.assertRaisesRegex(self, UserError, "looks like it contains a secret"):
+            self.questions.create(self._question_values(choices=choices))
         hidden_link = Markup('<p>See <a href="https://relay.westline-logistics.net/webhooks/%s">the hook</a></p>') % invented_token(
             36
         )

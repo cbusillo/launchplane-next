@@ -7,8 +7,11 @@ from odoo.tools import plaintext2html
 
 # What fits the Director's approved example with room to spare.
 LIMITS = {"subject": 120, "why": 500, "senior": 400, "you_do": 200, "checked": 300, "label": 40, "outcome": 300, "reason": 300}
+TEXTS = ("subject", "why", "senior", "you_do", "checked")
+ONE_LINE = ("subject", "checked")
+# A commit hash (lowercase, with digits and letters), #123, "PR 12", "question 12" or Q1234.
 REFERENCES = re.compile(
-    r"\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b|#\d+|\b(?:issue|pr|pull request)\s*#?\d+\b|\bQ\d+\b", re.IGNORECASE
+    r"\b(?=(?:[a-f]*\d){3})(?=\d*[a-f])[0-9a-f]{7,40}\b|#\d+|(?i:\b(?:pr|pull request|question)\s*#?\d+\b|\bQ\d{3,}\b)"
 )
 
 
@@ -34,24 +37,47 @@ def choices_of(value: object) -> list[Choice]:
     ]
 
 
+def tidy(values: dict[str, Any]) -> dict[str, Any]:
+    texts = {name: text_of(values, name) for name in TEXTS if name in values}
+    choices = [
+        {"label": row.label, "outcome": row.outcome, "recommended": row.recommended}
+        | ({"reason": row.reason} if row.recommended else {})
+        for row in choices_of(values.get("choices"))
+    ]
+    return values | texts | ({"choices": choices} if "choices" in values else {})
+
+
+def words_of(values: dict[str, Any]) -> list[str]:
+    choices = choices_of(values.get("choices"))
+    return [text_of(values, name) for name in TEXTS] + [part for row in choices for part in (row.label, row.outcome, row.reason)]
+
+
 def too_long(name: str, value: str) -> str | None:
     return f"{name} is {len(value)} characters; keep it to {LIMITS[name]}." if len(value) > LIMITS[name] else None
 
 
 def brief_problems(values: dict[str, Any]) -> list[str]:
-    problems = [f"{name} is required." for name in ("subject", "why", "senior") if not str(values.get(name) or "").strip()]
-    problems.extend(too_long(name, str(values.get(name) or "")) or "" for name in ("subject", "why", "senior", "you_do", "checked"))
-    if REFERENCES.search(str(values.get("subject") or "")):
+    problems = [
+        f"{name} must be text." for name in TEXTS if values.get(name) not in (None, False) and not isinstance(values.get(name), str)
+    ]
+    problems += [f"{name} is required." for name in ("subject", "why", "senior") if not text_of(values, name)]
+    problems += [too_long(name, text_of(values, name)) or "" for name in TEXTS]
+    problems += [f"{name} must be one line." for name in ONE_LINE if "\n" in text_of(values, name)]
+    if REFERENCES.search(text_of(values, "subject")):
         problems.append("subject names a commit, issue or question number; say what is being decided instead.")
     choices = choices_of(values.get("choices"))
     if not 2 <= len(choices) <= 4:
         problems.append(f"choices has {len(choices)}; give two to four.")
     if sum(choice.recommended for choice in choices) != 1:
         problems.append("Mark exactly one choice recommended.")
+    if len({choice.label.casefold() for choice in choices}) != len(choices):
+        problems.append("Give each choice its own label.")
     for choice in choices:
         where = f"Choice {choice.position + 1}"
         if not choice.label or not choice.outcome:
             problems.append(f"{where} needs a label and an outcome.")
+        if "\n" in choice.label:
+            problems.append(f"{where}: label must be one line.")
         if choice.recommended and not choice.reason:
             problems.append(f"{where} is recommended and needs a reason.")
         problems.extend(
@@ -77,6 +103,7 @@ def brief_html(why: str, choices: list[Choice], senior: str, you_do: str, due: d
         parts.append(Markup("<p><strong>By when:</strong> %s</p>") % due.strftime("%b %-d, %Y"))
     if checked:
         parts.append(
-            Markup('<div class="text-muted small">What I checked: %s</div>') % plaintext2html(checked, container_tag="span")
+            Markup('<div class="text-muted small">What I checked: %s</div>')
+            % plaintext2html(checked, container_tag="span", with_paragraph=False)
         )
     return Markup("").join(parts)

@@ -1,4 +1,3 @@
-import json
 from collections.abc import Iterable
 from datetime import UTC, datetime
 from functools import partial
@@ -16,7 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from launchplane.record import CarriesASecret
 from launchplane.secret_scan import REFUSED_TRANSCRIPT, SecretScanUnavailable, transcript_matches
 
-from .brief import brief_html, brief_problems, choices_of
+from .brief import brief_html, brief_problems, choices_of, tidy, words_of
 from .controllers import RoutedRequest, json_response
 from .people import has_group
 from .requests import records
@@ -311,13 +310,16 @@ class Question(models.Model):
         words = {str(turn.entry): str(turn.text) for turn in turns}
         thread = [("model", "=", "launchplane.question"), ("res_id", "=", self.ids[0])]
         domain = fields.Domain([*thread, ("message_type", "in", ["comment", "notification"])])
+        readings = {row["message_id"].id: row for row in self.sudo()["decision_ids"] if row["turn_id"]}
         lines: list[Markup] = []
-        previous = ""
+        above = ""
         for message in self.env["mail.message"].sudo().search(domain, order="id"):
             text = words.get(str(message.id)) or plain_text(message["body"])
-            # A reading right under the words it read needs no quote of them.
-            text = text.removeprefix(_quoted(self.env, previous)) if previous else text
-            previous = text if message["message_type"] == "comment" else ""
+            reading = readings.get(message.id)
+            # A reading quotes the words it read, unless they are the message right above it.
+            if reading and reading["turn_id"]["entry"] != above:
+                text = _quoted(self.env, str(reading["turn_id"]["text"])) + text
+            above = str(message.id) if message["message_type"] == "comment" else ""
             mine = message["author_id"] != seat
             who = self.env._("You") if mine else str(seat["name"])  # pyright: ignore[reportUnknownMemberType]
             # noinspection PyStringConversionWithoutDunderMethod
@@ -329,12 +331,13 @@ class Question(models.Model):
     def create(self, vals_list: list[dict[str, Any]]) -> Self:
         if any(set(values) - QUESTION_FIELDS for values in vals_list):
             # noinspection PyProtectedMember
-            raise AccessError(self.env._("Only the question, its reasons, the two answers and the scope can be submitted."))  # pyright: ignore[reportUnknownMemberType]
+            raise AccessError(self.env._("A question carries only its brief and its product or step."))  # pyright: ignore[reportUnknownMemberType]
         for values in vals_list:
             if problems := brief_problems(values):
                 # noinspection PyProtectedMember
                 raise ValidationError(self.env._("Fix this question before asking:\n- %s", "\n- ".join(problems)))  # pyright: ignore[reportUnknownMemberType]
-            refuse_secrets(self.env, *(json.dumps(values.get(name)) for name in sorted(QUESTION_FIELDS - {"product_id"})))
+            refuse_secrets(self.env, *words_of(values), str(values.get("step") or ""))
+        vals_list = [tidy(values) for values in vals_list]
         # The source line says who asked and when; Odoo's creation log would read the company as the seat.
         quiet = self.with_context({"mail_create_nolog": True, "mail_create_nosubscribe": True})  # pyright: ignore[reportUnknownMemberType]
         return super(Question, quiet).create(vals_list)  # pyright: ignore[reportUnknownMemberType]
@@ -435,7 +438,7 @@ class Question(models.Model):
 
     def _check_choice_open(self) -> None:
         # An answer stays until he chooses Change answer, or a new reading asks him again.
-        if self["current_id"] and not self["reading_id"] and not self._from_page("changing"):
+        if self["current_id"] and not self._from_page("changing"):
             # noinspection PyProtectedMember
             raise UserError(self.env._("This question already has an answer. Choose Change answer to replace it."))  # pyright: ignore[reportUnknownMemberType]
 
@@ -502,8 +505,7 @@ class Decision(models.Model):
             reading = str(values.get("reading") or "")
             refuse_secrets(self.env, reading)
             # noinspection PyProtectedMember
-            line = _quoted(self.env, str(turn["text"])) + self.env._("I took that as: %s", reading)  # pyright: ignore[reportUnknownMemberType]
-            message = question._log(line)  # pyright: ignore[reportPrivateUsage]
+            message = question._log(self.env._("I took that as: %s", reading))  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType]
             proposed = values | {"state": "proposed", "message_id": message}
             rows |= super(Decision, self.with_context({})).create([proposed])  # pyright: ignore[reportUnknownMemberType]
         return rows
@@ -524,12 +526,14 @@ class Decision(models.Model):
             "predecessor_id": question["current_id"].id or False,
             "confirmed_by": self.env.uid,
             "confirmed_at": fields.Datetime.now(),  # pyright: ignore[reportUnknownMemberType]
-            # noinspection PyProtectedMember
-            "message_id": question._log(self.env._("Answered: %s", reading)),  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType]
         }
+        # noinspection PyProtectedMember
+        answered = question._log(self.env._("Answered: %s", reading))  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType]
         if proposal:
+            # A confirmed reading keeps its own line, which the page needs to quote the words it read.
             super(Decision, proposal.sudo()).write(values)
             return proposal
+        values["message_id"] = answered
         return super(Decision, self.sudo().with_context({})).create(values | {"question_id": question.ids[0]})  # pyright: ignore[reportUnknownMemberType]
 
 
