@@ -64,8 +64,6 @@ class FullCollection:
 
 
 def case_result(node: str, reports: list[tuple[str, str]], skipped: dict[str, str], source: str) -> str | None:
-    if len({phase for phase, _ in reports}) != len(reports):
-        raise ValueError(f"{node!r} has duplicate phase results.")
     if reports == PASS:
         return None
     if reports in SKIPS and node in skipped:

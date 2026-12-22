@@ -36,6 +36,7 @@ jobs:
       - name: Test the bed DNS wrapper
         run: uv run pytest tests/test_bed_dns.py --report-log "$RUNNER_TEMP/reports.jsonl"
       - id: bed-report
+        continue-on-error: true
         if: ${{ github.event_name == 'push' && !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
