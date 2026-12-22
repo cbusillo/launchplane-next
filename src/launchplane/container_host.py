@@ -361,6 +361,10 @@ def private_files(lane: str) -> Path:
     return Path(os.getenv(setting, default)).resolve()
 
 
+def odoo_bundle_root() -> Path:
+    return Path(os.getenv("LAUNCHPLANE_ODOO_SETTINGS_DIR", "/run/launchplane/odoo-private-settings")).resolve()
+
+
 class ContainerHost:
     def __init__(
         self,
@@ -806,7 +810,7 @@ class ContainerHost:
             return {}
         if not re.fullmatch(BOT_SETTINGS_NAME, bundle) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,30}", target.product):
             raise ContainerHostRefused("Invalid production Odoo bundle name.")
-        folder = private_files("production") / ".odoo" / target.product / bundle
+        folder = odoo_bundle_root() / target.product / bundle
         values: dict[str, bytes] = {}
         redactions: list[str] = []
         for name in target.run.odoo_secret_names:

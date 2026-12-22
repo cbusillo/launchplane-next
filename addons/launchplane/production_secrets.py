@@ -13,7 +13,7 @@ from odoo import api, http
 from odoo.orm.registry import Registry
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, TypeAdapter, ValidationError
 
-from launchplane.container_host import private_files
+from launchplane.container_host import odoo_bundle_root
 from launchplane.instance import BOT_SETTINGS_NAME
 from launchplane.product import ProductError
 from launchplane.record import Refused
@@ -136,7 +136,7 @@ def save_from_session(env: api.Environment, arguments: dict[str, JsonValue]) -> 
         product = RequestStore.registration(env, entry.product)
         serving = RequestStore.production_lane_settings(env, product.ids[0]).get("odoo_bundle")
         store_bundle(
-            private_files("production") / ".odoo" / entry.product,
+            odoo_bundle_root() / entry.product,
             entry,
             declared_names(product),
             serving=serving if isinstance(serving, str) else None,

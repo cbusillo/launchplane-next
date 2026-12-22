@@ -82,8 +82,8 @@ class TestProductionSecrets(TransactionCase):
         self.assertEqual(RequestStore.previous_private_settings(previous, product, "odoo_bundle"), "prior")
         staged = previous.model_copy(update={"odoo_bundle": "next"})
         target = LaneBuild(product="fixture", lane="production", build="fixture:unchanged")
-        with TemporaryDirectory() as folder, patch.dict(os.environ, {"LAUNCHPLANE_PRODUCTION_SETTINGS_DIR": folder}):
-            root = Path(folder).resolve() / ".odoo" / "fixture"
+        with TemporaryDirectory() as folder, patch.dict(os.environ, {"LAUNCHPLANE_ODOO_SETTINGS_DIR": folder}):
+            root = Path(folder).resolve() / "fixture"
             old = Entry.model_validate({"product": "fixture", "bundle": "prior", "values": {"legacy": "same", "read-key": "read"}})
             new = Entry.model_validate(
                 {"product": "fixture", "bundle": "next", "previous": "prior", "values": {"account": "invented"}}
@@ -130,7 +130,7 @@ class TestProductionSecrets(TransactionCase):
 
     def test_a_fresh_bundle_keeps_files_for_rollback_when_the_current_build_no_longer_declares_them(self) -> None:
         with TemporaryDirectory() as folder:
-            root = Path(folder).resolve() / ".odoo" / "fixture"
+            root = Path(folder).resolve() / "fixture"
             first = Entry.model_validate({"product": "fixture", "bundle": "first", "values": {"account": "A", "legacy": "L"}})
             fresh = Entry.model_validate({"product": "fixture", "bundle": "next", "values": {"account": "B"}})
             store_bundle(root, first, frozenset({"account", "legacy"}))
@@ -140,7 +140,7 @@ class TestProductionSecrets(TransactionCase):
             product = self.production_product().model_copy(update={"odoo_bundle": "next"})
             odoo = cast(Odoo, product.odoo).model_copy(update={"production_secrets": ("account",)})
             target = LaneBuild(product="fixture", lane="production", build="fixture:unchanged")
-            with patch.dict(os.environ, {"LAUNCHPLANE_PRODUCTION_SETTINGS_DIR": folder}):
+            with patch.dict(os.environ, {"LAUNCHPLANE_ODOO_SETTINGS_DIR": folder}):
                 current = product.model_copy(update={"odoo": odoo})
                 self.assertEqual(host.odoo_private_values(target.model_copy(update={"run": current.run})), {"account": b"B"})
 
