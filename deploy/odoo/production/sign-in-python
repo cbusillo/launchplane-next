@@ -14,7 +14,9 @@ class RegistryFailure(logging.Handler):
 
     def emit(self, record: logging.LogRecord) -> None:
         if record.funcName == "preload_registries" and record.levelno == logging.CRITICAL and record.exc_info:
-            self.failure = record.exc_info[1]
+            _, failure, _ = record.exc_info
+            if isinstance(failure, BaseException):
+                self.failure = failure
 
 
 def database_went_away(error: InterfaceError | OperationalError) -> bool:
@@ -50,12 +52,12 @@ if migration:
     logging.getLogger("odoo.service.server").addHandler(registry)
 try:
     runpy.run_path(str(source), run_name="__main__")
-except SystemExit as error:
-    if migration and error.code == -1 and registry.failure is not None and not migration_interrupted(registry.failure):
+except SystemExit as termination:
+    if migration and termination.code == -1 and registry.failure is not None and not migration_interrupted(registry.failure):
         raise SystemExit(65) from None
     raise
-except (InterfaceError, OperationalError) as error:
-    if not database_went_away(error):
+except (InterfaceError, OperationalError) as database_error:
+    if not database_went_away(database_error):
         raise
     sys.stderr.write("The Odoo command lost its database connection. Retry after PostgreSQL recovers.\n")
-    raise SystemExit(75) from error
+    raise SystemExit(75) from database_error
