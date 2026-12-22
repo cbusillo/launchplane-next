@@ -341,7 +341,7 @@ if findings:
 """
 
 ANONYMIZATION: Final = """\
-def anonymization(rules):
+def anonymization(rules, keep_names=()):
     for model, fields in rules.items():
         if model not in env:
             raise SystemExit("An anonymization rule names a model that is not installed.")
@@ -350,16 +350,28 @@ def anonymization(rules):
             field = records._fields.get(name)
             if field is None or not field.store or field.compute or field.type not in ("char", "text", "html"):
                 raise SystemExit("An anonymization rule needs a stored text field.")
-            yield records.search([]), name, replacement
-"""
+            domain = [("id", "not in", keep_names)] if (model, name) == ("res.partner", "name") else []
+            yield records.search(domain), name, replacement
+def anonymize(rules, keep_names=()):
+    for records, name, pattern in anonymization(rules, keep_names):
+        if "{id}" not in pattern:
+            records.write({name: pattern or False})
+        else:
+            for row in records:
+                row.write({name: pattern.replace("{id}", str(row.id))})
 
-ANONYMIZE: Final = """\
-for records, name, pattern in anonymization(rules):
-    if "{id}" not in pattern:
-        records.write({name: pattern or False})
-    else:
-        for row in records:
-            row.write({name: pattern.replace("{id}", str(row.id))})
+def public_websites():
+    return env["website"].sudo().search([]).filtered(lambda site: site.user_id._is_public()) if "website.page" in env else ()
+
+def website_company_contacts(sites):
+    if not sites:
+        return env["res.partner"].browse()
+    contacts = {number for field in sites._fields.values()
+                if field.store and field.type == "many2one" and field.comodel_name == "res.partner"
+                for number in sites[field.name].ids}
+    return sites.company_id.filtered(lambda c: c.name == c.partner_id.name).partner_id.with_context(active_test=False).filtered(
+        lambda partner: partner.id not in contacts and not partner.user_ids and (partner.is_company or not partner.parent_id)
+    )
 """
 
 SCRUB_URLS: Final = r"""
@@ -548,35 +560,33 @@ if not expected or hashlib.sha256(expected.read_bytes()).hexdigest() != marker_d
 
 PUBLIC_PICTURES: Final = """\
 def public_binary(site, attachment):
-    public = site.user_id
-    binary = env["ir.binary"].with_user(public).with_context(website_id=site.id)
     model, number, field = attachment.res_model, attachment.res_id, attachment.res_field
     if model in ("website", "res.company") and field:
         return (number == site.id and field in ("logo", "favicon", "social_default_image") if model == "website"
                 else number == site.company_id.id and field == "logo_web")
     if model in ("website.page", "ir.ui.view") and not field:
-        return attachment.public and number in pages[site.id][model]
-    owner = env[model].browse(number).exists() if model in env else False
-    if not owner:
+        page_field = "id" if model == "website.page" else "view_id"
+        return attachment.public and bool(rows("website.page").with_context(website_id=site.id).search_count([
+            (page_field, "=", number), ("website_published", "=", True), ("visibility", "in", [False, "public"]),
+            ("group_ids", "=", False),
+        ], limit=1))
+    if model not in env or not (owner := env[model].with_context(website_id=site.id).browse(number).exists()):
         return False
-    owner = owner.with_context(website_id=site.id)
     published = owner.product_tmpl_id if model == "product.image" else owner
     if (not published or "website_published" in published._fields and not published.sudo().website_published
         or "website_id" in published._fields and published.website_id and published.website_id != site):
         return False
     if not field:
-        return owner.with_user(public).has_access("read") and attachment.with_user(public)._can_return_content("raw")
-    if not (image_field := owner._fields.get(field)) or image_field.type != "binary":
-        return False
-    if not owner.with_user(public).has_field_access(image_field, "read"):
+        return owner.with_user(site.user_id).has_access("read") and attachment.with_user(site.user_id)._can_return_content("raw")
+    image_field = owner._fields.get(field)
+    if not image_field or image_field.type != "binary" or not owner.with_user(site.user_id).has_field_access(image_field, "read"):
         return False
     try:
-        return bool(binary._find_record(res_model=model, res_id=number, field=field))
+        return bool(owner.env["ir.binary"].with_user(site.user_id)._find_record(res_model=model, res_id=number, field=field))
     except (AccessError, MissingError):
         return False
 
-def private_owner(model):
-    return bool(re.match(r"^(mail|res[.]partner|res[.]users|crm|documents?|sign)([.]|$)", model or ""))
+private_owner = re.compile(r"^(mail|res[.]partner|res[.]users|crm|documents?|sign)([.]|$)").match
 
 def product_pictures(sites):
     allowed = set()
@@ -624,7 +634,7 @@ def public_pictures():
             private_files.update(rows(model).attachment_id.ids)
     env.cr.execute("SELECT res_model, res_id, res_field FROM ir_attachment WHERE res_field <> '' GROUP BY 1,2,3 HAVING count(*) > 1")
     ambiguous = set(env.cr.fetchall())
-    observed, static = {}, []
+    observed = {}
     for attachment in attachments.search(["|", ("type", "=", "url"), ("mimetype", "=like", "image/%")]):
         model = attachment.res_model or ""
         key = model, attachment.res_id, attachment.res_field
@@ -638,45 +648,35 @@ def public_pictures():
             )
         ):
             continue
-        if attachment.type == "url":
-            if static_picture(attachment):
-                static.append(attachment.id)
-        elif digest := picture_digest(attachment):
+        if attachment.type == "url" and static_picture(attachment):
+            observed[str(attachment.id)] = None
+        elif attachment.type == "binary" and (digest := picture_digest(attachment)):
             observed[str(attachment.id)] = digest
-    return observed, static
+    return observed
 
 if "website.page" in env and not image_detail:
     raise SystemExit("Set a testing image detail path before importing a website.")
-sites = rows("website").search([]).filtered(lambda site: site.user_id._is_public()) if "website.page" in env else ()
-pages = {}
-for site in sites:
-    public_pages = rows("website.page").with_context(website_id=site.id).search([
-        ("website_published", "=", True), ("visibility", "in", [False, "public"]), ("group_ids", "=", False),
-    ])
-    pages[site.id] = {"website.page": set(public_pages.ids), "ir.ui.view": set(public_pages.view_id.ids)}
-
+sites = public_websites()
 manifest = store.parent / ".launchplane-public-pictures"
-observed, static = public_pictures()
+observed = public_pictures()
+names = {str(partner.id): hashlib.sha256(partner.name.encode()).hexdigest() for partner in website_company_contacts(sites)}
 if initial_picture_scrub:
-    manifest.write_text(json.dumps(observed))
+    manifest.write_text(json.dumps({"pictures": observed, "names": names}))
 else:
     original = json.loads(manifest.read_text())
-    observed = {number: digest for number, digest in observed.items() if original.get(number) == digest}
-retained = attachments.browse(static + [int(number) for number in observed]) | marker
+    observed = {key: value for key, value in observed.items() if value is None or original["pictures"].get(key) == value}
+    names = {number: digest for number, digest in names.items() if number in original["names"]}
+    if any(digest != original["names"][number] for number, digest in names.items()):
+        raise SystemExit("A preserved website company name changed during the import.")
+keep_names = [int(number) for number in names]
+retained = attachments.browse([int(number) for number in observed]) | marker
 kept_files = {store / filename for filename in retained.mapped("store_fname") if filename}
 """
 
 
-CHECK_LEGACY_PAIR: Final = """\
-for attachment in attachments.search([("store_fname", "!=", False)]):
-    if not paired_file(attachment.store_fname):
-        raise SystemExit("A captured attachment is missing from the paired filestore.")
-"""
-
-SCRUB_LEGACY_RECORDS: Final = (
-    "banks.search([]).write(bank_details)\n"
-    + ANONYMIZE
-    + """\
+SCRUB_LEGACY_RECORDS: Final = """\
+banks.search([]).write(bank_details)
+anonymize(rules, keep_names)
 for model in private_models:
     if model in env:
         rows(model).search([]).unlink()
@@ -688,12 +688,11 @@ for path in store.rglob("*"):
     if path not in kept_files and (path.is_symlink() or not path.is_dir()):
         path.unlink()
 """
-)
 
 CHECK_LEGACY_RECORDS: Final = """\
 if any(rows(model).search_count([], limit=1) for model in private_models + mail_models if model in env):
     raise SystemExit("The legacy testing copy still contains private records.")
-for records, name, pattern in anonymization(rules):
+for records, name, pattern in anonymization(rules, keep_names):
     if any((row[name] or "") != pattern.replace("{id}", str(row.id)) for row in records):
         raise SystemExit("The legacy testing copy still contains contact or account details.")
 if any((account[field] or False) != value for account in banks.search([]) for field, value in bank_details.items()):
@@ -739,8 +738,7 @@ def check(page, document):
     for srcset in document.xpath("//img/@srcset | //source/@srcset | //img/@data-srcset"):
         if not srcset.lstrip().startswith("data:"):
             images.extend(part.split()[0] for part in srcset.split(",") if part.strip())
-    for style in document.xpath("//*[@style]/@style"):
-        images.extend(re.findall(r"url\(\s*['\"]?([^'\"()]+)", style))
+    images.extend(link for _, attribute, link, _ in document.iterlinks() if attribute == "style")
     for path in {path for src in images if src and (path := local(src, page))}:
         with get(path, stream=True) as response:
             filename = response.headers.get("Content-Disposition", urlsplit(response.url).path).lower()
@@ -828,6 +826,9 @@ ODOO
         script = (CURRENT_SCHEMA if schema else "") + CHECK.format(want=json.dumps(expected))
         return "sh", "-c", f"exec {self.shell} <<'CHECK'\n{script}CHECK\n"
 
+    def without_anonymization(self) -> Self:
+        return self.model_copy(update={"testing": self.testing.model_copy(update={"anonymize": {}})})
+
     @property
     def scrub(self) -> tuple[str, ...]:
         neutralize = shlex.join((SERVER, "neutralize", f"--addons-path={self.addon_paths}", "-d", DATABASE_NAME))
@@ -836,17 +837,21 @@ ODOO
             "-ec",
             f"{neutralize}\nexec {self.shell} <<'ODOO'\n{CHECK_REGISTRY}pattern = {CREDENTIAL!r}\n"
             f"rules = {self.testing.anonymize!r}\nretired_columns = {self.testing.retired_columns!r}\n"
-            f"{ANONYMIZATION}{MODEL_CREDENTIALS}{SCRUB_URLS}{SCRUB_CREDENTIALS}{ANONYMIZE}env.cr.commit()\nODOO\n",
+            f"{ANONYMIZATION}{MODEL_CREDENTIALS}{SCRUB_URLS}{SCRUB_CREDENTIALS}anonymize(rules)\nenv.cr.commit()\nODOO\n",
         )
 
     def legacy_records(self, *, check: bool = False, check_pair: bool = False) -> tuple[str, ...]:
         marker = f"marker_name = {self.attachment!r}\nmarker_digest = {self.sha256!r}\n"
-        pair = CHECK_LEGACY_PAIR if check_pair else ""
         rules = f"declared = {self.testing.anonymize!r}\n"
         photos = {model: rule.model_dump() for model, rule in self.testing.public_photos.items()}
         assets = f"photo_rules = {photos!r}\nimage_detail = {self.testing.image_detail!r}\ninitial_picture_scrub = {check_pair!r}\n"
-        script = marker + rules + ANONYMIZATION + LEGACY_RECORDS + pair + assets + PUBLIC_PICTURES
-        script += CHECK_LEGACY_RECORDS if check else SCRUB_LEGACY_RECORDS
+        script = marker + rules + ANONYMIZATION + LEGACY_RECORDS
+        if check_pair:
+            script += """\
+if any(not paired_file(item.store_fname) for item in attachments.search([("store_fname", "!=", False)])):
+    raise SystemExit("A captured attachment is missing from the paired filestore.")
+"""
+        script += assets + PUBLIC_PICTURES + (CHECK_LEGACY_RECORDS if check else SCRUB_LEGACY_RECORDS)
         commit = "" if check else "env.cr.commit()\n"
         return "sh", "-ec", f"exec {self.shell} <<'ODOO'\n{script}{commit}ODOO\n"
 

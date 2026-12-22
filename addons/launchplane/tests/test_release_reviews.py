@@ -2692,8 +2692,11 @@ class TestReleaseReviews(HttpCase):
         with patch.object(self.store, "refresh_hold", return_value=True), cast(TestCase, self).assertRaises(RefreshWaiting):
             lanes.check_refresh_source(request, description, empty)
 
-    def test_legacy_records_and_unreferenced_files_are_removed_and_checked(self) -> None:
+    def test_legacy_records_keep_the_website_company_name_and_remove_private_data(self) -> None:
         partner = self.env["res.partner"].create({"name": "Example Person", "email": "private@example.invalid"})
+        company, other = self.env["res.company"].create(
+            [{"name": "Website brand", "email": "private@example.invalid"}, {"name": "Other company"}]
+        )
         note = self.env["mail.message"].create({"model": "res.partner", "res_id": partner.id, "body": "Private fixture note"})
         bank = self.env["res.partner.bank"].create(
             {
@@ -2715,7 +2718,7 @@ class TestReleaseReviews(HttpCase):
             static = self.env.ref("web.image_placeholder")
             private_file = Path(folder) / str(private["store_fname"])
             self.assertTrue(private_file.is_file())
-            context = {
+            context: dict[str, object] = {
                 "env": self.env,
                 "marker_name": str(marker["name"]),
                 "marker_digest": sha256(payload).hexdigest(),
@@ -2724,12 +2727,19 @@ class TestReleaseReviews(HttpCase):
                 "image_detail": "/fixture/1",
                 "initial_picture_scrub": True,
             }
-            scrub = ANONYMIZATION + LEGACY_RECORDS + PUBLIC_PICTURES + SCRUB_LEGACY_RECORDS
-            verify = ANONYMIZATION + LEGACY_RECORDS + PUBLIC_PICTURES + CHECK_LEGACY_RECORDS
+            exec(ANONYMIZATION, context)  # noqa: S102
+            contacts = cast(Callable[[SimpleNamespace], object], context["website_company_contacts"])
+            context["website_company_contacts"] = Mock(return_value=contacts(SimpleNamespace(company_id=company, _fields={})))
+            scrub = LEGACY_RECORDS + PUBLIC_PICTURES + SCRUB_LEGACY_RECORDS
+            verify = LEGACY_RECORDS + PUBLIC_PICTURES + CHECK_LEGACY_RECORDS
             exec(scrub, context)  # noqa: S102 the worker executes this same script
             context["initial_picture_scrub"] = False
             added = attachments.create(attrs)
             exec(scrub, context)  # noqa: S102 verify an update cannot add new retained pictures
+            self.assertEqual(company["name"], "Website brand")
+            self.assertFalse(company["email"])
+            for private_contact in other["partner_id"] | partner:
+                self.assertEqual(private_contact.name, f"Contact {private_contact.id}")
             self.assertFalse(added.exists())
             self.assertEqual(bytes(public["raw"]), picture)
             self.assertTrue(static.exists())
@@ -2743,7 +2753,7 @@ class TestReleaseReviews(HttpCase):
             self.assertEqual(bank["account_number"], f"fixture-{bank.id}")
             self.assertEqual(bank["holder_name"], "Fixture holder")
             with cast(TestCase, self).assertRaisesRegex(SystemExit, "contact or account details"), self.env.cr.savepoint():
-                partner["email"] = "returned@example.invalid"
+                partner["name"] = "Returned private contact"
                 exec(verify, context)  # noqa: S102 the worker executes this same script
             exec(verify, context)  # noqa: S102 the worker executes this same script
 
