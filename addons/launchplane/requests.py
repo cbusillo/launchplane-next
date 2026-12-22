@@ -57,13 +57,13 @@ def wait_fingerprint(error: str) -> str:
 
 EXPECTED_WORK_SECONDS = 60
 EXPECTED_WORK_SETTING = "launchplane.expected_work_seconds"
+ACTOR_GROUPS = "base.group_system,launchplane.group_director,launchplane.group_staff,launchplane.group_agent"
+ACTOR_LINKS = ("asked_by_id", "cancel_asked_by_id", "release_asked_by_id")
 REQUEST_LINKS = (
     "product_id",
     "lane_id",
     "blocked_by_id",
-    "asked_by_id",
-    "cancel_asked_by_id",
-    "release_asked_by_id",
+    *ACTOR_LINKS,
     "rollback_of_id",
     "rollback_to_id",
 )
@@ -194,7 +194,9 @@ class MoveRequest(models.Model):
     saved_release_changes = fields.Text(groups=".", copy=False)
     release_source = fields.Char(compute="_compute_diagnostics")
     saved_release_source = fields.Char(groups=".", copy=False)
-    release_asked_by_id = fields.Many2one("res.users", string="Release requested by", readonly=True, ondelete="restrict", copy=False)
+    release_asked_by_id = fields.Many2one(
+        "res.users", string="Release requested by", readonly=True, ondelete="restrict", copy=False, groups=ACTOR_GROUPS
+    )
     release_production_use = fields.Char(readonly=True, copy=False, groups=".")
     release_client_id = fields.Many2one("res.partner", readonly=True, ondelete="restrict", copy=False)
     release_review_id = fields.Many2one("launchplane.release.review", readonly=True, ondelete="restrict", copy=False, index=True)
@@ -225,8 +227,10 @@ class MoveRequest(models.Model):
     generation = fields.Char(required=True, default=generate_release)
     lane_id = fields.Many2one("launchplane.lane.registration", readonly=True, index=True)
     host_id = fields.Many2one("launchplane.host", readonly=True, index=True)
-    asked_by_id = fields.Many2one("res.users", string="Requesting user", readonly=True, ondelete="set null")
-    cancel_asked_by_id = fields.Many2one("res.users", string="Cancelling user", readonly=True, ondelete="set null")
+    asked_by_id = fields.Many2one("res.users", string="Requesting user", readonly=True, ondelete="set null", groups=ACTOR_GROUPS)
+    cancel_asked_by_id = fields.Many2one(
+        "res.users", string="Cancelling user", readonly=True, ondelete="set null", groups=ACTOR_GROUPS
+    )
     asked_by = fields.Char(string="Requested by", readonly=True)
     retry_at = fields.Datetime(readonly=True, index=True)
     wait_error_digest = fields.Char(readonly=True, groups="base.group_no_one")
@@ -512,7 +516,7 @@ def is_routine_lane(lane: str) -> bool:
 def release_bound(row: MoveRequest) -> bool:
     return bool(
         row.sudo()["saved_release_changes"]
-        or row["release_asked_by_id"]
+        or row.sudo()["release_asked_by_id"]
         or row["release_review_id"]
         or row.sudo()["settings_source_id"]
         or row["accepted_backup_id"]
@@ -530,17 +534,22 @@ def readable_ids(targets: models.BaseModel) -> set[int]:
         return set()
 
 
+def can_read_actors(rows: MoveRequest) -> bool:
+    # noinspection PyProtectedMember
+    return rows.has_field_access(rows._fields["asked_by_id"], "read")  # pyright: ignore[reportPrivateUsage]
+
+
 def readable_links(rows: MoveRequest) -> dict[str, set[int]]:
-    actors = readable_ids(rows["asked_by_id"] | rows["cancel_asked_by_id"] | rows["release_asked_by_id"])
+    actors = set()
+    if can_read_actors(rows):
+        actors = readable_ids(rows["asked_by_id"] | rows["cancel_asked_by_id"] | rows["release_asked_by_id"])
     return {
         "product_id": readable_ids(rows["product_id"]),
         "lane_id": readable_ids(rows["lane_id"]),
         "blocked_by_id": readable_ids(rows["blocked_by_id"]),
         "rollback_of_id": readable_ids(rows["rollback_of_id"]),
         "rollback_to_id": readable_ids(rows["rollback_to_id"]),
-        "asked_by_id": actors,
-        "cancel_asked_by_id": actors,
-        "release_asked_by_id": actors,
+        **dict.fromkeys(ACTOR_LINKS, actors),
     }
 
 
@@ -586,7 +595,7 @@ def as_request(row: MoveRequest, *, links: Mapping[str, set[int]] | None = None)
     data["overdue"] = bool(row.overdue)
     allowed = readable_links(row) if links is None else links
     for link in REQUEST_LINKS:
-        target = row[link].id
+        target = row[link].id if allowed[link] else None
         data[link] = target if target in allowed[link] else None
     return Request.model_validate(data | {"asked_at": data["create_date"], "replaced_by": row["replaced_by_id"].id or None})
 

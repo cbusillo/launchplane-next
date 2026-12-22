@@ -92,6 +92,7 @@
                     <field name="lane_id" invisible="not lane_id"/><field name="lane" invisible="lane_id"/>
                     <field name="work"/><field name="build"/>
                     <field name="stands" string="Status"/><field name="asked_by"/>
+                    <field name="asked_by_id" groups="base.group_system,launchplane.group_director" invisible="not asked_by_id"/>
                     <field name="override_reason" invisible="not override_reason"/>
                     <field name="create_date" string="Asked"/><field name="ended_at" string="Finished"/>
                 </group>

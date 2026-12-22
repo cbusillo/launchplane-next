@@ -95,9 +95,11 @@ class TestPlacement(HttpCase):
         call = Call(operation=operation, user=env.uid, context={}, arguments=arguments, bearer=bearer, session_id=session_id)
         return perform_for_actor(env, call)
 
-    def assign(self, lane: str = "testing", host: str = "target", *, token: str | None = None) -> Response:
+    def assign(
+        self, lane: str = "testing", host: str = "target", *, token: str | None = None, product: str | None = None
+    ) -> Response:
         return self.url_open(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
-            f"/lanes/{self.product.name}/{lane}/host",
+            f"/lanes/{product or self.product.name}/{lane}/host",
             data=json.dumps({"host": host}),
             headers={"Authorization": f"Bearer {token or self.token}", "Content-Type": "application/json"},
         )
@@ -122,15 +124,40 @@ class TestPlacement(HttpCase):
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(self._testing()["host_id"], self.target)
 
-    def test_seat_cannot_place_an_unheld_product_by_id(self) -> None:
+    def test_seat_cannot_place_another_seats_product_by_name_or_id(self) -> None:
         outside = self.make_product("another-placement")
-        response: Response = self.url_open(  # pyright: ignore[reportUnknownMemberType]
-            "/json/2/launchplane.product/assign_lane_host",
-            json={"ids": outside.ids, "lane": "testing", "host": "target"},
+        other = self.user("other-placement-seat", "launchplane.group_agent")
+        other.write({"launchplane_seat_product_ids": [fields.Command.link(outside.ids[0])]})
+
+        hidden = self.assign(product=str(outside.name))
+        missing = self.assign(product="no-such-placement-product")
+        self.assertEqual(hidden.status_code, 403)
+        self.assertEqual((hidden.status_code, hidden.json()), (missing.status_code, missing.json()))
+
+        results: list[tuple[int, dict[str, object]]] = []
+        for product_id in (outside.ids[0], outside.ids[0] + 100000):
+            response: Response = self.url_open(  # pyright: ignore[reportUnknownMemberType]
+                "/json/2/launchplane.product/assign_lane_host",
+                json={"ids": [product_id], "lane": "testing", "host": "target"},
+                headers={"Authorization": f"Bearer {self.token}"},
+            )
+            results.append((response.status_code, response.json()))
+        self.assertEqual(results[0][0], 403)
+        self.assertEqual(results[0], results[1])
+        self.connections["target"].read_for_move.assert_not_called()
+        self.assertFalse(self.registrations.search([("product_id", "=", outside.id)]))
+
+    def test_an_attached_host_can_take_its_first_placement_without_showing_host_details(self) -> None:
+        search: Response = self.url_open(  # pyright: ignore[reportUnknownMemberType]
+            "/json/2/launchplane.host/search",
+            json={"domain": [("id", "=", self.target.id)]},
             headers={"Authorization": f"Bearer {self.token}"},
         )
-        self.assertEqual(response.status_code, 403, response.text)
-        self.connections["target"].read_for_move.assert_not_called()
+        self.assertEqual((search.status_code, search.json()), (200, []))
+
+        assigned = self.assign()
+        self.assertEqual((assigned.status_code, assigned.json()), (200, {"host": "target"}))
+        self.assertEqual(self._testing()["host_id"], self.target)
 
     def test_seat_cannot_distinguish_an_unheld_hosts_name_from_an_absent_one(self) -> None:
         self.make_product("outside-placement-fixture", host_id=self.target.ids[0])

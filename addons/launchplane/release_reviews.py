@@ -47,7 +47,7 @@ from .hosts import default_host_record, lane_host
 from .merges import client_note, note_title
 from .moves import SLUG, admit_accepted, release_blocker, release_work
 from .operations import OperationsUnavailable, Reply, call_operation
-from .people import has_group, is_director, is_director_client, production_id
+from .people import has_group, is_director, is_director_client, is_seat, production_id
 from .report_links import product_report_link
 from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
 from .requests import AttemptRecord, LaneRegistration, MoveRequest, client_time, records
@@ -1329,7 +1329,7 @@ def release_note(row: ReleaseReview) -> ReleaseNote:
 
 
 def human_name(user: models.BaseModel) -> str:
-    if not user or user.id == SUPERUSER_ID:
+    if not user or user.id == SUPERUSER_ID or is_seat(user.env(user=user, su=False)):
         return ""
     return str(user["name"] or "")
 

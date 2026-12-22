@@ -8,7 +8,7 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from odoo import fields, models
-from odoo.exceptions import AccessDenied, AccessError
+from odoo.exceptions import AccessDenied, AccessError, ValidationError
 from odoo.tests import HttpCase, TransactionCase
 from requests import Response
 
@@ -256,6 +256,19 @@ class TestSeats(HttpCase):
 
 
 class TestSeatLifecycle(TransactionCase):
+    def test_saving_a_seat_role_on_an_administrator_or_director_is_refused(self) -> None:
+        seat_role = self.env.ref(SEAT)
+        for name, role in (("administrator", "base.group_system"), ("director", "launchplane.group_director")):
+            with self.subTest(role=role):
+                user = self.env["res.users"].create(
+                    {"login": name, "name": name.title(), "group_ids": [fields.Command.set(self.env.ref(role).ids)]}
+                )
+                with self.assertRaisesRegex(ValidationError, "exclusive groups"), self.env.cr.savepoint():
+                    user.write({"group_ids": [fields.Command.link(seat_role.ids[0])]})
+                with self.assertRaisesRegex(ValidationError, "exclusive groups"), self.env.cr.savepoint():
+                    seat_role.write({"user_ids": [fields.Command.link(user.ids[0])]})
+                self.assertNotIn(seat_role, user["all_group_ids"])
+
     def test_create_rotate_and_disable_use_private_files_and_revoke_old_keys(self) -> None:
         parser = seat_parameters()
         keys = cast(Keys, cast(object, self.env["res.users.apikeys"]))

@@ -2203,7 +2203,28 @@ class TestReleaseReviews(HttpCase):
         self._finish_testing(row, self.reading)
         review = records(self.env, ReleaseReview).browse(row["answer"]["release_review"]["review"])
         self.assertEqual(review["asked_by_id"], agent)
-        self.assertEqual(row.asked_by, agent["name"])
+        director = self._director()
+        self._sign_in(director)
+        director_view = self.url_open(  # pyright: ignore[reportUnknownMemberType]
+            "/web/dataset/call_kw",
+            json={
+                "jsonrpc": "2.0",
+                "method": "call",
+                "params": {
+                    "model": "launchplane.request",
+                    "method": "web_read",
+                    "args": [row.ids, {"asked_by_id": {"fields": {"display_name": {}}}}],
+                    "kwargs": {},
+                },
+            },
+        )
+        self.assertEqual(director_view.json()["result"][0]["asked_by_id"]["display_name"], agent["name"])
+        client_row = row.with_user(self.client)
+        self.assertTrue(client_row.has_access("read"))
+        client_request = requests.as_request(client_row)
+        self.assertNotIn(agent["name"], client_request.model_dump_json())
+        self.assertIsNone(client_request.asked_by_id)
+        self.assertNotIn("asked_by_id", client_row.fields_get(["asked_by_id"]))
         self.assertEqual(review.build, BUILD)
         self.assertEqual(review.source_link, link)
         self.assertFalse(review.decision)
@@ -4157,12 +4178,9 @@ class TestReleaseReviews(HttpCase):
             # noinspection PyUnnecessaryCast
             agent = cast(models.BaseModel, new_test_user(self.env, login="release-card-agent", groups="launchplane.group_agent"))  # pyright: ignore[reportUnknownArgumentType]
             for actor in (self.env.ref("base.user_root"), agent):
-                review.write({"asked_by_id": actor.id})
+                review.write({"asked_by_id": actor.id, "relayed_by_id": actor.id})
                 page = document_fromstring(self.url_open("/release-reviews").content)  # pyright: ignore[reportUnknownMemberType]
-                if actor == agent:
-                    self.assertIn(actor["name"], page.text_content())
-                else:
-                    self.assertNotIn(actor["name"], page.text_content())
+                self.assertNotIn(actor["name"], page.text_content())
                 local_time = page.findtext(".//section//time", default="")
                 self.assertEqual(" ".join(local_time.split()), "Dec 14, 10:33 PM")
 

@@ -132,8 +132,9 @@ def try_lane_turn(env: api.Environment, product: str, lane: str) -> bool:
 
 def actor_label(env: api.Environment, user_id: int) -> str | None:
     user = env["res.users"].browse(user_id)
-    field = "name" if is_seat(env(user=user, su=False)) else "login"
-    return str(user[field] or "") or None
+    if is_seat(env(user=user, su=False)):
+        return "Seat"
+    return str(user["login"] or "") or None
 
 
 def set_testing_hold(env: api.Environment, product: ProductRecord, keep: bool) -> datetime | None:
