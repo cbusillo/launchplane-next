@@ -243,6 +243,7 @@ uv() {
             print -u2 'GitHub has no completed bed reports for this commit.'
             return 1
         fi
+        print -r -- "$6"
         return 0
     fi
     if [[ "$4" != tests.nightly_beds ]]; then
@@ -250,7 +251,10 @@ uv() {
     fi
     printf '%s\n' "${LAUNCHPLANE_EXECUTOR_PROOF-unset}" > "$ZDOTDIR/runner-env"
     while (( $# > 1 )) && [[ "$1" != --qualify ]]; do shift; done
-    print "$2" > "$ZDOTDIR/tested"
+    local tested="$2"
+    while (( $# > 1 )) && [[ "$1" != --github-results ]]; do shift; done
+    [[ "$1" == --github-results && -r "$2" && $(<"$2") == "$tested" ]] || return 95
+    print "$tested" > "$ZDOTDIR/tested"
     if [[ "$FAILURE" == busy ]]; then
         print -u2 'The test servers are already booked.'
         return 1

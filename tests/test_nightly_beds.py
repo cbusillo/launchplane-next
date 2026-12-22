@@ -22,10 +22,9 @@ from tests.nightly_beds import (
     historical_durations,
     longest_first,
     qualification_groups,
-    read_group_plan,
     run_queue,
 )
-from tests.nightly_results import FullCollection, case_start_file, group_plan_file, has_case_started
+from tests.nightly_results import FullCollection, case_start_file, group_plan_file, has_case_started, read_group_plan
 
 
 def test_marked_scenario_has_its_own_group_and_other_cases_keep_their_order() -> None:

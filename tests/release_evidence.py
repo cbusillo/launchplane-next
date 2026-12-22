@@ -19,7 +19,7 @@ from pydantic import BaseModel, ValidationError
 from deploy.odoo.production.bed_pass import git_read, unique_fields
 from launchplane.git_host import is_main_push, public_reader
 from tests.hosted_bed_plan import hosted_groups
-from tests.nightly_results import group_plan_file, report_results
+from tests.nightly_results import check_named_skips, read_group_plan, report_results
 
 OWNER, REPO = "cbusillo", "launchplane-next"
 REPOSITORY = f"{OWNER}/{REPO}"
@@ -138,9 +138,7 @@ def check_job(
         ):
             raise ValueError("The artifact is expired, oversized, or from a different run or commit.")
         results = read_report(download(artifact_id), cases, source)
-        for node, reason in results.items():
-            if reason is not None and reason not in collection[node]:
-                raise ValueError(f"{node!r} skipped a required case ({reason!r}).")
+        check_named_skips(results, collection, source)
         if job.conclusion != "success":
             raise ValueError(f"The job ended with {job.conclusion}.")
         return results
@@ -202,7 +200,7 @@ def verified_results(
     client: GitHub[Any], download: Callable[[int], bytes], revision: str, collection_path: Path
 ) -> dict[str, str | None]:
     collection: dict[str, list[str]] = json.loads(collection_path.read_text(), object_pairs_hook=unique_fields)
-    groups: dict[str, list[str]] = json.loads(group_plan_file(collection_path).read_text(), object_pairs_hook=unique_fields)
+    groups = read_group_plan(collection, collection_path)
     evidence: dict[str, str | None] = {}
     for workflow, expected in expected_jobs(collection, groups).items():
         evidence.update(workflow_results(client, download, revision, workflow, expected, collection))
@@ -222,9 +220,7 @@ def recorded_results(
             f"Verified GitHub cases differ from their assignment. Missing: {sorted(expected - results.keys())}. "
             f"Unexpected: {sorted(results.keys() - expected)}."
         )
-    for node, reason in results.items():
-        if reason is not None and reason not in collection[node]:
-            raise ValueError(f"Verified GitHub case {node!r} skipped without its named optional fixture.")
+    check_named_skips(results, collection, "Verified GitHub")
     return results
 
 

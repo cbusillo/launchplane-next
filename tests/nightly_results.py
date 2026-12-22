@@ -43,6 +43,13 @@ def group_plan_file(collection: Path) -> Path:
     return collection.with_suffix(".groups.json")
 
 
+def read_group_plan(collection: dict[str, list[str]], path: Path) -> dict[str, list[str]]:
+    planned: dict[str, list[str]] = json.loads(group_plan_file(path).read_text(), object_pairs_hook=unique_fields)
+    if Counter(case for group in planned.values() for case in group) != Counter(collection.keys()):
+        raise ValueError("Bed groups must account for every independently collected case exactly once.")
+    return planned
+
+
 class FullCollection:
     cases: dict[str, list[str]]
     groups: dict[str, list[str]]
@@ -112,6 +119,12 @@ def shard_results(shard: Path) -> dict[str, str | None]:
         raise ValueError(f"{shard.name}: {error}") from None
 
 
+def check_named_skips(results: dict[str, str | None], collection: dict[str, list[str]], source: str) -> None:
+    for node, reason in results.items():
+        if reason is not None and reason not in collection[node]:
+            raise ValueError(f"{source}: {node!r} skipped without its named optional fixture ({reason!r}).")
+
+
 def nightly_receipt(
     out: Path,
     collection: dict[str, list[str]],
@@ -134,9 +147,7 @@ def nightly_receipt(
             raise ValueError(f"Studio {assignment.name} reported the same case as another source: {sorted(repeated)}.")
         if unexpected := group.keys() - collection.keys():
             raise ValueError(f"Unexpected cases from Studio {assignment.name}: {sorted(unexpected)}.")
-        for node, reason in group.items():
-            if reason is not None and reason not in collection[node]:
-                raise ValueError(f"Studio {assignment.name}: {node!r} skipped without its named optional fixture ({reason!r}).")
+        check_named_skips(group, collection, f"Studio {assignment.name}")
         results.update(group)
     if missing := collection.keys() - results.keys():
         raise ValueError(f"Expected one result for every collected case. Missing from Studio: {sorted(missing)}.")

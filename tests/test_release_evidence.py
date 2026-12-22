@@ -252,5 +252,7 @@ def test_a_failed_planner_is_reported_before_missing_matrix_results(actions: Act
     planner = actions.jobs[1][1]
     planner["conclusion"] = "failure"
     actions.jobs[1] = [planner]
-    with pytest.raises(ValueError, match="failed to plan"):
+    with pytest.raises(ValueError) as refused:
         qualifying(actions, lambda _: pytest.fail("A failed plan must not read artifacts."))
+    assert HOSTED not in str(refused.value)
+    assert str(actions.runs[HOSTED_WORKFLOW]["id"]) in str(refused.value)
