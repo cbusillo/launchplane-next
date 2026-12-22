@@ -21,7 +21,7 @@ from launchplane.instance import (
 )
 from launchplane.job_egress import egress_name
 from launchplane.judge import LOGIN_KINDS, Finding, Judgement, Kind, is_loaded_as_written, subjects_of
-from launchplane.odoo import Odoo
+from launchplane.odoo import CHECK_WEBSITE_IMAGES, Odoo
 from launchplane.product import Database, Product
 from launchplane.sizing import Limit
 from launchplane.steps import (
@@ -347,6 +347,7 @@ class Move:
     first_production: bool = False
     first_live_release: bool = False
     original: Product | None = None
+    testing_settings_change: bool = False
     rollback_verified: bool = False
     original_instance: RunningInstance | None = None
     public_address: str | None = None
@@ -687,7 +688,9 @@ def resolve_first_start(
     return None
 
 
-def switch_or_check(move: Move, candidate: RunningInstance) -> Action | Stop:
+def switch_or_check(
+    move: Move, candidate: RunningInstance, *, legacy: bool = False, merged_from: str | None = None
+) -> Action | Stop:
     settings, odoo = move.product.testing_settings, move.product.odoo
     if move.target.lane == "testing" and odoo is not None:
         proofs = set(odoo.service_proofs(settings))
@@ -696,7 +699,7 @@ def switch_or_check(move: Move, candidate: RunningInstance) -> Action | Stop:
             for event in completed_updates(move.done)
             if event.target == move.target
             and event.generation == move.generation
-            and event.use.data_set == candidate.data_set
+            and event.use.data_set in (candidate.data_set, merged_from)
             and event.testing_endpoints
         }
         if proofs - completed:
@@ -709,6 +712,11 @@ def switch_or_check(move: Move, candidate: RunningInstance) -> Action | Stop:
         check = replace(check, website_url=url, match_origin=production)
     if not is_checked(candidate, check, move.done):
         return check
+    if legacy and odoo and (detail := odoo.testing.image_detail):
+        command = ("python3", "-c", CHECK_WEBSITE_IMAGES, str(move.product.port), move.lane.web_address, detail)
+        pictures = Check(candidate.container, "/", command, port=move.product.port)
+        if not is_checked(candidate, pictures, move.done):
+            return pictures
     problems = problems_switching_to(move.judged, candidate, move.replacement_data_set)
     if problems:
         return Stop(

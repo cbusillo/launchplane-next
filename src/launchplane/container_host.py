@@ -5,7 +5,7 @@ import os
 import re
 import sys
 import time
-from collections.abc import Awaitable, Callable, Collection, Generator, Iterator, Mapping, Set
+from collections.abc import Awaitable, Callable, Collection, Generator, Iterable, Iterator, Mapping, Set
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
@@ -124,6 +124,7 @@ from launchplane.job_egress import (
     readiness_flags,
     routes_for,
 )
+from launchplane.legacy_import import LEGACY_SOURCE
 from launchplane.outside_writer import RETURNED_SUFFIX
 from launchplane.overlay_copy import FolderRead, uses_restore_receipt
 from launchplane.secret_scan import CONFIG as SCANNER_CONFIG
@@ -1410,20 +1411,19 @@ class ContainerHost:
         except (GuestBackupError, OSError) as error:
             raise ContainerHostRefused(str(error)) from error
 
-    def restore_data_set(self, restore: RestoreDataSet, guest: GuestBackup | None = None) -> None:
-        if restore.snapshot.facts.product != restore.product:
-            raise ContainerHostRefused("The backup belongs to a different product.")
-        if restore.snapshot.facts.lane == "production" and (restore.lane != "testing" or not restore.scrub_odoo_files):
-            raise ContainerHostRefused("Production data must enter testing through the private scrub path.")
-        if restore.snapshot.facts.lane not in ("production", "testing"):
-            raise ContainerHostRefused("The restore needs a checked production archive or testing preview source.")
+    def restore_data_set(
+        self, restore: RestoreDataSet, guest: GuestBackup | None = None, *, legacy: Iterable[bytes] | None = None
+    ) -> None:
+        self.check_restore_source(restore, legacy is not None)
         self.discard_restores(restore.product, restore.lane, restore.generation)
         self.require_idle_storage(restore.data_set, (), stopped_too=True)
         storage = self.lane_storage()
         storage.prepare_restore(restore.snapshot, restore.lane, restore.data_set, restore.generation)
         try:
             self.prepare_restore_network(restore)
-            if restore.snapshot.facts.lane == "production":
+            if legacy is not None:
+                storage.restore(restore.snapshot, restore.lane, restore.data_set, legacy)
+            elif restore.snapshot.facts.lane == "production":
                 if guest is None:
                     raise ContainerHostRefused("The restore needs the production LXC's existing PBS connection.")
                 with guest.restore_data(restore.snapshot) as archive:
@@ -1437,6 +1437,18 @@ class ContainerHost:
         except Exception:
             self.discard_restores(restore.product, restore.lane, restore.generation, only=restore.data_set)
             raise
+
+    @staticmethod
+    def check_restore_source(restore: RestoreDataSet, has_legacy_stream: bool) -> None:
+        production_data = restore.snapshot.facts.lane in ("production", LEGACY_SOURCE)
+        if restore.snapshot.facts.product != restore.product:
+            raise ContainerHostRefused("The backup belongs to a different product.")
+        if production_data and (restore.lane != "testing" or not restore.scrub_odoo_files):
+            raise ContainerHostRefused("Production data must enter testing through the private scrub path.")
+        if restore.snapshot.facts.lane not in ("production", "testing", LEGACY_SOURCE):
+            raise ContainerHostRefused("The restore needs a checked production archive or testing preview source.")
+        if has_legacy_stream != (restore.snapshot.facts.lane == LEGACY_SOURCE):
+            raise ContainerHostRefused("A legacy restore needs the staged database and filestore.")
 
     def prepare_restore_network(self, restore: RestoreDataSet) -> None:
         network = data_network_name(restore.data_set)

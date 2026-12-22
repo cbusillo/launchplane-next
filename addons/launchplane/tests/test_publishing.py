@@ -1,4 +1,5 @@
 from contextlib import nullcontext
+from datetime import UTC, datetime, timedelta
 from typing import cast
 from unittest import TestCase
 from unittest.mock import create_autospec, patch
@@ -8,7 +9,7 @@ from odoo.tests import TransactionCase
 
 import launchplane.git_host as git_host
 from launchplane.git_host import GitHostError, NotABuild
-from launchplane.instance import InstanceState, LaneReading, LaneRoute, LoadedRoute, RouteStatus, RunningInstance
+from launchplane.instance import InstanceState, LaneReading, LaneRoute, LoadedRoute, RouteStatus, RunningInstance, Verdict
 from launchplane.judge import Work
 from launchplane.product import ProductError
 from launchplane.record import Asked, Gate, Refused, Stands
@@ -17,7 +18,7 @@ from launchplane.workflow import Publisher
 
 from .. import store
 from ..reports import Product as ProductRecord
-from ..requests import records
+from ..requests import applied_to_lane, records
 
 
 class TestPublishing(TransactionCase):
@@ -42,6 +43,25 @@ class TestPublishing(TransactionCase):
         )
         self.asked = Asked(product="site", lane="testing", work=Work.MOVE, run=45_278_647_986)
         self.image = self.source["image"] + "@sha256:" + "a" * 64
+
+    def test_applied_testing_settings_follow_commit_order(self) -> None:
+        refresh = self.store.admit(Asked(product="site", lane="testing", work=Work.REFRESH), self.env.uid, "older-refresh")
+        with patch.object(git_host, "published_build", return_value=self.image):
+            deploy = self.store.admit(self.asked, self.env.uid, "newer-deploy")
+        model = records(self.env, store.MoveRequest)
+        old, new = model.browse(refresh.id), model.browse(deploy.id)
+        now = datetime.now(UTC).replace(tzinfo=None)
+        new.record_end(
+            Stands.DONE,
+            {"testing_settings_move": True, "release_verdict": Verdict.COMMITTED, "applied_settings": {"choice": "first"}},
+            at=now,
+        )
+        old.record_end(
+            Stands.DONE,
+            {"release_verdict": Verdict.COMMITTED, "applied_settings": {"choice": "last"}},
+            at=now + timedelta(seconds=1),
+        )
+        self.assertEqual(applied_to_lane(new), {"choice": "last"})
 
     def test_request_keeps_the_verified_digest_and_replays_before_reading_the_publisher(self) -> None:
         with patch.object(git_host, "published_build", return_value=self.image):

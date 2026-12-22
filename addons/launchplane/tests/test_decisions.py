@@ -1,6 +1,7 @@
 import re
 import sys
 from contextlib import AbstractContextManager, redirect_stdout
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from io import StringIO
 from pathlib import Path
@@ -11,13 +12,14 @@ from string import ascii_letters, digits
 from tempfile import TemporaryDirectory
 from time import monotonic
 from types import SimpleNamespace
-from typing import LiteralString
+from typing import Any, LiteralString, cast
 from unittest import TestCase
 from unittest.mock import patch
 
+from markupsafe import Markup
 from odoo import fields, models
 from odoo.exceptions import AccessError, UserError, ValidationError
-from odoo.tests import Form, TransactionCase
+from odoo.tests import HttpCase, TransactionCase, new_test_user  # pyright: ignore[reportUnknownVariableType]
 from odoo.tools import SQL
 from psycopg2 import errorcodes, errors
 from werkzeug.datastructures import Headers
@@ -28,6 +30,11 @@ from launchplane.secret_scan import CONFIG, GITLEAKS, LineCounter, SecretScanUna
 
 from .. import decisions
 from ..requests import records
+
+CHOICES: list[dict[str, str | bool]] = [
+    {"label": "Use the short name", "outcome": "The bucket is renamed on Friday.", "recommended": True, "reason": "Testers use it."},
+    {"label": "Keep both", "outcome": "Both names stay."},
+]
 
 
 def invented_token(length: int) -> str:
@@ -71,7 +78,17 @@ class TestDecisions(TransactionCase):
         self.agent = self._user("agent", "launchplane.group_agent")
         self.questions = records(self.env, decisions.Question).with_user(self.agent)
         self.decisions = records(self.env, decisions.Decision).with_user(self.agent)
-        self.question = self.questions.create({"subject": "Pick a name", "recommendation": "Use the shorter name", "step": "41"})
+        self.question = self.questions.create(self._question_values())
+
+    @staticmethod
+    def _question_values(**values: object) -> dict[str, object]:
+        return {
+            "subject": "Use the short name for the bucket?",
+            "why": "Two names confuse the testers.",
+            "choices": CHOICES,
+            "senior": "Rename it, but keep the old name as an alias for a week so links still work.",
+            "step": "41",
+        } | values
 
     def _user(self, role: str, *groups: str) -> models.BaseModel:
         login = f"decisions-test-{role}"
@@ -127,14 +144,6 @@ class TestDecisions(TransactionCase):
         self.assertFalse(turns.search([("session", "=", "sample-session")]))
         turn, _replayed = self._capture(" Agree. ")
         self.assertEqual(turn.text, " Agree. ")
-
-    def test_answer_refuses_a_credential_in_the_recommendation_before_saving_a_turn(self) -> None:
-        question = self.questions.create(
-            {"subject": "Pick a name", "recommendation": f"Authorization: Bearer {invented_token(42)}", "step": "41"}
-        ).with_user(self.director)
-        with self._session(self.director.ids[0]), TestCase.assertRaises(self, UserError):
-            question.action_answer("Agree.")
-        self.assertFalse(records(self.env, decisions.Turn).sudo().search([("session", "=", str(question.id))]))
 
     def test_shared_rules_report_the_field_in_each_credential_shape(self) -> None:
         samples = credential_samples()
@@ -248,31 +257,80 @@ class TestDecisions(TransactionCase):
         expected = f'<img src="{image}?key=&size=800"><img src="{image}?size=800&amp;key="><a href="{public_link}">Gallery</a>'
         self.assertEqual(self.env.cr.fetchone(), (expected, {"access_token": "", "kind": "image"}))  # pyright: ignore[reportUnknownMemberType]
 
-    def test_agent_cannot_forge_state_or_edit_another_agents_proposal(self) -> None:
-        values = {"question_id": self.question.id, "reading": "Use the release name"}
-        proposal = self.decisions.create(values)
-        proposal.write({"reading": "Use the testing release name"})
-        self.assertEqual(proposal["reading"], "Use the testing release name")
-        for forbidden in (
-            {"state": "decided"},
-            {"confirmed_by": self.director.id},
-            {"question_id": self.question.id},
-            {"span_start": 0, "span_end": 1},
-            {"predecessor_id": proposal.id},
-        ):
-            with self.subTest(fields=tuple(forbidden)), TestCase.assertRaises(self, AccessError):
-                proposal.write(forbidden)
-        with TestCase.assertRaises(self, AccessError):
-            self.decisions.create(values | {"state": "decided"})
-        other = self._user("other-agent", "launchplane.group_agent")
-        with TestCase.assertRaises(self, AccessError):
-            proposal.with_user(other).write({"reading": "Altered by someone else"})
-        self.assertEqual(proposal["status"], "proposed")
+    def _write(self, question: decisions.Question, body: str, user: models.BaseModel | None = None) -> models.BaseModel:
+        author = user or self.director
+        with self._session(author.ids[0]):
+            return question.with_user(author).message_post(body=body, message_type="comment", subtype_xmlid="mail.mt_comment")
 
-    def test_answer_requires_the_directors_own_live_non_bearer_session(self) -> None:
+    def _press(self, question: models.BaseModel, action: str, *args: object, **context: object) -> None:
+        reviewed = question.with_user(self.director)
+        reviewed.invalidate_recordset()
+        values: dict[str, object] = {"current_id": reviewed["current_id"].id, "reading_id": reviewed["reading_id"].id} | context
+        with self._session(self.director.ids[0]):
+            getattr(reviewed.with_context(values), action)(*args)  # pyright: ignore[reportUnknownMemberType]
+
+    def _waiting_on(self, question: models.BaseModel) -> str:
+        question.invalidate_recordset()
+        state = str(question.with_user(self.agent)["waiting_on"])
+        self.assertEqual(self.questions.search([("waiting_on", "=", state)]) & question, question)
+        return state
+
+    def test_a_question_that_breaks_the_form_is_refused_with_every_problem_at_once(self) -> None:
+        broken = self._question_values(
+            subject="Merge #512 and deploy " + "x" * 120,
+            choices=[{"label": "Merge it", "outcome": "It ships."}],
+            senior="",
+        )
+        with TestCase.assertRaises(self, ValidationError) as refused:
+            self.questions.create(broken)
+        message = str(refused.exception)
+        for problem in (
+            "subject is",
+            "commit, issue or question number",
+            "choices has 1",
+            "exactly one choice recommended",
+            "senior is required",
+        ):
+            self.assertIn(problem, message)
+        twins = [{**row, "label": "Same"} for row in CHOICES]
+        with TestCase.assertRaisesRegex(self, ValidationError, "its own label"):
+            self.questions.create(self._question_values(choices=twins))
+
+    def test_a_headline_names_the_decision_not_a_commit_issue_or_question_number(self) -> None:
+        for subject in ("Close Q4 billing on Friday?", "Rotate the Ed25519 key on scratch?", "Issue 2 sandbox keys?"):
+            with self.subTest(subject=subject):
+                self.questions.create(self._question_values(subject=subject))
+        for subject in ("Follow up on question 12?", "Ship 0b78f77b to testing?", "Close #512?", "Reopen Q1685?"):
+            with self.subTest(subject=subject), TestCase.assertRaises(self, ValidationError):
+                self.questions.create(self._question_values(subject=subject))
+
+    def test_a_seat_reads_what_belongs_in_each_part_through_the_api(self) -> None:
+        described = self.questions.fields_get(["subject", "why", "choices", "senior", "you_do", "due", "checked"], ["help"])
+        self.assertTrue(all(field["help"] for field in described.values()))
+
+    def test_the_brief_puts_the_recommended_choice_first_and_hides_empty_parts(self) -> None:
+        choices = [
+            {"label": "Keep both", "outcome": "Both names stay."},
+            {"label": "Use the short name", "outcome": "Renamed on Friday.", "recommended": True, "reason": "Testers use it."},
+        ]
+        values = self._question_values(choices=choices)
+        brief = str(self.questions.create(values)["brief"])
+        self.assertLess(brief.index("Recommended: Use the short name."), brief.index("Other ways:"))
+        self.assertNotIn("You do:", brief)
+        self.assertNotIn("By when:", brief)
+
+    def test_a_button_answer_reads_back_through_the_seats_api(self) -> None:
+        self.assertEqual(self._waiting_on(self.question), "you")
+        self.assertEqual(self.question["source"].split(", ")[:2], ["decisions-test-agent", f"Q{self.question.id}"])
+        self._press(self.question, "action_choose", 1)
+        self.question.invalidate_recordset()
+        self.assertEqual(self._waiting_on(self.question), "answered")
+        self.assertEqual(self.question["answer"], "Keep both")
+        answer = self.decisions.search([("question_id", "=", self.question.id)])
+        self.assertEqual((answer.reading, answer.state, answer["confirmed_by"]), ("Keep both", "decided", self.director))
+
+    def test_only_the_directors_signed_in_session_can_answer(self) -> None:
         question = self.question.with_user(self.director)
-        with TestCase.assertRaises(self, AccessError):
-            question.action_answer("No session")
         admin = self.env.ref("base.user_admin")
         for record, uid, bearer in (
             (self.question, self.agent.ids[0], None),
@@ -282,119 +340,241 @@ class TestDecisions(TransactionCase):
             (question, self.director.ids[0], ""),
             (question.sudo(), self.director.ids[0], None),
         ):
-            with (
-                self.subTest(uid=uid, bearer=bool(bearer), sudo=record.env.su),
-                self._session(uid, bearer),
-                TestCase.assertRaises(self, AccessError),
-            ):
-                record.action_answer("Forged answer")
-        with self._session(self.director.ids[0]):
-            question.action_answer("Authorized answer")
-
-    def test_answer_dialog_carries_the_number_scope_and_recommendation(self) -> None:
-        product = self.env["launchplane.product"].create(
-            {"name": "release-notes", "client_id": self.director["partner_id"].id, "responsible_id": self.director.id}
-        )
-        product_question = self.questions.create(
-            {"subject": "When to publish?", "recommendation": "After the review", "product_id": product.id}
-        )
-        wizards = records(self.env, decisions.Answer).with_user(self.director)
-        with self._session(self.director.ids[0]):
-            for question in (self.question | product_question).with_user(self.director):
-                with self.subTest(question=question.id):
-                    wizard = wizards.browse(question.action_open_answer()["res_id"])
-                    self.assertEqual(wizard["question_number"], question.id)
-                    for field in ("product_id", "step", "recommendation"):
-                        self.assertEqual(wizard[field], question[field])
-
-    def test_confirm_keeps_the_exact_selected_code_points_and_private_context(self) -> None:
-        prefix = "🚀 Other text: "
-        exact = '  excat "word"\nwith an accent é  '
-        turn, _ = self._capture(prefix + exact + " another voice")
-        proposal = self.decisions.create(
-            {"question_id": self.question.id, "reading": "First name", "alternatives": "Second name", "ambiguous": True}
-        )
-        self.assertEqual(proposal["status"], "needs_confirming")
-        self.assertFalse(self.question.with_user(self.director)["current_id"])
-        start, end = len(prefix), len(prefix) + len(exact)
-        confirmed = proposal.with_user(self.director)
-        reviewed = confirmed["proposal_version"]
-        with self._session(self.agent.ids[0]), TestCase.assertRaises(self, AccessError):
-            proposal.action_confirm(turn.ids[0], start, end, reviewed)
-        proposal.write({"reading": "A different first name"})
-        with self._session(self.director.ids[0]):
-            with TestCase.assertRaises(self, UserError):
-                confirmed.action_confirm(turn.ids[0], start, end, reviewed)
-            opened = confirmed.action_open_confirm()
-            wizard = records(self.env, decisions.Answer).with_user(self.director).browse(opened["res_id"])
-            review = Form(wizard, view="launchplane.view_answer_form")
-            review.turn_id = turn.with_user(self.director)
-            review.save()
-            self.assertFalse(wizard["preview"])
-            with TestCase.assertRaises(self, ValidationError):
-                wizard.action_save()
-            self.assertEqual(confirmed["status"], "needs_confirming")
-            wizard.write({"span_start": start, "span_end": end})
-            wizard.action_save()
-        self.assertEqual(confirmed["quote"], exact)
-        self.assertEqual(confirmed["confirmed_by"], self.director)
-        self.assertEqual(confirmed["status"], "decided")
-        self.assertEqual(self.question.with_user(self.director)["current_id"], confirmed)
+            for action, args in (("action_choose", (0,)), ("action_confirm_reading", ()), ("action_not_quite", ())):
+                with (
+                    self.subTest(uid=uid, bearer=bool(bearer), sudo=record.env.su, action=action),
+                    self._session(uid, bearer),
+                    TestCase.assertRaises(self, AccessError),
+                ):
+                    getattr(record, action)(*args)
         with TestCase.assertRaises(self, AccessError):
-            proposal.write({"reading": "Changed after confirmation"})
-        with TestCase.assertRaises(self, AccessError):
-            turn.with_user(self.agent).read(["text"])
-        self.assertNotIn(exact, str(turn.display_name))
-        self.assertTrue({"turn_id", "span_start", "span_end", "quote"}.isdisjoint(proposal.fields_get()))
+            self._write(self.question, "Forged reply", admin)
+        self.assertEqual(self._waiting_on(self.question), "you")
 
-    def test_change_adds_a_decision_without_rewriting_the_closed_answer(self) -> None:
+    def test_writing_back_goes_to_the_seat_and_its_reply_returns_the_question(self) -> None:
+        typed = "  Would the shorter name\nclash with the old one?  "
+        message = self._write(self.question, typed)
+        self.assertEqual(self._waiting_on(self.question), "seat")
+        self.assertFalse(self.question["current_id"])
+        words = records(self.env, decisions.Turn).with_user(self.agent).search([("question_id", "=", self.question.id)])
+        self.assertEqual((words.text, words.entry, words["author_id"]), (typed, str(message.id), self.director))
+        self._write(self.question, "No, the old one is retired.", self.agent)
+        self.assertEqual(self._waiting_on(self.question), "you")
+
+    def test_writing_back_from_the_page_needs_words_and_the_directors_session(self) -> None:
         question = self.question.with_user(self.director)
-        exact = "  First ansewr\nwith space  "
+        with self._session(self.director.ids[0]), TestCase.assertRaises(self, UserError):
+            question.action_write_back("   ")
+        admin = self.env.ref("base.user_admin")
+        with self._session(admin.ids[0]), TestCase.assertRaises(self, AccessError):
+            self.question.with_user(admin).action_write_back("Forged")
         with self._session(self.director.ids[0]):
-            first = self.decisions.with_user(self.director).browse(question.action_answer(exact)["res_id"])
-            with TestCase.assertRaises(self, UserError):
-                question.action_answer("Repeated answer")
-        proposal = self.decisions.create({"question_id": question.id, "reading": "Change the name"})
-        proposal.flush_recordset(["predecessor_id"])
+            question.action_write_back("Which testers?")
+        self.assertEqual(self._waiting_on(self.question), "seat")
+
+    def test_no_message_on_a_question_sends_an_email_or_an_inbox_notice(self) -> None:
+        follower = self._user("follower", "base.group_user", "launchplane.group_director")
+        # noinspection PyUnresolvedReferences
+        self.question.sudo().message_subscribe(partner_ids=follower["partner_id"].ids)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+        for user in (self.director, self.agent):
+            message = self._write(self.question, f"A note from {user['name']}", user)
+            self.assertFalse(message.sudo()["notification_ids"])
+        self.assertFalse(self.env["mail.mail"].sudo().search([("model", "=", "launchplane.question")]))
+
+    def test_the_conversation_reads_oldest_first_with_his_exact_words(self) -> None:
+        typed = "  short one,\n  if the testers agree  "
+        self._write(self.question, typed)
+        self._write(self.question, "They agree.\nAll three.", self.agent)
+        words = records(self.env, decisions.Turn).sudo().search([("question_id", "=", self.question.id)])
+        self.decisions.create({"question_id": self.question.id, "reading": "Use the short name.", "turn_id": words.id})
+        page = str(self.question.with_user(self.director)["conversation"])
+        order = [page.index(typed), page.index("They agree.\nAll three."), page.index("I took that as: Use the short name.")]
+        self.assertEqual(order, sorted(order))
+        self.assertIn("From:", page)
+
+    def test_a_reading_right_under_his_words_does_not_quote_them_again(self) -> None:
+        typed = "short one, if the testers agree"
+        self._write(self.question, typed)
+        words = records(self.env, decisions.Turn).sudo().search([("question_id", "=", self.question.id)])
+        self.decisions.create({"question_id": self.question.id, "reading": "Use the short name.", "turn_id": words.id})
+        page = str(self.question.with_user(self.director)["conversation"])
+        self.assertEqual(page.count(typed), 1)
+        self.assertNotIn("From:", page)
+
+    def test_a_confirmed_condition_cannot_be_replaced_by_one_tap_on_a_fresh_page(self) -> None:
+        self._write(self.question, "yes, monday, but leave out the paper supplier")
+        words = records(self.env, decisions.Turn).sudo().search([("question_id", "=", self.question.id)])
+        condition = "Yes, send it Monday, without the paper supplier."
+        self.decisions.create({"question_id": self.question.id, "reading": condition, "turn_id": words.id})
+        self._press(self.question, "action_confirm_reading")
+        for position in (0, 1):
+            with self.subTest(position=position), TestCase.assertRaises(self, UserError):
+                self._press(self.question, "action_choose", position)
+        self.assertEqual(self.question["answer"], condition)
+        self._press(self.question, "action_choose", 0, changing=True)
+        self.question.invalidate_recordset()
+        self.assertEqual(self.question["answer"], "Use the short name")
+
+    def test_thats_right_records_the_seats_reading_and_quotes_his_whole_message(self) -> None:
+        self._write(self.question, "go with the short one, and tell the testers")
+        words = records(self.env, decisions.Turn).with_user(self.agent).search([("question_id", "=", self.question.id)])
+        reading = self.decisions.create({"question_id": self.question.id, "reading": "Use the short name.", "turn_id": words.id})
+        self.assertEqual(self._waiting_on(self.question), "you")
+        reviewed = self.question.with_user(self.director)
+        self.assertEqual(reviewed["reading_id"], reading)
+        with TestCase.assertRaises(self, UserError):
+            self._press(self.question, "action_confirm_reading", reading_id=False)
+        self._press(self.question, "action_confirm_reading")
+        self.assertEqual(self._waiting_on(self.question), "answered")
+        self.assertEqual(
+            (reading.state, reading.reading, self.question["answer"]), ("decided", "Use the short name.", "Use the short name.")
+        )
+        self.assertEqual(reading.with_user(self.director)["turn_id"], words)
+
+    def test_a_reading_can_name_a_captured_chat_turn_but_not_another_questions_words(self) -> None:
+        captured, _ = self._capture("Short one is fine.")
+        self.decisions.create({"question_id": self.question.id, "reading": "Use the short name.", "turn_id": captured.id})
+        self.assertEqual(self.question.with_user(self.director)["reading_id"]["turn_id"], captured)
+        other = self.questions.create(self._question_values(subject="Rename the bucket?"))
+        self._write(other, "Rename it.")
+        elsewhere = records(self.env, decisions.Turn).sudo().search([("question_id", "=", other.id)])
+        for turn in (elsewhere, records(self.env, decisions.Turn).browse()):
+            with self.subTest(turn=turn.ids), TestCase.assertRaises(self, ValidationError):
+                self.decisions.create({"question_id": self.question.id, "reading": "Rename it.", "turn_id": turn.id})
+        with TestCase.assertRaises(self, AccessError):
+            captured.with_user(self.agent).read(["text"])
+
+    def test_not_quite_sends_the_reading_back_to_the_seat(self) -> None:
+        self._write(self.question, "short one, I think")
+        words = records(self.env, decisions.Turn).sudo().search([("question_id", "=", self.question.id)])
+        self.decisions.create({"question_id": self.question.id, "reading": "Use the short name.", "turn_id": words.id})
+        self._press(self.question, "action_not_quite")
+        self.assertEqual(self._waiting_on(self.question), "seat")
+        self.assertFalse(self.question.with_user(self.director)["reading_id"])
+        self.assertFalse(self.question["current_id"])
+
+    def test_a_message_that_looks_like_a_secret_is_refused_with_the_reason(self) -> None:
+        leaked = f"Authorization: Bearer {invented_token(42)}"
+        for user in (self.director, self.agent):
+            with self.subTest(user=user["name"]), TestCase.assertRaisesRegex(self, UserError, "looks like it contains a secret"):
+                self._write(self.question, leaked, user)
+        with TestCase.assertRaisesRegex(self, UserError, "looks like it contains a secret"):
+            self.decisions.create({"question_id": self.question.id, "reading": leaked, "turn_id": self._capture("Fine.")[0].id})
+        with TestCase.assertRaisesRegex(self, UserError, "looks like it contains a secret"):
+            self.questions.create(self._question_values(why=leaked))
+        quoted = f'Set it in the config:\napi_key = "{invented_generic_key()}"'
+        choices = [CHOICES[0], {"label": "Keep both", "outcome": quoted}]
+        with TestCase.assertRaisesRegex(self, UserError, "looks like it contains a secret"):
+            self.questions.create(self._question_values(choices=choices))
+        hidden_link = Markup('<p>See <a href="https://relay.westline-logistics.net/webhooks/%s">the hook</a></p>') % invented_token(
+            36
+        )
+        with TestCase.assertRaisesRegex(self, UserError, "looks like it contains a secret"):
+            self._write(self.question, hidden_link)  # pyright: ignore[reportArgumentType]
+        self.assertFalse(self.question.sudo()["message_ids"].filtered_domain([("message_type", "=", "comment")]))
+        self.assertFalse(records(self.env, decisions.Turn).sudo().search([("question_id", "=", self.question.id)]))
+
+    def test_a_seat_cannot_write_as_the_director_or_record_a_decision(self) -> None:
+        director = self.director["partner_id"].id
+        for forged in (
+            {"message_type": "comment", "author_id": director},
+            {"message_type": "notification"},
+            {"message_type": "comment", "date": "2020-01-01 00:00:00"},
+            {"message_type": "comment", "attachment_ids": [1]},
+        ):
+            with self.subTest(fields=tuple(forged)), TestCase.assertRaises(self, AccessError), self._session(self.agent.ids[0]):
+                self.question.message_post(body="Release it.", **forged)
+        turn, _ = self._capture("Fine.")
+        values = {"question_id": self.question.id, "reading": "Keep both", "turn_id": turn.id}
+        for forged in ({"state": "decided"}, {"confirmed_by": self.director.id}, {"message_id": False}):
+            with self.subTest(fields=tuple(forged)), TestCase.assertRaises(self, AccessError):
+                self.decisions.create(values | forged)
+        reading = self.decisions.create(values)
+        with TestCase.assertRaises(self, AccessError):
+            reading.write({"state": "decided"})
+        self.assertEqual(self._waiting_on(self.question), "you")
+
+    def test_a_button_on_a_page_opened_before_a_reading_arrived_is_refused(self) -> None:
+        self._write(self.question, "short one")
+        words = records(self.env, decisions.Turn).sudo().search([("question_id", "=", self.question.id)])
+        self.decisions.create({"question_id": self.question.id, "reading": "Use the short name.", "turn_id": words.id})
+        for action, args in (("action_choose", (0,)), ("action_not_quite", ())):
+            with self.subTest(action=action), TestCase.assertRaises(self, UserError):
+                self._press(self.question, action, *args, reading_id=False)
+        self.assertEqual(self._waiting_on(self.question), "you")
+
+    def test_staff_cannot_search_the_conversation_on_a_question(self) -> None:
+        self._write(self.question, "Private words for the seat")
+        staff = self._user("staff", "base.group_user", "launchplane.group_staff")
+        watch = self._user("watch", "launchplane.group_watch_viewer")
+        for user in (staff, watch):
+            with self.subTest(user=user["name"]):
+                self.assertFalse(self.env["mail.message"].with_user(user).search([("body", "ilike", "Private words")]))
+        self.assertFalse(self.env["mail.message"].with_user(watch).search([("model", "=", "launchplane.question")]))
+
+    def test_no_one_writes_edits_or_deletes_question_messages_around_its_checks(self) -> None:
+        message = self._write(self.question, "Original words")
+        messages = self.env["mail.message"].with_user(self.director)
+        forged = {"model": "launchplane.question", "res_id": self.question.id, "message_type": "comment", "body": "Release it."}
+        for attempt in (
+            lambda: messages.create(forged),
+            lambda: message.with_user(self.director).write({"body": "Different words"}),
+            lambda: message.with_user(self.director).unlink(),
+        ):
+            with TestCase.assertRaises(self, AccessError):
+                attempt()
+        self.assertEqual(self._waiting_on(self.question), "seat")
+
+    def test_messages_on_a_question_cannot_be_edited(self) -> None:
+        message = self._write(self.question, "Original words")
+        with self._session(self.director.ids[0]), TestCase.assertRaises(self, UserError):
+            # noinspection PyProtectedMember,PyUnresolvedReferences
+            self.question.with_user(self.director)._message_update_content(message, body="Different words")  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType, reportAttributeAccessIssue]
+
+    def test_a_follow_up_after_an_answer_returns_to_answered_when_the_seat_replies(self) -> None:
+        self._press(self.question, "action_choose", 0)
+        self._write(self.question, "Did the testers see the new name?")
+        self.assertEqual(self._waiting_on(self.question), "seat")
+        self._write(self.question, "Yes, this morning.", self.agent)
+        self.assertEqual(self._waiting_on(self.question), "answered")
+        self.assertFalse(self.question.with_user(self.director)["reading_id"])
+
+    def test_only_a_new_reading_after_an_answer_returns_it_to_the_director(self) -> None:
+        self._press(self.question, "action_choose", 0)
+        self._write(self.question, "Actually keep both for a week")
+        words = records(self.env, decisions.Turn).sudo().search([("question_id", "=", self.question.id)])
+        self._write(self.question, "Understood.", self.agent)
+        self.decisions.create({"question_id": self.question.id, "reading": "Keep both for one week.", "turn_id": words.id})
+        self.assertEqual(self._waiting_on(self.question), "you")
+        self._press(self.question, "action_confirm_reading")
+        self.assertEqual(self._waiting_on(self.question), "answered")
+        self.assertEqual(self.question["answer"], "Keep both for one week.")
+
+    def test_a_changed_answer_replaces_the_old_one_and_a_stale_page_is_refused(self) -> None:
+        self._press(self.question, "action_choose", 0)
+        first = self.question.with_user(self.director)["current_id"]
+        with TestCase.assertRaises(self, UserError):
+            self._press(self.question, "action_choose", 1, current_id=False, changing=True)
+        self._press(self.question, "action_choose", 1, changing=True)
+        self.question.invalidate_recordset()
+        second = self.question.with_user(self.director)["current_id"]
+        self.assertEqual((second.reading, second.predecessor_id, first.reading), ("Keep both", first, "Use the short name"))
+        self.assertEqual(self._waiting_on(self.question), "answered")
         duplicate = errors.lookup(errorcodes.UNIQUE_VIOLATION)
         with TestCase.assertRaises(self, duplicate), self.env.cr.savepoint():
-            self.env.cr.execute("UPDATE launchplane_decision SET state = 'decided' WHERE id = %s", (proposal.id,))  # pyright: ignore[reportUnknownMemberType]
-        self.env.cr.execute("UPDATE launchplane_decision SET predecessor_id = %s WHERE id = %s", (first.id, proposal.id))  # pyright: ignore[reportUnknownMemberType]
-        proposal.invalidate_recordset(["predecessor_id"], flush=False)
-        first.invalidate_recordset(["status", "successor_id", "successor_ids"])
-        self.assertEqual(first["status"], "decided")
-        self.assertFalse(first["successor_id"])
-        with self._session(self.director.ids[0]):
-            second = self.decisions.with_user(self.director).browse(
-                question.action_change_answer("Second answer", first.ids[0])["res_id"]
-            )
-            with TestCase.assertRaises(self, UserError):
-                question.action_change_answer("Stale change", first.ids[0])
-        self.assertEqual(first["status"], "replaced")
-        self.assertEqual(first["quote"], exact)
-        self.assertEqual(first["successor_id"], second)
-        self.assertEqual(second["predecessor_id"], first)
-        with TestCase.assertRaises(self, duplicate), self.env.cr.savepoint():
-            self.env.cr.execute("UPDATE launchplane_decision SET state = 'decided' WHERE id = %s", (proposal.id,))  # pyright: ignore[reportUnknownMemberType]
+            self.env.cr.execute("UPDATE launchplane_decision SET predecessor_id = NULL WHERE id = %s", (second.id,))  # pyright: ignore[reportUnknownMemberType]
 
-    def test_clients_read_only_their_product_and_cannot_read_turns(self) -> None:
-        clients = [self._user(name, "launchplane.group_client") for name in ("first-client", "second-client")]
-        products = self.env["launchplane.product"].create(
-            [
-                {"name": client["name"], "client_id": client["partner_id"].id, "responsible_id": self.director.id}
-                for client in clients
-            ]
+    def test_clients_cannot_read_questions_or_decisions(self) -> None:
+        client = self._user("client", "launchplane.group_client")
+        product = self.env["launchplane.product"].create(
+            {"name": "client-questions", "client_id": client["partner_id"].id, "responsible_id": self.director.id}
         )
-        questions = self.questions.create(
-            [{"subject": "Which name?", "recommendation": "The short name", "product_id": product.id} for product in products]
-        )
-        with self._session(self.director.ids[0]):
-            answered = [row.action_answer("The short name") for row in questions.with_user(self.director)]
-            self.question.with_user(self.director).action_answer("Private step answer")
-        for client, action in zip(clients, answered, strict=True):
-            visible = self.decisions.with_user(client).search([])
-            self.assertEqual(visible.ids, [action["res_id"]])
-            self.assertTrue({"turn_id", "span_start", "span_end", "quote"}.isdisjoint(visible.fields_get()))
+        self.agent.write({"launchplane_seat_product_ids": [fields.Command.link(product.ids[0])]})
+        question = self.questions.create(self._question_values(step=False, product_id=product.id))
+        self._press(question, "action_choose", 0)
+        for model in ("launchplane.question", "launchplane.decision"):
+            with self.subTest(model=model), TestCase.assertRaises(self, AccessError):
+                self.env[model].with_user(client).search([])
 
     def test_turn_cannot_be_changed_or_deleted_by_sql(self) -> None:
         turn, _ = self._capture("Original source")
@@ -404,3 +584,52 @@ class TestDecisions(TransactionCase):
         with TestCase.assertRaises(self, immutable), self.env.cr.savepoint():
             self.env.cr.execute("DELETE FROM launchplane_turn WHERE id = %s", (turn.id,))  # pyright: ignore[reportUnknownMemberType]
         self.assertEqual(turn["text"], "Original source")
+
+
+class TestSeatApi(HttpCase):
+    def test_a_seat_asks_reads_replies_and_reads_the_answer_through_json2(self) -> None:
+        # noinspection PyUnnecessaryCast
+        agent = cast(models.BaseModel, new_test_user(self.env, login="decisions-api-seat", groups="launchplane.group_agent"))  # pyright: ignore[reportUnknownArgumentType]
+        groups = "base.group_user,launchplane.group_director"
+        # noinspection PyUnnecessaryCast
+        director = cast(models.BaseModel, new_test_user(self.env, login="decisions-api-director", groups=groups))  # pyright: ignore[reportUnknownArgumentType]
+        keys = self.env["res.users.apikeys"].with_user(agent)
+        # noinspection PyProtectedMember,PyUnresolvedReferences
+        key = keys._generate("launchplane", "seat fixture", datetime.now(UTC).replace(tzinfo=None) + timedelta(days=1))  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
+
+        def call(model: str, method: str, **body: object) -> object:
+            reply = self.url_open(f"/json/2/{model}/{method}", headers={"Authorization": f"Bearer {key}"}, json=body)  # pyright: ignore[reportUnknownMemberType]
+            self.assertEqual(reply.status_code, 200, reply.text)
+            return reply.json()
+
+        def waiting_on() -> object:
+            return cast(
+                list[dict[str, object]], call("launchplane.question", "read", ids=[number], fields=["waiting_on", "answer"])
+            )[0]
+
+        values = TestDecisions._question_values()  # pyright: ignore[reportPrivateUsage]
+        number = cast(list[int], call("launchplane.question", "create", vals_list=[values]))[0]
+        self.assertEqual(waiting_on(), {"id": number, "waiting_on": "you", "answer": False})
+        question = records(self.env, decisions.Question).browse(number).with_user(director)
+        with TestDecisions._session(director.ids[0]):  # pyright: ignore[reportPrivateUsage]
+            question.message_post(body="the short one, if the testers agree", message_type="comment")
+        self.assertEqual(waiting_on(), {"id": number, "waiting_on": "seat", "answer": False})
+        turns = call("launchplane.turn", "search_read", domain=[("question_id", "=", number)], fields=["text"])
+        turn = cast(list[dict[str, Any]], turns)[0]
+        self.assertEqual(turn["text"], "the short one, if the testers agree")
+        call("launchplane.question", "message_post", ids=[number], body="They agree.", message_type="comment")
+        call(
+            "launchplane.decision",
+            "create",
+            vals_list=[{"question_id": number, "reading": "Use the short name.", "turn_id": turn["id"]}],
+        )
+        self.assertEqual(waiting_on(), {"id": number, "waiting_on": "you", "answer": False})
+        refused = self.url_open(  # pyright: ignore[reportUnknownMemberType]
+            "/json/2/launchplane.question/action_confirm_reading", headers={"Authorization": f"Bearer {key}"}, json={"ids": [number]}
+        )
+        self.assertNotEqual(refused.status_code, 200)
+        question.invalidate_recordset()
+        context = {"current_id": False, "reading_id": question["reading_id"].id}
+        with TestDecisions._session(director.ids[0]):  # pyright: ignore[reportPrivateUsage]
+            question.with_context(context).action_confirm_reading()  # pyright: ignore[reportUnknownMemberType]
+        self.assertEqual(waiting_on(), {"id": number, "waiting_on": "answered", "answer": "Use the short name."})

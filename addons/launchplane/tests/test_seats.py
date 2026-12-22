@@ -1,0 +1,473 @@
+import runpy
+from collections.abc import Generator, Mapping
+from contextlib import contextmanager, nullcontext
+from datetime import UTC, datetime, timedelta
+from http import HTTPStatus
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Protocol, cast
+from unittest import TestCase
+from unittest.mock import Mock, patch
+
+from odoo import api, fields, models
+from odoo.exceptions import AccessDenied, AccessError, ValidationError
+from odoo.orm.utils import SUPERUSER_ID
+from odoo.tests import HttpCase, TransactionCase
+from requests import Response
+
+from launchplane.instance import Verdict
+from launchplane.judge import Work
+from launchplane.record import Gate, Stands
+from launchplane.secret_boundary import JsonValue
+
+from .. import moves, operations
+from ..boundary import process_secrets
+from ..cli.launchplane_seat import manage_seat, seat_parameters
+from ..decisions import Decision, Question, Turn
+from ..hosts import HostRecord
+from ..operations import Call, Operation, Reply, authentication, perform_for_actor
+from ..people import SEAT, SEAT_SCOPE, can_work_on, visible_products
+from ..preview_idle import preview_product
+from ..requests import AttemptRecord, MoveRequest, records
+from ..signin import Users as SignInUsers
+from ..store import RequestStore
+
+
+class Keys(Protocol):
+    def _check_credentials(self, *, scope: str, key: str) -> int | None: ...
+    def _generate(self, scope: str, name: str, expiration_date: datetime) -> str: ...
+
+
+def api_key(user: models.BaseModel, scope: str = SEAT_SCOPE) -> str:
+    keys = cast(Keys, cast(object, user.env["res.users.apikeys"].with_user(user).sudo()))
+    # noinspection PyProtectedMember
+    return keys._generate(scope, "Seat fixture", datetime.now(UTC).replace(tzinfo=None) + timedelta(days=1))  # pyright: ignore[reportPrivateUsage]
+
+
+class TestSeats(HttpCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.first, self.second = (self._product(name) for name in ("sample-one", "sample-two"))
+        self.seat = self._seat("sample-first", self.first.ids)
+        self.other = self._seat("sample-second", self.second.ids)
+        self.empty = self._seat("sample-empty", [])
+        self.headers = {"Authorization": f"Bearer {api_key(self.seat)}"}
+        self.empty_headers = {"Authorization": f"Bearer {api_key(self.empty)}"}
+
+    def _product(self, name: str) -> models.BaseModel:
+        admin = self.env.ref("base.user_admin")
+        return self.env["launchplane.product"].create(
+            {"name": name, "client_id": admin["partner_id"].id, "responsible_id": admin.id}
+        )
+
+    def _seat(self, login: str, products: list[int]) -> models.BaseModel:
+        return self.env["res.users"].create(
+            {
+                "name": login,
+                "login": login,
+                "password": "fixture-only-password",
+                "group_ids": [fields.Command.set(self.env.ref(SEAT).ids)],
+                "launchplane_seat_product_ids": [fields.Command.set(products)],
+            }
+        )
+
+    def _related(self, product: models.BaseModel) -> dict[str, int]:
+        host = super(HostRecord, records(self.env, HostRecord)).create(
+            {"name": product["name"], "address": f"tcp://{product['name']}:1"}
+        )
+        lane = self.env["launchplane.lane.registration"].create({"product_id": product.id, "name": "testing", "host_id": host.id})
+        row = self.env["launchplane.request"].create(
+            {"product_id": product.id, "product": product["name"], "lane": "testing", "work": "moving", "build": "demo:latest"}
+        )
+        attempt = self.env["launchplane.attempt"].create({"request_id": row.id})
+        event = self.env["launchplane.event"].create({"attempt_id": attempt.id, "did": "Fixture"})
+        backup = self.env["launchplane.backup"].create(
+            {
+                "product_id": product.id,
+                "snapshot": "fixture",
+                "guid": "fixture",
+                "facts": {"fixture": True},
+                "captured_at": datetime(2026, 1, 1, tzinfo=UTC).replace(tzinfo=None),
+                "received_at": datetime(2026, 1, 1, tzinfo=UTC).replace(tzinfo=None),
+            }
+        )
+        return {record._name: record.ids[0] for record in (product, host, lane, row, attempt, event, backup)}  # pyright: ignore[reportPrivateUsage]
+
+    def _rpc(self, model: str, method: str, *, headers: dict[str, str] | None = None, **args: object) -> Response:
+        return self.url_open(  # pyright: ignore[reportUnknownMemberType]
+            f"/json/2/{model}/{method}", headers=headers or self.headers, json=args, method="POST"
+        )
+
+    def test_one_key_reads_only_the_seats_products_and_related_records(self) -> None:
+        held, outside = (self._related(product) for product in (self.first, self.second))
+        for model, hidden in outside.items():
+            with self.subTest(model=model):
+                domain = [("id", "in", [held[model], hidden])]
+                visible = self._rpc(model, "search_read", fields=["id"], domain=domain)
+                self.assertEqual(visible.status_code, HTTPStatus.OK, visible.text)
+                self.assertEqual(visible.json(), [{"id": held[model]}])
+                direct = self._rpc(model, "read", ids=[hidden], fields=["id"])
+                missing = self._rpc(model, "read", ids=[max(held[model], hidden) + 100000], fields=["id"])
+                self.assertGreaterEqual(direct.status_code, 400)
+                self.assertEqual((direct.status_code, direct.json()), (missing.status_code, missing.json()))
+        history = self.url_open(f"/requests/{held['launchplane.request']}", headers=self.headers)  # pyright: ignore[reportUnknownMemberType]
+        self.assertEqual(history.status_code, HTTPStatus.OK, history.text)
+        hidden = self.url_open(f"/requests/{outside['launchplane.request']}", headers=self.headers)  # pyright: ignore[reportUnknownMemberType]
+        self.assertEqual(hidden.status_code, HTTPStatus.NOT_FOUND)
+        empty = self._rpc("launchplane.product", "search", headers=self.empty_headers, domain=[])
+        self.assertEqual(empty.status_code, HTTPStatus.OK)
+        self.assertFalse(empty.json())
+        running = self.url_open("/running", headers=self.empty_headers)  # pyright: ignore[reportUnknownMemberType]
+        self.assertEqual(running.status_code, HTTPStatus.OK, running.text)
+        self.assertFalse(running.json()["lanes"])
+        self.seat.write({"launchplane_seat_product_ids": [fields.Command.clear()]})
+        after = self._rpc("launchplane.product", "search", domain=[("id", "=", self.first.id)])
+        self.assertFalse(after.json())
+
+    def test_json2_scope_extension_is_only_for_seats(self) -> None:
+        admin = self.env.ref("base.user_admin")
+        legacy = {"Authorization": f"Bearer {api_key(admin)}"}
+        blocked = self._rpc("launchplane.product", "search", headers=legacy, domain=[])
+        self.assertEqual(blocked.status_code, HTTPStatus.UNAUTHORIZED)
+        rpc = {"Authorization": f"Bearer {api_key(self.seat, 'rpc')}"}
+        listed = self._rpc("launchplane.product", "search", headers=rpc, domain=[])
+        self.assertEqual(listed.json(), self.first.ids)
+        unrelated = self._rpc("res.users", "search", headers=rpc, domain=[])
+        self.assertEqual(unrelated.status_code, HTTPStatus.FORBIDDEN)
+        bearer = self.url_open("/requests", headers=rpc)  # pyright: ignore[reportUnknownMemberType]
+        self.assertEqual(bearer.status_code, HTTPStatus.UNAUTHORIZED)
+
+    def test_other_products_refuse_moves_settings_and_preview_admission_before_host_lookup(self) -> None:
+        with patch.object(moves, "lane_host", side_effect=AssertionError("The request reached a host lookup")):
+            for lane in ("testing", "preview-1"):
+                for product in (self.second["name"], "unknown-fixture"):
+                    result = self.url_open(  # pyright: ignore[reportUnknownMemberType]
+                        f"/lanes/{product}/{lane}/move", headers=self.headers, json={"run": 43}
+                    )
+                    self.assertEqual(result.status_code, HTTPStatus.NOT_FOUND, result.text)
+                    self.assertEqual(result.json(), {"error": "No visible product has this name."})
+            settings = self.url_open(  # pyright: ignore[reportUnknownMemberType]
+                f"/lanes/{self.second['name']}/testing/settings", headers=self.headers, json={}, method="POST"
+            )
+            self.assertEqual(settings.status_code, HTTPStatus.NOT_FOUND, settings.text)
+        for row in (self.first, self.second):
+            self.env["launchplane.lane.registration"].create({"product_id": row.id, "name": "preview-1"})
+            row_visible = preview_product(self.seat.env(user=self.seat, su=False), row["name"], "preview-1")
+            self.assertEqual(bool(row_visible), row == self.first)
+        for product in (self.first["name"], self.second["name"]):
+            preview = self.url_open(  # pyright: ignore[reportUnknownMemberType]
+                f"/products/{product}/previews/1", headers=self.headers, allow_redirects=False
+            )
+            self.assertIn(preview.status_code, (HTTPStatus.SEE_OTHER, HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN))
+        self.assertTrue(can_work_on(self.seat.env(user=self.seat, su=False), self.first.ids[0]))
+        self.assertFalse(can_work_on(self.seat.env(user=self.seat, su=False), self.second.ids[0]))
+        self.assertEqual(visible_products(self.empty.env(user=self.empty, su=False)), set())
+
+    def test_seat_cannot_promote_or_change_permissions_or_sign_in(self) -> None:
+        for model, record, changes in (
+            ("res.users", self.seat.id, {"launchplane_seat_product_ids": [[6, 0, self.second.ids]]}),
+            ("res.users", self.seat.id, {"group_ids": [[4, self.env.ref("base.group_system").id]]}),
+            ("launchplane.product", self.first.id, {"name": "replacement"}),
+        ):
+            refusal = self._rpc(model, "write", ids=[record], vals=changes)
+            self.assertEqual(refusal.status_code, HTTPStatus.FORBIDDEN, refusal.text)
+        production = self.url_open(  # pyright: ignore[reportUnknownMemberType]
+            f"/lanes/{self.first['name']}/production/settings", headers=self.headers, json={}, method="POST"
+        )
+        self.assertEqual(production.status_code, HTTPStatus.FORBIDDEN, production.text)
+        accepted = self.url_open(  # pyright: ignore[reportUnknownMemberType]
+            "/release-reviews/1/decision", headers=self.headers, data={"decision": "accept"}, allow_redirects=False
+        )
+        self.assertEqual(accepted.status_code, HTTPStatus.SEE_OTHER)
+        self.assertIn("/web/login", accepted.headers["Location"])
+        browser = self.url_open(  # pyright: ignore[reportUnknownMemberType]
+            "/web/session/authenticate",
+            json={
+                "jsonrpc": "2.0",
+                "params": {"db": self.env.cr.dbname, "login": self.seat["login"], "password": "fixture-only-password"},
+            },
+        )
+        self.assertIn("error", browser.json())
+        with cast(TestCase, self).assertRaises(AccessError):
+            self.seat.with_user(self.seat).write({"launchplane_seat_product_ids": [fields.Command.set(self.second.ids)]})
+        with cast(TestCase, self).assertRaises(AccessDenied):
+            # noinspection PyProtectedMember
+            cast(SignInUsers, self.seat)._sync_authentik_groups(self.seat, {}, 1)  # pyright: ignore[reportPrivateUsage]
+
+    @staticmethod
+    @contextmanager
+    def _copy_transaction(store: RequestStore) -> Generator[api.Environment]:
+        with store.registry.cursor() as cr:
+            yield api.Environment(cr, SUPERUSER_ID, {})
+
+    def _copy_post(self, suffix: str, body: Mapping[str, object], product: str | None = None) -> Response:
+        return self.url_open(  # pyright: ignore[reportUnknownMemberType]
+            f"/lanes/{product or self.first['name']}/{suffix}", headers=self.headers, json=dict(body), method="POST"
+        )
+
+    def test_seat_admits_refresh_legacy_import_and_retirement_with_data(self) -> None:
+        digest = "a" * 64
+        model = records(self.env, MoveRequest)
+        with (
+            patch.object(moves, "lane_host", return_value=Mock(id=None, is_default=True)),
+            patch.object(moves, "read_admission_gate", return_value=Gate(process_secrets)),
+            patch.object(RequestStore, "transaction", self._copy_transaction),
+        ):
+            for suffix, work, body in (
+                ("testing/refresh", Work.REFRESH, {}),
+                ("testing/refresh", Work.REFRESH, {"legacy_import": digest}),
+                ("testing/retire", Work.RETIRE, {"delete_data_set": "sample-testing-data"}),
+                ("preview-7/retire", Work.RETIRE, {"delete_data_set": "sample-preview-data"}),
+            ):
+                with self.subTest(suffix=suffix, body=body):
+                    response = self._copy_post(suffix, body)
+                    self.assertEqual(response.status_code, HTTPStatus.ACCEPTED, response.text)
+                    row = model.browse(response.json()["id"])
+                    self.assertEqual((row["asked_by_id"], row["product_id"], row.work), (self.seat, self.first, work))
+                    self.assertEqual(row.lane, suffix.split("/")[0])
+                    for field, value in body.items():
+                        self.assertEqual(row[field], value)
+
+    def test_copy_endpoints_hide_foreign_products_and_keep_production_closed(self) -> None:
+        with patch.object(moves, "lane_host", side_effect=AssertionError("A refused request reached a host")):
+            for suffix in ("testing/refresh", "testing/retire", "preview-7/retire"):
+                denied = [self._copy_post(suffix, {}, str(product)) for product in (self.second["name"], "missing-fixture")]
+                self.assertEqual(
+                    [(r.status_code, r.json()) for r in denied],
+                    [(HTTPStatus.NOT_FOUND, {"error": "No visible product has this name."})] * 2,
+                )
+            for suffix, body in (
+                ("production/retire", {"delete_data_set": "sample-production-data"}),
+                ("production/refresh", {}),
+                ("preview-7/refresh", {"legacy_import": "a" * 64}),
+            ):
+                response = self._copy_post(suffix, body)
+                self.assertIn(response.status_code, (HTTPStatus.FORBIDDEN, HTTPStatus.NOT_FOUND), response.text)
+
+    def _copy_request(self, product: models.BaseModel, actor: models.BaseModel, work: Work, lane: str) -> MoveRequest:
+        return records(self.env, MoveRequest).create(
+            {
+                "product": product["name"],
+                "product_id": product.id,
+                "asked_by_id": actor.id,
+                "lane": lane,
+                "work": work,
+            }
+        )
+
+    # noinspection PyUnusedParameter
+    @staticmethod
+    def _forwarded(env: api.Environment, operation: Operation, args: dict[str, JsonValue], *, seconds: float) -> Reply:
+        bearer, sid = authentication()
+        call = Call(operation=operation, user=env.uid, context={}, arguments=args, bearer=bearer, session_id=sid)
+        return perform_for_actor(env, call)
+
+    def _copy_request_action(self, request_id: int, action: str) -> Response:
+        return self.url_open(  # pyright: ignore[reportUnknownMemberType]
+            f"/requests/{request_id}/{action}", headers=self.headers, json={}, method="POST"
+        )
+
+    def test_cancel_and_give_up_recheck_the_requester_and_product_in_the_forwarded_door(self) -> None:
+        self.other.write({"launchplane_seat_product_ids": [fields.Command.link(self.first.ids[0])]})
+        other = self._copy_request(self.first, self.other, Work.REFRESH, "testing")
+        hidden = self._copy_request(self.second, self.other, Work.RETIRE, "preview-7")
+        production = self._copy_request(self.first, self.seat, Work.MOVE, "production")
+        store = RequestStore(self.env.registry, Gate(process_secrets))
+        with (
+            patch.object(operations, "call_operation", side_effect=self._forwarded),
+            patch.object(moves, "execution", side_effect=AssertionError("A refused request reached the host reader")),
+        ):
+            for action in ("cancel", "give-up"):
+                missing = "Launchplane's record holds no request {}." if action == "cancel" else "No request {} exists."
+                for number in (hidden.ids[0], hidden.ids[0] + 100000):
+                    unavailable = self._copy_request_action(number, action)
+                    self.assertEqual(unavailable.status_code, HTTPStatus.NOT_FOUND)
+                    self.assertEqual(unavailable.json(), {"error": missing.format(number)})
+                self.assertEqual(self._copy_request_action(other.ids[0], action).status_code, HTTPStatus.FORBIDDEN)
+                self.assertEqual(self._copy_request_action(production.ids[0], action).status_code, HTTPStatus.FORBIDDEN)
+        other.record_end(Stands.CANCELLED)
+        other.flush_recordset(["stands"])
+
+        host, lanes = Mock(), Mock()
+        lanes.fence.return_value.verdict = Verdict.NONE
+        with (
+            patch.object(operations, "call_operation", side_effect=self._forwarded),
+            patch.object(moves, "request_host", return_value=None),
+            patch.object(moves, "execution", return_value=nullcontext((host, store, lanes))),
+            patch.object(RequestStore, "transaction", self._copy_transaction),
+            patch.object(moves, "can_leave_lane", return_value=True) as can_leave,
+        ):
+            for lane, work in (("testing", Work.REFRESH), ("preview-7", Work.RETIRE)):
+                cancelling = self._copy_request(self.first, self.seat, work, lane)
+                response = self._copy_request_action(cancelling.ids[0], "cancel")
+                self.assertEqual(response.status_code, HTTPStatus.OK, response.text)
+                self.assertEqual(response.json()["stands"], Stands.CANCELLED)
+                cancelling.flush_recordset(["stands"])
+                ending = self._copy_request(self.first, self.seat, work, lane)
+                ending.stands = Stands.WORKING
+                ending.flush_recordset(["stands"])
+                records(self.env, AttemptRecord).create({"request_id": ending.id, "ended": "Stopped before changing the lane."})
+                response = self._copy_request_action(ending.ids[0], "give-up")
+                self.assertEqual(response.status_code, HTTPStatus.OK, response.text)
+                self.assertEqual(response.json()["stands"], Stands.FAILED)
+            self.assertEqual(can_leave.call_count, 2)
+
+    def test_seat_cannot_replace_another_request_or_retire_held_testing(self) -> None:
+        other = self._copy_request(self.first, self.other, Work.REFRESH, "testing")
+        with (
+            patch.object(moves, "lane_host", return_value=Mock(id=None, is_default=True)),
+            patch.object(moves, "read_admission_gate", return_value=Gate(process_secrets)),
+            patch.object(RequestStore, "transaction", self._copy_transaction),
+        ):
+            refused = self._copy_post("testing/refresh", {"legacy_import": "a" * 64})
+            self.assertEqual(refused.status_code, HTTPStatus.CONFLICT, refused.text)
+            self.assertEqual(other.stands, Stands.WAITING)
+            other.stands = Stands.WORKING
+            other.flush_recordset(["stands"])
+            refused = self._copy_post("testing/refresh", {"legacy_import": "a" * 64})
+            self.assertEqual(refused.status_code, HTTPStatus.CONFLICT, refused.text)
+            self.assertEqual(other.stands, Stands.WORKING)
+            preview_retire = self._copy_request(self.first, self.other, Work.RETIRE, "preview-7")
+            preview_move = self._copy_post("preview-7/move", {"build": "fixture:latest"})
+            self.assertEqual(preview_move.status_code, HTTPStatus.CONFLICT, preview_move.text)
+            self.assertEqual(preview_retire.stands, Stands.WAITING)
+            self.env["launchplane.lane.registration"].create(
+                {"product_id": self.first.id, "name": "testing", "hold_since": datetime.now(UTC).replace(tzinfo=None)}
+            )
+            retire = self._copy_post("testing/retire", {"delete_data_set": "sample-testing-data"})
+            self.assertEqual(retire.status_code, HTTPStatus.CONFLICT, retire.text)
+            self.assertIn("Staff testing", retire.text)
+            override = self._copy_post("testing/refresh", {"override_reason": "The tester is done."})
+            self.assertEqual(override.status_code, HTTPStatus.FORBIDDEN, override.text)
+
+    def test_empty_seat_asks_and_reads_its_own_question_with_the_same_key(self) -> None:
+        payload = {
+            "subject": "Should the fixture use the shorter name?",
+            "why": "The longer name no longer fits in the list.",
+            "senior": "Choose a name short enough for small screens.",
+            "choices": [
+                {"label": "Shorten it", "outcome": "Use the short name.", "recommended": True, "reason": "It is clearer."},
+                {"label": "Keep it", "outcome": "Keep the long name."},
+            ],
+            "step": "Fixture",
+        }
+        with patch("odoo.addons.launchplane.decisions.transcript_matches", return_value=False):
+            created = self._rpc(
+                "launchplane.question",
+                "create",
+                headers=self.empty_headers,
+                vals_list=[payload],
+                context={"default_checked": "Words from a caller default"},
+            )
+            self.assertEqual(created.status_code, HTTPStatus.OK, created.text)
+            [number] = created.json()
+            hidden = self._rpc("launchplane.question", "read", ids=[number], fields=["subject"])
+            self.assertEqual(hidden.status_code, HTTPStatus.FORBIDDEN)
+            missing = self._rpc("launchplane.question", "read", ids=[number + 100000], fields=["subject"])
+            self.assertEqual(hidden.json(), missing.json())
+            note = self._rpc(
+                "launchplane.question",
+                "message_post",
+                headers=self.empty_headers,
+                ids=[number],
+                body="Please keep the short name.",
+                message_type="comment",
+            )
+            self.assertEqual(note.status_code, HTTPStatus.OK, note.text)
+            self.assertEqual(self._rpc("mail.message", "read", ids=note.json(), fields=["body"]).status_code, HTTPStatus.FORBIDDEN)
+            for method, arguments in (
+                ("message_post", {"body": "Outside the Seat.", "message_type": "comment"}),
+                ("action_choose", {"choice": 0}),
+                ("action_confirm_reading", {}),
+            ):
+                refusal = self.url_open(  # pyright: ignore[reportUnknownMemberType]
+                    f"/json/2/launchplane.question/{method}", headers=self.headers, json={"ids": [number]} | arguments
+                )
+                self.assertEqual(refusal.status_code, HTTPStatus.FORBIDDEN, refusal.text)
+            answer = self._rpc(
+                "launchplane.question", "read", headers=self.empty_headers, ids=[number], fields=["waiting_on", "checked"]
+            )
+            self.assertEqual(answer.json(), [{"id": number, "waiting_on": "you", "checked": False}])
+            product_question = payload | {"step": False, "product_id": self.second.id}
+            denied = self._rpc("launchplane.question", "create", vals_list=[product_question])
+            self.assertEqual(denied.status_code, HTTPStatus.FORBIDDEN)
+        question = records(self.env, Question).browse(number)
+        # noinspection PyProtectedMember
+        decision = records(self.env, Decision)._decide(question, "Use the short name.")  # pyright: ignore[reportPrivateUsage]
+        turn = records(self.env, Turn).create(
+            {
+                "harness": "launchplane",
+                "question_id": number,
+                "session": str(number),
+                "entry": "fixture",
+                "text": "Use the short name.",
+                "text_sha256": "fixture",
+                "said_at": "2026-12-22T00:00:00Z",
+            }
+        )
+        for model, record in (("launchplane.decision", decision), ("launchplane.turn", turn)):
+            self.assertEqual(self._rpc(model, "search", domain=[("question_id", "=", number)]).json(), [])
+            self.assertEqual(self._rpc(model, "read", ids=record.ids).status_code, HTTPStatus.FORBIDDEN)
+            own = self._rpc(model, "search", headers=self.empty_headers, domain=[("question_id", "=", number)])
+            self.assertEqual(own.json(), record.ids)
+
+
+class TestSeatLifecycle(TransactionCase):
+    def test_saving_a_seat_role_on_an_administrator_or_director_is_refused(self) -> None:
+        seat_role = self.env.ref(SEAT)
+        for name, role in (("administrator", "base.group_system"), ("director", "launchplane.group_director")):
+            with self.subTest(role=role):
+                user = self.env["res.users"].create(
+                    {"login": name, "name": name.title(), "group_ids": [fields.Command.set(self.env.ref(role).ids)]}
+                )
+                with cast(TestCase, self).assertRaisesRegex(ValidationError, "exclusive groups"), self.env.cr.savepoint():
+                    user.write({"group_ids": [fields.Command.link(seat_role.ids[0])]})
+                with cast(TestCase, self).assertRaisesRegex(ValidationError, "exclusive groups"), self.env.cr.savepoint():
+                    seat_role.write({"user_ids": [fields.Command.link(user.ids[0])]})
+                self.assertNotIn(seat_role, user["all_group_ids"])
+
+    def test_create_rotate_and_disable_use_private_files_and_revoke_old_keys(self) -> None:
+        parser = seat_parameters()
+        keys = cast(Keys, cast(object, self.env["res.users.apikeys"]))
+        with TemporaryDirectory() as directory:
+            first = Path(directory) / "first"
+            next_key = Path(directory) / "next"
+            manage_seat(self.env, parser.parse_args(["create", "fixture-seat", "Fixture Seat", "--key-file", str(first)]))
+            seat = self.env["res.users"].search([("login", "=", "fixture-seat")], limit=1)
+            self.assertEqual(seat["all_group_ids"], self.env.ref(SEAT)["all_implied_ids"])
+            self.assertFalse(seat["launchplane_seat_product_ids"])
+            self.assertEqual(first.stat().st_mode & 0o777, 0o600)
+            # noinspection PyProtectedMember
+            self.assertEqual(keys._check_credentials(scope=SEAT_SCOPE, key=first.read_text().strip()), seat.id)  # pyright: ignore[reportPrivateUsage]
+            with cast(TestCase, self).assertRaises(FileExistsError), self.env.cr.savepoint():
+                manage_seat(self.env, parser.parse_args(["rotate", "fixture-seat", "--key-file", str(first)]))
+            # noinspection PyProtectedMember
+            self.assertEqual(keys._check_credentials(scope=SEAT_SCOPE, key=first.read_text().strip()), seat.id)  # pyright: ignore[reportPrivateUsage]
+            manage_seat(self.env, parser.parse_args(["rotate", "fixture-seat", "--key-file", str(next_key)]))
+            # noinspection PyProtectedMember
+            self.assertIsNone(keys._check_credentials(scope=SEAT_SCOPE, key=first.read_text().strip()))  # pyright: ignore[reportPrivateUsage]
+            # noinspection PyProtectedMember
+            self.assertEqual(keys._check_credentials(scope=SEAT_SCOPE, key=next_key.read_text().strip()), seat.id)  # pyright: ignore[reportPrivateUsage]
+            seat.write({"group_ids": [fields.Command.link(self.env.ref("launchplane.group_turn_capture").ids[0])]})
+            manage_seat(self.env, parser.parse_args(["disable", "fixture-seat"]))
+            self.assertFalse(seat["active"])
+            # noinspection PyProtectedMember
+            self.assertIsNone(keys._check_credentials(scope=SEAT_SCOPE, key=next_key.read_text().strip()))  # pyright: ignore[reportPrivateUsage]
+
+    def test_upgrade_keeps_the_shared_user_and_key_and_assigns_its_existing_products(self) -> None:
+        admin = self.env.ref("base.user_admin")
+        product = self.env["launchplane.product"].create(
+            {"name": "existing-registration", "client_id": admin["partner_id"].id, "responsible_id": admin.id}
+        )
+        seat = self.env["res.users"].create(
+            {"name": "Existing seat", "login": "existing-seat", "group_ids": [fields.Command.set(self.env.ref(SEAT).ids)]}
+        )
+        key = api_key(seat)
+        [module_version] = list((Path(__file__).resolve().parents[1] / "upgrades").glob("*/post-seat-products.py"))
+        migrate = runpy.run_path(str(module_version))["migrate"]
+        migrate(self.env.cr, "earlier release")
+        seat.invalidate_recordset(["launchplane_seat_product_ids"])
+        self.assertIn(product, seat["launchplane_seat_product_ids"])
+        keys = cast(Keys, cast(object, self.env["res.users.apikeys"]))
+        # noinspection PyProtectedMember
+        self.assertEqual(keys._check_credentials(scope=SEAT_SCOPE, key=key), seat.id)  # pyright: ignore[reportPrivateUsage]

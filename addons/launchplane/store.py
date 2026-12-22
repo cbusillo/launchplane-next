@@ -3,7 +3,7 @@ from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from math import ceil
-from typing import Any, cast
+from typing import Any, Literal, cast
 from uuid import uuid4
 
 from odoo import api, fields, models
@@ -79,7 +79,7 @@ from .backups import (
     verified_backups,
 )
 from .description import product_description
-from .people import is_director
+from .people import can_work_on, is_director, is_seat
 from .provenance import resolve
 from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, has_client_release
 from .reports import Product as ProductRecord
@@ -90,8 +90,10 @@ from .requests import (
     LaneRegistration,
     MoveRequest,
     RequestKey,
+    applied_settings_request,
     applied_to_lane,
     as_request,
+    is_disposable_copy_operation,
     is_routine_lane,
     readable_links,
     records,
@@ -118,10 +120,22 @@ def lock_lane(env: api.Environment, product: str, lane: str) -> None:
     env.cr.execute("SELECT pg_advisory_xact_lock(2, hashtext(%s))", [f"{product}/{lane}"])  # pyright: ignore[reportUnknownMemberType]
 
 
+def writer_hosts(product: ProductRecord, *, replacing: str | None = None) -> set[int | Literal[False]]:
+    lanes = records(product.env, LaneRegistration).search([("product_id", "=", product.id)])
+    return {lane["host_id"].id or False for lane in lanes if lane.name != replacing} | {product["host_id"].id or False}
+
+
 def try_lane_turn(env: api.Environment, product: str, lane: str) -> bool:
     env.cr.execute("SELECT pg_try_advisory_xact_lock(hashtextextended(%s, 0))", [f"{product}/{lane}"])  # pyright: ignore[reportUnknownMemberType]
     result = env.cr.fetchone()  # pyright: ignore[reportUnknownMemberType]
     return bool(result and result[0])
+
+
+def actor_label(env: api.Environment, user_id: int) -> str | None:
+    user = env["res.users"].browse(user_id)
+    if is_seat(env(user=user, su=False)):
+        return "Seat"
+    return str(user["login"] or "") or None
 
 
 def set_testing_hold(env: api.Environment, product: ProductRecord, keep: bool) -> datetime | None:
@@ -248,10 +262,23 @@ def check_retirement(product: ProductRecord, current: MoveRequest | None = None)
         raise Refused("Confirm the attached production lane is free of holds.")
 
 
-def replace_waiting(active: MoveRequest, work: Work, *, agent: bool) -> MoveRequest:
+def replace_waiting(active: MoveRequest, work: Work, *, agent: bool, actor: int | None = None) -> MoveRequest:
+    if (
+        agent
+        and work == Work.REFRESH
+        and active.filtered(lambda row: row.work == Work.REFRESH and row.stands == Stands.WORKING and row["asked_by_id"].id != actor)
+    ):
+        raise Refused("Another operator has a testing refresh in progress. Nothing was changed.")
     waiting = active.filtered(lambda row: row.stands == "waiting" and (row.work == Work.REFRESH) == (work == Work.REFRESH))
     if agent and waiting.filtered(protects_release):
         raise Refused("Release work is waiting. The release requester acts next. Nothing was changed.")
+    if agent and waiting.filtered(
+        lambda row: (
+            row["asked_by_id"].id != actor
+            and (is_disposable_copy_operation(work, str(row.lane)) or is_disposable_copy_operation(str(row.work), str(row.lane)))
+        )
+    ):
+        raise Refused("Another operator has a request waiting on this lane. Nothing was changed.")
     waiting.record_end(Stands.REPLACED)
     waiting.flush_recordset(["stands"])
     return waiting
@@ -263,7 +290,8 @@ def next_on_lane(lane: MoveRequest) -> MoveRequest:
         return working
     move = next((row for row in lane if row.work != Work.REFRESH), lane[0])
     if move.agent_move:
-        return next((row for row in lane if row.work == Work.REFRESH), move)
+        releasing = protects_release(move)
+        return next((row for row in lane if row.work == Work.REFRESH and (not releasing or not row.agent_move)), move)
     return move
 
 
@@ -316,6 +344,7 @@ def event_lane_allowed(asked: Asked) -> bool:
                 asked.release_changes,
                 asked.release_source,
                 asked.release_asked_by_id,
+                asked.legacy_import,
             )
         )
         and asked.build is None
@@ -449,7 +478,7 @@ def affects_reservation(row: MoveRequest) -> bool:
 
 def reserved_previews(env: api.Environment, product_id: int, *, slots: bool = False) -> set[str]:
     registrations = records(env, LaneRegistration).search([("product_id", "=", product_id)])
-    previews = {str(row.name) for row in registrations if PREVIEW.fullmatch(str(row.name))}
+    previews = {str(row.name) for row in registrations if PREVIEW.fullmatch(str(row.name)) and not row.placement_only}
     requests = records(env, MoveRequest).search([("product_id", "=", product_id), ("lane", "in", list(previews))], order="id desc")
     for name, history in requests.grouped("lane").items():
         latest = next((row for row in history if not slots or affects_reservation(row)), None)
@@ -508,10 +537,19 @@ class RequestStore:
             raise RecordError("Launchplane's record could not be reached while processing a request.") from error
 
     @staticmethod
-    def registration(env: api.Environment, name: str, verified_id: int | None = None, client: int | None = None) -> ProductRecord:
+    def registration(
+        env: api.Environment,
+        name: str,
+        verified_id: int | None = None,
+        client: int | None = None,
+        *,
+        actor: int | None = None,
+    ) -> ProductRecord:
         row = records(env, ProductRecord).search([("name", "=", name)], limit=1)
         if not row:
             raise ProductError("The product has no description in Launchplane.")
+        if actor is not None and not can_work_on(env(user=actor, su=False), row.ids[0]):
+            raise Refused("No visible product has this name.")
         if verified_id is not None and row.id != verified_id:
             raise Refused("The product registration changed during verification. Retry the move.")
         if client is not None and row["client_id"].id != client:
@@ -1027,7 +1065,57 @@ class RequestStore:
         if request.work == Work.REFRESH:
             settings: dict[str, object] = request["lane_id"]["settings"] or {}
             return settings
+        if request.testing_settings_move:
+            return request["applied_settings"] or {}
         return applied_to_lane(request)
+
+    def settings_before_testing_move(self, generation: str) -> Product | None:
+        with self.transaction() as env:
+            row = records(env, MoveRequest).search([("generation", "=", generation)], limit=1)
+            if not row.testing_settings_move:
+                return None
+            applied = applied_settings_request(row)
+            previous: dict[str, object] = applied["applied_settings"] or {}
+            product = self.description(row["product_id"])
+            selected = product.with_testing_settings(self.move_settings(row))
+            try:
+                original = product.with_testing_settings(previous).with_lane_size(previous)
+            except ProductError, ValueError:
+                return product.with_lane_size(previous)
+            if original.testing_settings != selected.testing_settings:
+                return original
+            if applied and self.testing_settings_need_recovery(row, applied, original.testing_settings):
+                return original
+            return None
+
+    @staticmethod
+    def testing_settings_need_recovery(row: MoveRequest, applied: MoveRequest, previous: dict[str, object]) -> bool:
+        failed = records(row.env, MoveRequest).search(
+            [
+                ("lane_id", "=", row["lane_id"].id),
+                ("testing_settings_move", "=", True),
+                ("stands", "in", [Stands.FAILED, Stands.CANCELLED]),
+                "|",
+                ("ended_at", ">", applied.ended_at),
+                "&",
+                ("ended_at", "=", applied.ended_at),
+                ("id", ">", applied.id),
+            ]
+        )
+        address = web_address_of(str(row.product), "testing")
+        for request in failed:
+            settings: dict[str, object] = request["applied_settings"] or {}
+            if {key: value for key, value in settings.items() if key != SIZE_SETTING} == previous:
+                continue
+            # Without sending the maintenance route, this request could only change its private copy.
+            if any(
+                event.action is not None
+                and (event.action.web_address, event.action.to) == (address, BACK_SOON)
+                and (event.is_own or event.has_no_answer or (event.outcome is not None and event.outcome.already))
+                for event in with_history(request.sudo()).events
+            ):
+                return True
+        return False
 
     def release_backup_wait(self, generation: str) -> tuple[BackupRefusal | None, bool]:
         with self.transaction() as env:
@@ -1195,11 +1283,13 @@ class RequestStore:
         if lane.hold_since:
             resume = "request the release again" if re_request_release else "request a testing refresh"
             return {"waiting": f"Staff testing. Clear the hold and {resume}.", "next_actor": "Tester"}
+        # A release must own its refresh so that a Seat cannot cancel its proof.
         pending = records(env, MoveRequest).search(
             [
                 ("product_id", "=", registration),
                 ("lane", "=", "testing"),
                 ("work", "=", Work.REFRESH),
+                ("agent_move", "=", False),
                 ("stands", "in", ["waiting", "working"]),
             ],
             limit=1,
@@ -1211,7 +1301,9 @@ class RequestStore:
                 "next_actor": str(pending.next_actor or "Lane worker"),
             }
         self.gate.refuse(*said(asked))
-        request = self.keep(asked, SUPERUSER_ID, key_digest(uuid4().hex), asked.build, None, registration, transaction=env)
+        request = self.keep(
+            asked, SUPERUSER_ID, key_digest(uuid4().hex), asked.build, None, registration, transaction=env, invitation=True
+        )
         return {
             "refresh": request.id,
             "waiting": f"Testing needs a verified backup restore before its invitation. Refresh request {request.id}.",
@@ -1231,16 +1323,18 @@ class RequestStore:
         release_client: int | None = None,
         agent: bool = False,
         event: EventAdmission | None = None,
+        invitation: bool = False,
     ) -> Request:
         observation = self.observe_event(asked, verified_product_id, event) if event is not None else None
         with nullcontext(transaction) if transaction is not None else self.transaction() as env:
             if event is None and digest is not None:
                 lock_request_key(env, digest)
-            product = self.registration(env, asked.product, verified_product_id, release_client)
+            product = self.registration(env, asked.product, verified_product_id, release_client, actor=by if agent else None)
             if event is None and (previous := self.replay(env, digest, asked, product, by)):
                 return previous
             event_testing = event is not None and asked.lane == "testing"
-            routine = event_testing or (agent and (asked.run is not None or bool(asked.release_changes)))
+            copy_work = agent and is_disposable_copy_operation(asked.work, asked.lane)
+            routine = copy_work or event_testing or (agent and (asked.run is not None or bool(asked.release_changes)))
             protects_testing = event_testing or (agent and self.shares_testing(asked.lane))
             lock_admission(env, product, asked, protect_testing=protects_testing or bool(asked.release_changes))
             if observation is not None:
@@ -1262,9 +1356,14 @@ class RequestStore:
                     raise Refused("The lane changed while checking the source event. Waiting to read it again.")
                 check_event(env, product, asked, publication, lane, active)
             verified = asked.model_copy(update={"build": build})
+            testing_settings_move = self.selects_testing_settings(asked, description, event=event is not None)
+            picked = self.testing_move_selection(product, description) if testing_settings_move else None
             matching = active.filtered(
                 lambda r: (
                     r["product_id"] == product
+                    and (not invitation or not r.agent_move)
+                    and (not copy_work or r["asked_by_id"].id == by)
+                    and (picked is None or (r.testing_settings_move and (r["applied_settings"] or {}) == picked))
                     and r.stands in ("working", "waiting")
                     and not r.cancel_asked_at
                     and (
@@ -1281,8 +1380,18 @@ class RequestStore:
             )[:1]
             if not matching:
                 check_preview(env, product, asked, description, event=event is not None)
-                waiting = replace_waiting(active, asked.work, agent=agent)
-                matching = self.new_request(env, asked, product, description, by, build, event=event is not None, agent_move=routine)
+                waiting = replace_waiting(active, asked.work, agent=agent, actor=by)
+                matching = self.new_request(
+                    env,
+                    asked,
+                    product,
+                    description,
+                    by,
+                    build,
+                    event=event is not None,
+                    agent_move=routine,
+                    testing_selection=picked,
+                )
                 waiting.filtered(lambda r: r["product_id"] == product).replaced_by_id = matching
             if event is None:
                 records(env, RequestKey).create({"digest": digest, "request_id": matching.id})
@@ -1306,6 +1415,19 @@ class RequestStore:
         attempt = cls.last_turn_attempt(product, lane)
         return next(iter(attempt.ids), 0), str(attempt.ended or "")
 
+    @staticmethod
+    def selects_testing_settings(asked: Asked, description: Product, *, event: bool) -> bool:
+        return (
+            asked.lane == "testing" and asked.work == Work.MOVE and bool(description.odoo) and not (event or asked.release_changes)
+        )
+
+    @staticmethod
+    def testing_move_selection(product: ProductRecord, description: Product) -> dict[str, object]:
+        lane = product.env["launchplane.lane.registration"].search(
+            [("product_id", "=", product.id), ("name", "=", "testing")], limit=1
+        )
+        return (lane["settings"] or {}) if lane else description.lane_settings()
+
     def new_request(
         self,
         env: api.Environment,
@@ -1317,8 +1439,9 @@ class RequestStore:
         *,
         event: bool,
         agent_move: bool,
+        testing_selection: dict[str, object] | None = None,
     ) -> MoveRequest:
-        lanes = env["launchplane.lane.registration"]
+        lanes = records(env, LaneRegistration)
         registration = lanes.search([("product_id", "=", product.id), ("name", "=", asked.lane)], limit=1)
         if not registration:
             if not self.matches_host(product["host_id"].id):
@@ -1335,6 +1458,8 @@ class RequestStore:
             raise Refused("The lane's host changed during admission. Retry the request.")
         elif not registration["host_id"] and self.host_id:
             registration.write({"host_id": self.host_id})
+        if registration.placement_only:
+            registration.placement_only = False
         settings: dict[str, object] = registration["settings"] or {}
         sizing = {SIZE_SETTING: settings[SIZE_SETTING]} if SIZE_SETTING in settings else {}
         return records(env, MoveRequest).create(
@@ -1344,13 +1469,18 @@ class RequestStore:
                 "run": str(asked.run) if asked.run is not None else False,
                 "asked_by_id": by if not event else False,
                 "agent_move": agent_move,
-                "asked_by": self.gate.clean(env["res.users"].browse(by)["login"] or None) if not event else EVENT_ACTOR,
+                "asked_by": self.gate.clean(actor_label(env, by)) if not event else EVENT_ACTOR,
                 "lane_id": registration.id,
                 "host_id": registration["host_id"].id or False,
                 "product_id": product.id,
                 "release_client_id": product["client_id"].id if asked.release_changes else False,
                 "release_production_use": product.production_use if asked.release_changes else False,
-                "applied_settings": sizing if asked.lane != "production" and asked.work == Work.MOVE else {},
+                "testing_settings_move": testing_selection is not None,
+                "applied_settings": testing_selection
+                if testing_selection is not None
+                else sizing
+                if asked.lane != "production" and asked.work == Work.MOVE
+                else {},
             }
         )
 
@@ -1439,9 +1569,7 @@ class RequestStore:
             product = self.registration(env, name)
             if not self.description(product).single_instance:
                 return
-            lanes = records(env, LaneRegistration).search([("product_id", "=", product.id)])
-            assigned = {lane["host_id"].id or False for lane in lanes} | {product["host_id"].id or False}
-            if not all(self.matches_host(host) for host in assigned):
+            if not all(self.matches_host(host) for host in writer_hosts(product)):
                 raise ProductError("Keep all of a bot's lanes on one host so its identity guard sees every copy.")
 
     def take_up(self, request: int) -> Taken | None:
@@ -1620,10 +1748,12 @@ class RequestStore:
             or not (last.outcome.made or last.outcome.already or last.outcome.read_back_at)
         )
 
-    def set_settings(self, name: str, lane_name: str, changes: dict[str, JsonValue]) -> dict[str, object]:
+    def set_settings(
+        self, name: str, lane_name: str, changes: dict[str, JsonValue], *, actor: int | None = None
+    ) -> dict[str, object]:
         self.gate.refuse(changes)
         with self.transaction() as env:
-            product = self.registration(env, name)
+            product = self.registration(env, name, actor=actor)
             lock_lane(env, name, lane_name)
             lanes = records(env, LaneRegistration)
             lane = lanes.search([("product_id", "=", product.id), ("name", "=", lane_name)], limit=1)
@@ -1637,7 +1767,10 @@ class RequestStore:
                 description = description.with_testing_settings(actual)
             description.with_lane_size(actual)
             if lane:
-                lane.write({"settings": actual})
+                values: dict[str, object] = {"settings": actual}
+                if lane.placement_only:
+                    values["placement_only"] = False
+                lane.write(values)
             else:
                 lanes.create({"product_id": product.id, "name": lane_name, "host_id": self.host_id or False, "settings": actual})
             return actual
@@ -1896,7 +2029,8 @@ class RequestStore:
     def cancel(self, request: int, by: int) -> Request | None:
         with self.transaction() as env:
             row = records(env, MoveRequest).browse(request).exists()
-            if not row:
+            actor = env(user=by, su=False)
+            if not row or (is_seat(actor) and not can_work_on(actor, row["product_id"].id)):
                 return None
             lock_requests(row)
             self.cancel_locked(row, by)
@@ -1909,7 +2043,7 @@ class RequestStore:
         values: dict[str, Any] = {
             "cancel_asked_at": now,
             "cancel_asked_by_id": by,
-            "cancel_asked_by": self.gate.clean(row.env["res.users"].browse(by)["login"] or None),
+            "cancel_asked_by": self.gate.clean(actor_label(row.env, by)),
             "retry_at": False,
         }
         if row.stands == Stands.WAITING:

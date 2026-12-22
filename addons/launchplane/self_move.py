@@ -56,6 +56,7 @@ from launchplane.instance import (
     web_address_of,
 )
 from launchplane.judge import Judgement, Work, serving_data_set
+from launchplane.legacy_import import IMPORT_DIRECTORY, LEGACY_SOURCE, LegacyImportError, legacy_archive, legacy_snapshot
 from launchplane.plan import Step, StepBack, decide_retire, own_part_step, put_back_or_what_is_left
 from launchplane.product import MissingProductRegistration, Product, ProductError
 from launchplane.proxy import TraefikProxy
@@ -809,7 +810,10 @@ class BedLanes(Lanes):
             if accepted is None:
                 raise Stopped("Production needs a recorded Client decision bound to its verified backup.")
             return self.moved_backup_only(target, accepted, witness) or self.accepted_move(target, accepted, witness)
-        return super().move(target, generation, attempt, witness)
+        original = self.store.settings_before_testing_move(generation) if target.lane == "testing" else None
+        return self.move_with_backup(
+            target, generation, attempt, witness, original=original, testing_settings_change=original is not None
+        )
 
     def move_preview(self, target: LaneBuild, generation: str, attempt: int, witness: Witness) -> MoveResult:
         try:
@@ -947,7 +951,7 @@ class BedLanes(Lanes):
         needs_source = verdict is Verdict.NONE and not witness.cancel_asked()
         if needs_source:
             self.check_refresh_source(request, description, reading)
-            if self.empty_prelaunch_source(request):
+            if request.legacy_import is None and self.empty_prelaunch_source(request):
                 return no_production_data(reading, witness)
         if verdict is Verdict.COMMITTED:
             description = self.store.staged_refresh_settings(request, self.store.product(product))
@@ -984,6 +988,8 @@ class BedLanes(Lanes):
             raise Stopped("This product has no testing data to refresh.")
         if description.odoo is None:
             raise Stopped("This product does not declare how to scrub a restored data set.")
+        if request.legacy_import and (description.testing_settings or description.background_service):
+            raise Stopped("Clear testing connections, settings and jobs before importing a legacy capture.")
         if isinstance(observed := serving_data_set(reading), Unread):
             raise Stopped(str(observed))
         if reading.route.in_maintenance:
@@ -1048,6 +1054,11 @@ class BedLanes(Lanes):
         replica = storage.restored_snapshot(pair.data_set)
         if replica is None or not replica.received or replica.facts.registration != request.product_id:
             raise Stopped("Could not verify which replica supplied the testing copy that received visitors.")
+        if request.legacy_import is not None:
+            if replica.facts.lane != LEGACY_SOURCE or replica.guid != request.legacy_import:
+                raise Stopped("The switched testing copy did not come from this request's legacy capture.")
+            self.finish_displaced(request, result, witness)
+            return
         if not (self.store.can_use_replica(request.product_id, replica) or self.store.restore_failed(request.product_id, replica)):
             raise Stopped("The replica that supplied the testing copy no longer has a verified receipt.")
         self.finish_displaced(request, result, witness)
@@ -1057,6 +1068,11 @@ class BedLanes(Lanes):
         registration = request.product_id
         if registration is None:
             raise Stopped("The refresh has no product registration.")
+        if request.legacy_import is not None:
+            try:
+                return legacy_snapshot(IMPORT_DIRECTORY, request.legacy_import, request.product, registration, request.generation)
+            except LegacyImportError as error:
+                raise RefreshWaiting(str(error), "Storage operator") from error
         at = datetime.now(UTC)
         production = self.production_for_testing(request.product)
         with self.production_pbs(request.product) as guest:
@@ -1128,6 +1144,13 @@ class BedLanes(Lanes):
             self.scratch.lane_storage().save_preview(action.facts)
             return action
         if isinstance(action, RestoreDataSet):
+            if request.legacy_import is not None:
+                try:
+                    with legacy_archive(IMPORT_DIRECTORY, action.snapshot) as archive:
+                        self.scratch.restore_data_set(action, legacy=archive)
+                except (LegacyImportError, GuestBackupError) as error:
+                    raise RefreshWaiting(str(error), "Storage operator") from error
+                return action
             try:
                 with self.production_pbs(request.product) as guest:
                     self.scratch.restore_data_set(action, guest)
@@ -1146,12 +1169,16 @@ class BedLanes(Lanes):
     def switch_refresh(
         self, request: Request, replica: Snapshot | None, settings: dict[str, object], action: Switch, witness: Witness
     ) -> HostEvent:
+        if request.legacy_import is not None:
+            if replica is None or replica.facts.lane != LEGACY_SOURCE or replica.guid != request.legacy_import:
+                raise Stopped("The testing copy's checked legacy source could not be confirmed.")
+            self.bind_refresh_switch(request, settings)
+            witness.hold()
+            return self.take(action, witness)
+
         with self.store.turn(request.product, "production") as production:
             if production is None:
                 raise RefreshWaiting("Production is being changed. Waiting to check testing's data source.", "Lane worker")
-            active = self.read(Scope(lane=(request.product, request.lane), storage=False)).lane(request.product, request.lane).active
-            if active is None or active.data_set is None:
-                raise Stopped("The current testing data could not be identified before switching. Check testing and retry.")
             if replica is None:
                 raise Stopped("The testing copy's production source could not be confirmed.")
             if not replica.is_from_production(self.production_for_testing(request.product)):
@@ -1159,19 +1186,30 @@ class BedLanes(Lanes):
                     raise Stopped("Production changed during this refresh. Request a new testing refresh.")
                 raise RefreshWaiting("Production changed. Testing needs a fresh copy.", "Lane worker")
 
-            with self.store.before_refresh_switch(request.lane_id) as (held, current):
-                self.check_hold(request, held)
-                if settings != current:
-                    raise RefreshWaiting("The testing settings changed while the copy was checked.", "Lane worker")
-                self.store.bind_refresh_settings(request, settings, active.data_set)
+            self.bind_refresh_switch(request, settings)
             witness.hold()
             if not production():
                 raise Interrupted("The production turn was lost before switching testing.")
             return self.take(action, witness)
 
+    def bind_refresh_switch(self, request: Request, settings: dict[str, object]) -> None:
+        active = self.read(Scope(lane=(request.product, request.lane), storage=False)).lane(request.product, request.lane).active
+        if active is None or active.data_set is None:
+            raise Stopped("The current testing data could not be identified before switching. Check testing and retry.")
+        with self.store.before_refresh_switch(request.lane_id) as (held, current):
+            self.check_hold(request, held)
+            if settings != current:
+                raise RefreshWaiting("The testing settings changed while the copy was checked.", "Lane worker")
+            self.store.bind_refresh_settings(request, settings, active.data_set)
+
     def refused_restore_check(self, request: Request, action: Update, replica: Snapshot | None, witness: Witness) -> None:
         witness.hold()
-        failed = action.container.endswith("-restore-check") and request.product_id is not None and replica is not None
+        failed = (
+            request.legacy_import is None
+            and action.container.endswith("-restore-check")
+            and request.product_id is not None
+            and replica is not None
+        )
         if failed and request.product_id is not None and replica is not None:
             self.store.checked_replica(
                 request.product_id, replica, "The restored database and files did not pass their check.", restore_failed=True

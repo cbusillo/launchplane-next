@@ -25,6 +25,7 @@ from launchplane.secret_boundary import JsonValue
 
 type Operation = Literal[
     "inventory",
+    "placement",
     "backup_health",
     "history",
     "admission_masks",
@@ -222,6 +223,8 @@ def connect_database(registry: Registry, call: Call) -> tuple[ExitStack, api.Env
         try:
             with ExitStack() as connection:
                 cursor = connection.enter_context(registry.cursor())
+                if call.operation == "placement":
+                    cursor.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")  # pyright: ignore[reportUnknownMemberType]
                 env = api.Environment(cursor, call.user, call.context)
                 return connection.pop_all(), env
         except OperationalError:
@@ -237,6 +240,10 @@ def perform_for_actor(env: api.Environment, call: Call) -> Reply:
 
     if not authenticated(env, call):
         return Reply(status=401, body={"error": "The operation needs the caller's Launchplane authentication."})
+    if call.operation == "placement":
+        from .placement import placement
+
+        return placement(env, call.arguments)
     if call.operation == "inventory":
         return Reply(status=200, body=read_for_actor(env, call.arguments["host"]))
     if call.operation == "backup_health":

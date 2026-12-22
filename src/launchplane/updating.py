@@ -7,8 +7,8 @@ from launchplane import copying, maintenance, plan, steps
 from launchplane.backup import BackupFacts
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.copying import Copying
-from launchplane.instance import BACK_SOON, DataSet, DataSetUse, InstanceState, LaneReading, Verdict, WrittenRoute
-from launchplane.judge import Work, bot_mount_of, is_loaded_as_written, judge
+from launchplane.instance import BACK_SOON, DataSet, DataSetUse, InstanceState, LaneReading, RunningInstance, Verdict, WrittenRoute
+from launchplane.judge import Judgement, Work, bot_mount_of, is_loaded_as_written, judge
 from launchplane.plan import Move
 from launchplane.steps import Done, GiveUp, MoveResult, Outcome, Stop, Wait
 
@@ -56,7 +56,10 @@ def candidate_step(move: Move, copy: DataSet) -> steps.Action | Stop:
     if candidate is not None:
         step = plan.switch_or_check(replace(move, judged=judged), candidate)
         return replace(step, first_process=True) if isinstance(step, steps.Check) else step
-    if not move.product.update or any(isinstance(each, steps.Update) for each in move.done):
+    same_build = applying_testing_settings(move) and any(
+        part.data_set == source.data_set and part.build == move.target.build for part in lane.instances
+    )
+    if same_build or not move.product.update or any(isinstance(each, steps.Update) for each in move.done):
         return steps.StartInstance(move.target, move.fresh.container, use, move.generation)
     return steps.Update(move.target, f"{move.fresh.container}{MODULE_UPDATE_SUFFIX}", use, move.product.update, move.generation)
 
@@ -202,6 +205,8 @@ def checked_candidate_step(move: Move, of: Copying, copy: DataSet) -> Decided:
         if not of.has_expected_volumes(verified) or not verified.is_whole_copy:
             return GiveUp(f"The clone {copy.data_set} is not mounted with its expected origin and volumes.")
         if isinstance(step, steps.StartInstance) and move.target.lane != "production":
+            if applying_testing_settings(move) and (not verified.testing_copy or verified.overlay_state != "mounted"):
+                return GiveUp("Testing settings require a checked copy on a storage overlay that keeps its restore receipt.")
             return check_testing_update(move, step, checked_copy=verified.testing_copy)
     return GiveUp(step.reason) if type(step) is Stop else step
 
@@ -224,22 +229,49 @@ def merge_step(move: Move, of: Copying, copy: DataSet, cancel: steps.Cancel | No
         return steps.OperatorWait("The site is in maintenance. Its base data set could not be identified.")
     if copy.overlay_state == "sealed":
         return steps.OverlayStep("merge", source.data_set, copy.data_set)
+    refused = any(
+        isinstance(event, steps.CheckRefused | steps.StartRefused) and event.container in own_parts(move) for event in move.done
+    )
+    if refused or (applying_testing_settings(move) and given_up(move)):
+        return back_step(move, of)
+    return on_plain_data(move, of, copy, source)
+
+
+def on_plain_data(move: Move, of: Copying, copy: DataSet, source: DataSet) -> Decided:
     prefix, separator, token = move.fresh.container.rpartition("-")
     plain = f"{prefix}{separator}plain{token}"
-    if any(isinstance(event, steps.CheckRefused | steps.StartRefused) and event.container in own_parts(move) for event in move.done):
-        return back_step(move, of)
     candidate = next((part for part in move.lane.instances if part.generation == move.generation and not part.is_update), None)
     judged = judge(move.lane, move.product, Work.END_MAINTENANCE)
-    if candidate:
-        step = plan.switch_or_check(replace(move, judged=judged, replacement_data_set=source.data_set), candidate)
-        return replace(step, after_merge=True) if isinstance(step, steps.Switch) else step
+    if candidate and not applying_testing_settings(move):
+        return final_candidate(move, judged, candidate, source.data_set, copy.data_set)
     use = plan.prepared(judged, source.data_set, None, move.product, move.done)
     if not isinstance(use, DataSetUse):
         return use or steps.OperatorWait("The site is in maintenance. Its plain data is not ready.")
-    return steps.StartInstance(move.target, plain, use, move.generation)
+    start = steps.StartInstance(move.target, plain, use, move.generation)
+    if applying_testing_settings(move):
+        verified = of.inspect(source)
+        if verified.storage_error:
+            return steps.Reread(verified.storage_error)
+        if not verified.testing_copy:
+            return steps.OperatorWait("The merged testing data's restore receipt could not be verified.")
+        step = check_testing_update(move, start, checked_copy=True, merged_from=copy.data_set)
+        if step != start:
+            return step
+    return final_candidate(move, judged, candidate, source.data_set, copy.data_set) if candidate else start
 
 
-def check_testing_update(move: Move, start: steps.StartInstance, *, checked_copy: bool) -> steps.Action:
+def final_candidate(move: Move, judged: Judgement, candidate: RunningInstance, source: str, merged_from: str) -> Decided:
+    step = plan.switch_or_check(
+        replace(move, judged=judged, replacement_data_set=source),
+        candidate,
+        merged_from=merged_from if candidate.data_set == source else None,
+    )
+    return replace(step, after_merge=True) if isinstance(step, steps.Switch) else step
+
+
+def check_testing_update(
+    move: Move, start: steps.StartInstance, *, checked_copy: bool, merged_from: str | None = None
+) -> steps.Action:
     odoo = move.product.odoo
     if not checked_copy:
         if move.target.lane == "testing" and odoo and odoo.testing.enabled_services(move.product.testing_settings):
@@ -250,8 +282,13 @@ def check_testing_update(move: Move, start: steps.StartInstance, *, checked_copy
     checks = odoo.prepare_testing(
         move.target, start.container, start.use, move.generation, move.product.testing_settings, restored=False
     )
-    ran = {(event.command, event.testing_endpoints) for event in steps.completed_updates(move.done) if event.use == start.use}
-    return next((step for step in checks if (step.command, step.testing_endpoints) not in ran), start)
+    ran = {
+        (event.command, event.testing_endpoints)
+        for event in steps.completed_updates(move.done)
+        if event.use == start.use or event.use.data_set == merged_from
+    }
+    pending = checks[1:] if merged_from is not None else checks
+    return next((step for step in pending if (step.command, step.testing_endpoints) not in ran), start)
 
 
 # The one rule of what a lane keeps of its data: why this data set stays, or None for a copy that goes once a release
@@ -434,14 +471,17 @@ def open_copy_result(move: Move, of: Copying) -> Done[MoveResult] | Wait | None:
     return None
 
 
-# A release of a product that updates its data, to another build than the one serving, is made on a copy taken inside
-# the release's own freeze. Every other move is the ordinary one.
+def applying_testing_settings(move: Move) -> bool:
+    return move.target.lane == "testing" and move.testing_settings_change
+
+
 def decide(move: Move, cancel: steps.Cancel | None = None, inspect: Callable[[DataSet], DataSet] = lambda found: found) -> Decided:
     route = move.lane.route
     if move.gate.verdict is Verdict.COMMITTED:
         return finish_step(move, cancel)
     protected = move.backup_registration is not None and move.product.database is not None
-    if move.first_production or (not protected and not move.product.update):
+    settings_move = applying_testing_settings(move)
+    if move.first_production or (not protected and not move.product.update and not settings_move):
         return plan.decide_move(move, cancel)
     if (step := plan.loading_step(move.judged)) is not None:
         return step
@@ -453,11 +493,20 @@ def decide(move: Move, cancel: steps.Cancel | None = None, inspect: Callable[[Da
         return plan.decide_move(move, cancel)
     if (stopped := open_copy_result(move, of)) is not None:
         return stopped
-    receiving = move.instance(route.written)
+    return begin_update(move, of, protected, settings_move, cancel)
+
+
+def begin_update(move: Move, of: Copying, protected: bool, settings_move: bool, cancel: steps.Cancel | None) -> Decided:
+    receiving = move.instance(move.lane.route.written)
     if protected and receiving is None:
         return Stop("Production has no serving data to back up before this release.")
+    if settings_move:
+        source = move.lane.data_set(receiving.data_set) if receiving else None
+        if source is None or not of.inspect(source).testing_copy:
+            return Stop("Import or refresh testing from a checked copy before applying its settings.")
     if receiving is None or (
         receiving.build == move.target.build
+        and not settings_move
         and not move.first_live_release
         and (not protected or receiving.settings_revision == move.target.settings_revision)
     ):

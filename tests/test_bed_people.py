@@ -36,7 +36,9 @@ def sample_people() -> Generator[dict[str, Any]]:
     setup = "from odoo.addons.launchplane.tests.people import prepare, remove"
     with ExitStack() as cleanup:
         cleanup.callback(odoo_shell, f"{setup}\nremove(env, {prefix!r})")
-        accounts = json.loads(odoo_shell(f"{setup}\nimport json\nprint(json.dumps(prepare(env, {prefix!r})))"))
+        accounts = json.loads(
+            odoo_shell(f"{setup}\nimport json\nprint(json.dumps(prepare(env, {prefix!r}, held=({TEST_WEBSITE!r},))))")
+        )
         ids = [accounts[role]["request"] for role in ("first", "second")]
         generations = json.loads(
             odoo_shell(f'import json\nprint(json.dumps(env["launchplane.request"].browse({ids!r}).mapped("generation")))')
@@ -271,7 +273,16 @@ def test_the_machine_moves_a_website_but_cannot_start_production(people: dict[st
         def move(build: str) -> None:
             admitted = client.post(f"{LAUNCHPLANE_URL}/lanes/{product}/{lane}/move", json={"build": build}, timeout=15)
             assert admitted.status_code == 202
-            assert admitted.json()["asked_by"] == agent["login"]
+            request = admitted.json()
+            assert request["asked_by"] == "Seat"
+            author = json.loads(
+                odoo_shell(f"""import json
+admin = env(user=env.ref("base.user_admin"), su=False)
+row = admin["launchplane.request"].browse({request["id"]:d})
+print(json.dumps(row.read(["asked_by_id"])[0]["asked_by_id"]))
+""")
+            )
+            assert author == [agent["user"], agent["login"]]
 
             def done() -> bool:
                 row = client.get(f"{LAUNCHPLANE_URL}{admitted.headers['Location']}", timeout=15)
@@ -433,7 +444,7 @@ requests.create([
 ])
 own, other = requests.create([
     base | {{"product_id": product, "product": name, "lane": "testing", "stands": "cancelled",
-            "cancel_asked_at": now, "cancel_asked_by_id": user}}
+            "cancel_asked_at": now, "cancel_asked_by": name, "cancel_asked_by_id": user}}
     for product, name, user in (
         ({own["product"]:d}, {own["login"]!r}, {own["user"]:d}), ({other["product"]:d}, {other["login"]!r}, {other["user"]:d})
     )
@@ -444,10 +455,13 @@ print(own.id)
         )
         with signed_in(own) as client:
             response = timed_client_inventory(client)
+            [request_view] = rpc(client, "launchplane.request", "web_read", [[expected], {"cancel_asked_by": {}}])["result"]
         body = response.json()
-        assert [row["id"] for row in body["cancels"]] == [expected]
-        assert body["cancels"][0]["asked_by_id"] is None
-        assert body["cancels"][0]["cancel_asked_by_id"] == own["user"]
+        [cancelled] = body["cancels"]
+        assert cancelled["id"] == expected
+        assert cancelled["asked_by_id"] is None
+        assert cancelled["cancel_asked_by_id"] is None
+        assert cancelled["cancel_asked_by"] == request_view["cancel_asked_by"] == own["login"]
         assert not body["requests"] and other["login"] not in response.text
 
 

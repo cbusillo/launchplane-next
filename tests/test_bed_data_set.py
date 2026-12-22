@@ -14,6 +14,7 @@ from uuid import uuid4
 import pytest
 
 from launchplane.secret_boundary import SECRET_REMOVED
+from tests.backup_fixture import BED_SCRATCH_IP
 from tests.bed import (
     SCRATCH_DOCKER_PORT,
     UnexpectedAnswer,
@@ -72,7 +73,7 @@ def web_address_of(lane: str) -> str:
 
 
 def scratch_ip() -> str:
-    return on_scratch("hostname -I").split()[0]
+    return os.environ.get(BED_SCRATCH_IP) or on_scratch("hostname -I").split()[0]
 
 
 def call_out_url() -> str:
