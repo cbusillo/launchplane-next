@@ -79,6 +79,22 @@ def delay_delivery(run: Callable[..., Any]) -> Callable[..., Any]:
     return deliver
 
 
+def record_switch_port(response_socket: Callable[..., Any]) -> Callable[..., Any]:
+    @wraps(response_socket)
+    def connected(client: Any, response: Any) -> Any:  # noqa: ANN401
+        stream = response_socket(client, response)
+        if delayed.get():
+            try:
+                with (HOLDS / "delay-switch.reached").open("r+") as marker:
+                    marker.write(str(stream.getsockname()[1]))
+                    marker.truncate()
+            except FileNotFoundError:
+                return stream
+        return stream
+
+    return connected
+
+
 def hold_step(take: Callable[..., Any]) -> Callable[..., Any]:
     @wraps(take)
     def held(lanes: Any, action: Action, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
@@ -155,6 +171,8 @@ def install() -> None:
     proxy.switch = hold_switch(proxy.switch)
     host = import_module("launchplane.container_host").ContainerHost
     host.run_in = delay_delivery(host.run_in)
+    api = import_module("docker").APIClient
+    api._get_raw_response_socket = record_switch_port(api._get_raw_response_socket)
     host.read_folder_data = lose_inventory(host.read_folder_data)
     worker.carried_out = track_lane(worker.carried_out, working)
     lanes = import_module("launchplane.act").Lanes

@@ -209,17 +209,17 @@ def test_killing_one_process_preserves_the_admission_and_the_single_host_switch(
 
 
 @contextmanager
-def block_gate_replies(pid: int, address: str) -> Generator[str]:
+def block_gate_reply(pid: int, address: str, port: int) -> Generator[str]:
     table = f"reply_watch_{uuid4().hex[:12]}"
     namespace = f"nsenter -t {pid} -n"
-    peer = f"ip saddr {address} tcp sport {SCRATCH_DOCKER_PORT}"
+    peer = f"ip saddr {address} tcp sport {SCRATCH_DOCKER_PORT} tcp dport {port}"
     # An owner table disappears even if the watch dies while Docker is replying.
     command = [*CONTROL_SHELL, f"exec {namespace} timeout 45 stdbuf -oL nft -i -e"]
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as owner:  # noqa: S603
         assert owner.stdin is not None and owner.stdout is not None
         owner.stdin.write(
-            f"create table ip {table} {{ flags owner; set ports {{ type inet_service; flags dynamic; size 128; }}; "
-            f"chain input {{ type filter hook input priority filter; {peer} tcp flags & psh == psh add @ports {{ tcp dport }}; "
+            f"create table ip {table} {{ flags owner; counter reply {{ }}; "
+            f"chain input {{ type filter hook input priority filter; {peer} tcp flags & psh == psh counter name reply; "
             f"{peer} drop; }}; }}\n"
         )
         owner.stdin.flush()
@@ -227,10 +227,23 @@ def block_gate_replies(pid: int, address: str) -> Generator[str]:
         yield table
 
 
-def blocked_ports(pid: int, table: str) -> list[int]:
-    rules = json.loads(on_control(f"nsenter -t {pid} -n nft -j list set ip {table} ports"))
-    ports = next(item["set"] for item in rules["nftables"] if "set" in item)
-    return [int(port) for port in ports.get("elem", [])]
+def blocked_replies(pid: int, table: str) -> int:
+    rules = json.loads(on_control(f"nsenter -t {pid} -n nft -j list counter ip {table} reply"))
+    return int(next(item["counter"]["packets"] for item in rules["nftables"] if "counter" in item))
+
+
+def switch_port() -> int:
+    marker = shlex.quote(f"{odoo_directory()}/holds/delay-switch.reached")
+    port = 0
+
+    def recorded() -> bool:
+        nonlocal port
+        value = on_control(f"cat {marker} 2>/dev/null || true").strip()
+        port = int(value) if value.isdecimal() else 0
+        return 0 < port < 65536
+
+    wait_for(recorded, seconds=15)
+    return port
 
 
 def drop_switch_reply(pid: int, path: str, monitor: str, build: str) -> None:
@@ -238,15 +251,15 @@ def drop_switch_reply(pid: int, path: str, monitor: str, build: str) -> None:
     address = socket.gethostbyname(SCRATCH_ADDRESS)
     wait_for(lambda: on_scratch(f"{proxy} test -f {ARRIVED} && echo yes || true").strip() == "yes", seconds=45)
     assert renames(monitor, LEFT) == 0
-    with block_gate_replies(pid, address) as table:
-        assert not blocked_ports(pid, table)
+    port = switch_port()
+    with block_gate_reply(pid, address, port) as table:
+        before = blocked_replies(pid, table)
         on_scratch(f"{proxy} rm {DELAY}")
         wait_for(lambda: on_scratch(f"{proxy} test -f {RETURNED} && echo yes || true").strip() == "yes", seconds=15)
         assert renames(monitor, LEFT) == 1 and call(path).json()["stands"] == "working"
-        wait_for(lambda: bool(blocked_ports(pid, table)), seconds=8)
+        wait_for(lambda: blocked_replies(pid, table) > before, seconds=8)
         wait_for(lambda: server_answering(web(LEFT)) == SERVERS[build], seconds=10)
         assert server_answering(web(RIGHT)) == SERVERS[A]
-        [port] = blocked_ports(pid, table)
         match = f"'( dst {address} and dport = :{SCRATCH_DOCKER_PORT} and sport = :{port} )'"
         reset = on_control(f"nsenter -t {pid} -n ss -HntK state established {match}")
         assert f":{port} " in reset and f"{address}:{SCRATCH_DOCKER_PORT}" in reset, reset
