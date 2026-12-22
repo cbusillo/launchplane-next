@@ -2700,11 +2700,21 @@ class TestReleaseReviews(HttpCase):
         with TemporaryDirectory() as folder, patch.object(type(attachments), "_filestore", return_value=folder):
             marker = attachments.create({"name": "import-marker", "raw": payload})
             private = attachments.create({"name": "private-note", "raw": b"Private fixture data"})
+            field_file = attachments.create(
+                {
+                    "name": "private-field",
+                    "raw": b"Private binary field",
+                    "res_model": "res.partner",
+                    "res_id": partner.id,
+                    "res_field": "image_1920",
+                }
+            )
             private_file = Path(folder) / str(private["store_fname"])
             self.assertTrue(private_file.is_file())
             context = {"env": self.env, "marker_name": str(marker["name"]), "marker_digest": sha256(payload).hexdigest()}
             exec(LEGACY_RECORDS + SCRUB_LEGACY_RECORDS, context)  # noqa: S102 the worker executes this same script
             self.assertFalse(private.exists())
+            self.assertFalse(field_file.exists())
             self.assertFalse(private_file.exists())
             self.assertEqual(bytes(marker["raw"]), payload)
             self.assertFalse(partner["email"])

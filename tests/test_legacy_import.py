@@ -18,7 +18,13 @@ def staged(tmp_path: Path) -> str:
             tar.addfile(TarInfo(name))
     archive = packed.getvalue()
     receipt = (
-        CheckedCapture(registration=42, guest=301, capture=datetime.now(UTC), archive_sha256=sha256(archive).hexdigest())
+        CheckedCapture(
+            registration=42,
+            guest=301,
+            volume="fixture:backup/ct/301/capture",
+            capture=datetime.now(UTC),
+            archive_sha256=sha256(archive).hexdigest(),
+        )
         .model_dump_json()
         .encode()
     )

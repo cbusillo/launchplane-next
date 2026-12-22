@@ -513,12 +513,13 @@ from pathlib import Path
 def rows(model):
     return env[model].sudo().with_context(active_test=False, tracking_disable=True)
 
-private_models = ("crm.lead", "mail.message", "mail.mail", "res.partner.bank", "auth.passkey.key")
+private_models = ("crm.lead", "res.partner.bank", "auth.passkey.key")
+mail_models = ("mail.mail", "mail.message")
 contacts = rows("res.partner")
 clear_fields = set(contacts._fields) & {
     "email", "phone", "mobile", "street", "street2", "city", "zip", "vat", "ref", "website", "function", "comment",
 }
-attachments = rows("ir.attachment")
+attachments = rows("ir.attachment").with_context(skip_res_field_check=True)
 store = Path(attachments._filestore())
 marker = attachments.search([("name", "=", marker_name)])
 if len(marker) != 1 or not re.fullmatch(r"[0-9a-f]{2}/[0-9a-f]{40}", marker.store_fname or ""):
@@ -530,30 +531,44 @@ if (store.is_symlink() or expected.parent.is_symlink() or expected.is_symlink()
 users = rows("res.users")
 """
 
+CHECK_LEGACY_PAIR: Final = """\
+for attachment in attachments.search([("store_fname", "!=", False)]):
+    name = attachment.store_fname
+    if not re.fullmatch(r"[0-9a-f]{2}/[0-9a-f]{40}", name) or not (store / name).is_file():
+        raise SystemExit("A captured attachment is missing from the paired filestore.")
+"""
+
 SCRUB_LEGACY_RECORDS: Final = """\
+if "account.journal" in env:
+    rows("account.journal").search([("bank_account_id", "!=", False)]).write({"bank_account_id": False})
 for model in private_models:
     if model in env:
         rows(model).search([]).unlink()
-(attachments.search([]) - marker).unlink()
-for path in store.rglob("*"):
-    if path != expected and (path.is_symlink() or not path.is_dir()):
-        path.unlink()
 if clear_fields:
     contacts.search([]).write(dict.fromkeys(clear_fields, False))
 for partner in contacts.search([]):
     partner.name = f"Contact {partner.id}"
 for account in users.search([]):
     account.login = f"fixture-{account.id}@example.invalid"
+for model in mail_models:
+    rows(model).search([]).unlink()
+(attachments.search([]) - marker).unlink()
+for path in store.rglob("*"):
+    if path != expected and (path.is_symlink() or not path.is_dir()):
+        path.unlink()
 """
 
 CHECK_LEGACY_RECORDS: Final = """\
-if (any(rows(model).search_count([], limit=1) for model in private_models if model in env)
-    or attachments.search_count([], limit=2) != 1
-    or any(partner.name != f"Contact {partner.id}" or any(partner[field] for field in clear_fields)
-           for partner in contacts.search([]))
-    or any(account.login != f"fixture-{account.id}@example.invalid" for account in users.search([]))
-    or any(path.is_symlink() or (path != expected and not path.is_dir()) for path in store.rglob("*"))):
-    raise SystemExit("The legacy testing copy still contains private records or files.")
+if any(rows(model).search_count([], limit=1) for model in private_models + mail_models if model in env):
+    raise SystemExit("The legacy testing copy still contains private records.")
+if (any(partner.name != f"Contact {partner.id}" or any(partner[field] for field in clear_fields)
+       for partner in contacts.search([]))
+    or any(account.login != f"fixture-{account.id}@example.invalid" for account in users.search([]))):
+    raise SystemExit("The legacy testing copy still contains contact or login details.")
+if attachments.search_count([], limit=2) != 1 or any(
+    path.is_symlink() or (path != expected and not path.is_dir()) for path in store.rglob("*")
+):
+    raise SystemExit("The legacy testing copy still contains private attachment rows or files.")
 """
 
 
@@ -635,9 +650,10 @@ ODOO
             f"{ANONYMIZATION}{MODEL_CREDENTIALS}{SCRUB_URLS}{SCRUB_CREDENTIALS}{ANONYMIZE}ODOO\n",
         )
 
-    def legacy_records(self, *, check: bool = False) -> tuple[str, ...]:
+    def legacy_records(self, *, check: bool = False, check_pair: bool = False) -> tuple[str, ...]:
         marker = f"marker_name = {self.attachment!r}\nmarker_digest = {self.sha256!r}\n"
-        script = marker + LEGACY_RECORDS + (CHECK_LEGACY_RECORDS if check else SCRUB_LEGACY_RECORDS)
+        pair = CHECK_LEGACY_PAIR if check_pair else ""
+        script = marker + LEGACY_RECORDS + pair + (CHECK_LEGACY_RECORDS if check else SCRUB_LEGACY_RECORDS)
         commit = "" if check else "env.cr.commit()\n"
         return "sh", "-ec", f"exec {self.shell} <<'ODOO'\n{script}{commit}ODOO\n"
 

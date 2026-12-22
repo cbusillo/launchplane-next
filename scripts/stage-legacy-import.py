@@ -118,6 +118,7 @@ def stage(arguments: argparse.Namespace) -> str:
             CheckedCapture(
                 registration=arguments.registration,
                 guest=arguments.guest,
+                volume=archive.volid,
                 capture=datetime.fromtimestamp(archive.ctime, UTC),
                 archive_sha256=digest,
             )

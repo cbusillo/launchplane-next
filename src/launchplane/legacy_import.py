@@ -23,6 +23,7 @@ class LegacyImportError(ValueError):
 class CheckedCapture(BaseModel, extra="forbid", frozen=True):
     registration: int = Field(gt=0)
     guest: int = Field(ge=100)
+    volume: str
     capture: AwareDatetime
     archive_sha256: str = Field(pattern=f"^{DIGEST}$")
 
@@ -39,6 +40,8 @@ def checked_capture(folder: Path, digest: str, registration: int) -> CheckedCapt
         raise LegacyImportError("The checked capture receipt is invalid or has changed.") from error
     if sha256(raw).hexdigest() != digest:
         raise LegacyImportError("The staged capture receipt has changed.")
+    if receipt.volume.rpartition("/")[0].endswith(f":backup/ct/{receipt.guest}") is False:
+        raise LegacyImportError("The checked capture volume does not match its source guest.")
     if receipt.registration != registration or receipt.capture > datetime.now(UTC):
         raise LegacyImportError("The checked capture does not match this registration or has a future timestamp.")
     return receipt

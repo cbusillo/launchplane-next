@@ -321,7 +321,8 @@ def key_reused(written: Request) -> Refused:
 
 def said(asked: Asked) -> list[JsonValue]:
     values: list[JsonValue] = [asked.product, asked.lane, asked.work.value, asked.build, asked.delete_data_set, asked.run]
-    return [*values, *[value for value in (asked.override_reason, asked.release_changes, asked.release_source) if value is not None]]
+    private = (asked.override_reason, asked.release_changes, asked.release_source, asked.legacy_import)
+    return [*values, *[value for value in private if value is not None]]
 
 
 @contextmanager

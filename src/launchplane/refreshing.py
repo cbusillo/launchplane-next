@@ -14,10 +14,12 @@ def steps_on_copy(move: plan.Move, snapshot: Snapshot, use: DataSetUse, odoo: Od
     legacy = snapshot.facts.lane == LEGACY_SOURCE
     commands = [("scrub", odoo.scrub)]
     if legacy:
-        commands.append(("remove-private-records", odoo.legacy_records()))
+        commands.append(("remove-private-records", odoo.legacy_records(check_pair=True)))
     commands.append(("restore-check", odoo.check_data([])))
     if move.product.update and snapshot.facts.build != move.target.build:
         commands.append(("update", move.product.update))
+        if legacy:
+            commands.append(("remove-updated-private-records", odoo.legacy_records()))
     if legacy:
         commands.append(("verify-private-records", odoo.legacy_records(check=True)))
     before = tuple(

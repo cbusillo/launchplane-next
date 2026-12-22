@@ -60,7 +60,10 @@ deployment's private `legacy-imports` directory, owned by the worker and mode
 0700. The stage command loads into a new PostgreSQL cluster using the normal
 Launchplane database role and access rules. It prints the load and packaging
 times and the receipt digest. Supply the source volume ID and guest ID from the
-checked catalog and the ID of the testing product registration.
+checked catalog and the ID of the testing product registration. The operator
+attests that the dump and files both came from that capture. The worker checks
+the capture receipt and bundle digest, and checks that the captured attachment
+paths resolve within the paired files before scrub.
 
 ```sh
 uv run scripts/stage-legacy-import.py --catalog "$CATALOG" --volume "$VOLUME" \
