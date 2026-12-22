@@ -1,17 +1,21 @@
 import subprocess
+import sys
 from datetime import UTC, datetime
 from hashlib import sha256
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from os import read
 from pathlib import Path
 from runpy import run_path
 from tarfile import TarInfo
 from tarfile import open as tar_open
+from threading import Thread
 from typing import BinaryIO
 
 import pytest
 
 from launchplane.legacy_import import CheckedCapture, LegacyImportError, legacy_archive, legacy_snapshot
+from launchplane.odoo import CHECK_WEBSITE_IMAGES
 
 
 @pytest.fixture
@@ -72,3 +76,35 @@ def test_logical_loader_passes_the_dump_header_to_docker(tmp_path: Path, monkeyp
 
     monkeypatch.setattr(subprocess, "run", docker)
     load(dump, tmp_path / "database", "postgres:18")
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_public_image_probe_detects_an_odoo_placeholder(missing: bool) -> None:
+    class Site(BaseHTTPRequestHandler):
+        # noinspection PyPep8Naming
+        def do_GET(self) -> None:
+            self.send_response(200)
+            if self.path == "/web/image/42":
+                self.send_header("Content-Type", "image/png")
+                if missing:
+                    self.send_header("Content-Disposition", 'inline; filename="placeholder.png"')
+                body = b"fixture picture"
+            else:
+                self.send_header("Content-Type", "text/html")
+                body = b'<a href="/items/1">Detail</a><img src="/web/image/42">'
+            self.end_headers()
+            self.wfile.write(body)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Site) as site:
+        thread = Thread(target=site.serve_forever, daemon=True)
+        thread.start()
+        try:
+            result = subprocess.run(  # noqa: S603
+                [sys.executable, "-c", CHECK_WEBSITE_IMAGES, str(site.server_port), "fixture.test", "/items/"],
+                check=False,
+                capture_output=True,
+            )
+        finally:
+            site.shutdown()
+            thread.join()
+    assert bool(result.returncode) == missing

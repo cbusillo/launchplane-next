@@ -62,7 +62,7 @@ from launchplane.instance import (
 )
 from launchplane.judge import Work
 from launchplane.legacy_import import LEGACY_SOURCE
-from launchplane.odoo import ANONYMIZATION, CHECK_LEGACY_RECORDS, LEGACY_RECORDS, SCRUB_LEGACY_RECORDS
+from launchplane.odoo import ANONYMIZATION, CHECK_LEGACY_RECORDS, LEGACY_RECORDS, PUBLIC_PICTURES, SCRUB_LEGACY_RECORDS
 from launchplane.product import Database
 from launchplane.product import Product as ProductDescription
 from launchplane.proxy import route_text
@@ -2694,7 +2694,7 @@ class TestReleaseReviews(HttpCase):
 
     def test_legacy_records_and_unreferenced_files_are_removed_and_checked(self) -> None:
         partner = self.env["res.partner"].create({"name": "Example Person", "email": "private@example.invalid"})
-        self.env["mail.message"].create({"model": "res.partner", "res_id": partner.id, "body": "Private fixture note"})
+        note = self.env["mail.message"].create({"model": "res.partner", "res_id": partner.id, "body": "Private fixture note"})
         bank = self.env["res.partner.bank"].create(
             {
                 "partner_id": partner.id,
@@ -2707,15 +2707,12 @@ class TestReleaseReviews(HttpCase):
         with TemporaryDirectory() as folder, patch.object(type(attachments), "_filestore", return_value=folder):
             marker = attachments.create({"name": "import-marker", "raw": payload})
             private = attachments.create({"name": "private-note", "raw": b"Private fixture data"})
-            field_file = attachments.create(
-                {
-                    "name": "private-field",
-                    "raw": b"Private binary field",
-                    "res_model": "res.partner",
-                    "res_id": partner.id,
-                    "res_field": "image_1920",
-                }
-            )
+            picture = (Path(__file__).parents[1] / "static/description/icon.png").read_bytes()
+            attrs = {"name": "fixture picture", "raw": picture, "public": True}
+            public, message_photo = attachments.create([attrs, attrs])
+            note["attachment_ids"] = [fields.Command.link(message_photo.id)]
+            field_file = attachments.create(attrs | {"res_model": "res.partner", "res_id": partner.id, "res_field": "image_1920"})
+            static = self.env.ref("web.image_placeholder")
             private_file = Path(folder) / str(private["store_fname"])
             self.assertTrue(private_file.is_file())
             context = {
@@ -2723,20 +2720,33 @@ class TestReleaseReviews(HttpCase):
                 "marker_name": str(marker["name"]),
                 "marker_digest": sha256(payload).hexdigest(),
                 "declared": {"res.partner": {"email": "fixture-{id}@example.invalid"}},
+                "photo_rules": {},
+                "image_detail": "/fixture/1",
+                "initial_picture_scrub": True,
             }
-            exec(ANONYMIZATION + LEGACY_RECORDS + SCRUB_LEGACY_RECORDS, context)  # noqa: S102 the worker executes this same script
+            scrub = ANONYMIZATION + LEGACY_RECORDS + PUBLIC_PICTURES + SCRUB_LEGACY_RECORDS
+            verify = ANONYMIZATION + LEGACY_RECORDS + PUBLIC_PICTURES + CHECK_LEGACY_RECORDS
+            exec(scrub, context)  # noqa: S102 the worker executes this same script
+            context["initial_picture_scrub"] = False
+            added = attachments.create(attrs)
+            exec(scrub, context)  # noqa: S102 verify an update cannot add new retained pictures
+            self.assertFalse(added.exists())
+            self.assertEqual(bytes(public["raw"]), picture)
+            self.assertTrue(static.exists())
             self.assertFalse(private.exists())
             self.assertFalse(field_file.exists())
+            self.assertFalse(message_photo.exists())
             self.assertFalse(private_file.exists())
             self.assertEqual(bytes(marker["raw"]), payload)
             self.assertEqual(partner["email"], f"fixture-{partner.id}@example.invalid")
             self.assertTrue(bank.exists())
             self.assertEqual(bank["account_number"], f"fixture-{bank.id}")
             self.assertEqual(bank["holder_name"], "Fixture holder")
-            exec(ANONYMIZATION + LEGACY_RECORDS + CHECK_LEGACY_RECORDS, context)  # noqa: S102 the worker executes this same script
-            partner["email"] = "returned@example.invalid"
-            with cast(TestCase, self).assertRaises(SystemExit):
-                exec(ANONYMIZATION + LEGACY_RECORDS + CHECK_LEGACY_RECORDS, context)  # noqa: S102 the worker executes this same script
+            with cast(TestCase, self).assertRaisesRegex(SystemExit, "contact or account details"), self.env.cr.savepoint():
+                self.env.cr.execute("UPDATE res_partner SET email = '' WHERE id = %s", (partner.id,))
+                partner.invalidate_recordset(["email"], flush=False)
+                exec(verify, context)  # noqa: S102 the worker executes this same script
+            exec(verify, context)  # noqa: S102 the worker executes this same script
 
     def test_legacy_refresh_replays_its_source_and_switches_without_a_managed_production_lane(self) -> None:
         digest = sha256(b"checked capture receipt").hexdigest()

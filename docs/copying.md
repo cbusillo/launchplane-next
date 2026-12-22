@@ -67,8 +67,8 @@ Send `{"legacy_import":"<receipt digest>"}` as an administrator to
 `POST /lanes/<product>/testing/refresh` with a fresh idempotency key. The worker
 checks the receipt and package before the restored database has a listener.
 Set the product's normal attachment check to a known synthetic file in the
-paired data. Import keeps that file and removes other attachments and their
-files, messages, leads and passkeys. It replaces contact names, user logins and
+paired data. Import keeps the check marker and local pictures available to a signed-out visitor.
+It removes private attachments, messages, leads and passkeys. It replaces contact names, user logins and
 bank account numbers, disables outbound payments and clears usual contact fields. Declare any additional
 product-owned text or retired columns through the regular testing scrub rules.
 The private checks run after the module update. Nothing switches if the
@@ -81,3 +81,7 @@ Keep the bundle while its request is active. Once the result and current route
 have been read back, remove the private bundle, dump, extracted input and
 stopped copy. A second import uses a fresh request. The legacy receipt never
 qualifies as the managed production backup for a release.
+`odoo.testing.public_photos` maps a controller photo model to its binary `field`
+and listing `parent`. The parent supplies `_display_enabled` and `_visitor_domain(website)`.
+For a website import, set `odoo.testing.image_detail` to a local detail path or
+a trailing-slash prefix of detail links on the home page.

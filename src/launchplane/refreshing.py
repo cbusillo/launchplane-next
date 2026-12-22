@@ -109,9 +109,10 @@ def decide(move: plan.Move, cancel: steps.Cancel | None, snapshot: Snapshot | No
     for failure in move.done:
         if isinstance(failure, steps.UpdateRefused | steps.CheckRefused | steps.StartRefused):
             return Stop(failure.report)
-    candidate = move.candidate
-    if candidate is not None:
-        return plan.switch_or_check(replace(move, replacement_data_set=move.fresh.data_set), candidate)
+    if (candidate := move.candidate) is not None:
+        return plan.switch_or_check(
+            replace(move, replacement_data_set=move.fresh.data_set), candidate, legacy=snapshot.facts.lane == LEGACY_SOURCE
+        )
     if (left := plan.own_part_step(move, repairs=False)) is not None:
         return left
     if steps.PrepareBuild(move.target) not in move.done:
