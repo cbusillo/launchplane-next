@@ -81,6 +81,16 @@ A website declares the same three source fields under `publisher` at the top of 
 
 Odoo keeps its existing declaration under `odoo`. Declare the source once. A website without a publisher still accepts a literal build.
 
+### Place an empty testing or preview lane
+
+On a saved Product form, use **Testing and preview placement**. Enter `testing` or a numbered lane
+such as `preview-17`, select an attached host, and choose **Assign host**. This assigns that lane only.
+
+An operator using the Launchplane bearer can send `POST /lanes/example-shop/testing/host` with
+`{"host":"testing-worker"}`. Repeating the same placement is safe. The reader checks both hosts and
+refuses a lane with a running instance, a data set or an unfinished request. An agent cannot choose
+a host that serves Live production.
+
 ### Publisher credentials for the addon
 
 For artifact lookups, previews and event intake, mount the existing GitHub App identity. In the Compose deployment, place its numeric App ID in `deploy/odoo/private/reader/app-id`, numeric installation ID in `installation-id` and signing key in `private-key.pem` in that directory. Keep the files private to the operator and the processes that use them. Each publishing lookup requests Actions read access to the one repository. GitHubKit signs the request and renews installation tokens. A missing directory or partial App setup fails closed. A literal move and a known-key replay need no App lookup.

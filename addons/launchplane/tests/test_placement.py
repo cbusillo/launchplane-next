@@ -1,0 +1,179 @@
+import json
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import cast
+from unittest import TestCase
+from unittest.mock import Mock, patch
+
+from odoo import api, models
+from odoo.tests import HttpCase
+from odoo.tests.common import new_test_user  # pyright: ignore[reportUnknownVariableType]
+from requests import Response
+
+from launchplane.container_host import ContainerHost
+from launchplane.docker_answers import ContainerHostError
+from launchplane.instance import DataSet, InstanceState, OnHost, RunningInstance
+from launchplane.judge import Work
+from launchplane.secret_boundary import JsonValue
+
+from .. import operations, placement
+from ..hosts import Host, HostRecord
+from ..operations import Call, Operation, Reply, authentication, perform_for_actor
+from ..reports import LIVE, Product
+from ..requests import LaneRegistration, MoveRequest, records
+from .test_boundary import reader_key
+
+
+class TestPlacement(HttpCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.files = Path(TestCase.enterContext(self, TemporaryDirectory()))
+        TestCase.enterContext(self, patch.dict(os.environ, LAUNCHPLANE_CONTAINER_HOST_CREDENTIALS=str(self.files)))
+        self.source = self.make_host("source")
+        self.target = self.make_host("target")
+        self.product = records(self.env, Product).create({"name": "placement-fixture", "host_id": self.source.id})
+        self.registrations = records(self.env, LaneRegistration)
+        self.running = RunningInstance(
+            product=str(self.product.name),
+            lane="testing",
+            build=None,
+            container="fixture-web",
+            state=InstanceState.RUNNING,
+            networks=(),
+        )
+        agent = self.user("placement-agent", "launchplane.group_agent")
+        self.user("placement-admin", "base.group_system")
+        self.token = reader_key(self.env, agent.ids[0])
+        self.connections = {name: Mock(spec=ContainerHost) for name in ("source", "target")}
+        for host in self.connections.values():
+            host.read_for_move.return_value = OnHost([], [], [])
+            host.list_marked.return_value = []
+        TestCase.enterContext(self, patch.object(Host, "connect", autospec=True, side_effect=self.connect))
+        TestCase.enterContext(self, patch.object(operations, "call_operation", side_effect=self.deliver))
+
+    def user(self, login: str, groups: str) -> models.BaseModel:
+        return cast(models.BaseModel, new_test_user(self.env, login=login, groups=groups))  # pyright: ignore[reportUnknownMemberType]
+
+    def make_host(self, name: str) -> HostRecord:
+        root = self.files / "hosts" / name
+        leaf = root / "generation"
+        leaf.mkdir(parents=True)
+        (root / "current").symlink_to(leaf.name)
+        (root / "approved").touch()
+        (root / "address").write_text(f"tcp://{name}.example.invalid:2396")
+        return records(self.env, HostRecord).create({"name": name})
+
+    def connect(self, host: Host, *_args: object, **_kwargs: object) -> ContainerHost:
+        return self.connections[host.name]
+
+    @staticmethod
+    def deliver(env: api.Environment, operation: Operation, arguments: dict[str, JsonValue], *, seconds: float) -> Reply:
+        bearer, session_id = authentication()
+        call = Call(operation=operation, user=env.uid, context={}, arguments=arguments, bearer=bearer, session_id=session_id)
+        return perform_for_actor(env, call)
+
+    def assign(self, lane: str = "testing", host: str = "target", *, token: str | None = None) -> Response:
+        return self.url_open(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+            f"/lanes/{self.product.name}/{lane}/host",
+            data=json.dumps({"host": host}),
+            headers={"Authorization": f"Bearer {token or self.token}", "Content-Type": "application/json"},
+        )
+
+    def testing(self) -> LaneRegistration:
+        return self.registrations.search([("product_id", "=", self.product.id), ("name", "=", "testing")])
+
+    def test_agent_assigns_and_repeats_without_changing_product_default_or_production(self) -> None:
+        production = self.registrations.create({"product_id": self.product.id, "name": "production", "host_id": self.source.id})
+        for _ in range(2):
+            self.assertEqual(self.assign().status_code, 200)
+        self.assertEqual(self.testing()["host_id"], self.target)
+        self.assertEqual(self.product["host_id"], self.source)
+        self.assertEqual(production["host_id"], self.source)
+
+    def test_administrator_assigns_empty_preview_from_the_product_form(self) -> None:
+        self.authenticate("placement-admin", "placement-admin")  # pyright: ignore[reportUnknownMemberType]
+        response: Response = self.url_open(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+            "/web/dataset/call_kw/launchplane.product/assign_lane_host",
+            data=json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "call",
+                    "params": {
+                        "model": "launchplane.product",
+                        "method": "assign_lane_host",
+                        "args": [[self.product.id], "preview-17", "target"],
+                        "kwargs": {},
+                    },
+                }
+            ),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertNotIn("error", response.json())
+        preview = self.registrations.search([("product_id", "=", self.product.id), ("name", "=", "preview-17")])
+        self.assertEqual(preview["host_id"], self.target)
+        self.assertFalse(self.testing())
+
+    def test_production_and_other_lanes_refuse_placement(self) -> None:
+        for lane in ("production", "preview-0", "custom"):
+            with self.subTest(lane=lane):
+                self.assertEqual(self.assign(lane).status_code, 422)
+        self.assertFalse(self.registrations.search([("product_id", "=", self.product.id)]))
+
+    def test_unknown_and_detached_hosts_refuse(self) -> None:
+        self.assertEqual(self.assign(host="unknown").status_code, 422)
+        (self.files / "hosts" / "target" / "approved").unlink()
+        reply = self.assign()
+        self.assertEqual(reply.status_code, 422)
+        self.assertIn("detached", reply.json()["error"])
+        self.assertFalse(self.testing())
+
+    def test_refuses_unfinished_request_before_reading_hosts(self) -> None:
+        pending = records(self.env, MoveRequest).create(
+            {"product_id": self.product.id, "product": self.product.name, "lane": "testing", "work": Work.MOVE}
+        )
+        reply = self.assign()
+        self.assertEqual(reply.status_code, 409)
+        self.assertIn(str(pending.id), reply.json()["error"])
+        self.connections["source"].read_for_move.assert_not_called()
+        self.assertFalse(self.testing())
+
+    def test_refuses_a_lane_with_a_worker_turn(self) -> None:
+        with patch.object(placement, "try_lane_turn", return_value=False):
+            reply = self.assign()
+        self.assertEqual(reply.status_code, 409)
+        self.assertIn("current work", reply.json()["error"])
+        self.assertFalse(self.testing())
+
+    def test_refuses_running_instance_on_source_or_destination(self) -> None:
+        for name in self.connections:
+            with self.subTest(host=name):
+                self.connections[name].read_for_move.return_value = OnHost([self.running], [], [])
+                reply = self.assign()
+                self.assertEqual(reply.status_code, 409)
+                self.assertIn("running", reply.json()["error"])
+                self.connections[name].read_for_move.return_value = OnHost([], [], [])
+        self.assertFalse(self.testing())
+
+    def test_refuses_retained_lane_data_without_a_running_instance(self) -> None:
+        pair = DataSet(product=str(self.product.name), lane="testing", data_set="retained", networks=(), databases=(), volumes=())
+        self.connections["source"].read_for_move.return_value = OnHost([], [], [pair])
+        reply = self.assign()
+        self.assertEqual(reply.status_code, 409)
+        self.assertIn("data set", reply.json()["error"])
+        self.assertFalse(self.testing())
+
+    def test_agent_cannot_choose_a_live_production_host(self) -> None:
+        live = records(self.env, Product).create({"name": "live-fixture", "production_use": LIVE})
+        self.registrations.create({"product_id": live.id, "name": "production", "host_id": self.target.id})
+        response = self.assign()
+        self.assertEqual(response.status_code, 409)
+        self.assertIn("Live production", response.json()["error"])
+        self.assertFalse(self.testing())
+
+    def test_non_operator_and_unreadable_host_refuse(self) -> None:
+        staff = self.user("placement-staff", "launchplane.group_staff")
+        self.assertEqual(self.assign(token=reader_key(self.env, staff.ids[0])).status_code, 403)
+        self.connections["target"].read_for_move.side_effect = ContainerHostError("unreadable")
+        self.assertEqual(self.assign().status_code, 503)
+        self.assertFalse(self.testing())
