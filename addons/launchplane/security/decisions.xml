@@ -6,4 +6,16 @@
     <record id="group_turn_capture" model="res.groups">
         <field name="name">Launchplane Turn Capture</field>
     </record>
+    <record id="question_messages_read" model="ir.access">
+        <field name="name">Only the Director reads conversations on questions</field>
+        <field name="model_id" ref="mail.model_mail_message"/>
+        <field name="operation">r</field>
+        <field name="domain">([] if user.has_group('launchplane.group_director') else [('model', '!=', 'launchplane.question')])</field>
+    </record>
+    <record id="question_messages_change" model="ir.access">
+        <field name="name">Messages on questions change only through the question's own checks</field>
+        <field name="model_id" ref="mail.model_mail_message"/>
+        <field name="operation">cud</field>
+        <field name="domain">[('model', '!=', 'launchplane.question')]</field>
+    </record>
 </odoo>
