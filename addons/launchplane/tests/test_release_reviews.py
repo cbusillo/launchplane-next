@@ -2922,7 +2922,7 @@ class TestReleaseReviews(HttpCase):
             self.assertIsNotNone(self.store.settings_before_testing_move(str(undo.generation)))
             stopped.record_end(Stands.CANCELLED, {"release_verdict": Verdict.ABANDONED})
             self.assertIsNotNone(self.store.settings_before_testing_move(str(undo.generation)))
-            undo.record_end(Stands.CANCELLED)
+            self._finish_testing(undo, self.reading, done=False)
 
             for lane in ("testing", "preview-7"):
                 automatic = self.store.new_request(
