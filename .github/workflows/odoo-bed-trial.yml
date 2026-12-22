@@ -1,8 +1,18 @@
 name: Hosted bed trial
 
 on:
-  pull_request:
+  push:
+    branches: [main]
   workflow_dispatch:
+    inputs:
+      suite:
+        description: Bed groups to run
+        type: choice
+        required: true
+        default: hosted
+        options:
+          - hosted
+          - public-odoo
 
 permissions:
   contents: read
@@ -18,12 +28,14 @@ jobs:
         with:
           persist-credentials: false
       - id: plan
+        env:
+          BED_SUITE: ${{ inputs.suite || 'hosted' }}
         run: |
-          if [[ $GITHUB_EVENT_NAME == workflow_dispatch ]]; then
-            groups='["public-odoo-story","public-odoo-start-1","public-odoo-start-2"]'
-          else
-            groups=$(jq -c 'keys' tests/answers/hosted-bed-groups.json)
-          fi
+          case "$BED_SUITE" in
+            hosted) groups=$(jq -c 'keys' tests/answers/hosted-bed-groups.json) ;;
+            public-odoo) groups='["public-odoo-story","public-odoo-start-1","public-odoo-start-2"]' ;;
+            *) printf 'Unknown bed suite: %s\n' "$BED_SUITE" >&2; exit 2 ;;
+          esac
           printf 'groups=%s\n' "$groups" >> "$GITHUB_OUTPUT"
 
   hosted-bed-trial:
