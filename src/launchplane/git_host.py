@@ -262,13 +262,18 @@ def public_build(source: Publisher, number: int) -> str:
     return build.image
 
 
+def is_main_push(run: WorkflowRun, repository: str, workflow: str, commit: str) -> bool:
+    return (run.event, run.head_branch, run.head_sha, run.path, run.repository.full_name) == (
+        "push",
+        "main",
+        commit,
+        workflow,
+        repository,
+    ) and bool(run.head_repository and run.head_repository.full_name == repository and run.head_repository.id == run.repository.id)
+
+
 def production_build(client: GitHub[Any], source: Publisher, commit: str, run: WorkflowRun) -> ProductionBuild:
-    if (
-        (run.event, run.head_branch, run.head_sha, run.path, run.repository.full_name)
-        != ("push", "main", commit, source.workflow, source.repository)
-        or not run.head_repository
-        or run.head_repository.full_name != source.repository
-    ):
+    if not is_main_push(run, source.repository, source.workflow, commit):
         raise NotABuild(f"Run {run.id} is not a push build of the selected main commit.")
     if run.status != "completed" or run.conclusion != "success":
         raise BuildNotPublished(f"CI run {run.id} is {run.conclusion or run.status}.")
@@ -279,8 +284,14 @@ def production_build(client: GitHub[Any], source: Publisher, commit: str, run: W
     return ProductionBuild(run.id, attempt, f"{source.image}@{digest}")
 
 
-def public_reader() -> GitHub[Any]:
-    return GitHub(base_url=os.getenv("LAUNCHPLANE_GIT_HOST"), timeout=20, follow_redirects=False, http_cache=False, auto_retry=False)
+def public_reader(*, base_url: str | None = None) -> GitHub[Any]:
+    return GitHub(
+        base_url=base_url or os.getenv("LAUNCHPLANE_GIT_HOST"),
+        timeout=20,
+        follow_redirects=False,
+        http_cache=False,
+        auto_retry=False,
+    )
 
 
 def print_production_build() -> None:
