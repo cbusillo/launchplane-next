@@ -1052,18 +1052,17 @@ class RequestStore:
 
     @staticmethod
     def testing_settings_need_recovery(row: MoveRequest, applied: MoveRequest, previous: dict[str, object]) -> bool:
-        since_applied = fields.Domain("ended_at", ">", applied.ended_at) | fields.Domain(
-            [("ended_at", "=", applied.ended_at), ("id", ">", applied.id)]
-        )
         failed = records(row.env, MoveRequest).search(
-            since_applied
-            & fields.Domain(
-                [
-                    ("lane_id", "=", row["lane_id"].id),
-                    ("testing_settings_move", "=", True),
-                    ("stands", "in", [Stands.FAILED, Stands.CANCELLED]),
-                ]
-            )
+            [
+                ("lane_id", "=", row["lane_id"].id),
+                ("testing_settings_move", "=", True),
+                ("stands", "in", [Stands.FAILED, Stands.CANCELLED]),
+                "|",
+                ("ended_at", ">", applied.ended_at),
+                "&",
+                ("ended_at", "=", applied.ended_at),
+                ("id", ">", applied.id),
+            ]
         )
         address = web_address_of(str(row.product), "testing")
         for request in failed:
