@@ -105,8 +105,10 @@ export LAUNCHPLANE_BED_ALLOCATION="$allocation"
 printf 'Machine and fixture discovery seconds: %d\n' "$((SECONDS - started))" > "$out/timing.txt"
 test_started=$SECONDS
 status=0
+plugins=()
+if [[ $group == public-odoo ]]; then plugins=(-p tests.hosted_odoo_fixture); fi
 ./scripts/setup-bed-tests --public-fixtures -- uv run pytest -q -ra --durations=0 \
-    --report-log "$out/reports.jsonl" "@$out/reports.args" 2>&1 | tee "$out/pytest.log" || status=$?
+    --report-log "$out/reports.jsonl" "${plugins[@]}" "@$out/reports.args" 2>&1 | tee "$out/pytest.log" || status=$?
 printf 'Test setup and pytest seconds: %d\n' "$((SECONDS - test_started))" >> "$out/timing.txt"
 if ((status == 0)); then
     uv run python -c 'from pathlib import Path; from tests.nightly_results import shard_results; import sys; shard_results(Path(sys.argv[1]))' \

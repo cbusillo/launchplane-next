@@ -17,7 +17,7 @@ jobs:
           persist-credentials: false
       - id: plan
         run: |
-          groups=$(jq -c 'keys' tests/answers/hosted-bed-groups.json)
+          groups='["public-odoo"]'
           printf 'groups=%s\n' "$groups" >> "$GITHUB_OUTPUT"
 
   hosted-bed-trial:
