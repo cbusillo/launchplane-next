@@ -805,7 +805,10 @@ class BedLanes(Lanes):
             if accepted is None:
                 raise Stopped("Production needs a recorded Client decision bound to its verified backup.")
             return self.moved_backup_only(target, accepted, witness) or self.accepted_move(target, accepted, witness)
-        return super().move(target, generation, attempt, witness)
+        original = self.store.settings_before_testing_move(generation) if target.lane == "testing" else None
+        return self.move_with_backup(
+            target, generation, attempt, witness, original=original, testing_settings_change=original is not None
+        )
 
     def move_preview(self, target: LaneBuild, generation: str, attempt: int, witness: Witness) -> MoveResult:
         try:

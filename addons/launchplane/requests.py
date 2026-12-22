@@ -186,6 +186,7 @@ class MoveRequest(models.Model):
     override_reason = fields.Char(compute="_compute_diagnostics")
     saved_override_reason = fields.Char(groups=".")
     applied_settings = fields.Json(readonly=True)
+    testing_settings_move = fields.Boolean(readonly=True, copy=False)
     displaced_data_set = fields.Char(readonly=True)
     accepted_backup_id = fields.Many2one("launchplane.backup", readonly=True, ondelete="restrict")
     release_changes = fields.Text(compute="_compute_diagnostics")
@@ -434,15 +435,18 @@ class MoveRequest(models.Model):
         return {"type": "ir.actions.act_url", "url": f"/my/tickets?search_in=request&search={self.id}", "target": "self"}
 
 
+def applied_settings_request(request: MoveRequest) -> MoveRequest:
+    if request.work == Work.REFRESH:
+        return request
+    source = fields.Domain("work", "=", Work.REFRESH)
+    if request.lane == "testing":
+        source |= fields.Domain("testing_settings_move", "=", True)
+    lane = fields.Domain([("lane_id", "=", request["lane_id"].id), ("release_verdict", "=", Verdict.COMMITTED)])
+    return request.search(lane & source, order="ended_at desc, id desc", limit=1)
+
+
 def applied_to_lane(request: MoveRequest) -> dict[str, object]:
-    applied = request
-    if request.work != Work.REFRESH:
-        applied = request.search(
-            [("lane_id", "=", request["lane_id"].id), ("work", "=", Work.REFRESH), ("release_verdict", "=", Verdict.COMMITTED)],
-            order="id desc",
-            limit=1,
-        )
-    settings: dict[str, object] = applied["applied_settings"] or {}
+    settings: dict[str, object] = applied_settings_request(request)["applied_settings"] or {}
     return settings
 
 

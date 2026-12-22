@@ -394,8 +394,8 @@ class Moves(http.Controller):
 
     @bearer_post("/lanes/<product>/<lane>/settings")
     def settings(self, product: str, lane: str, **changes: JsonValue) -> http.Response:
-        if not can_operate(current.env) or not current.env.is_admin():
-            return error_response("Only an administrator can change lane settings.", HTTPStatus.FORBIDDEN)
+        if not can_operate(current.env) or (not current.env.is_admin() and (lane != "testing" or SIZE_SETTING in changes)):
+            return error_response("Only an administrator can change these lane settings.", HTTPStatus.FORBIDDEN)
         if not SLUG.fullmatch(product) or not SLUG.fullmatch(lane) or is_control(product, lane):
             return error_response("Name a product lane.", HTTPStatus.UNPROCESSABLE_CONTENT)
         if lane == "production" and changes.keys() != {SIZE_SETTING}:

@@ -90,6 +90,7 @@ from .requests import (
     LaneRegistration,
     MoveRequest,
     RequestKey,
+    applied_settings_request,
     applied_to_lane,
     as_request,
     is_routine_lane,
@@ -1026,7 +1027,37 @@ class RequestStore:
         if request.work == Work.REFRESH:
             settings: dict[str, object] = request["lane_id"]["settings"] or {}
             return settings
+        if request.testing_settings_move:
+            return request["applied_settings"] or {}
         return applied_to_lane(request)
+
+    def settings_before_testing_move(self, generation: str) -> Product | None:
+        with self.transaction() as env:
+            row = records(env, MoveRequest).search([("generation", "=", generation)], limit=1)
+            if not row.testing_settings_move:
+                return None
+            model = records(env, MoveRequest)
+            applied = applied_settings_request(row)
+            previous: dict[str, object] = applied["applied_settings"] or {}
+            product = self.description(row["product_id"])
+            selected = product.with_testing_settings(self.move_settings(row))
+            try:
+                original = product.with_testing_settings(previous).with_lane_size(previous)
+            except ProductError, ValueError:
+                return product.with_lane_size(previous)
+            if original.testing_settings != selected.testing_settings:
+                return original
+            if applied and model.search_count(
+                [
+                    ("lane_id", "=", row["lane_id"].id),
+                    ("testing_settings_move", "=", True),
+                    ("stands", "in", [Stands.FAILED, Stands.CANCELLED]),
+                    ("ended_at", ">=", applied.ended_at),
+                ],
+                limit=1,
+            ):
+                return original
+            return None
 
     def release_backup_wait(self, generation: str) -> tuple[BackupRefusal | None, bool]:
         with self.transaction() as env:
@@ -1261,9 +1292,12 @@ class RequestStore:
                     raise Refused("The lane changed while checking the source event. Waiting to read it again.")
                 check_event(env, product, asked, publication, lane, active)
             verified = asked.model_copy(update={"build": build})
+            testing_settings_move = self.selects_testing_settings(asked, description, event=event is not None)
+            picked = self.testing_move_selection(product, description) if testing_settings_move else None
             matching = active.filtered(
                 lambda r: (
                     r["product_id"] == product
+                    and (picked is None or (r.testing_settings_move and (r["applied_settings"] or {}) == picked))
                     and r.stands in ("working", "waiting")
                     and not r.cancel_asked_at
                     and (
@@ -1281,7 +1315,17 @@ class RequestStore:
             if not matching:
                 check_preview(env, product, asked, description, event=event is not None)
                 waiting = replace_waiting(active, asked.work, agent=agent)
-                matching = self.new_request(env, asked, product, description, by, build, event=event is not None, agent_move=routine)
+                matching = self.new_request(
+                    env,
+                    asked,
+                    product,
+                    description,
+                    by,
+                    build,
+                    event=event is not None,
+                    agent_move=routine,
+                    testing_selection=picked,
+                )
                 waiting.filtered(lambda r: r["product_id"] == product).replaced_by_id = matching
             if event is None:
                 records(env, RequestKey).create({"digest": digest, "request_id": matching.id})
@@ -1305,6 +1349,19 @@ class RequestStore:
         attempt = cls.last_turn_attempt(product, lane)
         return next(iter(attempt.ids), 0), str(attempt.ended or "")
 
+    @staticmethod
+    def selects_testing_settings(asked: Asked, description: Product, *, event: bool) -> bool:
+        return (
+            asked.lane == "testing" and asked.work == Work.MOVE and bool(description.odoo) and not (event or asked.release_changes)
+        )
+
+    @staticmethod
+    def testing_move_selection(product: ProductRecord, description: Product) -> dict[str, object]:
+        lane = product.env["launchplane.lane.registration"].search(
+            [("product_id", "=", product.id), ("name", "=", "testing")], limit=1
+        )
+        return (lane["settings"] or {}) if lane else description.lane_settings()
+
     def new_request(
         self,
         env: api.Environment,
@@ -1316,6 +1373,7 @@ class RequestStore:
         *,
         event: bool,
         agent_move: bool,
+        testing_selection: dict[str, object] | None = None,
     ) -> MoveRequest:
         lanes = env["launchplane.lane.registration"]
         registration = lanes.search([("product_id", "=", product.id), ("name", "=", asked.lane)], limit=1)
@@ -1349,7 +1407,12 @@ class RequestStore:
                 "product_id": product.id,
                 "release_client_id": product["client_id"].id if asked.release_changes else False,
                 "release_production_use": product.production_use if asked.release_changes else False,
-                "applied_settings": sizing if asked.lane != "production" and asked.work == Work.MOVE else {},
+                "testing_settings_move": testing_selection is not None,
+                "applied_settings": testing_selection
+                if testing_selection is not None
+                else sizing
+                if asked.lane != "production" and asked.work == Work.MOVE
+                else {},
             }
         )
 

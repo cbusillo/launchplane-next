@@ -346,6 +346,7 @@ class Move:
     first_production: bool = False
     first_live_release: bool = False
     original: Product | None = None
+    testing_settings_change: bool = False
     rollback_verified: bool = False
     original_instance: RunningInstance | None = None
 
@@ -684,7 +685,9 @@ def resolve_first_start(
     return None
 
 
-def switch_or_check(move: Move, candidate: RunningInstance, *, legacy: bool = False) -> Action | Stop:
+def switch_or_check(
+    move: Move, candidate: RunningInstance, *, legacy: bool = False, merged_from: str | None = None
+) -> Action | Stop:
     settings, odoo = move.product.testing_settings, move.product.odoo
     if move.target.lane == "testing" and odoo is not None:
         proofs = set(odoo.service_proofs(settings))
@@ -693,7 +696,7 @@ def switch_or_check(move: Move, candidate: RunningInstance, *, legacy: bool = Fa
             for event in completed_updates(move.done)
             if event.target == move.target
             and event.generation == move.generation
-            and event.use.data_set == candidate.data_set
+            and event.use.data_set in (candidate.data_set, merged_from)
             and event.testing_endpoints
         }
         if proofs - completed:

@@ -671,6 +671,7 @@ class Lanes:
         release_reopening: Callable[[BackupRefusal], None] = lambda _refusal: None,
         resume_backup: Callable[[], None] | None = None,
         original: Product | None = None,
+        testing_settings_change: bool = False,
         original_instance: RunningInstance | None = None,
         writes: ReleaseWriteCheck | None = None,
         forward: Callable[[], str | None] | None = None,
@@ -697,7 +698,7 @@ class Lanes:
             product,
             witness,
             build=None if first_live_release else target.build,
-            protected=backup is not None,
+            protected=backup is not None or testing_settings_change,
         )
         of = (
             target.model_copy(update={"run": product.run, "settings_revision": product.settings_revision}),
@@ -725,6 +726,7 @@ class Lanes:
                 first_production=first_production,
                 first_live_release=first_live_release,
                 original=original,
+                testing_settings_change=testing_settings_change,
                 original_instance=original_instance,
                 rollback_verified=rollback_verified,
             )
