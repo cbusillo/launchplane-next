@@ -27,7 +27,7 @@ from ..store import PreviewPaused, RequestStore
 @tagged("post_install", "-at_install")  # pyright: ignore[reportUntypedClassDecorator]
 class TestSourceEvents(HttpCase):
     def test_a_second_source_event_can_be_processed_while_housekeeping_is_blocked(self) -> None:
-        from .. import executor, home, hosts, preview_idle, snapshot_retention
+        from .. import executor, home, hosts, preview_idle, production_secrets, snapshot_retention
         from ..cli import lane_worker
 
         stopped, first_seen, next_seen = Event(), Event(), Event()
@@ -65,6 +65,7 @@ class TestSourceEvents(HttpCase):
             patch.object(executor, "running_executor", side_effect=nullcontext),
             patch.object(hosts, "discover_hosts", return_value=[]),
             patch.object(home, "run_public_checks") as public_checks,
+            patch.object(production_secrets, "serve_private_settings") as private_settings,
             patch.object(event_intake, "WAKE_INTERVAL", 0),
             patch.object(event_intake, "pending_wakes", side_effect=pending_wakes),
             patch.object(event_intake, "reconcile", side_effect=reconcile),
@@ -84,6 +85,7 @@ class TestSourceEvents(HttpCase):
         self.assertTrue(housekeeping_started.is_set(), "The lane worker did not start housekeeping.")
         self.assertTrue(next_seen.is_set(), "Housekeeping blocked the next source event.")
         public_checks.assert_called_once()
+        private_settings.assert_called_once()
 
     def test_private_worker_does_not_start_public_checks_or_serve_production_settings(self) -> None:
         from .. import executor, home, production_secrets

@@ -850,9 +850,9 @@ def test_data_release_requires_the_exact_snapshot_even_without_a_schema_update(
     assert (proxy.loaded_to(initial.web_address) == old) == bool(reason)
 
 
-@pytest.mark.parametrize("destination_ok", [True, False])
+@pytest.mark.parametrize("destination", ["accepted", "refused", "unread_after_restart"])
 def test_same_build_settings_require_the_private_check_and_restore_the_old_bundle_on_refusal(
-    destination_ok: bool, monkeypatch: pytest.MonkeyPatch
+    destination: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     assert TK_UPDATING.odoo is not None
     odoo = TK_UPDATING.odoo.model_copy(update={"production_secrets": ("account",), "website_path": "/shop"})
@@ -873,7 +873,9 @@ def test_same_build_settings_require_the_private_check_and_restore_the_old_bundl
     def check(action: Update, _by: Witness) -> CommandResult:
         ran.append(action)
         assert proxy.loaded_to(address) == BACK_SOON
-        return CommandResult(0 if destination_ok else 1, "invented private output")
+        if destination == "unread_after_restart":
+            raise LaunchplaneKilled("Worker stopped during the destination check.")
+        return CommandResult(0 if destination == "accepted" else 1, "invented private output")
 
     def start(
         candidate: LaneBuild, container: str, use: DataSetUse | None, generation: str | None = None, by: Witness = NOBODY
@@ -898,22 +900,33 @@ def test_same_build_settings_require_the_private_check_and_restore_the_old_bundl
 
     lanes.read_product = description
     request = target.model_copy(update={"settings_revision": selected.settings_revision})
-    result = lanes.move_with_backup(
-        request,
-        GENERATION,
-        1,
-        first(),
-        backup=(11, lambda action: assert_backup_settings(action, original, selected)),
-        check_host_backup=lambda: None,
-        original=original,
-        original_instance=active,
-        destination_checks={"account": DestinationCheck(model="fixture.account", method="action_verify_account")},
-        settings_only=True,
-        writes=ReleaseWriteCheck(lambda _: None, lambda _: None),
-    )
+
+    def apply(attempt: int = 1, *, refusal: str | None = None) -> steps.MoveResult:
+        return lanes.move_with_backup(
+            request,
+            GENERATION,
+            attempt,
+            first(attempt),
+            backup=(11, lambda action: assert_backup_settings(action, original, selected)),
+            check_host_backup=lambda: None,
+            original=original,
+            original_instance=active,
+            destination_checks={"account": DestinationCheck(model="fixture.account", method="action_verify_account")},
+            destination_refusal=refusal,
+            settings_only=True,
+            writes=ReleaseWriteCheck(lambda _: None, lambda _: None),
+        )
+
+    if destination == "unread_after_restart":
+        with pytest.raises(LaunchplaneKilled):
+            apply()
+        assert proxy.loaded_to(address) == BACK_SOON
+        result = apply(2, refusal="The selected bundle could not be read.")
+    else:
+        result = apply()
     assert [(step.private_destination, step.target.run.odoo_bundle) for step in ran] == [("account", "next")]
     assert all(each.build == target.build for each in candidate_starts)
-    if destination_ok:
+    if destination == "accepted":
         assert result.outcome == Outcome.SWITCHED
         assert [each.run.odoo_bundle for each in candidate_starts] == ["next", "next"]
         assert sealed

@@ -690,6 +690,7 @@ class Lanes:
         public_address: str | None = None,
         check_website: bool = True,
         destination_checks: dict[str, DestinationCheck] | None = None,
+        destination_refusal: str | None = None,
         settings_only: bool = False,
     ) -> MoveResult:
         product = self.operation_product(target.product, generation)
@@ -748,6 +749,7 @@ class Lanes:
                 public_address=public_address,
                 check_website=check_website,
                 destination_checks=destination_checks or {},
+                destination_refusal=destination_refusal,
                 settings_only=settings_only,
             )
             step = self.protect_first_start(updating.decide(protected, cancel, self.host.inspect_data), witness)

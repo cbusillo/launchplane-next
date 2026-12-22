@@ -2021,6 +2021,23 @@ class TestReleaseReviews(HttpCase):
             with cast(TestCase, self).assertRaisesRegex(OutsideWriterWaiting, "beside production"):
                 lanes.release_lanes(self.proof.product, description, source, Mock(), first=True)
 
+    def test_a_serving_build_without_secret_fields_keeps_the_lane_bundle_for_the_next_release(self) -> None:
+        lane = self.env["launchplane.lane.registration"].create(
+            {"product_id": self.product.id, "name": "production", "settings": {"odoo_bundle": "retained"}}
+        )
+        serving = records(self.env, MoveRequest).search([("generation", "=", self.reading.original)], limit=1)
+        serving["accepted_description"] = ODOO_DESCRIPTION
+        description = ProductDescription.model_validate(
+            ODOO_DESCRIPTION | {"odoo": ODOO_DESCRIPTION["odoo"] | {"production_secrets": ["account"]}}
+        )
+        kept = self.store.accepted_values(self.env, self.proof, description, serving=serving)
+        self.assertEqual(ProductDescription.model_validate(kept["accepted_description"]).odoo_bundle, "retained")
+
+        serving["accepted_description"] = description.model_copy(update={"odoo_bundle": "serving"}).model_dump(mode="json")
+        kept = self.store.accepted_values(self.env, self.proof, description, serving=serving)
+        self.assertEqual(ProductDescription.model_validate(kept["accepted_description"]).odoo_bundle, "serving")
+        self.assertEqual(lane["settings"]["odoo_bundle"], "retained")
+
     def test_production_settings_request_keeps_the_serving_build_and_requires_the_director(self) -> None:
         description = ProductDescription(single_instance=True, health_path="/health")
         self.product["description"] = description.model_dump(mode="json")

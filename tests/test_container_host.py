@@ -86,6 +86,18 @@ def test_a_testing_credential_is_scoped_to_its_lane_and_registered_for_redaction
         host.read_testing_secrets(TARGET, {"SETTING": "other"})
 
 
+def test_a_hosts_restart_does_not_expose_logs_from_a_private_odoo_container(monkeypatch: pytest.MonkeyPatch) -> None:
+    host = ContainerHost(RecordingDocker().as_client(), "test")
+    mounted = Mock(labels={container_host.ODOO_PRIVATE_VOLUME: "owned-private-volume"})
+    plain = Mock(labels={})
+    plain.logs.return_value = b"normal diagnostic"
+    monkeypatch.setattr(host, "find_container", {"mounted": mounted, "plain": plain}.get)
+
+    assert host.read_log_tail("mounted") == ""
+    assert host.read_log_tail("plain") == "normal diagnostic"
+    mounted.logs.assert_not_called()
+
+
 @pytest.mark.parametrize("private", [False, True])
 def test_new_testing_routes_are_loaded_before_the_network_is_returned(private: bool, monkeypatch: pytest.MonkeyPatch) -> None:
     docker = RecordingDocker()

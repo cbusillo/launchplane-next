@@ -355,6 +355,7 @@ class Move:
     public_address: str | None = None
     check_website: bool = True
     destination_checks: dict[str, DestinationCheck] = field(default_factory=dict[str, DestinationCheck])
+    destination_refusal: str | None = None
     settings_only: bool = False
 
     @property

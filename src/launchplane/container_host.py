@@ -366,6 +366,12 @@ def odoo_bundle_root() -> Path:
     return Path(os.getenv("LAUNCHPLANE_ODOO_SETTINGS_DIR", "/run/launchplane/odoo-private-settings")).resolve()
 
 
+def visible_log_tail(container: Container, *, lines: int = LOG_TAIL_LINES) -> str:
+    if container.labels.get(ODOO_PRIVATE_VOLUME):
+        return ""
+    return container.logs(tail=lines).decode(errors="replace")
+
+
 class ContainerHost:
     def __init__(
         self,
@@ -1127,7 +1133,7 @@ class ContainerHost:
                 prepare = self.install_secret_scanner if update.secret_scan else None
                 ran = self.run_part(once, use, lambda on: self.logins.make(container, on, by), by, prepare=prepare, target=target)
                 exit_code = ran.wait(timeout=RUN_ONCE_DEADLINE_SECONDS)["StatusCode"]
-                output = "" if update.private_destination else ran.logs(tail=LOG_TAIL_LINES).decode(errors="replace").strip()
+                output = "" if update.private_destination else visible_log_tail(ran).strip()
             finally:
                 self.retire_instance(container, by)
         return CommandResult(exit_code=exit_code, output=output)
@@ -1815,9 +1821,7 @@ class ContainerHost:
     def read_log_tail(self, container: str, *, lines: int = LOG_TAIL_LINES) -> str:
         with attempting(f"Reading the log of {container}", self.address):
             found = self.find_container(container)
-            if found is None:
-                return ""
-            return found.logs(tail=lines).decode(errors="replace")
+            return visible_log_tail(found, lines=lines) if found is not None else ""
 
     def ensure_helper(self, helper: HelperContainer) -> None:
         with attempting(f"Starting Launchplane's own container {helper.container}", self.address):

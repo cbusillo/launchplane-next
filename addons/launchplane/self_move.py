@@ -471,13 +471,8 @@ class BedLanes(Lanes):
             )
             candidate = target.model_copy(update={"published": True, "settings_revision": description.settings_revision})
             odoo_settings = bool(accepted.settings_change and description.odoo)
-            destination_checks = self.odoo_destination_checks(
-                source,
-                candidate,
-                description,
-                original,
-                required=description.odoo_bundle is not None and verdict != Verdict.COMMITTED and not witness.cancel_asked(),
-                declared=self.store.product(target.product).odoo if odoo_settings else None,
+            destination_checks, destination_refusal = self.private_destination_proof(
+                source, candidate, description, original, lane.route, verdict, witness, settings_only=odoo_settings
             )
 
             wait, reopened = self.store.release_backup_wait(witness.generation)
@@ -544,6 +539,7 @@ class BedLanes(Lanes):
                     writes=writes,
                     forward=partial(self.store.release_permission, witness.generation),
                     destination_checks=destination_checks,
+                    destination_refusal=destination_refusal,
                     settings_only=odoo_settings,
                 )
             except HostBackupWaiting as error:
@@ -556,6 +552,28 @@ class BedLanes(Lanes):
             back_up_moved_state(source, moved, result, witness)
             return result
 
+    def private_destination_proof(
+        self,
+        host: ContainerHost,
+        target: LaneBuild,
+        description: Product,
+        original: Product | None,
+        route: LaneRoute,
+        verdict: Verdict,
+        witness: Witness,
+        *,
+        settings_only: bool,
+    ) -> tuple[dict[str, DestinationCheck], str | None]:
+        if description.odoo_bundle is None or verdict is not Verdict.NONE or witness.cancel_asked():
+            return {}, None
+        try:
+            declared = self.store.product(target.product).odoo if settings_only else None
+            return self.odoo_destination_checks(host, target, description, original, declared=declared), None
+        except (Stopped, ContainerHostRefused, ProductError) as error:
+            if not self.owns_maintenance(route, witness):
+                raise
+            return {}, str(error)
+
     @staticmethod
     def odoo_destination_checks(
         host: ContainerHost,
@@ -563,11 +581,8 @@ class BedLanes(Lanes):
         description: Product,
         previous: Product | None,
         *,
-        required: bool,
         declared: Odoo | None = None,
     ) -> dict[str, DestinationCheck]:
-        if not required:
-            return {}
         if description.odoo is None:
             raise Stopped("The private production bundle requires an Odoo description.")
         old = host.odoo_private_values(target.model_copy(update={"run": previous.run})) if previous is not None else {}

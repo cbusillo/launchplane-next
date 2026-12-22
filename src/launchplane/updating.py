@@ -33,7 +33,7 @@ def given_up(move: Move) -> str | None:
         for each in move.done
         if isinstance(each, GiveUp | steps.CopyRefused | steps.UpdateRefused)
     )
-    return next(whys, None)
+    return move.destination_refusal or next(whys, None)
 
 
 # The copy has a network and a server only from here, where something is to run on it. The update runs once and to its
@@ -233,7 +233,7 @@ def merge_step(move: Move, of: Copying, copy: DataSet, cancel: steps.Cancel | No
     refused = any(
         isinstance(event, steps.CheckRefused | steps.StartRefused) and event.container in own_parts(move) for event in move.done
     )
-    if refused or (applying_testing_settings(move) and given_up(move)):
+    if refused or move.destination_refusal or (applying_testing_settings(move) and given_up(move)):
         return back_step(move, of)
     return on_plain_data(move, of, copy, source)
 

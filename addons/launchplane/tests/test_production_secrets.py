@@ -54,9 +54,9 @@ class TestProductionSecrets(TransactionCase):
         old = {"account": b"start", "legacy": b"same", "read-key": b"old"}
         new = {"account": b"next", "legacy": b"same", "read-key": b"changed"}
         host.odoo_private_values.side_effect = [old, new, old, new | {"legacy": b"other"}]
-        self.assertEqual(BedLanes.odoo_destination_checks(host, target, product, previous, required=True), {"account": declared})
+        self.assertEqual(BedLanes.odoo_destination_checks(host, target, product, previous), {"account": declared})
         with cast(TestCase, self).assertRaises(Stopped):
-            BedLanes.odoo_destination_checks(host, target, product, previous, required=True)
+            BedLanes.odoo_destination_checks(host, target, product, previous)
 
     def test_the_current_destination_declaration_covers_files_already_mounted_by_the_serving_build(self) -> None:
         product = self.production_product()
@@ -68,7 +68,7 @@ class TestProductionSecrets(TransactionCase):
         host = Mock(spec=ContainerHost)
         host.odoo_private_values.side_effect = [{"account": b"prior"}, {"account": b"next"}]
         self.assertEqual(
-            BedLanes.odoo_destination_checks(host, target, selected, previous, required=True, declared=odoo),
+            BedLanes.odoo_destination_checks(host, target, selected, previous, declared=odoo),
             {"account": odoo.production_destinations["account"]},
         )
 
@@ -91,9 +91,9 @@ class TestProductionSecrets(TransactionCase):
             store_bundle(root, old, frozenset(previous_odoo.production_secrets))
             store_bundle(root, new, frozenset(odoo.production_secrets))
             host = ContainerHost(Mock(), "fixture")
-            self.assertEqual(BedLanes.odoo_destination_checks(host, target, staged, previous, required=True), {})
+            self.assertEqual(BedLanes.odoo_destination_checks(host, target, staged, previous), {})
             self.assertEqual(
-                BedLanes.odoo_destination_checks(host, target, product, staged, required=True),
+                BedLanes.odoo_destination_checks(host, target, product, staged),
                 {"account": odoo.production_destinations["account"]},
             )
 

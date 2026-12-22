@@ -616,9 +616,7 @@ class RequestStore:
             if not row or row.replica_problem or not self.matches_testing(row, proof):
                 raise Refused("The tested backup could not be confirmed for this acceptance.")
             backup_id, testing_data_set = row.id, proof.data_set
-        settings = self.production_lane_settings(env, proof.registration)
-        if description.odoo and serving and serving["accepted_description"]:
-            settings["odoo_bundle"] = product_description(serving["accepted_description"]).odoo_bundle
+        settings = self.production_lane_settings(env, proof.registration, serving=serving)
         description = self.with_production_private_settings(description.with_lane_size(settings), settings)
         return {
             "accepted_backup_id": backup_id,
@@ -629,9 +627,16 @@ class RequestStore:
         }
 
     @staticmethod
-    def production_lane_settings(env: api.Environment, registration: int) -> dict[str, object]:
+    def production_lane_settings(
+        env: api.Environment, registration: int, *, serving: MoveRequest | None = None
+    ) -> dict[str, object]:
         lane = records(env, LaneRegistration).search([("product_id", "=", registration), ("name", "=", "production")], limit=1)
-        return dict(lane["settings"] or {})
+        settings: dict[str, object] = dict(lane["settings"] or {})
+        if serving and serving["accepted_description"]:
+            released = product_description(serving["accepted_description"])
+            if released.odoo and released.odoo.production_secrets:
+                settings["odoo_bundle"] = released.odoo_bundle
+        return settings
 
     @staticmethod
     def with_production_private_settings(description: Product, settings: dict[str, object]) -> Product:
