@@ -93,6 +93,7 @@ from .requests import (
     applied_settings_request,
     applied_to_lane,
     as_request,
+    is_disposable_copy_operation,
     is_routine_lane,
     readable_links,
     records,
@@ -261,10 +262,23 @@ def check_retirement(product: ProductRecord, current: MoveRequest | None = None)
         raise Refused("Confirm the attached production lane is free of holds.")
 
 
-def replace_waiting(active: MoveRequest, work: Work, *, agent: bool) -> MoveRequest:
+def replace_waiting(active: MoveRequest, work: Work, *, agent: bool, actor: int | None = None) -> MoveRequest:
+    if (
+        agent
+        and work == Work.REFRESH
+        and active.filtered(lambda row: row.work == Work.REFRESH and row.stands == Stands.WORKING and row["asked_by_id"].id != actor)
+    ):
+        raise Refused("Another operator has a testing refresh in progress. Nothing was changed.")
     waiting = active.filtered(lambda row: row.stands == "waiting" and (row.work == Work.REFRESH) == (work == Work.REFRESH))
     if agent and waiting.filtered(protects_release):
         raise Refused("Release work is waiting. The release requester acts next. Nothing was changed.")
+    if agent and waiting.filtered(
+        lambda row: (
+            row["asked_by_id"].id != actor
+            and (is_disposable_copy_operation(work, str(row.lane)) or is_disposable_copy_operation(str(row.work), str(row.lane)))
+        )
+    ):
+        raise Refused("Another operator has a request waiting on this lane. Nothing was changed.")
     waiting.record_end(Stands.REPLACED)
     waiting.flush_recordset(["stands"])
     return waiting
@@ -276,7 +290,8 @@ def next_on_lane(lane: MoveRequest) -> MoveRequest:
         return working
     move = next((row for row in lane if row.work != Work.REFRESH), lane[0])
     if move.agent_move:
-        return next((row for row in lane if row.work == Work.REFRESH), move)
+        releasing = protects_release(move)
+        return next((row for row in lane if row.work == Work.REFRESH and (not releasing or not row.agent_move)), move)
     return move
 
 
@@ -1266,11 +1281,13 @@ class RequestStore:
         if lane.hold_since:
             resume = "request the release again" if re_request_release else "request a testing refresh"
             return {"waiting": f"Staff testing. Clear the hold and {resume}.", "next_actor": "Tester"}
+        # A release must own its refresh so that a Seat cannot cancel its proof.
         pending = records(env, MoveRequest).search(
             [
                 ("product_id", "=", registration),
                 ("lane", "=", "testing"),
                 ("work", "=", Work.REFRESH),
+                ("agent_move", "=", False),
                 ("stands", "in", ["waiting", "working"]),
             ],
             limit=1,
@@ -1282,7 +1299,9 @@ class RequestStore:
                 "next_actor": str(pending.next_actor or "Lane worker"),
             }
         self.gate.refuse(*said(asked))
-        request = self.keep(asked, SUPERUSER_ID, key_digest(uuid4().hex), asked.build, None, registration, transaction=env)
+        request = self.keep(
+            asked, SUPERUSER_ID, key_digest(uuid4().hex), asked.build, None, registration, transaction=env, invitation=True
+        )
         return {
             "refresh": request.id,
             "waiting": f"Testing needs a verified backup restore before its invitation. Refresh request {request.id}.",
@@ -1302,6 +1321,7 @@ class RequestStore:
         release_client: int | None = None,
         agent: bool = False,
         event: EventAdmission | None = None,
+        invitation: bool = False,
     ) -> Request:
         observation = self.observe_event(asked, verified_product_id, event) if event is not None else None
         with nullcontext(transaction) if transaction is not None else self.transaction() as env:
@@ -1311,7 +1331,8 @@ class RequestStore:
             if event is None and (previous := self.replay(env, digest, asked, product, by)):
                 return previous
             event_testing = event is not None and asked.lane == "testing"
-            routine = event_testing or (agent and (asked.run is not None or bool(asked.release_changes)))
+            copy_work = agent and is_disposable_copy_operation(asked.work, asked.lane)
+            routine = copy_work or event_testing or (agent and (asked.run is not None or bool(asked.release_changes)))
             protects_testing = event_testing or (agent and self.shares_testing(asked.lane))
             lock_admission(env, product, asked, protect_testing=protects_testing or bool(asked.release_changes))
             if observation is not None:
@@ -1338,6 +1359,8 @@ class RequestStore:
             matching = active.filtered(
                 lambda r: (
                     r["product_id"] == product
+                    and (not invitation or not r.agent_move)
+                    and (not copy_work or r["asked_by_id"].id == by)
                     and (picked is None or (r.testing_settings_move and (r["applied_settings"] or {}) == picked))
                     and r.stands in ("working", "waiting")
                     and not r.cancel_asked_at
@@ -1355,7 +1378,7 @@ class RequestStore:
             )[:1]
             if not matching:
                 check_preview(env, product, asked, description, event=event is not None)
-                waiting = replace_waiting(active, asked.work, agent=agent)
+                waiting = replace_waiting(active, asked.work, agent=agent, actor=by)
                 matching = self.new_request(
                     env,
                     asked,
