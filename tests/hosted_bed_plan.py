@@ -9,7 +9,7 @@ from tests.nightly_results import group_plan_file
 GROUPS = Path(__file__).parent / "answers" / "hosted-bed-groups.json"
 
 
-def hosted_cases(collection_path: Path, group: str) -> list[str]:
+def hosted_plan(collection_path: Path, group: str) -> tuple[list[str], list[str]]:
     collection: dict[str, list[str]] = json.loads(collection_path.read_text(), object_pairs_hook=unique_fields)
     discovered: dict[str, list[str]] = json.loads(group_plan_file(collection_path).read_text(), object_pairs_hook=unique_fields)
     groups: dict[str, list[str]] = json.loads(GROUPS.read_text(), object_pairs_hook=unique_fields)
@@ -23,16 +23,18 @@ def hosted_cases(collection_path: Path, group: str) -> list[str]:
     for name, cases in groups.items():
         if not cases or (assigned_isolated.intersection(cases) and frozenset(cases) not in dedicated):
             raise ValueError(f"Hosted shard {name} must keep an isolated scenario on its own pair.")
-    if group == "public-odoo":
-        cases = [case for case in collection if case.startswith("tests/test_bed_odoo.py::")]
-        if not cases or assigned_isolated.intersection(cases):
-            raise ValueError("The public Odoo experiment needs a nonempty group without isolated cases.")
-        if counts.keys() & set(cases):
-            raise ValueError("The separate public Odoo experiment repeats a case in the hosted shards.")
-        return cases
-    return groups[group]
+    public_odoo = [case for case in collection if case.startswith("tests/test_bed_odoo.py::")]
+    if counts.keys() & set(public_odoo):
+        raise ValueError("The separate public Odoo experiment repeats a case in the hosted shards.")
+    if group == "public-odoo" and (not public_odoo or assigned_isolated.intersection(public_odoo)):
+        raise ValueError("The public Odoo experiment needs a nonempty group without isolated cases.")
+    omitted = sorted(collection.keys() - counts.keys() - set(public_odoo))
+    return (public_odoo if group == "public-odoo" else groups[group]), omitted
 
 
 if __name__ == "__main__":
     collection, group, output = sys.argv[1:]
-    Path(output).write_text("\n".join(hosted_cases(Path(collection), group)) + "\n")
+    selected, omitted = hosted_plan(Path(collection), group)
+    path = Path(output)
+    path.write_text("\n".join(selected) + "\n")
+    path.with_name("unassigned.txt").write_text("".join(f"{case}\n" for case in omitted))

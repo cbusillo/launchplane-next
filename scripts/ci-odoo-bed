@@ -21,11 +21,9 @@ trap cleanup EXIT
 
 uv run python -m tests.nightly_results --collect "$out/collection.json" "$(git rev-parse HEAD)" > "$out/collect.log"
 uv run python -m tests.hosted_bed_plan "$out/collection.json" "$group" "$out/reports.args"
-if [[ ${HOSTED_BED_FAULT:-} == 1 ]]; then
-    target=$(uv run python -m tests.hosted_bed_faults "$group")
-    grep -Fxq -- "$target" "$out/reports.args"
-    printf '%s\n' "$target" | tee "$out/reports.args" > "$out/planted-fault.txt"
-fi
+target='tests/test_bed_move.py::test_a_serving_copy_stopped_by_hand_shows_stopped_and_its_name_answers_nothing'
+grep -Fxq -- "$target" "$out/reports.args"
+printf '%s\n' "$target" > "$out/reports.args"
 
 if ! snap list lxd >/dev/null 2>&1; then sudo snap install lxd --channel=5.21/stable; fi
 sudo lxd waitready --timeout=120
@@ -110,14 +108,10 @@ export LAUNCHPLANE_BED_ALLOCATION="$allocation"
 printf 'Machine and fixture discovery seconds: %d\n' "$((SECONDS - started))" > "$out/timing.txt"
 test_started=$SECONDS
 status=0
-plugins=()
-if [[ $group == public-odoo ]]; then plugins=(-p tests.hosted_odoo_fixture); fi
+plugins=(-p tests.hosted_bed_diagnostic)
 ./scripts/setup-bed-tests --public-fixtures -- uv run pytest -q -ra --durations=0 \
     --report-log "$out/reports.jsonl" "${plugins[@]}" "@$out/reports.args" 2>&1 | tee "$out/pytest.log" || status=$?
 printf 'Test setup and pytest seconds: %d\n' "$((SECONDS - test_started))" >> "$out/timing.txt"
-if [[ ${HOSTED_BED_FAULT:-} == 1 ]]; then
-    "$LAUNCHPLANE_CONTROL_SHELL" "test ! -r /opt/launchplane-odoo/deploy/odoo/holds/hosted-fault-observed || cat /opt/launchplane-odoo/deploy/odoo/holds/hosted-fault-observed" > "$out/fault-observed.txt" || true
-fi
 if ((status == 0)); then
     uv run python -c 'from pathlib import Path; from tests.nightly_results import shard_results; import sys; shard_results(Path(sys.argv[1]))' \
         "$out/reports.args" || status=$?

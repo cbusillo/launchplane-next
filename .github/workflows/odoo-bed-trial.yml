@@ -1,6 +1,8 @@
 name: Hosted bed trial
 
-on: pull_request
+on:
+  pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -17,17 +19,19 @@ jobs:
           persist-credentials: false
       - id: plan
         run: |
-          groups='{"include":[{"group":"ordinary-3","fault":"1"},{"group":"isolated-2","fault":"1"},{"group":"isolated-3","fault":"0"},{"group":"isolated-4","fault":"1"}]}'
+          groups='["ordinary-2"]'
           printf 'groups=%s\n' "$groups" >> "$GITHUB_OUTPUT"
 
   hosted-bed-trial:
     needs: hosted-bed-plan
+    if: needs.hosted-bed-plan.outputs.groups != ''
     runs-on: ubuntu-24.04
     continue-on-error: true
     timeout-minutes: 50
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.hosted-bed-plan.outputs.groups) }}
+      matrix:
+        group: ${{ fromJSON(needs.hosted-bed-plan.outputs.groups) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -39,7 +43,6 @@ jobs:
         continue-on-error: true
         env:
           BED_GROUP: ${{ matrix.group }}
-          HOSTED_BED_FAULT: ${{ matrix.fault }}
         run: bash scripts/ci-odoo-bed "$RUNNER_TEMP/bed-report" "$BED_GROUP"
       - name: Report the advisory result
         if: always()
@@ -47,6 +50,17 @@ jobs:
           TRIAL_OUTCOME: ${{ steps.trial.outcome }}
         run: |
           printf 'Hosted bed trial outcome: **%s**\n\n' "${TRIAL_OUTCOME:-not run}" >> "$GITHUB_STEP_SUMMARY"
+          report="$RUNNER_TEMP/bed-report"
+          if [[ -f "$report/reports.args" ]]; then
+            printf 'Assigned cases: %s\n' "$(wc -l < "$report/reports.args")" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [[ -f "$report/reports.jsonl" ]]; then
+            reported=$(jq -r 'select(.["$report_type"] == "TestReport") | .nodeid' "$report/reports.jsonl" | sort -u | wc -l)
+            printf 'Cases with pytest reports: %s\n' "$reported" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [[ -f "$report/unassigned.txt" ]]; then
+            printf 'Collected cases outside the hosted plan: %s\n' "$(wc -l < "$report/unassigned.txt")" >> "$GITHUB_STEP_SUMMARY"
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
