@@ -107,7 +107,7 @@ lockf -t 0 "$watch/.nightly.lock" /bin/sh -ec '
 cmp scripts/nightly-bed-suite "$watch/nightly-bed-suite.sh"
 ```
 
-To request a release, run the installed launcher on the Studio, with a commit on main and the production HTTPS origin.
+To request a release, run the installed launcher on the Studio, with a commit on main that includes the qualification cutover and the production HTTPS origin. Use the previous launcher under the same lock to qualify an earlier commit with a full Studio run.
 
 ```sh
 "$watch/nightly-bed-suite.sh" MAIN_COMMIT PRODUCTION_ORIGIN

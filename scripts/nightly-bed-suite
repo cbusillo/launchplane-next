@@ -117,6 +117,7 @@ export LAUNCHPLANE_BED_REGISTRY_ENV="$HOME/.config/launchplane-next-builder/regi
 unset CHECK_TESTS PYTEST_ADDOPTS LAUNCHPLANE_EXECUTOR_PROOF
 
 uv run python -m tests.nightly_results --collect "$run/collection.json" "$sha" || exit $?
+uv run python -m tests.release_evidence "$run/collection.json" "$sha" "$github/gh-with-env-token" > "$run/github-results.json" || exit $?
 (
     lockf "$watch/.unit-db.lock" env LAUNCHPLANE_TEST_DATABASE=postgresql://postgres:test@127.0.0.1:55432/postgres \
         uv run pytest -p no:cacheprovider --ignore=tests/test_bed_dns.py -q > "$run/unit-full.txt" 2>&1
@@ -129,7 +130,7 @@ timing_input="$timings"
 if [[ ! -r $timing_input ]]; then timing_input="$watch/bed-durations.txt"; fi
 bed_status=0
 uv run python -m tests.nightly_beds prox-main "$watch/keys/bed_ed25519" "$run/collection.json" "$out" \
-    --qualify "$sha" "${run:t}" --durations "$timing_input" --github-reader "$github/gh-with-env-token" > "$run/receipt.json" || bed_status=$?
+    --qualify "$sha" "${run:t}" --durations "$timing_input" --github-results "$run/github-results.json" > "$run/receipt.json" || bed_status=$?
 unit_status=0
 inspection_status=0
 wait "$unit_pid" || unit_status=$?

@@ -23,7 +23,7 @@ from tests.bed_booking import BookingLost, book_beds, run_while_booked
 from tests.bed_dns import write_guest_wrapper
 from tests.bed_host import ACTIVE_PAIRS, Guest, Pair
 from tests.nightly_results import group_plan_file, has_case_started, nightly_receipt, shard_results
-from tests.release_evidence import github_results
+from tests.release_evidence import recorded_results
 
 PAIR_READY_SECONDS = 30
 BACKUP_MODULE = "tests/test_bed_backup.py"
@@ -417,7 +417,8 @@ def write_receipt(
 
 def qualify(args: argparse.Namespace, groups: list[Group], collection: dict[str, list[str]]) -> bool:
     revision, run = args.qualify
-    github = github_results(revision, args.collection, args.github_reader) if args.github_reader else {}
+    assignment = {group.name: group.cases for group in groups}
+    github = recorded_results(args.github_results, revision, collection, assignment) if args.github_results else {}
     server = [
         Group(group.name, remaining) for group in groups if (remaining := [node for node in group.cases if node not in github])
     ]
@@ -452,7 +453,7 @@ def main() -> int:
     mode.add_argument("--retire-template", nargs=2, metavar=("BED_NUMBER", "ALLOCATION_ID"))
     parser.add_argument("--reverse", action="store_true")
     parser.add_argument("--durations", type=Path)
-    parser.add_argument("--github-reader", type=Path, help="Read GitHub case results before booking Studio beds.")
+    parser.add_argument("--github-results", type=Path, help="Use the verified GitHub results for this commit.")
     args = parser.parse_args()
     os.umask(0o077)
     for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):

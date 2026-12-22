@@ -8,9 +8,10 @@ from pathlib import Path
 
 import pytest
 
-from tests import nightly_beds
+from tests import hosted_bed_plan, nightly_beds
 from tests.backup_fixture import MANAGED_BED
 from tests.nightly_results import case_start_file, nightly_receipt, shard_report_args, shard_results
+from tests.release_evidence import DNS_MODULE
 
 
 def run_shard(directory: Path, shard: Path, nodes: list[str]) -> subprocess.CompletedProcess[str]:
@@ -80,55 +81,49 @@ def test_split_receipt_covers_untimed_studio_cases_and_cannot_count_a_github_cas
 
 
 @pytest.mark.parametrize("github_ready", [False, True])
-def test_qualification_reads_github_before_booking_and_only_runs_remaining_groups(
+def test_qualification_requires_exact_github_results_and_only_runs_remaining_groups(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], github_ready: bool
 ) -> None:
     module = "test_example.py"
-    (tmp_path / module).write_text("def test_untimed(): assert True\ndef test_already_counted(): assert True\n")
-    studio, hosted = f"{module}::test_untimed", f"{module}::test_already_counted"
-    required: dict[str, list[str]] = {studio: [], hosted: []}
+    (tmp_path / module).write_text("def test_untimed(): assert True\n")
+    studio, hosted, dns = f"{module}::test_untimed", f"{module}::test_hosted", f"{DNS_MODULE}::test_dns"
+    required: dict[str, list[str]] = {studio: [], hosted: [], dns: []}
     output = tmp_path / "reports"
     revision, run = "a" * 40, "nightly-run-abcdefgh"
+    verified = tmp_path / "github.json"
+    verified.write_text(json.dumps({"revision": revision if github_ready else "b" * 40, "results": {hosted: None, dns: None}}))
+    manifest = tmp_path / "assignment.json"
+    manifest.write_text(json.dumps({"ordinary": [hosted]}))
+    monkeypatch.setattr(hosted_bed_plan, "GROUPS", manifest)
     arguments = Namespace(
         qualify=(revision, run),
-        collection=tmp_path / "collection.json",
-        github_reader=tmp_path / "reader",
+        github_results=verified,
         durations=None,
         host="test-host",
         identity=tmp_path / "identity",
         output=output,
     )
-    groups = [nightly_beds.Group(module, list(required))]
-    calls: list[str] = []
-
-    def from_github(sha: str, collection: Path, _reader: Path) -> dict[str, str | None]:
-        calls.append("github")
-        assert sha == revision and collection == arguments.collection
-        if not github_ready:
-            raise ValueError("GitHub job could not start")
-        return {hosted: None}
+    groups = [nightly_beds.Group(module, [studio, hosted]), nightly_beds.Group(DNS_MODULE, [dns])]
 
     def run_remaining(_host: str, _identity: Path, destination: Path, planned: list[nightly_beds.Group], *, full: bool) -> bool:
-        calls.append("studio")
         assert full
         destination.mkdir()
         assert [node for group in planned for node in group.cases] == [studio]
         assert run_shard(tmp_path, destination / "bed-1.args", [studio]).returncode == 0
         return True
 
-    monkeypatch.setattr(nightly_beds, "github_results", from_github)
+    def modules(_root: Path, _revision: str) -> list[str]:
+        return [module, DNS_MODULE]
+
     monkeypatch.setattr(nightly_beds, "run_groups", run_remaining)
     monkeypatch.setattr(nightly_beds, "BACKUP_MODULE", module)
-    monkeypatch.setattr(nightly_beds, "bed_modules", lambda _root, _revision: [module])
+    monkeypatch.setattr(nightly_beds, "bed_modules", modules)
     if github_ready:
         assert nightly_beds.qualify(arguments, groups, required)
-        receipt = json.loads(capsys.readouterr().out)
-        assert receipt["passed"] == sorted(required)
-        assert calls == ["github", "studio"]
+        assert json.loads(capsys.readouterr().out)["passed"] == sorted(required)
     else:
-        with pytest.raises(ValueError, match="could not start"):
+        with pytest.raises(ValueError, match=revision):
             nightly_beds.qualify(arguments, groups, required)
-        assert calls == ["github"]
         assert not output.exists()
 
 
@@ -229,6 +224,7 @@ function "$HOME/Developer/codex-skills/skills/github/scripts/git-push-as-bot" {
 mktemp() { print "$ZDOTDIR"; }
 sleep() { :; }
 lockf() {
+    print started >> "$ZDOTDIR/local-checks"
     [[ "$FAILURE" == unit && "$1" == */.unit-db.lock ]] && return 1
     [[ "$FAILURE" == inspection && "$*" == *.inspect.lock* ]] && return 75
     return 0
@@ -242,12 +238,15 @@ uv() {
         [[ "$FAILURE" != collection ]]
         return
     fi
+    if [[ "$4" == tests.release_evidence ]]; then
+        if [[ "$FAILURE" == github ]]; then
+            print -u2 'GitHub has no completed bed reports for this commit.'
+            return 1
+        fi
+        return 0
+    fi
     if [[ "$4" != tests.nightly_beds ]]; then
         return 99
-    fi
-    if [[ "$FAILURE" == github && "$*" == *--github-reader* ]]; then
-        print -u2 'GitHub has no completed bed reports for this commit.'
-        return 1
     fi
     printf '%s\n' "${LAUNCHPLANE_EXECUTOR_PROOF-unset}" > "$ZDOTDIR/runner-env"
     while (( $# > 1 )) && [[ "$1" != --qualify ]]; do shift; done
@@ -280,6 +279,7 @@ uv() {
     if failure == "github":
         assert result.returncode != 0 and not published.exists()
         assert not (tmp_path / "tested").exists()
+        assert not (tmp_path / "local-checks").exists()
         assert "no completed bed reports" in result.stdout
         return
     if failure in {"outside-main", "unpublished"}:

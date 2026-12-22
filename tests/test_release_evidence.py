@@ -246,3 +246,11 @@ def test_a_rerun_started_while_reading_cannot_mix_attempts(actions: Actions) -> 
 
     with pytest.raises(ValueError, match="Run 1"):
         qualifying(actions, downloading)
+
+
+def test_a_failed_planner_is_reported_before_missing_matrix_results(actions: Actions) -> None:
+    planner = actions.jobs[1][1]
+    planner["conclusion"] = "failure"
+    actions.jobs[1] = [planner]
+    with pytest.raises(ValueError, match="failed to plan"):
+        qualifying(actions, lambda _: pytest.fail("A failed plan must not read artifacts."))

@@ -14,7 +14,7 @@ from githubkit.exception import GitHubException
 
 # noinspection PyPackageRequirements
 from githubkit_schemas.v2026_03_10.models import Artifact, ArtifactPropWorkflowRun, Job, WorkflowRun  # pyright: ignore[reportMissingTypeStubs]
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from deploy.odoo.production.bed_pass import git_read, unique_fields
 from launchplane.git_host import is_main_push, public_reader
@@ -28,6 +28,11 @@ CI_WORKFLOW = ".github/workflows/ci.yml"
 DNS_MODULE = "tests/test_bed_dns.py"
 HOSTED_JOB = "hosted-bed-trial ("
 MAX_REPORT_BYTES = 4 * 1024 * 1024
+
+
+class GitHubPass(BaseModel):
+    revision: str
+    results: dict[str, str | None]
 
 
 def expected_jobs(collection: dict[str, list[str]], groups: dict[str, list[str]]) -> dict[str, dict[str, list[str]]]:
@@ -75,6 +80,8 @@ def latest_jobs(jobs: list[Job], run: WorkflowRun, attempt: int, expected: dict[
         older = latest.get(job.name)
         if older is None or (isinstance(older.run_attempt, int) and number > older.run_attempt):
             latest[job.name] = job
+    if (plan := latest.get("hosted-bed-plan")) and plan.conclusion != "success":
+        raise ValueError(f"Run {run.id} failed to plan the hosted jobs in attempt {plan.run_attempt}.")
     if missing := {name: cases for name, cases in expected.items() if name not in latest}:
         raise ValueError(f"Run {run.id} has no job results for {missing}.")
     return latest
@@ -167,8 +174,8 @@ def workflow_results(
     selected = latest_jobs(jobs, run, attempt, expected | planner)
     if plan := selected.pop("hosted-bed-plan", None):
         first_attempt = plan.run_attempt
-        if plan.conclusion != "success" or not isinstance(first_attempt, int):
-            raise ValueError(f"Run {run.id} failed to plan its hosted jobs in attempt {first_attempt}. Assigned groups: {expected}.")
+        if not isinstance(first_attempt, int):
+            raise ValueError(f"Run {run.id} has no attempt number for the hosted planner.")
         for name, job in selected.items():
             number = job.run_attempt
             if not isinstance(number, int) or number < first_attempt:
@@ -202,6 +209,25 @@ def verified_results(
     return evidence
 
 
+def recorded_results(
+    path: Path, revision: str, collection: dict[str, list[str]], groups: dict[str, list[str]]
+) -> dict[str, str | None]:
+    receipt = GitHubPass.model_validate(json.loads(path.read_text(), object_pairs_hook=unique_fields), strict=True)
+    if receipt.revision != revision:
+        raise ValueError(f"The verified GitHub report does not identify the case results for {revision}.")
+    results = receipt.results
+    expected = {node for jobs in expected_jobs(collection, groups).values() for cases in jobs.values() for node in cases}
+    if results.keys() != expected:
+        raise ValueError(
+            f"Verified GitHub cases differ from their assignment. Missing: {sorted(expected - results.keys())}. "
+            f"Unexpected: {sorted(results.keys() - expected)}."
+        )
+    for node, reason in results.items():
+        if reason is not None and reason not in collection[node]:
+            raise ValueError(f"Verified GitHub case {node!r} skipped without its named optional fixture.")
+    return results
+
+
 def download_report(reader: Path, artifact: int) -> bytes:
     command = [str(reader), "--reader", "api", "--hostname", "github.com", f"repos/{REPOSITORY}/actions/artifacts/{artifact}/zip"]
     try:
@@ -226,7 +252,7 @@ def main() -> None:
         results = github_results(revision, Path(collection), Path(reader))
     except ValueError as error:
         sys.exit(str(error))
-    sys.stdout.write(json.dumps({"revision": revision, "results": results}, sort_keys=True) + "\n")
+    sys.stdout.write(GitHubPass(revision=revision, results=results).model_dump_json() + "\n")
 
 
 if __name__ == "__main__":
