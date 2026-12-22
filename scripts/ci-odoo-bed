@@ -47,7 +47,7 @@ prepare() {
         cloud-init status --wait
         apt-get update -qq -o APT::Update::Error-Mode=any
         DEBIAN_FRONTEND=noninteractive apt-get install -yq --no-install-recommends \
-            docker.io docker-cli docker-buildx docker-compose openssh-server openssl nftables iproute2 curl
+            docker.io docker-cli docker-buildx docker-compose openssh-server openssl nftables iproute2 curl git
         openssl version
         openssl x509 -help 2>&1 | grep -F -- -not_after >/dev/null
         systemctl start docker.service ssh.service
