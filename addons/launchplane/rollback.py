@@ -296,7 +296,7 @@ def rollback_proof(
     proof = reading.proof
     if assignments(env, product) != reading.hosts or proof.build != target.build:
         raise ReviewNotReady("Production or testing changed. Test the earlier build again.", "Testing operator")
-    return store.accepted_values(env, proof, product_description(target["accepted_description"]))
+    return store.accepted_values(env, proof, product_description(target["accepted_description"]), serving=original)
 
 
 def save_hotfix_rejection(store: RequestStore, original: MoveRequest, actor: int, reason: str) -> None:

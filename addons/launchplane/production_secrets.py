@@ -9,13 +9,16 @@ from threading import Event
 from typing import Final
 
 from aiohttp import web
+from docker.errors import DockerException
 from odoo import api, http
 from odoo.orm.registry import Registry
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, TypeAdapter, ValidationError
 
-from launchplane.container_host import odoo_bundle_root
-from launchplane.instance import BOT_SETTINGS_NAME
+from launchplane.act import Stopped
+from launchplane.container_host import ContainerHostError, odoo_bundle_root
+from launchplane.instance import BOT_SETTINGS_NAME, Verdict
 from launchplane.product import ProductError
+from launchplane.proxy import ProxyError
 from launchplane.record import Refused
 from launchplane.secret_boundary import JsonValue
 from launchplane.test_settings import SecretName
@@ -25,8 +28,8 @@ from .moves import SLUG
 from .operations import PRIVATE_SETTINGS_SOCKET, OperationsUnavailable, Reply, call_operation, operation_app
 from .people import is_director
 from .reports import Product
-from .requests import records
-from .rollback import signed_in_director
+from .requests import MoveRequest, records
+from .rollback import read_production, signed_in_director
 from .store import RequestStore
 
 log = logging.getLogger(__name__)
@@ -126,6 +129,18 @@ def store_bundle(root: Path, entry: Entry, names: frozenset[str], *, serving: st
         sync_directory(root)
 
 
+def serving_bundle(env: api.Environment, product: Product) -> str | None:
+    if not records(env, MoveRequest).search_count(
+        [("product_id", "=", product.id), ("lane", "=", "production"), ("release_verdict", "=", Verdict.COMMITTED)], limit=1
+    ):
+        return None
+    try:
+        instance, _ = read_production(env, product)
+        return RequestStore.released_description(env, instance, product.ids[0]).odoo_bundle
+    except Refused, Stopped, ContainerHostError, DockerException, ProxyError, OSError:
+        raise Refused("Name the previous bundle to keep its private values while production cannot be confirmed.") from None
+
+
 def save_from_session(env: api.Environment, arguments: dict[str, JsonValue]) -> Reply:
     if not is_director(env):
         return Reply(status=403, body={"error": "A signed-in Director session is required."})
@@ -134,12 +149,11 @@ def save_from_session(env: api.Environment, arguments: dict[str, JsonValue]) -> 
         if not SLUG.fullmatch(entry.product):
             raise Refused("Choose a registered Odoo product.")
         product = RequestStore.registration(env, entry.product)
-        serving = RequestStore.production_lane_settings(env, product.ids[0]).get("odoo_bundle")
         store_bundle(
             odoo_bundle_root() / entry.product,
             entry,
             declared_names(product),
-            serving=serving if isinstance(serving, str) else None,
+            serving=serving_bundle(env, product) if entry.previous is None else None,
         )
     except ValidationError:
         return Reply(status=422, body={"error": "Enter a bundle name and the product's declared private values."})

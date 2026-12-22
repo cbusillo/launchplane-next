@@ -537,28 +537,35 @@ class RequestStore:
 
     def released_product(self, instance: RunningInstance, registration: int | None = None) -> Product:
         with self.transaction() as env:
-            product = self.registration(env, instance.product, registration)
-            if not isinstance(instance.generation, str):
-                raise NeedsOperator("The original instance does not identify a registered release.")
-            row = records(env, MoveRequest).search([("generation", "=", instance.generation)])
-            if not row or (row["product_id"], row.lane, row.work) != (product, instance.lane, Work.MOVE):
-                raise NeedsOperator("The running production release does not belong to this registration. Its data was left alone.")
-            saved = row["accepted_description"]
-            description = product_description(saved) if saved else self.description(product)
-            if instance.settings_revision != description.settings_revision and (
-                not saved or instance.settings_revision != description.revision(exclude_unset=True)
-            ):
-                raise NeedsOperator("The original instance's released description could not be verified.")
-            try:
-                return description.model_copy(update={"sizing": Size.from_mark(instance.size_mark)})
-            except ValueError as error:
-                raise NeedsOperator("The original instance's recorded size could not be read.") from error
+            description = self.released_description(env, instance, registration)
+        try:
+            return description.model_copy(update={"sizing": Size.from_mark(instance.size_mark)})
+        except ValueError as error:
+            raise NeedsOperator("The original instance's recorded size could not be read.") from error
+
+    @classmethod
+    def released_description(cls, env: api.Environment, instance: RunningInstance, registration: int | None = None) -> Product:
+        product = cls.registration(env, instance.product, registration)
+        if not isinstance(instance.generation, str):
+            raise NeedsOperator("The original instance does not identify a registered release.")
+        row = records(env, MoveRequest).search([("generation", "=", instance.generation)])
+        if not row or (row["product_id"], row.lane, row.work) != (product, instance.lane, Work.MOVE):
+            raise NeedsOperator("The running production release does not belong to this registration. Its data was left alone.")
+        saved = row["accepted_description"]
+        description = product_description(saved) if saved else cls.description(product)
+        if instance.settings_revision != description.settings_revision and (
+            not saved or instance.settings_revision != description.revision(exclude_unset=True)
+        ):
+            raise NeedsOperator("The original instance's released description could not be verified.")
+        return description
 
     def accepted_values(
         self,
         env: api.Environment,
         proof: ReleaseInvitation,
         description: Product,
+        *,
+        serving: MoveRequest | None = None,
     ) -> dict[str, object]:
         if (
             not isinstance(proof, FirstProductionInvitation)
@@ -572,19 +579,8 @@ class RequestStore:
                 raise Refused("The tested backup could not be confirmed for this acceptance.")
             backup_id, testing_data_set = row.id, proof.data_set
         settings = self.production_lane_settings(env, proof.registration)
-        if description.odoo and description.odoo.production_secrets and isinstance(proof, InvitationBackup):
-            facts = proof.snapshot.facts
-            serving = records(env, MoveRequest).search(
-                [
-                    ("product_id", "=", proof.registration),
-                    ("lane", "=", "production"),
-                    ("generation", "=", facts.generation),
-                    ("build", "=", facts.build),
-                ],
-                limit=1,
-            )
-            if serving and serving["accepted_description"]:
-                settings = settings | {"odoo_bundle": product_description(serving["accepted_description"]).odoo_bundle}
+        if description.odoo and serving and serving["accepted_description"]:
+            settings = settings | {"odoo_bundle": product_description(serving["accepted_description"]).odoo_bundle}
         description = self.with_production_private_settings(description.with_lane_size(settings), settings)
         return {
             "accepted_backup_id": backup_id,
@@ -995,7 +991,7 @@ class RequestStore:
                 }
             )
         row = model.create(
-            self.accepted_values(env, proof, self.description(product))
+            self.accepted_values(env, proof, self.description(product), serving=review["baseline_id"])
             | {
                 "product": proof.product,
                 "product_id": product.id,

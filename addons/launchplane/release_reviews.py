@@ -264,7 +264,7 @@ def publish_review(
     testing = completed(model, product, "testing", reading.testing)
     baseline = review_baseline(env, product, reading, hotfix_actor is not None)
     description = reading.store.description(product)
-    values = reading.store.accepted_values(env, proof, description)
+    values = reading.store.accepted_values(env, proof, description, serving=baseline)
     reading.store.gate.refuse(changes)
     opener = intent["asked_by_id"] if intent is not None else env.user
     asker = (intent["release_asked_by_id"] or opener) if intent is not None else opener

@@ -70,11 +70,30 @@ from launchplane.steps import MoveResult, Outcome, PrepareBuild, PutBack, Restor
 from launchplane.telling import NOBODY, Witness
 from launchplane.worker import Worker, of_every_attempt
 
-from .. import event_intake, hotfix, moves, preview_idle, release_reviews, requests, rollback, self_move, snapshot_retention
+from .. import (
+    event_intake,
+    hotfix,
+    moves,
+    preview_idle,
+    production_secrets,
+    release_reviews,
+    requests,
+    rollback,
+    self_move,
+    snapshot_retention,
+)
 from .. import inventory as monitor
 from .. import models as lane_models
 from ..backup_work import ProductionStorage
-from ..backups import AcceptedRelease, FirstProductionInvitation, InvitationBackup, ReleaseInvitation, WebsiteInvitation, receipt
+from ..backups import (
+    AcceptedRelease,
+    Backup,
+    FirstProductionInvitation,
+    InvitationBackup,
+    ReleaseInvitation,
+    WebsiteInvitation,
+    receipt,
+)
 from ..boundary import process_secrets
 from ..controllers import current
 from ..hosts import Host
@@ -4183,15 +4202,24 @@ class TestReleaseReviews(HttpCase):
         description = ProductDescription.model_validate(
             ODOO_DESCRIPTION | {"odoo": ODOO_DESCRIPTION["odoo"] | {"production_secrets": ["account"]}}
         )
+        selected = description.model_copy(update={"odoo_bundle": "current"})
         fixture.original.write(
             {
-                "accepted_description": description.model_copy(update={"odoo_bundle": "current"}).model_dump(mode="json"),
+                "accepted_description": selected.model_dump(mode="json"),
                 "stands": Stands.FAILED,
             }
         )
         fixture.original["lane_id"]["settings"] = {"odoo_bundle": "previous"}
-        accepted = self.store.accepted_values(self.env, proof, description)
+        proof = replace(
+            proof, snapshot=replace(proof.snapshot, facts=proof.snapshot.facts.model_copy(update={"generation": "refresh"}))
+        )
+        backup = records(self.env, Backup).search([("guid", "=", proof.snapshot.guid)], limit=1)
+        backup["facts"] = proof.snapshot.facts.model_dump(mode="json")
+        accepted = self.store.accepted_values(self.env, proof, description, serving=fixture.original)
         self.assertEqual(ProductDescription.model_validate(accepted["accepted_description"]).odoo_bundle, "current")
+        active = fixture.active.model_copy(update={"settings_revision": selected.settings_revision})
+        with patch.object(production_secrets, "read_production", return_value=(active, False)):
+            self.assertEqual(production_secrets.serving_bundle(self.env, self.product), "current")
 
     def _director(self) -> models.BaseModel:
         # noinspection PyUnnecessaryCast
