@@ -36,3 +36,48 @@ curl -i -H "Authorization: Bearer $LAUNCHPLANE_TOKEN" --json '{}' "$LAUNCHPLANE_
 A standalone copy belongs to the caller. Name its data set when retiring it. Launchplane may clear older copies it made for releases after it confirms the lane is serving.
 
 An independent copy writes the full data set when storage cannot share the file blocks. Expect a longer pause on a large lane than for a release overlay.
+
+## Import a legacy Odoo capture
+
+First Deploy the verified Odoo build to testing. Keep testing connections, settings
+and background jobs empty for the import. A testing hold works the same way as
+on an ordinary refresh.
+
+The storage operator reads the production guest's existing PBS catalog through
+the approved storage path. Save the content list's data array privately and use
+its newest verified archive. Keep the copied guest stopped and production
+unattached. Read the archived mounts to identify the paired database and
+filestore. Recover PostgreSQL on a writable copy with a trusted image of the
+same major version and no network. Export the database with `pg_dump -Fc` and
+measure the restore separately.
+
+On the isolated control host, use the configured testing database image and a
+private worker-owned `legacy-imports` directory with mode `0700`. The operator
+attests that both inputs came from the named checked archive. The stage command
+loads a fresh managed cluster and prints the load and packaging times and the
+receipt digest. The worker checks that digest and the paired attachment paths.
+
+```sh
+uv run scripts/stage-legacy-import.py --catalog "$CATALOG" --volume "$VOLUME" \
+  --guest "$SOURCE_GUEST" --registration "$REGISTRATION" --image "$TEST_DB_IMAGE" \
+  --dump "$DATABASE_DUMP" --filestore "$DATABASE_FILESTORE" --destination "$IMPORT_DIRECTORY"
+```
+
+Send `{"legacy_import":"<receipt digest>"}` as an administrator to
+`POST /lanes/<product>/testing/refresh` with a fresh idempotency key. The worker
+checks the receipt and package before the restored database has a listener.
+Set the product's normal attachment check to a known synthetic file in the
+paired data. Import keeps that file and removes other attachments and their
+files, messages, leads and passkeys. It replaces contact names, user logins and
+bank account numbers, disables outbound payments and clears usual contact fields. Declare any additional
+product-owned text or retired columns through the regular testing scrub rules.
+The private checks run after the module update. Nothing switches if the
+attachment, scrub, update or checks fail. If the source file check fails,
+check the exported database and filestore against the same PBS capture. If the
+scrub cannot read the captured schema, use a testing build that loads that
+schema and update testing through its ordinary move after the import.
+
+Keep the bundle while its request is active. Once the result and current route
+have been read back, remove the private bundle, dump, extracted input and
+stopped copy. A second import uses a fresh request. The legacy receipt never
+qualifies as the managed production backup for a release.

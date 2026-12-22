@@ -3,6 +3,7 @@ from dataclasses import replace
 from launchplane import plan, steps
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.instance import DataSet, DataSetUse, InstanceState, Verdict
+from launchplane.legacy_import import LEGACY_SOURCE
 from launchplane.odoo import Odoo
 from launchplane.steps import Action, Stop, Update
 
@@ -10,14 +11,36 @@ type Decision = plan.Step[steps.MoveResult] | plan.StepBack | steps.CannotPutBac
 
 
 def steps_on_copy(move: plan.Move, snapshot: Snapshot, use: DataSetUse, odoo: Odoo) -> tuple[Update, ...]:
-    commands = [("scrub", odoo.scrub), ("restore-check", odoo.check_data([]))]
+    legacy = snapshot.facts.lane == LEGACY_SOURCE
+    commands = [("scrub", odoo.scrub)]
+    if legacy:
+        commands.append(("remove-private-records", odoo.legacy_records(check_pair=True)))
+    commands.append(("restore-check", odoo.check_data([])))
     if move.product.update and snapshot.facts.build != move.target.build:
         commands.append(("update", move.product.update))
+        if legacy:
+            commands.append(("remove-updated-private-records", odoo.legacy_records()))
+    if legacy:
+        commands.append(("verify-private-records", odoo.legacy_records(check=True)))
     before = tuple(
         Update(move.target, f"{move.fresh.container}-{name}", use, command, move.generation) for name, command in commands
     )
-    return before + odoo.prepare_testing(
+    checks = before + odoo.prepare_testing(
         move.target, f"{move.fresh.container}-preview-source", use, move.generation, {}, restored=True
+    )
+    if legacy:
+        return tuple(replace(step, command=private_import_command(step.command)) for step in checks)
+    return checks
+
+
+def private_import_command(command: tuple[str, ...]) -> tuple[str, ...]:
+    return (
+        "sh",
+        "-c",
+        'if ! "$@" >/dev/null 2>&1; then '
+        'echo "The isolated import step failed. Check its staged input and testing build."; exit 1; fi',
+        "legacy-import",
+        *command,
     )
 
 

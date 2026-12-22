@@ -18,6 +18,7 @@ from launchplane.docker_answers import ContainerHostError
 from launchplane.git_host import GitHostError, NotABuild
 from launchplane.instance import BACK_SOON, BOT_SETTINGS_NAME, Unread, Verdict
 from launchplane.judge import Shown, Work, judge
+from launchplane.legacy_import import DIGEST
 from launchplane.product import Product, ProductError
 from launchplane.proxy import ProxyError, TraefikProxy
 from launchplane.record import Asked, CarriesASecret, Gate, Kept, RecordError, Refused, Stands, key_digest, why_not_cancelled
@@ -415,7 +416,9 @@ class Moves(http.Controller):
         return json_response({"saved": True}, HTTPStatus.OK)
 
     @bearer_post("/lanes/<product>/testing/refresh")
-    def refresh(self, product: str, override_reason: object = None, **other: object) -> http.Response:
+    def refresh(self, product: str, override_reason: object = None, legacy_import: object = None, **other: object) -> http.Response:
+        if legacy_import is not None and (not isinstance(legacy_import, str) or not re.fullmatch(DIGEST, legacy_import)):
+            return error_response("Name a staged legacy capture by its receipt digest.", HTTPStatus.UNPROCESSABLE_CONTENT)
         if other or (override_reason is not None and (not isinstance(override_reason, str) or not override_reason.strip())):
             return error_response(
                 "A refresh takes an optional reason for overriding a testing hold.", HTTPStatus.UNPROCESSABLE_CONTENT
@@ -426,6 +429,7 @@ class Moves(http.Controller):
                 lane="testing",
                 work=Work.REFRESH,
                 override_reason=override_reason,
+                legacy_import=legacy_import,
             )
         )
 

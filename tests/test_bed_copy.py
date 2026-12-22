@@ -1,18 +1,22 @@
 import hashlib
 import json
 import shlex
+import subprocess
 from collections.abc import Iterator
 from contextlib import ExitStack
+from http.client import HTTPException
 from pathlib import Path
 from uuid import uuid4
 
 import pytest
 
 from tests.bed import (
+    UnexpectedAnswer,
     ask,
     ask_and_wait,
     crash_odoo_service,
     describe_bed_product,
+    executor_container,
     needs_test_bed,
     odoo_directory,
     odoo_shell,
@@ -186,7 +190,7 @@ def test_a_lost_clone_reply_reuses_the_whole_copy_and_never_freezes_the_original
         assert on_scratch(f"docker inspect -f '{{{{.State.Status}}}} {{{{.State.ExitCode}}}}' {source}").strip() == "exited 0"
         assert on_scratch(f"docker inspect -f '{{{{.State.Status}}}}' {serving['instance']}").strip() == "exited"
         crash_odoo_service("worker")
-        reached("after-resume")
+        reach_copy_resume(kept["id"])
         wait_for(lambda: site_status() == "200", seconds=30)
         assert read_lane(PRODUCT, LANE) == serving
         SignedIn(PRODUCT, LANE).write("after the kill")
@@ -239,13 +243,36 @@ def assert_waiting_for_inventory(number: int) -> None:
     assert point_reached("reread-inventory")
 
 
+def reach_copy_resume(number: int) -> None:
+    try:
+        reached("after-resume")
+    except AssertionError as error:
+        try:
+            status, request = ask(f"/requests/{number}", timeout=5)
+            error.add_note(f"Copy request {number} at after-resume timeout (HTTP {status}): {json.dumps(request)}")
+        except (OSError, ValueError, AssertionError, HTTPException, UnexpectedAnswer) as unavailable:
+            error.add_note(f"Could not read copy request {number} at after-resume timeout: {type(unavailable).__name__}")
+        try:
+            worker = shlex.quote(executor_container(timeout=10))
+            logs = on_control(f"timeout 8 docker logs --timestamps --tail 100 {worker} 2>&1", timeout=10)
+            error.add_note(f"Worker log at after-resume timeout:\n{logs}")
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as unavailable:
+            partial = unavailable.stdout or ""
+            if isinstance(partial, bytes):
+                partial = partial.decode(errors="replace")
+            error.add_note(f"Worker log read at after-resume timeout failed: {unavailable}\n{partial}")
+        except (OSError, ValueError) as unavailable:
+            error.add_note(f"Could not read worker log at after-resume timeout: {type(unavailable).__name__}")
+        raise
+
+
 @pytest.mark.usefixtures("lane")
 def test_losing_the_final_inventory_reply_rechecks_the_existing_clone() -> None:
     with ExitStack() as holds:
         with armed_for_address("after-resume", WEB_ADDRESS):
             status, asked = ask(COPY, {})
             assert status == 202, asked
-            reached("after-resume")
+            reach_copy_resume(asked["id"])
             wait_for(lambda: site_status() == "200", seconds=30)
             [mounted] = [copy for copy in copies_of(PRODUCT, LANE) if copy["generation"] == asked["generation"]]
             assert mounted["storage_ready"]
