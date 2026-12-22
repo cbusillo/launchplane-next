@@ -2203,6 +2203,28 @@ class TestReleaseReviews(HttpCase):
         self._finish_testing(row, self.reading)
         review = records(self.env, ReleaseReview).browse(row["answer"]["release_review"]["review"])
         self.assertEqual(review["asked_by_id"], agent)
+        director = self._director()
+        self._sign_in(director)
+        director_view = self.url_open(  # pyright: ignore[reportUnknownMemberType]
+            "/web/dataset/call_kw",
+            json={
+                "jsonrpc": "2.0",
+                "method": "call",
+                "params": {
+                    "model": "launchplane.request",
+                    "method": "web_read",
+                    "args": [row.ids, {"asked_by_id": {"fields": {"display_name": {}}}}],
+                    "kwargs": {},
+                },
+            },
+        )
+        self.assertEqual(director_view.json()["result"][0]["asked_by_id"]["display_name"], agent["name"])
+        client_row = row.with_user(self.client)
+        self.assertTrue(client_row.has_access("read"))
+        client_request = requests.as_request(client_row)
+        self.assertNotIn(agent["name"], client_request.model_dump_json())
+        self.assertIsNone(client_request.asked_by_id)
+        self.assertNotIn("asked_by_id", client_row.fields_get(["asked_by_id"]))
         self.assertEqual(review.build, BUILD)
         self.assertEqual(review.source_link, link)
         self.assertFalse(review.decision)
@@ -2215,6 +2237,7 @@ class TestReleaseReviews(HttpCase):
         }
         # noinspection PyUnnecessaryCast
         agent = cast(models.BaseModel, new_test_user(self.env, login="routine-agent", groups="launchplane.group_agent"))  # pyright: ignore[reportUnknownArgumentType]
+        agent.write({"name": "Routine seat", "launchplane_seat_product_ids": [fields.Command.link(self.product.ids[0])]})
         with (
             patch.object(moves, "lane_host", return_value=Mock(id=None, is_default=True)),
             patch.object(moves, "read_admission_gate", return_value=Gate(process_secrets)),
@@ -2567,6 +2590,7 @@ class TestReleaseReviews(HttpCase):
         records(self.env, ReleaseReview).browse(self.number).unlink()
         # noinspection PyUnnecessaryCast
         agent = cast(models.BaseModel, new_test_user(self.env, login="replay-release", groups="launchplane.group_agent"))  # pyright: ignore[reportUnknownArgumentType]
+        agent.write({"launchplane_seat_product_ids": [fields.Command.link(self.product.ids[0])]})
         body = {
             "build": BUILD,
             "release_changes": "New layout",
@@ -4207,7 +4231,7 @@ class TestReleaseReviews(HttpCase):
             # noinspection PyUnnecessaryCast
             agent = cast(models.BaseModel, new_test_user(self.env, login="release-card-agent", groups="launchplane.group_agent"))  # pyright: ignore[reportUnknownArgumentType]
             for actor in (self.env.ref("base.user_root"), agent):
-                review.write({"asked_by_id": actor.id})
+                review.write({"asked_by_id": actor.id, "relayed_by_id": actor.id})
                 page = document_fromstring(self.url_open("/release-reviews").content)  # pyright: ignore[reportUnknownMemberType]
                 self.assertNotIn(actor["name"], page.text_content())
                 local_time = page.findtext(".//section//time", default="")

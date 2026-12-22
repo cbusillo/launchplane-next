@@ -17,7 +17,7 @@ from launchplane.secret_scan import REFUSED_TRANSCRIPT, SecretScanUnavailable, t
 
 from .brief import brief_html, brief_problems, choices_of, tidy, words_of
 from .controllers import RoutedRequest, json_response
-from .people import has_group
+from .people import can_work_on, has_group, is_seat
 from .requests import records
 
 DIRECTOR = "launchplane.group_director"
@@ -333,6 +333,10 @@ class Question(models.Model):
             # noinspection PyProtectedMember
             raise AccessError(self.env._("A question carries only its brief and its product or step."))  # pyright: ignore[reportUnknownMemberType]
         for values in vals_list:
+            product = values.get("product_id")
+            if is_seat(self.env) and product and (type(product) is not int or not can_work_on(self.env, product)):
+                # noinspection PyProtectedMember
+                raise AccessError(self.env._("This account cannot access the requested Launchplane record."))  # pyright: ignore[reportUnknownMemberType]
             if problems := brief_problems(values):
                 # noinspection PyProtectedMember
                 raise ValidationError(self.env._("Fix this question before asking:\n- %s", "\n- ".join(problems)))  # pyright: ignore[reportUnknownMemberType]
@@ -355,6 +359,7 @@ class Question(models.Model):
             # noinspection PyUnnecessaryCast
             return cast(models.BaseModel, post(**kwargs))
         self.ensure_one()
+        self.sudo(False).check_access("read")
         body = kwargs.get("body")
         text = plain_text(body)
         if not text.strip():
@@ -374,7 +379,6 @@ class Question(models.Model):
         return message
 
     def _post(self, kwargs: dict[str, object]) -> models.BaseModel:
-        self.sudo(False).check_access("read")
         if extra := set(kwargs) - POST_FIELDS:
             # noinspection PyProtectedMember
             refusal = self.env._("A message on a question carries only its words: %s is not accepted.", ", ".join(sorted(extra)))  # pyright: ignore[reportUnknownMemberType]

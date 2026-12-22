@@ -174,7 +174,9 @@ def test_cold_published_build(website_delivery: tuple[str, dict[str, Any]], monk
     prefix = f"cold-agent-{uuid4().hex[:8]}"
     setup = "from odoo.addons.launchplane.tests.people import prepare, remove"
     try:
-        agent = json.loads(bed.odoo_shell(f"{setup}\nimport json\nprint(json.dumps(prepare(env, {prefix!r})['agent']))"))
+        agent = json.loads(
+            bed.odoo_shell(f"{setup}\nimport json\nprint(json.dumps(prepare(env, {prefix!r}, held=({ODOO.product!r},))['agent']))")
+        )
         with monkeypatch.context() as identity:
             identity.setenv("LAUNCHPLANE_TEST_BEARER", agent["key"])
             result = check_delivery(ODOO, odoo, actor=agent["login"])

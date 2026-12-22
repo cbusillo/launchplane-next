@@ -7,7 +7,7 @@ from odoo import api, fields
 from launchplane.judge import Work
 
 
-def prepare(env: api.Environment, prefix: str) -> dict[str, Any]:
+def prepare(env: api.Environment, prefix: str, held: tuple[str, ...] = ()) -> dict[str, Any]:
     now = fields.Datetime.now()  # pyright: ignore[reportUnknownMemberType]
     users = env["res.users"].with_context({"no_reset_password": True, "mail_create_nosubscribe": True})  # pyright: ignore[reportUnknownMemberType]
     people: dict[str, Any] = {}
@@ -57,6 +57,8 @@ def prepare(env: api.Environment, prefix: str) -> dict[str, Any]:
         attempt = env["launchplane.attempt"].create({"request_id": row.id, "ended": "done", "ended_at": now})
         event = env["launchplane.event"].create({"attempt_id": attempt.id, "did": product["name"]})
         person.update(product=product.id, request=row.id, attempt=attempt.id, event=event.id)
+    products = env["launchplane.product"].search([("name", "in", [*held, people["first"]["login"], people["second"]["login"]])])
+    users.browse(people["agent"]["user"]).write({"launchplane_seat_product_ids": [fields.Command.set(products.ids)]})
     env.cr.commit()
     return people
 

@@ -3,7 +3,7 @@ from __future__ import annotations
 from contextlib import closing
 
 from docker.errors import DockerException
-from odoo import api
+from odoo import api, fields
 
 from launchplane.container_host import ContainerHost, Lane
 from launchplane.control_release import is_control
@@ -14,16 +14,30 @@ from launchplane.proxy import ProxyError, TraefikProxy
 from launchplane.secret_boundary import JsonValue
 
 from .boundary import process_secrets
-from .hosts import Host, HostRecord, host_connection, lane_host
+from .hosts import Host, HostRecord, default_host_record, host_connection, lane_host
 from .operations import Reply
-from .people import can_operate
+from .people import can_work_on, is_seat, visible_products
 from .reports import LIVE, Product
 from .requests import LaneRegistration, MoveRequest, is_routine_lane, records
 from .store import RequestStore, active_lane_request_domain, lock_lane, try_lane_turn, writer_hosts
 
 
-def can_place(env: api.Environment, product: Product) -> bool:
-    return can_operate(env) and bool(product) and product.has_access("read")
+def placement_host(env: api.Environment, name: str) -> HostRecord:
+    hosts = records(env(su=True), HostRecord)
+    destination = hosts.search([("name", "=", name)], limit=1)
+    if not destination or not is_seat(env) or destination.sudo(False).has_access("read"):
+        return destination
+    effective_ids: list[int | bool] = [destination.ids[0]]
+    if destination == default_host_record(env):
+        effective_ids.append(False)
+    assignments = fields.Domain("host_id", "in", effective_ids)
+    defaults = records(env(su=True), Product).search(assignments)
+    if set(defaults.ids) & (visible_products(env) or set()):
+        return destination
+    registrations = records(env(su=True), LaneRegistration)
+    if defaults or registrations.search_count(assignments, limit=1):
+        return hosts.browse()
+    return destination
 
 
 def placement(env: api.Environment, arguments: dict[str, JsonValue]) -> Reply:
@@ -34,13 +48,12 @@ def placement(env: api.Environment, arguments: dict[str, JsonValue]) -> Reply:
         return Reply(status=422, body={"error": "Only testing and numbered preview lanes can change hosts."})
 
     product = records(env, Product).search([("name" if isinstance(subject, str) else "id", "=", subject)], limit=1)
-    if not can_place(env, product):
+    if not product or not can_work_on(env, product.ids[0]):
         return Reply(status=403, body={"error": "This account cannot assign a host for that product."})
     name = str(product.name)
     if is_control(name, lane):
         return Reply(status=422, body={"error": "Launchplane's own lanes use its release path."})
-    hosts = records(env(su=True), HostRecord)
-    destination = hosts.search([("name", "=", host)], limit=1)
+    destination = placement_host(env, host)
     if not destination:
         return Reply(status=422, body={"error": "Choose an attached host."})
 
@@ -52,7 +65,12 @@ def place_registered_lane(env: api.Environment, product: Product, lane: str, des
     lock_lane(env, name, lane)
     requests = records(env(su=True), MoveRequest)
     if pending := requests.search(active_lane_request_domain(name, lane), order="id", limit=1):
-        return Reply(status=409, body={"error": f"Request {pending.id} is unfinished. Finish it before changing hosts."})
+        problem = (
+            f"Request {pending.id} is unfinished. Finish it before changing hosts."
+            if pending.sudo(False).has_access("read")
+            else "An operation is unfinished on this lane. Finish it before changing hosts."
+        )
+        return Reply(status=409, body={"error": problem})
     if not try_lane_turn(env, name, lane):
         return Reply(status=409, body={"error": "The lane is being readied. Try again after the current work."})
     registrations = records(env(su=True), LaneRegistration)

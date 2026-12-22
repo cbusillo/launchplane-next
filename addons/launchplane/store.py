@@ -79,7 +79,7 @@ from .backups import (
     verified_backups,
 )
 from .description import product_description
-from .people import is_director
+from .people import can_work_on, is_director, is_seat
 from .provenance import resolve
 from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, has_client_release
 from .reports import Product as ProductRecord
@@ -128,6 +128,13 @@ def try_lane_turn(env: api.Environment, product: str, lane: str) -> bool:
     env.cr.execute("SELECT pg_try_advisory_xact_lock(hashtextextended(%s, 0))", [f"{product}/{lane}"])  # pyright: ignore[reportUnknownMemberType]
     result = env.cr.fetchone()  # pyright: ignore[reportUnknownMemberType]
     return bool(result and result[0])
+
+
+def actor_label(env: api.Environment, user_id: int) -> str | None:
+    user = env["res.users"].browse(user_id)
+    if is_seat(env(user=user, su=False)):
+        return "Seat"
+    return str(user["login"] or "") or None
 
 
 def set_testing_hold(env: api.Environment, product: ProductRecord, keep: bool) -> datetime | None:
@@ -515,10 +522,19 @@ class RequestStore:
             raise RecordError("Launchplane's record could not be reached while processing a request.") from error
 
     @staticmethod
-    def registration(env: api.Environment, name: str, verified_id: int | None = None, client: int | None = None) -> ProductRecord:
+    def registration(
+        env: api.Environment,
+        name: str,
+        verified_id: int | None = None,
+        client: int | None = None,
+        *,
+        actor: int | None = None,
+    ) -> ProductRecord:
         row = records(env, ProductRecord).search([("name", "=", name)], limit=1)
         if not row:
             raise ProductError("The product has no description in Launchplane.")
+        if actor is not None and not can_work_on(env(user=actor, su=False), row.ids[0]):
+            raise Refused("No visible product has this name.")
         if verified_id is not None and row.id != verified_id:
             raise Refused("The product registration changed during verification. Retry the move.")
         if client is not None and row["client_id"].id != client:
@@ -1291,7 +1307,7 @@ class RequestStore:
         with nullcontext(transaction) if transaction is not None else self.transaction() as env:
             if event is None and digest is not None:
                 lock_request_key(env, digest)
-            product = self.registration(env, asked.product, verified_product_id, release_client)
+            product = self.registration(env, asked.product, verified_product_id, release_client, actor=by if agent else None)
             if event is None and (previous := self.replay(env, digest, asked, product, by)):
                 return previous
             event_testing = event is not None and asked.lane == "testing"
@@ -1428,7 +1444,7 @@ class RequestStore:
                 "run": str(asked.run) if asked.run is not None else False,
                 "asked_by_id": by if not event else False,
                 "agent_move": agent_move,
-                "asked_by": self.gate.clean(env["res.users"].browse(by)["login"] or None) if not event else EVENT_ACTOR,
+                "asked_by": self.gate.clean(actor_label(env, by)) if not event else EVENT_ACTOR,
                 "lane_id": registration.id,
                 "host_id": registration["host_id"].id or False,
                 "product_id": product.id,
@@ -1707,10 +1723,12 @@ class RequestStore:
             or not (last.outcome.made or last.outcome.already or last.outcome.read_back_at)
         )
 
-    def set_settings(self, name: str, lane_name: str, changes: dict[str, JsonValue]) -> dict[str, object]:
+    def set_settings(
+        self, name: str, lane_name: str, changes: dict[str, JsonValue], *, actor: int | None = None
+    ) -> dict[str, object]:
         self.gate.refuse(changes)
         with self.transaction() as env:
-            product = self.registration(env, name)
+            product = self.registration(env, name, actor=actor)
             lock_lane(env, name, lane_name)
             lanes = records(env, LaneRegistration)
             lane = lanes.search([("product_id", "=", product.id), ("name", "=", lane_name)], limit=1)
@@ -1986,7 +2004,8 @@ class RequestStore:
     def cancel(self, request: int, by: int) -> Request | None:
         with self.transaction() as env:
             row = records(env, MoveRequest).browse(request).exists()
-            if not row:
+            actor = env(user=by, su=False)
+            if not row or (is_seat(actor) and not can_work_on(actor, row["product_id"].id)):
                 return None
             lock_requests(row)
             self.cancel_locked(row, by)
@@ -1999,7 +2018,7 @@ class RequestStore:
         values: dict[str, Any] = {
             "cancel_asked_at": now,
             "cancel_asked_by_id": by,
-            "cancel_asked_by": self.gate.clean(row.env["res.users"].browse(by)["login"] or None),
+            "cancel_asked_by": self.gate.clean(actor_label(row.env, by)),
             "retry_at": False,
         }
         if row.stands == Stands.WAITING:

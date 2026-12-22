@@ -2,10 +2,10 @@ id,name,model_id,group_id/id,operation,domain
 director_questions,Director reads questions,launchplane.question,launchplane.group_director,r,
 director_decisions,Director reads decisions,launchplane.decision,launchplane.group_director,r,
 director_turns,Director reads private turns,launchplane.turn,launchplane.group_director,r,
-agent_ask,Agent submits a question,launchplane.question,launchplane.group_agent,c,
-agent_questions,Agent reads their questions,launchplane.question,launchplane.group_agent,r,"[('create_uid', '=', user.id)]"
-agent_propose,Agent submits a reading,launchplane.decision,launchplane.group_agent,c,
-agent_decisions,Agent reads answers to their questions,launchplane.decision,launchplane.group_agent,r,"[('question_id.create_uid', '=', user.id)]"
-agent_turns,Agent reads what the Director wrote on their questions,launchplane.turn,launchplane.group_agent,r,"[('question_id.create_uid', '=', user.id)]"
+agent_ask,Seat submits a question,launchplane.question,launchplane.group_agent,c,
+agent_questions,Seat reads their questions,launchplane.question,launchplane.group_agent,r,"[('create_uid', '=', user.id)]"
+agent_propose,Seat submits a reading,launchplane.decision,launchplane.group_agent,c,
+agent_decisions,Seat reads answers to their questions,launchplane.decision,launchplane.group_agent,r,"[('question_id.create_uid', '=', user.id)]"
+agent_turns,Seat reads what the Director wrote on their questions,launchplane.turn,launchplane.group_agent,r,"[('question_id.create_uid', '=', user.id)]"
 watch_questions,Watch reads questions,launchplane.question,launchplane.group_watch_viewer,r,
 watch_decisions,Watch reads decisions,launchplane.decision,launchplane.group_watch_viewer,r,

@@ -86,6 +86,9 @@ Odoo keeps its existing declaration under `odoo`. Declare the source once. A web
 On a saved Product form, use **Testing and preview placement**. Enter `testing` or a numbered lane
 such as `preview-17`, select an attached host, and choose **Assign host**. This assigns that lane only.
 
+A Seat can assign an empty lane for a held product. Its destinations are hosts already visible through
+its held products or unused hosts. An administrator can perform placements outside that selection.
+
 An operator using the Launchplane bearer can send `POST /lanes/example-shop/testing/host` with
 `{"host":"testing-worker"}`. Repeating the same placement is safe. Retire any remaining instance, service
 or route, clear the lane's data, and finish its requests before changing hosts. An agent cannot choose

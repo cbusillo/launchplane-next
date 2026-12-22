@@ -57,12 +57,13 @@ def wait_fingerprint(error: str) -> str:
 
 EXPECTED_WORK_SECONDS = 60
 EXPECTED_WORK_SETTING = "launchplane.expected_work_seconds"
+ACTOR_GROUPS = "base.group_system,launchplane.group_director,launchplane.group_staff,launchplane.group_agent"
+ACTOR_LINKS = ("asked_by_id", "cancel_asked_by_id")
 REQUEST_LINKS = (
     "product_id",
     "lane_id",
     "blocked_by_id",
-    "asked_by_id",
-    "cancel_asked_by_id",
+    *ACTOR_LINKS,
     "release_asked_by_id",
     "rollback_of_id",
     "rollback_to_id",
@@ -225,8 +226,10 @@ class MoveRequest(models.Model):
     generation = fields.Char(required=True, default=generate_release)
     lane_id = fields.Many2one("launchplane.lane.registration", readonly=True, index=True)
     host_id = fields.Many2one("launchplane.host", readonly=True, index=True)
-    asked_by_id = fields.Many2one("res.users", string="Requesting user", readonly=True, ondelete="set null")
-    cancel_asked_by_id = fields.Many2one("res.users", string="Cancelling user", readonly=True, ondelete="set null")
+    asked_by_id = fields.Many2one("res.users", string="Requesting user", readonly=True, ondelete="set null", groups=ACTOR_GROUPS)
+    cancel_asked_by_id = fields.Many2one(
+        "res.users", string="Cancelling user", readonly=True, ondelete="set null", groups=ACTOR_GROUPS
+    )
     asked_by = fields.Char(string="Requested by", readonly=True)
     retry_at = fields.Datetime(readonly=True, index=True)
     wait_error_digest = fields.Char(readonly=True, groups="base.group_no_one")
@@ -531,16 +534,17 @@ def readable_ids(targets: models.BaseModel) -> set[int]:
 
 
 def readable_links(rows: MoveRequest) -> dict[str, set[int]]:
-    actors = readable_ids(rows["asked_by_id"] | rows["cancel_asked_by_id"] | rows["release_asked_by_id"])
+    actors: set[int] = set()
+    if rows.fields_get(["asked_by_id"], ["type"]):
+        actors = readable_ids(rows["asked_by_id"] | rows["cancel_asked_by_id"])
     return {
         "product_id": readable_ids(rows["product_id"]),
         "lane_id": readable_ids(rows["lane_id"]),
         "blocked_by_id": readable_ids(rows["blocked_by_id"]),
         "rollback_of_id": readable_ids(rows["rollback_of_id"]),
         "rollback_to_id": readable_ids(rows["rollback_to_id"]),
-        "asked_by_id": actors,
-        "cancel_asked_by_id": actors,
-        "release_asked_by_id": actors,
+        **dict.fromkeys(ACTOR_LINKS, actors),
+        "release_asked_by_id": readable_ids(rows["release_asked_by_id"]),
     }
 
 
@@ -586,7 +590,7 @@ def as_request(row: MoveRequest, *, links: Mapping[str, set[int]] | None = None)
     data["overdue"] = bool(row.overdue)
     allowed = readable_links(row) if links is None else links
     for link in REQUEST_LINKS:
-        target = row[link].id
+        target = row[link].id if allowed[link] else None
         data[link] = target if target in allowed[link] else None
     return Request.model_validate(data | {"asked_at": data["create_date"], "replaced_by": row["replaced_by_id"].id or None})
 

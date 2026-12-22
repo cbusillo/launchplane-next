@@ -30,6 +30,14 @@ class Product(models.Model):
     releases_held = fields.Boolean(string="Hold releases", groups="base.group_system", copy=False)
     backup_binding = fields.Char(string="Host backup binding", groups="base.group_system", copy=False)
     host_id = fields.Many2one("launchplane.host", ondelete="restrict", groups="base.group_system")
+    seat_user_ids = fields.Many2many(
+        "res.users",
+        "launchplane_seat_product_rel",
+        "product_id",
+        "user_id",
+        groups="base.group_system",
+        copy=False,
+    )
     _unique_name = models.Constraint("unique(name)", "A product name identifies one product.")
     client_id = fields.Many2one(
         related="team_id.portal_partner_id", string="Client", readonly=False, store=True, required=True, copy=True

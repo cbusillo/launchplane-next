@@ -569,6 +569,7 @@ class TestDecisions(TransactionCase):
         product = self.env["launchplane.product"].create(
             {"name": "client-questions", "client_id": client["partner_id"].id, "responsible_id": self.director.id}
         )
+        self.agent.write({"launchplane_seat_product_ids": [fields.Command.link(product.ids[0])]})
         question = self.questions.create(self._question_values(step=False, product_id=product.id))
         self._press(question, "action_choose", 0)
         for model in ("launchplane.question", "launchplane.decision"):
@@ -594,7 +595,7 @@ class TestSeatApi(HttpCase):
         director = cast(models.BaseModel, new_test_user(self.env, login="decisions-api-director", groups=groups))  # pyright: ignore[reportUnknownArgumentType]
         keys = self.env["res.users.apikeys"].with_user(agent)
         # noinspection PyProtectedMember,PyUnresolvedReferences
-        key = keys._generate("rpc", "seat fixture", datetime.now(UTC).replace(tzinfo=None) + timedelta(days=1))  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
+        key = keys._generate("launchplane", "seat fixture", datetime.now(UTC).replace(tzinfo=None) + timedelta(days=1))  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
 
         def call(model: str, method: str, **body: object) -> object:
             reply = self.url_open(f"/json/2/{model}/{method}", headers={"Authorization": f"Bearer {key}"}, json=body)  # pyright: ignore[reportUnknownMemberType]

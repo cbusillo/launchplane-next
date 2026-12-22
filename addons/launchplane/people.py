@@ -1,10 +1,13 @@
 from typing import Literal, Protocol, cast
 from urllib.parse import urlsplit
 
-from odoo import api, models
+from odoo import api, fields, models
 
 from .reports import Product as ProductRecord
 from .requests import records
+
+SEAT = "launchplane.group_agent"
+SEAT_SCOPE = "launchplane"
 
 
 class Configuration(Protocol):
@@ -24,8 +27,8 @@ class Groups(models.Model):
     def _get_user_type_groups(self) -> models.BaseModel:
         # noinspection PyProtectedMember,PyUnresolvedReferences,PyUnnecessaryCast
         groups = cast(models.BaseModel, super()._get_user_type_groups())  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
-        agent = self.env.ref("launchplane.group_agent", raise_if_not_found=False)
-        return groups | agent if agent else groups
+        seat = self.env.ref(SEAT, raise_if_not_found=False)
+        return groups | seat if seat else groups
 
 
 def has_group(env: api.Environment, name: str) -> bool:
@@ -62,18 +65,48 @@ def is_director_client(client: models.BaseModel) -> bool:
     return is_director(actor) and actor.user["partner_id"] == client
 
 
+class Users(models.Model):
+    _inherit = "res.users"
+
+    launchplane_seat_product_ids = fields.Many2many(
+        "launchplane.product",
+        "launchplane_seat_product_rel",
+        "user_id",
+        "product_id",
+        string="Held products",
+        groups="base.group_system",
+        copy=False,
+    )
+
+
+def is_seat(env: api.Environment | None) -> bool:
+    return bool(env and env.uid and has_group(env, SEAT))
+
+
 def can_operate(env: api.Environment) -> bool:
-    return not has_group(env, "launchplane.group_client") and (env.is_admin() or has_group(env, "launchplane.group_agent"))
+    return not has_group(env, "launchplane.group_client") and (env.is_admin() or is_seat(env))
 
 
 def can_read_host(env: api.Environment) -> bool:
-    return can_operate(env) or (not has_group(env, "launchplane.group_client") and has_group(env, "launchplane.group_staff"))
+    return not is_seat(env) and (
+        can_operate(env) or (not has_group(env, "launchplane.group_client") and has_group(env, "launchplane.group_staff"))
+    )
 
 
 def can_hold_testing(env: api.Environment, *, keep: bool) -> bool:
     if has_group(env, "launchplane.group_staff") or has_group(env, "base.group_system"):
         return True
-    return not keep and (has_group(env, "launchplane.group_client") or has_group(env, "launchplane.group_agent"))
+    return not keep and (has_group(env, "launchplane.group_client") or is_seat(env))
+
+
+def can_work_on(env: api.Environment, product: str | int) -> bool:
+    if not can_operate(env):
+        return False
+    if not is_seat(env):
+        return True
+    products = records(env(su=False), ProductRecord)
+    field_name = "id" if isinstance(product, int) else "name"
+    return bool(env.user["active"] and products.search_count([(field_name, "=", product)], limit=1))
 
 
 def visible_products(env: api.Environment) -> set[int] | None:
