@@ -81,8 +81,9 @@ export LAUNCHPLANE_BED_ALLOCATION="$allocation"
 
 modules=("$executor")
 blocked=0
-builds=$(uv run python -c 'from tests.recorded_git_host import RUN, LATER_RUN, build_of; print(build_of(RUN), build_of(LATER_RUN))')
-if sudo lxc exec "$scratch" -- bash -ec 'for image; do docker pull "$image"; done' trial $builds > "$out/tk-pull.log" 2>&1; then
+builds=$(uv run python -c 'from tests.recorded_git_host import RUN, LATER_RUN, build_of; print(build_of(RUN), build_of(LATER_RUN), sep="\n")')
+mapfile -t images <<< "$builds"
+if { sudo lxc exec "$scratch" -- bash -ec 'for image; do docker pull "$image"; done' trial "${images[@]}"; } > "$out/tk-pull.log" 2>&1; then
     modules=("$odoo" "$executor")
 else
     grep -F "$odoo::" "$out/selected.txt" > "$out/blocked-tk.txt"
