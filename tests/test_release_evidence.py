@@ -106,19 +106,19 @@ def actions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Actions
         assert request.url.path.startswith(prefix)
         route = request.url.path.removeprefix(prefix).split("/")
         if route[0] == "workflows":
-            run = runs[f".github/workflows/{route[1]}"]
+            selected = runs[f".github/workflows/{route[1]}"]
             assert request.url.params["head_sha"] == SHA
             assert request.url.params["branch"] == "main"
             assert request.url.params["event"] == "push"
-            return httpx2.Response(200, json={"total_count": 1, "workflow_runs": [run]})
-        number = int(route[1])
+            return httpx2.Response(200, json={"total_count": 1, "workflow_runs": [selected]})
+        requested_id = int(route[1])
         if route[2:] == ["artifacts"]:
-            listed = [artifact for artifact in artifacts.values() if artifact["workflow_run"]["id"] == number]
+            listed = [artifact for artifact in artifacts.values() if artifact["workflow_run"]["id"] == requested_id]
             return httpx2.Response(200, json={"total_count": len(listed), "artifacts": listed})
         if route[2:] == ["jobs"]:
             assert request.url.params["filter"] == "all"
-            return httpx2.Response(200, json={"total_count": len(jobs[number]), "jobs": jobs[number]})
-        return httpx2.Response(200, json=next(run for run in runs.values() if run["id"] == number))
+            return httpx2.Response(200, json={"total_count": len(jobs[requested_id]), "jobs": jobs[requested_id]})
+        return httpx2.Response(200, json=next(entry for entry in runs.values() if entry["id"] == requested_id))
 
     with GitHub(transport=httpx2.MockTransport(respond), http_cache=False) as client:
         yield Actions(client, collection, runs, jobs, artifacts, reports)

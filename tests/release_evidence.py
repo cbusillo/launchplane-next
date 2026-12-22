@@ -13,7 +13,7 @@ from githubkit import GitHub
 from githubkit.exception import GitHubException
 
 # noinspection PyPackageRequirements
-from githubkit_schemas.v2026_03_10.models import Artifact, Job, WorkflowRun  # pyright: ignore[reportMissingTypeStubs]
+from githubkit_schemas.v2026_03_10.models import Artifact, ArtifactPropWorkflowRun, Job, WorkflowRun  # pyright: ignore[reportMissingTypeStubs]
 from pydantic import ValidationError
 
 from deploy.odoo.production.bed_pass import git_read, unique_fields
@@ -125,7 +125,7 @@ def check_job(
         if (
             artifact.expired
             or not 0 < artifact.size_in_bytes <= MAX_REPORT_BYTES
-            or not origin
+            or not isinstance(origin, ArtifactPropWorkflowRun)
             or (origin.id, origin.head_sha, origin.head_branch, origin.repository_id, origin.head_repository_id)
             != (run.id, run.head_sha, "main", run.repository.id, run.repository.id)
         ):
@@ -157,6 +157,7 @@ def workflow_results(
         raise ValueError(f"{workflow} needs exactly one push run for {revision} on main. Assigned cases: {expected}.")
     run = response.workflow_runs[0]
     attempt = completed_attempt(run, workflow, revision)
+    # noinspection PyTypeChecker
     jobs = list(
         client.rest.paginate(
             actions.list_jobs_for_workflow_run, lambda page: page.parsed_data.jobs, OWNER, REPO, run.id, filter_="all"
@@ -172,6 +173,7 @@ def workflow_results(
             number = job.run_attempt
             if not isinstance(number, int) or number < first_attempt:
                 raise ValueError(f"{name} did not report cases after attempt {first_attempt} planned the run: {expected[name]}.")
+    # noinspection PyTypeChecker
     artifacts = {
         artifact.id: artifact
         for artifact in client.rest.paginate(
