@@ -6,7 +6,6 @@ import signal
 import subprocess
 import sys
 import time
-from collections import Counter
 from collections.abc import Generator, Iterable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
@@ -22,7 +21,8 @@ from tests.backup_fixture import Bed, allocated_control_url
 from tests.bed_booking import BookingLost, book_beds, run_while_booked
 from tests.bed_dns import write_guest_wrapper
 from tests.bed_host import ACTIVE_PAIRS, Guest, Pair
-from tests.nightly_results import group_plan_file, has_case_started, nightly_receipt
+from tests.nightly_results import has_case_started, nightly_receipt, read_group_plan, shard_results
+from tests.release_evidence import recorded_results
 
 PAIR_READY_SECONDS = 30
 BACKUP_MODULE = "tests/test_bed_backup.py"
@@ -82,13 +82,6 @@ def booking(host: str) -> Generator[subprocess.Popen[str]]:
     remote = Path(__file__).with_name("bed_host.py").read_text()
     with book_beds("ssh", host, ["python3", "-u", "-c", remote]) as lock:
         yield lock
-
-
-def read_group_plan(collection: dict[str, list[str]], path: Path) -> dict[str, list[str]]:
-    planned: dict[str, list[str]] = json.loads(group_plan_file(path).read_text(), object_pairs_hook=unique_fields)
-    if Counter(case for group in planned.values() for case in group) != Counter(collection.keys()):
-        raise ValueError("Bed groups must account for every independently collected case exactly once.")
-    return planned
 
 
 def exchange(lock: subprocess.Popen[str], command: str) -> Any:  # noqa: ANN401 the remote reply depends on the action
@@ -220,6 +213,11 @@ def exercise_allocation(
         started = has_case_started(assignment)
         if status and (final or started):
             lease.fail_group(number, status, folder, started=started)
+            if started:
+                try:
+                    shard_results(assignment)
+                except ValueError as error:
+                    sys.stderr.write(f"Studio group {number}: {error}\n")
         if reachable and bed is not None and lease.lock.poll() is None and not lease.cancelled.is_set():
             capture_guest_status(lease, bed, folder)
         return status
@@ -395,8 +393,10 @@ def save_durations(output: Path) -> None:
                         stream.write(f"{entry['duration']:.2f}s {entry['when']} {entry['nodeid']}\n")
 
 
-def write_receipt(output: Path, collection: dict[str, list[str]], revision: str, run: str, group_count: int) -> None:
-    receipt = nightly_receipt(output, collection, revision, run, bed_modules(Path.cwd(), revision), group_count)
+def write_receipt(
+    output: Path, collection: dict[str, list[str]], revision: str, run: str, group_count: int, github: dict[str, str | None]
+) -> None:
+    receipt = nightly_receipt(output, collection, revision, run, bed_modules(Path.cwd(), revision), group_count, github=github)
     backups = {node for node in collection if node.partition("::")[0] == BACKUP_MODULE}
     if not backups or not backups <= set(receipt["passed"]):
         raise ValueError("Every collected backup case must pass.")
@@ -405,6 +405,20 @@ def write_receipt(output: Path, collection: dict[str, list[str]], revision: str,
     except OSError as error:
         sys.stderr.write(f"Could not save group timings: {error}\n")
     sys.stdout.write(json.dumps(receipt, sort_keys=True) + "\n")
+
+
+def qualify(args: argparse.Namespace, groups: list[Group], collection: dict[str, list[str]]) -> bool:
+    revision, run = args.qualify
+    assignment = {group.name: group.cases for group in groups}
+    github = recorded_results(args.github_results, revision, collection, assignment) if args.github_results else {}
+    server = [
+        Group(group.name, remaining) for group in groups if (remaining := [node for node in group.cases if node not in github])
+    ]
+    planned = qualification_groups(server, historical_durations(args.durations))
+    if not run_groups(args.host, args.identity, args.output, planned, full=True):
+        return False
+    write_receipt(args.output, collection, revision, run, len(planned), github)
+    return True
 
 
 def interrupted(number: int, _frame: FrameType | None) -> None:
@@ -431,12 +445,14 @@ def main() -> int:
     mode.add_argument("--retire-template", nargs=2, metavar=("BED_NUMBER", "ALLOCATION_ID"))
     parser.add_argument("--reverse", action="store_true")
     parser.add_argument("--durations", type=Path)
+    parser.add_argument("--github-results", type=Path, help="Use the verified GitHub results for this commit.")
     args = parser.parse_args()
     os.umask(0o077)
     for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, interrupted)
     try:
-        if recovery := args.retire or args.retire_template:
+        recovery = args.retire or args.retire_template
+        if recovery:
             number, label = recovery
             recover(args.host, Pair(int(number), label), template=bool(args.retire_template))
             return 0
@@ -449,17 +465,12 @@ def main() -> int:
             parser.error("Choose distinct groups named by the full bed collection.")
         groups = [Group(name, planned[name]) for name in names]
         if args.qualify:
-            groups = qualification_groups(groups, historical_durations(args.durations))
-        elif args.reverse:
+            return 0 if qualify(args, groups, collection) else 1
+        if args.reverse:
             groups.reverse()
-        if not run_groups(args.host, args.identity, args.output, groups, full=bool(args.qualify)):
-            return 1
-        if args.qualify:
-            revision, run = args.qualify
-            write_receipt(args.output, collection, revision, run, len(groups))
+        return 0 if run_groups(args.host, args.identity, args.output, groups) else 1
     except (RuntimeError, ValueError, OSError) as error:
         parser.exit(1, f"{error}\n")
-    return 0
 
 
 if __name__ == "__main__":
