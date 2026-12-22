@@ -1051,7 +1051,7 @@ class RequestStore:
                 [
                     ("lane_id", "=", row["lane_id"].id),
                     ("testing_settings_move", "=", True),
-                    ("stands", "=", Stands.FAILED),
+                    ("stands", "in", [Stands.FAILED, Stands.CANCELLED]),
                     ("ended_at", ">=", applied.ended_at),
                 ],
                 limit=1,

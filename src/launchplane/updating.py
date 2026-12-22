@@ -249,9 +249,12 @@ def on_plain_data(move: Move, of: Copying, copy: DataSet, source: DataSet) -> De
         return use or steps.OperatorWait("The site is in maintenance. Its plain data is not ready.")
     start = steps.StartInstance(move.target, plain, use, move.generation)
     if applying_testing_settings(move):
-        step = check_testing_update(
-            move, start, checked_copy=source.testing_copy or of.inspect(source).testing_copy, merged_from=copy.data_set
-        )
+        verified = of.inspect(source)
+        if verified.storage_error:
+            return steps.Reread(verified.storage_error)
+        if not verified.testing_copy:
+            return steps.OperatorWait("The merged testing data's restore receipt could not be verified.")
+        step = check_testing_update(move, start, checked_copy=True, merged_from=copy.data_set)
         if step != start:
             return step
     return final_candidate(move, judged, candidate, source.data_set, copy.data_set) if candidate else start

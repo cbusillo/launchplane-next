@@ -2879,6 +2879,8 @@ class TestReleaseReviews(HttpCase):
             self.assertEqual(recovery.status_code, 202, recovery.text)
             undo = model.browse(recovery.json()["id"])
             self.assertIsNotNone(self.store.settings_before_testing_move(str(undo.generation)))
+            model.browse(failed.json()["id"]).record_end(Stands.CANCELLED, {"release_verdict": Verdict.ABANDONED})
+            self.assertIsNotNone(self.store.settings_before_testing_move(str(undo.generation)))
 
     def test_manual_refresh_does_not_reuse_a_recent_copy_of_displaced_production_data(self) -> None:
         request = self.store.admit(Asked(product=self.proof.product, lane="testing", work=Work.REFRESH), self.env.uid, "new-source")
