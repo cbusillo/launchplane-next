@@ -36,14 +36,21 @@
                 <field name="answer" invisible="1"/>
                 <field name="choices" invisible="1"/>
                 <sheet>
-                    <div class="oe_title">
-                        <field name="product_id" class="text-muted" options="{'no_open': True}" invisible="not product_id"/>
-                        <h2><field name="subject"/></h2>
+                    <div class="lp_question">
+                        <div class="lp_question_side">
+                            <div class="oe_title">
+                                <field name="product_id" class="text-muted" options="{'no_open': True}" invisible="not product_id"/>
+                                <h2><field name="subject"/></h2>
+                            </div>
+                            <field name="brief" nolabel="1" class="d-block"/>
+                            <field name="source" class="d-block text-muted small mt-2"/>
+                            <widget name="launchplane_answer_box" part="answer" class="lp_answer"/>
+                        </div>
+                        <div class="lp_question_talk">
+                            <field name="conversation" nolabel="1" class="lp_conversation mt-4"/>
+                            <widget name="launchplane_answer_box" part="write" class="lp_write"/>
+                        </div>
                     </div>
-                    <field name="brief" nolabel="1" class="d-block"/>
-                    <field name="source" class="d-block text-muted small mt-2"/>
-                    <field name="conversation" nolabel="1" class="d-block mt-4"/>
-                    <widget name="launchplane_answer_box"/>
                 </sheet>
             </form>
         </field>

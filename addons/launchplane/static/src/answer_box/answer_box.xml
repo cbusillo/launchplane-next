@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <templates xml:space="preserve">
     <t t-name="launchplane.AnswerBox">
-        <div>
+        <div t-if="this.props.part === 'answer'">
             <div t-if="this.data.reading_id and this.data.answer" class="mt-3 text-muted">Replacing: <strong t-out="this.data.answer"/></div>
             <div t-if="this.data.reading_id" class="d-flex flex-wrap gap-2 mt-3">
                 <button type="button" class="btn btn-primary" t-att-disabled="this.locked"
@@ -24,12 +24,12 @@
                     <button t-if="this.data.answer" type="button" class="btn btn-link" t-on-click="() => this.changing = false">Keep it</button>
                 </div>
             </t>
-            <div class="d-flex align-items-end gap-2 mt-3">
-                <textarea class="form-control" rows="2" placeholder="Or write back" t-att-value="this.draft"
-                          t-on-input="(ev) => this.draft = ev.target.value" t-att-disabled="this.state.busy"/>
-                <button type="button" class="btn btn-primary" t-att-disabled="this.state.busy or !this.draft.trim()"
-                        t-on-click="() => this.send()">Send</button>
-            </div>
+        </div>
+        <div t-else="" class="d-flex align-items-end gap-2 mt-3">
+            <textarea class="form-control" rows="2" placeholder="Or write back" t-ref="this.boxRef" t-att-value="this.draft"
+                      t-on-input="(ev) => this.draft = ev.target.value" t-on-keydown="(ev) => this.onKeydown(ev)"/>
+            <button type="button" class="btn btn-primary" t-att-disabled="this.state.busy or !this.draft.trim()"
+                    t-on-click="() => this.send()">Send</button>
         </div>
     </t>
 </templates>

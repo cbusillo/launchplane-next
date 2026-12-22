@@ -1,4 +1,4 @@
-import { Component, onWillDestroy, proxy, useProps } from "@odoo/owl";
+import { Component, onWillDestroy, proxy, signal, t, useProps } from "@odoo/owl";
 import { registry } from "@web/core/registry";
 import { useService } from "@web/core/utils/hooks";
 import { standardWidgetProps } from "@web/views/widgets/standard_widget_props";
@@ -12,7 +12,8 @@ const SETTLE_TIME = 1_500;
 // without storing a status, and it saves the record before a button runs, which the Director cannot do.
 export class AnswerBox extends Component {
     static template = "launchplane.AnswerBox";
-    props = useProps({ ...standardWidgetProps });
+    props = useProps({ ...standardWidgetProps, part: t.string() });
+    boxRef = signal.ref();
 
     setup() {
         this.orm = useService("orm");
@@ -21,6 +22,9 @@ export class AnswerBox extends Component {
         this.newest = {};
         this.settleTimer = null;
         const resId = this.props.record.resId;
+        if (this.props.part !== "answer") {
+            return;
+        }
         this.newestMessage().then((newest) => (this.newest[resId] ??= newest), () => {});
         const timer = setInterval(() => this.refresh(), REFRESH_INTERVAL);
         onWillDestroy(() => {
@@ -121,10 +125,32 @@ export class AnswerBox extends Component {
         return this.run(method, { ...kwargs, context });
     }
 
-    send() {
+    async send() {
+        if (this.state.busy || !this.draft.trim()) {
+            return;
+        }
         const resId = this.props.record.resId;
-        return this.run("action_write_back", { text: this.draft }, () => (this.state.drafts[resId] = ""));
+        await this.run("action_write_back", { text: this.draft }, () => (this.state.drafts[resId] = ""));
+        this.boxRef()?.focus();
+    }
+
+    // On a computer Enter sends and Shift+Enter starts a line; on a phone return starts a line.
+    onKeydown(ev) {
+        if (ev.key !== "Enter") {
+            return;
+        }
+        ev.stopPropagation();
+        const command = ev.metaKey || ev.ctrlKey;
+        const touch = window.matchMedia("(pointer: coarse)").matches;
+        if (ev.isComposing || ev.keyCode === 229 || (!command && (ev.shiftKey || touch))) {
+            return;
+        }
+        ev.preventDefault();
+        this.send();
     }
 }
 
-registry.category("view_widgets").add("launchplane_answer_box", { component: AnswerBox });
+registry.category("view_widgets").add("launchplane_answer_box", {
+    component: AnswerBox,
+    extractProps: ({ attrs }) => ({ part: attrs.part }),
+});
