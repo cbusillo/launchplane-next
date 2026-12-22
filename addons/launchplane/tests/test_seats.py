@@ -1,6 +1,6 @@
 import runpy
-from collections.abc import Mapping
-from contextlib import nullcontext
+from collections.abc import Generator, Mapping
+from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
 from pathlib import Path
@@ -11,6 +11,7 @@ from unittest.mock import Mock, patch
 
 from odoo import api, fields, models
 from odoo.exceptions import AccessDenied, AccessError, ValidationError
+from odoo.orm.utils import SUPERUSER_ID
 from odoo.tests import HttpCase, TransactionCase
 from requests import Response
 
@@ -193,6 +194,12 @@ class TestSeats(HttpCase):
             # noinspection PyProtectedMember
             cast(SignInUsers, self.seat)._sync_authentik_groups(self.seat, {}, 1)  # pyright: ignore[reportPrivateUsage]
 
+    @staticmethod
+    @contextmanager
+    def _copy_transaction(store: RequestStore) -> Generator[api.Environment]:
+        with store.registry.cursor() as cr:
+            yield api.Environment(cr, SUPERUSER_ID, {})
+
     def _copy_post(self, suffix: str, body: Mapping[str, object], product: str | None = None) -> Response:
         return self.url_open(  # pyright: ignore[reportUnknownMemberType]
             f"/lanes/{product or self.first['name']}/{suffix}", headers=self.headers, json=dict(body), method="POST"
@@ -204,6 +211,7 @@ class TestSeats(HttpCase):
         with (
             patch.object(moves, "lane_host", return_value=Mock(id=None, is_default=True)),
             patch.object(moves, "read_admission_gate", return_value=Gate(process_secrets)),
+            patch.object(RequestStore, "transaction", self._copy_transaction),
         ):
             for suffix, work, body in (
                 ("testing/refresh", Work.REFRESH, {}),
@@ -260,6 +268,7 @@ class TestSeats(HttpCase):
         )
 
     def test_cancel_and_give_up_recheck_the_requester_and_product_in_the_forwarded_door(self) -> None:
+        self.other.write({"launchplane_seat_product_ids": [fields.Command.link(self.first.id)]})
         other = self._copy_request(self.first, self.other, Work.REFRESH, "testing")
         hidden = self._copy_request(self.second, self.other, Work.RETIRE, "preview-7")
         production = self._copy_request(self.first, self.seat, Work.MOVE, "production")
@@ -269,10 +278,10 @@ class TestSeats(HttpCase):
             patch.object(moves, "execution", side_effect=AssertionError("A refused request reached the host reader")),
         ):
             for action in ("cancel", "give-up"):
-                foreign = self._copy_request_action(hidden.ids[0], action)
-                missing = self._copy_request_action(hidden.ids[0] + 100000, action)
-                self.assertEqual((foreign.status_code, foreign.json()), (missing.status_code, missing.json()))
-                self.assertEqual(foreign.status_code, HTTPStatus.NOT_FOUND)
+                for number in (hidden.ids[0], hidden.ids[0] + 100000):
+                    unavailable = self._copy_request_action(number, action)
+                    self.assertEqual(unavailable.status_code, HTTPStatus.NOT_FOUND)
+                    self.assertEqual(unavailable.json(), {"error": f"Launchplane's record holds no request {number}."})
                 self.assertEqual(self._copy_request_action(other.ids[0], action).status_code, HTTPStatus.FORBIDDEN)
                 self.assertEqual(self._copy_request_action(production.ids[0], action).status_code, HTTPStatus.FORBIDDEN)
         other.record_end(Stands.CANCELLED)
@@ -283,6 +292,7 @@ class TestSeats(HttpCase):
             patch.object(operations, "call_operation", side_effect=self._forwarded),
             patch.object(moves, "request_host", return_value=None),
             patch.object(moves, "execution", return_value=nullcontext((host, store, lanes))),
+            patch.object(RequestStore, "transaction", self._copy_transaction),
             patch.object(moves, "can_leave_lane", return_value=True) as can_leave,
         ):
             for lane, work in (("testing", Work.REFRESH), ("preview-7", Work.RETIRE)):
@@ -303,6 +313,7 @@ class TestSeats(HttpCase):
         with (
             patch.object(moves, "lane_host", return_value=Mock(id=None, is_default=True)),
             patch.object(moves, "read_admission_gate", return_value=Gate(process_secrets)),
+            patch.object(RequestStore, "transaction", self._copy_transaction),
         ):
             refused = self._copy_post("testing/refresh", {"legacy_import": "a" * 64})
             self.assertEqual(refused.status_code, HTTPStatus.CONFLICT, refused.text)
