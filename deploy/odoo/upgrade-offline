@@ -276,11 +276,6 @@ else
             if [[ -d executor-tls/control ]]; then mark_backup_refused; fi
             exit 1
         fi
-        if [[ -d executor-tls/control ]]; then
-            require_control_backup
-        else
-            echo 'Skipping the control PBS check because its binding is absent. This release uses the checked offline recovery archive.' >&2
-        fi
     fi
     if "$production_install" && ! "$production_release" && [[ $source_image != "$candidate" ]]; then
         echo 'Production recovery needs the recorded image on the serving web. Finish the recorded upgrade first.' >&2
@@ -321,7 +316,7 @@ quiet() {
 run_image() {
     local build=$1
     shift
-    LAUNCHPLANE_ODOO_IMAGE="$build" quiet docker compose run --name "$one_off" --rm --pull never --no-deps -T odoo "$@" </dev/null
+    LAUNCHPLANE_ODOO_IMAGE="$build" quiet docker compose run --name "$one_off" --rm --pull never --no-deps -T "$@" </dev/null
 }
 db_admin() {
     docker compose exec -T db sh -ec 'export PGPASSWORD="$(cat /run/secrets/postgres_password)"; exec psql -XqAt -v ON_ERROR_STOP=1 -U postgres "$@"' psql "$@"
@@ -347,7 +342,7 @@ restore_data() {
 backup_data() {
     if [[ ! -f $archive ]]; then
         db_admin -d launchplane_odoo -c "SELECT coalesce(json_agg(DISTINCT jsonb_build_array(store_fname, checksum)), '[]') FROM ir_attachment WHERE store_fname IS NOT NULL AND store_fname <> ''" </dev/null > "$expected"
-        run_image "$source_image" odoo db -c /etc/odoo.conf dump launchplane_odoo - > "$archive.partial"
+        run_image "$source_image" odoo odoo db -c /etc/odoo.conf dump launchplane_odoo - > "$archive.partial"
         python3 control_archive.py check "$archive.partial" "$expected"
         mv "$archive.partial" "$archive"
     else
@@ -357,10 +352,21 @@ backup_data() {
 }
 
 upgrade_data() {
+    local result=0 wrapper=()
+    if "$production_release"; then
+        wrapper=(-e LAUNCHPLANE_MIGRATION=1 -e ODOO_WRAPPER_PYTHON=/run/launchplane-sign-in-python
+            -v "$PWD/production/sign-in-python:/run/launchplane-sign-in-python:ro")
+    fi
     touch "$work/migration-started"
     sync -f "$work"
-    run_image "$candidate" odoo -c /etc/odoo.conf -d launchplane_odoo \
-        -u authentik_sso,launchplane,helpdesk_mgmt_team_portal_scope --no-http --max-cron-threads=0 --stop-after-init
+    run_image "$candidate" "${wrapper[@]}" odoo odoo -c /etc/odoo.conf -d launchplane_odoo \
+        -u authentik_sso,launchplane,helpdesk_mgmt_team_portal_scope --no-http --max-cron-threads=0 --stop-after-init || result=$?
+    if "$production_release" && (( result == 65 )); then
+        echo 'The Odoo data update failed. Recovery will reject this build after restoring the earlier release.' >&2
+        touch "$work/check-failed"
+        sync -f "$work"
+    fi
+    return "$result"
 }
 
 select_compose_image() {
@@ -479,7 +485,14 @@ stage_production() {
 
 if [[ ! -f $activating ]]; then
     if "$new_upgrade"; then
-        if "$production_release"; then stage_production; fi
+        if "$production_release"; then
+            stage_production
+            if [[ -d executor-tls/control ]]; then
+                require_control_backup
+            else
+                echo 'Skipping the control PBS check because its binding is absent. This release uses the checked offline recovery archive.' >&2
+            fi
+        fi
         printf '%s\n' "${work##*/}" > "$pending.new"
         mv "$pending.new" "$pending"
         sync -f "$work"
@@ -504,7 +517,7 @@ if [[ ! -f $activating ]]; then
         fi
         upgrade_data
         if "$production_install"; then
-            trap 'if (( $? != 75 )); then touch "$work/check-failed"; sync -f "$work"; fi' ERR
+            trap 'result=$?; if (( result < 125 && result != 75 )); then touch "$work/check-failed"; sync -f "$work"; fi' ERR
             # shellcheck source=deploy/odoo/configure-sign-in
             source ./configure-sign-in
             LAUNCHPLANE_ODOO_IMAGE="$image" quiet configure_sign_in --production
