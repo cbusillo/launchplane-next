@@ -695,7 +695,7 @@ def switch_or_check(
             for event in completed_updates(move.done)
             if event.target == move.target
             and event.generation == move.generation
-            and event.use.data_set == (merged_from or candidate.data_set)
+            and event.use.data_set in (candidate.data_set, merged_from)
             and event.testing_endpoints
         }
         if proofs - completed:

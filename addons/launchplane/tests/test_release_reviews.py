@@ -2812,8 +2812,8 @@ class TestReleaseReviews(HttpCase):
             }
         )
         with self._routine_publisher() as (_, headers):
-            description = dict(self.product["description"])
-            publisher = description.pop("publisher")
+            description = dict(cast(dict[str, object], self.product["description"]))
+            publisher = cast(dict[str, object], description.pop("publisher"))
             description["odoo"] = publisher | {
                 "addons_path": ["/odoo/addons"],
                 "modules": ["base"],
@@ -2840,7 +2840,7 @@ class TestReleaseReviews(HttpCase):
             self._finish_testing(model.browse(legacy.id), self.reading)
             route = f"/lanes/{self.product.name}"
             selection = {"sign_in_provider": "launchplane.fixture_sign_in"}
-            for lane in ("production", "preview-7"):
+            for lane in ("production", "preview-7", "testing"):
                 response = self.url_open(f"{route}/{lane}/settings", json={"sizing": None}, headers=headers)  # pyright: ignore[reportUnknownMemberType]
                 self.assertEqual(response.status_code, 403, response.text)
             unknown = self.url_open(f"{route}/testing/settings", json={"sign_in_provider": "unknown"}, headers=headers)  # pyright: ignore[reportUnknownMemberType]
@@ -2853,7 +2853,7 @@ class TestReleaseReviews(HttpCase):
                 deploy = model.browse(admitted.json()["id"])
                 product = self.store.product_for_move(str(deploy.generation))
                 self.assertEqual(product.testing_settings, expected)
-                self.assertIsNotNone(self.store.testing_settings_before_move(str(deploy.generation)))
+                self.assertIsNotNone(self.store.settings_before_testing_move(str(deploy.generation)))
                 if number == 0:
                     undone = self.url_open(  # pyright: ignore[reportUnknownMemberType]
                         f"{route}/testing/settings", json={"sign_in_provider": None}, headers=headers
@@ -2870,6 +2870,15 @@ class TestReleaseReviews(HttpCase):
                     provider["validation_endpoint"], "https://id.example.test/userinfo" if expected else "https://disabled.invalid/"
                 )
                 self._finish_testing(deploy, self.reading)
+            self.url_open(f"{route}/testing/settings", json=selection, headers=headers)  # pyright: ignore[reportUnknownMemberType]
+            failed = self._run_move(headers | {"Idempotency-Key": "test-sign-in-failed"})
+            self.assertEqual(failed.status_code, 202, failed.text)
+            self._finish_testing(model.browse(failed.json()["id"]), self.reading, done=False)
+            self.url_open(f"{route}/testing/settings", json={"sign_in_provider": None}, headers=headers)  # pyright: ignore[reportUnknownMemberType]
+            recovery = self._run_move(headers | {"Idempotency-Key": "test-sign-in-recovery"})
+            self.assertEqual(recovery.status_code, 202, recovery.text)
+            undo = model.browse(recovery.json()["id"])
+            self.assertIsNotNone(self.store.settings_before_testing_move(str(undo.generation)))
 
     def test_manual_refresh_does_not_reuse_a_recent_copy_of_displaced_production_data(self) -> None:
         request = self.store.admit(Asked(product=self.proof.product, lane="testing", work=Work.REFRESH), self.env.uid, "new-source")

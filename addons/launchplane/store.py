@@ -90,6 +90,7 @@ from .requests import (
     LaneRegistration,
     MoveRequest,
     RequestKey,
+    applied_settings_request,
     applied_to_lane,
     as_request,
     is_routine_lane,
@@ -1030,16 +1031,33 @@ class RequestStore:
             return request["applied_settings"] or {}
         return applied_to_lane(request)
 
-    def testing_settings_before_move(self, generation: str) -> Product | None:
+    def settings_before_testing_move(self, generation: str) -> Product | None:
         with self.transaction() as env:
             row = records(env, MoveRequest).search([("generation", "=", generation)], limit=1)
             if not row.testing_settings_move:
                 return None
-            previous = applied_to_lane(row)
+            model = records(env, MoveRequest)
+            applied = applied_settings_request(row)
+            previous: dict[str, object] = applied["applied_settings"] or {}
             product = self.description(row["product_id"])
-            original = product.with_testing_settings(previous).with_lane_size(previous)
             selected = product.with_testing_settings(self.move_settings(row))
-            return original if original.testing_settings != selected.testing_settings else None
+            try:
+                original = product.with_testing_settings(previous).with_lane_size(previous)
+            except ProductError, ValueError:
+                return product.with_lane_size(previous)
+            if original.testing_settings != selected.testing_settings:
+                return original
+            if applied and model.search_count(
+                [
+                    ("lane_id", "=", row["lane_id"].id),
+                    ("testing_settings_move", "=", True),
+                    ("stands", "=", Stands.FAILED),
+                    ("ended_at", ">=", applied.ended_at),
+                ],
+                limit=1,
+            ):
+                return original
+            return None
 
     def release_backup_wait(self, generation: str) -> tuple[BackupRefusal | None, bool]:
         with self.transaction() as env:

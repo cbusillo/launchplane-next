@@ -991,10 +991,7 @@ def test_a_same_build_move_cannot_report_a_disabled_service_as_applied() -> None
     assert proxy.loaded_to(WEB_ADDRESS) == old
 
 
-@pytest.mark.parametrize("account_matches", [True, False])
-def test_a_same_build_settings_deploy_checks_a_private_copy_and_can_be_reversed(
-    monkeypatch: pytest.MonkeyPatch, account_matches: bool
-) -> None:
+def settings_deploy_lane(monkeypatch: pytest.MonkeyPatch) -> tuple[Lanes, PretendProxy, str, str]:
     lanes, proxy, old = restored_lane(monkeypatch)
     mount_release_overlays(monkeypatch, proxy)
     inspect = proxy.host.inspect_data
@@ -1005,11 +1002,19 @@ def test_a_same_build_settings_deploy_checks_a_private_copy_and_can_be_reversed(
         return found.model_copy(update={"overlay_state": state})
 
     monkeypatch.setattr(proxy.host, "inspect_data", inspect_overlay)
-    selected = selected_testing_service()
-    original = selected.model_copy(update={"testing_settings": {}})
     source = proxy.host.instances[old].data_set
     assert source is not None
     proxy.host.data_sets[source] = proxy.host.data_sets[source].model_copy(update={"testing_copy": True})
+    return lanes, proxy, old, source
+
+
+@pytest.mark.parametrize("account_matches", [True, False])
+def test_a_same_build_settings_deploy_checks_a_private_copy_and_can_be_reversed(
+    monkeypatch: pytest.MonkeyPatch, account_matches: bool
+) -> None:
+    lanes, proxy, old, source = settings_deploy_lane(monkeypatch)
+    selected = selected_testing_service()
+    original = selected.model_copy(update={"testing_settings": {}})
     run_once = proxy.host.run_once
 
     def check(update: Update, by: Witness) -> CommandResult:
@@ -1033,8 +1038,32 @@ def test_a_same_build_settings_deploy_checks_a_private_copy_and_can_be_reversed(
     undo = lanes.move_with_backup(BUILD_A, LATER, 1, Witness(generation=LATER, attempt=1), original=selected)
     assert undo.outcome == Outcome.SWITCHED
     receiving = proxy.loaded_to(WEB_ADDRESS)
-    assert receiving is not None
     assert proxy.host.instances[receiving].settings_revision == original.settings_revision
+
+
+@pytest.mark.parametrize("interruption", ["seal", "merge"])
+def test_a_settings_deploy_rechecks_the_merged_copy_after_an_interruption(
+    monkeypatch: pytest.MonkeyPatch, interruption: str
+) -> None:
+    lanes, proxy, old, _source = settings_deploy_lane(monkeypatch)
+    selected = selected_testing_service()
+    original = selected.model_copy(update={"testing_settings": {}})
+    monkeypatch.setattr(lanes, "read_product", Mock(return_value=selected))
+    overlay = proxy.host.overlay_step
+
+    def interrupted(step: steps.OverlayStep) -> None:
+        overlay(step)
+        if step.operation == interruption:
+            raise LaunchplaneKilled("Worker stopped after storage changed.")
+
+    monkeypatch.setattr(proxy.host, "overlay_step", interrupted)
+    with pytest.raises(LaunchplaneKilled):
+        lanes.move_with_backup(BUILD_A, GENERATION, 1, first(), original=original)
+    assert proxy.loaded_to(WEB_ADDRESS) == BACK_SOON
+    monkeypatch.setattr(proxy.host, "overlay_step", overlay)
+    result = lanes.move_with_backup(BUILD_A, GENERATION, 2, first(2), original=original)
+    assert result.outcome == Outcome.SWITCHED
+    assert proxy.loaded_to(WEB_ADDRESS) != old
 
 
 def test_a_settings_deploy_refuses_unchecked_testing_data(monkeypatch: pytest.MonkeyPatch) -> None:

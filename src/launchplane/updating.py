@@ -7,8 +7,8 @@ from launchplane import copying, maintenance, plan, steps
 from launchplane.backup import BackupFacts
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.copying import Copying
-from launchplane.instance import BACK_SOON, DataSet, DataSetUse, InstanceState, LaneReading, Verdict, WrittenRoute
-from launchplane.judge import Work, bot_mount_of, is_loaded_as_written, judge
+from launchplane.instance import BACK_SOON, DataSet, DataSetUse, InstanceState, LaneReading, RunningInstance, Verdict, WrittenRoute
+from launchplane.judge import Judgement, Work, bot_mount_of, is_loaded_as_written, judge
 from launchplane.plan import Move
 from launchplane.steps import Done, GiveUp, MoveResult, Outcome, Stop, Wait
 
@@ -229,26 +229,46 @@ def merge_step(move: Move, of: Copying, copy: DataSet, cancel: steps.Cancel | No
         return steps.OperatorWait("The site is in maintenance. Its base data set could not be identified.")
     if copy.overlay_state == "sealed":
         return steps.OverlayStep("merge", source.data_set, copy.data_set)
+    refused = any(
+        isinstance(event, steps.CheckRefused | steps.StartRefused) and event.container in own_parts(move) for event in move.done
+    )
+    if refused or (applying_testing_settings(move) and given_up(move)):
+        return back_step(move, of)
+    return on_plain_data(move, of, copy, source)
+
+
+def on_plain_data(move: Move, of: Copying, copy: DataSet, source: DataSet) -> Decided:
     prefix, separator, token = move.fresh.container.rpartition("-")
     plain = f"{prefix}{separator}plain{token}"
-    if any(isinstance(event, steps.CheckRefused | steps.StartRefused) and event.container in own_parts(move) for event in move.done):
-        return back_step(move, of)
     candidate = next((part for part in move.lane.instances if part.generation == move.generation and not part.is_update), None)
     judged = judge(move.lane, move.product, Work.END_MAINTENANCE)
-    if candidate:
-        step = plan.switch_or_check(
-            replace(move, judged=judged, replacement_data_set=source.data_set),
-            candidate,
-            merged_from=copy.data_set if candidate.data_set == source.data_set else None,
-        )
-        return replace(step, after_merge=True) if isinstance(step, steps.Switch) else step
+    if candidate and not applying_testing_settings(move):
+        return final_candidate(move, judged, candidate, source.data_set, copy.data_set)
     use = plan.prepared(judged, source.data_set, None, move.product, move.done)
     if not isinstance(use, DataSetUse):
         return use or steps.OperatorWait("The site is in maintenance. Its plain data is not ready.")
-    return steps.StartInstance(move.target, plain, use, move.generation)
+    start = steps.StartInstance(move.target, plain, use, move.generation)
+    if applying_testing_settings(move):
+        step = check_testing_update(
+            move, start, checked_copy=source.testing_copy or of.inspect(source).testing_copy, merged_from=copy.data_set
+        )
+        if step != start:
+            return step
+    return final_candidate(move, judged, candidate, source.data_set, copy.data_set) if candidate else start
 
 
-def check_testing_update(move: Move, start: steps.StartInstance, *, checked_copy: bool) -> steps.Action:
+def final_candidate(move: Move, judged: Judgement, candidate: RunningInstance, source: str, merged_from: str) -> Decided:
+    step = plan.switch_or_check(
+        replace(move, judged=judged, replacement_data_set=source),
+        candidate,
+        merged_from=merged_from if candidate.data_set == source else None,
+    )
+    return replace(step, after_merge=True) if isinstance(step, steps.Switch) else step
+
+
+def check_testing_update(
+    move: Move, start: steps.StartInstance, *, checked_copy: bool, merged_from: str | None = None
+) -> steps.Action:
     odoo = move.product.odoo
     if not checked_copy:
         if move.target.lane == "testing" and odoo and odoo.testing.enabled_services(move.product.testing_settings):
@@ -259,8 +279,13 @@ def check_testing_update(move: Move, start: steps.StartInstance, *, checked_copy
     checks = odoo.prepare_testing(
         move.target, start.container, start.use, move.generation, move.product.testing_settings, restored=False
     )
-    ran = {(event.command, event.testing_endpoints) for event in steps.completed_updates(move.done) if event.use == start.use}
-    return next((step for step in checks if (step.command, step.testing_endpoints) not in ran), start)
+    ran = {
+        (event.command, event.testing_endpoints)
+        for event in steps.completed_updates(move.done)
+        if event.use == start.use or event.use.data_set == merged_from
+    }
+    pending = checks[1:] if merged_from is not None else checks
+    return next((step for step in pending if (step.command, step.testing_endpoints) not in ran), start)
 
 
 # The one rule of what a lane keeps of its data: why this data set stays, or None for a copy that goes once a release
