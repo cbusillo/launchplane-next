@@ -76,11 +76,14 @@ Send `{"legacy_import":"<receipt digest>"}` as an administrator to
 checks the receipt and package before the restored database has a listener.
 Set the product's normal attachment check to a known synthetic file in the
 paired data. Import keeps that file and removes other attachments and their
-files, messages, leads, passkeys and bank accounts. It replaces contact names
-and user logins and clears usual contact fields. Declare any additional
+files, messages, leads and passkeys. It replaces contact names, user logins and
+bank account numbers, disables outbound payments and clears usual contact fields. Declare any additional
 product-owned text or retired columns through the regular testing scrub rules.
 The private checks run after the module update. Nothing switches if the
-attachment, scrub, update or checks fail.
+attachment, scrub, update or checks fail. If the source file check fails,
+check the exported database and filestore against the same PBS capture. If the
+scrub cannot read the captured schema, use a testing build that loads that
+schema and update testing through its ordinary move after the import.
 
 Keep the bundle while its request is active. Once the result and current route
 have been read back, remove the private bundle, dump, extracted input and

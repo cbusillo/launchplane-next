@@ -62,7 +62,7 @@ from launchplane.instance import (
 )
 from launchplane.judge import Work
 from launchplane.legacy_import import LEGACY_SOURCE
-from launchplane.odoo import CHECK_LEGACY_RECORDS, LEGACY_RECORDS, SCRUB_LEGACY_RECORDS
+from launchplane.odoo import ANONYMIZATION, CHECK_LEGACY_RECORDS, LEGACY_RECORDS, SCRUB_LEGACY_RECORDS
 from launchplane.product import Database
 from launchplane.product import Product as ProductDescription
 from launchplane.proxy import route_text
@@ -2695,6 +2695,13 @@ class TestReleaseReviews(HttpCase):
     def test_legacy_records_and_unreferenced_files_are_removed_and_checked(self) -> None:
         partner = self.env["res.partner"].create({"name": "Example Person", "email": "private@example.invalid"})
         self.env["mail.message"].create({"model": "res.partner", "res_id": partner.id, "body": "Private fixture note"})
+        bank = self.env["res.partner.bank"].create(
+            {
+                "partner_id": partner.id,
+                "account_number": "invented-123",
+                "holder_name": "Private fixture holder",
+            }
+        )
         payload = b"Public fixture attachment"
         attachments = self.env["ir.attachment"]
         with TemporaryDirectory() as folder, patch.object(type(attachments), "_filestore", return_value=folder):
@@ -2711,17 +2718,25 @@ class TestReleaseReviews(HttpCase):
             )
             private_file = Path(folder) / str(private["store_fname"])
             self.assertTrue(private_file.is_file())
-            context = {"env": self.env, "marker_name": str(marker["name"]), "marker_digest": sha256(payload).hexdigest()}
-            exec(LEGACY_RECORDS + SCRUB_LEGACY_RECORDS, context)  # noqa: S102 the worker executes this same script
+            context = {
+                "env": self.env,
+                "marker_name": str(marker["name"]),
+                "marker_digest": sha256(payload).hexdigest(),
+                "declared": {"res.partner": {"email": "fixture-{id}@example.invalid"}},
+            }
+            exec(ANONYMIZATION + LEGACY_RECORDS + SCRUB_LEGACY_RECORDS, context)  # noqa: S102 the worker executes this same script
             self.assertFalse(private.exists())
             self.assertFalse(field_file.exists())
             self.assertFalse(private_file.exists())
             self.assertEqual(bytes(marker["raw"]), payload)
-            self.assertFalse(partner["email"])
-            exec(LEGACY_RECORDS + CHECK_LEGACY_RECORDS, context)  # noqa: S102 the worker executes this same script
+            self.assertEqual(partner["email"], f"fixture-{partner.id}@example.invalid")
+            self.assertTrue(bank.exists())
+            self.assertEqual(bank["account_number"], f"fixture-{bank.id}")
+            self.assertEqual(bank["holder_name"], "Fixture holder")
+            exec(ANONYMIZATION + LEGACY_RECORDS + CHECK_LEGACY_RECORDS, context)  # noqa: S102 the worker executes this same script
             partner["email"] = "returned@example.invalid"
             with cast(TestCase, self).assertRaises(SystemExit):
-                exec(LEGACY_RECORDS + CHECK_LEGACY_RECORDS, context)  # noqa: S102 the worker executes this same script
+                exec(ANONYMIZATION + LEGACY_RECORDS + CHECK_LEGACY_RECORDS, context)  # noqa: S102 the worker executes this same script
 
     def test_legacy_refresh_replays_its_source_and_switches_without_a_managed_production_lane(self) -> None:
         digest = sha256(b"checked capture receipt").hexdigest()

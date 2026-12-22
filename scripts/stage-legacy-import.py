@@ -133,7 +133,7 @@ def stage(arguments: argparse.Namespace) -> str:
         os.chown(package, 1000, 1000)
         name = sha256(receipt).hexdigest()
         package.rename(arguments.destination / name)
-    print(f"PostgreSQL load: {loaded:.1f}s; filestore and packaging: {monotonic() - started - loaded:.1f}s")  # noqa: T201
+    print(f"PostgreSQL load took {loaded:.1f}s. Filestore and packaging took {monotonic() - started - loaded:.1f}s.")  # noqa: T201
     return name
 
 
