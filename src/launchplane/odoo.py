@@ -561,14 +561,14 @@ def public_binary(site, attachment):
         return False
     owner = owner.with_context(website_id=site.id)
     published = owner.product_tmpl_id if model == "product.image" else owner
-    if ("website_published" in published._fields and not published.sudo().website_published
+    if (not published or "website_published" in published._fields and not published.sudo().website_published
         or "website_id" in published._fields and published.website_id and published.website_id != site):
         return False
     if not field:
         return owner.with_user(public).has_access("read") and attachment.with_user(public)._can_return_content("raw")
-    if ("website_published" not in published._fields and model != "product.public.category"
-        or not re.fullmatch(r"image(?:(?:_variant)?_[0-9]+)?", field)
-        or not (image_field := owner._fields.get(field)) or not owner.with_user(public).has_field_access(image_field, "read")):
+    if not (image_field := owner._fields.get(field)) or image_field.type != "binary":
+        return False
+    if not owner.with_user(public).has_field_access(image_field, "read"):
         return False
     try:
         return bool(binary._find_record(res_model=model, res_id=number, field=field))
@@ -622,12 +622,14 @@ def public_pictures():
     for model in ("documents.document", "sign.template", "sign.request"):
         if model in env and "attachment_id" in env[model]._fields:
             private_files.update(rows(model).attachment_id.ids)
+    env.cr.execute("SELECT res_model, res_id, res_field FROM ir_attachment WHERE res_field <> '' GROUP BY 1,2,3 HAVING count(*) > 1")
+    ambiguous = set(env.cr.fetchall())
     observed, static = {}, []
     for attachment in attachments.search(["|", ("type", "=", "url"), ("mimetype", "=like", "image/%")]):
         model = attachment.res_model or ""
-        if attachment.id in private_files or private_owner(model):
-            continue
         key = model, attachment.res_id, attachment.res_field
+        if attachment.id in private_files or private_owner(model) or key in ambiguous:
+            continue
         direct = not attachment.res_id and model in ("", "ir.ui.view", "website")
         if key not in custom and not (
             direct and attachment.with_user(public)._can_return_content("raw") or any(
@@ -648,9 +650,8 @@ if "website.page" in env and not image_detail:
 sites = rows("website").search([]).filtered(lambda site: site.user_id._is_public()) if "website.page" in env else ()
 pages = {}
 for site in sites:
-    public_pages = rows("website.page").search([
-        ("website_id", "in", [False, site.id]), ("website_published", "=", True),
-        ("visibility", "in", [False, "public"]), ("group_ids", "=", False),
+    public_pages = rows("website.page").with_context(website_id=site.id).search([
+        ("website_published", "=", True), ("visibility", "in", [False, "public"]), ("group_ids", "=", False),
     ])
     pages[site.id] = {"website.page": set(public_pages.ids), "ir.ui.view": set(public_pages.view_id.ids)}
 
@@ -743,8 +744,9 @@ def check(page, document):
         images.extend(re.findall(r"url\(\s*['\"]?([^'\"()]+)", style))
     for path in {path for src in images if src and (path := local(src, page))}:
         with get(path, stream=True) as response:
+            filename = response.headers.get("Content-Disposition", urlsplit(response.url).path).lower()
             if (not response.headers.get("Content-Type", "").startswith("image/")
-                or "placeholder" in response.headers.get("Content-Disposition", urlsplit(response.url).path).lower()
+                or re.search(r"[/'=\x22]placeholder[.]png(?:[\x22']|$)", filename)
                 or not next(response.iter_content(512), b"")):
                 raise SystemExit("A testing page requested a missing local picture.")
 

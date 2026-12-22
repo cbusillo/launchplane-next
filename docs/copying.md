@@ -83,5 +83,4 @@ stopped copy. A second import uses a fresh request. The legacy receipt never
 qualifies as the managed production backup for a release.
 `odoo.testing.public_photos` maps a controller photo model to its binary `field`
 and listing `parent`. The parent supplies `_display_enabled` and `_visitor_domain(website)`.
-For a website import, set `odoo.testing.image_detail` to a local detail path or
-a trailing-slash prefix of detail links on the home page.
+For a website import, set `odoo.testing.image_detail` to a local detail path or a trailing-slash prefix of detail links from home.

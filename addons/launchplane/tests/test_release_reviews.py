@@ -2710,7 +2710,7 @@ class TestReleaseReviews(HttpCase):
             picture = (Path(__file__).parents[1] / "static/description/icon.png").read_bytes()
             attrs = {"name": "fixture picture", "raw": picture, "public": True}
             public, message_photo = attachments.create([attrs, attrs])
-            note["attachment_ids"] = [fields.Command.link(message_photo.id)]
+            note["attachment_ids"] = [fields.Command.link(cast(int, message_photo.id))]
             field_file = attachments.create(attrs | {"res_model": "res.partner", "res_id": partner.id, "res_field": "image_1920"})
             static = self.env.ref("web.image_placeholder")
             private_file = Path(folder) / str(private["store_fname"])
@@ -2743,8 +2743,7 @@ class TestReleaseReviews(HttpCase):
             self.assertEqual(bank["account_number"], f"fixture-{bank.id}")
             self.assertEqual(bank["holder_name"], "Fixture holder")
             with cast(TestCase, self).assertRaisesRegex(SystemExit, "contact or account details"), self.env.cr.savepoint():
-                self.env.cr.execute("UPDATE res_partner SET email = '' WHERE id = %s", (partner.id,))
-                partner.invalidate_recordset(["email"], flush=False)
+                partner["email"] = "returned@example.invalid"
                 exec(verify, context)  # noqa: S102 the worker executes this same script
             exec(verify, context)  # noqa: S102 the worker executes this same script
 
