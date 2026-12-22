@@ -28,6 +28,7 @@ recover() {
         LAUNCHPLANE_UPGRADE_DIRECTORY="$PWD" "$runner/upgrade-offline" "$image"
         return
     done
+    return 0
 }
 
 install_units() {
@@ -106,12 +107,17 @@ rm -f "$refusal"
 is_on_main "$revision" "$main" || exit 0
 if [[ $revision == "$current" ]]; then exit 0; fi
 if [[ -f $state/rejected-production ]] && [[ $(<"$state/rejected-production") == "$revision" ]]; then exit 0; fi
-if [[ -f $state/preflight-refused ]]; then
-    read -r refused serving minimum < "$state/preflight-refused"
+preflight=$state/preflight-refused
+preflight_delay=0
+if [[ -f $preflight ]]; then
+    read -r refused serving minimum retry_at delay < "$preflight"
     if [[ $refused == "$revision" && $serving == "$current" ]]; then
-        if [[ $minimum == 0 ]]; then exit 0; fi
-        available=$(df -PB1 "$state" | awk 'NR == 2 {print $4}')
-        if (( available < minimum )); then exit 0; fi
+        if (( $(date +%s) < ${retry_at:-0} )); then exit 0; fi
+        preflight_delay=${delay:-0}
+        if (( minimum > 0 )); then
+            available=$(df -PB1 "$state" | awk 'NR == 2 {print $4}')
+            if (( available < minimum )); then exit 0; fi
+        fi
     fi
 fi
 git -C "$source" merge-base --is-ancestor "$current" "$revision" 2>/dev/null || exit 0
@@ -161,16 +167,20 @@ rm -f "$state/minimum-free"
 result=0
 LAUNCHPLANE_UPGRADE_DIRECTORY="$PWD" "$runner/upgrade-offline" --release "$candidate" "$revision" "$run" "$stage/deploy/odoo" "$current" || result=$?
 if (( result )); then
-    if [[ -f $state/pending || -f $state/activating ]]; then
-        recover
-    elif (( result == 75 )); then
+    if (( result == 75 )) && [[ ! -f $state/pending && ! -f $state/activating ]]; then
         exit 0
-    else
-        minimum=0
-        if [[ -f $state/minimum-free ]]; then minimum=$(<"$state/minimum-free"); fi
-        printf '%s %s %s\n' "$revision" "$current" "$minimum" > "$state/preflight-refused"
     fi
-    exit 1
+    minimum=0
+    if [[ -f $state/minimum-free ]]; then minimum=$(<"$state/minimum-free"); fi
+    delay=$((preflight_delay ? preflight_delay * 2 : 300))
+    if (( delay > 1800 )); then delay=1800; fi
+    printf '%s %s %s %s %s\n' "$revision" "$current" "$minimum" "$(( $(date +%s) + delay ))" "$delay" > "$preflight.new"
+    mv "$preflight.new" "$preflight"
+    recover
+    if ! grep -Fxq "LAUNCHPLANE_PRODUCTION_REVISION=$revision" .env; then
+        echo "Release attempt failed for $revision. If still eligible, Launchplane will check again in $((delay / 60)) minutes." >&2
+        exit 1
+    fi
 fi
-rm -f "$state/preflight-refused"
+rm -f "$preflight"
 install_units

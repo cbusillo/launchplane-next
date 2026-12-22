@@ -1,18 +1,63 @@
 #!/venv/bin/python
+import errno
+import logging
+import os
 import runpy
 import sys
 from pathlib import Path
 
 from psycopg2 import InterfaceError, OperationalError
 
+
+class RegistryFailure(logging.Handler):
+    failure: BaseException | None = None
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if record.funcName == "preload_registries" and record.levelno == logging.CRITICAL and record.exc_info:
+            _, failure, _ = record.exc_info
+            if isinstance(failure, BaseException):
+                self.failure = failure
+
+
+def database_went_away(error: InterfaceError | OperationalError) -> bool:
+    code = error.pgcode
+    if code is None:
+        return "server closed the connection unexpectedly" in str(error)
+    return code.startswith("08") or code in {"57P01", "57P02", "57P03"}
+
+
+def migration_interrupted(error: BaseException) -> bool:
+    seen: set[int] = set()
+    while id(error) not in seen:
+        if isinstance(error, (InterfaceError, OperationalError)):
+            code = error.pgcode
+            return database_went_away(error) or code is None or code.startswith(("40", "53", "58")) or code == "55P03"
+        if isinstance(error, (ConnectionError, MemoryError)) or (
+            isinstance(error, OSError) and error.errno in {errno.ENOSPC, errno.EIO, errno.ENOMEM}
+        ):
+            return True
+        seen.add(id(error))
+        cause = error.__cause__ or error.__context__
+        if cause is None:
+            break
+        error = cause
+    return False
+
+
 source = Path(sys.argv.pop(1))
 sys.path.insert(0, str(source.parent))
+registry = RegistryFailure()
+migration = os.environ.get("LAUNCHPLANE_MIGRATION") == "1"
+if migration:
+    logging.getLogger("odoo.service.server").addHandler(registry)
 try:
     runpy.run_path(str(source), run_name="__main__")
-except (InterfaceError, OperationalError) as error:
-    code = error.pgcode
-    connection_lost = "server closed the connection unexpectedly" in str(error)
-    if not (connection_lost if code is None else code.startswith("08") or code in {"57P01", "57P02", "57P03"}):
+except SystemExit as termination:
+    if migration and termination.code == -1 and registry.failure is not None and not migration_interrupted(registry.failure):
+        raise SystemExit(65) from None
+    raise
+except (InterfaceError, OperationalError) as database_error:
+    if not database_went_away(database_error):
         raise
-    sys.stderr.write("The sign-in transaction lost its database connection. Retry after PostgreSQL recovers.\n")
-    raise SystemExit(75) from error
+    sys.stderr.write("The Odoo command lost its database connection. Retry after PostgreSQL recovers.\n")
+    raise SystemExit(75) from database_error
