@@ -82,6 +82,6 @@ def hosted_odoo_product(request: pytest.FixtureRequest) -> Iterator[None]:
             "serve_recorded_git_host": publisher,
             "watch_description": first_start_description,
         }
-        for name, replacement in replacements.items():
-            fixture.setattr(test_module, name, replacement)
+        for attribute, replacement in replacements.items():
+            fixture.setattr(test_module, attribute, replacement)
         yield
