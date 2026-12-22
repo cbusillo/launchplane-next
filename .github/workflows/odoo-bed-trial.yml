@@ -57,7 +57,7 @@ jobs:
         env:
           BED_GROUP: ${{ matrix.group }}
         run: bash scripts/ci-odoo-bed "$RUNNER_TEMP/bed-report" "$BED_GROUP"
-      - name: Report the advisory result
+      - name: Summarize the bed result
         if: always()
         env:
           TRIAL_OUTCOME: ${{ steps.trial.outcome }}

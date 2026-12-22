@@ -77,6 +77,8 @@ def actions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Actions
         job = publishing_job(run, "example")
         job.update(name=name, steps=[job["steps"][0] | {"name": f"Bed report {number}"}])
         jobs[number] = [job]
+        if workflow == HOSTED_WORKFLOW:
+            jobs[number].append(job | {"id": number + 100, "name": "hosted-bed-plan", "steps": []})
         reports[number] = archive(passed(node))
         artifacts[number] = {
             "id": number,
@@ -128,7 +130,6 @@ def qualifying(actions: Actions, downloaded: Callable[[int], bytes] | None = Non
 
 def test_only_assigned_cases_count_and_the_same_good_run_can_be_read_twice(actions: Actions) -> None:
     assert qualifying(actions) == qualifying(actions) == {HOSTED: None, DNS: None}
-    assert SERVER not in qualifying(actions)
 
 
 @pytest.mark.parametrize(
@@ -175,8 +176,8 @@ def test_a_successful_job_cannot_fill_in_a_bad_case_report(actions: Actions, pro
 
 
 def test_stale_or_cross_run_artifact_never_supplies_a_case(actions: Actions) -> None:
-    actions.artifacts[1]["workflow_run"]["id"] = 99
-    with pytest.raises(ValueError, match="was not listed"):
+    actions.artifacts[1]["workflow_run"]["head_sha"] = "9" * 40
+    with pytest.raises(ValueError, match="hosted-bed-trial"):
         qualifying(actions, lambda _: pytest.fail("A mismatched artifact should not download."))
 
 
@@ -190,7 +191,7 @@ def test_only_the_latest_attempt_of_each_job_counts(actions: Actions, latest_pas
         "conclusion": "success" if latest_passed else "failure",
         "steps": [old["steps"][0] | {"name": "Bed report 3"}],
     }
-    actions.jobs[1] = [new, old]
+    actions.jobs[1].insert(0, new)
     actions.artifacts[3] = actions.artifacts[1] | {"id": 3}
     actions.reports[3] = actions.reports.pop(1)
     if latest_passed:
@@ -201,10 +202,11 @@ def test_only_the_latest_attempt_of_each_job_counts(actions: Actions, latest_pas
             qualifying(actions)
 
 
-def test_dns_must_pass_in_ordinary_ci(actions: Actions) -> None:
+def test_ordinary_ci_cannot_replace_a_dns_case_with_a_different_pass(actions: Actions) -> None:
     actions.reports[2] = archive(passed(HOSTED))
-    with pytest.raises(ValueError, match=r"checks, run 2.*Unexpected cases"):
+    with pytest.raises(ValueError, match="checks") as refused:
         qualifying(actions)
+    assert DNS in str(refused.value)
 
 
 def test_an_independently_collected_optional_skip_keeps_its_named_reason(actions: Actions) -> None:
@@ -226,3 +228,21 @@ def test_an_artifact_cannot_supply_two_report_members() -> None:
             zipped.writestr("reports.jsonl", b"")
     with pytest.raises(ValueError, match=r"one bounded reports\.jsonl"):
         release_evidence.read_report(data.getvalue(), [HOSTED], "hosted")
+
+
+def test_a_new_planner_attempt_cannot_use_jobs_from_before_it(actions: Actions) -> None:
+    run = actions.runs[HOSTED_WORKFLOW]
+    run["run_attempt"] = 2
+    planner = actions.jobs[1][1]
+    actions.jobs[1].append(planner | {"id": 201, "run_attempt": 2})
+    with pytest.raises(ValueError, match="hosted-bed-trial"):
+        qualifying(actions, lambda _: pytest.fail("Old job evidence must not be downloaded after replanning."))
+
+
+def test_a_rerun_started_while_reading_cannot_mix_attempts(actions: Actions) -> None:
+    def downloading(artifact: int) -> bytes:
+        actions.runs[HOSTED_WORKFLOW]["status"] = "in_progress"
+        return actions.reports[artifact]
+
+    with pytest.raises(ValueError, match="Run 1"):
+        qualifying(actions, downloading)

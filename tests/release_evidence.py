@@ -4,6 +4,7 @@ import re
 import subprocess
 import sys
 import zipfile
+import zlib
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -15,7 +16,8 @@ from githubkit.exception import GitHubException
 from githubkit_schemas.v2026_03_10.models import Artifact, Job, WorkflowRun  # pyright: ignore[reportMissingTypeStubs]
 from pydantic import ValidationError
 
-from deploy.odoo.production.bed_pass import unique_fields
+from deploy.odoo.production.bed_pass import git_read, unique_fields
+from launchplane.git_host import is_main_push, public_reader
 from tests.hosted_bed_plan import hosted_groups
 from tests.nightly_results import group_plan_file, report_results
 
@@ -42,15 +44,11 @@ def expected_jobs(collection: dict[str, list[str]], groups: dict[str, list[str]]
 
 
 def completed_attempt(run: WorkflowRun, workflow: str, revision: str) -> int:
-    if (run.path, run.repository.full_name, run.head_repository.full_name) != (
-        workflow,
-        REPOSITORY,
-        REPOSITORY,
-    ) or run.repository.id != run.head_repository.id:
-        raise ValueError(f"Run {run.id} is from a different workflow or repository.")
-    if (run.event, run.head_branch, run.head_sha) != ("push", "main", revision):
-        raise ValueError(f"Run {run.id} is not a push to main for {revision}.")
-    if run.status != "completed" or not isinstance(run.run_attempt, int) or run.run_attempt < 1:
+    if not is_main_push(run, REPOSITORY, workflow, revision):
+        raise ValueError(f"Run {run.id} is not a push to main in {REPOSITORY} for {revision} from {workflow}.")
+    if run.status != "completed" or run.conclusion not in {"success", "failure"}:
+        raise ValueError(f"Run {run.id} has not finished with a pass or failure for {revision}.")
+    if not isinstance(run.run_attempt, int) or run.run_attempt < 1:
         raise ValueError(f"Run {run.id} has no completed attempt for {revision}.")
     return run.run_attempt
 
@@ -125,8 +123,7 @@ def check_job(
         artifact = artifacts[artifact_id]
         origin = artifact.workflow_run
         if (
-            artifact.id != artifact_id
-            or artifact.expired
+            artifact.expired
             or not 0 < artifact.size_in_bytes <= MAX_REPORT_BYTES
             or not origin
             or (origin.id, origin.head_sha, origin.head_branch, origin.repository_id, origin.head_repository_id)
@@ -140,7 +137,7 @@ def check_job(
         if job.conclusion != "success":
             raise ValueError(f"The job ended with {job.conclusion}.")
         return results
-    except (zipfile.BadZipFile, IndexError, KeyError, RuntimeError, TypeError, ValueError, OSError) as error:
+    except (zipfile.BadZipFile, zlib.error, EOFError, IndexError, KeyError, RuntimeError, TypeError, ValueError, OSError) as error:
         raise ValueError(f"{source}: {error} Assigned cases: {cases}") from None
 
 
@@ -165,7 +162,16 @@ def workflow_results(
             actions.list_jobs_for_workflow_run, lambda page: page.parsed_data.jobs, OWNER, REPO, run.id, filter_="all"
         )
     )
-    selected = latest_jobs(jobs, run, attempt, expected)
+    planner: dict[str, list[str]] = {"hosted-bed-plan": []} if workflow == HOSTED_WORKFLOW else {}
+    selected = latest_jobs(jobs, run, attempt, expected | planner)
+    if plan := selected.pop("hosted-bed-plan", None):
+        first_attempt = plan.run_attempt
+        if plan.conclusion != "success" or not isinstance(first_attempt, int):
+            raise ValueError(f"Run {run.id} failed to plan its hosted jobs in attempt {first_attempt}. Assigned groups: {expected}.")
+        for name, job in selected.items():
+            number = job.run_attempt
+            if not isinstance(number, int) or number < first_attempt:
+                raise ValueError(f"{name} did not report cases after attempt {first_attempt} planned the run: {expected[name]}.")
     artifacts = {
         artifact.id: artifact
         for artifact in client.rest.paginate(
@@ -202,14 +208,23 @@ def download_report(reader: Path, artifact: int) -> bytes:
         raise ValueError(f"The read-only GitHub client could not download artifact {artifact} ({type(error).__name__}).") from None
 
 
+def github_results(revision: str, collection: Path, reader: Path) -> dict[str, str | None]:
+    try:
+        if git_read(Path.cwd(), "rev-parse", "HEAD").strip() != revision or git_read(Path.cwd(), "status", "--porcelain"):
+            raise ValueError("Use the clean checkout of the commit under test and collect its cases afresh.")
+        with public_reader(base_url="https://api.github.com") as client:
+            return verified_results(client, lambda artifact: download_report(reader, artifact), revision, collection)
+    except (GitHubException, ValidationError, ValueError, OSError, subprocess.CalledProcessError) as error:
+        raise ValueError(f"GitHub bed qualification refused for {revision}. {error}") from None
+
+
 def main() -> None:
     collection, revision, reader = sys.argv[1:]
     try:
-        with GitHub(timeout=20, auto_retry=False, http_cache=False) as client:
-            results = verified_results(client, lambda artifact: download_report(Path(reader), artifact), revision, Path(collection))
-    except (GitHubException, ValidationError, ValueError, OSError) as error:
-        sys.exit(f"GitHub bed qualification refused for {revision}. {error}")
-    sys.stdout.write(json.dumps(results, sort_keys=True) + "\n")
+        results = github_results(revision, Path(collection), Path(reader))
+    except ValueError as error:
+        sys.exit(str(error))
+    sys.stdout.write(json.dumps({"revision": revision, "results": results}, sort_keys=True) + "\n")
 
 
 if __name__ == "__main__":
