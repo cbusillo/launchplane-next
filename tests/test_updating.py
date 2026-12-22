@@ -991,6 +991,61 @@ def test_a_same_build_move_cannot_report_a_disabled_service_as_applied() -> None
     assert proxy.loaded_to(WEB_ADDRESS) == old
 
 
+@pytest.mark.parametrize("account_matches", [True, False])
+def test_a_same_build_settings_deploy_checks_a_private_copy_and_can_be_reversed(
+    monkeypatch: pytest.MonkeyPatch, account_matches: bool
+) -> None:
+    lanes, proxy, old = restored_lane(monkeypatch)
+    mount_release_overlays(monkeypatch, proxy)
+    inspect = proxy.host.inspect_data
+
+    def inspect_overlay(pair: DataSet) -> DataSet:
+        found = inspect(pair)
+        state = proxy.host.data_sets[pair.data_set].overlay_state
+        return found.model_copy(update={"overlay_state": state})
+
+    monkeypatch.setattr(proxy.host, "inspect_data", inspect_overlay)
+    selected = selected_testing_service()
+    original = selected.model_copy(update={"testing_settings": {}})
+    source = proxy.host.instances[old].data_set
+    assert source is not None
+    proxy.host.data_sets[source] = proxy.host.data_sets[source].model_copy(update={"testing_copy": True})
+    run_once = proxy.host.run_once
+
+    def check(update: Update, by: Witness) -> CommandResult:
+        assert update.use.data_set != source
+        assert not update.container.endswith(updating.MODULE_UPDATE_SUFFIX)
+        if update.testing_endpoints and not account_matches:
+            return CommandResult(exit_code=1, output="Wrong test account")
+        return run_once(update, by)
+
+    monkeypatch.setattr(proxy.host, "run_once", check)
+    monkeypatch.setattr(lanes, "read_product", Mock(return_value=selected))
+    result = lanes.move_with_backup(BUILD_A, GENERATION, 1, first(), original=original)
+    if not account_matches:
+        assert result.outcome == Outcome.NOT_UPDATED
+        assert proxy.loaded_to(WEB_ADDRESS) == old
+        return
+    assert result.outcome == Outcome.SWITCHED
+    assert proxy.loaded_to(WEB_ADDRESS) != old
+    monkeypatch.setattr(proxy.host, "run_once", run_once)
+    monkeypatch.setattr(lanes, "read_product", Mock(return_value=original))
+    undo = lanes.move_with_backup(BUILD_A, LATER, 1, Witness(generation=LATER, attempt=1), original=selected)
+    assert undo.outcome == Outcome.SWITCHED
+    receiving = proxy.loaded_to(WEB_ADDRESS)
+    assert receiving is not None
+    assert proxy.host.instances[receiving].settings_revision == original.settings_revision
+
+
+def test_a_settings_deploy_refuses_unchecked_testing_data(monkeypatch: pytest.MonkeyPatch) -> None:
+    lanes, proxy, old = serving()
+    selected = selected_testing_service()
+    monkeypatch.setattr(lanes, "read_product", Mock(return_value=selected))
+    with pytest.raises(Stopped, match="checked copy"):
+        lanes.move_with_backup(BUILD_A, GENERATION, 1, first(), original=TK_UPDATING)
+    assert proxy.loaded_to(WEB_ADDRESS) == old
+
+
 def test_a_plain_move_does_not_start_an_instance_with_unchecked_services() -> None:
     proxy = PretendProxy(PretendHost())
     lanes = lanes_on(proxy, selected_testing_service())

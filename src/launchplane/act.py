@@ -697,7 +697,7 @@ class Lanes:
             product,
             witness,
             build=None if first_live_release else target.build,
-            protected=backup is not None,
+            protected=backup is not None or (target.lane == "testing" and original is not None),
         )
         of = (
             target.model_copy(update={"run": product.run, "settings_revision": product.settings_revision}),

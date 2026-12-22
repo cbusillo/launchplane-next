@@ -2792,6 +2792,85 @@ class TestReleaseReviews(HttpCase):
             switch.assert_called_once_with(candidate, NOBODY)
             production.assert_not_called()
 
+    def test_agent_applies_and_undoes_testing_sign_in_without_access_to_production_settings(self) -> None:
+        review = records(self.env, ReleaseReview).browse(self.number)
+        review.decision = "reject"
+        provider = self.env["auth.oauth.provider"].create(
+            {
+                "name": "Fixture sign-in",
+                "body": "Fixture sign-in",
+                "auth_endpoint": "https://old.example.test/authorize",
+                "validation_endpoint": "https://old.example.test/userinfo",
+            }
+        )
+        self.env["ir.model.data"].create(
+            {
+                "module": "launchplane",
+                "name": "fixture_sign_in",
+                "model": "auth.oauth.provider",
+                "res_id": provider.id,
+            }
+        )
+        with self._routine_publisher() as (_, headers):
+            description = dict(self.product["description"])
+            publisher = description.pop("publisher")
+            description["odoo"] = publisher | {
+                "addons_path": ["/odoo/addons"],
+                "modules": ["base"],
+                "attachment": "Fixture witness",
+                "sha256": "a" * 64,
+                "testing": {
+                    "endpoints": [{"hostname": "id.example.test", "address": "192.0.2.40"}],
+                    "sign_in_providers": {
+                        "launchplane.fixture_sign_in": {
+                            "client_id": "test-audience",
+                            "auth_endpoint": "https://id.example.test/authorize",
+                            "validation_endpoint": "https://id.example.test/userinfo",
+                        }
+                    },
+                },
+            }
+            self.product["description"] = description
+            legacy = self.store.admit(
+                Asked(product=str(self.product.name), lane="testing", work=Work.REFRESH, legacy_import="a" * 64),
+                self.env.uid,
+                "legacy-sign-in-fixture",
+            )
+            model = records(self.env, MoveRequest)
+            self._finish_testing(model.browse(legacy.id), self.reading)
+            route = f"/lanes/{self.product.name}"
+            selection = {"sign_in_provider": "launchplane.fixture_sign_in"}
+            for lane in ("production", "preview-7"):
+                response = self.url_open(f"{route}/{lane}/settings", json={"sizing": None}, headers=headers)  # pyright: ignore[reportUnknownMemberType]
+                self.assertEqual(response.status_code, 403, response.text)
+            unknown = self.url_open(f"{route}/testing/settings", json={"sign_in_provider": "unknown"}, headers=headers)  # pyright: ignore[reportUnknownMemberType]
+            self.assertEqual(unknown.status_code, 422, unknown.text)
+            saved = self.url_open(f"{route}/testing/settings", json=selection, headers=headers)  # pyright: ignore[reportUnknownMemberType]
+            self.assertEqual(saved.status_code, 200, saved.text)
+            for number, expected in enumerate((selection, {})):
+                admitted = self._run_move(headers | {"Idempotency-Key": f"test-sign-in-{number}"})
+                self.assertEqual(admitted.status_code, 202, admitted.text)
+                deploy = model.browse(admitted.json()["id"])
+                product = self.store.product_for_move(str(deploy.generation))
+                self.assertEqual(product.testing_settings, expected)
+                self.assertIsNotNone(self.store.testing_settings_before_move(str(deploy.generation)))
+                if number == 0:
+                    undone = self.url_open(  # pyright: ignore[reportUnknownMemberType]
+                        f"{route}/testing/settings", json={"sign_in_provider": None}, headers=headers
+                    )
+                    self.assertEqual(undone.status_code, 200, undone.text)
+                    self.assertEqual(self.store.product_for_move(str(deploy.generation)).testing_settings, selection)
+                if product.odoo is None:
+                    raise AssertionError("The testing deploy did not load its Odoo settings.")
+                script = product.odoo.apply_testing(product.testing_settings)[-1].split("<<'ODOO'\n", 1)[1].rsplit("\nODOO", 1)[0]
+                with patch.object(self.env.cr, "commit", side_effect=self.env.cr.flush):
+                    exec(script, {"env": self.env})  # noqa: S102
+                self.assertEqual(bool(provider["enabled"]), bool(expected))
+                self.assertEqual(
+                    provider["validation_endpoint"], "https://id.example.test/userinfo" if expected else "https://disabled.invalid/"
+                )
+                self._finish_testing(deploy, self.reading)
+
     def test_manual_refresh_does_not_reuse_a_recent_copy_of_displaced_production_data(self) -> None:
         request = self.store.admit(Asked(product=self.proof.product, lane="testing", work=Work.REFRESH), self.env.uid, "new-source")
         newer = self.production_source.model_copy(update={"data_set": "new-production"})

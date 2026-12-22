@@ -186,6 +186,7 @@ class MoveRequest(models.Model):
     override_reason = fields.Char(compute="_compute_diagnostics")
     saved_override_reason = fields.Char(groups=".")
     applied_settings = fields.Json(readonly=True)
+    testing_settings_move = fields.Boolean(readonly=True, copy=False)
     displaced_data_set = fields.Char(readonly=True)
     accepted_backup_id = fields.Many2one("launchplane.backup", readonly=True, ondelete="restrict")
     release_changes = fields.Text(compute="_compute_diagnostics")
@@ -437,8 +438,12 @@ class MoveRequest(models.Model):
 def applied_to_lane(request: MoveRequest) -> dict[str, object]:
     applied = request
     if request.work != Work.REFRESH:
+        source = fields.Domain("work", "=", Work.REFRESH)
+        if request.lane == "testing":
+            source |= fields.Domain("testing_settings_move", "=", True)
+        lane = fields.Domain([("lane_id", "=", request["lane_id"].id), ("release_verdict", "=", Verdict.COMMITTED)])
         applied = request.search(
-            [("lane_id", "=", request["lane_id"].id), ("work", "=", Work.REFRESH), ("release_verdict", "=", Verdict.COMMITTED)],
+            lane & source,
             order="id desc",
             limit=1,
         )
