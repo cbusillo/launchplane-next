@@ -1,8 +1,7 @@
 import json
 import sys
 from collections import Counter
-from collections.abc import Generator
-from contextlib import contextmanager, nullcontext
+from contextlib import nullcontext
 from http.client import IncompleteRead
 from io import StringIO
 from pathlib import Path
@@ -26,7 +25,7 @@ from tests.nightly_beds import (
     read_group_plan,
     run_queue,
 )
-from tests.nightly_results import FullCollection, group_plan_file
+from tests.nightly_results import FullCollection, case_start_file, group_plan_file, has_case_started
 
 
 def test_marked_scenario_has_its_own_group_and_other_cases_keep_their_order() -> None:
@@ -118,37 +117,162 @@ def test_retirement_refuses_to_touch_any_guest_when_the_other_guest_lost_ownersh
     commands.assert_not_called()
 
 
-def test_an_independent_group_runs_after_a_failed_group_and_the_run_stays_failed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("started", "retry_status", "allocations", "unreachable"),
+    [(True, 0, 1, False), (False, 0, 2, False), (False, 1, 2, False), (False, 0, 2, True)],
+)
+def test_only_pretest_failures_get_one_fresh_pair(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    started: bool,
+    retry_status: int,
+    allocations: int,
+    unreachable: bool,
 ) -> None:
     lock = Mock(spec=Popen)
     lock.poll.return_value = None
-
-    @contextmanager
-    def booking(_host: str) -> Generator[Popen[str]]:
-        yield lock
-
-    monkeypatch.setattr(nightly_beds, "booking", booking)
-    operations = Mock(side_effect=[{"label": "first"}, "retired", {"label": "second"}, "retired"])
-    monkeypatch.setattr(nightly_beds, "exchange", operations)
     control = Guest(300, "lp-tb300", "192.0.2.1", "key")
     scratch = Guest(301, "lp-tb300-host", "192.0.2.2", "key")
-    from_reply = Mock(side_effect=[Allocation("first", control, scratch), Allocation("second", control, scratch)])
-    monkeypatch.setattr(nightly_beds.Allocation, "from_reply", from_reply)
-    build = Mock(side_effect=["first-bed", "second-bed"])
-    monkeypatch.setattr(nightly_beds, "make_bed", build)
-    test = Mock(side_effect=[1, 0])
-    monkeypatch.setattr(nightly_beds, "exercise_group", test)
-    groups = [Group("first", ["case-1"]), Group("second", ["case-2"])]
-    assert not nightly_beds.run_groups("bed-host", tmp_path / "identity", tmp_path / "run", groups)
-    assert [call.args[1] for call in operations.call_args_list] == [
-        "allocate",
-        "retire 300 first",
-        "allocate",
-        "retire 300 second",
-    ]
-    assert [call.args[1] for call in test.call_args_list] == ["first-bed", "second-bed"]
-    assert not list((tmp_path / "run").glob("group-*/connection-*"))
+    replies = [Allocation(label, control, scratch) for label in ("first", "second")]
+    operations = Mock(side_effect=[{"label": "first"}, "retired", {"label": "second"}, "retired"])
+    monkeypatch.setattr(nightly_beds, "exchange", operations)
+    monkeypatch.setattr(Allocation, "from_reply", Mock(side_effect=replies))
+    monkeypatch.setattr(nightly_beds, "make_bed", Mock(side_effect=["first-bed", "second-bed"]))
+
+    def wait(_lease: Booking, bed: str, _log: Path) -> None:
+        if unreachable and bed == "first-bed":
+            raise TimeoutError("The first pair did not answer.")
+
+    captured: list[tuple[str, bool]] = []
+
+    def capture(owner: Booking, bed: str, _folder: Path) -> None:
+        captured.append((bed, owner.failed.is_set()))
+
+    monkeypatch.setattr(nightly_beds, "wait_for_pair", wait)
+    monkeypatch.setattr(nightly_beds, "capture_guest_status", capture)
+    attempted: list[str] = []
+
+    def exercise(_lease: Booking, bed: str, _folder: Path, assignment: Path) -> int:
+        attempted.append(bed)
+        if bed == "first-bed":
+            assignment.with_suffix(".jsonl").write_text("first attempt report")
+            if started:
+                case_start_file(assignment).touch()
+            return 1
+        assert not assignment.with_suffix(".jsonl").exists()
+        return retry_status
+
+    monkeypatch.setattr(nightly_beds, "exercise_group", exercise)
+    lease = Booking(lock)
+    passed = run_queue(lease, tmp_path / "identity", tmp_path, [Group("first", ["case-1"])], workers=1)
+    assert passed == (not started and retry_status == 0)
+    assert lease.failed.is_set() == (not passed)
+    expected_beds = ["first-bed", "second-bed"][:allocations]
+    if unreachable:
+        expected_beds.remove("first-bed")
+    assert attempted == expected_beds
+    assert [bed for bed, _ in captured] == expected_beds
+    assert captured[-1][1] == (not passed)
+    expected = ["allocate", "retire 300 first", "allocate", "retire 300 second"]
+    assert [call.args[1] for call in operations.call_args_list] == expected[: 2 * allocations]
+    assert not list(tmp_path.glob("group-*/connection-*"))
+    if unreachable:
+        assert "did not answer" in (tmp_path / "group-1-first-attempt/setup-error.txt").read_text()
+    elif not started:
+        assert (tmp_path / "group-1-first-attempt/bed-1.jsonl").read_text() == "first attempt report"
+
+
+@pytest.mark.parametrize("booking_lost", [False, True])
+def test_only_booking_loss_cancels_an_active_group(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    booking_lost: bool,
+) -> None:
+    both_running = Barrier(2, timeout=5)
+    lease = Booking(Mock(spec=Popen))
+    observed: list[bool] = []
+
+    def run(_group: Group, owner: Booking, _identity: Path, output: Path, number: int) -> int:
+        both_running.wait()
+        if number == 1:
+            if booking_lost:
+                raise nightly_beds.BookingLost("lost the host")
+            owner.fail_group(number, 1, output, started=True)
+            return 1
+        stopped = owner.cancelled if booking_lost else owner.failed
+        assert stopped.wait(5)
+        observed.append(owner.cancelled.is_set())
+        return 0
+
+    monkeypatch.setattr(Group, "run", run)
+    groups = [Group(name, [name]) for name in ("failed", "active", "queued")]
+    if booking_lost:
+        with pytest.raises(nightly_beds.BookingLost):
+            run_queue(lease, tmp_path / "identity", tmp_path, groups, workers=2)
+    else:
+        assert not run_queue(lease, tmp_path / "identity", tmp_path, groups, workers=2)
+    assert observed == [booking_lost]
+
+
+def test_an_unreadable_start_marker_does_not_look_like_an_unstarted_test(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    marker = Mock(spec=Path)
+    marker.stat.side_effect = PermissionError("failed to read the marker")
+    monkeypatch.setattr("tests.nightly_results.case_start_file", Mock(return_value=marker))
+    with pytest.raises(PermissionError):
+        has_case_started(tmp_path / "bed-1.args")
+
+
+def test_a_pair_allocated_after_a_peer_failure_is_retired_without_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    lease = Booking(Mock(spec=Popen))
+    control = Guest(300, "lp-tb300", "192.0.2.1", "key")
+    scratch = Guest(301, "lp-tb300-host", "192.0.2.2", "key")
+    commands: list[str] = []
+
+    def exchange(_lock: Popen[str], command: str) -> object:
+        commands.append(command)
+        if command == "allocate":
+            lease.failed.set()
+            return {"label": "unused"}
+        return "retired"
+
+    monkeypatch.setattr(nightly_beds, "exchange", exchange)
+    monkeypatch.setattr(Allocation, "from_reply", Mock(return_value=Allocation("unused", control, scratch)))
+    setup = Mock()
+    monkeypatch.setattr(nightly_beds, "exercise_allocation", setup)
+    assert not run_queue(lease, tmp_path / "identity", tmp_path, [Group("first", ["case"])], workers=1)
+    assert commands == ["allocate", "retire 300 unused"]
+    setup.assert_not_called()
+
+
+def test_pair_verification_retries_a_missed_studio_connection(tmp_path: Path) -> None:
+    label = "65f587fd-40f0-4c17-a93b-5b6b4180d2c0"
+    control, scratch = (tmp_path / f"lp-{role}-tb300" for role in ("control", "scratch"))
+    missed = tmp_path / "missed"
+    for role, helper, hostname, address in (
+        ("control", control, "lp-tb300", "192.0.2.10"),
+        ("scratch", scratch, "lp-tb300-host", "192.0.2.11"),
+    ):
+        failure = f'test -e "{missed}" || {{ touch "{missed}"; echo "Host is down" >&2; exit 255; }}\n'
+        proof = f"printf '%s\\n' '{hostname}' '2: eth0 inet {address}/24'"
+        code = f'#!/bin/sh\n{failure if role == "control" else ""}case "$1" in\n'
+        helper.write_text(code + f"*bed-allocation*) echo '{label}' ;;\n*) {proof} ;;\nesac\n")
+        helper.chmod(0o755)
+
+    bed = Bed(
+        "http://lp-tb300.shiny:8701",
+        str(control),
+        str(scratch),
+        "lp-tb300-host.shiny",
+        label,
+        control_ip="192.0.2.10",
+        scratch_ip="192.0.2.11",
+    )
+    command = [sys.executable, "-c", "import sys; sys.stdin.read()"]
+    with Popen(command, stdin=PIPE, text=True) as lock:  # noqa: S603
+        assert lock.stdin is not None
+        nightly_beds.wait_for_pair(Booking(lock), bed, tmp_path / "pytest.log")
+        lock.stdin.close()
+    assert "Host is down" in (tmp_path / "pytest.log").read_text()
 
 
 def test_bed_uses_the_allocator_addresses_when_dns_has_no_answer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -194,26 +318,6 @@ def test_queue_ranks_groups_by_the_sum_of_the_previous_case_phases(tmp_path: Pat
     measurements = historical_durations(timings)
     assert measurements == {"slow-a": 22.5, "slow-b": 6.0, "quick": 10.0}
     assert longest_first([short, heavy], measurements) == [heavy, short]
-
-
-def test_booking_failure_cancels_the_other_live_slot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    both_running = Barrier(2, timeout=5)
-    lease = Booking(Mock(spec=Popen))
-    stopped: list[str] = []
-
-    def run(_lease: Booking, _identity: Path, _output: Path, number: int, group: Group) -> bool:
-        both_running.wait()
-        if number == 1:
-            raise nightly_beds.BookingLost("lost the host")
-        assert _lease.cancelled.wait(5)
-        stopped.append(group.name)
-        return False
-
-    monkeypatch.setattr(nightly_beds, "run_one", run)
-    groups = [Group("first", ["first-case"]), Group("second", ["second-case"])]
-    with pytest.raises(nightly_beds.BookingLost):
-        run_queue(lease, tmp_path / "identity", tmp_path, groups, workers=2)
-    assert stopped == ["second"]
 
 
 def test_capacity_counts_only_pairs_that_have_yet_to_start(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -1,3 +1,4 @@
+import os
 import shutil
 import subprocess
 import sys
@@ -5,7 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from tests.nightly_results import nightly_receipt, shard_report_args, shard_results
+from tests.backup_fixture import MANAGED_BED
+from tests.nightly_results import case_start_file, nightly_receipt, shard_report_args, shard_results
 
 
 def run_shard(directory: Path, shard: Path, nodes: list[str]) -> subprocess.CompletedProcess[str]:
@@ -57,6 +59,25 @@ def test_nightly_reports_each_case_and_refuses_omissions_overlap_and_unnamed_ski
     assert run_shard(tmp_path, tmp_path / "bed-2.args", [optional, running]).returncode == 0
     with pytest.raises(ValueError, match="same case"):
         nightly_receipt(tmp_path, collection, revision, run, modules, 3)
+
+
+def test_a_crash_during_the_first_fixture_already_counts_as_started(tmp_path: Path) -> None:
+    case = tmp_path / "test_early_crash.py"
+    case.write_text(
+        "import os\nimport pytest\n"
+        "@pytest.fixture\ndef killed(): os._exit(23)\n"
+        "def test_crash(killed): raise AssertionError('the fixture should exit first')\n"
+    )
+    report = tmp_path / "group.jsonl"
+    command = [sys.executable, "-m", "pytest", "-p", "tests.conftest", f"--report-log={report}", str(case)]
+    root = Path(__file__).resolve().parents[1]
+    result = subprocess.run(  # noqa: S603
+        command, cwd=root, env=dict(os.environ) | {MANAGED_BED: "1"}, capture_output=True, text=True, check=False
+    )
+
+    assert result.returncode == 23, result.stderr
+    assert case_start_file(report).is_file()
+    assert '"TestReport"' not in report.read_text()
 
 
 def test_a_failed_group_cannot_qualify_with_a_later_passing_group(tmp_path: Path) -> None:

@@ -27,6 +27,18 @@ def shard_report_args(command: list[str], *, enabled: bool) -> list[str]:
     return [*command, f"--report-log={shards[0].with_suffix('.jsonl')}"]
 
 
+def case_start_file(shard: Path) -> Path:
+    return shard.with_suffix(".started")
+
+
+def has_case_started(shard: Path) -> bool:
+    try:
+        case_start_file(shard).stat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
 def group_plan_file(collection: Path) -> Path:
     return collection.with_suffix(".groups.json")
 
