@@ -48,7 +48,7 @@ git -C "$source" archive "$revision" src/launchplane/{__init__,host_tls}.py | ta
     door=private/production-door.conf
     template=$1/deploy/odoo/production/door.conf
     staged=$5/door.conf
-    python3 "$1/deploy/odoo/production/settings.py" --refresh-release-status "$door" "$template" > "$staged"
+    python3 "$1/deploy/odoo/production/settings.py" --refresh-release-status "$door" "$template" "$4" > "$staged"
     digest=$(sha256sum "$staged")
     setting=LAUNCHPLANE_DOOR_CONFIG=${digest%% *}
     if ! cmp -s "$staged" "$door" || ! grep -Fxq "$setting" .env; then
