@@ -82,10 +82,12 @@ if watch:
         env["launchplane.question"].create({
             "subject": "Show the sample inventory on the example shop's home page?",
             "why": "Visitors see an empty home page today.",
-            "recommendation": "Show the sample inventory first.",
-            "otherwise": "The home page stays empty.",
-            "yes_label": "Show it",
-            "no_label": "Not yet",
+            "choices": [
+                {"label": "Show it", "outcome": "The sample inventory shows first.", "recommended": True,
+                 "reason": "Visitors see what the shop sells."},
+                {"label": "Not yet", "outcome": "The home page stays empty."},
+            ],
+            "senior": "Show it, and replace the samples before the shop goes live.",
             "product_id": product.id,
         })
 elif production:

@@ -1,3 +1,4 @@
+import json
 from collections.abc import Iterable
 from datetime import UTC, datetime
 from functools import partial
@@ -15,13 +16,14 @@ from pydantic import BaseModel, ConfigDict, Field
 from launchplane.record import CarriesASecret
 from launchplane.secret_scan import REFUSED_TRANSCRIPT, SecretScanUnavailable, transcript_matches
 
+from .brief import brief_html, brief_problems, choices_of
 from .controllers import RoutedRequest, json_response
 from .people import has_group
 from .requests import records
 
 DIRECTOR = "launchplane.group_director"
 CAPTURE = "launchplane.group_turn_capture"
-QUESTION_FIELDS = {"subject", "why", "recommendation", "otherwise", "yes_label", "no_label", "product_id", "step"}
+QUESTION_FIELDS = {"subject", "why", "choices", "senior", "you_do", "due", "checked", "product_id", "step"}
 PROPOSAL_FIELDS = {"question_id", "reading", "turn_id"}
 TURNS = [("you", "Needs you"), ("seat", "With a seat"), ("answered", "Answered")]
 REFUSED_MESSAGE = "This message looks like it contains a secret. Send it again without the secret."
@@ -176,6 +178,11 @@ def _line(text: str, meta: str, kind: str, *, mine: bool) -> Markup:
     ) % (side, tone, text, meta)
 
 
+def _quoted(env: api.Environment, words: str) -> str:
+    # noinspection PyProtectedMember
+    return env._("From: %s", words) + "\n"  # pyright: ignore[reportUnknownMemberType]
+
+
 def plain_text(body: object) -> str:
     if isinstance(body, Markup):
         return html2plaintext(body, include_references=False)
@@ -200,12 +207,23 @@ class Question(models.Model):
     _rec_name = "subject"
     _mail_post_access = "read"
 
-    subject = fields.Char("Question", required=True)
-    why = fields.Text(required=True)
-    recommendation = fields.Text("Recommended", required=True, groups=f"{DIRECTOR},launchplane.group_agent")
-    otherwise = fields.Text("If not", required=True)
-    yes_label = fields.Char(required=True)
-    no_label = fields.Char(required=True)
+    subject = fields.Char(
+        "Headline", required=True, help="The decision in one plain sentence. No commit, issue or question numbers."
+    )
+    why = fields.Text("Why it matters", required=True, help="Two or three sentences on why this needs deciding.")
+    choices = fields.Json(
+        required=True,
+        help='Two to four choices, each {"label": short button name, "outcome": what happens if he picks it, '
+        'including any lasting cost, "recommended": true on exactly one, "reason": why, on the recommended one}.',
+    )
+    senior = fields.Text(
+        "A senior developer would say",
+        required=True,
+        help="The catch, the risk or what they would do differently. It must add something.",
+    )
+    you_do = fields.Text("You do", help="Only when there is more for him to do than answer.")
+    due = fields.Date("By when", help="Only when there is a real date.")
+    checked = fields.Char("What I checked", help="One line on what the seat checked. Links are allowed.")
     product_id = fields.Many2one("launchplane.product", ondelete="restrict")
     step = fields.Char()
     decision_ids = fields.One2many("launchplane.decision", "question_id")
@@ -215,6 +233,7 @@ class Question(models.Model):
     since = fields.Datetime(compute="_compute_turn")
     reading_id = fields.Many2one("launchplane.decision", compute="_compute_turn", ondelete="restrict")
     conversation = fields.Html(compute="_compute_conversation", sanitize=False, groups=DIRECTOR)
+    brief = fields.Html(compute="_compute_brief", sanitize=False)
     source = fields.Char(compute="_compute_source")
 
     _scope = models.Constraint(
@@ -269,6 +288,15 @@ class Question(models.Model):
             number = f"Q{question.ids[0]}" if question.ids[0] else ""
             question.source = ", ".join(filter(None, [question.sudo()["create_uid"]["name"], number, asked]))
 
+    @api.depends("why", "choices", "senior", "you_do", "due", "checked")  # pyright: ignore[reportUntypedFunctionDecorator, reportUnknownMemberType]
+    def _compute_brief(self) -> None:
+        for question in self:
+            parts = [str(question[name] or "") for name in ("why", "senior", "you_do")]
+            choices = choices_of(question["choices"])
+            question.brief = brief_html(
+                parts[0], choices, parts[1], parts[2], question["due"] or None, str(question["checked"] or "")
+            )
+
     @api.depends("message_ids")  # pyright: ignore[reportUntypedFunctionDecorator, reportUnknownMemberType]
     @api.depends_context("tz")  # pyright: ignore[reportUntypedFunctionDecorator, reportUnknownMemberType]
     def _compute_conversation(self) -> None:
@@ -284,8 +312,12 @@ class Question(models.Model):
         thread = [("model", "=", "launchplane.question"), ("res_id", "=", self.ids[0])]
         domain = fields.Domain([*thread, ("message_type", "in", ["comment", "notification"])])
         lines: list[Markup] = []
+        previous = ""
         for message in self.env["mail.message"].sudo().search(domain, order="id"):
             text = words.get(str(message.id)) or plain_text(message["body"])
+            # A reading right under the words it read needs no quote of them.
+            text = text.removeprefix(_quoted(self.env, previous)) if previous else text
+            previous = text if message["message_type"] == "comment" else ""
             mine = message["author_id"] != seat
             who = self.env._("You") if mine else str(seat["name"])  # pyright: ignore[reportUnknownMemberType]
             # noinspection PyStringConversionWithoutDunderMethod
@@ -299,7 +331,10 @@ class Question(models.Model):
             # noinspection PyProtectedMember
             raise AccessError(self.env._("Only the question, its reasons, the two answers and the scope can be submitted."))  # pyright: ignore[reportUnknownMemberType]
         for values in vals_list:
-            refuse_secrets(self.env, *(str(values.get(name) or "") for name in QUESTION_FIELDS - {"product_id"}))
+            if problems := brief_problems(values):
+                # noinspection PyProtectedMember
+                raise ValidationError(self.env._("Fix this question before asking:\n- %s", "\n- ".join(problems)))  # pyright: ignore[reportUnknownMemberType]
+            refuse_secrets(self.env, *(json.dumps(values.get(name)) for name in sorted(QUESTION_FIELDS - {"product_id"})))
         # The source line says who asked and when; Odoo's creation log would read the company as the seat.
         quiet = self.with_context({"mail_create_nolog": True, "mail_create_nosubscribe": True})  # pyright: ignore[reportUnknownMemberType]
         return super(Question, quiet).create(vals_list)  # pyright: ignore[reportUnknownMemberType]
@@ -398,14 +433,20 @@ class Question(models.Model):
             # noinspection PyProtectedMember
             raise UserError(self.env._("The seat's reading changed while this page was open. Reopen the question."))  # pyright: ignore[reportUnknownMemberType]
 
-    def action_answer_yes(self) -> bool:
-        self._lock_for_answer()
-        records(self.env, Decision)._decide(self, str(self.yes_label))  # pyright: ignore[reportPrivateUsage]
-        return True
+    def _check_choice_open(self) -> None:
+        # An answer stays until he chooses Change answer, or a new reading asks him again.
+        if self["current_id"] and not self["reading_id"] and not self._from_page("changing"):
+            # noinspection PyProtectedMember
+            raise UserError(self.env._("This question already has an answer. Choose Change answer to replace it."))  # pyright: ignore[reportUnknownMemberType]
 
-    def action_answer_no(self) -> bool:
+    def action_choose(self, choice: object) -> bool:
         self._lock_for_answer()
-        records(self.env, Decision)._decide(self, str(self.no_label))  # pyright: ignore[reportPrivateUsage]
+        self._check_choice_open()
+        picked = [row for row in choices_of(self["choices"]) if row.position == choice and type(choice) is int]
+        if not picked:
+            # noinspection PyProtectedMember
+            raise UserError(self.env._("That choice is not on this question. Reopen the question."))  # pyright: ignore[reportUnknownMemberType]
+        records(self.env, Decision)._decide(self, picked[0].label)  # pyright: ignore[reportPrivateUsage]
         return True
 
     def action_confirm_reading(self) -> bool:
@@ -461,7 +502,7 @@ class Decision(models.Model):
             reading = str(values.get("reading") or "")
             refuse_secrets(self.env, reading)
             # noinspection PyProtectedMember
-            line = self.env._("From: %(words)s\nI took that as: %(reading)s", words=turn["text"], reading=reading)  # pyright: ignore[reportUnknownMemberType]
+            line = _quoted(self.env, str(turn["text"])) + self.env._("I took that as: %s", reading)  # pyright: ignore[reportUnknownMemberType]
             message = question._log(line)  # pyright: ignore[reportPrivateUsage]
             proposed = values | {"state": "proposed", "message_id": message}
             rows |= super(Decision, self.with_context({})).create([proposed])  # pyright: ignore[reportUnknownMemberType]

@@ -19,7 +19,7 @@
     ],
     "application": True,
     "assets": {
-        "web.assets_backend": ["launchplane/static/src/home/*", "launchplane/static/src/write_back/*"],
+        "web.assets_backend": ["launchplane/static/src/home/*", "launchplane/static/src/answer_box/*"],
         "web.assets_frontend": ["launchplane/static/src/preview_entry.scss"],
         "web.assets_unit_tests": ["launchplane/static/tests/home.test.js"],
     },

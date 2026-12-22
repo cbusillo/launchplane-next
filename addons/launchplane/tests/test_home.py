@@ -46,10 +46,11 @@ from ..store import RequestStore
 QUESTION = {
     "subject": "Move the launch to Friday?",
     "why": "The testers need one more day.",
-    "recommendation": "Move it.",
-    "otherwise": "Launch stays on Thursday.",
-    "yes_label": "Move it",
-    "no_label": "Keep Thursday",
+    "choices": [
+        {"label": "Move it", "outcome": "Launch moves to Friday.", "recommended": True, "reason": "Testers need the day."},
+        {"label": "Keep Thursday", "outcome": "Launch stays on Thursday."},
+    ],
+    "senior": "Move it, and tell the testers today so nobody plans around Thursday.",
 }
 
 
@@ -808,14 +809,14 @@ class TestHome(TransactionCase):
             self.assertEqual(counts["by_product"], {product.id: {"count": 2, "first": first.id}})
             self.assertCountEqual(questions.search(counts["action"]["domain"]).ids, [first.id, second.id, step.id])
             self.assertNotIn(calm.id, counts["by_product"])
-            first.action_answer_yes()
+            first.action_choose(0)
             self.assertEqual(self._dashboard()["questions"]["by_product"][product.id], {"count": 1, "first": second.id})
             second.message_post(body="Which Friday?", message_type="comment", subtype_xmlid="mail.mt_comment")
             self.assertEqual(self._dashboard()["questions"]["total"], 1)
             second.with_user(agent).message_post(body="This Friday.", message_type="comment", subtype_xmlid="mail.mt_comment")
             self.assertEqual(self._dashboard()["questions"]["total"], 2)
-            second.action_answer_no()
-            step.action_answer_yes()
+            second.action_choose(1)
+            step.action_choose(0)
             self.assertEqual(self._dashboard()["questions"]["total"], 0)
 
     def test_home_question_read_failure_keeps_products_and_an_unknown_count(self) -> None:

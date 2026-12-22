@@ -63,27 +63,47 @@ seat = env["res.users"].create({
 asks = env["launchplane.question"].with_user(seat)
 questions = asks.create([
     {
-        "product_id": products[1].id, "subject": "Release the fix for the parts search?",
-        "why": "Searching parts by model number finds nothing today. The fix is small and passed on a preview.",
-        "recommendation": "Release it tonight, after the shop closes.", "otherwise": "Staff keep searching by name.",
-        "yes_label": "Release it", "no_label": "Not yet",
+        "product_id": products[1].id, "subject": "Let the parts desk see which repairs are waiting?",
+        "why": "The job that copies repair tickets into the shop system is switched off, because it signs in "
+        "with a person's account. The desk checks the old system by hand.",
+        "choices": [
+            {"label": "Change the setting", "outcome": "It takes effect at the next release.", "recommended": True,
+             "reason": "The read-only account already exists."},
+            {"label": "Fix the old tool", "outcome": "Cleaner, but it is new work on a tool being retired."},
+            {"label": "Wait for the new tool", "outcome": "No risk, but the desk keeps checking by hand."},
+        ],
+        "senior": "Make the one change. The catch is that it goes around the normal path, so write it down "
+        "and read it back afterwards.",
+        "you_do": "Answer, then accept the next release.",
+        "checked": "The read-only account signs in on testing: https://example-repairs.example.invalid",
     },
     {
         "product_id": products[0].id, "subject": "Send the new price list to the suppliers?",
         "why": "Three suppliers still quote last year's prices.",
-        "recommendation": "Send it Monday morning. You see the draft first.",
-        "otherwise": "Orders keep arriving at the old prices.", "yes_label": "Send Monday", "no_label": "Hold it",
+        "choices": [
+            {"label": "Send Monday", "outcome": "Suppliers get it Monday morning; you see the draft first.",
+             "recommended": True, "reason": "Orders placed this week use the new prices."},
+            {"label": "Hold it", "outcome": "Orders keep arriving at the old prices."},
+        ],
+        "senior": "Send it, but check the paper supplier's contract first; it may fix their prices for the year.",
     },
     {
         "product_id": products[2].id, "subject": "Move the catalog's images to cheaper storage?",
         "why": "Image storage is most of the catalog's hosting bill.",
-        "recommendation": "Move them over a weekend. Visitors see no change.",
-        "otherwise": "The bill stays the same.", "yes_label": "Move them", "no_label": "Leave them",
+        "choices": [
+            {"label": "Move them", "outcome": "Done over a weekend; visitors see no change.", "recommended": True,
+             "reason": "It halves the bill."},
+            {"label": "Leave them", "outcome": "The bill stays the same."},
+        ],
+        "senior": "Move them, but keep the old copies for a month in case a link was missed.",
     },
     {
         "step": "41", "subject": "Rename the testing bucket?", "why": "Two names confuse the testers.",
-        "recommendation": "Use the short name.", "otherwise": "Both names stay.",
-        "yes_label": "Rename it", "no_label": "Keep both",
+        "choices": [
+            {"label": "Rename it", "outcome": "One name from Friday.", "recommended": True, "reason": "Testers use it."},
+            {"label": "Keep both", "outcome": "Both names stay."},
+        ],
+        "senior": "Rename it, and keep the old name as an alias for a week.",
     },
 ])
 
