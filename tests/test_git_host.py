@@ -23,6 +23,7 @@ from githubkit import GitHub
 from launchplane import git_host
 from launchplane.git_host import (
     PREVIEW_COMMENT,
+    BuildNotPublished,
     Change,
     Commit,
     GitHostError,
@@ -218,7 +219,8 @@ def public_actions() -> Iterator[PublicActions]:
             return httpx2.Response(200, json=run)
         if path == RUN_PATH:
             assert request.url.params["head_sha"] == TIP
-            return httpx2.Response(200, json={"total_count": 1, "workflow_runs": [run]})
+            runs = [run] if run else []
+            return httpx2.Response(200, json={"total_count": len(runs), "workflow_runs": runs})
         if path == JOB_PATH:
             return httpx2.Response(200, json={"total_count": 1, "jobs": [job]})
         pytest.fail(f"Unexpected public Actions read: {path}")
@@ -298,14 +300,34 @@ def test_production_refuses_a_run_outside_the_current_main_push(change: dict[str
 def test_no_image_lookup_for_an_unsuccessful_run(public_actions: PublicActions) -> None:
     run, _, queries, client = public_actions
     run["conclusion"] = "failure"
-    assert main_build(client, PUBLISHER, TIP) is None
+    with pytest.raises(BuildNotPublished):
+        main_build(client, PUBLISHER, TIP)
     assert queries == [RUN_PATH]
 
 
-def test_an_older_publish_without_a_public_digest_does_not_select_an_image(public_actions: PublicActions) -> None:
-    _, job, _, client = public_actions
-    job["steps"][0]["name"] = "Run actions/upload-artifact@v7"
-    assert main_build(client, PUBLISHER, TIP) is None
+@pytest.mark.parametrize(
+    ("fault", "reason"),
+    [("no run", "no CI push run"), ("queued", "queued"), ("failed", "failure"), ("no digest", "no image digest")],
+)
+def test_lookup_explains_why_the_image_is_unavailable(
+    fault: str, reason: str, no_app: PublicActions, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    if fault == "no run":
+        no_app.run.clear()
+    elif fault == "queued":
+        no_app.run.update(status="queued", conclusion=None)
+    elif fault == "failed":
+        no_app.run["conclusion"] = "failure"
+    else:
+        no_app.job["steps"] = []
+    monkeypatch.setattr(sys, "argv", ["git_host", REPOSITORY, IMAGE, TIP])
+    monkeypatch.setattr(git_host, "Publisher", MagicMock(return_value=PUBLISHER))
+
+    git_host.print_production_build()
+
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert TIP in captured.err and reason in captured.err
 
 
 @pytest.mark.parametrize("change", [{"run_attempt": 1}, {"head_sha": "0" * 40}, {"conclusion": "failure"}])
