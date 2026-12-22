@@ -2203,6 +2203,7 @@ class TestReleaseReviews(HttpCase):
         self._finish_testing(row, self.reading)
         review = records(self.env, ReleaseReview).browse(row["answer"]["release_review"]["review"])
         self.assertEqual(review["asked_by_id"], agent)
+        self.assertEqual(row.asked_by, agent["name"])
         self.assertEqual(review.build, BUILD)
         self.assertEqual(review.source_link, link)
         self.assertFalse(review.decision)
@@ -2215,6 +2216,7 @@ class TestReleaseReviews(HttpCase):
         }
         # noinspection PyUnnecessaryCast
         agent = cast(models.BaseModel, new_test_user(self.env, login="routine-agent", groups="launchplane.group_agent"))  # pyright: ignore[reportUnknownArgumentType]
+        agent.write({"name": "Routine seat", "launchplane_seat_product_ids": [fields.Command.link(self.product.ids[0])]})
         with (
             patch.object(moves, "lane_host", return_value=Mock(id=None, is_default=True)),
             patch.object(moves, "read_admission_gate", return_value=Gate(process_secrets)),
@@ -2567,6 +2569,7 @@ class TestReleaseReviews(HttpCase):
         records(self.env, ReleaseReview).browse(self.number).unlink()
         # noinspection PyUnnecessaryCast
         agent = cast(models.BaseModel, new_test_user(self.env, login="replay-release", groups="launchplane.group_agent"))  # pyright: ignore[reportUnknownArgumentType]
+        agent.write({"launchplane_seat_product_ids": [fields.Command.link(self.product.ids[0])]})
         body = {
             "build": BUILD,
             "release_changes": "New layout",
@@ -4156,7 +4159,10 @@ class TestReleaseReviews(HttpCase):
             for actor in (self.env.ref("base.user_root"), agent):
                 review.write({"asked_by_id": actor.id})
                 page = document_fromstring(self.url_open("/release-reviews").content)  # pyright: ignore[reportUnknownMemberType]
-                self.assertNotIn(actor["name"], page.text_content())
+                if actor == agent:
+                    self.assertIn(actor["name"], page.text_content())
+                else:
+                    self.assertNotIn(actor["name"], page.text_content())
                 local_time = page.findtext(".//section//time", default="")
                 self.assertEqual(" ".join(local_time.split()), "Dec 14, 10:33 PM")
 

@@ -58,6 +58,7 @@ for slug, label, outcome in (
     products.append(product)
 seat = env["res.users"].create({
     "name": "Example seat", "login": "example-seat",
+    "launchplane_seat_product_ids": [Command.set([product.id for product in products])],
     "group_ids": [Command.set([env.ref("launchplane.group_agent").id])],
 })
 asks = env["launchplane.question"].with_user(seat)
@@ -282,10 +283,11 @@ def capture_fixture(origin: str, view: str, ready: str, output: Path, password: 
                     )
                     if not reply.ok or not reply.json().get("result", {}).get("uid"):
                         raise RuntimeError("The screenshot fixture could not sign in to Odoo.")
+                    target = seat_view(context, origin) if view == "seat" else view
                     capture_view(
                         context.new_page(),
                         origin,
-                        view,
+                        target,
                         ready,
                         output / f"{view.replace('/', '-')}-{variant}.png",
                         dark=variant == "dark",
@@ -296,16 +298,36 @@ def capture_fixture(origin: str, view: str, ready: str, output: Path, password: 
             browser.close()
 
 
+def seat_view(context: BrowserContext, origin: str) -> str:
+    response = context.request.post(
+        f"{origin}/web/dataset/call_kw/res.users/search_read",
+        data={
+            "jsonrpc": "2.0",
+            "method": "call",
+            "params": {
+                "model": "res.users",
+                "method": "search_read",
+                "args": [[["login", "=", "example-seat"]], ["id"]],
+                "kwargs": {},
+            },
+        },
+    )
+    [seat] = response.json()["result"]
+    return f"users/{seat['id']}"
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Capture a Launchplane view from a disposable Odoo fixture.")
-    parser.add_argument("view", help="Home or the Launchplane view name from its /odoo/ URL")
+    parser.add_argument("view", help="Home, Seat, or the Launchplane view name from its /odoo/ URL")
     parser.add_argument("--output", required=True, type=Path, help="Directory for the screenshots")
     parser.add_argument("--ready", help="CSS selector that signals a view has rendered")
     args = parser.parse_args()
-    view = HOME if args.view.casefold() == "home" else args.view
-    if not re.fullmatch(r"launchplane-[a-z0-9-]+(/[0-9]+)?", view):
-        parser.error("Use Home or a launchplane-* view name from its /odoo/ URL.")
-    ready = args.ready or (".lp_home_product" if view == HOME else ".o_action")
+    requested: str = args.view
+    view = {"home": HOME, "seat": "seat"}.get(requested.casefold(), requested)
+    if view != "seat" and not re.fullmatch(r"launchplane-[a-z0-9-]+(/[0-9]+)?", view):
+        parser.error("Use Home, Seat, or a launchplane-* view name from its /odoo/ URL.")
+    defaults = {HOME: ".lp_home_product", "seat": '[name="launchplane_seat_product_ids"]'}
+    ready = args.ready or defaults.get(view, ".o_action")
     args.output.mkdir(parents=True, exist_ok=True)
     password = secrets.token_hex()
     with tempfile.TemporaryDirectory(prefix="fixture-", dir=args.output) as scratch, fixture(Path(scratch), password) as origin:

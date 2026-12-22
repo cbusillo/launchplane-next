@@ -36,7 +36,9 @@ def sample_people() -> Generator[dict[str, Any]]:
     setup = "from odoo.addons.launchplane.tests.people import prepare, remove"
     with ExitStack() as cleanup:
         cleanup.callback(odoo_shell, f"{setup}\nremove(env, {prefix!r})")
-        accounts = json.loads(odoo_shell(f"{setup}\nimport json\nprint(json.dumps(prepare(env, {prefix!r})))"))
+        accounts = json.loads(
+            odoo_shell(f"{setup}\nimport json\nprint(json.dumps(prepare(env, {prefix!r}, held=({TEST_WEBSITE!r},))))")
+        )
         ids = [accounts[role]["request"] for role in ("first", "second")]
         generations = json.loads(
             odoo_shell(f'import json\nprint(json.dumps(env["launchplane.request"].browse({ids!r}).mapped("generation")))')

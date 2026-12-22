@@ -799,6 +799,7 @@ class TestHome(TransactionCase):
         agent = self.env["res.users"].create(
             {"name": "Agent", "login": "home-agent", "group_ids": [fields.Command.set(self.env.ref("launchplane.group_agent").ids)]}
         )
+        agent.write({"launchplane_seat_product_ids": [fields.Command.link(product.ids[0])]})
         first, second = questions.with_user(agent).create([QUESTION | {"product_id": product.id}] * 2).with_user(director)
         step = questions.with_user(agent).create(QUESTION | {"step": "45"}).with_user(director)
         request = SimpleNamespace(session=SimpleNamespace(uid=director.id), httprequest=SimpleNamespace(headers=Headers()))

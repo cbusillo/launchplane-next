@@ -1329,7 +1329,7 @@ def release_note(row: ReleaseReview) -> ReleaseNote:
 
 
 def human_name(user: models.BaseModel) -> str:
-    if not user or user.id == SUPERUSER_ID or has_group(user.env(user=user.ids[0], su=False), "launchplane.group_agent"):
+    if not user or user.id == SUPERUSER_ID:
         return ""
     return str(user["name"] or "")
 

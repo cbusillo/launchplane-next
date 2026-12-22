@@ -12,15 +12,16 @@ from http import HTTPStatus
 from secrets import token_hex
 from threading import Lock
 from time import monotonic
-from typing import TYPE_CHECKING, cast, override
+from typing import TYPE_CHECKING, Any, cast, override
 
 from docker.errors import DockerException
 from odoo import api, http, models
+from odoo.exceptions import AccessDenied, AccessError, MissingError, UserError
 from odoo.http import request
 from odoo.sql_db import ConnectionPool, PsycoConnection
 from psycopg2 import OperationalError
 from pydantic import TypeAdapter, ValidationError
-from werkzeug.exceptions import HTTPException
+from werkzeug.exceptions import HTTPException, NotFound, Unauthorized
 from werkzeug.wrappers import Request
 
 from launchplane.docker_answers import ContainerHostError
@@ -29,8 +30,10 @@ from launchplane.record import Gate, Stands
 from launchplane.secret_boundary import SECRET_REMOVED, JsonValue, clean_logs, cleaned_body, cleaned_value
 
 from .operations import OperationsUnavailable, call_operation
+from .people import SEAT_SCOPE, can_work_on, is_seat
 
 if TYPE_CHECKING:
+    from .controllers import RoutedRequest
     from .hosts import Host
     from .requests import MoveRequest
 
@@ -151,6 +154,8 @@ def masks_for_admission(env: api.Environment, arguments: dict[str, JsonValue]) -
     product, lane = arguments["product"], arguments["lane"]
     if not isinstance(product, str) or not isinstance(lane, str):
         raise ValueError("The host check needs a product and lane.")
+    if not can_work_on(env, product):
+        raise AccessError(env._("This account cannot access the requested Launchplane record."))  # pyright: ignore[reportUnknownMemberType]
     target = lane_host(env, product, lane)
     if target is None or (target.id, target.address) != (arguments["host"], arguments["address"]):
         raise ContainerHostError("The lane's assigned host changed before the check.")
@@ -396,8 +401,82 @@ def clean_rpc_response(response: http.Response, model: str) -> None:
         response.set_data(cleaned_body(response.get_data(), media_type, secrets))  # pyright: ignore[reportUnknownMemberType]
 
 
+SEAT_RPC_READ_MODELS = {
+    "launchplane.product",
+    "launchplane.lane",
+    "launchplane.lane.registration",
+    "launchplane.instance",
+    "launchplane.data.set",
+    "launchplane.host",
+    "launchplane.backup",
+    "launchplane.request",
+    "launchplane.attempt",
+    "launchplane.event",
+    "launchplane.question",
+    "launchplane.decision",
+    "launchplane.turn",
+}
+SEAT_RPC_READ = {"search", "search_count", "search_read", "read", "fields_get"}
+SEAT_RPC_WRITE = {
+    ("launchplane.question", "create"),
+    ("launchplane.question", "message_post"),
+    ("launchplane.decision", "create"),
+}
+
+
+def check_seat_rpc(env: api.Environment, params: dict[str, object]) -> None:
+    model, method = params.get("__model__"), params.get("__method__")
+    if not isinstance(model, str) or not isinstance(method, str):
+        raise AccessDenied()
+    if (model, method) not in SEAT_RPC_WRITE and (model not in SEAT_RPC_READ_MODELS or method not in SEAT_RPC_READ):
+        raise AccessDenied()
+    ids = params.get("ids", ())
+    context: object = params.get("context", dict[str, object]())
+    if not isinstance(ids, (list, tuple)) or not isinstance(context, dict):
+        raise AccessDenied()
+    requested = cast(list[object], ids)
+    if any(type(number) is not int or number < 1 for number in requested):
+        raise AccessDenied()
+    numbers = set(cast(list[int], requested))
+    # noinspection PyUnnecessaryCast
+    rows = env[model].with_context(cast(dict[str, object], context))  # pyright: ignore[reportUnknownMemberType]
+    if numbers and rows.search_count([("id", "in", sorted(numbers))]) != len(numbers):
+        raise AccessDenied()
+
+
 class IrHttp(models.AbstractModel):
     _inherit = "ir.http"
+
+    @classmethod
+    def _authenticate_explicit(cls, routing: dict[str, Any]) -> None:
+        super()._authenticate_explicit(routing)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+        if cast("RoutedRequest", cast(object, request)).session.uid and is_seat(request.env):
+            raise AccessDenied()
+
+    @classmethod
+    def _auth_method_bearer(cls, routing: dict[str, Any]) -> None:
+        # noinspection PyUnnecessaryCast
+        incoming = cast(Request, request.httprequest)  # pyright: ignore[reportUnknownMemberType]
+        json2 = routing.get("bearer_scope") == "rpc" and incoming.path.startswith("/json/2/")
+        try:
+            super()._auth_method_bearer(routing)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+        except Unauthorized:
+            if not json2 or "Authorization" not in incoming.headers:
+                raise
+            super()._auth_method_bearer(dict(routing, bearer_scope=SEAT_SCOPE))  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+            if not is_seat(request.env):
+                raise
+        if is_seat(request.env) and not json2 and routing.get("bearer_scope") != SEAT_SCOPE:
+            raise AccessDenied()
+
+    @classmethod
+    def _dispatch(cls, endpoint: Callable[..., object]) -> object:
+        # noinspection PyUnnecessaryCast
+        incoming = cast(Request, request.httprequest)  # pyright: ignore[reportUnknownMemberType]
+        env = request.env
+        if env and incoming.path.startswith("/json/2/") and is_seat(env):
+            check_seat_rpc(env, cast(dict[str, object], request.params))  # pyright: ignore[reportUnknownMemberType]
+        return super()._dispatch(endpoint)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
 
     @classmethod
     def _post_dispatch(cls, response: http.Response) -> None:
@@ -411,6 +490,8 @@ class IrHttp(models.AbstractModel):
     def _handle_error(cls, exception: Exception) -> http.Response | HTTPException:
         # noinspection PyUnnecessaryCast
         incoming = cast(Request, request.httprequest)  # pyright: ignore[reportUnknownMemberType]
+        if incoming.path.startswith("/json/2/") and is_seat(request.env):
+            return seat_rpc_error(exception, incoming.path)
         if incoming.path.lstrip("/").partition("/")[0] in {"lanes", "launchplane", "requests", "running"}:
             status = getattr(exception, "code", None) or getattr(exception, "http_status", HTTPStatus.INTERNAL_SERVER_ERROR)
             return request.make_json_response(  # pyright: ignore[reportUnknownMemberType]
@@ -421,3 +502,17 @@ class IrHttp(models.AbstractModel):
         if isinstance(response, http.Response) and (model := launchplane_model()):
             clean_rpc_response(response, model)
         return response  # pyright: ignore[reportUnknownVariableType]
+
+
+def seat_rpc_error(error: Exception, path: str) -> http.Response:
+    if isinstance(error, (AccessError, AccessDenied, MissingError, NotFound)):
+        status = HTTPStatus.FORBIDDEN
+        message = "This account cannot access the requested Launchplane record."
+    elif isinstance(error, UserError) and path.startswith(("/json/2/launchplane.question/", "/json/2/launchplane.decision/")):
+        status = HTTPStatus.UNPROCESSABLE_CONTENT
+        message = str(error)
+    else:
+        status = getattr(error, "code", None) or getattr(error, "http_status", HTTPStatus.INTERNAL_SERVER_ERROR)
+        message = "Launchplane could not complete this request."
+    safe = cleaned_value(message, process_secrets.secrets_seen())
+    return request.make_json_response({"message": safe}, status=status, headers=[("Cache-Control", "no-store")])  # pyright: ignore[reportUnknownMemberType]

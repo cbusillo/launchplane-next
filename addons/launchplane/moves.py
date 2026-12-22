@@ -32,7 +32,7 @@ from .boundary import history_for_request, process_secrets, read_admission_gate
 from .controllers import bearer_get, bearer_post, current, has_browser_session, json_response
 from .executor import executor_running, executor_stop
 from .hosts import Host, default_host, host_connection, lane_host
-from .people import can_hold_testing, can_operate, is_director
+from .people import can_hold_testing, can_operate, can_work_on, is_director
 from .reports import Product as ProductRecord
 from .requests import MoveRequest, is_routine_lane, records, release_bound, with_history
 from .reviews import ReleaseReview
@@ -161,6 +161,8 @@ def replay_release(env: api.Environment, asked: Asked, key: str) -> http.Respons
 def admit_request(env: api.Environment, asked: Asked, key: str) -> http.Response:
     if not can_operate(env):
         return error_response("An operator is required to move this lane.", HTTPStatus.FORBIDDEN)
+    if not can_work_on(env, asked.product):
+        return error_response("No visible product has this name.", HTTPStatus.NOT_FOUND)
     if is_control(asked.product, asked.lane):
         return error_response("Launchplane releases through the nightly-qualified production release.", HTTPStatus.FORBIDDEN)
     if not SLUG.fullmatch(asked.product) or not SLUG.fullmatch(asked.lane):
@@ -396,6 +398,8 @@ class Moves(http.Controller):
     def settings(self, product: str, lane: str, **changes: JsonValue) -> http.Response:
         if not can_operate(current.env) or (not current.env.is_admin() and (lane != "testing" or SIZE_SETTING in changes)):
             return error_response("Only an administrator can change these lane settings.", HTTPStatus.FORBIDDEN)
+        if not can_work_on(current.env, product):
+            return error_response("No visible product has this name.", HTTPStatus.NOT_FOUND)
         if not SLUG.fullmatch(product) or not SLUG.fullmatch(lane) or is_control(product, lane):
             return error_response("Name a product lane.", HTTPStatus.UNPROCESSABLE_CONTENT)
         if lane == "production" and changes.keys() != {SIZE_SETTING}:
@@ -408,7 +412,7 @@ class Moves(http.Controller):
             gate = read_admission_gate(env, product, lane, target)
             env.cr.rollback()
             store = RequestStore(env.registry, gate, host_id=target.id, default=target.is_default)
-            store.set_settings(product, lane, changes)
+            store.set_settings(product, lane, changes, actor=env.uid)
         except (CarriesASecret, ProductError, ValueError) as error:
             return error_response(str(error), HTTPStatus.UNPROCESSABLE_CONTENT)
         except ContainerHostError, RecordError, DockerException, OSError, Refused:
