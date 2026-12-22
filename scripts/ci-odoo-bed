@@ -11,11 +11,11 @@ odoo=tests/test_bed_odoo.py
 executor=tests/test_bed_odoo_executor.py
 started=$SECONDS
 cleanup() {
-    printf 'Total seconds: %d\n' "$((SECONDS - started))" >> "$out/timing.txt"
     for guest in "$control" "$scratch"; do
         { sudo lxc exec "$guest" -- sh -c 'systemctl --failed --no-pager; docker ps -a'; } > "$out/$guest-status.log" 2>&1 || true
     done
     sudo lxc delete --force "$control" "$scratch" >/dev/null 2>&1 || true
+    printf 'Total seconds: %d\n' "$((SECONDS - started))" >> "$out/timing.txt"
     rm -rf "$scratch_dir"
 }
 trap cleanup EXIT
@@ -70,8 +70,12 @@ prepare() {
 }
 prepare "$control" &
 control_pid=$!
-prepare "$scratch"
-wait "$control_pid"
+prepare "$scratch" &
+scratch_pid=$!
+prepare_status=0
+wait "$control_pid" || prepare_status=$?
+wait "$scratch_pid" || prepare_status=$?
+((prepare_status == 0)) || exit "$prepare_status"
 
 address() {
     sudo lxc exec "$1" -- ip -4 -o addr show dev eth0 scope global | awk 'NR==1 { split($4, value, "/"); print value[1] }'
