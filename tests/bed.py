@@ -54,8 +54,10 @@ def on_scratch(command: str, given: str | None = None) -> str:
     return subprocess.run([*SCRATCH_SHELL, command], input=given, capture_output=True, text=True, check=True).stdout  # noqa: S603
 
 
-def on_control(command: str, given: str | None = None) -> str:
-    return subprocess.run([*CONTROL_SHELL, command], input=given, capture_output=True, text=True, check=True).stdout  # noqa: S603
+def on_control(command: str, given: str | None = None, *, timeout: float | None = None) -> str:
+    return subprocess.run(  # noqa: S603
+        [*CONTROL_SHELL, command], input=given, capture_output=True, text=True, check=True, timeout=timeout
+    ).stdout
 
 
 def on_scratch_with_bytes(command: str, given: bytes) -> str:
@@ -282,8 +284,8 @@ def odoo_pid(service: Literal["odoo", "worker", "reader"]) -> int:
 worker_was_crashed: bool = False
 
 
-def executor_container() -> str:
-    return os.getenv("LAUNCHPLANE_WORKER_CONTAINER") or on_control(f"{odoo_compose()} ps -aq worker").strip()
+def executor_container(*, timeout: float | None = None) -> str:
+    return os.getenv("LAUNCHPLANE_WORKER_CONTAINER") or on_control(f"{odoo_compose()} ps -aq worker", timeout=timeout).strip()
 
 
 @contextmanager

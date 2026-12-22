@@ -4,12 +4,14 @@ import shlex
 import subprocess
 from collections.abc import Iterator
 from contextlib import ExitStack
+from http.client import HTTPException
 from pathlib import Path
 from uuid import uuid4
 
 import pytest
 
 from tests.bed import (
+    UnexpectedAnswer,
     ask,
     ask_and_wait,
     crash_odoo_service,
@@ -188,7 +190,7 @@ def test_a_lost_clone_reply_reuses_the_whole_copy_and_never_freezes_the_original
         assert on_scratch(f"docker inspect -f '{{{{.State.Status}}}} {{{{.State.ExitCode}}}}' {source}").strip() == "exited 0"
         assert on_scratch(f"docker inspect -f '{{{{.State.Status}}}}' {serving['instance']}").strip() == "exited"
         crash_odoo_service("worker")
-        reached("after-resume")
+        reach_copy_resume(kept["id"])
         wait_for(lambda: site_status() == "200", seconds=30)
         assert read_lane(PRODUCT, LANE) == serving
         SignedIn(PRODUCT, LANE).write("after the kill")
@@ -248,13 +250,18 @@ def reach_copy_resume(number: int) -> None:
         try:
             status, request = ask(f"/requests/{number}", timeout=5)
             error.add_note(f"Copy request {number} at after-resume timeout (HTTP {status}): {json.dumps(request)}")
-        except (OSError, ValueError, AssertionError) as unavailable:
+        except (OSError, ValueError, AssertionError, HTTPException, UnexpectedAnswer) as unavailable:
             error.add_note(f"Could not read copy request {number} at after-resume timeout: {type(unavailable).__name__}")
         try:
-            worker = shlex.quote(executor_container())
-            logs = on_control(f"timeout 8 docker logs --timestamps --tail 100 {worker} 2>&1")
+            worker = shlex.quote(executor_container(timeout=10))
+            logs = on_control(f"timeout 8 docker logs --timestamps --tail 100 {worker} 2>&1", timeout=10)
             error.add_note(f"Worker log at after-resume timeout:\n{logs}")
-        except (OSError, subprocess.SubprocessError) as unavailable:
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as unavailable:
+            partial = unavailable.stdout or ""
+            if isinstance(partial, bytes):
+                partial = partial.decode(errors="replace")
+            error.add_note(f"Worker log read at after-resume timeout failed: {unavailable}\n{partial}")
+        except (OSError, ValueError) as unavailable:
             error.add_note(f"Could not read worker log at after-resume timeout: {type(unavailable).__name__}")
         raise
 
