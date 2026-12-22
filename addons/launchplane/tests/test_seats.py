@@ -263,9 +263,9 @@ class TestSeatLifecycle(TransactionCase):
                 user = self.env["res.users"].create(
                     {"login": name, "name": name.title(), "group_ids": [fields.Command.set(self.env.ref(role).ids)]}
                 )
-                with self.assertRaisesRegex(ValidationError, "exclusive groups"), self.env.cr.savepoint():
+                with cast(TestCase, self).assertRaisesRegex(ValidationError, "exclusive groups"), self.env.cr.savepoint():
                     user.write({"group_ids": [fields.Command.link(seat_role.ids[0])]})
-                with self.assertRaisesRegex(ValidationError, "exclusive groups"), self.env.cr.savepoint():
+                with cast(TestCase, self).assertRaisesRegex(ValidationError, "exclusive groups"), self.env.cr.savepoint():
                     seat_role.write({"user_ids": [fields.Command.link(user.ids[0])]})
                 self.assertNotIn(seat_role, user["all_group_ids"])
 

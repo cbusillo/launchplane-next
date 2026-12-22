@@ -533,14 +533,9 @@ def readable_ids(targets: models.BaseModel) -> set[int]:
         return set()
 
 
-def can_read_actors(rows: MoveRequest) -> bool:
-    # noinspection PyProtectedMember
-    return rows.has_field_access(rows._fields["asked_by_id"], "read")  # pyright: ignore[reportPrivateUsage]
-
-
 def readable_links(rows: MoveRequest) -> dict[str, set[int]]:
-    actors = set()
-    if can_read_actors(rows):
+    actors: set[int] = set()
+    if rows.fields_get(["asked_by_id"], ["type"]):
         actors = readable_ids(rows["asked_by_id"] | rows["cancel_asked_by_id"])
     return {
         "product_id": readable_ids(rows["product_id"]),

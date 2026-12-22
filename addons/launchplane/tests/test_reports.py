@@ -228,7 +228,7 @@ class TestReports(HttpCase):
         )
         self._sign_in(operator)
         director_view = self._rpc("launchplane.request", "get_views", [[(False, "form")]])["result"]["views"]["form"]["arch"]
-        director_fields = {
+        director_fields: dict[str, dict[str, object]] = {
             name: {"fields": {"display_name": {}}}
             for name in ("asked_by_id", "cancel_asked_by_id")
             if f'name="{name}"' in director_view
