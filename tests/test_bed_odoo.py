@@ -213,7 +213,8 @@ def test_a_missing_attachment_file_fails_the_check_of_the_next_build_and_the_lan
     [instance] = [each for each in ask("/running")[1]["instances"] if each["product"] == PRODUCT]
     assert (instance["container"], instance["build"]) == (story.serving, build_of(RUN))
     with_the_file_back = move_to(LATER_RUN)
-    assert (with_the_file_back["outcome"], with_the_file_back["build"]) == ("switched", build_of(LATER_RUN))
+    assert with_the_file_back.get("outcome") == "switched", with_the_file_back.get("error", with_the_file_back)
+    assert with_the_file_back["build"] == build_of(LATER_RUN)
 
 
 def probe_command(command: str, *arguments: str) -> str:

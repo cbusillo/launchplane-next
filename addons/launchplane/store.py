@@ -1036,7 +1036,6 @@ class RequestStore:
             row = records(env, MoveRequest).search([("generation", "=", generation)], limit=1)
             if not row.testing_settings_move:
                 return None
-            model = records(env, MoveRequest)
             applied = applied_settings_request(row)
             previous: dict[str, object] = applied["applied_settings"] or {}
             product = self.description(row["product_id"])
@@ -1047,17 +1046,39 @@ class RequestStore:
                 return product.with_lane_size(previous)
             if original.testing_settings != selected.testing_settings:
                 return original
-            if applied and model.search_count(
+            if applied and self.testing_settings_need_recovery(row, applied, original.testing_settings):
+                return original
+            return None
+
+    @staticmethod
+    def testing_settings_need_recovery(row: MoveRequest, applied: MoveRequest, previous: dict[str, object]) -> bool:
+        since_applied = fields.Domain("ended_at", ">", applied.ended_at) | fields.Domain(
+            [("ended_at", "=", applied.ended_at), ("id", ">", applied.id)]
+        )
+        failed = records(row.env, MoveRequest).search(
+            since_applied
+            & fields.Domain(
                 [
                     ("lane_id", "=", row["lane_id"].id),
                     ("testing_settings_move", "=", True),
                     ("stands", "in", [Stands.FAILED, Stands.CANCELLED]),
-                    ("ended_at", ">=", applied.ended_at),
-                ],
-                limit=1,
+                ]
+            )
+        )
+        address = web_address_of(str(row.product), "testing")
+        for request in failed:
+            settings: dict[str, object] = request["applied_settings"] or {}
+            if {key: value for key, value in settings.items() if key != SIZE_SETTING} == previous:
+                continue
+            # Without sending the maintenance route, this request could only change its private copy.
+            if any(
+                event.action is not None
+                and (event.action.web_address, event.action.to) == (address, BACK_SOON)
+                and (event.is_own or event.has_no_answer or (event.outcome is not None and event.outcome.already))
+                for event in with_history(request.sudo()).events
             ):
-                return original
-            return None
+                return True
+        return False
 
     def release_backup_wait(self, generation: str) -> tuple[BackupRefusal | None, bool]:
         with self.transaction() as env:
