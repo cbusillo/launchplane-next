@@ -33,15 +33,14 @@ def newest_checked(catalog: Path, volume: str, guest: int) -> Archive:
     if not separator or not capture or not prefix.endswith(f":backup/ct/{guest}"):
         raise LegacyImportError("Select a PBS LXC archive for the source guest.")
     rows = TypeAdapter(list[dict[str, object]]).validate_python(json.loads(catalog.read_text()))
-    checked = [
-        entry
-        for row in rows
-        if str(row.get("volid", "")).startswith(f"{prefix}/")
-        and (entry := Archive.model_validate({"vmid": guest} | row)).vmid == guest
-        and entry.size > 0
-        and entry.verification
-        and entry.verification.state == "ok"
-    ]
+    checked: list[Archive] = []
+    for row in rows:
+        identifier = row.get("volid")
+        if not isinstance(identifier, str) or not identifier.startswith(f"{prefix}/"):
+            continue
+        entry = Archive.model_validate({"vmid": guest} | row)
+        if entry.vmid == guest and entry.size > 0 and entry.verification and entry.verification.state == "ok":
+            checked.append(entry)
     chosen = max(checked, key=lambda entry: (entry.ctime, entry.volid), default=None)
     if chosen is None or chosen.volid != volume:
         raise LegacyImportError("Restore the newest checked capture of the source guest before staging an import.")
