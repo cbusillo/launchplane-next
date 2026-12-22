@@ -7,7 +7,7 @@ from launchplane import copying, maintenance, plan, steps
 from launchplane.backup import BackupFacts
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.copying import Copying
-from launchplane.instance import BACK_SOON, DataSet, DataSetUse, FirstStartState, InstanceState, LaneReading, Verdict, WrittenRoute
+from launchplane.instance import BACK_SOON, DataSet, DataSetUse, InstanceState, LaneReading, Verdict, WrittenRoute
 from launchplane.judge import Work, bot_mount_of, is_loaded_as_written, judge
 from launchplane.plan import Move
 from launchplane.steps import Done, GiveUp, MoveResult, Outcome, Stop, Wait
@@ -257,7 +257,7 @@ def check_testing_update(move: Move, start: steps.StartInstance, *, checked_copy
 # The one rule of what a lane keeps of its data: why this data set stays, or None for a copy that goes once a release
 # has switched. Nothing is known to go while no instance receives visitors on a data set of the lane.
 def why_kept(lane: LaneReading, found: DataSet) -> str | None:
-    if found.first_start_state() is FirstStartState.SET_ASIDE:
+    if lane.keeps_data(found):
         return "Set aside. Its data is kept."
     active = lane.active
     serving = None if active is None else lane.data_set(active.data_set)
@@ -290,7 +290,7 @@ def finish_step(move: Move, cancel: steps.Cancel | None) -> Decided:
     route = move.lane.route
     protected = move.target.lane == "production" and move.backup_registration is not None
     if move.first_production and route.file is None:
-        if move.lane.is_unopened(set_aside=move.first_remainders | {move.generation}):
+        if move.lane.is_unopened():
             return Done(
                 move.answer(outcome=Outcome.PUBLIC_CHECK_FAILED, error="The first release did not pass. Production is closed.")
             )

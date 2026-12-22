@@ -127,3 +127,11 @@ def test_failed_restore_has_no_verified_destination_and_reuses_its_staging(tmp_p
         prepare_restore(folder, "shop/testing", "different-attempt")
     prepare_restore(folder, "shop/testing", GENERATION)
     assert not plain.exists()
+
+
+def test_a_malformed_preview_source_receipt_is_a_refusal_not_a_host_outage() -> None:
+    from launchplane.storage import Storage
+
+    storage = Storage("/fixture", MagicMock(return_value="incomplete"))
+    with pytest.raises(ContainerHostRefused):
+        storage.testing_preview("shop", 12, "fresh")

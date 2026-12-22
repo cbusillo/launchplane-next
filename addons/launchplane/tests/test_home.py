@@ -12,6 +12,7 @@ from typing import Any, cast
 from unittest import TestCase
 from unittest.mock import MagicMock, patch
 
+from cryptography import x509
 from odoo import fields, models, sql_db
 from odoo.exceptions import AccessError, ValidationError
 from odoo.orm.registry import Registry
@@ -23,6 +24,7 @@ import launchplane.host_backup as host_backup
 from launchplane.act import OutsideWriterWaiting
 from launchplane.control_release import PRODUCT
 from launchplane.host_backup import BackupStatus
+from launchplane.host_tls import RENEW_BEFORE, ServerCertificate
 from launchplane.instance import DataSet, InstanceState, web_address_of
 from launchplane.judge import Condition, Standing, WebAddressJudged, Work
 from launchplane.proxy import public_lane_url
@@ -34,6 +36,7 @@ from .. import decisions, event_intake, home, inventory, preview_idle, reports, 
 from .. import models as lane_models
 from ..backups import Backup, BackupHealth, BackupReading
 from ..boundary import process_secrets
+from ..hosts import Host
 from ..inventory import InventoryAnswer, InventoryUnavailable, Snapshot
 from ..moves import Moves
 from ..reports import Product
@@ -42,6 +45,40 @@ from ..store import RequestStore
 
 
 class TestHome(TransactionCase):
+    def test_home_warns_for_the_server_certificate_and_clears_after_renewal(self) -> None:
+        row = self._external_host("release-host")
+        now = datetime.now(UTC)
+        expires_soon = now + timedelta(days=1)
+        expires_later = now + RENEW_BEFORE * 2
+        with TemporaryDirectory() as root:
+            credentials = Path(root) / "current"
+            credentials.mkdir()
+            (credentials / "cert.pem").write_bytes(b"client certificate")
+            (credentials / "executor.pem").write_bytes(b"executor certificate")
+            (credentials.parent / "renewal.json").write_text(json.dumps({"checked": now.isoformat()}))
+            host = Host(row.ids[0], "release-host", "tcp://release-host.test:2376", credentials)
+            with (
+                patch.object(inventory, "host_connection", return_value=host),
+                patch.object(x509, "load_pem_x509_certificate", return_value=SimpleNamespace(not_valid_after_utc=expires_later)),
+                patch.object(x509, "load_der_x509_certificate", return_value=SimpleNamespace(not_valid_after_utc=expires_later)),
+                patch.object(inventory, "server_certificate", return_value=ServerCertificate("", expires_soon, b"issuer")) as server,
+                patch.object(inventory, "read_snapshot", side_effect=InventoryUnavailable("Inventory offline")),
+            ):
+                warnings = self._dashboard().get("certificateWarnings", [])
+                self.assertEqual([warning["host"] for warning in warnings], [host.name])
+                self.assertIn("expires", warnings[0]["problem"])
+                server.return_value = ServerCertificate("", now + timedelta(days=2, hours=12), b"issuer")
+                self.assertIn("expires", self._dashboard()["certificateWarnings"][0]["problem"])
+                server.return_value = ServerCertificate("", now + timedelta(days=5), b"issuer")
+                self.assertFalse(self._dashboard()["certificateWarnings"])
+                server.return_value = ServerCertificate("", expires_later, b"issuer")
+                (credentials.parent / "renewal.json").write_text(
+                    json.dumps({"checked": now.isoformat(), "error": "Renewal failed.", "due": expires_soon.isoformat()})
+                )
+                self.assertIn("Renewal failed.", self._dashboard()["certificateWarnings"][0]["problem"])
+                (credentials.parent / "renewal.json").write_text(json.dumps({"checked": now.isoformat()}))
+                self.assertFalse(self._dashboard()["certificateWarnings"])
+
     def test_watch_fixtures_show_both_days_without_overriding_production_home(self) -> None:
         with TemporaryDirectory() as temporary:
             day = Path(temporary) / "day"
@@ -309,8 +346,8 @@ class TestHome(TransactionCase):
                 remaining = replace(empty, body=answer.model_copy(update={"data_sets": [stored]}).model_dump_json().encode())
                 with patch.object(inventory, "read_snapshot", return_value=remaining):
                     self.assertTrue(warning())
-                move.write({"release_verdict": "committed"})
-                self.assertTrue(warning())
+                move.write({"release_verdict": "committed", "stands": "done"})
+                self.assertFalse(warning())
 
     def test_verified_testing_copy_does_not_prove_the_host_backup(self) -> None:
         product = self._product("unbound-backup")
@@ -497,7 +534,7 @@ class TestHome(TransactionCase):
         stop = Event()
         with ThreadPoolExecutor(max_workers=1) as other:
 
-            def overlap(_registry: Registry, _stop: Event) -> None:
+            def overlap(_registry: Registry, _stop: Event, _previous_sweep: datetime | None) -> None:
                 other.submit(home.sweep_public_checks, registry, stop).result(timeout=10)
 
             with patch.object(home, "sample_public_checks", side_effect=overlap) as sample:
@@ -527,8 +564,7 @@ class TestHome(TransactionCase):
             with patch.object(home, "ALERT_WEBHOOK_FILE", webhook):
                 for index, (outcome, calls) in enumerate(samples):
                     result = {number: Result(outcome, at=at + timedelta(seconds=30 * index))}
-                    home.save_public_checks(self.env, home.public_targets(self.env), result)
-                    home.send_public_notices(registry, result, stop)
+                    home.record_production_checks(registry, home.public_targets(self.env), result, stop)
                     self.assertEqual(post.call_count, calls)
         return product
 
@@ -555,6 +591,7 @@ class TestHome(TransactionCase):
         samples = [(Outcome.DOWN, 0), (Outcome.DOWN, 1), (Outcome.HEALTHY, 2)]
         with patch.object(home, "post_notice", return_value=True) as post:
             self._send_alert_samples(samples, post, origin="")
+        self.assertIn("It was down 1 minute.", post.call_args.kwargs["message"])
         self.assertEqual(
             [(notice.args[-1], notice.kwargs["link"]) for notice in post.call_args_list],
             [
@@ -569,6 +606,158 @@ class TestHome(TransactionCase):
             self._send_alert_samples(samples, post)
         post.assert_called_once()
         self.assertEqual(post.call_args.args, ("test-sender", "External site", Outcome.DOWN))
+
+    def test_live_production_notices_distinguish_down_unread_and_recovery(self) -> None:
+        product = self._product("managed-bot")
+        product.label = "Managed Bot"
+        title = "Add pickup dates"
+        move = self._move(product, generation="accepted", saved_release_changes="Original request note")
+        testing_request = self._move(product, lane="testing")
+        move["release_review_id"] = self.env["launchplane.release.review"].create(
+            {
+                "product_id": product.id,
+                "client_id": product["client_id"].id,
+                "testing_id": testing_request.id,
+                "build": move.build,
+                "changes": f"{title}\nUpdated the pickup screen.",
+                "invited_at": datetime.now(UTC).replace(tzinfo=None),
+            }
+        )
+        later = self._move(product, build="sha256:" + "a" * 64, saved_release_changes="Later change")
+        self.assertEqual(home.live_release_title(self.env, product.ids[0], str(later.generation)), later.saved_release_changes)
+        for identifier in (later.build, f"Request {later.id}", "2026-12-21T07:00:00Z"):
+            later.saved_release_changes = str(identifier)
+            self.assertFalse(home.live_release_title(self.env, product.ids[0], str(later.generation)))
+        host = self._external_host()
+        lanes = records(self.env, LaneRegistration).sudo()
+        lanes.create({"product_id": product.ids[0], "name": "production", "host_id": host.ids[0]})
+        prelaunch = self._product("prelaunch-site")
+        prelaunch.production_use = reports.PRELAUNCH
+        lanes.create({"product_id": prelaunch.id, "name": "production", "host_id": host.ids[0]})
+        testing = self._product("testing-site")
+        for name in ("testing", "preview-1"):
+            lanes.create({"product_id": testing.id, "name": name, "host_id": host.ids[0]})
+        registry = MagicMock(spec=Registry)
+        registry.cursor.side_effect = lambda: nullcontext(self.env.cr)
+        start = datetime.now(UTC).replace(microsecond=0) + timedelta(seconds=home.PUBLIC_CHECK_INTERVAL)
+        key: tuple[str, str] = str(product.name), "production"
+        instance = InstanceAnswer(
+            container="managed-bot-web",
+            product=key[0],
+            lane=key[1],
+            state=InstanceState.STOPPED,
+            generation="accepted",
+            build="fixture:accepted",
+            receives_visitors_for=web_address_of(*key),
+            networks=(),
+        )
+        lane = LaneAnswer(
+            product=key[0],
+            lane=key[1],
+            condition=Condition.GOOD,
+            work=None,
+            a_move_is_at_work=False,
+            in_maintenance=False,
+            in_maintenance_since=None,
+            findings=[],
+            problems=[],
+            release_under_way=[],
+            left_unfinished=[],
+            parts={},
+        )
+        address = WebAddressJudged(
+            web_address=web_address_of(*key),
+            product=key[0],
+            lane=key[1],
+            sends_to_container=instance.container,
+            answers=False,
+            shows_back_soon_page=False,
+            error=None,
+            says="",
+            standing=Standing.WRONG,
+        )
+
+        def snapshot(read_at: datetime) -> Snapshot:
+            answer = RunningAnswer(
+                read_at=read_at,
+                instances=[instance],
+                background_services=[],
+                data_sets=[],
+                networks=[],
+                web_addresses=[address],
+                lanes=[lane],
+                requests=[],
+                cancels=[],
+            )
+            builds: dict[tuple[str, str], str] = {key: instance.build} if address.answers and instance.build else {}
+            return Snapshot(
+                answer.model_dump_json().encode(), {(*key, "accepted"): product.ids[0]}, {key: product.ids[0]}, builds, {}, {}
+            )
+
+        with (
+            patch.object(self.env.cr, "commit"),
+            patch.dict(os.environ, {"LAUNCHPLANE_NOTICE_ORIGIN": "https://control.example.invalid"}),
+            patch.object(home, "read_alert_webhook", return_value="fixture-sender"),
+            patch.object(home, "host_connection"),
+            patch.object(inventory, "read_inventory") as read,
+            patch.object(home, "post_notice", return_value=True) as post,
+        ):
+            at = previous_sweep = first_down_at = start
+            for step, guard in enumerate(("stale", "maintenance", "release", "paused", "back-soon", "", "")):
+                at = start + timedelta(seconds=step * home.PUBLIC_CHECK_INTERVAL)
+                if not guard and step == 6:
+                    at += home.CHECK_FRESHNESS
+                lane.in_maintenance = guard == "maintenance"
+                lane.a_move_is_at_work = guard == "release"
+                state = InstanceState.PAUSED if guard == "paused" else InstanceState.STOPPED
+                instance = instance.model_copy(update={"state": state})
+                address.shows_back_soon_page = guard == "back-soon"
+                read.return_value = snapshot(start - 2 * home.CHECK_FRESHNESS if guard == "stale" else at)
+                home.sweep_public_checks(registry, Event(), previous_sweep)
+                first_down_at = previous_sweep
+                previous_sweep = at
+                saved = home.latest_public_checks(self.env, [product.ids[0]])[product.ids[0]]
+                self.assertEqual(saved.outcome, Outcome.STUCK if guard else Outcome.DOWN, guard)
+                if guard in {"maintenance", "release", "back-soon"}:
+                    self.assertFalse(saved.reason, guard)
+                self.assertEqual(post.call_count, int(step == 6), guard)
+            self.assertEqual(read.call_args.args[1], {product.ids[0]})
+            self.assertEqual(post.call_args.args, ("fixture-sender", product.display_name, Outcome.DOWN))
+            message = post.call_args.kwargs["message"]
+            self.assertIn(f"Live version: {title}.", message)
+            self.assertNotIn(str(instance.build), message)
+            self.assertNotIn(first_down_at.isoformat(), message)
+            self.assertEqual(post.call_args.kwargs["link"], f"https://control.example.invalid{home.HOME}?product={product.ids[0]}")
+
+            at += timedelta(seconds=home.PUBLIC_CHECK_INTERVAL)
+            targets = home.production_targets(self.env)
+            read.side_effect = InventoryUnavailable("unreachable")
+            unread = home.read_managed_checks(self.env, host.ids[0], targets)[product.ids[0]]
+            read.side_effect = None
+            for elapsed in range(
+                0, int(home.UNREAD_NOTICE_AFTER.total_seconds()) + 2 * home.PUBLIC_CHECK_INTERVAL, home.PUBLIC_CHECK_INTERVAL
+            ):
+                samples = {product.ids[0]: replace(unread, at=at + timedelta(seconds=elapsed))}
+                home.record_production_checks(registry, targets, samples, Event())
+                self.assertEqual(post.call_count, 1 + int(timedelta(seconds=elapsed) >= home.UNREAD_NOTICE_AFTER))
+            self.assertEqual(post.call_args.args[-1], Outcome.STUCK)
+            self.assertIn(f"It can't reach the server {product.display_name} runs on.", post.call_args.kwargs["message"])
+
+            at += home.UNREAD_NOTICE_AFTER + timedelta(seconds=2 * home.PUBLIC_CHECK_INTERVAL)
+            for _ in range(2):
+                read.return_value = snapshot(at)
+                home.sweep_public_checks(registry, Event())
+                at += timedelta(seconds=home.PUBLIC_CHECK_INTERVAL)
+                self.assertEqual(post.call_count, 2)
+            instance = instance.model_copy(update={"state": InstanceState.RUNNING})
+            address.answers, address.standing = True, Standing.GOOD
+            for _ in range(2):
+                read.return_value = snapshot(at)
+                home.sweep_public_checks(registry, Event())
+                at += timedelta(seconds=home.PUBLIC_CHECK_INTERVAL)
+                self.assertEqual(post.call_count, 3)
+            self.assertEqual(post.call_args.args[-1], Outcome.HEALTHY)
+        self.assertFalse(records(self.env, home.PublicCheck).search([("product_id", "=", product.ids[0]), ("latest", "=", False)]))
 
     def test_a_recovered_check_preserves_the_observation_gap(self) -> None:
         product = self._product("external")

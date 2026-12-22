@@ -3,6 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 production=0
+image_only=0
 watch_slot=
 sign_in=
 scratch=
@@ -10,6 +11,14 @@ storage=
 probe=0
 revision=$(git rev-parse HEAD)
 paths=(deploy/odoo addons src pyproject.toml uv.lock)
+if [[ ${1:-} == --bed-image-only ]]; then
+    if [[ $# != 1 || ( ${LAUNCHPLANE_CONTROL_SHELL:-} != */lp-control-tb* && ${LAUNCHPLANE_CONTROL_SHELL:-} != lp-control-tb* ) ]]; then
+        echo 'Build an image only on the assigned throwaway control guest.' >&2
+        exit 2
+    fi
+    image_only=1
+    shift
+fi
 if [[ ${1:-} == --watch ]]; then
     if [[ $# != 4 || ! $2 =~ ^[12]$ || ! $3 =~ ^[0-9a-f]{40}$ || ! -s $4 ]]; then
         echo 'Supply a watch slot, the exact build commit and a sign-in settings file.' >&2
@@ -90,7 +99,7 @@ archive_checkout() {
 IFS= read -r -d '' prepare <<'BASH' || true
 set -euo pipefail
 revision=$1 tag=$2 scratch=$3 storage=$4 probe=$5 production=$6 sign_in=$7
-watch_slot=${8:-} driver=${9:-}
+watch_slot=${8:-} driver=${9:-} image_only=${10:-0}
 export DOCKER_HOST=unix:///var/run/docker.sock
 unset DOCKER_CONTEXT
 umask 077
@@ -163,6 +172,7 @@ if [[ $production == 1 && -f $installed/.env ]] &&
 fi
 docker run --rm --pull never --network none --entrypoint sh "$candidate" -ec \
     'test -r /opt/project/addons/launchplane/__manifest__.py && test -r /opt/project/addons/helpdesk_mgmt_team_portal_scope/__manifest__.py'
+if [[ $image_only == 1 ]]; then exit 0; fi
 
 mkdir -p "$install_root"
 cp -a "$stage"/{addons,src,pyproject.toml,uv.lock} "$install_root/"
@@ -304,8 +314,10 @@ worker=$(docker compose ps -q worker)
 port=$(docker compose port odoo 8069)
 if [[ -z $watch_slot ]]; then
     install -m 0644 launchplane-odoo.service /etc/systemd/system/launchplane-odoo.service
+    install -m 0644 launchplane-host-renewal.{service,timer} /etc/systemd/system/
     systemctl daemon-reload
-    systemctl enable launchplane-odoo.service
+    systemctl enable launchplane-odoo.service launchplane-host-renewal.timer
+    systemctl restart launchplane-host-renewal.timer
 fi
 port=${port/#0.0.0.0:/127.0.0.1:}
 curl --connect-timeout 2 --max-time 5 --retry 20 --retry-all-errors --retry-delay 1 -fsS "http://$port/web/health" >/dev/null
@@ -327,13 +339,6 @@ if [[ $production == 1 ]]; then
     test "$(curl --max-time 5 -sS -o /dev/null -w '%{http_code}' "http://$port/launchplane/session")" = 401
     ./upgrade-offline --guard docker compose up -d --wait door
     printf 'Launchplane is installed at %s. Its door listens on guest port %s.\n' "$origin" "$((port_base + 8780))"
-else
-    for unit in launchplane-host-renewal.service launchplane-host-renewal.timer; do
-        install -m 0644 "$unit" /etc/systemd/system/
-    done
-    systemctl daemon-reload
-    systemctl enable launchplane-host-renewal.timer
-    systemctl restart launchplane-host-renewal.timer
 fi
 printf 'Odoo is serving on %s from %s.\n' "$port" "$candidate"
 web_name=$(docker inspect --format '{{.Name}}' "$web")
@@ -365,7 +370,8 @@ BASH
         "$revision" "$tag" "$scratch" "$storage" "$probe" "$production" "$sign_in" "$watch_slot" "$PWD"
     exit 0
 fi
-archive_checkout | on_control "$prepare" "$revision" "$tag" "$scratch" "$storage" "$probe" "$production" "$sign_in"
+archive_checkout | on_control "$prepare" "$revision" "$tag" "$scratch" "$storage" "$probe" "$production" "$sign_in" "" "" "$image_only"
+if [[ $image_only == 1 ]]; then exit 0; fi
 on_control "$activate" "$tag" "$production"
 paired=$("${scratch_shell[@]}" 'if test -s /etc/launchplane-docker-tls/ca.pem; then echo attached; fi')
 if [[ $paired == attached ]]; then

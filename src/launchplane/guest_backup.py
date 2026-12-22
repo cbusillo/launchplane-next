@@ -277,10 +277,20 @@ class GuestBackup:
     def heavy_tasks(self) -> list[GuestTask]:
         return [task for task in self.active_tasks() if task.type in HEAVY_TASKS]
 
+    def storage_busy(self) -> bool:
+        if self.heavy_tasks():
+            return True
+        config = TypeAdapter(dict[str, object]).validate_python(self.ask("GET", f"{self.guest}/config"))
+        if lock := config.get("lock"):
+            raise GuestBackupUnavailable(
+                f"Proxmox reports the bound LXC lock {lock}. Check whether the storage work is still running."
+            )
+        return False
+
     def start_backup(self, facts: BackupFacts) -> str | Snapshot | None:
         if archive := self.release_archive(facts):
             return archive
-        if self.heavy_tasks():
+        if self.storage_busy():
             return None
         if archive := self.release_archive(facts):
             return archive
@@ -342,11 +352,11 @@ class GuestBackup:
     def list_snapshots(self) -> list[dict[str, object]]:
         return TypeAdapter(list[dict[str, object]]).validate_python(self.ask("GET", f"{self.guest}/snapshot"))
 
-    def snapshot(self, name: str, facts: BackupFacts, *, wait_for_storage: bool = False) -> str | None:
+    def snapshot(self, name: str, facts: BackupFacts, *, wait_for_storage: bool = True) -> str | None:
         if any(row.get("name") == name for row in self.list_snapshots()):
             self.check_snapshot(name, facts)
             return None
-        if wait_for_storage and self.heavy_tasks():
+        if wait_for_storage and self.storage_busy():
             raise GuestSnapshotPending("Launchplane is waiting for storage jobs before taking the release snapshot.")
         task_id = self.ask("POST", f"{self.guest}/snapshot", snapname=name, description=facts.model_dump_json())
         return self.require_task(task_id)
@@ -361,7 +371,7 @@ class GuestBackup:
             facts = self.release_snapshot(row, product, registration, older)
             if facts is None or facts.generation == current:
                 continue
-            if self.heavy_tasks():
+            if self.storage_busy():
                 return False
             name = facts.snapshot_name
             captured = self.snapshot_config(name, facts.model_dump_json(exclude_unset=True))

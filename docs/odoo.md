@@ -64,7 +64,9 @@ The runner accepts an invented Odoo product description as JSON in `LAUNCHPLANE_
 
 ## A build is a publishing run
 
-`POST /lanes/{product}/{lane}/move` with `{"run": <number>}` names a run of the product's workflow. Before the request is kept, Launchplane reads the run and its artifacts from the git host and requires all of:
+`POST /lanes/{product}/{lane}/move` with `{"run": <number>}` names a run of the product's workflow. With an empty reader directory, a non-preview move uses the same anonymous verification as [Launchplane's release](../README.md#release-production-launchplane). The named run must be a successful push to `main` from the declared repository and workflow. Its exact attempt must have one successful `publish-production` job for that commit with one successful step named `Production image sha256:<64 lowercase hex digits>`. Publish the digest returned by the push of the declared image. GitHub exposes public job steps anonymously but requires authentication to download the artifact ZIP. A run without the public digest cannot qualify this way.
+
+With the reader App installed, Launchplane reads the run and its artifacts from the git host and requires all of:
 
 - the run is of the described repository, and so is its commit: a run for a pull request from a fork is refused
 - it is a run of the described workflow, and it ended in `success`
@@ -83,7 +85,7 @@ Odoo keeps its existing declaration under `odoo`. Declare the source once. A web
 
 ### Publisher credentials for the addon
 
-Mount the existing GitHub App identity used for publishing lookups. In the Compose deployment, place its numeric App ID in `deploy/odoo/private/reader/app-id`, numeric installation ID in `installation-id` and signing key in `private-key.pem` in that directory. Keep the files private to the operator and the processes that use them. Each publishing lookup requests Actions read access to the one repository. GitHubKit signs the request and renews installation tokens. A literal move and a known-key replay need no App lookup.
+For artifact lookups, previews and event intake, mount the existing GitHub App identity. In the Compose deployment, place its numeric App ID in `deploy/odoo/private/reader/app-id`, numeric installation ID in `installation-id` and signing key in `private-key.pem` in that directory. Keep the files private to the operator and the processes that use them. Each publishing lookup requests Actions read access to the one repository. GitHubKit signs the request and renews installation tokens. A missing directory or partial App setup fails closed. A literal move and a known-key replay need no App lookup.
 
 ### Merge a change on the bed
 
@@ -257,7 +259,7 @@ On an isolated bed, place the test webhook signing secret in `deploy/odoo/privat
 
 The preview comment uses the same App's existing Pull requests write permission on the product repository. That token is scoped to the repository and the comment operation uses the pull request's conversation.
 
-Automatic testing moves wait while staff hold testing. Automatic moves leave existing human and release-bound requests in place. A product has at most five reserved automatic preview slots, counting other registered previews until retired. Fork builds cannot deploy. Failed moves retain the normal request result and retry path; an event never starts a production or control release. A missed delivery is reconciled on the next relevant wake, not by a separate sweep. Real App subscription and signing-secret transfer are not part of the bed step.
+Automatic testing moves wait while staff hold testing. Automatic moves leave existing human and release-bound requests in place. A product has at most five reserved automatic preview slots, counting pending moves, existing previews and settings-only registrations. A cancelled or failed first move that never switched frees its slot. A cancelled update keeps the existing preview’s slot. A source wake skips the cancelled run and build until a different publication arrives. An explicit move can retry immediately. Fork builds cannot deploy. Failed moves retain the normal request result and retry path; an event never starts a production or control release. A missed delivery is reconciled on the next relevant wake, not by a separate sweep. Real App subscription and signing-secret transfer are not part of the bed step.
 ## Automated provider stand-ins
 
 CI checks the HTTP fixtures on local sockets with invented credentials. The bed test runs the product client source from named Git revisions and verifies the returned account or records. Its test-access declarations supply the private fixture destinations and credential references used by those probes. The Authentik probe uses a declared sign-in provider and the shared verifier. The fixture containers share an internal Docker network. Setup pulls the pinned SQL Server test image before running the clients.

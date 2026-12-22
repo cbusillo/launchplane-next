@@ -10,8 +10,10 @@ import json
 import shlex
 import subprocess
 import sys
+import urllib.error
 import urllib.request
 from http import HTTPStatus
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any
 
@@ -19,14 +21,18 @@ from launchplane.data_set import client_environment
 from launchplane.odoo import FILES_PATH, SERVER, USER
 from launchplane.product import Product
 from tests.bed import (
+    UnexpectedAnswer,
     bed_tls,
     describe_bed_product,
+    is_json_object,
     odoo_directory,
     odoo_exec,
     on_control,
     on_scratch,
+    read_bed_json,
     read_product_running,
     read_running,
+    response_details,
     retire,
     visitor_url,
 )
@@ -189,10 +195,25 @@ class SignedIn:
         body = json.dumps({"jsonrpc": "2.0", "params": given}).encode()
         headers = {"Host": self.web_address, "Content-Type": "application/json"}
         request = urllib.request.Request(visitor_url(path), body, headers)  # noqa: S310 visitor_origin only allows HTTP and HTTPS
-        with self.opener.open(request, timeout=60) as response:
-            answer = json.loads(response.read())
+        try:
+            with self.opener.open(request, timeout=60) as response:
+                detail, answer = read_bed_json(request, response)
+        except urllib.error.HTTPError as failed:
+            with failed:
+                raise UnexpectedAnswer(f"Odoo at {self.web_address}: {response_details(request, failed)}.") from None
+        except (ValueError, HTTPException, UnexpectedAnswer) as invalid:
+            invalid.add_note(f"Odoo lane: {self.web_address}")
+            raise
+        detail = f"Odoo at {self.web_address}: {detail}"
         if "error" in answer:
-            raise SystemExit(f"Odoo at {self.web_address} answered {path} with an error: {answer['error']['data']['message']}")
+            rpc_error = answer["error"]
+            data = rpc_error.get("data") if is_json_object(rpc_error) else None
+            message = data.get("message") if is_json_object(data) else None
+            if not isinstance(message, str):
+                raise UnexpectedAnswer(f"{detail}: Odoo RPC returned a malformed error.")
+            raise SystemExit(f"{detail}: Odoo RPC error: {message}")
+        if "result" not in answer:
+            raise UnexpectedAnswer(f"{detail}: Odoo RPC response has no result.")
         return answer["result"]
 
     def call(self, model: str, method: str, *arguments: object, **named: object) -> Any:  # noqa: ANN401 whatever Odoo answers
@@ -279,7 +300,7 @@ def read_copy(copy: dict[str, Any]) -> dict[str, str]:
 # The description is what holds a lane to verified builds and to its check, so it outlives everything of the lane.
 def retire_with_its_data(product: str, lane: str, *, running: dict[str, Any] | None = None) -> None:
     if running is None:
-        running = read_running(complete=True)
+        running = read_running(complete_parts=True)
     found = [each for each in running["data_sets"] if (each["product"], each["lane"]) == (product, lane)]
     # A copy goes before the data set it is of, whose volumes its copiers hold.
     kept = [each["data_set"] for each in sorted(found, key=lambda each: each["copy_of"] is None)]

@@ -9,6 +9,7 @@ if [[ -z ${NIGHTLY_LOCKED:-} ]]; then
     exec env NIGHTLY_LOCKED=1 lockf -t 0 "$watch/.nightly.lock" /bin/zsh "$0" "$@"
 fi
 
+umask 077
 exec >> "$watch/nightly-bed-suite.log" 2>&1
 echo "== $(date) nightly bed suite"
 cd "$checkout"
@@ -30,58 +31,61 @@ if [[ -n $previous ]] && qualified=$(deploy/odoo/production/release --bed-pass-r
 fi
 
 run=$(mktemp -d "$nightly/nightly-run-XXXXXXXX")
-printf 'Nightly full bed suite for %s\n' "$sha" > "$run/asked.md"
-export LAUNCHPLANE_BED_REGISTRY_ENV="$HOME/.config/launchplane-next-builder/registry.env"
-unset CHECK_TESTS
 out="$watch/launchplane-next-$(git rev-parse --short HEAD)-${run:t}"
-if ! OUT_TAG=${run:t} NO_CHECKER=1 uv run python -m tests.bed_booking prox-main /bin/zsh -es -- \
-    "$watch/run-check.sh" "$checkout" "$run/asked.md" "$nightly/beds.txt" <<'BOOKED' || [[ ! -s "$out/DONE" ]]; then
-uv run python - "$4" <<'PYTHON'
-from pathlib import Path
-from shlex import split
-import sys
-from tests.backup_fixture import Bed
+finish_run() {
+    local result=$?
+    trap - EXIT
+    if [[ -n ${unit_pid:-} ]]; then wait "$unit_pid" || true; fi
+    if [[ -n ${inspection_pid:-} ]]; then wait "$inspection_pid" || true; fi
+    if (( result )); then
+        echo "FAILED $sha: $out (exit $result; run files in $run)"
+    fi
+    exit "$result"
+}
+trap finish_run EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+export LAUNCHPLANE_BED_REGISTRY_ENV="$HOME/.config/launchplane-next-builder/registry.env"
+unset CHECK_TESTS PYTEST_ADDOPTS LAUNCHPLANE_EXECUTOR_PROOF
 
-rows = Path(sys.argv[1]).read_text().splitlines()
-beds = [Bed(*split(row)) for row in rows if row.strip() and not row.startswith("#")]
-if len(beds) != 2 or beds[0].number == beds[1].number:
-    raise SystemExit("The nightly needs two distinct assigned beds.")
-for bed in beds:
-    bed.verify()
-PYTHON
-exec "$@"
-BOOKED
-    echo "FAILED $sha: $out"
-    exit 1
+uv run python -m tests.nightly_results --collect "$run/collection.json" "$sha" || exit $?
+(
+    lockf "$watch/.unit-db.lock" env LAUNCHPLANE_TEST_DATABASE=postgresql://postgres:test@127.0.0.1:55432/postgres \
+        uv run pytest -p no:cacheprovider -q > "$run/unit-full.txt" 2>&1
+) &
+unit_pid=$!
+(
+    lockf -t 600 "$watch/.inspect.lock" /bin/sh -c './scripts/inspect || true' > "$run/inspect.txt" 2>&1
+    if grep -q "^UNKNOWN: Another inspection" "$run/inspect.txt"; then exit 1; fi
+) &
+inspection_pid=$!
+timings="$nightly/bed-durations.txt"
+timing_input="$timings"
+if [[ ! -r $timing_input ]]; then timing_input="$watch/bed-durations.txt"; fi
+bed_status=0
+uv run python -m tests.nightly_beds prox-main "$watch/keys/bed_ed25519" "$run/collection.json" "$out" \
+    --qualify "$sha" "${run:t}" --durations "$timing_input" > "$run/receipt.json" || bed_status=$?
+unit_status=0
+inspection_status=0
+wait "$unit_pid" || unit_status=$?
+unit_pid=
+wait "$inspection_pid" || inspection_status=$?
+inspection_pid=
+if (( bed_status )); then exit "$bed_status"; fi
+if (( unit_status )); then
+    echo "The unit suite failed. See $run/unit-full.txt."
+    exit "$unit_status"
+fi
+if (( inspection_status )); then
+    echo "The nightly could not book its inspection. See $run/inspect.txt."
+    exit "$inspection_status"
 fi
 if [[ $(git rev-parse HEAD) != "$sha" ]] || ! git diff --quiet "$sha"; then
-    echo "FAILED $sha: the tested checkout changed during qualification."
+    echo "The tested checkout changed during qualification."
     exit 1
 fi
-record=$(uv run python - "$out" "$sha" "${run:t}" <<'PYTHON'
-import re
-import sys
-from collections import Counter
-from pathlib import Path
-
-out = Path(sys.argv[1])
-counts = Counter()
-shards = sorted(out.glob("bed-*.args"))
-if len(shards) != 2:
-    raise SystemExit("The nightly did not report both bed shards.")
-for shard in shards:
-    expected = Counter(shard.read_text().splitlines())
-    log = (out / shard.name.replace("bed-", "bed-full-").replace(".args", ".txt")).read_text()
-    results = re.findall(r"^(tests/test_bed_.*?::.*?) (PASSED|SKIPPED)(?: \(.*\))? \[ *[0-9]+%\]$", log, re.M)
-    if expected != Counter(node for node, _ in results):
-        raise SystemExit(f"{shard.name} did not report a pass or allowed skip for every assigned case.")
-    counts.update(outcome for _, outcome in results)
-if not counts["PASSED"]:
-    raise SystemExit("The nightly reported no passing bed cases.")
-print(sys.argv[2], sys.argv[3], counts.total(), counts["PASSED"], counts["SKIPPED"], 0)
-PYTHON
-)
-blob=$(printf '%s\n' "$record" | git hash-object -w --stdin)
+blob=$(git hash-object -w --stdin < "$run/receipt.json")
 tree=$(printf '100644 blob %s\tbed-suite-pass\n' "$blob" | git mktree)
 parents=(-p "$sha")
 if [[ -n $previous ]] && ! git merge-base --is-ancestor "$previous" "$sha"; then
@@ -90,7 +94,10 @@ fi
 receipt=$(git -c user.name='Launchplane nightly' -c user.email='launchplane-nightly@users.noreply.github.com' \
     commit-tree "$tree" "${parents[@]}" -m "Full bed suite passed for $sha")
 if ! "$github/git-push-as-bot" --worktree "$checkout" origin "$receipt:$ref"; then
-    echo "FAILED $sha: the passed marker was not published."
+    echo "The passed marker was not published."
     exit 1
+fi
+if ! cp "$out/durations.txt" "$timings.new" || ! mv "$timings.new" "$timings"; then
+    echo "The passed run could not refresh the scheduling timings."
 fi
 echo "PASSED $sha: $out"

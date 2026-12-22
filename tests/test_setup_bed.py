@@ -1,8 +1,10 @@
 import json
 import os
 import socket
+import subprocess
 import sys
 from collections.abc import Sequence
+from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from threading import Thread
@@ -11,12 +13,13 @@ from unittest.mock import Mock
 from urllib.parse import urlunsplit
 
 import pytest
+import requests
 
-from tests import backup_fixture, bed, bed_setup
-from tests.backup_fixture import BED_ADDRESSES, BED_ALLOCATION, BED_BEARER_FILE
+from tests import backup_fixture, bed, bed_setup, conftest
+from tests.backup_fixture import BED_ALLOCATION, BED_BEARER_FILE, MANAGED_BED
 
 
-def test_timed_bed_requests_keep_host_headers_when_name_lookups_fail(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_bed_clients_keep_host_headers_when_name_lookups_fail(monkeypatch: pytest.MonkeyPatch) -> None:
     class EchoHost(BaseHTTPRequestHandler):
         # noinspection PyPep8Naming
         def do_GET(self) -> None:
@@ -25,6 +28,11 @@ def test_timed_bed_requests_keep_host_headers_when_name_lookups_fail(monkeypatch
             self.wfile.write(json.dumps({"host": self.headers["Host"]}).encode())
 
     resolve = socket.getaddrinfo
+    control_name = "lp-tb300.shiny"
+    scratch_name = "lp-tb300-host.shiny"
+
+    def refuse_native_name(host: str) -> str:
+        raise socket.gaierror(socket.EAI_NONAME, host)
 
     def resolve_numeric_only(host: str, port: int, *args: int) -> Sequence[tuple[int, int, int, str, object]]:
         if host != "127.0.0.1":
@@ -37,44 +45,59 @@ def test_timed_bed_requests_keep_host_headers_when_name_lookups_fail(monkeypatch
             return urlunsplit(("http", f"{host}:{server.server_port}", "", "", ""))
 
         monkeypatch.setattr(socket, "getaddrinfo", resolve_numeric_only)
-        monkeypatch.setattr(bed, "LAUNCHPLANE_URL", origin("control.invalid"))
+        monkeypatch.setattr(socket, "gethostbyname", refuse_native_name)
+        monkeypatch.setenv("LAUNCHPLANE_URL", f"http://{control_name}:8701")
+        monkeypatch.setenv("LAUNCHPLANE_SCRATCH_ADDRESS", scratch_name)
+        monkeypatch.setenv(BED_ALLOCATION, "00000000-0000-4000-8000-000000000003")
+        monkeypatch.setenv("LAUNCHPLANE_CONTROL_SHELL", "lp-control-tb300")
+        monkeypatch.setenv("LAUNCHPLANE_SCRATCH_SHELL", "lp-scratch-tb300")
+        monkeypatch.setattr(bed, "LAUNCHPLANE_URL", origin(control_name))
+        monkeypatch.setattr(backup_fixture.Bed, "verify", Mock(return_value={control_name: "127.0.0.1", scratch_name: "127.0.0.1"}))
         monkeypatch.delenv(BED_BEARER_FILE, raising=False)
-        monkeypatch.setenv(BED_ADDRESSES, json.dumps({"control.invalid": "127.0.0.1", "scratch.invalid": "127.0.0.1"}))
         monkeypatch.setenv("no_proxy", "*")
-        bed.bed_control_opener.cache_clear()
         thread = Thread(target=server.serve_forever)
         thread.start()
         try:
-            assert bed.ask("/requests") == (200, {"host": f"control.invalid:{server.server_port}"})
-            status, _, body = bed.read_page("testing.fixture.test", origin=origin("scratch.invalid"))
-            assert (status, json.loads(body)) == (200, {"host": "testing.fixture.test"})
+            with ExitStack() as session:
+                conftest.pytest_configure(Mock(add_cleanup=session.callback))
+                assert bed.ask("/requests") == (200, {"host": f"{control_name}:{server.server_port}"})
+                reply = requests.get(origin(control_name), timeout=3)
+                assert reply.json() == {"host": f"{control_name}:{server.server_port}"}
+                assert socket.gethostbyname(scratch_name) == "127.0.0.1"
+                status, _, body = bed.read_page("testing.fixture.test", origin=origin(scratch_name))
+                assert (status, json.loads(body)) == (200, {"host": "testing.fixture.test"})
+                with pytest.raises(socket.gaierror):
+                    bed.read_page("testing.fixture.test", origin=origin("another.invalid"))
             with pytest.raises(socket.gaierror):
-                bed.read_page("testing.fixture.test", origin=origin("another.invalid"))
+                socket.getaddrinfo(control_name, server.server_port)
+            with pytest.raises(socket.gaierror):
+                socket.gethostbyname(scratch_name)
+
         finally:
             server.shutdown()
             thread.join()
-            bed.bed_control_opener.cache_clear()
 
 
 @pytest.mark.parametrize("label", ["00000000-0000-4000-8000-000000000001", ""])
-def test_an_unverified_exported_bed_is_refused_before_connecting(label: str, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_first_bed_lookup_refuses_a_wrong_allocation_before_connecting(label: str, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(BED_ALLOCATION, label)
-    monkeypatch.setenv(BED_BEARER_FILE, "/fixture/key")
     monkeypatch.setenv("LAUNCHPLANE_URL", "http://lp-tb300.shiny:8701")
     monkeypatch.setenv("LAUNCHPLANE_CONTROL_SHELL", "lp-control-tb300")
     monkeypatch.setenv("LAUNCHPLANE_SCRATCH_SHELL", "lp-scratch-tb300")
     monkeypatch.setenv("LAUNCHPLANE_SCRATCH_ADDRESS", "lp-tb300-host.shiny")
     monkeypatch.setenv("NO_PROXY", "*")
-    monkeypatch.setenv(BED_ADDRESSES, '{"lp-tb300.shiny": "192.0.2.1"}')
     monkeypatch.setattr(bed, "LAUNCHPLANE_URL", "http://lp-tb300.shiny:8701")
     monkeypatch.setattr(backup_fixture, "on_bed", Mock(return_value="00000000-0000-4000-8000-000000000002"))
-    connect = Mock(side_effect=RuntimeError("unverified connection"))
-    monkeypatch.setattr(socket, "create_connection", connect)
+    lookup = Mock(return_value=[])
+    monkeypatch.setattr(socket, "getaddrinfo", lookup)
 
-    with pytest.raises(ValueError, match="allocation label"):
-        bed.ask("/running")
-
-    connect.assert_not_called()
+    with bed.resolve_bed_clients():
+        socket.getaddrinfo("independent.invalid", 80)
+        lookup.assert_called_once_with("independent.invalid", 80)
+        lookup.reset_mock()
+        with pytest.raises(ValueError):
+            bed.ask("/running")
+        lookup.assert_not_called()
 
 
 @pytest.mark.parametrize("reads", [["present"], ["", "previous-data"], ["", "", "old-website testing"]])
@@ -161,6 +184,22 @@ def test_preparing_attachment_keeps_progress_out_of_shell_exports(
     assert progress in output.err
 
 
+def test_nightly_setup_keeps_report_configuration_out_of_the_test_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shard = tmp_path / "bed-1.args"
+    monkeypatch.setattr(bed_setup.os, "environ", {"LAUNCHPLANE_NIGHTLY_REPORTS": "1"})
+    monkeypatch.setattr(sys, "argv", ["setup-bed-tests", "--", "uv", "run", "pytest", f"@{shard}"])
+    monkeypatch.setattr(bed_setup, "deployed_settings", Mock(return_value={}))
+    run = Mock(return_value=0)
+    monkeypatch.setattr(bed_setup, "run_tests", run)
+
+    assert bed_setup.main() == 0
+    _, environment, _, command = run.call_args.args
+    assert "LAUNCHPLANE_NIGHTLY_REPORTS" not in environment
+    assert command[-1] == f"--report-log={shard.with_suffix('.jsonl')}"
+
+
 def test_setup_command_does_not_inherit_the_exported_bearer_file(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(BED_BEARER_FILE, "/previous/export")
     monkeypatch.setattr(bed_setup, "issue_bearer", Mock(return_value="fresh-fixture-key"))
@@ -226,6 +265,35 @@ def test_required_skips_disqualify_setup_but_a_missing_dedicated_fixture_does_no
 
 
 @pytest.mark.parametrize(
+    ("required_mark", "status"),
+    [
+        ("pytest.mark.skipif('True', reason='required fixture unavailable')", pytest.ExitCode.TESTS_FAILED),
+        ("pytest.mark.skip(reason='required fixture unavailable')", pytest.ExitCode.TESTS_FAILED),
+        ("pytest.mark.skipif('False', reason='required fixture unavailable')", pytest.ExitCode.OK),
+    ],
+)
+def test_case_optional_skip_cannot_hide_a_required_module_skip(tmp_path: Path, required_mark: str, status: pytest.ExitCode) -> None:
+    fixture = tmp_path / "test_required_module.py"
+    fixture.write_text(
+        "import pytest\n"
+        "from tests.bed import optional_bed_fixture\n"
+        f"pytestmark = {required_mark}\n"
+        "@optional_bed_fixture(True, reason='dedicated fixture unavailable')\n"
+        "def test_fixture():\n"
+        "    pytest.fail('unavailable fixture ran')\n"
+    )
+    command = [sys.executable, "-m", "pytest", "-q", "-p", "tests.conftest", "--confcutdir", str(tmp_path), str(fixture)]
+    env = os.environ | {
+        "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+        "PYTEST_ADDOPTS": "",
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+        MANAGED_BED: "1",
+    }
+    result = subprocess.run(command, env=env, capture_output=True, text=True, check=False)  # noqa: S603
+    assert result.returncode == status, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
     ("allocated", "has_pending", "restores"),
     [
         pytest.param(True, True, True, id="restore-pending-before-deploy"),
@@ -277,3 +345,81 @@ def test_setup_only_restores_a_pending_upgrade_on_a_verified_bed(
     monkeypatch.setattr(bed_setup, "deploy", deploy)
     with pytest.raises(RuntimeError, match="deploy began"):
         bed_setup.main()
+
+
+def test_inventory_report_keeps_findings_and_route_error_for_an_unread_lane(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    lane = {
+        "product": "ledger",
+        "lane": "testing",
+        "findings": [
+            {"subject": "db", "sentence": "Database readiness was not checked", "shown": "wrong"},
+            {"subject": "db", "sentence": "Login check missed its deadline", "shown": "could not be read"},
+        ],
+    }
+    route = {"web_address": "testing.ledger.test", "standing": "could not be read", "error": "The route probe did not finish"}
+    body = {"read_at": "2026-12-19T10:00:00Z", "lanes": [lane], "web_addresses": [route]}
+    unavailable = {"error": "The inventory deadline expired"}
+    monkeypatch.setattr(bed, "ask", Mock(side_effect=[(503, unavailable), (200, body)]))
+    readings = iter((10.0, 10.0, 11.2, 11.3, 13.8))
+    monkeypatch.setattr(bed, "time", SimpleNamespace(monotonic=lambda: next(readings), sleep=Mock()))
+
+    assert bed.read_running() == body
+    for detail in (
+        "2.500",
+        "1.200",
+        unavailable["error"],
+        "ledger/testing",
+        "Database readiness was not checked",
+        "Login check missed its deadline",
+        route["error"],
+    ):
+        assert detail in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("unread", "detail"),
+    [
+        (
+            {
+                "lanes": [
+                    {"product": "ledger", "lane": "testing", "findings": [{"shown": bed.Shown.UNREAD, "sentence": "db unread"}]}
+                ]
+            },
+            "db unread",
+        ),
+        (
+            {"web_addresses": [{"web_address": "testing.ledger.test", "standing": bed.Standing.UNREAD, "error": "route unread"}]},
+            "route unread",
+        ),
+    ],
+)
+@pytest.mark.parametrize("recovers", [True, False])
+def test_complete_inventory_retries_unread_observations_and_keeps_their_findings(
+    monkeypatch: pytest.MonkeyPatch, unread: dict[str, object], detail: str, recovers: bool
+) -> None:
+    complete: dict[str, object] = {"read_at": "later", "lanes": [], "web_addresses": []}
+    next_answer: object = (200, complete) if recovers else TimeoutError("last request timed out")
+    ask = Mock(side_effect=[(200, unread), next_answer])
+    readings = iter((0.0, 0.0, 0.2, 0.3, 0.5, 1.1, 1.2))
+    monkeypatch.setattr(bed, "ask", ask)
+    monkeypatch.setattr(bed, "time", SimpleNamespace(monotonic=lambda: next(readings), sleep=Mock()))
+
+    if recovers:
+        assert bed.read_running(complete=True, seconds=1) == complete
+    else:
+        with pytest.raises(AssertionError, match=detail) as error:
+            bed.read_running(complete=True, seconds=1)
+        assert "last request timed out" in str(error.value)
+    assert ask.call_count == 2
+
+
+def test_cleanup_can_read_parts_with_unread_routes_but_waits_for_missing_hosts(monkeypatch: pytest.MonkeyPatch) -> None:
+    answer = {"web_addresses": [{"web_address": "retired.test", "standing": bed.Standing.UNREAD, "error": "no instance"}]}
+    ask = Mock(side_effect=[(200, answer | {"host_errors": {"scratch": "unavailable"}}), (200, answer)])
+    monkeypatch.setattr(bed, "ask", ask)
+    monkeypatch.setattr(bed.time, "sleep", Mock())
+
+    assert bed.read_running(complete_parts=True) == answer
+    assert ask.call_count == 2

@@ -31,7 +31,7 @@
 
     <t t-name="launchplane.HomeRow">
         <article class="lp_home_product" t-att-class="{'lp_home_down': row.production.label === 'Down'}"
-                 t-att-data-product="row.name" t-att-data-state="row.state.label">
+                 t-att-id="'lp_home_product_' + row.id" t-att-data-product="row.name" t-att-data-state="row.state.label">
             <button type="button" class="lp_home_grid lp_home_toggle" t-att-aria-expanded="this.state.open === row.id ? 'true' : 'false'"
                     t-att-aria-controls="'lp_home_detail_' + group + '_' + row.id" t-on-click="() => this.toggle(row.id)">
                 <span class="lp_home_changed" t-att-title="row.changed ? this.sinceTitle.replace('Since ', 'Changed since ') : undefined">
@@ -166,6 +166,11 @@
                 <p t-elif="this.state.failed" role="status" class="lp_home_muted">Dashboard unavailable</p>
                 <t t-else="">
                     <t t-set="dashboard" t-value="this.dashboard"/>
+                    <p t-foreach="this.state.certificateWarnings" t-as="warning" t-key="warning.host"
+                       role="status" class="alert alert-warning py-2 mb-2">
+                        <a href="/odoo/launchplane-hosts" t-out="warning.host"/>
+                        <span> · <t t-out="warning.problem"/></span>
+                    </p>
                     <p t-if="this.oldestWake" class="lp_home_muted lp_home_wake">Oldest source event: <t t-out="this.oldestWake"/></p>
                     <section t-if="!this.ui.isSmall" class="lp_home_tiles" aria-label="Overview">
                         <article t-foreach="dashboard.tiles" t-as="tile" t-key="tile.title" class="lp_home_tile">

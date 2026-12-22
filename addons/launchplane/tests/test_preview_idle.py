@@ -10,15 +10,16 @@ from unittest.mock import Mock, patch
 from odoo.tests import TransactionCase
 
 from launchplane.act import Stopped
-from launchplane.container_host import ContainerHost
 from launchplane.git_host import Publication
 from launchplane.host_secrets import HostSecrets
 from launchplane.instance import (
     BACK_SOON,
     InstanceState,
+    LaneBuild,
     LaneReading,
     LaneRoute,
     LoadedRoute,
+    OnHost,
     ProxySeen,
     RouteStatus,
     RunningInstance,
@@ -26,7 +27,6 @@ from launchplane.instance import (
     web_address_of,
 )
 from launchplane.judge import Work
-from launchplane.proxy import PROXY, route_body, route_text
 from launchplane.record import Asked, Gate, RecordError, Stands
 from launchplane.telling import Witness
 from launchplane.workflow import Publisher
@@ -35,6 +35,7 @@ from .. import preview_idle
 from ..hosts import Host
 from ..reports import Product
 from ..requests import LaneRegistration, MoveRequest, records
+from ..self_move import BedLanes
 from ..store import PreviewPaused, RequestStore, check_event
 
 
@@ -76,43 +77,6 @@ class TestPreviewIdle(TransactionCase):
             }
         )
         self.assertTrue(self._request_pause())
-
-    def test_an_unvisited_rehearsal_can_retire_but_other_traffic_cannot_hide_a_visit(self) -> None:
-        name = str(self.product.name)
-        now = datetime.now(UTC)
-        address = web_address_of(name, "production")
-        opened = now - timedelta(hours=1)
-        loaded = LoadedRoute("site", RouteStatus.ENABLED)
-        legacy = route_body(address, "site", address, 80, True, visit_log=False, noindex=True)
-        old = LaneReading(name, "production", LaneRoute(loaded, WrittenRoute("site", opened, legacy)))
-        written = WrittenRoute("site", opened, route_text(address, "site", prelaunch=True))
-        lane = LaneReading(name, "production", LaneRoute(loaded, written))
-        client = Mock()
-        host = ContainerHost(client, "fixture")
-        proxy = client.containers.get.return_value
-        proxy.attrs = {"Created": now.isoformat(), "Config": {"Cmd": PROXY.command}}
-        with cast(TestCase, self).assertRaises(Stopped):
-            preview_idle.confirm_quiet_production(host, old)
-        with cast(TestCase, self).assertRaises(Stopped):
-            preview_idle.confirm_quiet_production(host, lane)
-        proxy.attrs = {"Created": opened.isoformat(), "Config": {"Cmd": []}}
-        with cast(TestCase, self).assertRaises(Stopped):
-            preview_idle.confirm_quiet_production(host, lane)
-        proxy.attrs = {"Created": opened.isoformat(), "Config": {"Cmd": PROXY.command}}
-        log: list[str] = []
-
-        def logs(*, tail: int | None = None, since: datetime | None = None) -> bytes:
-            return "\n".join(log[-tail:] if tail else log).encode() if since is None or since <= now else b""
-
-        proxy.logs.side_effect = logs
-        preview_idle.confirm_quiet_production(host, lane)
-        recent = WrittenRoute("site", now, written.text)
-        with cast(TestCase, self).assertRaises(Stopped):
-            preview_idle.confirm_quiet_production(host, LaneReading(name, "production", LaneRoute(loaded, recent)))
-        log.append(json.dumps({"RequestHost": lane.web_address, "StartUTC": now.isoformat()}))
-        log.extend(["unrelated"] * preview_idle.VISIT_LOG_LINES)
-        with cast(TestCase, self).assertRaises(Stopped):
-            preview_idle.confirm_quiet_production(host, lane)
 
     def test_a_visit_after_admission_prevents_the_pause_from_starting(self) -> None:
         pause = self._request_pause()
@@ -162,6 +126,49 @@ class TestPreviewIdle(TransactionCase):
         self.assertEqual(self._request_pause(), wake)
         wake.ended_at = self.cutoff.replace(tzinfo=None) - timedelta(seconds=1)
         self.assertEqual(self._request_pause().work, Work.BEGIN_MAINTENANCE)
+
+    def test_only_the_current_unheld_idle_route_can_clear_after_its_instance_disappears(self) -> None:
+        pause = self._request_pause()
+        pause.stands = Stands.DONE
+        pause.flush_recordset(["stands"])
+        route = LaneRoute(
+            LoadedRoute(BACK_SOON, RouteStatus.ENABLED), WrittenRoute(BACK_SOON, datetime.now(UTC), "idle", str(pause.generation))
+        )
+        product = str(self.product.name)
+        reading = LaneReading(product, self.lane, route)
+        asked = Asked(product=product, lane=self.lane, work=Work.MOVE, run=1)
+        check_event(self.env, self.product, asked, Publication(1, 1, "next"), reading, pause.browse())
+
+        move = self.store.new_request(
+            self.env, asked, self.product, self.store.description(self.product), self.env.uid, "next", event=True, agent_move=False
+        )
+        host, proxy = Mock(), Mock()
+        host.read.return_value = OnHost([], [], [])
+        address = reading.web_address
+        proxy.read.return_value = ProxySeen(
+            True,
+            True,
+            {address: WrittenRoute(BACK_SOON, datetime.now(UTC), "idle", str(pause.generation))},
+            {address: LoadedRoute(BACK_SOON, RouteStatus.ENABLED)},
+        )
+        lanes = BedLanes(host, proxy, self.store)
+        witness = Witness(generation=str(move.generation), attempt=1)
+        target = LaneBuild(product=product, lane=self.lane, build="next")
+        pause["lane_id"].write({"hold_since": self.cutoff.replace(tzinfo=None)})
+        with cast(TestCase, self).assertRaises(Stopped):
+            lanes.preview_lane(target, witness.generation, witness)
+        proxy.edit.assert_not_called()
+        pause["lane_id"].write({"hold_since": False})
+        pause.stands = Stands.FAILED
+        with cast(TestCase, self).assertRaises(Stopped):
+            lanes.preview_lane(target, witness.generation, witness)
+        proxy.edit.assert_not_called()
+        pause.stands = Stands.DONE
+        pause.flush_recordset(["stands"])
+        with patch.object(lanes, "new_preview", return_value=Mock()) as rebuild:
+            lanes.move(target, witness.generation, witness.attempt, witness)
+        rebuild.assert_called_once()
+        proxy.await_route.assert_called_once_with(address, None)
 
     def test_a_pause_preserves_the_observed_build_and_only_defers_a_new_publication(self) -> None:
         source = Publisher("fixture/idle", ".github/workflows/build.yml", "example.com/idle")

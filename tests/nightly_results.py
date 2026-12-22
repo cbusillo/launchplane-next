@@ -1,0 +1,146 @@
+import json
+import os
+import sys
+from collections import Counter, defaultdict
+from collections.abc import Iterable
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from deploy.odoo.production.bed_pass import BedPass, bed_modules, check_pass, unique_fields
+from tests.backup_fixture import MANAGED_BED
+
+PASS = [("setup", "passed"), ("call", "passed"), ("teardown", "passed")]
+SKIPS = [
+    [("setup", "skipped"), ("teardown", "passed")],
+    [("setup", "passed"), ("call", "skipped"), ("teardown", "passed")],
+]
+
+
+def shard_report_args(command: list[str], *, enabled: bool) -> list[str]:
+    if not enabled:
+        return command
+    shards = [Path(arg[1:]) for arg in command if arg.startswith("@")]
+    if len(shards) != 1:
+        raise ValueError("The nightly pytest command must name one shard argument file.")
+    return [*command, f"--report-log={shards[0].with_suffix('.jsonl')}"]
+
+
+def group_plan_file(collection: Path) -> Path:
+    return collection.with_suffix(".groups.json")
+
+
+class FullCollection:
+    cases: dict[str, list[str]]
+    groups: dict[str, list[str]]
+
+    def pytest_collection_finish(self, session: pytest.Session) -> None:
+        self.cases = {
+            item.nodeid: sorted(
+                {mark.kwargs["reason"] for mark in item.iter_markers("skipif") if mark.kwargs.get("optional_bed_fixture")}
+            )
+            for item in session.items
+        }
+        if len(self.cases) != len(session.items):
+            raise ValueError("The full bed collection contains duplicate cases.")
+        self.groups = {}
+        for item in session.items:
+            node = item.nodeid
+            name = node.partition("[")[0] if item.get_closest_marker("isolated_bed") else node.partition("::")[0]
+            self.groups.setdefault(name, []).append(node)
+
+
+def case_result(node: str, reports: list[tuple[str, str]], skipped: dict[str, str], assignment: Path) -> str | None:
+    if reports == PASS:
+        return None
+    if reports in SKIPS and node in skipped:
+        return skipped[node]
+    raise ValueError(f"{assignment.name}: {node} did not pass or report an allowed skip: {reports}")
+
+
+def shard_results(shard: Path) -> dict[str, str | None]:
+    phases: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    skipped: dict[str, str] = {}
+    exit_status: int | None = None
+    with shard.with_suffix(".jsonl").open() as stream:
+        for line in stream:
+            report: dict[str, Any] = json.loads(line)
+            if report["$report_type"] == "TestReport":
+                if exit_status is not None:
+                    raise ValueError(f"{shard.name} contains case reports after the session finished.")
+                outcome = "xfail" if "wasxfail" in report else report["outcome"]
+                node = report["nodeid"]
+                phases[node].append((report["when"], outcome))
+                if outcome == "skipped" and (reason := report["longrepr"]):
+                    skipped[node] = reason[2].removeprefix("Skipped: ")
+            elif report["$report_type"] == "SessionFinish":
+                status = report["exitstatus"]
+                if exit_status is not None or type(status) is not int:
+                    raise ValueError(f"{shard.name} needs one valid pytest session exit status.")
+                exit_status = status
+    results = {node: case_result(node, reports, skipped, shard) for node, reports in phases.items()}
+    expected = Counter(shard.read_text().splitlines())
+    if not expected or expected != Counter(results.keys()):
+        raise ValueError(f"{shard.name} did not complete every assigned case.")
+    if exit_status != 0:
+        raise ValueError(f"{shard.name} did not finish successfully (pytest exit: {exit_status}).")
+    return results
+
+
+def nightly_receipt(
+    out: Path, collection: dict[str, list[str]], revision: str, run: str, modules: Iterable[str], expected_groups: int
+) -> BedPass:
+    assignments = sorted(out.glob("bed-*.args"))
+    if len(assignments) != expected_groups:
+        raise ValueError(f"The nightly planned {expected_groups} bed groups but found {len(assignments)} assignments.")
+    if {file.with_suffix(".jsonl") for file in assignments} != set(out.glob("bed-*.jsonl")):
+        raise ValueError("The nightly needs one report per assigned bed group.")
+    results: dict[str, str | None] = {}
+    for assignment in assignments:
+        group = shard_results(assignment)
+        if repeated := group.keys() & results.keys():
+            raise ValueError(f"{assignment.name} reported the same case as another group: {sorted(repeated)}.")
+        results.update(group)
+    receipt: BedPass = {
+        "revision": revision,
+        "run": run,
+        "collection": collection,
+        "passed": sorted(node for node, reason in results.items() if reason is None),
+        "skipped": {node: reason for node, reason in results.items() if reason is not None},
+    }
+    check_pass(receipt, revision, modules)
+    return receipt
+
+
+def main() -> None:
+    if sys.argv[1] == "--collect":
+        os.environ[MANAGED_BED] = "1"
+        collection = FullCollection()
+        modules = bed_modules(Path.cwd(), sys.argv[3])
+        if not modules:
+            sys.exit("The nightly could not find any bed test modules.")
+        status = pytest.main(["--collect-only", "-p", "no:cacheprovider", "-q", *modules], plugins=[collection])
+        if status != pytest.ExitCode.OK:
+            sys.exit(status)
+        path = Path(sys.argv[2])
+        path.write_text(json.dumps(collection.cases))
+        group_plan_file(path).write_text(json.dumps(collection.groups))
+        return
+    out, collected, revision, run = sys.argv[1:]
+    try:
+        receipt = nightly_receipt(
+            Path(out),
+            json.loads(Path(collected).read_text(), object_pairs_hook=unique_fields),
+            revision,
+            run,
+            bed_modules(Path.cwd(), revision),
+            expected_groups=2,
+        )
+    except (OSError, ValueError) as error:
+        sys.exit(str(error))
+    sys.stdout.write(json.dumps(receipt, sort_keys=True) + "\n")
+
+
+if __name__ == "__main__":
+    main()

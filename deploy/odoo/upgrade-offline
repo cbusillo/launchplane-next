@@ -145,7 +145,8 @@ require_control_backup() {
         read_backup_output "$key" "$generation" 9>&- || result=$?
     if (( result == 125 )) && [[ -n $(docker ps -aq --filter "name=^/$backup_container$") ]]; then result=75; fi
     if (( result == 0 )); then rm -f "$backup_receipt"; fi
-    take_lock
+    # Let the renewal service finish a check that began while PBS was running.
+    LAUNCHPLANE_UPGRADE_LOCK_WAIT=${LAUNCHPLANE_UPGRADE_LOCK_WAIT:-360} take_lock
     if read_upgrade; then return 75; fi
     if [[ $(docker compose ps -aq odoo) != "$web" ]] ||
         ! control_data_paths || ! control_backup_inputs ||
@@ -445,6 +446,12 @@ check_worker() {
     return 1
 }
 
+stage_renewal() {
+    git -C offline-backups/release.git archive "$1" src/launchplane/{__init__,host_tls}.py |
+        tar -xf - -C "$2" --strip-components=1
+    (cd "$2"; python3 -B -ES -c 'from launchplane.host_tls import RENEW_BEFORE')
+}
+
 stage_production() {
     local needed available bytes
     bytes=$(du -sb -- "$database_path" "$filestore_path" | awk '{size += $1} END {printf "%.0f", size}')
@@ -464,6 +471,8 @@ stage_production() {
             tar -xf - -C "$work/previous" --strip-components=2
     fi
     cp -a "$staged" "$work/next"
+    stage_renewal "$previous" "$work/previous"
+    stage_renewal "$revision" "$work/next"
     cp -a .env private/production-door.conf private/production-sign-in.json "$work/"
     printf '%s %s\n' "$revision" "$run" > "$work/production-release"
 }

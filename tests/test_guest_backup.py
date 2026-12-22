@@ -16,7 +16,6 @@ from launchplane.guest_backup import (
     GuestBackupError,
     GuestBackupTaskFailed,
     GuestBackupUnavailable,
-    GuestTask,
     ReleaseWindow,
     tar_chunks,
 )
@@ -73,6 +72,27 @@ def test_backup_waits_for_an_active_host_storage_job(guest: GuestBackup, facts: 
     with patch.object(guest, "ask", side_effect=[[], [{"type": "vzrestore"}]]) as ask:
         assert guest.start_backup(facts) is None
     assert all(call.args[0] == "GET" for call in ask.call_args_list)
+
+
+def test_scheduled_backup_holds_the_guest_even_when_its_task_is_invisible(guest: GuestBackup, facts: BackupFacts) -> None:
+    locked = True
+
+    def pve(method: str, path: str, **_fields: str | int) -> object:
+        if method == "GET":
+            if path == f"{guest.guest}/config":
+                return {"lock": "backup"} if locked else {}
+            return []
+        if locked:
+            pytest.fail(f"Launchplane sent {method} {path} while another user's backup held the LXC.")
+        return "UPID:release-backup"
+
+    with patch.object(guest, "ask", side_effect=pve):
+        with pytest.raises(GuestBackupUnavailable, match="backup"):
+            guest.start_backup(facts)
+        with pytest.raises(GuestBackupUnavailable, match="backup"):
+            guest.snapshot(facts.snapshot_name, facts)
+        locked = False
+        assert guest.start_backup(facts) == "UPID:release-backup"
 
 
 @pytest.mark.parametrize("state", ["running", "stalled", "just completed"])
@@ -384,6 +404,7 @@ def test_seal_polls_its_own_snapshot_until_it_can_verify_the_merge(guest: GuestB
                 volumes,
                 [],
                 [],
+                volumes,
                 "UPID:slow-snapshot",
                 task | {"status": "running"},
                 task | {"status": "stopped", "exitstatus": "OK"},
@@ -404,9 +425,9 @@ def test_existing_release_snapshot_is_checked_even_when_another_guest_starts_a_b
     config = volumes | {"description": facts.model_dump_json()}
     with (
         patch.object(guest, "list_snapshots", return_value=[snapshot]),
-        patch.object(guest, "heavy_tasks", return_value=[GuestTask(type="vzdump", id="other")]) as busy,
+        patch.object(guest, "storage_busy", return_value=True) as busy,
         patch.object(guest, "ask", side_effect=[volumes, config]) as exchange,
     ):
-        assert guest.snapshot(facts.snapshot_name, facts, wait_for_storage=True) is None
+        assert guest.snapshot(facts.snapshot_name, facts) is None
     assert all(call.args[0] == "GET" for call in exchange.call_args_list)
     busy.assert_not_called()

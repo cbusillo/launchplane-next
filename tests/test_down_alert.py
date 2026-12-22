@@ -1,13 +1,24 @@
 import json
 import shutil
 import subprocess
+from datetime import UTC, datetime, timedelta
 from http.client import HTTPException, HTTPResponse
 from pathlib import Path
 from unittest.mock import Mock, call, patch
 
 import pytest
 
-from launchplane.down_alert import CONTROL_PRODUCT_PAGE, RELEASE_GRACE, Door, Outcome, Watch, post_notice, read_door, watch_once
+from launchplane.down_alert import (
+    CONTROL_PRODUCT_PAGE,
+    RELEASE_GRACE,
+    Door,
+    Outcome,
+    Watch,
+    post_notice,
+    production_notice,
+    read_door,
+    watch_once,
+)
 
 ADDRESS = "https://example.com"
 WEBHOOK = "https://discord.com/api/webhooks/123/test-token"
@@ -129,14 +140,58 @@ def test_recovery_discards_an_undelivered_down_without_sending_recovered(tmp_pat
         post.assert_called_once_with(WEBHOOK, "Launchplane public address", Outcome.DOWN, link=ADDRESS + CONTROL_PRODUCT_PAGE)
 
 
-@pytest.mark.parametrize(("outcome", "label"), [(Outcome.DOWN, "Down"), (Outcome.HEALTHY, "Recovered")])
-def test_discord_posts_the_product_link_with_the_notice(outcome: Outcome, label: str) -> None:
-    link = "https://control.example.com/odoo/launchplane-products/23"
+@pytest.mark.parametrize(
+    ("outcome", "offset", "reason", "title", "down_for", "expected"),
+    [
+        (
+            Outcome.DOWN,
+            0,
+            "It stopped answering.",
+            "Add pickup dates",
+            None,
+            "OPW is down since 2:00 AM ET. It stopped answering. Live version: Add pickup dates.",
+        ),
+        (Outcome.HEALTHY, 31, "", "", timedelta(minutes=31), "OPW is back since 2:31 AM ET. It was down 31 minutes."),
+        (
+            Outcome.STUCK,
+            0,
+            "It can't reach the server OPW runs on.",
+            "",
+            None,
+            "Launchplane can't tell whether OPW is up since 2:00 AM ET. It can't reach the server OPW runs on.",
+        ),
+        (Outcome.DOWN, 0, "", "", None, "OPW is down since 2:00 AM ET."),
+        (Outcome.HEALTHY, 31, "", "", None, "OPW is back since 2:31 AM ET."),
+    ],
+)
+def test_discord_posts_the_product_link_with_the_notice(
+    outcome: Outcome, offset: int, reason: str, title: str, down_for: timedelta | None, expected: str
+) -> None:
+    start = datetime(2026, 7, 9, 6, tzinfo=UTC)
+    link = "https://control.example.com/odoo/launchplane-home?product=23"
+    message = production_notice(
+        "OPW", outcome, start + timedelta(minutes=offset), start, reason=reason, title=title, down_for=down_for
+    )
     with patch("launchplane.down_alert.HTTPSConnection") as connection:
         connection.return_value.getresponse.return_value.status = 204
-        assert post_notice(WEBHOOK, "Site", outcome, link=link)
+        assert post_notice(WEBHOOK, "OPW", outcome, link=link, message=message)
         payload = json.loads(connection.return_value.request.call_args.args[2])
-        assert payload["content"] == f"Site · {label}\n{link}"
+        assert payload["content"] == f"{expected}\n{link}"
+
+
+def test_a_long_title_keeps_the_outage_reason_readable() -> None:
+    at = datetime(2026, 7, 9, 6, tzinfo=UTC)
+    title = "Add pickup dates " * 250
+    notice = production_notice("OPW", Outcome.DOWN, at, at, reason="It stopped answering.", title=title)
+    assert notice.startswith("OPW is down since 2:00 AM ET. It stopped answering. Live version: Add pickup dates")
+    assert notice.endswith("…")
+    assert len(notice) < 500
+
+
+def test_notice_uses_the_date_in_eastern_time() -> None:
+    at = datetime(2026, 1, 1, 2, tzinfo=UTC)
+    assert production_notice("Site", Outcome.DOWN, at, at + timedelta(hours=1)) == "Site is down since 9:00 PM ET."
+    assert production_notice("Site", Outcome.DOWN, at, at + timedelta(hours=7)) == "Site is down since Dec 31, 2025 at 9:00 PM ET."
 
 
 def test_discord_posts_without_a_link_when_no_origin_is_configured() -> None:

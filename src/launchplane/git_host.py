@@ -48,8 +48,12 @@ class Manifest(BaseModel):
     test_merge: TestMerge | None = None
 
 
+def reader_directory() -> Path:
+    return Path(os.environ.get("LAUNCHPLANE_READER_DIRECTORY", "/run/launchplane/reader"))
+
+
 def app_client(repository: str, access: Literal["build", "events", "comment"]) -> GitHub[AppInstallationAuthStrategy]:
-    folder = Path(os.environ.get("LAUNCHPLANE_READER_DIRECTORY", "/run/launchplane/reader"))
+    folder = reader_directory()
     permissions: dict[str, AppPermissionsType] = {
         "build": {"actions": "read"},
         "events": {"actions": "read", "pull_requests": "read", "contents": "read"},
@@ -179,6 +183,12 @@ def verify_run(client: GitHub[Any], source: Publisher, run: int, *, preview: int
 
 
 def published_build(source: Publisher, run: int, *, preview: int | None = None) -> str:
+    if preview is None:
+        try:
+            if not any(reader_directory().iterdir()):
+                return public_build(source, run)
+        except OSError:
+            raise GitHostError("Could not check the reader directory. Check the control guest's reader mount.") from None
     with reader(source.repository) as client:
         return verify_run(client, source, run, preview=preview)
 
@@ -188,12 +198,6 @@ class ProductionBuild:
     run: int
     attempt: int
     image: str
-
-
-@dataclass(frozen=True)
-class QualifiedBuild:
-    revision: str
-    published: ProductionBuild
 
 
 def production_digest(client: GitHub[Any], repository: str, commit: str, run: int, attempt: int) -> str | None:
@@ -237,7 +241,28 @@ def main_build(client: GitHub[Any], source: Publisher, commit: str) -> Productio
     ).parsed_data.workflow_runs
     if not runs:
         return None
-    run = runs[0]
+    return production_build(client, source, commit, runs[0])
+
+
+def public_build(source: Publisher, number: int) -> str:
+    owner, name = source.repository.split("/")
+    try:
+        with public_reader() as client:
+            run = client.rest.actions.get_workflow_run(owner, name, number).parsed_data
+            if run.id != number:
+                raise NotABuild(f"The git host returned a different run for {number}.")
+            build = production_build(client, source, run.head_sha, run)
+    except (GitHubException, ValidationError) as error:
+        reason = f"HTTP {error.response.status_code}" if isinstance(error, RequestFailed) else type(error).__name__
+        raise GitHostError(
+            f"Could not verify public run {number} of {source.repository} ({reason}). Check the run and retry."
+        ) from None
+    if build is None:
+        raise NotABuild(f"Run {number} of {source.repository} has no successful public production image digest.")
+    return build.image
+
+
+def production_build(client: GitHub[Any], source: Publisher, commit: str, run: WorkflowRun) -> ProductionBuild | None:
     if (
         (run.event, run.head_branch, run.head_sha, run.path, run.repository.full_name)
         != ("push", "main", commit, source.workflow, source.repository)
@@ -252,47 +277,6 @@ def main_build(client: GitHub[Any], source: Publisher, commit: str) -> Productio
         raise NotABuild(f"Run {run.id} does not identify its publishing attempt.")
     digest = production_digest(client, source.repository, commit, run.id, attempt)
     return ProductionBuild(run.id, attempt, f"{source.image}@{digest}") if digest else None
-
-
-def commit_ref(client: GitHub[Any], owner: str, repository: str, branch: str, *, optional: bool = False) -> str:
-    try:
-        ref = client.rest.git.get_ref(owner, repository, f"heads/{branch}").parsed_data
-    except RequestFailed as error:
-        if optional and error.response.status_code == 404:
-            return ""
-        raise
-    if ref.ref != f"refs/heads/{branch}" or ref.object_.type != "commit" or not re.fullmatch(r"[0-9a-f]{40}", ref.object_.sha):
-        raise GitHostError(f"The git host did not identify a commit for {branch}.")
-    return ref.object_.sha
-
-
-def descends_from(client: GitHub[Any], owner: str, repository: str, ancestor: str, revision: str) -> bool:
-    if ancestor == revision:
-        return True
-    compared = client.rest.repos.compare_commits(owner, repository, f"{ancestor}...{revision}", per_page=1).parsed_data
-    return compared.base_commit.sha == ancestor and compared.merge_base_commit.sha == ancestor and compared.status == "ahead"
-
-
-def qualified_main_build(client: GitHub[Any], source: Publisher, serving: str) -> QualifiedBuild | None:
-    if not re.fullmatch(r"[0-9a-f]{40}", serving):
-        raise GitHostError("The serving image did not identify its source revision.")
-    owner, repository = source.repository.split("/")
-    marker = "bed-suite-passed"
-    candidate = commit_ref(client, owner, repository, marker, optional=True)
-    if not candidate or candidate == serving:
-        return None
-    main = commit_ref(client, owner, repository, "main")
-    if not descends_from(client, owner, repository, candidate, main):
-        return None
-    if not descends_from(client, owner, repository, serving, candidate):
-        return None
-    build = main_build(client, source, candidate)
-    if build is None or commit_ref(client, owner, repository, marker, optional=True) != candidate:
-        return None
-    latest = commit_ref(client, owner, repository, "main")
-    if latest != main and not descends_from(client, owner, repository, candidate, latest):
-        return None
-    return QualifiedBuild(candidate, build)
 
 
 def public_reader() -> GitHub[Any]:

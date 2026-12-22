@@ -1,5 +1,6 @@
 import http.client
 import json
+import logging
 import os
 import shlex
 import socket
@@ -9,20 +10,23 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import cache
-from typing import Any, Literal
+from typing import Any, Concatenate, Literal, TypeGuard
 from urllib.parse import parse_qs, urlsplit, urlunsplit
 from uuid import uuid4
 
 import pytest
 
+from launchplane.judge import Shown, Standing
 from launchplane.proxy import PRODUCT_HTTPS_PORT
-from tests.backup_fixture import BED_ADDRESSES, BED_BEARER_FILE, Bed
+from tests.backup_fixture import Bed
 from tests.watch import control_data_command
+
+_logger = logging.getLogger(__name__)
 
 LAUNCHPLANE_URL = os.environ.get("LAUNCHPLANE_URL", "")
 SCRATCH_SHELL = shlex.split(os.environ.get("LAUNCHPLANE_SCRATCH_SHELL", "lp-scratch"))
@@ -59,44 +63,83 @@ def on_scratch_with_bytes(command: str, given: bytes) -> str:
 
 
 @cache
-def exported_bed_addresses(bed: Bed) -> dict[str, str]:
+def verified_addresses(bed: Bed) -> dict[str, str]:
     return bed.verify()
 
 
 def bed_addresses() -> dict[str, str]:
-    if (saved := os.getenv(BED_ADDRESSES)) and not os.getenv(BED_BEARER_FILE):
-        addresses: dict[str, str] = json.loads(saved)
-        return addresses
-    if (urlsplit(LAUNCHPLANE_URL).hostname or "").startswith("lp-tb"):
-        return exported_bed_addresses(Bed.from_env(dict(os.environ)))
+    if (urlsplit(os.getenv("LAUNCHPLANE_URL", "")).hostname or "").startswith("lp-tb"):
+        return verified_addresses(Bed.from_env(dict(os.environ)))
     return {}
 
 
-def dial_bed_address(connection: http.client.HTTPConnection) -> http.client.HTTPConnection:
-    if not (address := bed_addresses().get(connection.host)):
-        return connection
+def bed_lookup[**P, T](
+    lookup: Callable[Concatenate[str | bytes | None, P], T], address_of: Callable[[str], str | None]
+) -> Callable[Concatenate[str | bytes | None, P], T]:
+    def resolve(host: str | bytes | None, *args: P.args, **kwargs: P.kwargs) -> T:
+        address = (address_of(host.lower().removesuffix(".")) or host) if isinstance(host, str) else host
+        return lookup(address, *args, **kwargs)
 
-    def connect(endpoint: tuple[str, int], timeout: float | None, source: tuple[str, int] | None) -> socket.socket:
-        return socket.create_connection((address, endpoint[1]), timeout, source)
-
-    connection._create_connection = connect  # pyright: ignore[reportAttributeAccessIssue]
-    return connection
-
-
-class BedControlConnection(http.client.HTTPConnection):
-    def connect(self) -> None:
-        dial_bed_address(self)
-        super().connect()
+    return resolve
 
 
-class BedControlHandler(urllib.request.HTTPHandler):
-    def http_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
-        return self.do_open(BedControlConnection, req)
+def configured_bed_address(host: str) -> str | None:
+    control = urlsplit(os.getenv("LAUNCHPLANE_URL", "")).hostname or ""
+    if not control.startswith("lp-tb") or host not in {control, os.getenv("LAUNCHPLANE_SCRATCH_ADDRESS")}:
+        return None
+    return bed_addresses()[host]
 
 
-@cache
-def bed_control_opener() -> urllib.request.OpenerDirector:
-    return urllib.request.build_opener(BedControlHandler())
+@contextmanager
+def resolve_bed_clients(addresses: Mapping[str, str] | None = None) -> Generator[None]:
+    if addresses is not None and not addresses:
+        yield
+        return
+
+    address_of = configured_bed_address if addresses is None else addresses.get
+    address_for_name = socket.gethostbyname
+
+    def gethostbyname(host: str) -> str:
+        return address_of(host.lower().removesuffix(".")) or address_for_name(host)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(socket, "getaddrinfo", bed_lookup(socket.getaddrinfo, address_of))
+        patch.setattr(socket, "gethostbyname", gethostbyname)
+        yield
+
+
+class BedResponseError(ValueError):
+    pass
+
+
+def response_details(request: urllib.request.Request, response: http.client.HTTPResponse | urllib.error.HTTPError) -> str:
+    path = urlsplit(request.full_url).path or "/"
+    media = response.headers.get_content_type() if response.headers and response.headers.get("Content-Type") else "missing"
+    return f"{request.get_method()} {path!r} returned HTTP {response.status} (media type {media!r})"
+
+
+def is_json_object(value: object) -> TypeGuard[dict[str, Any]]:
+    return isinstance(value, dict)
+
+
+def read_bed_json(
+    request: urllib.request.Request, response: http.client.HTTPResponse | urllib.error.HTTPError
+) -> tuple[str, dict[str, Any]]:
+    detail = response_details(request, response)
+    try:
+        payload = response.read()
+    except http.client.HTTPException as error:
+        error.add_note(detail)
+        raise
+    try:
+        answer = json.loads(payload)
+    except json.JSONDecodeError:
+        raise BedResponseError(f"{detail}: could not read a JSON response.") from None
+    except UnicodeDecodeError:
+        raise ValueError(f"{detail}: could not decode JSON text.") from None
+    if not is_json_object(answer):
+        raise UnexpectedAnswer(f"{detail}: expected a JSON object.")
+    return detail, answer
 
 
 def ask(
@@ -107,15 +150,16 @@ def ask(
     if bearer := os.environ.get("LAUNCHPLANE_TEST_BEARER"):
         headers["Authorization"] = f"Bearer {bearer}"
     request = urllib.request.Request(f"{LAUNCHPLANE_URL}{path}", data=data, headers=headers)  # noqa: S310
-    open_request = bed_control_opener().open if bed_addresses() else urllib.request.urlopen
     try:
-        with open_request(request, timeout=timeout) as response:
-            answer = json.loads(response.read())
+        with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
+            detail, answer = read_bed_json(request, response)
             if response.status == 202:
-                assert response.headers.get("Location") == f"/requests/{answer['id']}"
+                assert "id" in answer and response.headers.get("Location") == f"/requests/{answer['id']}", detail
             return response.status, answer
     except urllib.error.HTTPError as error:
-        return error.code, json.loads(error.read())
+        with error:
+            _, answer = read_bed_json(request, error)
+            return error.code, answer
 
 
 def ask_for_admission(
@@ -214,7 +258,7 @@ def launchplane_answers() -> bool:
     try:
         expected = 200 if os.getenv("LAUNCHPLANE_TEST_BEARER") else 401
         return ask("/requests", timeout=2)[0] == expected
-    except OSError, json.JSONDecodeError:
+    except OSError, BedResponseError:
         return False
 
 
@@ -338,20 +382,47 @@ class UnexpectedAnswer(Exception):
     pass
 
 
-def read_running(*, complete: bool = False, seconds: float = 60) -> dict[str, Any]:
+def report_unread_inventory(body: dict[str, Any], seconds: float) -> str | None:
+    findings = {
+        f"{lane['product']}/{lane['lane']}": lane["findings"]
+        for lane in body.get("lanes", ())
+        if any(finding["shown"] == Shown.UNREAD for finding in lane["findings"])
+    }
+    routes = {
+        route["web_address"]: route["error"] for route in body.get("web_addresses", ()) if route["standing"] == Standing.UNREAD
+    }
+    hosts = body.get("host_errors")
+    if not (findings or routes or hosts):
+        return None
+    details = f"Lane findings: {findings}. Unread routes: {routes}. Host errors: {hosts}."
+    _logger.warning("Bed inventory read at %s took %.3f s. %s", body.get("read_at"), seconds, details)
+    return details
+
+
+def read_running(*, complete: bool = False, complete_parts: bool = False, seconds: float = 60) -> dict[str, Any]:
     deadline = time.monotonic() + seconds
     problem = "The read deadline expired."
-    while (remaining := deadline - time.monotonic()) > 0:
+    last_unread: str | None = None
+    while (started := time.monotonic()) < deadline:
         try:
-            status, body = ask("/running", timeout=min(25, remaining))
-        except (TimeoutError, urllib.error.URLError, json.JSONDecodeError) as error:
+            status, body = ask("/running", timeout=min(25, deadline - started))
+        except (TimeoutError, urllib.error.URLError, BedResponseError) as error:
             problem = str(error)
         else:
-            if status == 200 and not (complete and body.get("host_errors")):
-                return body
-            assert status in (200, 503), body
-            problem = str(body["host_errors"] if status == 200 else body)
+            if status == 200:
+                unread = report_unread_inventory(body, time.monotonic() - started)
+                incomplete = (complete and unread is not None) or (complete_parts and bool(body.get("host_errors")))
+                if not incomplete:
+                    return body
+                assert unread is not None
+                last_unread = problem = unread
+            else:
+                assert status == 503, body
+                problem = str(body)
+        _logger.warning("Bed inventory attempt took %.3f s: %s", time.monotonic() - started, problem)
         time.sleep(0.1)
+    if last_unread is not None and last_unread != problem:
+        problem = f"{problem}. Last unread inventory: {last_unread}"
     raise AssertionError(f"Could not read the bed inventory: {problem}")
 
 
@@ -412,10 +483,8 @@ def scratch_connection(timeout: float = 5, *, origin: str | None = None) -> http
     if host is None:
         raise ValueError("Supply a hostname for the disposable bed.")
     if url.scheme == "https":
-        connection = http.client.HTTPSConnection(host, url.port, timeout=timeout, context=bed_tls())
-    else:
-        connection = http.client.HTTPConnection(host, url.port, timeout=timeout)
-    return dial_bed_address(connection)
+        return http.client.HTTPSConnection(host, url.port, timeout=timeout, context=bed_tls())
+    return http.client.HTTPConnection(host, url.port, timeout=timeout)
 
 
 def read_page(

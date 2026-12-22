@@ -316,6 +316,7 @@ def test_the_web_key_cannot_drive_the_renewal_inbox() -> None:
     on_control(f"docker exec {web} test ! -e /run/launchplane/executor-tls")
 
 
+@pytest.mark.isolated_bed
 def test_host_card_names_a_worker_which_is_still_stopped_after_restart(renewal_card: Callable[[int], dict[str, str]]) -> None:
     host = attach()
     address = socket.gethostbyname(PEER_ADDRESS)
@@ -336,6 +337,61 @@ def test_host_card_names_a_worker_which_is_still_stopped_after_restart(renewal_c
         card = renewal_card(host)
         assert card["condition"] in {"Stuck", "Down"}, card
         assert product in card["product_names"] and "lane worker is stopped" in card["problem"].lower(), card
+
+
+@pytest.mark.parametrize("aged", ["original", "staged"])
+def test_renewal_recovers_when_a_client_ages_during_executor_failure(aged: str) -> None:
+    attach()
+    command = """
+from pathlib import Path
+import sys
+from unittest.mock import patch
+from uuid import uuid4
+import host_access as tool
+
+root = (Path("tls/hosts") / sys.argv[1]).resolve()
+address = (root / "address").read_text().strip()
+original = (root / "current").resolve()
+staged = tool.generation(root, uuid4().hex)
+tool.mint(staged, root.name, tool.CLIENT_DAYS)
+with patch.object(tool, "prove_roles", side_effect=tool.RenewalFailed("Executor stopped")):
+    try:
+        tool.renew_client(address, root)
+    except tool.RenewalFailed as error:
+        assert str(error) == "Executor stopped"
+    else:
+        raise AssertionError("The failed executor proof must interrupt renewal.")
+assert (root / "current").resolve() == original
+aged = sys.argv[2]
+expired = original if aged == "original" else staged
+expires = tool.expires
+handoff = tool.handoff
+
+def authenticated(address, using, *args, **kwargs):
+    if using.resolve() == expired:
+        raise tool.RenewalFailed("Expired client")
+    return handoff(address, using, *args, **kwargs)
+
+with (
+    patch.object(tool, "expires", side_effect=lambda item: tool.current_time() if item == expired else expires(item)),
+    patch.object(tool, "handoff", authenticated),
+):
+    tool.renew_credentials(address, root)
+current = (root / "current").resolve()
+if aged == "staged":
+    assert current not in (original, staged)
+else:
+    assert current == staged
+tool.prove_roles(address, root, current)
+for old in {original, staged} - {current}:
+    assert (old / "retired").is_file() and not tool.executor_key(old).exists()
+"""
+    host = shlex.quote(ATTACHED)
+    on_control(
+        f"cd {DEPLOY} && PYTHONPATH=/opt/launchplane-odoo/src ./upgrade-offline --guard "
+        f"flock -x tls/hosts/{host}/address python3 - {host} {aged}",
+        given=command,
+    )
 
 
 @pytest.mark.parametrize("hook", ["mint", "generation_link", "prove_roles", "mark"])
@@ -387,14 +443,12 @@ with TemporaryDirectory(dir="/run", prefix="launchplane-rollover-proof-") as sav
     ))
     assert refusal.stdout == b"403" or (refusal.returncode and rejected), refusal.stderr
 """
-    with ExitStack() as restore:
-        on_control("systemctl stop launchplane-host-renewal.timer")
-        restore.callback(on_control, "systemctl start launchplane-host-renewal.timer")
-        on_control(
-            f"cd {DEPLOY} && PYTHONPATH=/opt/launchplane-odoo/src ./upgrade-offline --guard python3 - "
-            f"{shlex.quote(ATTACHED)} {shlex.quote(hook)}",
-            given=command,
-        )
+    host = shlex.quote(ATTACHED)
+    on_control(
+        f"cd {DEPLOY} && PYTHONPATH=/opt/launchplane-odoo/src ./upgrade-offline --guard "
+        f"flock -x tls/hosts/{host}/address python3 - {host} {shlex.quote(hook)}",
+        given=command,
+    )
 
 
 def test_staff_and_agent_see_stopped_renewal_and_history_is_scrubbed_during_an_outage() -> None:
@@ -510,6 +564,17 @@ def held_docker_call(request: Callable[[str], str], caller: Callable[[str], str]
             peer(f"docker rm -f {name} >/dev/null 2>&1 || true")
 
 
+@contextmanager
+def hold_host_for_revocation(root: str) -> Generator[None]:
+    command = f"flock -s {root}/address sh -c 'echo ready; cat >/dev/null'"
+    with subprocess.Popen(  # noqa: S603
+        [*CONTROL_SHELL, command], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
+    ) as holder:
+        assert holder.stdout is not None and holder.stdout.readline().strip() == "ready"
+        yield
+        assert holder.poll() is None
+
+
 @pytest.mark.parametrize("target", ["other", "current"])
 def test_revocation_survives_stale_trust_and_closes_in_flight_calls(
     target: str, renewal_card: Callable[[int], dict[str, str]]
@@ -528,9 +593,7 @@ path = tool.generation(Path("tls/hosts") / name, token)
 tool.mint(path, name, tool.CLIENT_DAYS)
 print((path / "issuer.pem").read_text(), end="")
 """
-    with ExitStack() as restore:
-        on_control("systemctl stop launchplane-host-renewal.timer")
-        restore.callback(on_control, "systemctl start launchplane-host-renewal.timer")
+    with hold_host_for_revocation(root), ExitStack() as restore:
         issuer = on_control(f"{control} - {shlex.quote(ATTACHED)} {token}", given=issue)
         original = peer("cat /etc/launchplane-docker-tls/ca.pem") + "\n"
         stale = original + issuer
@@ -541,6 +604,8 @@ print((path / "issuer.pem").read_text(), end="")
             link = on_control(f"readlink {root}/current").strip()
             restore.callback(on_control, f"ln -sfn {shlex.quote(link)} {root}/current")
             on_control(f"ln -sfn generations/{token} {root}/current")
+        on_control("systemctl start --no-block launchplane-host-renewal.service")
+        wait_for(lambda: bool(on_control(f"lslocks -bnro MODE,PATH | grep -F '* {root}/address' || true").strip()), 10)
         probe = credential(f"{root}/generations/{token}")
         revoke = f"{control} host_access.py revoke {shlex.quote(ATTACHED)} {token}"
         peer("systemctl stop launchplane-host-trust.timer")
@@ -563,6 +628,9 @@ print((path / "issuer.pem").read_text(), end="")
         denied = f"{web_tls_request(f'{root}/generations/{token}')} -o /dev/null -w '%{{http_code}}' {web_tls_url('/_ping')}"
         assert on_control(denied).strip() == "403"
         assert on_control(credential(prior)).strip() == "OK"
+    on_control("systemctl start launchplane-host-renewal.service")
+    assert not json.loads(on_control(f"cat {root}/renewal.json")).get("error")
+    assert on_control(credential(prior)).strip() == "OK"
 
 
 def renew_due_for_proof() -> None:
@@ -652,17 +720,19 @@ import runpy, sys
 from datetime import timedelta
 tool = runpy.run_path("/opt/launchplane-host-access.py")
 apply = tool["apply_scratch"]
-timing = {"SERVER_PUBLISH_BEFORE": timedelta(days=31)} if sys.argv[1] == "publish" else {
-    "SERVER_PUBLISH_AHEAD": timedelta(),
-}
-apply.__globals__.update(timing)
+if sys.argv[1] == "publish":
+    apply.__globals__["SERVER_PUBLISH_BEFORE"] = timedelta(days=31)
 apply()
 """
+    on_control("systemctl start launchplane-host-renewal.service")
     peer("python3 - publish", given=command)
+    peer(f"touch -d '8 days ago' {TRUST_QUEUE}/server-ca.pem")
+    apply_trust()
+    peer(f"test -s {shlex.quote(old_server)}/cert.pem.key")
     assert peer(f"readlink -f {SERVER}/current") == old_server
     on_control("systemctl start launchplane-host-renewal.service")
     assert on_control(f"grep -c 'BEGIN CERTIFICATE' {DEPLOY}/tls/hosts/{ATTACHED}/server-ca.pem").strip() == "2"
-    peer("python3 - switch", given=command)
+    apply_trust()
     assert peer(f"readlink -f {SERVER}/current") != old_server
     peer(f"test ! -e {shlex.quote(old_server)}/cert.pem.key")
     assert on_control(credential(f"{DEPLOY}/tls/hosts/{ATTACHED}/current")).strip() == "OK"
@@ -713,6 +783,7 @@ def test_the_timer_renews_with_both_roles_and_refuses_the_old_key_without_interr
 
 
 @optional_bed_fixture(os.getenv("LAUNCHPLANE_DOCKER_RESTART_PROOF") != "1", reason="requires the assigned scratch restart watch")
+@pytest.mark.isolated_bed
 def test_measure_visitor_interruption_during_a_standalone_docker_daemon_restart() -> None:
     host = attach()
     assert peer('docker info --format "{{.LiveRestoreEnabled}}"') == "true"
@@ -737,6 +808,7 @@ def test_measure_visitor_interruption_during_a_standalone_docker_daemon_restart(
         print(f"Docker restart visitors by site (answered, refused, longest refusal in seconds): {counts}")  # noqa: T201
 
 
+@pytest.mark.isolated_bed
 def test_database_aware_outside_monitor_recovers_after_database_stops() -> None:
     def passes() -> bool:
         try:
@@ -786,6 +858,7 @@ def test_database_aware_outside_monitor_recovers_after_database_stops() -> None:
     os.getenv("LAUNCHPLANE_HOST_REBOOT_PROOF") != "1" or not os.getenv("LAUNCHPLANE_SCRATCH_REBOOT_SHELL"),
     reason="requires the seat's Proxmox reboot command for the assigned scratch",
 )
+@pytest.mark.isolated_bed
 def test_a_scratch_reboot_recovers_the_products_and_the_control_worker_starts_after_reboot(
     renewal_card: Callable[[int], dict[str, str]],
 ) -> None:

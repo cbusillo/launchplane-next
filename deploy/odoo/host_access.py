@@ -10,7 +10,7 @@ import sys
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -23,6 +23,7 @@ TRUST_BUNDLE = API_TLS / "ca.pem"
 DENIED = API_TLS / "denied.lst"
 POLICY = API_TLS / "haproxy.cfg"
 SERVER_CA = "server-ca.pem"
+SERVER_CONFIRMATION = "server-ca.confirmed"
 SERVER_TLS = API_TLS / "server"
 CERTIFICATE = re.compile(rb"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", re.DOTALL)
 GENERATION = re.compile(r"[0-9a-f]{32}")
@@ -35,7 +36,6 @@ APPLY_SECONDS = 35
 HANDOFF_SECONDS = 120
 REVOCATION_SECONDS = 25
 SERVER_PUBLISH_BEFORE = timedelta(days=10)
-SERVER_PUBLISH_AHEAD = timedelta(days=7)
 CLIENT_DAYS = 30
 SERVER_DAYS = 30
 ISSUER_EXTRA_DAYS = 1
@@ -290,7 +290,7 @@ def proves_retired(address: str, credential: Path) -> bool:
     answer = ping(address, credential)
     if answer.returncode == 0:
         return answer.stdout == b"403"
-    rejected = (b"alert certificate required", b"alert bad certificate", b"alert unknown ca")
+    rejected = (b"alert certificate required", b"alert bad certificate", b"alert unknown ca", b"alert certificate expired")
     return any(reason in answer.stderr.lower() for reason in rejected)
 
 
@@ -452,13 +452,58 @@ def revoke(name: str, token: str) -> None:
         raise RenewalFailed("Name an attached host and revoke its credential as the control administrator.")
     root = CONTROL / "tls" / "hosts" / name
     credential = generation(root, token)
-    address = (root / "address").read_text().strip()
-    mark(credential, "revoked")
-    try:
-        deliver_revocation(address, root / "current", credential)
-    except RenewalFailed as error:
-        report_renewal_failure(root, str(error))
-        raise
+    current = root / "current"
+    was_current = current.resolve(strict=True) == credential
+    with (root / "address").open() as binding, (root / "revoke.lock").open("a") as serial:
+        for handle, mode in ((binding, fcntl.LOCK_SH), (serial, fcntl.LOCK_EX)):
+            try:
+                fcntl.flock(handle, mode | fcntl.LOCK_NB)
+            except BlockingIOError:
+                sys.stderr.write(f"Waiting for {name} renewal or revocation before revoking generation {token}.\n")
+                fcntl.flock(handle, mode)
+        if not was_current and current.resolve(strict=True) == credential:
+            raise RenewalFailed(
+                f"Generation {token} became current during renewal. Run revoke again to cut off control access to {name}."
+            )
+        address = binding.read().strip()
+        mark(credential, "revoked")
+        try:
+            active = current.resolve(strict=True)
+            if credential == active:
+                deliver_pending(address, active, generations(root))
+            else:
+                revoke_other(address, active, credential)
+        except RenewalFailed as error:
+            report_renewal_failure(root, str(error))
+            raise
+
+
+def revoke_other(address: str, active: Path, credential: Path) -> None:
+    receipt = credential / "revoked"
+    confirmed = receipt.read_bytes() == b"delivered"
+    using = active
+    if (active / "revoked").exists():
+        if confirmed and (not executor_key(credential).exists() or proves_retired(address, credential)):
+            return
+        if denies_client(address, active):
+            using = credential
+    deliver_revocation(address, using, credential)
+    if not confirmed:
+        atomic(receipt, b"delivered")
+
+
+def deliver_pending(address: str, active: Path, existing: list[Path]) -> None:
+    pending: list[str] = []
+    for credential in existing:
+        if credential != active and (credential / "revoked").exists():
+            try:
+                revoke_other(address, active, credential)
+            except RenewalFailed as error:
+                pending.append(str(error))
+    if pending:
+        raise RenewalFailed(" ".join(pending))
+    if (active / "revoked").exists():
+        deliver_revocation(address, active, active)
 
 
 def deliver_revocation(address: str, using: Path, credential: Path) -> None:
@@ -495,9 +540,7 @@ def renew_client(address: str, root: Path) -> None:
     root = root.resolve(strict=True)
     active = (root / "current").resolve(strict=True)
     existing = generations(root)
-    for credential in existing:
-        if (credential / "revoked").exists():
-            deliver_revocation(address, active, credential)
+    deliver_pending(address, active, existing)
     if (active / "revoked").exists():
         raise RenewalFailed("The current Docker client credential is revoked.")
     chosen = choose_client(address, root, active, existing)
@@ -519,7 +562,7 @@ def choose_client(address: str, root: Path, active: Path, existing: list[Path]) 
     if not available:
         raise RenewalFailed("The host has no usable client credential.")
     chosen = available[-1]
-    if chosen == active and expires(active) <= current_time() + RENEW_BEFORE:
+    if expires(chosen) <= current_time() + RENEW_BEFORE:
         chosen = generation(root, uuid4().hex)
         mint(chosen, root.name, CLIENT_DAYS)
         available.append(chosen)
@@ -546,9 +589,11 @@ def retire_clients(address: str, chosen: Path, existing: list[Path]) -> None:
 def refresh_server_ca(address: str, root: Path) -> None:
     ca = root / SERVER_CA
     bundle = handoff(address, root / "current", "cat", f"/inbox/{SERVER_CA}")
-    validate_bundle(bundle)
+    proposed = validate_bundle(bundle)
     if ca.read_bytes() != bundle:
         atomic(ca, bundle)
+    if len(proposed) > 1:
+        stage_file(address, root / "current", SERVER_CONFIRMATION, hashlib.sha256(bundle).digest())
 
 
 def attached() -> list[tuple[str, str]]:
@@ -583,26 +628,41 @@ def renew_host(name: str, address: str) -> None:
     if not HOST_NAME.fullmatch(name):
         return
     root = CONTROL / "tls" / "hosts" / name
-    status = root / "renewal.json"
-    started = current_time().isoformat()
-    result = {"checked": started}
-    try:
-        if (root / "address").read_text().strip() != address:
-            raise RenewalFailed("The private host address differs from the attached host.")
-        activate_attachment(address, root)
-        active = (root / "current").resolve(strict=True)
-        if (active / "revoked").exists():
-            deliver_revocation(address, active, active)
-            raise RenewalFailed("The current Docker client credential is revoked.")
-        refresh_server_ca(address, root)
-        renew_client(address, root)
-        if not handoff(address, root / "current", "sh", "-c", "test ! -f /inbox/attached || cat /inbox/attached"):
-            stage_file(address, root / "current", "attached", root.name.encode())
-    except (OSError, RenewalFailed, ValueError) as failure:
-        reason = str(failure) if isinstance(failure, RenewalFailed) else "The host's private renewal files could not be read."
-        report_renewal_failure(root, reason)
+    with ExitStack() as held:
+        try:
+            binding = held.enter_context((root / "address").open())
+            fcntl.flock(binding, fcntl.LOCK_EX)
+            if binding.read().strip() != address:
+                raise RenewalFailed("The private host address differs from the attached host.")
+            started = current_time().isoformat()
+            renew_credentials(address, root)
+        except (OSError, RenewalFailed, ValueError) as failure:
+            reason = str(failure) if isinstance(failure, RenewalFailed) else "The host's private renewal files could not be read."
+            report_renewal_failure(root, reason)
+            return
+        atomic(root / "renewal.json", json.dumps({"checked": started}).encode())
+
+
+def recover_expired_client(address: str, root: Path) -> None:
+    active = (root / "current").resolve(strict=True)
+    if denied_generation(active) or expires(active) > current_time():
         return
-    atomic(status, json.dumps(result).encode())
+    for staged in reversed(generations(root)):
+        if staged != active and not denied_generation(staged) and executor_key(staged).is_file() and accepts(address, staged):
+            generation_link(root, staged)
+            return
+    raise RenewalFailed("The Docker client expired and no staged credential can reach the host.")
+
+
+def renew_credentials(address: str, root: Path) -> None:
+    activate_attachment(address, root)
+    recover_expired_client(address, root)
+    active = (root / "current").resolve(strict=True)
+    if not (active / "revoked").exists():
+        refresh_server_ca(address, root)
+    renew_client(address, root)
+    if not handoff(address, root / "current", "sh", "-c", "test ! -f /inbox/attached || cat /inbox/attached"):
+        stage_file(address, root / "current", "attached", root.name.encode())
 
 
 def report_renewal_failure(root: Path, reason: str) -> None:
@@ -659,8 +719,8 @@ def publish_server_issuers() -> list[Path]:
     if not published.is_file() or published.read_bytes() != bundle:
         atomic(published, bundle)
     candidate = servers[-1]
-    since = datetime.fromtimestamp(published.stat().st_mtime, UTC)
-    if active != candidate and current_time() >= since + SERVER_PUBLISH_AHEAD:
+    confirmation = TRUST_INBOX / SERVER_CONFIRMATION
+    if active != candidate and confirmation.is_file() and confirmation.read_bytes() == hashlib.sha256(bundle).digest():
         generation_link(SERVER_TLS, candidate)
         active = candidate
     return servers[: servers.index(active)]

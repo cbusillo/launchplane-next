@@ -6,7 +6,7 @@ A web address left with no instance is retired by the product and lane it names.
 
 A lane in [maintenance](maintenance.md) is retired the same way: its route to the back soon page is removed, then its stopped parts.
 
-A lane's data sets are kept unless one is named in the body as `{"delete_data_set": "<data set>"}`: see [retiring a lane with data](data-sets.md#retiring-a-lane-with-data).
+[Prelaunch retirement](../README.md#retire-a-prelaunch-rehearsal) always keeps the data and sets it aside. On other disposable lanes, data sets are kept unless one is named in the body as `{"delete_data_set": "<data set>"}`: see [retiring a lane with data](data-sets.md#retiring-a-lane-with-data).
 
 ## What it does
 
@@ -14,7 +14,7 @@ It reads the host and the proxy again before every step. The next step is the fi
 
 1. If the lane's routes file is unfamiliar, the request fails without changes. Identify and repair the route file before retrying.
 2. If the proxy is not running, start it.
-3. If the lane's routes file and the proxy disagree about where the web address goes, wait until the proxy has loaded the file. A route the proxy reports as disabled still counts as loaded.
+3. If the lane's routes file and the proxy disagree about where the web address goes, wait until the proxy has loaded the file. A route the proxy reports as disabled still counts as loaded. When resetting Prelaunch, remove a stale file first. Wait for the proxy to drop the route before stopping any container.
 4. If the lane has a routes file, ask [the gate](the-move.md#the-gate) to remove it, as the file exactly as it was just read. If the gate answers that the file is no longer that one, nothing was removed and the retire starts again from step 1. No other lane's file is touched, and what the gate keeps of the lane's releases stays.
 5. Retire a background service of the lane.
 6. Retire an instance of the lane: Docker sends the stop signal, waits up to 30 s, then removes it.

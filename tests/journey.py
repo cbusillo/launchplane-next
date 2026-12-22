@@ -18,7 +18,16 @@ from launchplane.guest_backup import Archive
 from launchplane.instance import web_address_of
 from launchplane.odoo import SERVER
 from tests.backup_fixture import people_site, require_clean_bed
-from tests.bed import CONTROL_SHELL, LAUNCHPLANE_URL, SCRATCH_SHELL, on_scratch, read_page, request_ended
+from tests.bed import (
+    CONTROL_SHELL,
+    LAUNCHPLANE_URL,
+    SCRATCH_SHELL,
+    bed_addresses,
+    on_scratch,
+    read_page,
+    request_ended,
+    resolve_bed_clients,
+)
 from tests.bed_odoo import retire_with_its_data
 from tests.journey_api import JourneyAPI, Receipt, oid, ticket
 from tests.journey_git import FixtureGit, wait_for
@@ -277,7 +286,7 @@ def retire_lanes(api: JourneyAPI, name: str) -> None:
 
     hold_fixture(name)
     settle_requests(api, name)
-    running = read_running(complete=True)
+    running = read_running(complete_parts=True)
     lanes = {
         str(item["lane"])
         for part in ("instances", "data_sets")
@@ -287,7 +296,7 @@ def retire_lanes(api: JourneyAPI, name: str) -> None:
     for lane in sorted(lanes):
         retire_with_its_data(name, lane, running=running)
     settle_requests(api, name)
-    final = read_running(complete=True)
+    final = read_running(complete_parts=True)
     left = [
         item
         for field in ("instances", "data_sets")
@@ -336,12 +345,14 @@ def pass_for(github: Path, settings: dict[str, Any], bed: BedHost, receipt: Rece
             cleanup.callback(cleanup_call, git.remove_package, errors, "remove fixture package")
             cleanup.callback(cleanup_call, git.close_traces, errors, "close fixture PRs and branches")
             cleanup.callback(cleanup_call, git.restore_starting_files, errors, "restore the protected fixture tree")
-            cleanup.callback(after_settle, lambda: receipt.record("Odoo readback", clear(name, name)), "clear Odoo records")
+            cleanup.callback(
+                after_settle, lambda: receipt.record("Odoo readback", clear(name, bed.attachment)), "clear Odoo records"
+            )
             cleanup.callback(after_settle, bed.remove, "destroy guest and PBS archives")
-            cleanup.callback(after_settle, lambda: bed.detach(name), "remove attachment certificates")
+            cleanup.callback(after_settle, bed.detach, "remove attachment certificates")
             try:
                 bed.create(name, Path(private))
-                accounts = register(name, name, description)
+                accounts = register(name, bed.attachment, description)
                 os.environ["LAUNCHPLANE_TEST_BEARER"] = accounts["bearer"]
                 api = JourneyAPI(receipt, accounts, bed.require_booking)
                 cleanup.callback(api.close)
@@ -427,7 +438,7 @@ def main() -> None:
         return
     for signum in (signal.SIGHUP, signal.SIGTERM):
         signal.signal(signum, stop_run)
-    with host.booking():
+    with host.booking(), resolve_bed_clients(bed_addresses()):
         if args.retry_package_cleanup:
             retry_package_cleanup(github, settings, args.retry_package_cleanup, receipt)
             return

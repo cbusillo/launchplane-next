@@ -13,9 +13,10 @@ from uuid import uuid4
 from launchplane.proxy import PRODUCT_HTTPS_PORT, PROXY_NAME
 from launchplane.storage import DATA
 from tests.backup_fixture import (
-    BED_ADDRESSES,
     BED_ALLOCATION,
     BED_BEARER_FILE,
+    BED_CONTROL_IP,
+    BED_SCRATCH_IP,
     DEPLOY,
     MANAGED_BED,
     Bed,
@@ -23,6 +24,8 @@ from tests.backup_fixture import (
     people_site,
     require_clean_bed,
 )
+from tests.bed_dns import BED_DNS_SERVER
+from tests.nightly_results import shard_report_args
 from tests.odoo_probe.bed_proxmox import BED_ORIGIN, BED_REPORT
 from tests.recorded_git_host import LATER_RUN, RUN, build_of
 from tests.watch import issue_bearer, revoke_bearer
@@ -31,6 +34,9 @@ ROOT = Path(__file__).resolve().parents[1]
 PROBES = {"LAUNCHPLANE_EXECUTOR_PROOF": "1", "LAUNCHPLANE_FIRST_START_PROBE": "1", "LAUNCHPLANE_PEOPLE_PROOF": "1"}
 FIXTURE_SETTINGS = (
     BED_ALLOCATION,
+    BED_CONTROL_IP,
+    BED_SCRATCH_IP,
+    BED_DNS_SERVER,
     "LAUNCHPLANE_FIRST_START_DESCRIPTION",
     "LAUNCHPLANE_RECORDED_GIT_HOST_PORT",
     "LAUNCHPLANE_SCRATCH_PORT",
@@ -104,7 +110,7 @@ atomic(Path(sys.argv[1]), sys.stdin.buffer.read())
     on_bed(control, f"cd {DEPLOY} && {shlex.join(['python3', '-c', command, path])}", given=value)
 
 
-def prepare_paired_host(control: list[str], scratch: list[str], address: str, name: str) -> str:
+def prepare_paired_host(control: list[str], scratch: list[str], address: str, name: str, scratch_ip: str = "") -> str:
     slug = shlex.quote(name)
     verify = f"cd {DEPLOY} && ./upgrade-offline --guard python3 host_access.py verify {slug}"
     root = f"{DEPLOY}/tls/hosts/{slug}"
@@ -112,9 +118,10 @@ def prepare_paired_host(control: list[str], scratch: list[str], address: str, na
     if ready != "approved":
         if len(control) != 1 or len(scratch) != 1:
             raise ValueError("Use the assigned single-command test-bed helpers to prepare an attachment.")
-        subprocess.run(  # noqa: S603
-            [ROOT / "scripts/prepare-bed-host", control[0], scratch[0], name, address, "30"], stdout=sys.stderr, check=True
-        )
+        command = [ROOT / "scripts/prepare-bed-host", control[0], scratch[0], name, address, "30"]
+        if scratch_ip:
+            command.extend(["30", scratch_ip])
+        subprocess.run(command, stdout=sys.stderr, check=True)  # noqa: S603
         on_bed(control, f"cd {DEPLOY} && ./upgrade-offline --guard python3 host_access.py attach {slug}")
         on_bed(control, "systemctl start launchplane-host-renewal.service")
     on_bed(control, verify)
@@ -126,6 +133,13 @@ def prepare_paired_host(control: list[str], scratch: list[str], address: str, na
     if on_bed(control, f"cat {root}/storage") != str(DATA):
         write_bed_file(control, f"{root}/storage", str(DATA))
     return docker_address
+
+
+def map_scratch_in_control(control: list[str], bed: Bed) -> None:
+    host = f"{bed.address}={bed.scratch_ip}"
+    services = {service: {"extra_hosts": [host]} for service in ("odoo", "reader", "worker")}
+    source = json.dumps({"services": services})
+    on_bed(control, f"umask 022; mkdir -p {DEPLOY}; cat > {DEPLOY}/compose.override.yaml", given=source)
 
 
 def deploy(env: dict[str, str]) -> dict[str, str]:
@@ -176,6 +190,8 @@ def deployed_settings(
     require_clean_bed(control, scratches, website)
     if bed is not None:
         bed.recover_pending_upgrade()
+        if bed.scratch_ip:
+            map_scratch_in_control(control, bed)
 
     names = deploy(env)
     for role in ("LAUNCHPLANE_CONTROL_CONTAINER", "LAUNCHPLANE_WORKER_CONTAINER"):
@@ -184,7 +200,13 @@ def deployed_settings(
             raise RuntimeError(f"The test probe was not enabled in {names[role]}.")
     worker = names["LAUNCHPLANE_WORKER_CONTAINER"]
     paired = on_bed(control, shlex.join(["docker", "exec", worker, "printenv", "LAUNCHPLANE_DEFAULT_HOST"]))
-    docker_address = prepare_paired_host(control, scratch, env["LAUNCHPLANE_SCRATCH_ADDRESS"], paired)
+    docker_address = prepare_paired_host(
+        control,
+        scratch,
+        env["LAUNCHPLANE_SCRATCH_ADDRESS"],
+        paired,
+        bed.scratch_ip if bed else "",
+    )
     for host in scratches:
         replace_legacy_bed_proxy(host)
     record_bed_proxmox(control, scratch, env, docker_address)
@@ -244,20 +266,19 @@ def main() -> int:
     )
     args = parser.parse_args()
     env = os.environ.copy()
-    env.pop(BED_ADDRESSES, None)
+    nightly_reports = env.pop("LAUNCHPLANE_NIGHTLY_REPORTS", None) == "1"
+    command = shard_report_args(args.command, enabled=nightly_reports and not args.revoke)
     control = shlex.split(env.get("LAUNCHPLANE_CONTROL_SHELL", "lp-control"))
     scratch = shlex.split(env.get("LAUNCHPLANE_SCRATCH_SHELL", "lp-scratch"))
-    bed = None
-    if not args.revoke and any(
+    allocated = any(
         "lp-tb" in value or "lp-control-tb" in value or "lp-scratch-tb" in value
         for value in (env.get("LAUNCHPLANE_URL", ""), env.get("LAUNCHPLANE_SCRATCH_ADDRESS", ""), *control, *scratch)
-    ):
-        bed = Bed.from_env(env)
-        env.update(bed.environment())
-        env[BED_ADDRESSES] = json.dumps(bed.verify())
+    )
 
     if args.revoke:
         try:
+            if allocated:
+                Bed.from_env(env).verify()
             revoke_bearer(
                 control,
                 env.get("LAUNCHPLANE_ODOO_DEPLOY", DEPLOY),
@@ -269,9 +290,18 @@ def main() -> int:
                 Path(path).unlink(missing_ok=True)
         return 0
 
+    bed = Bed.from_env(env) if allocated else None
+    addresses = bed.verify() if bed is not None else {}
+    if bed is not None:
+        env.update(bed.environment())
     settings = deployed_settings(control, scratch, env, bed=bed, public_fixtures=args.public_fixtures)
-    settings[BED_ADDRESSES] = env.get(BED_ADDRESSES, "")
-    return run_tests(control, env, settings, args.command)
+    if not addresses:
+        return run_tests(control, env, settings, command)
+
+    from tests.bed import resolve_bed_clients
+
+    with resolve_bed_clients(addresses):
+        return run_tests(control, env, settings, command)
 
 
 def run_tests(control: list[str], env: dict[str, str], settings: dict[str, str], command: list[str]) -> int:
@@ -292,15 +322,13 @@ def run_tests(control: list[str], env: dict[str, str], settings: dict[str, str],
             if result.returncode == 0:
                 from tests.bed import read_running
 
-                read_running(complete=True, seconds=20)
+                read_running(complete=True)
             return result.returncode
         token = settings.pop("LAUNCHPLANE_TEST_BEARER")
         with NamedTemporaryFile(mode="w", prefix="launchplane-bed-", delete=False) as stream:
             bearer_file = Path(stream.name)
             stream.write(token + "\n")
         settings[BED_BEARER_FILE] = str(bearer_file)
-        settings.pop(BED_ADDRESSES, None)
-        print(f"unset {BED_ADDRESSES}")  # noqa: T201
         for key, value in settings.items():
             print(f"export {key}={shlex.quote(value)}")  # noqa: T201
         print(f'export LAUNCHPLANE_TEST_BEARER="$(cat -- "${BED_BEARER_FILE}")"')  # noqa: T201

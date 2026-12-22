@@ -1,7 +1,8 @@
 import json
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from time import monotonic
 from typing import Any, cast
@@ -29,6 +30,7 @@ from .hosts import Host, HostRecord, attached_hosts, default_host_record, host_c
 from .operations import OperationsUnavailable, call_operation, is_reader
 from .people import can_read_host, visible_products
 from .provenance import resolve
+from .reports import PRELAUNCH, Product
 from .requests import MoveRequest, records
 from .status import Owners, lane_owners, part_generations, part_owner
 from .store import RequestStore
@@ -39,6 +41,7 @@ class InventoryUnavailable(Exception):
 
 
 INVENTORY_ATTEMPTS = 3
+SERVER_WARNING_BEFORE = timedelta(days=3)
 
 
 @dataclass(frozen=True)
@@ -105,6 +108,13 @@ class Card:
     issuer_expiry: str = "Unavailable"
 
 
+@dataclass(frozen=True)
+class Certificates:
+    problem: str
+    expiry: str = "Unavailable"
+    issuer_expiry: str = "Unavailable"
+
+
 def relative_time(value: datetime, now: datetime) -> str:
     seconds = int((value - now).total_seconds())
     minutes = abs(seconds) // 60
@@ -127,31 +137,63 @@ def describe_host(env: api.Environment, row: HostRecord) -> Card:
         target = host_connection(row)
     except ContainerHostError as failure:
         return Card("", "Stuck", "just now", "Unavailable", str(failure))
-    renewal = renewal_problem(target, now)
-    if renewal and not can_read_host(env):
-        renewal = "The host's certificate renewal needs attention."
-    try:
-        certificate = x509.load_pem_x509_certificate((target.credentials / "cert.pem").read_bytes())
-    except OSError, ValueError:
-        problem = renewal or "The Docker client credential is unavailable. Control administrator acts next."
-        return Card("", "Stuck", "just now", "Unavailable", problem)
-    try:
-        serving = server_certificate(target.address, target.credentials)
-        issuer = x509.load_der_x509_certificate(serving.issuer).not_valid_after_utc
-        issuer_expiry = relative_time(issuer, now)
-        expires_at = min(certificate.not_valid_after_utc, serving.expires, issuer)
-        expiry = relative_time(expires_at, now)
-    except OSError, ValueError:
-        problem = renewal or "The Docker server certificate could not be checked. Control administrator acts next."
-        return Card("", "Stuck", "just now", "Unavailable", problem)
-    if not renewal and certificate.not_valid_after_utc <= now + RENEW_BEFORE:
-        renewal = "Certificate renewal is due. Control administrator acts next."
+    certificates = read_certificates(target, now, details=can_read_host(env))
+    if certificates.expiry == "Unavailable":
+        return Card("", "Stuck", "just now", certificates.expiry, certificates.problem)
     try:
         snapshot = read_from_host(env, visible_products(env), target)
     except InventoryUnavailable as failure:
-        problem = " ".join([str(failure), renewal or "Control administrator acts next."])
-        return Card("", "Stuck", "just now", expiry, problem, issuer_expiry)
-    return summarize_host(snapshot, renewal, expiry, issuer_expiry)
+        problem = " ".join([str(failure), certificates.problem or "Control administrator acts next."])
+        return Card("", "Stuck", "just now", certificates.expiry, problem, certificates.issuer_expiry)
+    return summarize_host(snapshot, certificates.problem, certificates.expiry, certificates.issuer_expiry)
+
+
+def certificate_warnings(env: api.Environment) -> list[dict[str, str]]:
+    if not can_read_host(env):
+        return []
+    warnings: list[dict[str, str]] = []
+    now = datetime.now(UTC)
+    with ThreadPoolExecutor(max_workers=4) as readers:
+        pending: list[tuple[str, Future[Certificates]]] = []
+        for row in attached_hosts(env, visible_products(env)):
+            try:
+                target = host_connection(row)
+            except ContainerHostError as failure:
+                warnings.append({"host": str(row.name), "problem": str(failure)})
+            else:
+                pending.append((target.name, readers.submit(read_certificates, target, now)))
+        for name, result in pending:
+            if problem := result.result().problem:
+                warnings.append({"host": name, "problem": problem})
+    return warnings
+
+
+def read_certificates(target: Host, now: datetime, *, details: bool = True) -> Certificates:
+    renewal = renewal_problem(target, now)
+    if renewal and not details:
+        renewal = "The host's certificate renewal needs attention."
+    try:
+        credentials = target.credentials.resolve(strict=True)
+        clients = [x509.load_pem_x509_certificate((credentials / name).read_bytes()) for name in ("cert.pem", "executor.pem")]
+    except OSError, ValueError:
+        return Certificates(renewal or "The Docker client certificate could not be checked. Control administrator acts next.")
+    try:
+        serving = server_certificate(target.address, credentials)
+        issuer = x509.load_der_x509_certificate(serving.issuer).not_valid_after_utc
+    except OSError, ValueError:
+        return Certificates(renewal or "The Docker server certificate could not be checked. Control administrator acts next.")
+    client_expiry = min(client.not_valid_after_utc for client in clients)
+    server_expiry = min(serving.expires, issuer)
+    expiry = relative_time(min(client_expiry, server_expiry), now)
+    if not renewal:
+        due: list[datetime] = [
+            end for end, lead in ((client_expiry, RENEW_BEFORE), (server_expiry, SERVER_WARNING_BEFORE)) if end <= now + lead
+        ]
+        if due:
+            earliest = min(due)
+            verb = "expires" if earliest > now else "expired"
+            renewal = f"Docker certificate {verb} {relative_time(earliest, now)}. Control administrator acts next."
+    return Certificates(renewal, expiry, relative_time(issuer, now))
 
 
 def summarize_host(snapshot: Snapshot, renewal: str, expiry: str, issuer_expiry: str) -> Card:
@@ -190,7 +232,7 @@ def renewal_problem(target: Host, now: datetime) -> str:
             return f"{failure} Control administrator acts next. Action due {due}."
         if now - datetime.fromisoformat(status["checked"]) > RENEWAL_STALE:
             return "Certificate renewal is behind its check window. Control administrator acts next."
-    except OSError, ValueError, TypeError, KeyError:
+    except OSError, ValueError, TypeError, KeyError, AttributeError:
         return "Renewal result unavailable. Control administrator acts next."
     return ""
 
@@ -433,10 +475,7 @@ def offline_rehearsals(status: Status, owners: dict[tuple[str, str], int | None]
         if any(finding.kind != Kind.NO_VISITORS for finding in check.findings):
             continue
         owner = owners.get((lane.product, lane.lane))
-        if owner and all(
-            (data.set_aside or data.release_copy) and data.writers_stopped and not data.other_generations and not data.storage_error
-            for data in lane.data_sets
-        ):
+        if owner and lane.is_unopened() and all(data.writers_stopped for data in lane.data_sets):
             candidates[owner] = lane
     return candidates
 
@@ -447,12 +486,9 @@ def site_inventory(status: Status, owners: dict[tuple[str, str], int | None], st
     if not candidates or not store.host_id:
         return answer
     with store.transaction() as env:
-        reader = env(su=True)
-        for number, lane in candidates.items():
-            if not store.retired_on(reader, number, store.host_id):
-                continue
-            if not lane.is_unopened(set_aside=store.retired_generations(reader, number)):
-                continue
+        products = records(env(su=True), Product).search([("id", "in", list(candidates)), ("production_use", "=", PRELAUNCH)])
+        for number in products.ids:
+            lane = candidates[number]
             answer.lanes = [row for row in answer.lanes if (row.product, row.lane) != (lane.product, lane.lane)]
             answer.web_addresses = [row for row in answer.web_addresses if row.web_address != lane.web_address]
     return answer

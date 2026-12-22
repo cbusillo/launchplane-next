@@ -22,6 +22,7 @@ from launchplane.proxy import (
 )
 
 REFERENCE: Final = "https://www.google.com/generate_204"
+SITE_UNREACHABLE: Final = "Site unreachable"
 CHECK_SECONDS: Final = 5
 SWEEP_SECONDS: Final = 20
 PARALLEL_CHECKS: Final = 8
@@ -179,7 +180,7 @@ async def check_products(targets: dict[int, Target]) -> dict[int, Result]:
         if unreachable:
             still_online = await reference_online(visitor)
             failure = (
-                Result(Outcome.DOWN, "Site unreachable")
+                Result(Outcome.DOWN, SITE_UNREACHABLE)
                 if online.result() and still_online
                 else Result(Outcome.STUCK, "Internet check unavailable")
             )

@@ -198,7 +198,6 @@ class MoveRequest(models.Model):
     settings_source_id = fields.Many2one(
         "launchplane.request", readonly=True, ondelete="restrict", copy=False, groups="base.group_system"
     )
-    retire_release_id = fields.Many2one("launchplane.request", readonly=True, ondelete="restrict", copy=False)
     rollback_of_id = fields.Many2one("launchplane.request", readonly=True, ondelete="restrict", copy=False)
     rollback_to_id = fields.Many2one("launchplane.request", readonly=True, ondelete="restrict", copy=False)
     release_retry = fields.Boolean(default=False, required=True, readonly=True, copy=False)

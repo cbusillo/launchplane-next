@@ -62,6 +62,7 @@ def the_record_answers() -> bool:
 
 
 @pytest.mark.usefixtures("lane_on_a")
+@pytest.mark.isolated_bed
 def test_database_outage_refuses_a_move_and_preserves_the_serving_build() -> None:
     address = f"{LANE}.{PRODUCT}.test"
     serving = server_answering(address)
@@ -100,6 +101,7 @@ def test_database_outage_refuses_a_move_and_preserves_the_serving_build() -> Non
 
 
 @pytest.mark.usefixtures("lane_on_a")
+@pytest.mark.isolated_bed
 def test_a_frozen_control_database_never_returns_a_successful_inventory_or_queue() -> None:
     compose = odoo_compose()
     address = f"{LANE}.{PRODUCT}.test"
@@ -134,6 +136,7 @@ def test_the_same_key_asked_twice_moves_the_lane_once_and_answers_with_the_one_r
 
 @pytest.mark.skipif(not os.getenv("LAUNCHPLANE_EXECUTOR_PROOF"), reason="requires the Odoo worker probe")
 @pytest.mark.usefixtures("lane_on_a")
+@pytest.mark.isolated_bed
 def test_a_crash_loop_leaves_the_executor_stopped_and_the_request_explains_who_can_restart_it() -> None:
     register_bed_website(PRODUCT)
     clear_executor_restarts()
@@ -172,9 +175,9 @@ def test_a_crash_loop_leaves_the_executor_stopped_and_the_request_explains_who_c
 
 
 @pytest.mark.skipif(not os.getenv("LAUNCHPLANE_EXECUTOR_PROOF"), reason="requires the Odoo worker probe")
-@pytest.mark.parametrize("action", ["cancel", "give-up"])
+@pytest.mark.parametrize("cancel", [True, False])
 @pytest.mark.usefixtures("lane_on_a")
-def test_a_deleted_preview_registration_does_not_wedge_a_request_that_never_changed_scratch(action: str) -> None:
+def test_a_deleted_preview_registration_does_not_wedge_a_request_that_never_changed_scratch(cancel: bool) -> None:
     product = f"deleted-preview-{uuid4().hex[:8]}"
     register_bed_website(product)
     with launchplane_held():
@@ -183,13 +186,10 @@ def test_a_deleted_preview_registration_does_not_wedge_a_request_that_never_chan
         assert status == 202, kept
         wait_until_stopped_at("before.host.read")
         odoo_shell(f'env["launchplane.product"].search([("name", "=", {product!r})]).unlink()\nenv.cr.commit()')
+        if cancel:
+            assert ask(f"/requests/{kept['id']}/cancel", {})[0] == 202
         let_go()
-        location = f"/requests/{kept['id']}"
-        wait_for(lambda: "original product" in (ask(location)[1].get("wait_reason") or ""), seconds=30)
-        assert ask(location)[1]["next_actor"] == "Control administrator"
-        status, answer = ask(f"{location}/{action}", {})
-        assert status == (202 if action == "cancel" else 200), answer
-        assert request_ended(kept["id"])["stands"] == ("cancelled" if action == "cancel" else "failed")
+        assert request_ended(kept["id"])["stands"] == ("cancelled" if cancel else "failed")
 
 
 def preview_restore_fixture(product: str, lane: str, generation: str, work: str) -> None:
@@ -248,10 +248,8 @@ def test_a_deleted_preview_registration_cancels_and_removes_its_restored_pair() 
 """,
             )
             odoo_shell(f'env["launchplane.product"].search([("name", "=", {product!r})]).unlink()\nenv.cr.commit()')
+            assert ask(f"/requests/{kept['id']}/cancel", {})[0] == 202
             let_go()
-            location = f"/requests/{kept['id']}"
-            wait_for(lambda: "original product" in (ask(location)[1].get("wait_reason") or ""), seconds=30)
-            assert ask(f"{location}/cancel", {})[0] == 202
             cancelled = request_ended(kept["id"])
             assert cancelled["stands"] == "cancelled", cancelled
             assert cancelled["answer"]["data_sets_kept"] == [f"ordinary-{generation}"]
@@ -318,6 +316,7 @@ def test_give_up_fences_a_quiescent_move_but_leaves_a_lane_with_a_candidate_to_i
 
 
 @optional_bed_fixture(not os.getenv("LAUNCHPLANE_UPGRADE_IMAGE"), reason="requires a staged image and a pre-upgrade throwaway bed")
+@pytest.mark.isolated_bed
 def test_the_offline_upgrade_retires_the_prototype_and_preserves_existing_request_and_ticket() -> None:
     candidate = os.environ["LAUNCHPLANE_UPGRADE_IMAGE"]
     assert on_control("systemctl is-active launchplane").strip() == "active"

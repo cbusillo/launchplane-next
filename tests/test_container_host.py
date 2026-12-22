@@ -1,9 +1,14 @@
 import json
+import time
 from collections.abc import Sequence
+from contextlib import redirect_stdout
 from dataclasses import replace
 from datetime import UTC, datetime
+from io import StringIO
 from ipaddress import IPv4Address
 from pathlib import Path
+from threading import Event
+from types import SimpleNamespace
 from typing import NoReturn, cast
 from unittest.mock import Mock
 
@@ -11,11 +16,14 @@ import pytest
 from docker.errors import APIError, NotFound
 from requests import ReadTimeout, Response
 
-from launchplane import container_host, job_egress
+from launchplane import container_host, job_egress, overlay_copy, storage
+from launchplane.act import INVENTORY_SECONDS
+from launchplane.backup import BackupFacts, Snapshot
 from launchplane.container_host import ContainerHost, PartStopped
 from launchplane.data_set import RULES_AS_READ, RULES_FILE, login_of
 from launchplane.docker_answers import (
     LANE_LABEL,
+    CommandResult,
     ContainerHostError,
     ContainerHostRefused,
     Listed,
@@ -47,6 +55,8 @@ from launchplane.proxy import PROXY
 from launchplane.secret_scan import CONFIG, COPY_CONFIG, COPY_MODULE, COPY_SCANNER
 from launchplane.steps import Update
 from launchplane.test_settings import TestEndpoint as Endpoint
+from tests import odoo_probe
+from tests.odoo_probe import holds
 from tests.pretend_host import GENERATION
 from tests.recording_docker import ExecResult, RecordingContainer, RecordingDocker
 
@@ -203,6 +213,23 @@ def test_a_data_set_is_read_from_its_network_volume_and_database_together() -> N
             ),
         )
     ]
+
+
+def test_a_refused_restore_delete_does_not_hide_a_later_successful_delete(monkeypatch: pytest.MonkeyPatch) -> None:
+    host = ContainerHost(RecordingDocker().as_client(), "test")
+    storage_reader = Mock(restore_attempts=Mock(return_value=["refused", "removed"]))
+    monkeypatch.setattr(host, "lane_storage", Mock(return_value=storage_reader))
+    monkeypatch.setattr(host, "read_for_move", Mock(return_value=OnHost([], [], [])))
+    monkeypatch.setattr(host, "fence_file_scrub", Mock())
+    delete = Mock(side_effect=[ContainerHostRefused("the database did not stop"), None])
+    monkeypatch.setattr(host, "delete_data_set", delete)
+    recorded = Mock()
+
+    removed = host.discard_restores("shop", "preview-4", GENERATION, on_result=recorded)
+
+    assert removed == {"removed"}
+    assert [call.args for call in recorded.call_args_list] == [("refused", "the database did not stop"), ("removed", None)]
+    assert delete.call_count == 2
 
 
 def test_an_unstamped_volume_keeps_its_unknown_owner_alongside_a_stamped_network() -> None:
@@ -532,6 +559,18 @@ def removals_sent(docker: RecordingDocker, *answers: ExecResult, holders_listed:
     return answered, [call.rsplit("=", 1)[1] for call in database.calls[asked_before + 1 :]]
 
 
+@pytest.mark.parametrize("failure", [ConnectionResetError("reset"), TimeoutError("timeout")])
+def test_a_lost_login_removal_reply_keeps_the_command_unanswered(failure: OSError) -> None:
+    docker = RecordingDocker()
+    host = database_made(docker)
+    database = docker.containers.by_name[DATABASE]
+    database.exec_run = Mock(side_effect=[ROLES, failure])
+    witness = Mock()
+    with pytest.raises(ContainerHostError):
+        host.remove_unheld_logins(DATABASE, witness)
+    witness.sending.return_value.assert_called_once_with(None, str(failure))
+
+
 def test_logins_whose_list_could_not_be_read_are_unread_and_no_removal_is_sent() -> None:
     answered, sent = removals_sent(RecordingDocker(), ExecResult(2, b"psql: could not connect"))
     assert isinstance(answered, Unread) and "could not connect" in answered.why and sent == []
@@ -564,6 +603,182 @@ def test_a_server_whose_logins_cannot_be_read_is_read_with_why_and_never_as_havi
     assert server.accepts_connections is True
     assert isinstance(server.unheld_logins, Unread)
     assert 'database "app" does not exist' in server.unheld_logins.why
+
+
+def test_slow_storage_round_trips_leave_time_to_read_the_database(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    docker = RecordingDocker()
+    host = ContainerHost(docker.as_client(), "test", storage_root=str(storage.DATA), restricted=True)
+    start = time.monotonic()
+    host.inventory_deadline = start + INVENTORY_SECONDS
+    budget = INVENTORY_SECONDS - container_host.ADDRESS_CHECK_RESERVE_SECONDS
+    elapsed = 0.0
+    late_probe = Event()
+
+    def read_storage(_client: object, _container: str, command: list[str]) -> CommandResult:
+        nonlocal elapsed
+        elapsed += budget * 0.6
+        action, _, *arguments = command[3:]
+        captured = StringIO()
+        with redirect_stdout(captured):
+            overlay_copy.main([action, str(tmp_path), *arguments])
+        return CommandResult(0, captured.getvalue().strip())
+
+    def ask_database(database: DataSetDatabase, _held: set[str]) -> DataSetDatabase:
+        if elapsed >= budget:
+            late_probe.wait(timeout=1)
+        return database.model_copy(update={"accepts_connections": True, "unheld_logins": ()})
+
+    volumes: list[dict[str, object]] = []
+    folders = (("serving", "plain", "shop/testing"), ("unowned", "plain", "another/testing"), ("copy", "view", "shop/testing"))
+    for name, view, owner in folders:
+        folder = tmp_path / name
+        (folder / view).mkdir(parents=True)
+        (folder / "owner").write_text(owner)
+        volumes.append(
+            {
+                "Name": name,
+                "Driver": "local",
+                "Labels": DATA_SET_LABELS | {"launchplane.data-set": name},
+                "Options": {"type": "none", "o": "bind", "device": str(storage.DATA / name / view / "database")},
+            }
+        )
+    source = tmp_path / "refresh-fixture"
+    (source / "plain").mkdir(parents=True)
+    facts = BackupFacts(
+        product="shop",
+        lane="production",
+        data_set="original",
+        generation=GENERATION,
+        build="shop:a",
+        settings_revision="fixture",
+        files=False,
+    )
+    (source / "restore.json").write_text(storage.snapshot_record(Snapshot("original", "123", datetime.now(UTC), facts)))
+    (tmp_path / "copy" / "parts").write_text("database")
+    running_database = DataSetDatabase(container=DATABASE, state=InstanceState.RUNNING, networks=())
+    serving = DataSet(
+        product="shop", lane="testing", data_set="serving", volumes=("serving",), networks=(), databases=(running_database,)
+    )
+    unowned = serving.model_copy(update={"data_set": "unowned", "volumes": ("unowned",), "databases": ()})
+    copied = unowned.model_copy(update={"data_set": "copy", "volumes": ("copy",), "copy_of": source.name})
+    monkeypatch.setattr(container_host, "time", SimpleNamespace(monotonic=lambda: start + elapsed))
+    monkeypatch.setattr(container_host, "on_host_from", Mock(return_value=OnHost([], [], [serving, unowned, copied])))
+    monkeypatch.setattr(host, "list_marked", Mock(side_effect=[[], {"Volumes": volumes}]))
+    monkeypatch.setattr(storage, "command_by_name", read_storage)
+    monkeypatch.setattr(host, "asked", ask_database)
+    try:
+        serving_read, unowned_read, copy_read = host.read().data_sets
+    finally:
+        late_probe.set()
+
+    assert serving_read.storage_ready and not unowned_read.storage_ready
+    assert copy_read.storage_ready and copy_read.overlay_state == "mounted" and copy_read.testing_copy
+    assert serving_read.databases[0].accepts_connections
+    assert serving_read.databases[0].unheld_logins == ()
+
+
+@pytest.mark.parametrize("failure", ["invalid receipt", "unread folder", "invalid merge receipt"])
+def test_one_unread_folder_keeps_the_other_storage_observation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    host = ContainerHost(RecordingDocker().as_client(), "test", storage_root=str(storage.DATA), restricted=True)
+    host.inventory_deadline = time.monotonic() + INVENTORY_SECONDS
+    volumes: list[dict[str, object]] = []
+    items: list[DataSet] = []
+    for name in ("refresh-bad", "healthy"):
+        folder = tmp_path / name
+        (folder / "plain").mkdir(parents=True)
+        (folder / "owner").write_text("shop/testing")
+        volumes.append(
+            {
+                "Name": name,
+                "Driver": "local",
+                "Labels": DATA_SET_LABELS | {"launchplane.data-set": name},
+                "Options": {"type": "none", "o": "bind", "device": str(storage.DATA / name / "plain" / "database")},
+            }
+        )
+        items.append(DataSet(product="shop", lane="testing", data_set=name, volumes=(name,), networks=(), databases=()))
+    bad = tmp_path / "refresh-bad"
+    if failure == "invalid merge receipt":
+        (bad / "parts").write_text("database")
+        (bad / "sealed").touch()
+        (bad / "database").mkdir()
+        (bad / "database" / "merge.json").write_text("invalid merge receipt")
+        items[0] = items[0].model_copy(update={"copy_of": "healthy"})
+    else:
+        (bad / "restore.json").write_bytes(b"invalid receipt" if failure == "invalid receipt" else bytes([255]))
+
+    def read_folders(_client: object, _container: str, command: list[str]) -> CommandResult:
+        action, _, *arguments = command[3:]
+        captured = StringIO()
+        try:
+            with redirect_stdout(captured):
+                overlay_copy.main([action, str(tmp_path), *arguments])
+        except (overlay_copy.CopyError, OSError, ValueError) as error:
+            return CommandResult(1, str(error))
+        return CommandResult(0, captured.getvalue())
+
+    monkeypatch.setattr(storage, "command_by_name", read_folders)
+    unread, healthy = host.read_storage(items, {"Volumes": volumes})
+
+    assert unread.storage_error and not unread.storage_ready
+    assert healthy.storage_ready and healthy.storage_error is None
+
+
+@pytest.mark.parametrize("batched", [True, False])
+def test_bed_storage_loss_marks_one_folder_unread_and_only_pauses_its_reread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, batched: bool
+) -> None:
+    host = ContainerHost(RecordingDocker().as_client(), "test", storage_root=str(storage.DATA), restricted=True)
+    items = [
+        DataSet(product="shop", lane="testing", data_set=name, volumes=(name,), networks=(), databases=())
+        for name in ("clone", "source")
+    ]
+    options: dict[str, dict[str, str] | None] = {}
+    for item in items:
+        device = storage.DATA / item.data_set / "plain" / "database"
+        options[item.data_set] = {"type": "none", "o": "bind", "device": str(device)}
+    owner = "shop/testing"
+    seen = overlay_copy.FolderRead(owner, None, "") if batched else None
+    monkeypatch.setattr(storage.Storage, "owner", Mock(return_value=owner))
+    monkeypatch.setattr(holds, "HOLDS", tmp_path)
+    monkeypatch.setattr(odoo_probe, "pause", holds.consume)
+    target = "testing.shop.test"
+    for point in ("lose-inventory", "reread-inventory"):
+        (tmp_path / point).write_text(f"{target}/{items[0].data_set}")
+    observe = odoo_probe.lose_inventory(ContainerHost.read_folder_data)
+
+    with odoo_probe.working.set(target):
+        unread, sibling = [observe(host, item, options, seen) for item in items]
+        assert not unread.storage_ready and unread.storage_error
+        assert sibling.storage_ready and sibling.storage_error is None
+        assert (tmp_path / "reread-inventory").exists()
+        restored = observe(host, items[0], options, seen)
+
+    assert (tmp_path / "reread-inventory.reached").exists()
+    assert restored.storage_ready and restored.storage_error is None
+
+
+@pytest.mark.parametrize("failure_before_read", [True, False])
+def test_an_inventory_group_failure_keeps_completed_groups_without_further_reads(
+    monkeypatch: pytest.MonkeyPatch, failure_before_read: bool
+) -> None:
+    items = [
+        DataSet(product="shop", lane="testing", data_set=name, volumes=(), networks=(), databases=())
+        for name in ("first", "second", "third")
+    ]
+    error = ContainerHostError("No more storage observations")
+    observed = json.dumps([{"owner": "shop/testing", "state": None, "receipt": ""}])
+    read = Mock(side_effect=[observed, error])
+    check_time = Mock(side_effect=[None, error if failure_before_read else None])
+    monkeypatch.setattr(storage, "INVENTORY_FOLDERS_PER_READ", 1)
+    reader = storage.Storage.for_location(str(storage.DATA), read)
+
+    first, second, third = reader.inventory_folders(items, check_time)
+
+    assert (first.owner, first.error) == ("shop/testing", None)
+    assert second.error == third.error == str(error)
+    assert read.call_count == (1 if failure_before_read else 2)
 
 
 def test_a_server_that_does_not_accept_connections_is_not_asked_for_its_logins() -> None:
@@ -746,6 +961,9 @@ def test_production_bot_uses_only_its_own_inputs_and_cannot_restart_with_stale_s
     folder.mkdir(parents=True)
     for key in container_host.BOT_INPUTS:
         (folder / key).write_text(f"production-fixture-{key}")
+    overrides = {"DISCORD_BLUE_AGENT_CHANNEL_ID": "17000000000000", "DISCORD_BLUE_OPERATOR_ROLE_NAME": "Fixture Operators"}
+    for key, value in overrides.items():
+        (folder / key).write_text(value)
     testing_values = host.bot_inputs(testing)
     private = host.bot_inputs(production)
     assert not set(private.values()).intersection(testing_values.values())
@@ -764,16 +982,31 @@ def test_production_bot_uses_only_its_own_inputs_and_cannot_restart_with_stale_s
     volumes.get.return_value.attrs = {"Labels": kwargs["labels"], "Driver": kwargs["driver"]}
     monkeypatch.setattr(host, "bot_egress", Mock(return_value="prod-egress"))
     options = host.bot_options(production, host.instance_options(production, "older-bot", None, None))
+    assert {key: options.environment[key] for key in overrides} == overrides
+    assert set(overrides.values()) <= host.secrets_seen()
     earlier = stopped_bot(options)
     monkeypatch.setattr(host.client.containers, "get", Mock(return_value=earlier))
-    changed = "revised-production-fixture"
-    (folder / "AGENT_SESSION_TOKEN").write_text(changed)
-    with pytest.raises(ContainerHostRefused, match="stale bot settings") as error:
+    for key in ("AGENT_SESSION_TOKEN", "DISCORD_BLUE_OPERATOR_ROLE_NAME"):
+        changed = f"revised-{key}"
+        path = folder / key
+        saved = path.read_text()
+        path.write_text(changed)
+        with pytest.raises(ContainerHostRefused, match="stale bot settings") as error:
+            host.start_part(earlier.name)
+        assert changed not in str(error.value)
+        assert host.bot_options(production, options).environment[key] == changed
+        path.write_text(saved)
+    (folder / "DISCORD_BLUE_OPERATOR_ROLE_NAME").unlink()
+    with pytest.raises(ContainerHostRefused, match="stale bot settings"):
         host.start_part(earlier.name)
-    assert changed not in str(error.value)
     assert not earlier.calls
     assert host.bot_inputs(testing) == testing_values
-    assert host.bot_options(production, options).environment["AGENT_SESSION_TOKEN"] == changed
+
+    defaults = stopped_bot(host.bot_options(production, host.instance_options(production, "with-defaults", None, None)))
+    defaults.environment.append("DISCORD_BLUE_OPERATOR_ROLE_NAME=Image Default")
+    monkeypatch.setattr(host.client.containers, "get", Mock(return_value=defaults))
+    host.start_part(defaults.name)
+    assert defaults.status == "running"
 
 
 def test_one_state_volume_cannot_switch_bot_or_server_on_restart(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

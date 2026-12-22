@@ -55,7 +55,13 @@ DESCRIPTION = {
 }
 LEAKY_PRODUCT = "test-bed-leaky"
 LEAKY_DESCRIPTION = DESCRIPTION | {
-    "background_service": {"command": ["sh", "-c", "echo connecting with password $PGPASSWORD; exit 1"]}
+    "background_service": {
+        "command": [
+            "sh",
+            "-c",
+            "[ $PRETEND_VERSION = a ] || exec python /app.py background-service; echo connecting with password $PGPASSWORD; exit 1",
+        ]
+    }
 }
 LISTENER = "test-bed-call-listener"
 LISTENER_PORT = 8099
@@ -725,27 +731,25 @@ def retire_leaky_lane_with_its_data() -> None:
     retire(LEAKY_PRODUCT, LANE)
 
 
-def test_a_background_service_that_prints_its_password_and_fails_under_a_switched_release_is_shown_without_the_password() -> None:
+def test_a_crashing_background_service_fails_without_leaking_its_password_and_the_next_build_deploys() -> None:
     retire_leaky_lane_with_its_data()
-    status, asked = ask(f"/lanes/{LEAKY_PRODUCT}/{LANE}/move", {"build": BUILD_A})
-    assert status == 202, asked
-
-    def says_why_it_is_not_finished() -> bool:
-        return ask(f"/requests/{asked['id']}")[1]["error"] is not None
-
+    path = f"/lanes/{LEAKY_PRODUCT}/{LANE}/move"
     try:
-        wait_for(says_why_it_is_not_finished, seconds=120)
-        kept = ask(f"/requests/{asked['id']}")[1]
+        status, asked = ask(path, {"build": BUILD_A})
+        assert status == 202, asked
+        kept = request_ended(asked["id"])
+        assert (kept["stands"], kept["release_verdict"]) == ("failed", "committed"), kept
         [data_set] = [found for found in read_running()["data_sets"] if found["product"] == LEAKY_PRODUCT]
         [instance] = [found for found in read_running()["instances"] if found["product"] == LEAKY_PRODUCT]
         password = environment_of(instance["container"])["PGPASSWORD"]
-        assert (data_set["data_set"], kept["stands"]) == (instance["data_set"], "working"), kept
+        assert data_set["data_set"] == instance["data_set"]
         assert f"connecting with password {SECRET_REMOVED}" in kept["error"]
         assert password not in json.dumps(kept) + shown_by_launchplane()
+        status, repair = ask(path, {"build": BUILD_B})
+        assert status == 202 and repair["id"] != asked["id"], repair
+        finished = request_ended(repair["id"])
+        assert (finished["stands"], finished["release_verdict"]) == ("done", "committed"), finished
+        assert finished["answer"]["data_set"] == instance["data_set"]
+        assert request(LANE, "GET", "/", product=LEAKY_PRODUCT)[1].split()[-1] == "b"
     finally:
-        # With a background service that stays up, the release finishes by itself, and its lane can then be retired.
-        describe_bed_product(LEAKY_PRODUCT, DESCRIPTION)
-        finished = request_ended(asked["id"])
         retire_leaky_lane_with_its_data()
-        describe_bed_product(LEAKY_PRODUCT, LEAKY_DESCRIPTION)
-    assert finished["stands"] == "done", finished

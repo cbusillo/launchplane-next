@@ -1,7 +1,10 @@
 import json
+import runpy
 import secrets
+import sys
 import threading
 from collections.abc import Callable, Iterator
+from contextlib import nullcontext
 from dataclasses import replace
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -17,6 +20,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
 from githubkit import GitHub
 
+from launchplane import git_host
 from launchplane.git_host import (
     PREVIEW_COMMENT,
     Change,
@@ -28,10 +32,9 @@ from launchplane.git_host import (
     MergeReadiness,
     NotABuild,
     ProductionBuild,
-    QualifiedBuild,
     main_build,
     publish_preview_comment,
-    qualified_main_build,
+    published_build,
     reader,
     verified_manifest,
     verify_run,
@@ -39,8 +42,21 @@ from launchplane.git_host import (
 from launchplane.product import Product
 from launchplane.steps import Stop
 from launchplane.workflow import Publisher
+from tests import odoo_probe
 from tests.odoo_product import TK
-from tests.recorded_git_host import IMAGE, LATER_RUN, REPOSITORY, RUN, WORKFLOW, answers, build_of, serve, zipped
+from tests.recorded_git_host import (
+    IMAGE,
+    LATER_RUN,
+    REPOSITORY,
+    RUN,
+    WORKFLOW,
+    answers,
+    build_of,
+    made_on_the_bed,
+    publishing_job,
+    serve,
+    zipped,
+)
 
 type Runs = dict[int, dict[str, Any]]
 FORK = "someone/odoo-tenant-tk"
@@ -59,6 +75,29 @@ def builds_from() -> Iterator[Callable[[Runs], GitHub[Any]]]:
     yield builds
     for server in servers:
         server.shutdown()
+
+
+@pytest.mark.parametrize("with_app", [False, True], ids=["anonymous", "app"])
+def test_bed_run_verification_uses_the_recorded_publisher_on_both_reader_paths(
+    with_app: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, builds_from: Callable[[Runs], GitHub[Any]]
+) -> None:
+    reader_dir = tmp_path / "reader"
+    reader_dir.mkdir()
+    if with_app:
+        (reader_dir / "installation-id").write_text("42")
+    publisher = tmp_path / "publisher"
+    publisher.mkdir()
+    run = 1
+    image = "ghcr.io/example/local-bed"
+    build = f"{image}@sha256:{'a' * 64}"
+    with builds_from({run: made_on_the_bed(run, build)}) as client:
+        (publisher / "url").write_text(str(client.config.base_url))
+        monkeypatch.setattr(odoo_probe, "HOLDS", tmp_path)
+        monkeypatch.setenv("LAUNCHPLANE_READER_DIRECTORY", str(reader_dir))
+        monkeypatch.setenv("LAUNCHPLANE_GIT_HOST", "http://127.0.0.1:1")
+        monkeypatch.setattr(git_host, "reader", odoo_probe.use_recorded_publisher(git_host.reader))
+        monkeypatch.setattr(git_host, "public_reader", odoo_probe.use_recorded_publisher(git_host.public_reader))
+        assert published_build(Publisher(REPOSITORY, WORKFLOW, image), run) == build
 
 
 def test_a_publishing_run_is_the_image_its_manifest_names_by_digest(builds_from: Callable[[Runs], GitHub[Any]]) -> None:
@@ -125,12 +164,6 @@ TIP = str(answers()[RUN]["run"]["head_sha"])
 ATTEMPT = 2
 RUN_PATH = f"/repos/{REPOSITORY}/actions/workflows/{WORKFLOW.rsplit('/', 1)[-1]}/runs"
 JOB_PATH = f"/repos/{REPOSITORY}/actions/runs/{RUN}/attempts/{ATTEMPT}/jobs"
-PRODUCTION_STEP = {
-    "number": 4,
-    "name": "Production image " + build_of(RUN).split("@")[1],
-    "status": "completed",
-    "conclusion": "success",
-}
 
 
 def test_merge_lookup_finds_the_matching_base_past_a_newer_run_on_the_same_head(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -169,135 +202,93 @@ class PublicActions(NamedTuple):
     job: dict[str, Any]
     queries: list[str]
     client: GitHub[Any]
-    refs: dict[str, list[str]]
-    ancestors: set[tuple[str, str]]
 
 
 @pytest.fixture
 def public_actions() -> Iterator[PublicActions]:
     run = answers()[RUN]["run"] | {"run_attempt": ATTEMPT}
-    job: dict[str, Any] = (
-        {
-            "id": 14,
-            "node_id": "job",
-            "run_id": RUN,
-            "run_attempt": ATTEMPT,
-            "head_branch": "main",
-            "head_sha": TIP,
-            "name": "publish-production",
-            "status": "completed",
-            "conclusion": "success",
-            "steps": [dict(PRODUCTION_STEP)],
-        }
-        | dict.fromkeys(("html_url", "runner_id", "runner_name", "runner_group_id", "runner_group_name", "workflow_name"))
-        | dict.fromkeys(("created_at", "started_at", "completed_at"), "2026-11-01T10:00:00Z")
-        | dict.fromkeys(("run_url", "url", "check_run_url"), "https://api.github.com/")
-        | {"labels": []}
-    )
+    job = publishing_job(run, build_of(RUN).split("@")[1])
     queries: list[str] = []
-    refs: dict[str, list[str]] = {}
-    ancestors: set[tuple[str, str]] = set()
 
     def respond(request: httpx2.Request) -> httpx2.Response:
         assert request.method == "GET" and "Authorization" not in request.headers
         path = request.url.path
         queries.append(path)
+        if path == f"/repos/{REPOSITORY}/actions/runs/{RUN}":
+            return httpx2.Response(200, json=run)
         if path == RUN_PATH:
             assert request.url.params["head_sha"] == TIP
             return httpx2.Response(200, json={"total_count": 1, "workflow_runs": [run]})
         if path == JOB_PATH:
             return httpx2.Response(200, json={"total_count": 1, "jobs": [job]})
-        if path.startswith(f"/repos/{REPOSITORY}/git/ref/heads/"):
-            branch = path.rsplit("/", 1)[-1]
-            values = refs.get(branch, [])
-            if not values:
-                return httpx2.Response(404, json={"message": "Not Found"})
-            revision = values.pop(0)
-            return httpx2.Response(
-                200,
-                json={
-                    "ref": f"refs/heads/{branch}",
-                    "node_id": "ref",
-                    "url": str(request.url),
-                    "object": {"type": "commit", "sha": revision, "url": str(request.url)},
-                },
-            )
-        assert path.startswith(f"/repos/{REPOSITORY}/compare/")
-        ancestor, revision = path.rsplit("/", 1)[-1].split("...")
-        return comparison(request, ancestor, (ancestor, revision) in ancestors)
+        pytest.fail(f"Unexpected public Actions read: {path}")
 
     with GitHub(transport=httpx2.MockTransport(respond), http_cache=False) as client:
-        yield PublicActions(run, job, queries, client, refs, ancestors)
+        yield PublicActions(run, job, queries, client)
 
 
-def comparison(request: httpx2.Request, ancestor: str, ahead: bool) -> httpx2.Response:
-    url = str(request.url)
-    commit: dict[str, object] = {
-        "url": url,
-        "html_url": url,
-        "comments_url": url,
-        "sha": ancestor,
-        "node_id": "commit",
-        "author": None,
-        "committer": None,
-        "parents": [],
-        "commit": {
-            "url": url,
-            "author": None,
-            "committer": None,
-            "message": "",
-            "comment_count": 0,
-            "tree": {"sha": ancestor, "url": url},
-        },
-    }
-    result: dict[str, object] = {
-        "url": url,
-        "html_url": url,
-        "permalink_url": url,
-        "diff_url": url,
-        "patch_url": url,
-        "base_commit": commit,
-        "merge_base_commit": commit,
-        "status": "ahead" if ahead else "diverged",
-        "ahead_by": 1,
-        "behind_by": 0 if ahead else 1,
-        "total_commits": 1,
-        "commits": [],
-    }
-    return httpx2.Response(200, json=result)
+def test_the_retired_control_command_cannot_start_a_separate_production_lookup(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def lookup() -> None:
+        pytest.fail("The retired selector contacted the git host without the timer's bed pass.")
 
+    monkeypatch.setattr("launchplane.git_host.public_reader", lookup)
+    command = Path(__file__).resolve().parents[1] / "src/launchplane/control_release.py"
+    monkeypatch.setattr(sys, "argv", [str(command), "a" * 40])
+    runpy.run_path(str(command), run_name="__main__")
 
-@pytest.mark.parametrize("change", ["none", "marker moved", "main diverged", "outside main", "older than serving"])
-def test_qualification_stays_on_the_passed_commit_of_serving_main(change: str, public_actions: PublicActions) -> None:
-    serving, main, outside = (letter * 40 for letter in "abc")
-    source = public_actions
-    source.refs.update(
-        main=[main, outside if change == "main diverged" else main],
-        **{"bed-suite-passed": [TIP, outside if change == "marker moved" else TIP]},
-    )
-    if change != "outside main":
-        source.ancestors.add((TIP, main))
-    if change != "older than serving":
-        source.ancestors.add((serving, TIP))
-    qualified = qualified_main_build(source.client, PUBLISHER, serving)
-    if change == "none":
-        assert qualified == QualifiedBuild(TIP, ProductionBuild(RUN, ATTEMPT, build_of(RUN)))
-        assert source.queries.count(f"/repos/{REPOSITORY}/compare/{TIP}...{main}") == 1
-    else:
-        assert qualified is None
-        if change in {"outside main", "older than serving"}:
-            assert RUN_PATH not in source.queries
+    assert not capsys.readouterr().out
 
 
 def test_production_reads_the_published_digest_for_the_exact_attempt_without_a_key(public_actions: PublicActions) -> None:
-    _, _, queries, client, _, _ = public_actions
+    _, _, queries, client = public_actions
     assert main_build(client, PUBLISHER, TIP) == ProductionBuild(RUN, ATTEMPT, build_of(RUN))
     assert queries == [RUN_PATH, JOB_PATH]
 
 
+@pytest.fixture
+def no_app(public_actions: PublicActions, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> PublicActions:
+    monkeypatch.setenv("LAUNCHPLANE_READER_DIRECTORY", str(tmp_path))
+    monkeypatch.setattr("launchplane.git_host.public_reader", lambda: nullcontext(public_actions.client))
+    return public_actions
+
+
+@pytest.mark.usefixtures("no_app")
+def test_a_public_run_without_an_app_uses_its_own_successful_attempt() -> None:
+    assert published_build(PUBLISHER, RUN) == build_of(RUN)
+
+
+@pytest.mark.parametrize("setup", ["partial", "missing mount", "preview"])
+def test_only_an_empty_reader_mount_on_a_non_preview_move_allows_public_verification(
+    setup: str, no_app: PublicActions, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if setup == "partial":
+        (tmp_path / "installation-id").write_text("42")
+    elif setup == "missing mount":
+        monkeypatch.setenv("LAUNCHPLANE_READER_DIRECTORY", str(tmp_path / "missing"))
+    with pytest.raises(GitHostError):
+        published_build(PUBLISHER, RUN, preview=7 if setup == "preview" else None)
+    assert not no_app.queries
+
+
+@pytest.mark.parametrize("fault", ["different run", "different workflow", "no digest", "earlier attempt"])
+def test_a_public_run_cannot_supply_an_unverified_image(fault: str, no_app: PublicActions) -> None:
+    if fault == "different run":
+        no_app.run["id"] = LATER_RUN
+    elif fault == "different workflow":
+        no_app.run["path"] = "unrelated.yml"
+    elif fault == "no digest":
+        no_app.job["steps"] = []
+    elif fault == "earlier attempt":
+        no_app.job["run_attempt"] = ATTEMPT - 1
+    with pytest.raises(NotABuild):
+        published_build(PUBLISHER, RUN)
+
+
 @pytest.mark.parametrize("change", [{"event": "pull_request"}, {"head_branch": "preview"}, {"head_sha": "0" * 40}])
 def test_production_refuses_a_run_outside_the_current_main_push(change: dict[str, object], public_actions: PublicActions) -> None:
-    run, _, queries, client, _, _ = public_actions
+    run, _, queries, client = public_actions
     run.update(change)
     with pytest.raises(NotABuild, match="selected main commit"):
         main_build(client, PUBLISHER, TIP)
@@ -305,30 +296,33 @@ def test_production_refuses_a_run_outside_the_current_main_push(change: dict[str
 
 
 def test_no_image_lookup_for_an_unsuccessful_run(public_actions: PublicActions) -> None:
-    run, _, queries, client, _, _ = public_actions
+    run, _, queries, client = public_actions
     run["conclusion"] = "failure"
     assert main_build(client, PUBLISHER, TIP) is None
     assert queries == [RUN_PATH]
 
 
 def test_an_older_publish_without_a_public_digest_does_not_select_an_image(public_actions: PublicActions) -> None:
-    _, job, _, client, _, _ = public_actions
-    job["steps"] = [PRODUCTION_STEP | {"name": "Run actions/upload-artifact@v7"}]
+    _, job, _, client = public_actions
+    job["steps"][0]["name"] = "Run actions/upload-artifact@v7"
     assert main_build(client, PUBLISHER, TIP) is None
 
 
 @pytest.mark.parametrize("change", [{"run_attempt": 1}, {"head_sha": "0" * 40}, {"conclusion": "failure"}])
 def test_production_refuses_a_job_outside_the_successful_attempt(change: dict[str, object], public_actions: PublicActions) -> None:
-    _, job, _, client, _, _ = public_actions
+    _, job, _, client = public_actions
     job.update(change)
     with pytest.raises(NotABuild, match="successful production publishing job"):
         main_build(client, PUBLISHER, TIP)
 
 
-@pytest.mark.parametrize("steps", [[PRODUCTION_STEP, PRODUCTION_STEP], [PRODUCTION_STEP | {"name": "Production image latest"}]])
-def test_production_refuses_ambiguous_or_invalid_digests(steps: list[dict[str, object]], public_actions: PublicActions) -> None:
-    _, job, _, client, _, _ = public_actions
-    job["steps"] = steps
+@pytest.mark.parametrize("fault", ["duplicate", "tag"])
+def test_production_refuses_ambiguous_or_invalid_digests(fault: str, public_actions: PublicActions) -> None:
+    _, job, _, client = public_actions
+    if fault == "duplicate":
+        job["steps"].append(job["steps"][0])
+    else:
+        job["steps"][0]["name"] = "Production image latest"
     with pytest.raises(NotABuild, match="one production image digest"):
         main_build(client, PUBLISHER, TIP)
 
