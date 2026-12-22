@@ -244,6 +244,7 @@ uv() {
             print -u2 'GitHub has no completed bed reports for this commit.'
             return 1
         fi
+        print -r -- "$6" >> "$ZDOTDIR/github-reads"
         print -r -- "$6"
         return 0
     fi
@@ -272,9 +273,8 @@ uv() {
     monkeypatch.setenv("SERVING", serving)
     monkeypatch.setenv("CANDIDATE", candidate)
 
-    result = subprocess.run(  # noqa: S603
-        [zsh, str(script), candidate, "https://control.example"], capture_output=True, text=True, check=False, timeout=15
-    )
+    command = [zsh, str(script), candidate, "https://control.example"]
+    result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=15)  # noqa: S603
     published = tmp_path / "published"
     if failure == "resume":
         assert result.returncode == 0 and not published.exists()
@@ -302,6 +302,11 @@ uv() {
         assert result.returncode != 0 and not published.exists()
     if failure == "busy":
         assert "already booked" in result.stdout
+    if failure == "bed":
+        second = subprocess.run(command, capture_output=True, text=True, check=False, timeout=15)  # noqa: S603
+        assert second.returncode != 0 and not published.exists()
+        assert f"FAILED {candidate}" in result.stdout and f"FAILED {candidate}" in second.stdout
+        assert (tmp_path / "github-reads").read_text().splitlines() == [candidate, candidate]
 
 
 def test_nightly_splitter_collects_the_same_cases_as_the_probed_shard(monkeypatch: pytest.MonkeyPatch) -> None:

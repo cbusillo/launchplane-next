@@ -129,7 +129,17 @@ def qualifying(actions: Actions, downloaded: Callable[[int], bytes] | None = Non
 
 
 def test_only_assigned_cases_count_and_the_same_good_run_can_be_read_twice(actions: Actions) -> None:
-    assert qualifying(actions) == qualifying(actions) == {HOSTED: None, DNS: None}
+    reads: list[int] = []
+
+    def download(artifact: int) -> bytes:
+        reads.append(artifact)
+        return actions.reports[artifact]
+
+    assert qualifying(actions, download) == {HOSTED: None, DNS: None}
+    first = reads.copy()
+    reads.clear()
+    assert qualifying(actions, download) == {HOSTED: None, DNS: None}
+    assert reads == first and len(reads) == len(actions.reports)
 
 
 @pytest.mark.parametrize(
