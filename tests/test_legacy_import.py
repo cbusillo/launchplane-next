@@ -91,7 +91,7 @@ def test_public_image_probe_detects_an_odoo_placeholder(missing: bool) -> None:
                 body = b"fixture picture"
             else:
                 self.send_header("Content-Type", "text/html")
-                body = b'<a href="/items/1">Detail</a><img src="/web/image/42">'
+                body = b'<a href="/items/1">Detail</a>' if self.path == "/items" else b'<img src="/web/image/42">'
             self.end_headers()
             self.wfile.write(body)
 

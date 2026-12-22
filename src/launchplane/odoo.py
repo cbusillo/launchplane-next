@@ -717,7 +717,6 @@ port, host, detail = sys.argv[1:]
 origin = f"http://127.0.0.1:{port}"
 session = requests.Session()
 session.trust_env = False
-
 def local(path, page):
     parsed = urlsplit(urljoin("https://" + host + page, path))
     if not path.startswith("#") and parsed.scheme in ("http", "https") and parsed.netloc == host:
@@ -752,10 +751,11 @@ def check(page, document):
 
 home = html.fromstring(get("/").content)
 if detail.endswith("/"):
-    detail = next((path for href in home.xpath("//a/@href") if (path := local(href, "/"))
+    index = html.fromstring(get(detail.rstrip("/")).content)
+    detail = next((path for href in index.xpath("//a/@href") if (path := local(href, detail[:-1]))
                    and path.startswith(detail) and len(urlsplit(path).path) > len(detail)), "")
 if not detail:
-    raise SystemExit("The testing home page has no matching detail link.")
+    raise SystemExit("The testing index page has no matching detail link.")
 check("/", home)
 check(detail, html.fromstring(get(detail).content))
 """
