@@ -3,12 +3,11 @@ set -euo pipefail
 [[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]]
 umask 077
 out=$1
+group=$2
 mkdir -p "$out"
 scratch_dir=$(mktemp -d)
 control=lp-tb300
 scratch=lp-tb300-host
-odoo=tests/test_bed_odoo.py
-executor=tests/test_bed_odoo_executor.py
 started=$SECONDS
 cleanup() {
     for guest in "$control" "$scratch"; do
@@ -21,9 +20,7 @@ cleanup() {
 trap cleanup EXIT
 
 uv run python -m tests.nightly_results --collect "$out/collection.json" "$(git rev-parse HEAD)" > "$out/collect.log"
-jq -r --arg odoo "$odoo" --arg executor "$executor" \
-    'keys[] | select(startswith($odoo + "::") or startswith($executor + "::"))' \
-    "$out/collection.json" > "$out/selected.txt"
+uv run python -m tests.hosted_bed_plan "$out/collection.json" "$group" "$out/reports.args"
 
 if ! snap list lxd >/dev/null 2>&1; then sudo snap install lxd --channel=5.21/stable; fi
 sudo lxd waitready --timeout=120
@@ -105,33 +102,14 @@ export LAUNCHPLANE_SCRATCH_SHELL="$scratch_dir/lp-scratch-tb300"
 export LAUNCHPLANE_BED_CONTROL_IP="$control_ip" LAUNCHPLANE_BED_SCRATCH_IP="$scratch_ip"
 export LAUNCHPLANE_BED_ALLOCATION="$allocation"
 
-modules=("$executor")
-blocked=0
-builds=$(uv run python -c 'from tests.recorded_git_host import RUN, LATER_RUN, build_of; print(build_of(RUN), build_of(LATER_RUN), sep="\n")')
-mapfile -t images <<< "$builds"
-if { sudo lxc exec "$scratch" -- bash -ec 'for image; do docker pull "$image"; done' trial "${images[@]}"; } > "$out/tk-pull.log" 2>&1; then
-    modules=("$odoo" "$executor")
-else
-    if ! grep -Eiq 'unauthorized|authentication required|access denied|denied:|forbidden' "$out/tk-pull.log"; then
-        cat "$out/tk-pull.log" >&2
-        exit 1
-    fi
-    grep -F "$odoo::" "$out/selected.txt" > "$out/blocked-tk.txt"
-    blocked=1
-fi
 printf 'Machine and fixture discovery seconds: %d\n' "$((SECONDS - started))" > "$out/timing.txt"
 test_started=$SECONDS
 status=0
 ./scripts/setup-bed-tests --public-fixtures -- uv run pytest -q -ra --durations=0 \
-    --report-log "$out/reports.jsonl" "${modules[@]}" 2>&1 | tee "$out/pytest.log" || status=$?
+    --report-log "$out/reports.jsonl" "@$out/reports.args" 2>&1 | tee "$out/pytest.log" || status=$?
 printf 'Test setup and pytest seconds: %d\n' "$((SECONDS - test_started))" >> "$out/timing.txt"
-if ((blocked)); then
-    grep -F "$executor::" "$out/selected.txt" > "$out/reports.args"
-else
-    cp "$out/selected.txt" "$out/reports.args"
-fi
 if ((status == 0)); then
     uv run python -c 'from pathlib import Path; from tests.nightly_results import shard_results; import sys; shard_results(Path(sys.argv[1]))' \
         "$out/reports.args" || status=$?
 fi
-((status == 0 && blocked == 0))
+((status == 0))
