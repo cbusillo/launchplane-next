@@ -263,6 +263,12 @@ def check_retirement(product: ProductRecord, current: MoveRequest | None = None)
 
 
 def replace_waiting(active: MoveRequest, work: Work, *, agent: bool, actor: int | None = None) -> MoveRequest:
+    if (
+        agent
+        and work == Work.REFRESH
+        and active.filtered(lambda row: row.work == Work.REFRESH and row.stands == Stands.WORKING and row["asked_by_id"].id != actor)
+    ):
+        raise Refused("Another operator has a testing refresh in progress. Nothing was changed.")
     waiting = active.filtered(lambda row: row.stands == "waiting" and (row.work == Work.REFRESH) == (work == Work.REFRESH))
     if agent and waiting.filtered(protects_release):
         raise Refused("Release work is waiting. The release requester acts next. Nothing was changed.")
@@ -284,7 +290,8 @@ def next_on_lane(lane: MoveRequest) -> MoveRequest:
         return working
     move = next((row for row in lane if row.work != Work.REFRESH), lane[0])
     if move.agent_move:
-        return next((row for row in lane if row.work == Work.REFRESH), move)
+        releasing = protects_release(move)
+        return next((row for row in lane if row.work == Work.REFRESH and (not releasing or not row.agent_move)), move)
     return move
 
 
@@ -1292,7 +1299,9 @@ class RequestStore:
                 "next_actor": str(pending.next_actor or "Lane worker"),
             }
         self.gate.refuse(*said(asked))
-        request = self.keep(asked, SUPERUSER_ID, key_digest(uuid4().hex), asked.build, None, registration, transaction=env)
+        request = self.keep(
+            asked, SUPERUSER_ID, key_digest(uuid4().hex), asked.build, None, registration, transaction=env, invitation=True
+        )
         return {
             "refresh": request.id,
             "waiting": f"Testing needs a verified backup restore before its invitation. Refresh request {request.id}.",
@@ -1312,6 +1321,7 @@ class RequestStore:
         release_client: int | None = None,
         agent: bool = False,
         event: EventAdmission | None = None,
+        invitation: bool = False,
     ) -> Request:
         observation = self.observe_event(asked, verified_product_id, event) if event is not None else None
         with nullcontext(transaction) if transaction is not None else self.transaction() as env:
@@ -1349,6 +1359,8 @@ class RequestStore:
             matching = active.filtered(
                 lambda r: (
                     r["product_id"] == product
+                    and (not invitation or not r.agent_move)
+                    and (not copy_work or r["asked_by_id"].id == by)
                     and (picked is None or (r.testing_settings_move and (r["applied_settings"] or {}) == picked))
                     and r.stands in ("working", "waiting")
                     and not r.cancel_asked_at

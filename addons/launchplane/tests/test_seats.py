@@ -268,7 +268,7 @@ class TestSeats(HttpCase):
         )
 
     def test_cancel_and_give_up_recheck_the_requester_and_product_in_the_forwarded_door(self) -> None:
-        self.other.write({"launchplane_seat_product_ids": [fields.Command.link(self.first.id)]})
+        self.other.write({"launchplane_seat_product_ids": [fields.Command.link(self.first.ids[0])]})
         other = self._copy_request(self.first, self.other, Work.REFRESH, "testing")
         hidden = self._copy_request(self.second, self.other, Work.RETIRE, "preview-7")
         production = self._copy_request(self.first, self.seat, Work.MOVE, "production")
@@ -286,6 +286,7 @@ class TestSeats(HttpCase):
                 self.assertEqual(self._copy_request_action(other.ids[0], action).status_code, HTTPStatus.FORBIDDEN)
                 self.assertEqual(self._copy_request_action(production.ids[0], action).status_code, HTTPStatus.FORBIDDEN)
         other.record_end(Stands.CANCELLED)
+        other.flush_recordset(["stands"])
 
         host, lanes = Mock(), Mock()
         lanes.fence.return_value.verdict = Verdict.NONE
@@ -301,8 +302,10 @@ class TestSeats(HttpCase):
                 response = self._copy_request_action(cancelling.ids[0], "cancel")
                 self.assertEqual(response.status_code, HTTPStatus.OK, response.text)
                 self.assertEqual(response.json()["stands"], Stands.CANCELLED)
+                cancelling.flush_recordset(["stands"])
                 ending = self._copy_request(self.first, self.seat, work, lane)
                 ending.stands = Stands.WORKING
+                ending.flush_recordset(["stands"])
                 records(self.env, AttemptRecord).create({"request_id": ending.id, "ended": "Stopped before changing the lane."})
                 response = self._copy_request_action(ending.ids[0], "give-up")
                 self.assertEqual(response.status_code, HTTPStatus.OK, response.text)
@@ -319,6 +322,11 @@ class TestSeats(HttpCase):
             refused = self._copy_post("testing/refresh", {"legacy_import": "a" * 64})
             self.assertEqual(refused.status_code, HTTPStatus.CONFLICT, refused.text)
             self.assertEqual(other.stands, Stands.WAITING)
+            other.stands = Stands.WORKING
+            other.flush_recordset(["stands"])
+            refused = self._copy_post("testing/refresh", {"legacy_import": "a" * 64})
+            self.assertEqual(refused.status_code, HTTPStatus.CONFLICT, refused.text)
+            self.assertEqual(other.stands, Stands.WORKING)
             preview_retire = self._copy_request(self.first, self.other, Work.RETIRE, "preview-7")
             preview_move = self._copy_post("preview-7/move", {"build": "fixture:latest"})
             self.assertEqual(preview_move.status_code, HTTPStatus.CONFLICT, preview_move.text)

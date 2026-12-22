@@ -2392,12 +2392,12 @@ class TestReleaseReviews(HttpCase):
         model = records(self.env, MoveRequest)
         review = records(self.env, ReleaseReview).browse(self.number)
         route = f"/lanes/{self.product.name}/testing/refresh"
-        with self._routine_publisher() as (_, headers):
+        with self._routine_publisher() as (seat, headers):
             open_review = self.url_open(route, headers=headers, json={}, method="POST")  # pyright: ignore[reportUnknownMemberType]
             self.assertEqual(open_review.status_code, 409, open_review.text)
             self.assertIn("Client", open_review.json()["error"])
             review.decision = "reject"
-            admitted = self.url_open(route, headers=headers, json={"legacy_import": "a" * 64})  # pyright: ignore[reportUnknownMemberType]
+            admitted = self.url_open(route, headers=headers, json={}, method="POST")  # pyright: ignore[reportUnknownMemberType]
             self.assertEqual(admitted.status_code, 202, admitted.text)
             refresh = model.browse(admitted.json()["id"])
             release = model.create(
@@ -2415,9 +2415,9 @@ class TestReleaseReviews(HttpCase):
             self.assertEqual(refresh.stands, Stands.WAITING)
             self.assertIn("Release work", refresh.error or "")
 
-            # The release has its own request and proof, never the Seat's legacy import.
+            # An identical build-less request must still be owned by the release path.
             required = self.store.invitation_refresh(
-                self.env, Asked(product=str(self.product.name), lane="testing", work=Work.REFRESH, build=BUILD), self.product.ids[0]
+                self.env, Asked(product=str(self.product.name), lane="testing", work=Work.REFRESH), self.product.ids[0]
             )
             request_id = required["refresh"]
             if type(request_id) is not int:
@@ -2425,14 +2425,41 @@ class TestReleaseReviews(HttpCase):
             release_refresh = model.browse(request_id)
             self.assertNotEqual(release_refresh, refresh)
             self.assertFalse(release_refresh.legacy_import)
-            self.assertEqual(release_refresh.build, BUILD)
+            self.assertFalse(release_refresh.build)
             self.assertTrue(release_refresh["asked_by_id"].id == SUPERUSER_ID)
-            for action in ("cancel", "give-up"):
-                refusal = self.url_open(f"/requests/{request_id}/{action}", headers=headers, json={}, method="POST")  # pyright: ignore[reportUnknownMemberType]
-                self.assertEqual(refusal.status_code, 403, refusal.text)
+            refusal = self.url_open(f"/requests/{request_id}/cancel", headers=headers, json={}, method="POST")  # pyright: ignore[reportUnknownMemberType]
+            self.assertEqual(refusal.status_code, 403, refusal.text)
+            self.assertEqual(moves.give_up_operation(self.env(user=seat.ids[0], su=False), request_id).status_code, 403)
             blocked = self.url_open(route, headers=headers, json={}, method="POST")  # pyright: ignore[reportUnknownMemberType]
             self.assertEqual(blocked.status_code, 409, blocked.text)
             self.assertEqual(release.stands, Stands.WAITING)
+
+    def test_waiting_release_move_runs_ahead_of_a_seat_refresh(self) -> None:
+        records(self.env, ReleaseReview).browse(self.number).decision = "reject"
+        route = f"/lanes/{self.product.name}/testing/refresh"
+        with self._routine_publisher() as (_, headers):
+            refresh = self.url_open(route, headers=headers, json={}, method="POST")  # pyright: ignore[reportUnknownMemberType]
+            self.assertEqual(refresh.status_code, 202, refresh.text)
+            release = self._run_move(headers, release_changes="Fixture release")
+            self.assertEqual(release.status_code, 202, release.text)
+            head = next(row for row in self.store.next_up() if row.lane == "testing")
+            self.assertEqual(head.id, release.json()["id"])
+            self.assertIsNotNone(self.store.take_up(head.id))
+
+    def test_release_invitation_does_not_reuse_a_working_seat_refresh(self) -> None:
+        records(self.env, ReleaseReview).browse(self.number).decision = "reject"
+        route = f"/lanes/{self.product.name}/testing/refresh"
+        with self._routine_publisher() as (_, headers):
+            response = self.url_open(route, headers=headers, json={}, method="POST")  # pyright: ignore[reportUnknownMemberType]
+            self.assertEqual(response.status_code, 202, response.text)
+        seat_id = response.json()["id"]
+        self.assertIsNotNone(self.store.take_up(seat_id))
+        required = self.store.invitation_refresh(
+            self.env, Asked(product=str(self.product.name), lane="testing", work=Work.REFRESH), self.product.ids[0]
+        )
+        self.assertNotEqual(required["refresh"], seat_id)
+        seat_request = records(self.env, MoveRequest).browse(seat_id)
+        self.assertEqual(seat_request.stands, Stands.WORKING)
 
     def test_an_expired_review_allows_a_new_testing_request_even_when_releases_are_paused(self) -> None:
         self.product.releases_held = True
