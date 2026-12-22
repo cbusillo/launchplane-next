@@ -750,7 +750,12 @@ class BedLanes(Lanes):
         self, accepted: AcceptedRelease, serving: RunningInstance | None, generation: str, check_host_backup: Callable[[], None]
     ) -> ReleaseInvitation:
         invitation = accepted.invitation
-        if not accepted.rollback and (odoo := accepted.description.odoo) and odoo.website_path and not accepted.public_address:
+        if (
+            not (accepted.rollback or accepted.settings_change)
+            and (odoo := accepted.description.odoo)
+            and odoo.website_path
+            and not accepted.public_address
+        ):
             raise Stopped(PUBLIC_ADDRESS_REQUIRED)
         if not accepted.first_production and (
             serving is None

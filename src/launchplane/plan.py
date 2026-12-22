@@ -705,7 +705,13 @@ def switch_or_check(move: Move, candidate: RunningInstance) -> Action | Stop:
         if proofs - completed:
             return Stop("The candidate has unchecked services. Refresh testing to verify the test accounts before switching.")
     check = move.product.check(candidate.container, events=move.target.run.events or candidate.events)
-    if move.check_website and odoo and odoo.website_path and move.target.lane in {"testing", "production"}:
+    if (
+        move.check_website
+        and not move.settings_only
+        and odoo
+        and odoo.website_path
+        and move.target.lane in {"testing", "production"}
+    ):
         production = move.target.lane == "production"
         address = move.public_address if production else f"https://{move.lane.web_address}"
         url = urlsplit(address)._replace(path=odoo.website_path).geturl() if address else None

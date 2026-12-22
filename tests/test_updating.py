@@ -821,11 +821,11 @@ def test_same_build_settings_require_the_private_check_and_restore_the_old_bundl
     destination_ok: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     assert TK_UPDATING.odoo is not None
-    odoo = TK_UPDATING.odoo.model_copy(update={"production_secrets": ("account",)})
+    odoo = TK_UPDATING.odoo.model_copy(update={"production_secrets": ("account",), "website_path": "/shop"})
     original = TK_UPDATING.model_copy(update={"odoo": odoo, "odoo_bundle": "old"})
     selected = original.model_copy(update={"odoo_bundle": "next"})
     target = BUILD_A.model_copy(update={"lane": "production"})
-    lanes, proxy, old = serving(target, product=original)
+    lanes, proxy, old = serving(target, product=original, public_address="https://example.test")
     mount_release_overlays(monkeypatch, proxy)
     active = proxy.host.instances[old]
     proxy.host.instances[old] = active = active.model_copy(update={"settings_revision": original.settings_revision})
