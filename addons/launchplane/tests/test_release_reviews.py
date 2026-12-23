@@ -116,7 +116,7 @@ from ..controllers import current
 from ..hosts import Host
 from ..moves import cancellation_permission
 from ..operations import Call, Operation, Reply, perform_for_actor
-from ..recovery import HotfixTarget, hotfix_target
+from ..recovery import HotfixTarget, hotfix_target, progress
 from ..release_reviews import ReleaseReading, ReviewNotReady
 from ..reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
 from ..requests import AttemptRecord, EventRecord, MoveRequest, client_time, records
@@ -5242,6 +5242,55 @@ class TestReleaseReviews(HttpCase):
         self.assertIn(undo.id, [row.id for row in self.store.next_up()])
         self.assertIsNone(self.store.take_up(undo.ids[0]))
         self.assertEqual(undo.stands, Stands.WAITING)
+
+    def test_recovery_failures_show_only_the_reason_the_worker_established(self) -> None:
+        fixture = self._rollback_fixture()
+        active = fixture.original
+        model = records(self.env, MoveRequest)
+        rollback = model.create(
+            {
+                "product": self.product.name,
+                "product_id": self.product.id,
+                "lane": "production",
+                "work": Work.MOVE,
+                "stands": Stands.FAILED,
+                "build": fixture.target.build,
+                "rollback_of_id": active.id,
+                "rollback_to_id": fixture.target.id,
+                "accepted_description": active["accepted_description"],
+            }
+        )
+        review = active["release_review_id"]
+        review.temporary_hotfix = True
+        private_error = "Could not reach private-postgres.example for Customer Blue. Password: fixture-only."
+        now = datetime.now(UTC)
+        for failed in (rollback, active):
+            for maintenance in (False, True):
+                with self.subTest(rollback=failed == rollback, maintenance=maintenance):
+                    failed.write({"stands": Stands.FAILED, "error": private_error, "answer": False})
+                    line = progress(failed, active, now, maintenance)
+                    self.assertTrue(line.endswith("Launchplane couldn't tell why."))
+                    self.assertNotIn("private-postgres", line)
+                    self.assertNotIn("Customer Blue", line)
+                    failed.write({"answer": {"outcome": Outcome.PUBLIC_CHECK_FAILED, "error": private_error}})
+                    line = progress(failed, active, now, maintenance)
+                    self.assertTrue(line.endswith("The requested version didn't pass the public check."))
+                    self.assertNotIn("fixture-only", line)
+
+        for failed in (rollback, active):
+            failed.write({"error": FAILED_TO_REOPEN, "needs_operator": True, "answer": False})
+            self.assertTrue(progress(failed, active, None, True).endswith(FAILED_TO_REOPEN))
+
+        attempted = Asked(
+            product=fixture.active.product, lane="production", work=Work.MOVE, build=str(fixture.target.build)
+        ).attempted()
+        rollback.error = (
+            f"{attempted} stopped: The earlier build is missing installed addons: private_addon. "
+            "Production was left as it was. Test and release a hotfix that keeps those addons' code."
+        )
+        line = progress(rollback, active, now, False)
+        self.assertTrue(line.endswith("The earlier version was missing an installed add-on."))
+        self.assertNotIn("private_addon", line)
 
     def test_try_again_names_the_version_and_allows_another_checked_recovery(self) -> None:
         fixture = self._rollback_fixture()

@@ -80,17 +80,23 @@ def current_production(lane: LaneReading) -> RunningInstance:
     return serving
 
 
+REOPEN_FAILURES = (
+    FAILED_TO_REOPEN,
+    "The earlier build could not serve the current data. The Director decides how to recover.",
+)
+RESTART_FAILURES = (
+    PREVIOUS_RESTART_FAILED,
+    "The previous version couldn't restart. Cancel rollback to try it once more.",
+)
+
+
 def failed_to_reopen(row: MoveRequest, *, reason: str | None = None) -> bool:
     return bool(
         row
         and row.lane == "production"
         and row.product != CONTROL_PRODUCT
         and (row["rollback_to_id"] or row["release_review_id"].temporary_hotfix)
-        and (reason if reason is not None else row.error)
-        in (
-            FAILED_TO_REOPEN,
-            "The earlier build could not serve the current data. The Director decides how to recover.",
-        )
+        and (reason if reason is not None else row.error) in REOPEN_FAILURES
         and product_description(row["accepted_description"]).database is not None
     )
 
@@ -100,10 +106,7 @@ def rollback_can_retry(row: MoveRequest) -> bool:
         return False
     if failed_to_reopen(row):
         return row.waiting_for == "Director" or bool(row.retry_at)
-    return not row.cancel_asked_at and row.error in (
-        PREVIOUS_RESTART_FAILED,
-        "The previous version couldn't restart. Cancel rollback to try it once more.",
-    )
+    return not row.cancel_asked_at and row.error in RESTART_FAILURES
 
 
 def closed_release(product: Product, lane: LaneReading) -> tuple[MoveRequest, RunningInstance]:

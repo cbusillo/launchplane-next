@@ -17,7 +17,7 @@ from . import inventory
 from .backup_work import failed_to_reopen, rollback_can_retry
 from .controllers import current
 from .description import product_description
-from .home import LaneCheck, address_down, fresh_observation, observe, release_title
+from .home import LaneCheck, address_down, fresh_observation, observe, recovery_failed, release_title, request_problem
 from .release_reviews import completed
 from .reports import LIVE, Product, release_hold_revision
 from .requests import MoveRequest, records
@@ -130,19 +130,17 @@ def progress(row: MoveRequest, live: MoveRequest, confirmed_at: datetime | None,
     ongoing = f"Rolling back to {target}" if rollback else f'Starting hotfix "{target}"'
     if maintenance and rollback and row.stands == Stands.WORKING and row.cancel_asked_at and not rollback_can_retry(row):
         return f"Trying {version(row['rollback_of_id'])} again."
-    if maintenance and row.needs_operator and row.stands in (*ACTIVE, Stands.FAILED):
-        if rollback:
-            return f"Rollback to {target} failed."
-        if failed_to_reopen(row):
-            return "Hotfix failed. The previous version couldn't run on today's data."
+    if recovery_failed(row):
+        failure = f"{action} failed."
+        if rollback and not maintenance and confirmed_at and live == row["rollback_of_id"]:
+            failure = f"Rollback failed. {version(live)} is still live."
+        elif maintenance and not rollback and failed_to_reopen(row):
+            failure = "Hotfix failed."
+        return f"{failure} {request_problem('Release failed', row, failure_summary=True).reason}"
     if row.stands in ACTIVE:
         return waiting_line(row, action, ongoing)
     if row.stands == Stands.CANCELLED:
         return f"{action} stopped."
-    if row.stands == Stands.FAILED:
-        if rollback and not maintenance and confirmed_at and live == row["rollback_of_id"]:
-            return f"Rollback failed. {version(live)} is still live."
-        return f"{action} failed."
     if row.stands == Stands.DONE and live.ids == row.ids and not confirmed_at:
         return f"{action} finished. The site has not passed its public check."
     return ""

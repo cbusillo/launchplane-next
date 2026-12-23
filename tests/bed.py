@@ -6,6 +6,7 @@ import shlex
 import socket
 import ssl
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -61,7 +62,11 @@ def on_control(command: str, given: str | None = None, *, timeout: float | None 
 
 
 def on_scratch_with_bytes(command: str, given: bytes) -> str:
-    return subprocess.run([*SCRATCH_SHELL, command], input=given, capture_output=True, check=True).stdout.decode()  # noqa: S603
+    result = subprocess.run([*SCRATCH_SHELL, command], input=given, capture_output=True, check=False)  # noqa: S603
+    if result.returncode:
+        sys.stderr.write(result.stderr.decode(errors="replace"))
+        result.check_returncode()
+    return result.stdout.decode()
 
 
 @cache
