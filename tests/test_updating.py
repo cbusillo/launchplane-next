@@ -882,6 +882,40 @@ def test_failed_release_check_reopens_only_the_checked_previous_instance(fallbac
     assert proxy.host.instances.keys() == {old}
 
 
+def test_database_hotfix_stays_closed_when_the_candidate_public_check_and_original_both_fail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = BUILD_A.model_copy(update={"lane": "production"})
+    lanes, proxy, old = serving(target)
+    mount_release_overlays(monkeypatch, proxy)
+    address = web_address_of(target.product, target.lane)
+    original = proxy.host.instances[old]
+    check = proxy.why_web_address_fails
+
+    def failed_public(address: str, container: str, port: int, path: str) -> PageFailure | None:
+        if container != old:
+            proxy.failing.add(old)
+            return PageFailure(PageState.DOWN, "The candidate failed its public check.")
+        return check(address, container, port, path)
+
+    monkeypatch.setattr(proxy, "why_web_address_fails", failed_public)
+    candidate = BUILD_B.model_copy(update={"lane": "production", "settings_revision": TK_UPDATING.settings_revision})
+    with pytest.raises(NeedsOperator):
+        lanes.move_with_backup(
+            candidate,
+            GENERATION,
+            1,
+            first(),
+            backup=(11, Mock()),
+            original=TK_UPDATING,
+            original_instance=original,
+            writes=ReleaseWriteCheck(lambda _: None, lambda _: None),
+            replacing_unhealthy=True,
+        )
+    assert proxy.gate.verdict(address, GENERATION).verdict is Verdict.COMMITTED
+    assert proxy.loaded_to(address) == BACK_SOON
+
+
 @pytest.mark.parametrize("original_events", [False, True], ids=["legacy-threaded", "worker-mode"])
 def test_a_production_candidate_with_a_failed_websocket_check_reopens_the_original(
     monkeypatch: pytest.MonkeyPatch, original_events: bool
@@ -1510,7 +1544,8 @@ def test_website_rollback_reopens_the_prior_release_on_retry_after_it_recovers(c
     assert all("website:earlier" not in action for action in proxy.host.actions)
 
 
-def test_director_cancel_allows_only_one_further_restart_of_the_previous_bot() -> None:
+@pytest.mark.parametrize("committed", [False, True])
+def test_director_cancel_allows_only_one_further_restart_of_the_previous_bot(committed: bool) -> None:
     now = datetime.now(UTC)
     previous = "previous-bot"
     failed = Event(id=1, at=now, attempt=1, did=BOT_RESTART_REFUSED + previous, error="Heartbeat failed.")
@@ -1531,9 +1566,15 @@ def test_director_cancel_allows_only_one_further_restart_of_the_previous_bot() -
         rollback_to_id=18,
         attempts=[],
         events=[failed],
+        release_verdict=Verdict.COMMITTED if committed else Verdict.NONE,
     )
     assert failed_bot_restarts(request) == {previous}
-    cancelled = request.model_copy(update={"cancel_asked_at": now + timedelta(seconds=1)})
+    cancelled = request.model_copy(
+        update={
+            "cancel_asked_at": now + timedelta(seconds=1),
+            "cancel_refused": "The switch already happened." if committed else None,
+        }
+    )
     assert not failed_bot_restarts(cancelled)
     sent = Event(
         id=2,
@@ -1930,7 +1971,7 @@ def next_attempt(told: list[tuple[str, str | None]], *, stopped_part: str = "", 
         if part:
             events.append(Mock(did=f"{verb} {part}", error=None, command=Mock(verb=verb, container=part), is_own=True))
     record = Mock()
-    record.read.return_value = Mock(events=events)
+    record.read.return_value = Mock(events=events, cancel_asked_at=None)
     record.cancel_asked.return_value = False
     worker = Worker(record, Mock(), Mock())
     with patch.object(worker, "reading_back"):

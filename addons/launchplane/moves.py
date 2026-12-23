@@ -41,6 +41,7 @@ from launchplane.worker import carried_out
 from .backups import ReleaseInvitation
 from .boundary import history_for_request, process_secrets, read_admission_gate
 from .controllers import bearer_get, bearer_post, current, has_browser_session, json_response
+from .description import product_description
 from .executor import executor_running, executor_stop
 from .hosts import Host, default_host, host_connection, lane_host
 from .operations import forward_operation
@@ -380,6 +381,13 @@ def cancel_on_host(env: api.Environment, visible: MoveRequest) -> http.Response:
     except ContainerHostError, DockerException, ProductError, ProxyError, RecordError, OSError:
         return error_response("Could not confirm the cancellation. Read the request and retry.", HTTPStatus.SERVICE_UNAVAILABLE)
     if reason := why_not_cancelled(kept):
+        if (
+            kept.rollback_to_id
+            and kept.cancel_refused
+            and visible.needs_operator
+            and product_description(visible["accepted_description"]).single_instance
+        ):
+            reason += " This cancellation allows one retry of the previous bot."
         return error_response(reason, HTTPStatus.CONFLICT)
     return located(kept, number, HTTPStatus.OK if kept.stands == Stands.CANCELLED else HTTPStatus.ACCEPTED)
 

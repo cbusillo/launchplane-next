@@ -429,14 +429,14 @@ def reopen_original(move: Move) -> Decided:
     own = [part for part in (*lane.background_services, *lane.instances) if part.generation == move.generation]
     if own:
         return steps.Retire(own[0].container)
-    done = original_events(move) if move.requested_rollback else move.done
+    done = original_events(move) if move.replacing_unhealthy else move.done
     frozen = Copying(move.judged, move.original, move.generation, move.fresh.data_set, done)
     if (copy := frozen.copy) is not None:
         running = next((part for part in copy.databases if part.state is not InstanceState.STOPPED), None)
         if running is not None:
             return steps.StopDatabase(running.container)
     return bring_back_for_release(
-        frozen, require_director_after_failure=move.requested_rollback or move.target.product == CONTROL_PRODUCT
+        frozen, require_director_after_failure=move.replacing_unhealthy or move.target.product == CONTROL_PRODUCT
     )
 
 
