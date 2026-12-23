@@ -71,6 +71,7 @@ from launchplane.docker_answers import (
     InventoryDeadline,
     Listed,
     Part,
+    RollbackAddonsMissing,
     TornRead,
     attempting,
     checked,
@@ -817,9 +818,15 @@ class ContainerHost:
     def read_odoo_update(self, action: ReadOdooUpdate) -> ReadOdooUpdate:
         from launchplane.odoo import READ_ADDON_SCOPE, USER
 
-        installed = self.logins.read(
-            action.database, "Reading installed addons", READ_INSTALLED_ADDONS, TypeAdapter(tuple[str, ...])
-        )
+        rollback = action.rollback if action.target.lane == "production" else None
+        try:
+            installed = self.logins.read(
+                action.database, "Reading installed addons", READ_INSTALLED_ADDONS, TypeAdapter(tuple[str, ...])
+            )
+        except ContainerHostError:
+            if rollback == "live":
+                return replace(action, modules=())
+            raise
         paths = action.target.run.environment["ODOO_ADDONS_PATH"]
         with attempting("Reading installed addon code in the requested build", self.address):
             reader = self.client.containers.create(
@@ -844,8 +851,14 @@ class ContainerHost:
             not name.isidentifier() or name == "all" or name not in installed for names in found.values() for name in names
         ):
             raise ContainerHostRefused("The requested build did not answer with installed addon names.")
-        if found["missing"] and not (action.target.lane == "production" and action.target.rollback):
-            missing = ", ".join(found["missing"])
+        if missing := ", ".join(found["missing"]):
+            if rollback == "live":
+                raise RollbackAddonsMissing(
+                    f"The earlier build is missing installed addons: {missing}. Production was left as it was. "
+                    "Test and release a hotfix that keeps those addons' code."
+                )
+            if rollback == "copy":
+                return replace(action, modules=found["updates"])
             raise ContainerHostRefused(
                 f"The requested build is missing installed addons: {missing}. "
                 "Put them back, or uninstall them in a release that still contains their code."

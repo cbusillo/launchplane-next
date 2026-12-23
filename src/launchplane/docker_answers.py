@@ -77,6 +77,10 @@ class ContainerHostRefused(ContainerHostError):
     pass
 
 
+class RollbackAddonsMissing(ContainerHostRefused):
+    pass
+
+
 class ReplicaDamaged(ContainerHostRefused):
     pass
 

@@ -29,8 +29,9 @@ MODULE_UPDATE_SUFFIX: Final = "-update"
 type Decided = plan.Step[MoveResult] | plan.StepBack | steps.CannotPutBack
 
 
-def update_scope(move: Move, database: str) -> tuple[str, ...] | steps.ReadOdooUpdate:
-    read = steps.ReadOdooUpdate(move.target, database)
+def update_scope(move: Move, database: str, *, live: bool = False) -> tuple[str, ...] | steps.ReadOdooUpdate:
+    rollback = ("live" if live else "copy") if move.target.lane == "production" and move.requested_rollback else None
+    read = steps.ReadOdooUpdate(move.target, database, rollback=rollback)
     return next(
         (
             event.modules
@@ -588,9 +589,13 @@ def before_odoo_copy(move: Move, cancel: steps.Cancel | None, *, required: bool)
         return None if required else plan.decide_move(move, cancel)
     data = move.lane.data_set(active.data_set)
     if data is None or len(data.databases) != 1:
+        if move.requested_rollback:
+            return None
         return Stop("The database serving the lane could not be read for the addon update.")
     database = data.databases[0]
-    scope = update_scope(move, database.container)
+    if move.requested_rollback and not database.accepts_connections:
+        return None
+    scope = update_scope(move, database.container, live=True)
     if isinstance(scope, steps.ReadOdooUpdate):
         if not database.accepts_connections:
             problem = plan.prepared(move.judged, data.data_set, None, move.product, move.done)

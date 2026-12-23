@@ -223,7 +223,6 @@ class LaneBuild(BaseModel, frozen=True):
     run: Run = Run()
     published: bool = False
     settings_revision: str | None = Field(default=None, exclude=True)
-    rollback: bool = Field(default=False, exclude=True)
 
 
 @dataclass(frozen=True)

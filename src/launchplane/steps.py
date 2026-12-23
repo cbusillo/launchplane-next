@@ -257,6 +257,7 @@ class ReadOdooUpdate:
     target: LaneBuild
     database: str
     modules: tuple[str, ...] | None = field(default=None, compare=False)
+    rollback: Literal["live", "copy"] | None = None
 
 
 @dataclass(frozen=True)

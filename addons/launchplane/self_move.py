@@ -472,9 +472,7 @@ class BedLanes(Lanes):
                 if original and serving and serving.build == target.build
                 else description
             )
-            candidate = target.model_copy(
-                update={"published": True, "settings_revision": description.settings_revision, "rollback": accepted.rollback}
-            )
+            candidate = target.model_copy(update={"published": True, "settings_revision": description.settings_revision})
 
             wait, reopened = self.store.release_backup_wait(witness.generation)
             save_wait = partial(self.store.record_release_backup_wait, witness.attempt)

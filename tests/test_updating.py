@@ -15,7 +15,7 @@ from launchplane.container_host import ContainerHost
 from launchplane.control_barrier import BarrierReceipt, BarrierUnproven
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.data_set import login_of
-from launchplane.docker_answers import CommandResult, ContainerHostError, ContainerHostRefused
+from launchplane.docker_answers import CommandResult, ContainerHostError, ContainerHostRefused, RollbackAddonsMissing
 from launchplane.gate import Answer as GateAnswer
 from launchplane.guest_backup import GuestBackupUnavailable
 from launchplane.host_backup import BackupRefusal
@@ -1548,6 +1548,63 @@ def test_a_candidate_that_fails_its_check_after_the_update_is_never_switched_to_
     outcome, error = given_up(lanes, proxy, old)
     assert (outcome, "The check of its kind failed" in error) == (Outcome.CHECK_FAILED, True)
     assert len([each for each in proxy.host.actions if each.startswith("update ")]) == 1
+
+
+@pytest.mark.parametrize("live_readable", [True, False])
+def test_rollback_stops_before_a_pause_only_when_the_live_addon_check_finds_a_missing_addon(
+    monkeypatch: pytest.MonkeyPatch, live_readable: bool
+) -> None:
+    current = BUILD_B.model_copy(update={"lane": "production"})
+    lanes, proxy, old = serving(current)
+    original = proxy.host.instances[old]
+    address = web_address_of(current.product, current.lane)
+    target = BUILD_A.model_copy(update={"lane": "production", "settings_revision": TK.settings_revision})
+    phases: list[str | None] = []
+
+    def read_addons(action: steps.ReadOdooUpdate) -> steps.ReadOdooUpdate:
+        phases.append(action.rollback)
+        if action.rollback == "live":
+            assert proxy.loaded_to(address) == old
+            if live_readable:
+                raise RollbackAddonsMissing("Installed addon later_addon is missing.")
+            return replace(action, modules=())
+        assert proxy.loaded_to(address) == BACK_SOON
+        return replace(action, modules=("retained_addon",))
+
+    monkeypatch.setattr(proxy.host, "read_odoo_update", read_addons)
+    mount_release_overlays(monkeypatch, proxy)
+    backup = Mock()
+
+    def roll_back() -> steps.MoveResult:
+        return lanes.move_with_backup(
+            target, GENERATION, 1, first(), backup=(11, backup), original=TK, original_instance=original, requested_rollback=True
+        )
+
+    if live_readable:
+        monkeypatch.setattr(lanes, "move", lambda *_args: roll_back())
+        cleanup = Mock()
+        monkeypatch.setattr(lanes, "clean_up", cleanup)
+        record = Mock()
+        record.read.return_value = None
+        request = Mock(product=current.product, lane="production", build=target.build, work=Work.MOVE, generation=GENERATION)
+        assert Worker(record, lanes, Mock()).ended_or_left_open(request, 1, first(), False)
+        assert "later_addon" in record.end.call_args.args[3]
+        cleanup.assert_not_called()
+        assert phases == ["live"]
+        assert proxy.loaded_to(address) == old
+        assert proxy.host.actions == []
+        assert proxy.gate.verdict(address, GENERATION).verdict is Verdict.NONE
+    else:
+
+        def fail_candidate(container: str) -> None:
+            if container != old:
+                proxy.failing_its_kind.add(container)
+
+        proxy.while_checking = fail_candidate
+        assert roll_back().outcome == Outcome.CHECK_FAILED
+        assert phases == ["live", "copy"]
+        backup.assert_called()
+        assert proxy.loaded_to(address) == old
 
 
 @pytest.mark.parametrize("kind", ["database", "website", "bot", "hotfix"])

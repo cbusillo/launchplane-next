@@ -5186,6 +5186,18 @@ class TestReleaseReviews(HttpCase):
         backup.assert_called_once()
         testing.assert_not_called()
 
+        taken = self.store.take_up(row.ids[0])
+        if taken is None:
+            raise AssertionError("The worker did not take the rollback.")
+        reason = "The earlier build is missing installed addons: later_addon. Test and release a hotfix that keeps its code."
+        self.store.end(taken.attempt, Stands.FAILED, None, reason, decided=Verdict.NONE)
+        row.invalidate_recordset()
+        review.invalidate_recordset()
+        failed = cast(dict[str, JsonValue], rollback.rollback_reply(row).body)
+        self.assertEqual((review.decision, failed["stands"], failed["next_actor"]), ("reject", Stands.FAILED, "Director"))
+        self.assertIn("later_addon", str(failed["error"]))
+        self.assertEqual(fixture.original.stands, Stands.DONE)
+
     def test_client_can_repeat_the_same_hotfix_rejection_after_rollback_stopped_before_switching(self) -> None:
         fixture = self._rollback_fixture()
         director = self._director()

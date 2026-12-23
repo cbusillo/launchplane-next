@@ -2,7 +2,7 @@ import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any, Literal, cast
 from unittest.mock import Mock
 
 import pytest
@@ -11,7 +11,7 @@ from requests import ConnectionError
 
 from launchplane.container_host import RUN_ONCE_DEADLINE_SECONDS, ContainerHost
 from launchplane.data_set import RULES_AS_READ
-from launchplane.docker_answers import EVENTS_LABEL, CommandResult, ContainerHostError, ContainerHostRefused
+from launchplane.docker_answers import EVENTS_LABEL, CommandResult, ContainerHostError, ContainerHostRefused, RollbackAddonsMissing
 from launchplane.instance import DataSet, DataSetUse, LaneBuild
 from launchplane.odoo import FILES_PATH, UPDATE_DEADLINE_SECONDS, Odoo
 from launchplane.proxy import CheckFailed
@@ -194,10 +194,10 @@ def test_an_update_ends_itself_before_the_host_stops_waiting_for_what_is_run_onc
 
 
 @pytest.mark.parametrize(
-    ("lane", "rollback", "allowed"),
-    [("production", True, True), ("production", False, False), ("testing", False, False), ("testing", True, False)],
+    ("lane", "rollback"),
+    [("production", "live"), ("production", "copy"), ("production", None), ("testing", None), ("testing", "copy")],
 )
-def test_only_production_rollback_can_leave_an_installed_addon_out_of_the_update(lane: str, rollback: bool, allowed: bool) -> None:
+def test_missing_installed_addons_are_refused_before_the_pause(lane: str, rollback: Literal["live", "copy"] | None) -> None:
     docker = RecordingDocker()
     host = database_made(docker)
     docker.containers.by_name[DATABASE].answers = [ExecResult(0, b'["retained_addon", "later_addon"]')]
@@ -205,14 +205,28 @@ def test_only_production_rollback_can_leave_an_installed_addon_out_of_the_update
     reader.wait.return_value = {"StatusCode": 0}
     reader.logs.return_value = b'{"updates": ["retained_addon"], "missing": ["later_addon"]}'
     docker.containers.create = Mock(return_value=reader)
-    target = TARGET.model_copy(update={"lane": lane, "run": TK.run, "rollback": rollback})
+    target = TARGET.model_copy(update={"lane": lane, "run": TK.run})
+    action = ReadOdooUpdate(target, DATABASE, rollback=rollback)
 
-    if allowed:
-        assert host.read_odoo_update(ReadOdooUpdate(target, DATABASE)).modules == ("retained_addon",)
+    if (lane, rollback) == ("production", "copy"):
+        assert host.read_odoo_update(action).modules == ("retained_addon",)
+    elif rollback == "live":
+        with pytest.raises(RollbackAddonsMissing, match=r"later_addon.*hotfix that keeps"):
+            host.read_odoo_update(action)
     else:
         with pytest.raises(ContainerHostRefused, match=r"later_addon.*Put them back.*uninstall them in a release"):
-            host.read_odoo_update(ReadOdooUpdate(target, DATABASE))
+            host.read_odoo_update(action)
     reader.remove.assert_called_once_with(force=True)
+
+
+def test_an_unreadable_live_addon_list_does_not_suppress_the_rollback_copy_check() -> None:
+    docker = RecordingDocker()
+    host = database_made(docker)
+    docker.containers.by_name[DATABASE].answers = [ExecResult(1), ExecResult(1)]
+    target = TARGET.model_copy(update={"lane": "production", "run": TK.run})
+    assert host.read_odoo_update(ReadOdooUpdate(target, DATABASE, rollback="live")).modules == ()
+    with pytest.raises(ContainerHostError, match="Reading installed addons"):
+        host.read_odoo_update(ReadOdooUpdate(target, DATABASE, rollback="copy"))
 
 
 @dataclass
