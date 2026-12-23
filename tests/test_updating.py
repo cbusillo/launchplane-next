@@ -1075,17 +1075,25 @@ def test_import_reports_the_innermost_addon_frame_and_ignores_frames_in_the_mess
     assert result.stdout.splitlines() == [
         "The isolated import step failed (update).",
         "Observed exception types: ValueError",
-        "Addon fixture_addon, file fixture_addon/inner.py, line 1.",
+        "First traceback: addon fixture_addon, file fixture_addon/inner.py, line 1.",
     ]
     assert not result.stderr
 
 
-def test_an_addon_location_requires_a_file_in_the_image(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    addon = tmp_path / "fixture_addon"
-    addon.mkdir()
+@pytest.mark.parametrize("path, number", [("missing.py", 1), ("outside_link.py", 1), ("real.py", 891234567)])
+def test_an_addon_location_requires_a_real_line_in_an_addon_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str, number: int
+) -> None:
+    addons = tmp_path / "addons"
+    addon = addons / "fixture_addon"
+    addon.mkdir(parents=True)
     (addon / "__manifest__.py").write_text("{}")
-    monkeypatch.setenv("ODOO_ADDONS_PATH", str(tmp_path))
-    traceback = f'Traceback (most recent call last):\n  File "{addon / "missing.py"}", line 7, in update\nValueError: private'
+    (addon / "real.py").write_text("pass\n")
+    outside = tmp_path / "outside.py"
+    outside.write_text("pass\n")
+    (addon / "outside_link.py").symlink_to(outside)
+    monkeypatch.setenv("ODOO_ADDONS_PATH", str(addons))
+    traceback = f'Traceback (most recent call last):\n  File "{addon / path}", line {number}, in update\nValueError: private'
     child = (sys.executable, "-c", f"print({traceback!r}); raise SystemExit(1)")
 
     result = subprocess.run(  # noqa: S603

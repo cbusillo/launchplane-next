@@ -16,7 +16,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-frame = re.compile(rb'  File "(/[A-Za-z0-9_/.-]+)", line ([1-9][0-9]*)(?:, in [^\r\n]+)?')
+frame = re.compile(rb'  File "(/[A-Za-z0-9_/.-]+\.py)", line ([1-9][0-9]{0,8})(?:, in [^\r\n]+)?')
 
 def addon_roots():
     found = set()
@@ -51,7 +51,13 @@ def addon_location(line):
             continue
         module = relative.parts[0]
         if module.isidentifier() and (root / module / '__manifest__.py').is_file():
-            return f'Addon {module}, file {relative}, line {match[2].decode("ascii")}.'
+            number = int(match[2])
+            try:
+                with path.open('rb') as source:
+                    if any(index == number for index, _ in enumerate(source, 1)):
+                        return f'First traceback: addon {module}, file {relative}, line {number}.'
+            except OSError:
+                return None
     return None
 
 allowed = {
