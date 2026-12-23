@@ -1043,6 +1043,7 @@ class TestReleaseReviews(HttpCase):
             addons.mkdir()
             shared.mkdir(parents=True)
             (shared / "__manifest__.py").write_text(repr({"name": "Linked fixture", "license": "LGPL-3"}))
+            (shared / "__init__.py").touch()
             (addons / shared.name).symlink_to(shared)
             result = subprocess.run(  # noqa: S603
                 [sys.executable, "-c", READ_ADDON_SCOPE, str(addons), json.dumps(["base", shared.name, "absent_fixture_addon"])],
