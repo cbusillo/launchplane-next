@@ -1,4 +1,7 @@
+from __future__ import annotations
+
 from typing import Any, Literal, Self
+from uuid import uuid4
 
 from odoo import api, fields, models
 from odoo.exceptions import AccessError, UserError, ValidationError
@@ -15,6 +18,12 @@ LIVE = "live"
 PRODUCTION_USES = [(PRELAUNCH, "Prelaunch"), (FIRST_LIVE_RELEASE, "First live release"), (LIVE, "Live")]
 
 
+def release_hold_revision(product: Product) -> str:
+    if not product["releases_held"]:
+        return ""
+    return str(product.sudo()["release_hold_marker"] or product.id)
+
+
 class Product(models.Model):
     _name = "launchplane.product"
     _description = "Launchplane Product"
@@ -29,6 +38,7 @@ class Product(models.Model):
     check_gap_notified = fields.Boolean(readonly=True, groups=".", copy=False)
     production_use = fields.Selection(PRODUCTION_USES, default=LIVE, required=True, copy=False, groups="base.group_system")  # pyright: ignore[reportArgumentType]
     releases_held = fields.Boolean(string="Hold releases", groups="base.group_system", copy=False)
+    release_hold_marker = fields.Char(readonly=True, copy=False, groups=fields.NO_ACCESS)
     backup_binding = fields.Char(string="Host backup binding", groups="base.group_system", copy=False)
     host_id = fields.Many2one("launchplane.host", ondelete="restrict", groups="base.group_system")
     seat_user_ids = fields.Many2many(
@@ -123,7 +133,13 @@ class Product(models.Model):
             self["team_id"]._lock_release()  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType]
         if "production_use" in vals:
             self._check_production_use_change(vals["production_use"])
+        newly_held = self.browse()
+        if vals.get("releases_held"):
+            self.invalidate_recordset(["releases_held"])
+            newly_held = self.filtered(lambda product: not product.releases_held)
         saved = super().write(vals)
+        if newly_held:
+            super(Product, newly_held.sudo()).write({"release_hold_marker": uuid4().hex})
         if vals.get("production_use", LIVE) != LIVE:
             self.sudo().filtered("check_gap_notified").check_gap_notified = False
         return saved

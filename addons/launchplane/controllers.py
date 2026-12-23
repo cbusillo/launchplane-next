@@ -39,6 +39,8 @@ class RoutedRequest(Protocol):
 
     def update_env(self, *, user: int) -> None: ...
 
+    def csrf_token(self) -> str: ...
+
     db: str | None
     env: api.Environment
     httprequest: IncomingHTTP
