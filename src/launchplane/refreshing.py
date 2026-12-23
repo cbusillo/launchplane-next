@@ -1,4 +1,5 @@
 from dataclasses import replace
+from typing import Final
 
 from launchplane import plan, steps
 from launchplane.backup import BackupFacts, Snapshot
@@ -8,6 +9,47 @@ from launchplane.odoo import Odoo
 from launchplane.steps import Action, Stop, Update
 
 type Decision = plan.Step[steps.MoveResult] | plan.StepBack | steps.CannotPutBack
+
+PRIVATE_IMPORT: Final = r"""import subprocess
+import sys
+
+allowed = {
+    b"AssertionError",
+    b"KeyError",
+    b"ModuleNotFoundError",
+    b"TypeError",
+    b"ValueError",
+    b"odoo.exceptions.AccessError",
+    b"odoo.exceptions.UserError",
+    b"odoo.exceptions.ValidationError",
+    b"odoo.tools.convert.ParseError",
+    b"psycopg2.errors.CheckViolation",
+    b"psycopg2.errors.ForeignKeyViolation",
+    b"psycopg2.errors.InsufficientPrivilege",
+    b"psycopg2.errors.NotNullViolation",
+    b"psycopg2.errors.UndefinedColumn",
+    b"psycopg2.errors.UndefinedTable",
+    b"psycopg2.errors.UniqueViolation",
+}
+observed = set()
+line_start = True
+try:
+    with subprocess.Popen(sys.argv[2:], stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as process:
+        while line := process.stdout.readline(4096):
+            name = line.partition(b":")[0].rstrip(b"\r\n")
+            if line_start and name in allowed:
+                observed.add(name)
+            line_start = line.endswith(b"\n")
+        status = process.wait()
+except OSError:
+    status = 127
+
+if status:
+    print(f"The isolated import step failed ({sys.argv[1]}).")
+    if observed:
+        print("Observed exception types: " + ", ".join(name.decode("ascii") for name in sorted(observed)))
+    raise SystemExit(status if status > 0 else 128 - status)
+"""
 
 
 def steps_on_copy(move: plan.Move, snapshot: Snapshot, use: DataSetUse, odoo: Odoo) -> tuple[Update, ...]:
@@ -24,25 +66,23 @@ def steps_on_copy(move: plan.Move, snapshot: Snapshot, use: DataSetUse, odoo: Od
     if legacy:
         commands.append(("verify-private-records", odoo.legacy_records(check=True)))
     before = tuple(
-        Update(move.target, f"{move.fresh.container}-{name}", use, command, move.generation) for name, command in commands
+        Update(
+            move.target,
+            f"{move.fresh.container}-{name}",
+            use,
+            private_import_command(name, command) if legacy else command,
+            move.generation,
+        )
+        for name, command in commands
     )
-    checks = before + testing.prepare_testing(
-        move.target, f"{move.fresh.container}-preview-source", use, move.generation, {}, restored=True
-    )
+    checks = testing.prepare_testing(move.target, f"{move.fresh.container}-preview-source", use, move.generation, {}, restored=True)
     if legacy:
-        return tuple(replace(step, command=private_import_command(step.command)) for step in checks)
-    return checks
+        checks = tuple(replace(step, command=private_import_command("testing-check", step.command)) for step in checks)
+    return before + checks
 
 
-def private_import_command(command: tuple[str, ...]) -> tuple[str, ...]:
-    return (
-        "sh",
-        "-c",
-        'if ! "$@" >/dev/null 2>&1; then '
-        'echo "The isolated import step failed. Check its staged input and testing build."; exit 1; fi',
-        "legacy-import",
-        *command,
-    )
+def private_import_command(stage: str, command: tuple[str, ...]) -> tuple[str, ...]:
+    return "python3", "-c", PRIVATE_IMPORT, stage, *command
 
 
 def prepare_copy(move: plan.Move, snapshot: Snapshot) -> Action | Stop:

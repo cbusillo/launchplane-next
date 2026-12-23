@@ -1,3 +1,5 @@
+import subprocess
+import sys
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import datetime
@@ -1023,6 +1025,24 @@ def test_the_preview_source_runs_its_checks_without_testing_credentials_or_route
     assert all(not update.setting_secrets and not update.testing_endpoints for update in clean)
     assert any(update.setting_secrets for update in configured)
     assert any(update.testing_endpoints for update in configured)
+
+
+def test_a_failed_import_reports_the_step_and_exit_without_disclosing_private_output() -> None:
+    private_value = "Someone's private invoice and address"
+    child = (
+        sys.executable,
+        "-c",
+        "import sys; print(sys.argv[1]); print('ValueError: ' + sys.argv[1], file=sys.stderr); sys.exit(23)",
+        private_value,
+    )
+
+    result = subprocess.run(  # noqa: S603
+        refreshing.private_import_command("update", child), capture_output=True, text=True, check=False
+    )
+
+    assert result.returncode == 23
+    assert result.stdout.splitlines() == ["The isolated import step failed (update).", "Observed exception types: ValueError"]
+    assert not result.stderr
 
 
 def test_a_same_build_move_cannot_report_a_disabled_service_as_applied() -> None:
