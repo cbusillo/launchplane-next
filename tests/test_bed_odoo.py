@@ -36,6 +36,7 @@ from tests.bed_odoo import (
     data_set_of,
     describe,
     pull_builds,
+    retire_with_its_data,
     seed,
     serve_recorded_git_host,
     stop_recorded_git_host,
@@ -62,12 +63,7 @@ def move_to(run: int) -> dict[str, Any]:
 
 
 def clear_the_lane() -> None:
-    status, inventory = ask("/running")
-    assert status == 200, inventory
-    kept = [each["data_set"] for each in inventory["data_sets"] if each["product"] == PRODUCT]
-    for data_set in kept or [None]:
-        status, body = retire(PRODUCT, LANE, data_set)
-        assert status == 200, body
+    retire_with_its_data(PRODUCT, LANE)
     remove_product_copies(PRODUCT)
 
 
@@ -225,7 +221,7 @@ def test_a_refused_update_reopens_the_serving_build_with_its_previous_schema_fau
     database = f"{PRODUCT}-{LANE}-database-{old_data}"
     column = "crm_lead.probability"
 
-    def rename(source: str, target: str) -> None:
+    def rename_column(statement: str) -> None:
         command = shlex.join(
             [
                 "docker",
@@ -240,12 +236,12 @@ def test_a_refused_update_reopens_the_serving_build_with_its_previous_schema_fau
                 "-d",
                 "app",
                 "-c",
-                f"ALTER TABLE crm_lead RENAME COLUMN {source} TO {target}",
+                statement,
             ]
         )
         on_scratch(command)
 
-    rename("probability", "launchplane_held_probability")
+    rename_column("ALTER TABLE crm_lead RENAME COLUMN probability TO launchplane_held_probability")
     try:
         assert site_answer()
         next_run = RUN if original["build"] == build_of(LATER_RUN) else LATER_RUN
@@ -298,7 +294,7 @@ def test_a_refused_update_reopens_the_serving_build_with_its_previous_schema_fau
         assert (serving["build"], serving["data_set"]) == (original["build"], old_data)
         assert route["answers"] and route["sends_to_container"] == original["container"]
     finally:
-        rename("launchplane_held_probability", "probability")
+        rename_column("ALTER TABLE crm_lead RENAME COLUMN launchplane_held_probability TO probability")
 
 
 def probe_command(command: str, *arguments: str) -> str:
