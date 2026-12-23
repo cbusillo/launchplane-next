@@ -3,6 +3,7 @@ import sys
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import datetime
+from pathlib import Path
 from unittest.mock import Mock, call, patch
 
 import pytest
@@ -1048,6 +1049,49 @@ def test_a_failed_import_reports_the_step_and_exit_without_disclosing_private_ou
     )
 
     assert result.returncode == 23
+    assert result.stdout.splitlines() == ["The isolated import step failed (update).", "Observed exception types: ValueError"]
+    assert not result.stderr
+
+
+def test_import_reports_the_innermost_addon_frame_and_ignores_frames_in_the_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    addon = tmp_path / "fixture_addon"
+    addon.mkdir()
+    (addon / "__manifest__.py").write_text("{}")
+    planted = addon / "planted.py"
+    planted.touch()
+    private = f'private row value\nTraceback (most recent call last):\n  File "{planted}", line 41, in planted'
+    (addon / "inner.py").write_text(f"raise ValueError({private!r})\n")
+    entry = addon / "entry.py"
+    entry.write_text("import inner\n")
+    monkeypatch.setenv("ODOO_ADDONS_PATH", str(tmp_path))
+
+    result = subprocess.run(  # noqa: S603
+        refreshing.private_import_command("update", (sys.executable, str(entry))), capture_output=True, text=True, check=False
+    )
+
+    assert result.returncode == 1
+    assert result.stdout.splitlines() == [
+        "The isolated import step failed (update).",
+        "Observed exception types: ValueError",
+        "Addon fixture_addon, file fixture_addon/inner.py, line 1.",
+    ]
+    assert not result.stderr
+
+
+def test_an_addon_location_requires_a_file_in_the_image(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    addon = tmp_path / "fixture_addon"
+    addon.mkdir()
+    (addon / "__manifest__.py").write_text("{}")
+    monkeypatch.setenv("ODOO_ADDONS_PATH", str(tmp_path))
+    traceback = f'Traceback (most recent call last):\n  File "{addon / "missing.py"}", line 7, in update\nValueError: private'
+    child = (sys.executable, "-c", f"print({traceback!r}); raise SystemExit(1)")
+
+    result = subprocess.run(  # noqa: S603
+        refreshing.private_import_command("update", child), capture_output=True, text=True, check=False
+    )
+
     assert result.stdout.splitlines() == ["The isolated import step failed (update).", "Observed exception types: ValueError"]
     assert not result.stderr
 
