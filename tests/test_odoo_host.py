@@ -197,16 +197,14 @@ def test_an_update_ends_itself_before_the_host_stops_waiting_for_what_is_run_onc
     ("lane", "rollback", "allowed"),
     [("production", True, True), ("production", False, False), ("testing", False, False), ("testing", True, False)],
 )
-def test_only_production_rollback_can_leave_an_installed_addon_out_of_the_update(
-    monkeypatch: pytest.MonkeyPatch, lane: str, rollback: bool, allowed: bool
-) -> None:
+def test_only_production_rollback_can_leave_an_installed_addon_out_of_the_update(lane: str, rollback: bool, allowed: bool) -> None:
     docker = RecordingDocker()
-    host = ContainerHost(docker.as_client(), "test")
+    host = database_made(docker)
+    docker.containers.by_name[DATABASE].answers = [ExecResult(0, b'["retained_addon", "later_addon"]')]
     reader = Mock()
     reader.wait.return_value = {"StatusCode": 0}
     reader.logs.return_value = b'{"updates": ["retained_addon"], "missing": ["later_addon"]}'
-    monkeypatch.setattr(docker.containers, "create", Mock(return_value=reader))
-    monkeypatch.setattr(host.logins, "read", Mock(return_value=("retained_addon", "later_addon")))
+    docker.containers.create = Mock(return_value=reader)
     target = TARGET.model_copy(update={"lane": lane, "run": TK.run, "rollback": rollback})
 
     if allowed:
