@@ -15,41 +15,34 @@ SOURCE = "https://publisher.example.invalid"
 TEMPLATE = run_answer(RUN)
 
 
+def fixture_urls(record: dict[str, Any]) -> dict[str, Any]:
+    return {name: SOURCE if name.endswith("url") else value for name, value in record.items()}
+
+
 def run_for(candidate: dict[str, Any]) -> dict[str, Any]:
-    owner = {"id": 1, "node_id": "fixture-owner", "login": "fixture", "type": "User", "site_admin": False, "gravatar_id": ""}
-    owner.update(dict.fromkeys((name for name in TEMPLATE["repository"]["owner"] if name.endswith("url")), SOURCE))
-    repository = {
+    repository = fixture_urls(TEMPLATE["repository"])
+    repository |= {
         "id": 1,
-        "node_id": "fixture-repo",
         "name": "launchplane",
         "full_name": REPOSITORY,
-        "owner": owner,
         "private": False,
-        "fork": False,
         "description": None,
+        "owner": fixture_urls(repository["owner"]) | {"id": 1, "login": "fixture"},
     }
-    repository.update(dict.fromkeys((name for name in TEMPLATE["repository"] if name.endswith("url")), SOURCE))
-    return {
-        **dict.fromkeys((name for name in TEMPLATE if name.endswith("url")), SOURCE),
+    run = fixture_urls(TEMPLATE)
+    for name in ("actor", "triggering_actor", "referenced_workflows"):
+        run.pop(name, None)
+    return run | {
         "id": candidate["run"],
-        "run_number": candidate["run"],
         "run_attempt": candidate["attempt"],
-        "node_id": "fixture-run",
-        "workflow_id": 1,
-        "path": ".github/workflows/ci.yml",
-        "head_branch": "main",
         "head_sha": candidate["revision"],
         "event": candidate["event"],
-        "created_at": TEMPLATE["created_at"],
-        "updated_at": TEMPLATE["updated_at"],
-        "run_started_at": TEMPLATE["run_started_at"],
-        "repository": repository,
-        "head_repository": repository,
+        "path": ".github/workflows/ci.yml",
         "head_commit": None,
         "pull_requests": [],
         "display_title": "Fixture release",
-        "status": "completed",
-        "conclusion": "success",
+        "repository": repository,
+        "head_repository": repository,
     }
 
 
@@ -62,6 +55,7 @@ class Publisher(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(content)
 
+    # noinspection PyPep8Naming
     def do_GET(self) -> None:
         if "Authorization" in self.headers:
             self.send_error(HTTPStatus.FORBIDDEN)

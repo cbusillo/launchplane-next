@@ -87,5 +87,6 @@ Environment=LAUNCHPLANE_RELEASE_IMAGE=$registry
 Environment=LAUNCHPLANE_GIT_HOST=http://$ip:8877
 Environment=CURL_CA_BUNDLE=$fixture/ca.pem
 EOF
-printf '[Timer]\nOnUnitInactiveSec=\nOnUnitInactiveSec=3s\n' > "$unit.timer.d/watch.conf"
+printf '[Timer]\nOnUnitInactiveSec=3s\n' > "$unit.timer.d/watch.conf"
 LAUNCHPLANE_RELEASE_GIT=$source ./scripts/enable-production-release
+systemctl list-timers launchplane-production-release.timer --no-pager
