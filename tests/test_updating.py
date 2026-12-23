@@ -940,7 +940,7 @@ def test_a_second_hotfix_can_reopen_after_both_builds_fail_unless_a_writer_is_un
             2,
             Witness(generation=LATER, attempt=2),
             backup=(11, copies),
-            original=TK_UPDATING,
+            original=TK,
             original_instance=original,
             writes=ReleaseWriteCheck(lambda _: None, lambda _: None),
             replacing_unhealthy=True,
