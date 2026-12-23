@@ -26,6 +26,7 @@ class Product(models.Model):
     description = Description()
     sizing_lines = fields.Text(compute="_compute_sizing_lines", groups="base.group_system")
     public_address = fields.Char(string="Public production address", groups="base.group_system", copy=False)
+    check_gap_notified = fields.Boolean(readonly=True, groups=".", copy=False)
     production_use = fields.Selection(PRODUCTION_USES, default=LIVE, required=True, copy=False, groups="base.group_system")  # pyright: ignore[reportArgumentType]
     releases_held = fields.Boolean(string="Hold releases", groups="base.group_system", copy=False)
     backup_binding = fields.Char(string="Host backup binding", groups="base.group_system", copy=False)

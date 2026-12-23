@@ -567,9 +567,14 @@ class TestHome(TransactionCase):
         registry = MagicMock(spec=Registry)
         registry.cursor.side_effect = lambda: nullcontext(self.env.cr)
         stopped = Event()
+
+        def finish_tick(_delay: float) -> bool:
+            stopped.set()
+            return True
+
         with (
             patch.object(self.env.cr, "commit"),
-            patch.object(stopped, "wait", side_effect=lambda _delay: stopped.set()),
+            patch.object(stopped, "wait", side_effect=finish_tick),
             patch.object(event_intake, "datetime") as clock,
             patch.object(preview_idle, "refresh_idle_previews"),
             patch.object(snapshot_retention, "prune_snapshots"),
@@ -579,14 +584,13 @@ class TestHome(TransactionCase):
             event_intake.run_housekeeping(registry, stopped)
 
     def test_silent_live_products_are_found_without_a_sweep_and_paused_sites_stay_quiet(self) -> None:
-        now = datetime.now(UTC).replace(microsecond=0)
-        old = now - timedelta(minutes=6)
+        old = datetime.now(UTC).replace(microsecond=0)
+        now = old + timedelta(minutes=6)
         missing = self._product("Missing fixture")
         unseen = self._product("Never sampled fixture")
         prelaunch = self._product("Prelaunch fixture")
-        control = self._product(PRODUCT)
+        self._product(PRODUCT)
         paused = self._product("Paused fixture")
-        (missing | unseen | prelaunch | control | paused).write({"create_date": old.replace(tzinfo=None)})
         prelaunch.production_use = reports.PRELAUNCH
         missing.public_address = "https://example.com"
         home.save_public_checks(self.env, home.public_targets(self.env), {missing.ids[0]: Result(Outcome.HEALTHY, at=old)})
@@ -616,6 +620,9 @@ class TestHome(TransactionCase):
             patch.object(home, "read_alert_webhook", return_value="fixture-sender"),
             patch.object(home, "post_notice", return_value=True) as post,
         ):
+            with patch.dict(os.environ, {"LAUNCHPLANE_PRIVATE_WORKER_CHECK": "1"}):
+                self._checking_tick(now)
+            post.assert_not_called()
             self._checking_tick(now)
             self._checking_tick(now + timedelta(seconds=home.PUBLIC_CHECK_INTERVAL))
         self.assertCountEqual([call.args[1] for call in post.call_args_list], [missing.display_name, unseen.display_name])
@@ -869,7 +876,7 @@ class TestHome(TransactionCase):
                 previous_sweep = at
                 saved = home.latest_public_checks(self.env, [product.ids[0]])[product.ids[0]]
                 self.assertEqual(saved.outcome, Outcome.STUCK if guard else Outcome.DOWN, guard)
-                if guard in {"maintenance", "release", "back-soon"}:
+                if guard in {"release", "back-soon"}:
                     self.assertFalse(saved.reason, guard)
                 self.assertEqual(post.call_count, int(step == 6), guard)
             self.assertEqual(read.call_args.args[1], {product.ids[0]})
