@@ -9,6 +9,7 @@ from odoo.http import request
 
 from launchplane.down_alert import eastern_time
 from launchplane.instance import InstanceState
+from launchplane.judge import Work
 from launchplane.record import RELEASE_HELD, Refused, Stands
 from launchplane.steps import Outcome
 
@@ -28,13 +29,25 @@ def eastern(value: datetime, *, show_date: bool = False) -> str:
     return eastern_time(value.replace(tzinfo=value.tzinfo or UTC), datetime.now(UTC), show_date=show_date)
 
 
-def version(row: MoveRequest) -> str:
+def version(row: MoveRequest, *, observed_build: str = "") -> str:
+    build = observed_build or str(row.build)
     source = row["rollback_to_id"] or row
     review = source["release_review_id"]
     if review.temporary_hotfix:
         source = review["testing_id"]
-    title = release_title(source)
-    return title or str(row.build).rsplit(":", 1)[-1][:12]
+    if source.lane == "testing" and source.work == Work.REFRESH:
+        source = source.search(
+            [
+                ("product_id", "=", source["product_id"].id),
+                ("lane", "=", "testing"),
+                ("work", "=", Work.MOVE),
+                ("build", "=", build),
+                ("stands", "=", Stands.DONE),
+            ],
+            order="ended_at desc, id desc",
+            limit=1,
+        )
+    return release_title(source) or build.rsplit(":", 1)[-1][:12]
 
 
 def production_version(row: MoveRequest) -> str:
@@ -54,15 +67,30 @@ def observed_move(model: MoveRequest, product: Product, lane: str, check: LaneCh
     ):
         with suppress(Refused):
             row = completed(model, product, lane, active.generation)
-            if row.build == active.build:
+            if row.build == active.build or (lane == "testing" and row.work == Work.REFRESH and not row.build):
                 return row
     return model.browse()
 
 
-def available_targets(live: MoveRequest, tested: MoveRequest) -> tuple[MoveRequest, MoveRequest]:
-    rollback = hotfix = live.browse()
+@dataclass(frozen=True)
+class HotfixTarget:
+    build: str
+    title: str
+
+
+def hotfix_target(model: MoveRequest, product: Product, check: LaneCheck | None) -> HotfixTarget | None:
+    if not check or not check.serving or not check.active or not isinstance(check.active.build, str):
+        return None
+    move = observed_move(model, product, "testing", check)
+    build = check.active.build
+    return HotfixTarget(build, version(move, observed_build=build)) if move else None
+
+
+def available_targets(live: MoveRequest, tested: HotfixTarget | None) -> tuple[MoveRequest, HotfixTarget | None]:
+    rollback = live.browse()
     if not live:
-        return rollback, hotfix
+        return rollback, None
+    hotfix = None
     with suppress(Refused):
         if not live["product_id"].releases_held and not RequestStore.settings_origin(live)["rollback_to_id"]:
             rollback = RequestStore.rollback_target(live)
@@ -115,7 +143,7 @@ def progress(row: MoveRequest, live: MoveRequest, confirmed_at: datetime | None,
 class Recovery:
     live: MoveRequest
     rollback: MoveRequest
-    hotfix: MoveRequest
+    hotfix: HotfixTarget | None
     pending: MoveRequest
     latest: MoveRequest
     confirmed: datetime | None
@@ -161,7 +189,7 @@ class LaneRecovery(models.Model):
         production = observed.checks.get((product.id, "production"))
         testing = observed.checks.get((product.id, "testing"))
         live = observed_move(model, product, "production", production)
-        tested = observed_move(model, product, "testing", testing if testing and testing.serving else None)
+        tested = hotfix_target(model, product, testing)
         domain = fields.Domain(
             [
                 ("product_id", "=", product.id),
@@ -181,7 +209,7 @@ class LaneRecovery(models.Model):
             and latest.ended_at < live.ended_at
         ):
             latest = model.browse()
-        rollback, hotfix = available_targets(live, tested) if not pending else (model.browse(), model.browse())
+        rollback, hotfix = available_targets(live, tested) if not pending else (model.browse(), None)
         fresh = production if production and fresh_observation(production.at, datetime.now(UTC)) else None
         return Recovery(
             live,
@@ -286,7 +314,7 @@ class LaneRecovery(models.Model):
             params.update(
                 url=f"/lanes/{name}/production/hotfix",
                 build=target.build,
-                target=version(target),
+                target=target.title,
                 hold_revision=release_hold_revision(self["product_id"]),
             )
         elif action == "stop" and reading.can_stop:

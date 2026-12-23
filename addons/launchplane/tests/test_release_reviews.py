@@ -107,6 +107,7 @@ from ..controllers import current
 from ..hosts import Host
 from ..moves import cancellation_permission
 from ..operations import Call, Operation, Reply, perform_for_actor
+from ..recovery import HotfixTarget, hotfix_target
 from ..release_reviews import ReleaseReading, ReviewNotReady
 from ..reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
 from ..requests import AttemptRecord, EventRecord, MoveRequest, client_time, records
@@ -4979,6 +4980,20 @@ class TestReleaseReviews(HttpCase):
                     read.assert_called_once()
             self.assertEqual(review["decided_by_id"], self.client)
             self.assertEqual(row.search_count([("release_review_id", "=", review_number)]), 1)
+
+    def test_hotfix_target_keeps_the_tested_build_and_title_after_refresh(self) -> None:
+        title = "Restore checkout"
+        deployed = self._testing_request(BASELINE)
+        deployed.write({"stands": Stands.DONE, "release_changes": title})
+        for requested_build in ("", BASELINE):
+            with self.subTest(requested_build=requested_build):
+                refreshed = self._testing_request(requested_build, refresh=True)
+                refreshed.stands = Stands.DONE
+                active = self.production_source.model_copy(
+                    update={"lane": "testing", "build": deployed.build, "generation": refreshed.generation}
+                )
+                observed = Mock(active=active, serving=True)
+                self.assertEqual(hotfix_target(refreshed, self.product, observed), HotfixTarget(BASELINE, title))
 
     def test_held_hotfix_keeps_the_waiting_release_held(self) -> None:
         first = records(self.env, ReleaseReview).browse(self.number)
