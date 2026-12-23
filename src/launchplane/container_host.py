@@ -844,8 +844,12 @@ class ContainerHost:
             not name.isidentifier() or name == "all" or name not in installed for names in found.values() for name in names
         ):
             raise ContainerHostRefused("The requested build did not answer with installed addon names.")
-        if missing := found["missing"]:
-            raise ContainerHostRefused(f"The requested build is missing installed addons: {', '.join(missing)}.")
+        if found["missing"] and not (action.target.lane == "production" and action.target.rollback):
+            missing = ", ".join(found["missing"])
+            raise ContainerHostRefused(
+                f"The requested build is missing installed addons: {missing}. "
+                "Put them back, or uninstall them in a release that still contains their code."
+            )
         return replace(action, modules=found["updates"])
 
     def bot_inputs(self, target: LaneBuild) -> dict[str, str]:

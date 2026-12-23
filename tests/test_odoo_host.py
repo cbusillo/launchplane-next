@@ -3,6 +3,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import Mock
 
 import pytest
 from docker.errors import ImageNotFound
@@ -14,7 +15,7 @@ from launchplane.docker_answers import EVENTS_LABEL, CommandResult, ContainerHos
 from launchplane.instance import DataSet, DataSetUse, LaneBuild
 from launchplane.odoo import FILES_PATH, UPDATE_DEADLINE_SECONDS, Odoo
 from launchplane.proxy import CheckFailed
-from launchplane.steps import Update
+from launchplane.steps import ReadOdooUpdate, Update
 from launchplane.storage import DATA, Storage
 from tests.odoo_product import TK
 from tests.pretend_host import GENERATION
@@ -190,6 +191,30 @@ def test_how_often_docker_started_a_container_again_is_read_from_docker() -> Non
 def test_an_update_ends_itself_before_the_host_stops_waiting_for_what_is_run_once() -> None:
     assert UPDATE[:2] == ["timeout", str(UPDATE_DEADLINE_SECONDS)]
     assert UPDATE_DEADLINE_SECONDS < RUN_ONCE_DEADLINE_SECONDS
+
+
+@pytest.mark.parametrize(
+    ("lane", "rollback", "allowed"),
+    [("production", True, True), ("production", False, False), ("testing", False, False), ("testing", True, False)],
+)
+def test_only_production_rollback_can_leave_an_installed_addon_out_of_the_update(
+    monkeypatch: pytest.MonkeyPatch, lane: str, rollback: bool, allowed: bool
+) -> None:
+    docker = RecordingDocker()
+    host = ContainerHost(docker.as_client(), "test")
+    reader = Mock()
+    reader.wait.return_value = {"StatusCode": 0}
+    reader.logs.return_value = b'{"updates": ["retained_addon"], "missing": ["later_addon"]}'
+    monkeypatch.setattr(docker.containers, "create", Mock(return_value=reader))
+    monkeypatch.setattr(host.logins, "read", Mock(return_value=("retained_addon", "later_addon")))
+    target = TARGET.model_copy(update={"lane": lane, "run": TK.run, "rollback": rollback})
+
+    if allowed:
+        assert host.read_odoo_update(ReadOdooUpdate(target, DATABASE)).modules == ("retained_addon",)
+    else:
+        with pytest.raises(ContainerHostRefused, match=r"later_addon.*Put them back.*uninstall them in a release"):
+            host.read_odoo_update(ReadOdooUpdate(target, DATABASE))
+    reader.remove.assert_called_once_with(force=True)
 
 
 @dataclass
