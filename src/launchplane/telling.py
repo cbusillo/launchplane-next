@@ -11,6 +11,7 @@ from launchplane.steps import Action, Command, Event, Sent, Verb
 type Tell = Callable[[str, str | None], None]
 CAPACITY_CHECK: Final = "check deployment capacity for "
 UPDATE_DATA_LINE: Final = "update the data of "
+REFRESH_CHECK_FAILED: Final = "The testing copy did not pass its update or check."
 BOT_RESTART_REFUSED: Final = "check the restarted bot "
 
 

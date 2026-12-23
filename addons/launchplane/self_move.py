@@ -67,6 +67,7 @@ from launchplane.steps import (
     Action,
     Cancel,
     CannotPutBack,
+    CheckRefused,
     DeleteDataSet,
     EditRoute,
     FreshNames,
@@ -79,13 +80,14 @@ from launchplane.steps import (
     RetireResult,
     SavePreviewSource,
     SetAside,
+    StartRefused,
     Switch,
     Update,
     UpdateRefused,
     VerifyReleaseBackup,
 )
 from launchplane.steps import Event as HostEvent
-from launchplane.telling import NOBODY, TO_PUT_BACK, Witness
+from launchplane.telling import NOBODY, REFRESH_CHECK_FAILED, TO_PUT_BACK, Witness
 
 from .backup_work import ProductionStorage, clear_unpublished_copy, current_production
 from .backups import (
@@ -947,8 +949,19 @@ class BedLanes(Lanes):
         try:
             return self.refresh_testing(request, attempt, witness)
         except InvitationCopyUnavailable as error:
+            self.retire_refresh_candidate(request, attempt, witness)
+            self.scratch.discard_restores(request.product, request.lane, request.generation)
+            if self.store.invitation_copy_failed(request):
+                raise Stopped(REFRESH_CHECK_FAILED) from error
             reading = self.read(Scope(lane=(request.product, request.lane), storage=False)).lane(request.product, request.lane)
             return unchanged_refresh(reading, witness, str(error))
+
+    def retire_refresh_candidate(self, request: Request, attempt: int, witness: Witness) -> None:
+        lane = (request.product, request.lane, request.generation, attempt)
+        if self.fence(*lane, witness).verdict is not Verdict.NONE:
+            raise RefreshWaiting("The testing switch must be reconciled before discarding its copy.", "Lane worker")
+        if left := self.clean_up(*lane, witness, logins=True):
+            raise RefreshWaiting("; ".join(left), "Testing operator")
 
     def refresh_testing(self, request: Request, attempt: int, witness: Witness) -> MoveResult:
         product, lane, generation = request.product, request.lane, request.generation
@@ -967,9 +980,7 @@ class BedLanes(Lanes):
                 return unchanged_refresh(reading, witness)
         if verdict is Verdict.COMMITTED:
             description = self.store.staged_refresh_settings(request, self.store.product(product))
-        else:
-            self.check_refresh_room(request, description, witness)
-        replica = self.refresh_backup(request, witness) if needs_source else None
+        replica = self.refresh_backup(request, description, witness) if needs_source else None
         target = LaneBuild(
             product=product,
             lane=lane,
@@ -978,6 +989,12 @@ class BedLanes(Lanes):
             published=True,
             settings_revision=description.settings_revision,
         )
+        return self.restore_testing_candidate(request, attempt, witness, target, description, replica)
+
+    def restore_testing_candidate(
+        self, request: Request, attempt: int, witness: Witness, target: LaneBuild, description: Product, replica: Snapshot | None
+    ) -> MoveResult:
+        generation = request.generation
         cancelled = None
         try:
             take = partial(self.take_refresh, request, replica, description.lane_settings())
@@ -985,27 +1002,24 @@ class BedLanes(Lanes):
         except Cancelled as error:
             cancelled = error
             raise
+        except Stopped as error:
+            if request.build and not isinstance(error, InvitationCopyUnavailable):
+                self.retire_refresh_candidate(request, attempt, witness)
+            raise
         finally:
-            if self.gate(witness).verdict(reading.web_address, generation).verdict is not Verdict.COMMITTED:
-                removed = self.scratch.discard_restores(product, lane, generation)
+            if self.gate(witness).verdict(web_address_of(target.product, target.lane), generation).verdict is not Verdict.COMMITTED:
+                removed = self.scratch.discard_restores(target.product, target.lane, generation)
                 if cancelled is not None:
                     cancelled.put_back.data_sets_kept = [name for name in cancelled.put_back.data_sets_kept if name not in removed]
         if result.outcome == Outcome.SWITCHED:
             self.confirm_refresh(request, result, witness)
         return result
 
-    def refresh_backup(self, request: Request, witness: Witness) -> Snapshot:
-        try:
-            return self.backup_for_refresh(request, witness)
-        except RefreshWaiting as error:
-            if not request.build:
-                raise
-            raise InvitationCopyUnavailable(str(error)) from error
-
-    def check_refresh_room(self, request: Request, description: Product, witness: Witness) -> None:
+    def refresh_backup(self, request: Request, description: Product, witness: Witness) -> Snapshot:
         try:
             self.check_deployment_room(request.product, request.lane, description, witness)
-        except ContainerHostError as error:
+            return self.backup_for_refresh(request, witness)
+        except (RefreshWaiting, ContainerHostError) as error:
             if not request.build:
                 raise
             raise InvitationCopyUnavailable(str(error)) from error
@@ -1175,29 +1189,34 @@ class BedLanes(Lanes):
             self.scratch.lane_storage().save_preview(action.facts)
             return action
         if isinstance(action, RestoreDataSet):
-            if request.legacy_import is not None:
-                try:
-                    with legacy_archive(IMPORT_DIRECTORY, action.snapshot) as archive:
-                        self.scratch.restore_data_set(action, legacy=archive)
-                except (LegacyImportError, GuestBackupError) as error:
-                    raise RefreshWaiting(str(error), "Storage operator") from error
-                return action
-            try:
-                with self.production_pbs(request.product) as guest:
-                    self.scratch.restore_data_set(action, guest)
-            except (ReplicaDamaged, RefreshWaiting, ContainerHostError, OSError) as error:
-                if isinstance(error, ReplicaDamaged) and request.product_id is not None and replica is not None:
-                    self.store.checked_replica(request.product_id, replica, "The replica could not be restored.")
-                if request.build:
-                    raise InvitationCopyUnavailable(str(error)) from error
-                raise
-            return action
+            return self.restore_refresh_data(request, replica, action)
         if isinstance(action, Switch):
             return self.switch_refresh(request, replica, settings, action, witness)
         event = self.take(action, witness)
+        if isinstance(event, UpdateRefused | CheckRefused | StartRefused):
+            witness.tell(REFRESH_CHECK_FAILED, event.report)
         if isinstance(action, Update) and isinstance(event, UpdateRefused):
             self.refused_restore_check(request, action, replica, witness)
         return event
+
+    def restore_refresh_data(self, request: Request, replica: Snapshot | None, action: RestoreDataSet) -> RestoreDataSet:
+        if request.legacy_import is not None:
+            try:
+                with legacy_archive(IMPORT_DIRECTORY, action.snapshot) as archive:
+                    self.scratch.restore_data_set(action, legacy=archive)
+            except (LegacyImportError, GuestBackupError) as error:
+                raise RefreshWaiting(str(error), "Storage operator") from error
+            return action
+        try:
+            with self.production_pbs(request.product) as guest:
+                self.scratch.restore_data_set(action, guest)
+        except (ReplicaDamaged, RefreshWaiting, ContainerHostError, OSError) as error:
+            if isinstance(error, ReplicaDamaged) and request.product_id is not None and replica is not None:
+                self.store.checked_replica(request.product_id, replica, "The replica could not be restored.")
+            if request.build:
+                raise InvitationCopyUnavailable(str(error)) from error
+            raise
+        return action
 
     def switch_refresh(
         self, request: Request, replica: Snapshot | None, settings: dict[str, object], action: Switch, witness: Witness

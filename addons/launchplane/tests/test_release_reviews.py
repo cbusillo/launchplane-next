@@ -69,7 +69,19 @@ from launchplane.proxy import route_text
 from launchplane.record import RELEASE_HELD, Asked, Gate, Held, Interrupted, RecordError, Refused, Stands, key_digest, put_back_told
 from launchplane.secret_boundary import JsonValue
 from launchplane.sizing import SIZE_SETTING
-from launchplane.steps import MoveResult, Outcome, PrepareBuild, PutBack, RestoreDataSet, RetireOutcome, Sent, Switch, Switched
+from launchplane.steps import (
+    Check,
+    CheckRefused,
+    MoveResult,
+    Outcome,
+    PrepareBuild,
+    PutBack,
+    RestoreDataSet,
+    RetireOutcome,
+    Sent,
+    Switch,
+    Switched,
+)
 from launchplane.telling import NOBODY, Witness
 from launchplane.worker import Worker, of_every_attempt
 
@@ -1595,6 +1607,61 @@ class TestReleaseReviews(HttpCase):
         with patch.object(lanes, "require_release_window"):
             lanes.require_release_start(accepted, self.production_source, str(row.generation), backup)
         backup.assert_called_once()
+
+    def test_invitation_candidate_is_retired_before_waiting_or_reporting_the_copy_unavailable(self) -> None:
+        row = self._testing_request(BUILD, refresh=True)
+        request = requests.as_request(row)
+        proxy = Mock()
+        lanes = BedLanes(Mock(), proxy, self.store)
+        target = LaneBuild(product=request.product, lane="testing", build=BUILD)
+        candidate = [target.build]
+        proxy.gate.fence.return_value.verdict = Verdict.NONE
+        proxy.gate.verdict.return_value.verdict = Verdict.NONE
+        reading = LaneReading(request.product, request.lane, LaneRoute(None, None))
+
+        def retire(*_args: object, **_kwargs: object) -> list[str]:
+            candidate.clear()
+            return []
+
+        with (
+            patch.object(lanes, "clean_up", side_effect=retire) as cleanup,
+            patch.object(lanes, "restore_copy", side_effect=RefreshWaiting("Production turn busy.", "Lane worker")),
+            cast(TestCase, self).assertRaises(RefreshWaiting),
+        ):
+            lanes.restore_testing_candidate(request, 1, NOBODY, target, self.store.description(self.product), self.snapshot)
+        cleanup.assert_called_once()
+        self.assertFalse(candidate)
+
+        candidate.append(target.build)
+        with (
+            patch.object(lanes, "refresh_testing", side_effect=self_move.InvitationCopyUnavailable("No archive.")),
+            patch.object(lanes, "read", return_value=Mock(lane=Mock(return_value=reading))),
+            patch.object(lanes, "clean_up", side_effect=retire) as cleanup,
+        ):
+            reply = lanes.refresh(request, 2)
+        cleanup.assert_called_once()
+        self.assertFalse(candidate)
+        self.assertEqual(reply.outcome, Outcome.REFRESH_UNAVAILABLE)
+
+    def test_an_unavailable_retry_cannot_open_after_the_joined_refresh_definitively_failed(self) -> None:
+        intent = self._testing_request(BUILD)
+        refresh = self._testing_request(BUILD, refresh=True)
+        refresh.build = False
+        intent.write({"answer": {"release_review": {"refresh": refresh.id}}})
+        taken = self.store.take_up(refresh.ids[0])
+        if taken is None:
+            raise AssertionError("The administrator's refresh was not taken up.")
+        lanes = BedLanes(Mock(), Mock(), self.store)
+        witness = Witness(tell=partial(self.store.note, taken.attempt))
+        with patch.object(lanes, "take", return_value=CheckRefused("fixture", "The restored candidate check failed.")):
+            lanes.take_refresh(requests.as_request(refresh), self.snapshot, {}, Check("fixture"), witness)
+        retry = requests.as_request(refresh).model_copy(update={"build": BUILD})
+        with (
+            patch.object(lanes, "refresh_testing", side_effect=self_move.InvitationCopyUnavailable("PBS is down.")),
+            patch.object(lanes, "retire_refresh_candidate"),
+            cast(TestCase, self).assertRaisesRegex(Stopped, "did not pass"),
+        ):
+            lanes.refresh(retry, 2)
 
     def test_review_opening_retries_while_another_lane_is_working(self) -> None:
         records(self.env, ReleaseReview).browse(self.number).unlink()
