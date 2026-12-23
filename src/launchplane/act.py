@@ -1156,7 +1156,7 @@ class Lanes:
     def require_restart(container: str, by: Witness, *, waiting: bool = False) -> None:
         if container in by.failed_bot_restarts:
             if waiting and not by.cancel_asked():
-                raise NeedsOperator("The previous bot did not restart. Cancel rollback to let Launchplane try it once more.")
+                raise NeedsOperator("The previous version couldn't restart. Cancel rollback to try it once more.")
             error = NeedsOperator if waiting else Stopped
             raise error(
                 f"{container} failed its heartbeat after an earlier restart by this request. Starting the bot again opens "
@@ -1180,7 +1180,7 @@ class Lanes:
             by.tell(f"{BOT_RESTART_REFUSED}{previous.container}", result.report)
             by.hold()
             self.host.stop_part(previous.container, by)
-            raise Stopped(f"The earlier build also failed its heartbeat on current data. {result.report}")
+            raise Stopped(f"The previous version couldn't restart on today's data. {result.report}")
         by.tell(f"Verified the earlier build on {previous.lane} after the failed handoff", None)
 
     def first_start_recorded(self, _step: steps.Initialize) -> bool:
@@ -1683,7 +1683,7 @@ class Lanes:
                 return steps.CopyRefused(action.destination, str(error))
             if not self.proxy.read().route_of(web_address).in_maintenance:
                 raise
-            raise Waiting(f"{error} The lane is behind the back soon page, so this is tried again until it is back.") from error
+            raise Waiting(f"{error} The site is in maintenance. Launchplane will try again.") from error
 
     def edit_route(self, action: steps.EditRoute, witness: Witness) -> Event:
         edit = self.proxy.edit(

@@ -17,14 +17,14 @@ KEPT: Final = (
     "again makes a new copy."
 )
 NOT_FINISHED: Final = (
-    "An earlier attempt of this request put the lane behind the back soon page and did not finish, so whether its update "
+    "An earlier attempt of this request put the site in maintenance and did not finish, so whether its update "
     "ran is not known and its copy is not used."
 )
 # How often one release asks for one old copy to be deleted. One still refused then is left to the next that switches.
 MOST_DELETIONS: Final = 2
 COPIED_FROM: Final = "Kept: the lane's data was copied from it by an earlier release."
 MODULE_UPDATE_SUFFIX: Final = "-update"
-FAILED_TO_REOPEN: Final = "The earlier build could not serve the current data. The Director decides how to recover."
+FAILED_TO_REOPEN: Final = "The previous version couldn't run on today's data."
 type Decided = plan.Step[MoveResult] | plan.StepBack | steps.CannotPutBack
 
 
@@ -90,7 +90,7 @@ def bring_back_for_release(of: Copying, *, require_director_after_failure: bool)
     if (
         require_director_after_failure
         and isinstance(restore, Wait)
-        and any(isinstance(event, steps.CheckRefused | steps.StartRefused) for event in of.done)
+        and any(isinstance(event, steps.CheckRefused | steps.StartRefused | steps.BackgroundServiceRefused) for event in of.done)
     ):
         return steps.OperatorWait(FAILED_TO_REOPEN)
     return restore
@@ -505,7 +505,7 @@ def recover_guest_rollback(move: Move, *, cancelling: bool) -> Decided | None:
     if route.in_maintenance:
         step = reopen_original(move)
         if move.product.single_instance and isinstance(step, steps.OperatorWait) and not cancelling:
-            return steps.OperatorWait("The previous bot did not restart. Cancel rollback to let Launchplane try it once more.")
+            return steps.OperatorWait("The previous version couldn't restart. Cancel rollback to try it once more.")
         return step
     active = lane.active
     if not recovering and active is not None and active.state is InstanceState.RUNNING:

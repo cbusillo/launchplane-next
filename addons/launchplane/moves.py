@@ -310,7 +310,13 @@ def keep_held_releases(pending: MoveRequest) -> MoveRequest:
 
 
 def admit_accepted(
-    store: RequestStore, review: ReleaseReview, proof: ReleaseInvitation, actor: int, *, hold_revision: str = ""
+    store: RequestStore,
+    review: ReleaseReview,
+    proof: ReleaseInvitation,
+    actor: int,
+    *,
+    hold_revision: str = "",
+    closed_handover: bool = False,
 ) -> MoveRequest:
     from .release_reviews import require_no_failed_copy
 
@@ -321,10 +327,13 @@ def admit_accepted(
         return store.keep_accepted(review, proof, actor, hold_revision=hold_revision)
 
     blockers = pending.filtered(lambda row: not waits_for_release_window(row)) if review.temporary_hotfix else pending
-    if release_blocker(blockers, proof.build):
+    parked = pending.filtered(lambda row: closed_handover and row.stands == Stands.WAITING and can_park_held_release(row))
+    if release_blocker(blockers - parked, proof.build):
         raise Refused("An operation is already waiting or working on testing or production.")
     if not review.temporary_hotfix:
         require_no_failed_copy(store, proof)
+    parked.record_end(Stands.REPLACED)
+    parked.flush_recordset(["stands"])
     replacement = store.keep_accepted(review, proof, actor)
     pending.record_end(Stands.REPLACED, {"replaced_by_id": replacement.id})
     return replacement
@@ -389,20 +398,31 @@ def cancel_on_host(env: api.Environment, visible: MoveRequest) -> http.Response:
     except ContainerHostError, DockerException, ProductError, ProxyError, RecordError, OSError:
         return error_response("Could not confirm the cancellation. Read the request and retry.", HTTPStatus.SERVICE_UNAVAILABLE)
     if reason := why_not_cancelled(kept):
-        if (
-            kept.rollback_to_id
-            and kept.cancel_refused
-            and kept.stands == Stands.WORKING
-            and visible.needs_operator
-            and product_description(visible["accepted_description"]).single_instance
-        ):
-            reason = "The switch already happened."
-            if not failed_bot_restarts(kept):
-                reason += " Launchplane will try the previous bot once more."
-            else:
-                reason += " Open the request to see why production could not reopen."
+        if kept.rollback_to_id and kept.cancel_refused:
+            return late_rollback_cancel(visible, kept)
         return error_response(reason, HTTPStatus.CONFLICT)
     return located(kept, number, HTTPStatus.OK if kept.stands == Stands.CANCELLED else HTTPStatus.ACCEPTED)
+
+
+def late_rollback_cancel(row: MoveRequest, kept: Kept) -> http.Response:
+    from .recovery import version
+
+    earlier = row["rollback_of_id"]
+    if (
+        earlier
+        and kept.stands == Stands.WORKING
+        and row.needs_operator
+        and product_description(row["accepted_description"]).single_instance
+    ):
+        label = version(earlier)
+        reason = (
+            f"Launchplane already tried to restart {label}."
+            if failed_bot_restarts(kept)
+            else f"Launchplane will check whether it can restart {label}."
+        )
+    else:
+        reason = "The switch already happened."
+    return json_response({"error": reason, "code": "cancel_too_late"}, HTTPStatus.CONFLICT)
 
 
 def cancellation_permission(env: api.Environment, row: MoveRequest, *, director_session: bool = False) -> str:

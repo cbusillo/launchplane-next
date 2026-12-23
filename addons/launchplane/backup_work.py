@@ -18,6 +18,7 @@ from launchplane.record import Stands
 from launchplane.steps import Stop
 from launchplane.updating import FAILED_TO_REOPEN
 
+from .description import product_description
 from .requests import MoveRequest, records
 
 if TYPE_CHECKING:
@@ -74,7 +75,7 @@ class ProductionStorage:
 def current_production(lane: LaneReading) -> RunningInstance:
     serving = lane.active
     if not is_loaded_as_written(lane.route) or serving is None or not serving.build or serving.other_image:
-        raise RefreshWaiting("The production data source could not be confirmed.", "Production operator")
+        raise RefreshWaiting("Launchplane can't tell which version is live.", "Production operator")
     return serving
 
 
@@ -84,7 +85,12 @@ def failed_to_reopen(row: MoveRequest) -> bool:
         and row.lane == "production"
         and row.product != CONTROL_PRODUCT
         and (row["rollback_to_id"] or row["release_review_id"].temporary_hotfix)
-        and row.error == FAILED_TO_REOPEN
+        and row.error
+        in (
+            FAILED_TO_REOPEN,
+            "The earlier build could not serve the current data. The Director decides how to recover.",
+        )
+        and product_description(row["accepted_description"]).database is not None
     )
 
 

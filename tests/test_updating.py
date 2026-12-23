@@ -316,7 +316,7 @@ def test_control_release_keeps_maintenance_until_the_switch_or_return_is_proven(
         control.proxy.failing.add(old)
 
     if scenario in {"unproven", "incompatible"}:
-        reason = "opened during" if not proven else "The Director decides how to recover"
+        reason = "opened during" if not proven else "The previous version couldn't run on today's data"
         with pytest.raises(NeedsOperator, match=reason):
             control.release()
         assert control.serving == BACK_SOON
@@ -905,7 +905,7 @@ def test_a_second_hotfix_can_reopen_after_both_builds_fail_unless_a_writer_is_un
 
     monkeypatch.setattr(proxy, "why_web_address_fails", failed_public)
     candidate = BUILD_B.model_copy(update={"lane": "production", "settings_revision": TK_UPDATING.settings_revision})
-    with pytest.raises(NeedsOperator, match="The Director decides how to recover"):
+    with pytest.raises(NeedsOperator, match="The previous version couldn't run on today's data"):
         lanes.move_with_backup(
             candidate,
             GENERATION,
@@ -1960,7 +1960,7 @@ def name_of_the_candidate() -> str:
 def test_a_start_docker_refuses_behind_the_back_soon_page_does_not_end_the_request_with_the_lane_frozen() -> None:
     lanes, proxy, old = serving()
     proxy.host.commands_refused = {f"make {name_of_the_candidate()}"}
-    with pytest.raises(Waiting, match="behind the back soon page, so this is tried again"):
+    with pytest.raises(Waiting, match="The site is in maintenance"):
         lanes.move(BUILD_B, GENERATION, 1, first())
     proxy.host.commands_refused = set()
     proxy.host.actions.clear()

@@ -19,14 +19,6 @@
         <field name="model">launchplane.lane</field>
         <field name="arch" type="xml">
             <form create="0" edit="0" delete="0" js_class="launchplane_recovery_lane" disable_autofocus="1">
-                <header>
-                    <button name="action_rollback" type="object" string="Roll back" class="btn-primary lp_recovery_primary"
-                            invisible="not recovery_can_rollback"/>
-                    <button name="action_hotfix" type="object" string="Start hotfix"
-                            invisible="not recovery_can_hotfix"/>
-                    <button name="action_cancel_rollback" type="object" string="Cancel rollback"
-                            invisible="not recovery_can_stop"/>
-                </header>
                 <sheet>
                     <field name="recovery_can_rollback" invisible="1"/>
                     <field name="recovery_can_hotfix" invisible="1"/>
@@ -39,22 +31,33 @@
                         <p>Production <span class="badge text-bg-secondary ms-2" invisible="not recovery_held">Releases on hold</span></p>
                     </div>
                     <field name="recovery_health_good" invisible="1"/>
+                    <field name="recovery_closed" invisible="1"/>
                     <div role="status" class="alert alert-success" invisible="not recovery_health or not recovery_health_good">
                         <field name="recovery_health"/>
                     </div>
                     <div role="status" class="alert alert-danger" invisible="not recovery_health or recovery_health_good">
                         <field name="recovery_health"/>
                     </div>
-                    <p class="mb-2" invisible="not recovery_live">
+                    <p class="mb-2" invisible="not recovery_live or recovery_closed">
                         <strong><field name="recovery_live"/></strong>
-                        <field name="recovery_live_id" class="ms-2 small" invisible="not recovery_live_id"/>
                     </p>
-                    <p role="status" invisible="not recovery_progress">
-                        <field name="recovery_progress"/>
-                        <field name="recovery_request_id" class="ms-2 small"/>
-                        <button name="action_recovery_testing" type="object" string="Open Testing"
-                                class="btn-link p-0 ms-2" invisible="not recovery_open_testing"/>
-                    </p>
+                    <p role="status" class="mb-2" invisible="not recovery_progress"><field name="recovery_progress"/></p>
+                    <div class="o_statusbar_buttons d-flex align-items-center flex-wrap gap-2"
+                         invisible="not recovery_can_rollback and not recovery_can_hotfix and not recovery_can_stop">
+                        <button name="action_rollback" type="object" string="Roll back" class="btn-primary"
+                                invisible="not recovery_can_rollback"/>
+                        <button name="action_hotfix" type="object" string="Start hotfix" class="btn-primary"
+                                invisible="not recovery_can_hotfix"/>
+                        <button name="action_cancel_rollback" type="object" string="Cancel rollback" class="btn-secondary"
+                                invisible="not recovery_can_stop"/>
+                    </div>
+                    <div class="d-flex align-items-center gap-3" invisible="not recovery_request_id and not recovery_open_testing">
+                        <field name="recovery_request_id" invisible="1"/>
+                        <button name="action_recovery_details" type="object" string="View details" class="btn-link p-0"
+                                invisible="not recovery_request_id"/>
+                        <button name="action_recovery_testing" type="object" string="Open Testing" class="btn-link p-0"
+                                invisible="not recovery_open_testing"/>
+                    </div>
                     <group invisible="recovery_live">
                         <field name="product"/><field name="lane"/><field name="serving_build"/>
                         <field name="condition"/><field name="work"/>
@@ -64,13 +67,7 @@
                                decoration-warning="backup_status" invisible="not backup_status"/>
                         <field name="last_backup" string="Latest testing copy"/>
                     </group>
-                    <group invisible="not recovery_live">
-                        <field name="condition" invisible="recovery_health or not condition"/>
-                        <field name="work" invisible="recovery_progress or not work"/>
-                        <field name="last_move_id" string="Last move result"
-                               invisible="not last_move_id or last_move_id in [recovery_live_id, recovery_request_id]"/>
-                    </group>
-                    <group invisible="not problems"><field name="problems"/></group>
+                    <group invisible="not problems or recovery_live"><field name="problems"/></group>
                 </sheet>
             </form>
         </field>
