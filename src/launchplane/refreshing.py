@@ -27,7 +27,7 @@ def addon_roots():
             root = Path(path).resolve(strict=True)
         except (OSError, RuntimeError):
             continue
-        if root.is_dir() and root not in (Path('/odoo/addons'), Path('/odoo/odoo/addons')):
+        if root.is_dir() and root not in (Path('/odoo/addons'), Path('/odoo/odoo/addons'), Path('/opt/enterprise')):
             found.add(root)
     return sorted(found, key=lambda root: len(root.parts), reverse=True)
 
