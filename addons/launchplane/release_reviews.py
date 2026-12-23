@@ -45,7 +45,7 @@ from .client import is_client
 from .controllers import browser_problem, current, has_browser_session, json_response
 from .hosts import default_host_record, lane_host
 from .merges import client_note, note_title
-from .moves import SLUG, admit_accepted, release_blocker, release_work
+from .moves import SLUG, admit_accepted, release_blocker, review_work
 from .operations import OperationsUnavailable, Reply, call_operation
 from .people import has_group, is_director, is_director_client, is_seat, production_id
 from .report_links import product_report_link
@@ -632,7 +632,7 @@ def retry_accepted_release(store: RequestStore, review: ReleaseReview, intent: M
         return
     if refusal := review._refusal(accepting=True):  # pyright: ignore[reportPrivateUsage]
         raise ReviewNotReady(refusal, refusal_actor(refusal))
-    if blocker := release_work(review, lock=True)[:1]:
+    if blocker := review_work(review, lock=True)[:1]:
         raise lane_work_wait(blocker, review.env)
     row = store.replace_release(previous)
     store.wait_for_release_hours(row, datetime.now(UTC).replace(tzinfo=None))
@@ -1051,7 +1051,7 @@ def review_wait(review: ReleaseReview, env: api.Environment, *, include_lane_wor
         return {"error": refusal, "next_actor": refusal_actor(refusal)}
     if review.temporary_hotfix:
         return None
-    if include_lane_work and (blocker := release_blocker(release_work(review), str(review.build))):
+    if include_lane_work and (blocker := release_blocker(review_work(review), str(review.build))):
         wait = lane_work_wait(blocker, env)
         return {"error": str(wait), "next_actor": wait.actor}
     return None
