@@ -2847,14 +2847,19 @@ class TestReleaseReviews(HttpCase):
         self.assertIsNone(self.store.take_up(queued.ids[0]))
         self.assertFalse(queued["attempt_ids"])
 
-    def test_a_started_testing_move_still_blocks_acceptance(self) -> None:
-        queued = self._testing_request(BASELINE, requested=False)
-        queued.write({"agent_move": True, "stands": Stands.WORKING})
+    def test_started_or_release_bound_testing_work_still_blocks_acceptance(self) -> None:
         self._sign_in(self.client)
+        queued = self._testing_request(BASELINE)
+        queued.agent_move = True
         with (
             patch.object(release_reviews, "call_operation", self._socket),
             patch.object(release_reviews, "observe", return_value=self.reading),
         ):
+            self.assertEqual(self._post("accept").status_code, 409)
+            queued.stands = Stands.CANCELLED
+            queued.flush_recordset(["stands"])
+            active = self._testing_request(BASELINE, requested=False)
+            active.write({"agent_move": True, "stands": Stands.WORKING})
             self.assertEqual(self._post("accept").status_code, 409)
         self.assertFalse(records(self.env, ReleaseReview).browse(self.number).decision)
 
@@ -4897,11 +4902,11 @@ class TestReleaseReviews(HttpCase):
         actor = self.env(user=self._director().ids[0], su=False)
         asked = Asked(product=str(self.product.name), lane="testing", work=Work.MOVE, build=BUILD)
         queued = records(self.env, MoveRequest).browse(self.store.admit(asked, self.env.uid, "queued", agent=True).id)
-        with patch.object(hotfix, "observe", return_value=reading) as observed:
+        with patch.object(hotfix, "observe", autospec=True, return_value=reading) as observed:
             reply = hotfix.hotfix_from_session(
                 actor, {"product": str(self.product.name), "build": BASELINE, "reason": "Checkout unavailable", "key": "repair"}
             )
-        self.assertEqual(observed.call_args.args[2], BASELINE)
+        observed.assert_called_once_with(ANY, self.product, BASELINE, without_backup=True)
         self.assertEqual(reply.status, 202, reply.body)
         if not isinstance(reply.body, dict):
             raise AssertionError("No hotfix receipt.")
