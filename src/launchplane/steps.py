@@ -1,7 +1,7 @@
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
-from typing import Literal
+from typing import Final, Literal
 
 from pydantic import BaseModel, Field
 
@@ -10,6 +10,8 @@ from launchplane.host_backup import BackupRefusal
 from launchplane.instance import DEFAULT_HTTP_PORT, DataSet, DataSetUse, LaneBuild
 from launchplane.sizing import Limit
 from launchplane.test_settings import TestEndpoint
+
+PUBLIC_ADDRESS_REQUIRED: Final = "Set the product's Public production address before releasing its declared website page."
 
 
 class Outcome(StrEnum):
@@ -20,6 +22,7 @@ class Outcome(StrEnum):
     SERVING = "serving"
     CHECK_FAILED = "check failed"
     NOT_UPDATED = "not updated"
+    REFRESH_UNAVAILABLE = "refresh unavailable"
     BACKGROUND_SERVICE_FAILED = "background service failed"
 
 
@@ -268,6 +271,8 @@ class Check:
     heartbeat: bool = False
     port: int = DEFAULT_HTTP_PORT
     events: bool = False
+    website_url: str | None = None
+    match_origin: bool = False
 
 
 # The update of the product's kind, run once to its end by the build in `container`, on a copy of the lane's data and

@@ -11,7 +11,15 @@ from aiohttp import ClientError, ClientSession, ClientTimeout, DummyCookieJar, T
 from aiohttp.abc import ResolveResult
 
 from launchplane.down_alert import Outcome as Outcome
-from launchplane.proxy import access_refused, health_status_ok, health_url, page_redirect, page_text, product_page_identity
+from launchplane.proxy import (
+    access_refused,
+    health_status_ok,
+    health_url,
+    https_host,
+    page_redirect,
+    page_text,
+    product_page_identity,
+)
 
 REFERENCE: Final = "https://www.google.com/generate_204"
 SITE_UNREACHABLE: Final = "Site unreachable"
@@ -44,12 +52,10 @@ class PublicAddressError(ValueError):
 
 def public_url(address: str, *, allow_query: bool = False) -> SplitResult:
     url = urlsplit(address)
-    host = url.hostname
+    host = https_host(url)
     if (
-        url.scheme != "https"
-        or not host
+        not host
         or not DNS_NAME.fullmatch(host)
-        or url.netloc.lower() not in (host, f"{host}:443")
         or (url.query and not allow_query)
         or url.fragment
         or any(ord(char) <= 32 or char == "\\" for char in address)

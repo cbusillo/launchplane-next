@@ -1,6 +1,7 @@
 from collections.abc import Callable, Collection, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Final
+from urllib.parse import urlsplit
 
 from launchplane.gate import Answer as GateAnswer
 from launchplane.instance import (
@@ -349,6 +350,8 @@ class Move:
     testing_settings_change: bool = False
     rollback_verified: bool = False
     original_instance: RunningInstance | None = None
+    public_address: str | None = None
+    check_website: bool = True
 
     @property
     def lane(self) -> LaneReading:
@@ -702,6 +705,11 @@ def switch_or_check(
         if proofs - completed:
             return Stop("The candidate has unchecked services. Refresh testing to verify the test accounts before switching.")
     check = move.product.check(candidate.container, events=move.target.run.events or candidate.events)
+    if move.check_website and odoo and odoo.website_path and move.target.lane in {"testing", "production"}:
+        production = move.target.lane == "production"
+        address = move.public_address if production else f"https://{move.lane.web_address}"
+        url = urlsplit(address)._replace(path=odoo.website_path).geturl() if address else None
+        check = replace(check, website_url=url, match_origin=production)
     if not is_checked(candidate, check, move.done):
         return check
     if legacy and odoo and (detail := odoo.testing.image_detail):

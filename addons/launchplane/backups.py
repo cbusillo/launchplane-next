@@ -24,7 +24,7 @@ class InvitationBackup:
     product: str
     build: str
     data_set: str
-    snapshot: Snapshot
+    snapshot: Snapshot | None
     invited_at: datetime
 
 
@@ -59,6 +59,8 @@ class AcceptedRelease:
     first_live_release: bool = False
     prelaunch: bool = False
     settings_change: bool = False
+    public_address: str | None = None
+    rollback: bool = False
 
     @property
     def first_production(self) -> bool:
