@@ -110,7 +110,7 @@ def website() -> None:
     register_bed_website(PRODUCT)
     source = SERVER.read_bytes()
     on_scratch_with_bytes(
-        f"docker build --quiet --tag {BUILD} -",
+        f"docker build --progress=plain --tag {BUILD} -",
         b"FROM python:3.15-slim\nCOPY <<'PY' /serve.py\n" + source + b'PY\nCMD ["python", "/serve.py"]\n',
     )
 

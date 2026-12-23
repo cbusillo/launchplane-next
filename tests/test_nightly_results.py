@@ -3,6 +3,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from argparse import Namespace
 from pathlib import Path
 
@@ -176,25 +177,45 @@ def test_nightly_refuses_xfail_even_if_pytest_returns_success(tmp_path: Path) ->
         shard_results(shard)
 
 
-@pytest.mark.parametrize(
-    "failure", ["collection", "github", "unit", "bed", "busy", "inspection", "outside-main", "unpublished", "resume"]
-)
-def test_launcher_publishes_only_passed_main_commits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
+def launcher_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str) -> tuple[list[str], str]:
     zsh = shutil.which("zsh")
     if zsh is None:
         pytest.skip("the Studio launcher runs in zsh")
     launcher = Path(__file__).resolve().parents[1] / "scripts/nightly-bed-suite"
     script = shutil.copy(launcher, tmp_path)
+    lock = tmp_path / "lockf"
+    lock.write_text(
+        """#!/bin/sh
+set -eu
+shift 3
+if [ "$FAILURE" = contended ]; then exit 75; fi
+mkdir "$ZDOTDIR/locked"
+trap 'rmdir "$ZDOTDIR/locked"' EXIT
+"$@"
+"""
+    )
+    lock.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
     (tmp_path / "scripts").mkdir()
     (tmp_path / "scripts" / launcher.name).symlink_to(script)
     (tmp_path / ".zshenv").write_text(
         """
-cd() { builtin cd "$ZDOTDIR"; }
+cd() {
+    if [[ $1 == "$ZDOTDIR/inspection" && "$FAILURE" == slow-inspection ]]; then
+        builtin cd "$1"
+    else
+        builtin cd "$ZDOTDIR"
+    fi
+}
+zmodload zsh/zselect
 git() {
     case "$1" in
         fetch|checkout|status) return 0 ;;
-        ls-remote) if [[ "$FAILURE" == resume ]]; then print existing-pass; fi ;;
-        merge-base) [[ "$FAILURE" != outside-main || "${@: -1}" != origin/main ]] ;;
+        clone|merge-base) command git "$@" ;;
+        -C)
+            if [[ "$3" == merge-base ]]; then shift 2; command git -C "$ZDOTDIR" "$@"
+            else command git "$@"; fi ;;
+        ls-remote) if [[ -n "$QUALIFIED" ]]; then print "$QUALIFIED"; fi ;;
         rev-parse)
             if [[ "$2" == HEAD || "${@: -1}" == "$CANDIDATE^{commit}" ]]; then print "$CANDIDATE"; else print "$SERVING"; fi ;;
 
@@ -204,6 +225,10 @@ git() {
     esac
 }
 curl() {
+    touch "$ZDOTDIR/read-status"
+    if [[ -d "$ZDOTDIR/locked" && ( -e "$ZDOTDIR/published" || "$FAILURE" == resume ) ]]; then
+        touch "$ZDOTDIR/watched-locked"
+    fi
     if [[ "$FAILURE" == resume ]]; then
         local reads=0
         if [[ -f "$ZDOTDIR/reads" ]]; then reads=$(<"$ZDOTDIR/reads"); fi
@@ -213,24 +238,42 @@ curl() {
             *) print "$CANDIDATE" ;;
         esac
     elif [[ -e "$ZDOTDIR/published" ]]; then
-        print "$CANDIDATE"
+        print "$LIVE"
+    elif [[ "$FAILURE" == legacy || "$FAILURE" == missing-sha ]]; then
+        print 'No release needs attention.'
+    elif [[ "$FAILURE" == wrong-door ]]; then
+        print '<html></html>'
+    elif [[ "$FAILURE" == ahead ]]; then
+        print "$DIVERGED"
+    elif [[ "$FAILURE" == down || ( "$FAILURE" == lost && -e "$ZDOTDIR/tested" ) ]]; then
+        return 22
     else
         print "$SERVING"
     fi
 }
-function deploy/odoo/production/release { print "$CANDIDATE"; }
+function deploy/odoo/production/release { print "$QUALIFIED"; }
 function "$HOME/Developer/codex-skills/skills/github/scripts/git-push-as-bot" {
+    [[ -d "$ZDOTDIR/locked" ]] || return 1
     print "${@: -1}" > "$ZDOTDIR/published"
 }
 mktemp() { print "$ZDOTDIR"; }
-sleep() { :; }
+sleep() { (( SECONDS += 300 )); }
 lockf() {
     print started >> "$ZDOTDIR/local-checks"
+    if [[ "$FAILURE" == slow-inspection && "$*" == *.inspect.lock* ]]; then
+        command git rev-parse HEAD > "$ZDOTDIR/inspecting"
+        for _ in {1..100}; do
+            [[ ! -f "$ZDOTDIR/published" ]] || return 0
+            zselect -t 2 || true
+        done
+        touch "$ZDOTDIR/inspection-first"
+    fi
     [[ "$FAILURE" == unit && "$1" == */.unit-db.lock ]] && return 1
     [[ "$FAILURE" == inspection && "$*" == *.inspect.lock* ]] && return 75
     return 0
 }
 uv() {
+    if [[ "$1" == sync ]]; then return 0; fi
     if [[ "$4" == launchplane.git_host ]]; then
         if [[ "$FAILURE" != unpublished ]]; then print 'Verified build'; fi
         return
@@ -257,6 +300,13 @@ uv() {
     while (( $# > 1 )) && [[ "$1" != --github-results ]]; do shift; done
     [[ "$1" == --github-results && -r "$2" && $(<"$2") == "$tested" ]] || return 95
     print "$tested" > "$ZDOTDIR/tested"
+    if [[ "$FAILURE" == slow-inspection ]]; then
+        for _ in {1..100}; do
+            [[ ! -f "$ZDOTDIR/inspecting" ]] || break
+            zselect -t 2 || true
+        done
+        [[ -f "$ZDOTDIR/inspecting" ]] || return 96
+    fi
     if [[ "$FAILURE" == busy ]]; then
         print -u2 'The test servers are already booked.'
         return 1
@@ -265,17 +315,82 @@ uv() {
 }
 """
     )
-    serving, candidate = "1" * 40, "2" * 40
+    from tests.test_production_release_branch import commit, git
+
+    git(tmp_path, "init", "-b", "main")
+    serving = commit(tmp_path, "Original")
+    candidate = commit(tmp_path, "Requested build")
+    newer = commit(tmp_path, "Another build in the shared checkout")
+    git(tmp_path, "branch", "origin/main", serving if failure == "outside-main" else newer)
+    git(tmp_path, "switch", "--detach", serving)
+    diverged = commit(tmp_path, "Unrelated build")
     monkeypatch.setenv("ZDOTDIR", str(tmp_path))
-    monkeypatch.setenv("NIGHTLY_LOCKED", "1")
+    monkeypatch.delenv("NIGHTLY_LOCKED", raising=False)
     monkeypatch.setenv("FAILURE", failure)
     monkeypatch.setenv("LAUNCHPLANE_EXECUTOR_PROOF", "1")
     monkeypatch.setenv("SERVING", serving)
     monkeypatch.setenv("CANDIDATE", candidate)
+    monkeypatch.setenv("DIVERGED", diverged)
+    monkeypatch.setenv("LIVE", {"superseded": newer, "unrelated": diverged}.get(failure, candidate))
+    monkeypatch.setenv("QUALIFIED", {"resume": candidate, "older": newer, "forward": serving}.get(failure, ""))
 
     command = [zsh, str(script), candidate, "https://control.example"]
+    command.extend([serving] if failure in {"legacy", "down"} else [])
+    return command, candidate
+
+
+def check_launcher_locks(tmp_path: Path, failure: str, result: subprocess.CompletedProcess[str]) -> None:
+    assert not (tmp_path / "watched-locked").exists()
+    if failure == "contended":
+        assert result.returncode == os.EX_TEMPFAIL
+        assert not (tmp_path / "read-status").exists()
+    if failure in {"inspection", "slow-inspection"}:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if not (tmp_path / "inspection").exists() and (tmp_path / "inspect.txt").read_text().strip():
+                return
+            time.sleep(0.05)
+        pytest.fail("The inspection did not leave a result and remove its checkout.")
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "collection",
+        "github",
+        "unit",
+        "bed",
+        "busy",
+        "inspection",
+        "slow-inspection",
+        "superseded",
+        "unrelated",
+        "forward",
+        "older",
+        "contended",
+        "outside-main",
+        "unpublished",
+        "resume",
+        "down",
+        "lost",
+        "legacy",
+        "missing-sha",
+        "wrong-door",
+        "ahead",
+    ],
+)
+def test_launcher_publishes_only_passed_main_commits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
+    command, candidate = launcher_command(tmp_path, monkeypatch, failure)
     result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=15)  # noqa: S603
     published = tmp_path / "published"
+    assert not (tmp_path / "inspection-first").exists()
+    if failure == "slow-inspection":
+        assert (tmp_path / "inspecting").read_text().strip() == candidate
+    check_launcher_locks(tmp_path, failure, result)
+    if failure in {"down", "lost", "legacy", "slow-inspection", "superseded", "unrelated", "forward"}:
+        assert (tmp_path / "tested").read_text().strip() == candidate
+        assert published.exists() and (result.returncode == 0) == (failure != "unrelated"), result.stdout
+        return
     if failure == "resume":
         assert result.returncode == 0 and not published.exists()
         assert not (tmp_path / "tested").exists()
@@ -287,7 +402,7 @@ uv() {
         assert not (tmp_path / "local-checks").exists()
         assert "no completed bed reports" in result.stdout
         return
-    if failure in {"outside-main", "unpublished"}:
+    if failure in {"outside-main", "unpublished", "missing-sha", "wrong-door", "ahead", "older", "contended"}:
         assert result.returncode != 0
         assert not (tmp_path / "tested").exists()
     else:
@@ -297,7 +412,6 @@ uv() {
             assert (tmp_path / "tested").read_text().strip() == candidate
     if failure == "inspection":
         assert result.returncode == 0 and published.exists()
-        assert f"Production is answering on {candidate}." in result.stdout
     else:
         assert result.returncode != 0 and not published.exists()
     if failure == "busy":

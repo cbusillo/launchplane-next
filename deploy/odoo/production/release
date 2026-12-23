@@ -86,8 +86,12 @@ refs=$(release_refs)
 marker=$(ref_revision "$passed_ref" "$refs")
 refusal=private/release-status/bed-pass-refused
 if [[ ! $marker =~ ^[0-9a-f]{40}$ ]]; then rm -f "$refusal"; exit 0; fi
-web=$(docker compose ps -q odoo)
+web=$(python3 "$runner/host_files.py" installed-web)
 current=$(docker inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$web")
+if [[ ! $current =~ ^[0-9a-f]{40}$ ]]; then
+    echo 'Cannot read a revision label on the installed Odoo service container.' >&2
+    exit 1
+fi
 if [[ $marker == "$current" ]]; then rm -f "$refusal"; exit 0; fi
 if [[ ! -d $source ]]; then git init --bare -q "$source"; fi
 main=$(ref_revision "$main_ref" "$refs")
@@ -110,17 +114,20 @@ if [[ -f $state/rejected-production ]] && [[ $(<"$state/rejected-production") ==
 preflight=$state/preflight-refused
 preflight_delay=0
 if [[ -f $preflight ]]; then
-    read -r refused serving minimum retry_at delay < "$preflight"
+    read -r refused serving _ retry_at delay < "$preflight"
     if [[ $refused == "$revision" && $serving == "$current" ]]; then
         if (( $(date +%s) < ${retry_at:-0} )); then exit 0; fi
         preflight_delay=${delay:-0}
-        if (( minimum > 0 )); then
-            available=$(df -PB1 "$state" | awk 'NR == 2 {print $4}')
-            if (( available < minimum )); then exit 0; fi
-        fi
     fi
 fi
-git -C "$source" merge-base --is-ancestor "$current" "$revision" 2>/dev/null || exit 0
+if ! git -C "$source" cat-file -e "$current^{commit}" 2>/dev/null; then
+    echo 'Release waits: the installed Odoo revision is missing from the fetched history.' >&2
+    exit 0
+fi
+if ! is_on_main "$current" "$revision"; then
+    echo 'Release waits: the tested commit does not descend from the installed Odoo revision.' >&2
+    exit 0
+fi
 
 lock_result=0
 flock -n -E 75 "$state/upgrade.lock" true || lock_result=$?
@@ -174,18 +181,15 @@ if [[ $latest_main != "$main" ]]; then
     latest_main=$(git -C "$source" rev-parse "$main_ref")
 fi
 is_on_main "$revision" "$latest_main" || exit 0
-rm -f "$state/minimum-free"
 result=0
 LAUNCHPLANE_UPGRADE_DIRECTORY="$PWD" "$runner/upgrade-offline" --release "$candidate" "$revision" "$run" "$stage/deploy/odoo" "$current" || result=$?
 if (( result )); then
     if (( result == 75 )) && [[ ! -f $state/pending && ! -f $state/activating ]]; then
         exit 0
     fi
-    minimum=0
-    if [[ -f $state/minimum-free ]]; then minimum=$(<"$state/minimum-free"); fi
     delay=$((preflight_delay ? preflight_delay * 2 : 300))
     if (( delay > 1800 )); then delay=1800; fi
-    printf '%s %s %s %s %s\n' "$revision" "$current" "$minimum" "$(( $(date +%s) + delay ))" "$delay" > "$preflight.new"
+    printf '%s %s 0 %s %s\n' "$revision" "$current" "$(( $(date +%s) + delay ))" "$delay" > "$preflight.new"
     mv "$preflight.new" "$preflight"
     recover
     if ! grep -Fxq "LAUNCHPLANE_PRODUCTION_REVISION=$revision" .env; then

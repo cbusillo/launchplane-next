@@ -1,6 +1,8 @@
 import json
 import os
 import shlex
+import subprocess
+import sys
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -23,7 +25,7 @@ def answer(change: str) -> dict[str, int | str]:
     return json.loads(on_control(f"cat {FIXTURE}/{change}.json"))
 
 
-def publish(change: str, *, event: str = "push", stale: bool = False, qualified: bool = True) -> None:
+def publish(change: str, *, event: str = "push", stale: bool = False, qualified: bool = True, repair: bool = False) -> None:
     candidate = answer(change)
     revision = str(candidate["revision"])
     main = str(candidate.get("main", revision))
@@ -45,6 +47,15 @@ def publish(change: str, *, event: str = "push", stale: bool = False, qualified:
                 "skipped": {},
             }
         )
+        if repair:
+            on_control(
+                f"set -eu; cd {FIXTURE}; printf '%s' {response} > current.json; "
+                f"git -C source.git update-ref refs/heads/main {main}; "
+                f"bash source.git/tests/production_release_launcher {revision}",
+                given=receipt,
+                timeout=420,
+            )
+            return
         marker = on_control(
             f"blob=$({ref} hash-object -w --stdin) && "
             f"tree=$(printf '100644 blob %s\tbed-suite-pass\n' \"$blob\" | {ref} mktree) && "
@@ -208,9 +219,46 @@ def test_tip_release_keeps_data_and_recovers_before_activation(door: requests.Se
     check_release_data_and_backups()
 
 
+def repair_stopped_site(door: requests.Session) -> None:
+    on_control(f"test -f {FIXTURE}/source.git/tests/production_release_launcher && cd {DEPLOY} && docker compose stop door odoo")
+    assert door.get(URL + "/launchplane/release-status?revision=1", timeout=10).status_code >= 500
+    subprocess.run([sys.executable, "-m", "pytest", "-q", "tests/test_nightly_results.py", "-k", "launcher"], check=True)
+    publish("good", repair=True)
+    wait_for(lambda: "production released" in release_result("good"), 60)
+    assert serving() == [str(answer("good")["revision"])] * 2
+    check_door(door, "good")
+    assert odoo_shell("print(env['ir.config_parameter'].get_str('step43.release-proof'))").strip() == "original"
+
+
+def check_repair_refusals() -> None:
+    stack = f"cd {DEPLOY} && docker compose"
+    before = on_control(f"{stack} ps -aq | sort")
+    timer = UNIT.removesuffix(".service") + ".timer"
+    on_control(f"systemctl stop {timer}")
+    try:
+        publish("failed-check")
+        on_control(f"systemctl start {UNIT}", timeout=60)
+        assert not release_result("failed-check")
+        assert on_control(f"{stack} ps -aq | sort") == before
+        on_control(f"{stack} pause db")
+        try:
+            publish("activating")
+            on_control(f"systemctl start {UNIT}", timeout=90)
+            assert not release_result("activating")
+            on_control(f"cd {DEPLOY} && test ! -e offline-backups/pending && test ! -e offline-backups/activating")
+            assert on_control(f"{stack} ps -aq | sort") == before
+        finally:
+            on_control(f"{stack} unpause db")
+    finally:
+        publish("good")
+        on_control(f"systemctl start {timer}")
+
+
 def test_tip_release_keeps_data_and_recovers_during_activation(door: requests.Session) -> None:
-    original = seed_release_data()
-    check_candidates(door, original, ("good", "activating", *PUBLIC_FAILURES, "reopened", "final"))
+    seed_release_data()
+    repair_stopped_site(door)
+    check_repair_refusals()
+    check_candidates(door, serving(), ("activating", *PUBLIC_FAILURES, "reopened", "final"))
 
 
 def test_final_release_keeps_the_attachment_and_recent_backups() -> None:
