@@ -253,6 +253,16 @@ def release_work(review: ReleaseReview, *, lock: bool = False) -> MoveRequest:
     return pending.filtered(lambda row: row.stands in (Stands.WORKING, Stands.WAITING))
 
 
+def review_work(review: ReleaseReview, *, lock: bool = False) -> MoveRequest:
+    pending = release_work(review, lock=lock)
+    queued = pending.filtered(lambda row: row.lane == "testing" and row.stands == Stands.WAITING and not row["attempt_ids"])
+    return pending - queued.filtered(
+        lambda row: (
+            (row.agent_move and not release_bound(row)) or (review.temporary_hotfix and row.work == Work.REFRESH and bool(row.build))
+        )
+    )
+
+
 def release_blocker(pending: MoveRequest, build: str) -> MoveRequest:
     return pending.filtered(
         lambda row: (
@@ -269,9 +279,7 @@ def release_blocker(pending: MoveRequest, build: str) -> MoveRequest:
 def admit_accepted(store: RequestStore, review: ReleaseReview, proof: ReleaseInvitation, actor: int) -> MoveRequest:
     from .release_reviews import require_no_failed_copy
 
-    pending = release_work(review, lock=True)
-    if review.temporary_hotfix:
-        pending = pending.filtered(lambda row: row.work != Work.REFRESH or not row.build)
+    pending = review_work(review, lock=True)
     blockers = pending.filtered(lambda row: not waits_for_release_window(row)) if review.temporary_hotfix else pending
     if release_blocker(blockers, proof.build):
         raise Refused("An operation is already waiting or working on testing or production.")
