@@ -192,10 +192,20 @@ def check_candidates(door: requests.Session, original: list[str], cases: tuple[s
         assert "restore" not in on_control(f"test -e {DEPLOY}/offline-backups/pending && echo restore || true")
 
 
+def check_release_data_and_backups() -> None:
+    attachment = odoo_shell("print(env['ir.attachment'].search([('name','=','step43-paired.bin')], limit=1).raw.content.decode())")
+    assert attachment.strip() == "paired control data"
+    archive_count = on_control(f"find {DEPLOY}/offline-backups -name control.zip").splitlines()
+    assert len(archive_count) == 3
+    assert not on_control(f"find {DEPLOY}/offline-backups -name control.zip.partial").strip()
+    assert release_result("good")
+
+
 def test_tip_release_keeps_data_and_recovers_before_activation(door: requests.Session) -> None:
     original = seed_release_data()
     assert_refuses_unqualified_release(door, original)
     check_candidates(door, original, ("failed-check", "good", "failed-reader", "failed-worker", "pulled", *INTERRUPTED_RELEASES))
+    check_release_data_and_backups()
 
 
 def test_tip_release_keeps_data_and_recovers_during_activation(door: requests.Session) -> None:
@@ -204,12 +214,7 @@ def test_tip_release_keeps_data_and_recovers_during_activation(door: requests.Se
 
 
 def test_final_release_keeps_the_attachment_and_recent_backups() -> None:
-    attachment = odoo_shell("print(env['ir.attachment'].search([('name','=','step43-paired.bin')], limit=1).raw.content.decode())")
-    assert attachment.strip() == "paired control data"
-    archive_count = on_control(f"find {DEPLOY}/offline-backups -name control.zip").splitlines()
-    assert len(archive_count) == 3
-    assert not on_control(f"find {DEPLOY}/offline-backups -name control.zip.partial").strip()
-    assert release_result("good")
+    check_release_data_and_backups()
 
 
 def test_release_retries_the_same_revision_after_the_backup_releases_its_lock() -> None:
