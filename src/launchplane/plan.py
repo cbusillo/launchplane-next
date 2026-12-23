@@ -354,6 +354,7 @@ class Move:
     check_website: bool = True
     requested_rollback: bool = False
     replacing_unhealthy: bool = False
+    closed_generation: str = ""
 
     @property
     def lane(self) -> LaneReading:

@@ -8,10 +8,17 @@ from urllib.parse import urlsplit, urlunsplit
 
 from launchplane.act import NeedsOperator, RefreshWaiting
 from launchplane.container_host import ContainerHost
+from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
+from launchplane.copying import stopped_release_source
 from launchplane.docker_answers import ContainerHostRefused
 from launchplane.instance import LaneReading, RunningInstance
 from launchplane.judge import is_loaded_as_written
 from launchplane.proxy import TraefikProxy
+from launchplane.record import Stands
+from launchplane.steps import Stop
+from launchplane.updating import FAILED_TO_REOPEN
+
+from .requests import MoveRequest, records
 
 if TYPE_CHECKING:
     from .hosts import Host, HostRecord
@@ -69,6 +76,52 @@ def current_production(lane: LaneReading) -> RunningInstance:
     if not is_loaded_as_written(lane.route) or serving is None or not serving.build or serving.other_image:
         raise RefreshWaiting("The production data source could not be confirmed.", "Production operator")
     return serving
+
+
+def failed_to_reopen(row: MoveRequest) -> bool:
+    return bool(
+        row
+        and row.lane == "production"
+        and row.product != CONTROL_PRODUCT
+        and (row["rollback_to_id"] or row["release_review_id"].temporary_hotfix)
+        and row.error == FAILED_TO_REOPEN
+    )
+
+
+def closed_release(product: Product, lane: LaneReading) -> tuple[MoveRequest, RunningInstance]:
+    from .store import RequestStore
+
+    generation = lane.route.installed_by.partition(" ")[0]
+    row = records(product.env, MoveRequest).search(
+        [("product_id", "=", product.id), ("lane", "=", "production"), ("generation", "=", generation)],
+        limit=1,
+    )
+    if (
+        not failed_to_reopen(row)
+        or not row.release_original
+        or (row.stands == Stands.WORKING and not row.needs_operator)
+        or row.stands not in (Stands.WORKING, Stands.FAILED)
+        or (row.release_switch_sent and not row.release_rollback_verified)
+    ):
+        raise NeedsOperator("Launchplane could not verify the failed release and its production data. Open its request.")
+    original = stopped_release_source(lane, row.release_original)
+    if isinstance(original, Stop):
+        raise NeedsOperator(original.reason)
+    if any(not data.overlay_offline for data in lane.data_sets):
+        raise NeedsOperator("Production storage has an unfinished copy. Open the failed release request.")
+    baseline = records(product.env, MoveRequest).search(
+        [("product_id", "=", product.id), ("lane", "=", "production"), ("generation", "=", original.generation)],
+        limit=1,
+    )
+    expected = row["rollback_of_id"] or row["release_review_id"]["baseline_id"]
+    if (
+        not baseline
+        or baseline != expected
+        or baseline.build != original.build
+        or RequestStore.checked_data(baseline) != original.data_set
+    ):
+        raise NeedsOperator("The earlier release could not be matched to today's production data.")
+    return row, original
 
 
 def clear_unpublished_copy(host: ContainerHost, lane: LaneReading, original: str, generation: str) -> None:

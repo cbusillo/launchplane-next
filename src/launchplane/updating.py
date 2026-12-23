@@ -26,6 +26,7 @@ NOT_FINISHED: Final = (
 MOST_DELETIONS: Final = 2
 COPIED_FROM: Final = "Kept: the lane's data was copied from it by an earlier release."
 MODULE_UPDATE_SUFFIX: Final = "-update"
+FAILED_TO_REOPEN: Final = "The earlier build could not serve the current data. The Director decides how to recover."
 type Decided = plan.Step[MoveResult] | plan.StepBack | steps.CannotPutBack
 
 
@@ -108,7 +109,7 @@ def bring_back_for_release(of: Copying, *, require_director_after_failure: bool)
         and isinstance(restore, Wait)
         and any(isinstance(event, steps.CheckRefused | steps.StartRefused) for event in of.done)
     ):
-        return steps.OperatorWait("The earlier build could not serve the current data. The Director decides how to recover.")
+        return steps.OperatorWait(FAILED_TO_REOPEN)
     return restore
 
 
@@ -604,6 +605,14 @@ def before_odoo_copy(move: Move, cancel: steps.Cancel | None, *, required: bool)
 
 def begin_update(move: Move, of: Copying, protected: bool, settings_move: bool, cancel: steps.Cancel | None) -> Decided:
     receiving = move.instance(move.lane.route.written)
+    if move.closed_generation:
+        if (
+            not protected
+            or move.original_instance is None
+            or move.lane.route.installed_by.partition(" ")[0] != move.closed_generation
+        ):
+            return Stop("Production changed before the hotfix could take over. Check the lane and try again.")
+        return copying.begin_closed(on_original(of, move), move.original_instance.container)
     if protected and receiving is None:
         return Stop("Production has no serving data to back up before this release.")
     if settings_move:

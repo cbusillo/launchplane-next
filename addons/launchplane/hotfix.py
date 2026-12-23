@@ -1,15 +1,28 @@
+from contextlib import closing
 from http import HTTPStatus
 
 from docker.errors import DockerException
 from odoo import api, http
 
-from launchplane.act import RefreshWaiting, Stopped
+from launchplane.act import Lanes, RefreshWaiting, Scope, Stopped
 from launchplane.docker_answers import ContainerHostError
+from launchplane.instance import Verdict
 from launchplane.product import ProductError
 from launchplane.proxy import ProxyError
-from launchplane.record import RELEASE_HELD, RELEASE_HOLD_CHANGED, RELEASES_ON_HOLD, CarriesASecret, RecordError, Refused, key_digest
+from launchplane.record import (
+    RELEASE_HELD,
+    RELEASE_HOLD_CHANGED,
+    RELEASES_ON_HOLD,
+    CarriesASecret,
+    RecordError,
+    Refused,
+    Stands,
+    key_digest,
+)
 from launchplane.secret_boundary import JsonValue
 
+from .backup_work import ProductionStorage, closed_release
+from .boundary import process_secrets
 from .controllers import current, json_response
 from .moves import SLUG, admit_accepted
 from .operations import Reply, forward_operation
@@ -29,7 +42,7 @@ from .reports import Product, release_hold_revision
 from .requests import MoveRequest, RequestKey, records
 from .reviews import REVIEW_REPLACED, ReleaseReview, existing_decision, review_lock
 from .rollback import admit_rollback, observe_hotfix, rejection_key, signed_in_director
-from .store import RequestStore, lock_lane, lock_request_key, try_lane_turn
+from .store import RequestStore, lock_lane, lock_request_key, lock_requests, try_lane_turn
 
 
 def hotfix_reply(row: MoveRequest, *, replayed: bool = False) -> Reply:
@@ -72,7 +85,7 @@ def start_hotfix(env: api.Environment, name: str, build: str, reason: str, diges
     if saved := replay(env, product, build, reason, digest, actor, hold_revision):
         return hotfix_reply(saved, replayed=True)
     require_hotfix_hold(product, hold_revision)
-    reading = observe(env, product, build, without_backup=True)
+    reading = observe(env, product, build, without_backup=True, hotfix=True)
     return keep_hotfix(reading, reason, digest, actor, hold_revision)
 
 
@@ -90,9 +103,40 @@ def keep_hotfix(reading: ReleaseReading, reason: str, digest: str, actor: int, h
             return hotfix_reply(row, replayed=True)
         require_hotfix_hold(product, hold_revision)
         review = publish_review(env, product, reading, reason, hotfix_actor=actor)
+        source = end_closed_failure(product, reading) if reading.closed_generation else ""
         row = admit_accepted(store, review, proof, actor, hold_revision=hold_revision)
+        if source:
+            row.release_original = source
         records(env, RequestKey).create({"digest": digest, "request_id": row.id})
         return hotfix_reply(row)
+
+
+def end_closed_failure(product: Product, reading: ReleaseReading) -> str:
+    storage = ProductionStorage.for_registration(product)
+    if storage is None:
+        raise Refused("Production has no attached backup source.")
+    with closing(storage.attached.connect(process_secrets)) as source:
+        lanes = Lanes(source, storage.proxy(source), lambda _name: RequestStore.description(product))
+        name = str(product.name)
+        lane = lanes.read(Scope(lane=(name, "production"))).lane(name, "production")
+        failed, original = closed_release(product, lane)
+        lock_requests(failed)
+        if (failed.generation, original.generation, original.build) != (
+            reading.closed_generation,
+            reading.original,
+            reading.baseline,
+        ):
+            raise Refused("Production changed. Refresh the lane before starting the hotfix.")
+        if failed.stands == Stands.WORKING:
+            attempt = failed["attempt_ids"][-1:]
+            if not attempt or attempt["saved_ended"] != "unfinished":
+                raise Refused("The earlier release has not finished stopping. Try again after it stops.")
+            verdict = lanes.fence(name, "production", str(failed.generation), attempt.ids[0]).verdict
+            if verdict is Verdict.COMMITTED and not failed.release_rollback_verified:
+                raise Refused("Production writes after the earlier switch are unconfirmed. Open the request.")
+            failed.record_end(Stands.FAILED, {"release_verdict": verdict})
+        source.read_secrets()
+    return original.container
 
 
 def check_client_decision(review: ReleaseReview) -> MoveRequest:

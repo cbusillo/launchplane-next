@@ -699,6 +699,7 @@ class Lanes:
         check_website: bool = True,
         requested_rollback: bool = False,
         replacing_unhealthy: bool = False,
+        closed_generation: str = "",
     ) -> MoveResult:
         product = self.operation_product(target.product, generation)
         write_barrier = self.control_barrier(target, generation, backed=backup is not None)
@@ -763,9 +764,16 @@ class Lanes:
                 check_website=check_website,
                 requested_rollback=requested_rollback,
                 replacing_unhealthy=replacing_unhealthy or requested_rollback,
+                closed_generation=closed_generation,
             )
             step = self.protect_first_start(updating.decide(protected, cancel, self.host.inspect_data), witness)
-            if not done and cancel is None and move.gate.verdict is Verdict.NONE and not move.lane.route.in_maintenance:
+            taking_closed = closed_generation and move.lane.route.installed_by.partition(" ")[0] == closed_generation
+            if (
+                not done
+                and cancel is None
+                and move.gate.verdict is Verdict.NONE
+                and (taking_closed or not move.lane.route.in_maintenance)
+            ):
                 if not target.published and isinstance(literal := product.named_build(target.product, target.build), Stop):
                     return literal
                 if not isinstance(step, Done | Stop):
