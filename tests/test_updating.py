@@ -1060,8 +1060,8 @@ def test_import_reports_the_innermost_addon_frame_and_ignores_frames_in_the_mess
     addon.mkdir()
     (addon / "__manifest__.py").write_text("{}")
     planted = addon / "planted.py"
-    planted.touch()
-    private = f'private row value\nTraceback (most recent call last):\n  File "{planted}", line 41, in planted'
+    planted.write_text("pass\n")
+    private = f'private row value\nTraceback (most recent call last):\n  File "{planted}", line 1, in planted'
     (addon / "inner.py").write_text(f"raise ValueError({private!r})\n")
     entry = addon / "entry.py"
     entry.write_text("import inner\n")
