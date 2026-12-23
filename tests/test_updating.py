@@ -1,6 +1,6 @@
 from collections.abc import Callable
 from dataclasses import replace
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from unittest.mock import Mock, call, patch
 
 import pytest
@@ -33,11 +33,11 @@ from launchplane.judge import Condition, Work
 from launchplane.plan import FreshNames, Move, lane_data_set
 from launchplane.product import BackgroundService, Database, Product
 from launchplane.proxy import CheckFailed
-from launchplane.record import Stands
+from launchplane.record import Event, Kept, Stands
 from launchplane.steps import CloneDataSet, Outcome, Stop, Update
-from launchplane.telling import NOBODY, Witness
+from launchplane.telling import BOT_RESTART_REFUSED, NOBODY, Witness
 from launchplane.test_settings import TestingPolicy as Policy
-from launchplane.worker import Worker
+from launchplane.worker import Worker, failed_bot_restarts
 from tests.odoo_product import BUILD_A, BUILD_B, TK_UPDATING
 from tests.pretend_host import (
     EARLIER,
@@ -1399,12 +1399,12 @@ def test_a_candidate_that_fails_its_check_after_the_update_is_never_switched_to_
     assert len([each for each in proxy.host.actions if each.startswith("update ")]) == 1
 
 
-@pytest.mark.parametrize("kind", ["database", "website", "bot"])
+@pytest.mark.parametrize("kind", ["database", "website", "bot", "hotfix"])
 @pytest.mark.parametrize("previous_healthy", [True, False], ids=["previous-passes", "previous-fails"])
 def test_failed_rollback_keeps_only_a_healthy_previous_build_serving(
     monkeypatch: pytest.MonkeyPatch, kind: str, previous_healthy: bool
 ) -> None:
-    database = kind == "database"
+    database = kind in {"database", "hotfix"}
     product = TK_UPDATING if database else Product(single_instance=kind == "bot", health_path="/heartbeat")
     current = BUILD_A.model_copy(update={"lane": "production", "build": "website:current", "published": database})
     lanes, proxy, old = serving(current, product=product)
@@ -1449,7 +1449,8 @@ def test_failed_rollback_keeps_only_a_healthy_previous_build_serving(
             backup=(11, backup),
             original=product,
             original_instance=previous,
-            requested_rollback=True,
+            requested_rollback=kind != "hotfix",
+            replacing_unhealthy=True,
         )
 
     if not previous_healthy:
@@ -1509,6 +1510,43 @@ def test_website_rollback_reopens_the_prior_release_on_retry_after_it_recovers(c
     assert all("website:earlier" not in action for action in proxy.host.actions)
 
 
+def test_director_cancel_allows_only_one_further_restart_of_the_previous_bot() -> None:
+    now = datetime.now(UTC)
+    previous = "previous-bot"
+    failed = Event(id=1, at=now, attempt=1, did=BOT_RESTART_REFUSED + previous, error="Heartbeat failed.")
+    request = Kept(
+        id=20,
+        product="site",
+        lane="production",
+        work=Work.MOVE,
+        build="bot:earlier",
+        generation=GENERATION,
+        asked_by="Director",
+        asked_at=now,
+        stands=Stands.WORKING,
+        ended_at=None,
+        answer=None,
+        error=None,
+        rollback_of_id=19,
+        rollback_to_id=18,
+        attempts=[],
+        events=[failed],
+    )
+    assert failed_bot_restarts(request) == {previous}
+    cancelled = request.model_copy(update={"cancel_asked_at": now + timedelta(seconds=1)})
+    assert not failed_bot_restarts(cancelled)
+    sent = Event(
+        id=2,
+        at=now + timedelta(seconds=2),
+        attempt=2,
+        did="Restarted after cancel",
+        error=None,
+        command=steps.Command(verb="start", container=previous),
+    )
+    restarted = cancelled.model_copy(update={"events": [failed, sent]})
+    assert failed_bot_restarts(restarted) == {previous}
+
+
 def test_bot_rollback_stays_closed_if_the_candidate_cannot_start_and_the_prior_heartbeat_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1540,7 +1578,7 @@ def test_bot_rollback_stays_closed_if_the_candidate_cannot_start_and_the_prior_h
     with pytest.raises(NeedsOperator):
         roll_back(1, first())
     assert proxy.loaded_to(address) == BACK_SOON
-    with pytest.raises(NeedsOperator, match="failed its heartbeat"):
+    with pytest.raises(NeedsOperator):
         roll_back(2, replace(first(2), failed_bot_restarts=(old,)))
     assert proxy.loaded_to(address) == BACK_SOON
     assert proxy.host.instances[old].state is STOPPED

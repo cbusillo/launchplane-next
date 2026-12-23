@@ -126,7 +126,13 @@ def progress(row: MoveRequest, live: MoveRequest, confirmed_at: datetime | None,
     target = version(row)
     if row.stands in ACTIVE:
         if row["rollback_to_id"] and row.needs_operator and maintenance:
-            return f"Rollback to {target} needs attention. Open the request to see why production could not reopen."
+            description = product_description(row["accepted_description"])
+            next_step = (
+                "Cancel rollback to let Launchplane try the previous bot once more."
+                if description.single_instance and not row.cancel_asked_at
+                else "Open the request to see why production could not reopen."
+            )
+            return f"Rollback to {target} needs attention. {next_step}"
         return waiting_line(row, action, ongoing, target)
     if row.stands == Stands.CANCELLED:
         return f"{action} to {target} stopped."

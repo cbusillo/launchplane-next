@@ -80,7 +80,7 @@ def back_step(move: Move, of: Copying) -> steps.Action | Stop:
         return steps.OverlayStep("discard", copy.copy_of, copy.data_set)
     restore = replace(of, product=move.original or of.product, done=original_events(move))
     return bring_back_for_release(
-        restore, require_director_after_failure=move.requested_rollback or (copy is not None and copy.overlay_state == "merged")
+        restore, require_director_after_failure=move.replacing_unhealthy or (copy is not None and copy.overlay_state == "merged")
     )
 
 
@@ -489,7 +489,7 @@ def applying_testing_settings(move: Move) -> bool:
     return move.target.lane == "testing" and move.testing_settings_change
 
 
-def recover_guest_rollback(move: Move) -> Decided | None:
+def recover_guest_rollback(move: Move, *, cancelling: bool) -> Decided | None:
     lane, route = move.lane, move.lane.route
     recovering = route.installed_by.partition(" ")[0] == move.generation
     refused = any(
@@ -502,11 +502,13 @@ def recover_guest_rollback(move: Move) -> Decided | None:
     if (problem := guest_recovery_refusal(move)) is not None:
         return problem
     if route.in_maintenance:
-        return reopen_original(move)
-    if lane.active and lane.active.state is InstanceState.RUNNING:
-        if (failure := lane.web_address_failure) is not None and failure.unconfirmed:
-            return steps.ReadPageAgain(failure.why)
-        if not recovering and failure is None:
+        step = reopen_original(move)
+        if move.product.single_instance and isinstance(step, steps.OperatorWait) and not cancelling:
+            return steps.OperatorWait("The previous bot did not restart. Cancel rollback to let Launchplane try it once more.")
+        return step
+    if not recovering and lane.active and lane.active.state is InstanceState.RUNNING:
+        failure = lane.web_address_failure
+        if failure is None or failure.unconfirmed:
             return None
     if recovering:
         return Done(
@@ -531,7 +533,10 @@ def decide(move: Move, cancel: steps.Cancel | None = None, inspect: Callable[[Da
         move.requested_rollback
         and move.product.guest_backup_only
         and (recovering or (move.gate.verdict is Verdict.NONE and not plan.is_turned_back(cancel)))
-        and (failure := recover_guest_rollback(move)) is not None
+        and (
+            failure := recover_guest_rollback(move, cancelling=plan.is_turned_back(cancel) or move.gate.verdict is Verdict.ABANDONED)
+        )
+        is not None
     ):
         return failure
     protected = move.backup_registration is not None and move.product.database is not None

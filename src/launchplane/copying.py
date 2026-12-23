@@ -89,10 +89,11 @@ def begin_step(copying: Copying, *, release_copy: bool = False, replacing_unheal
             )
         ]
     elif (failure := lane.web_address_failure) and failure.unconfirmed:
+        if replacing_unhealthy:
+            return Stop(f"Production routing could not be confirmed. {failure.why}")
         file = lane.route.file
         if (
-            not replacing_unhealthy
-            and failure.state is PageState.NO_HEADER
+            failure.state is PageState.NO_HEADER
             and isinstance(file, WrittenRoute)
             and not file.identified
             and is_loaded_as_written(lane.route)

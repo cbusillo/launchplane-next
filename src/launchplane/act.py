@@ -1147,6 +1147,8 @@ class Lanes:
     @staticmethod
     def require_restart(container: str, by: Witness, *, waiting: bool = False) -> None:
         if container in by.failed_bot_restarts:
+            if waiting and not by.cancel_asked():
+                raise NeedsOperator("The previous bot did not restart. Cancel rollback to let Launchplane try it once more.")
             error = NeedsOperator if waiting else Stopped
             raise error(
                 f"{container} failed its heartbeat after an earlier restart by this request. Starting the bot again opens "

@@ -199,6 +199,13 @@ def parts_commanded(kept: Kept | None, verb: Verb) -> tuple[str, ...]:
 
 def failed_bot_restarts(kept: Kept | None) -> frozenset[str]:
     events = kept.events if kept else []
+    cancelled = kept.cancel_asked_at if kept and kept.rollback_to_id and not kept.cancel_refused else None
+    if cancelled is not None:
+        return frozenset(
+            event.command.container
+            for event in events
+            if event.at >= cancelled and event.command is not None and event.command.verb == "start"
+        )
     return frozenset(
         event.did.removeprefix(BOT_RESTART_REFUSED)
         for event in events
