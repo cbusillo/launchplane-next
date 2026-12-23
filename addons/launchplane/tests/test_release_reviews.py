@@ -3734,7 +3734,7 @@ class TestReleaseReviews(HttpCase):
         host.start_part.assert_not_called()
         heartbeat.assert_not_called()
         self.assertEqual(record.end.call_args.args[1], Stands.FAILED)
-        self.assertIn("failed its heartbeat on current data", record.end.call_args.args[3])
+        self.assertIn("couldn't restart", record.end.call_args.args[3])
 
     def _refuse_bot(
         self, *, restart_sent: bool = False, already_failed: bool = False, check_error: Exception | None = None
