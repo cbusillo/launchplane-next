@@ -287,14 +287,17 @@ def run_wakes(registry: Registry, stopped: Event) -> None:
 
 
 def run_housekeeping(registry: Registry, stopped: Event) -> None:
+    from .home import report_check_gaps
     from .preview_idle import CommentReceipts, refresh_idle_previews
     from .release_reviews import clear_recovered_rejections
     from .snapshot_retention import prune_snapshots
 
     finished: dict[int, str] = {}
     published: CommentReceipts = {}
+    started = datetime.now(UTC)
     while not stopped.is_set():
         try:
+            report_check_gaps(registry, stopped, started, datetime.now(UTC))
             refresh_idle_previews(registry, stopped, published)
             prune_snapshots(registry, stopped, finished)
             clear_recovered_rejections(registry, stopped)
