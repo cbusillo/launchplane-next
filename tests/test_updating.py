@@ -1,3 +1,5 @@
+import subprocess
+import sys
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import datetime
@@ -30,6 +32,7 @@ from launchplane.instance import (
     web_address_of,
 )
 from launchplane.judge import Condition, Work
+from launchplane.legacy_import import LEGACY_SOURCE
 from launchplane.plan import FreshNames, Move, lane_data_set
 from launchplane.product import BackgroundService, Database, Product
 from launchplane.proxy import CheckFailed
@@ -1009,7 +1012,8 @@ def selected_testing_service() -> Product:
     return described.with_testing_settings({"store": True})
 
 
-def test_the_preview_source_runs_its_checks_without_testing_credentials_or_routes() -> None:
+@pytest.mark.parametrize("legacy", [False, True])
+def test_the_preview_source_runs_its_checks_without_testing_credentials_or_routes(legacy: bool) -> None:
     selected = selected_testing_service()
     assert selected.odoo is not None
     move = Mock(spec=Move)
@@ -1018,11 +1022,34 @@ def test_the_preview_source_runs_its_checks_without_testing_credentials_or_route
     move.generation = GENERATION
     move.fresh = FreshNames("replacement", "copy")
     use = DataSetUse("copy", "quiet-copy", "copied-db", "copied-files")
-    clean = refreshing.steps_on_copy(move, Mock(), use, selected.odoo)
+    snapshot = Mock(facts=Mock(lane=LEGACY_SOURCE if legacy else "production", build=BUILD_A.build))
+    clean = refreshing.steps_on_copy(move, snapshot, use, selected.odoo)
     configured = selected.odoo.prepare_testing(move.target, "replacement", use, GENERATION, selected.testing_settings, restored=True)
     assert all(not update.setting_secrets and not update.testing_endpoints for update in clean)
+    assert all((refreshing.PRIVATE_IMPORT in update.command) == legacy for update in clean)
     assert any(update.setting_secrets for update in configured)
     assert any(update.testing_endpoints for update in configured)
+
+
+def test_a_failed_import_reports_the_step_and_exit_without_disclosing_private_output() -> None:
+    private_value = "Someone's private invoice and address"
+    child = (
+        sys.executable,
+        "-c",
+        (
+            "import sys; print(sys.argv[1]); print('x' * 4096 + 'AttributeError: ' + sys.argv[1]); "
+            "print('ValueError: ' + sys.argv[1], file=sys.stderr); sys.exit(23)"
+        ),
+        private_value,
+    )
+
+    result = subprocess.run(  # noqa: S603
+        refreshing.private_import_command("update", child), capture_output=True, text=True, check=False
+    )
+
+    assert result.returncode == 23
+    assert result.stdout.splitlines() == ["The isolated import step failed (update).", "Observed exception types: ValueError"]
+    assert not result.stderr
 
 
 def test_a_same_build_move_cannot_report_a_disabled_service_as_applied() -> None:
