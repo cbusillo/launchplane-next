@@ -7,8 +7,9 @@ start=$SECONDS
 cleanup() {
     local status=$?
     if (( status )); then
-        sudo journalctl -u launchplane-production-release.service -u step43-publisher -o short-iso --no-pager > "$out/release.log" || true
-        sudo docker ps -a --format '{{.Names}} {{.Status}}' > "$out/containers.log" || true
+        sudo journalctl -u launchplane-production-release.service -u step43-publisher -o short-iso --no-pager |
+            tee "$out/release.log" >/dev/null || true
+        sudo docker ps -a --format '{{.Names}} {{.Status}}' | tee "$out/containers.log" >/dev/null || true
     fi
     printf 'Total seconds: %d\n' "$((SECONDS - start))" >> "$out/timing.txt"
 }
@@ -20,7 +21,7 @@ sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted bash "$fixture/sou
 printf 'Production setup seconds: %d\n' "$((SECONDS - start))" > "$out/timing.txt"
 export LAUNCHPLANE_CONTROL_SHELL="sudo bash -c"
 export LAUNCHPLANE_RELEASE_WATCH=https://release-proof.test
-sudo cat "$fixture/ca.pem" > "$out/ca.pem"
+sudo cat "$fixture/ca.pem" | tee "$out/ca.pem" >/dev/null
 export LAUNCHPLANE_RELEASE_WATCH_CA="$out/ca.pem"
 export LAUNCHPLANE_RELEASE_WATCH_COLLECTION="$out/collection.json"
 uv run pytest -q -ra --durations=0 --report-log "$out/reports.jsonl" "@$out/reports.args" 2>&1 | tee "$out/pytest.log"
