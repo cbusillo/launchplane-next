@@ -104,7 +104,7 @@ def keep_hotfix(reading: ReleaseReading, reason: str, digest: str, actor: int, h
         require_hotfix_hold(product, hold_revision)
         review = publish_review(env, product, reading, reason, hotfix_actor=actor)
         source = end_closed_failure(product, reading) if reading.closed_generation else ""
-        row = admit_accepted(store, review, proof, actor, hold_revision=hold_revision)
+        row = admit_accepted(store, review, proof, actor, hold_revision=hold_revision, closed_handover=bool(source))
         if source:
             row.release_original = source
         records(env, RequestKey).create({"digest": digest, "request_id": row.id})

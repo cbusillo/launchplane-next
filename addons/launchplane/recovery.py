@@ -17,7 +17,7 @@ from . import inventory
 from .backup_work import failed_to_reopen
 from .controllers import current
 from .description import product_description
-from .home import LaneCheck, address_down, fresh_observation, observe, release_title, request_problem
+from .home import LaneCheck, address_down, fresh_observation, observe, release_title
 from .release_reviews import completed
 from .reports import LIVE, Product, release_hold_revision
 from .requests import MoveRequest, records
@@ -25,6 +25,8 @@ from .rollback import signed_in_director
 from .store import RequestStore
 
 ACTIVE = (Stands.WAITING, Stands.WORKING)
+LIVE_UNKNOWN = "Launchplane can't tell which version is live."
+SITE_OFFLINE = "Site offline. Visitors see the maintenance page."
 
 
 def eastern(value: datetime, *, show_date: bool = False) -> str:
@@ -108,59 +110,40 @@ def check_failed(row: MoveRequest) -> bool:
     return row.stands == Stands.FAILED and answer.get("outcome") == Outcome.CHECK_FAILED
 
 
-def waiting_line(row: MoveRequest, action: str, ongoing: str, target: str) -> str:
+def waiting_line(row: MoveRequest, action: str, ongoing: str) -> str:
     if isinstance(row.cancel_asked_at, datetime) and not row.cancel_refused:
-        return f"Asked to stop at {eastern(row.cancel_asked_at)}. The {action.lower()} has not stopped yet."
+        return f"Asked to stop at {eastern(row.cancel_asked_at)}. The request has not stopped yet."
     attempt = row["attempt_ids"][-1:]
     if row.stands == Stands.WORKING and attempt and not attempt.ended_at and not row.overdue and not row.needs_operator:
-        return f"{ongoing} to {target}. Started {eastern(attempt['create_date'])}."
+        return f"{ongoing}. Started {eastern(attempt['create_date'])}."
     if row.error == RELEASE_HELD:
-        return f"{action} to {target} is on hold."
+        return f"{action} is on hold."
     if row.error or row.needs_operator or row.overdue:
-        reason = request_problem("Waiting", row).reason.replace("The lane worker", "Launchplane")
-        return f"{action} to {target} is waiting. {reason}"
-    return f"{action} to {target} is waiting to start."
+        return f"{action} is paused."
+    return f"{action} is waiting to start."
 
 
 def progress(row: MoveRequest, live: MoveRequest, confirmed_at: datetime | None, maintenance: bool) -> str:
-    action, ongoing = ("Rollback", "Rolling back") if row["rollback_to_id"] else ("Hotfix", "Starting hotfix")
+    rollback = bool(row["rollback_to_id"])
     target = version(row)
-    if maintenance and failed_to_reopen(row) and not row["rollback_to_id"]:
-        return f"""The hotfix "{target}" failed, and the earlier build could not serve today's data."""
+    action = f"Rollback to {target}" if rollback else f'The hotfix "{target}"'
+    ongoing = f"Rolling back to {target}" if rollback else f'Starting hotfix "{target}"'
+    if maintenance and row.needs_operator and row.stands in (*ACTIVE, Stands.FAILED):
+        if rollback:
+            return f"Rollback to {target} failed."
+        if failed_to_reopen(row):
+            return "Hotfix failed. The previous version couldn't run on today's data."
     if row.stands in ACTIVE:
-        if row["rollback_to_id"] and row.needs_operator and maintenance:
-            description = product_description(row["accepted_description"])
-            next_step = (
-                "Cancel rollback to let Launchplane try the previous bot once more."
-                if description.single_instance and not row.cancel_asked_at
-                else "Open the request to see why production could not reopen."
-            )
-            return f"Rollback to {target} needs attention. {next_step}"
-        return waiting_line(row, action, ongoing, target)
+        return waiting_line(row, action, ongoing)
     if row.stands == Stands.CANCELLED:
-        return f"{action} to {target} stopped."
+        return f"{action} stopped."
     if row.stands == Stands.FAILED:
-        if row["rollback_to_id"]:
-            return rollback_failure(row, live, target, confirmed_at, maintenance)
-        reason = request_problem("Release failed", row).reason if row.error else ""
-        if check_failed(row) and not maintenance:
-            next_step = "Check the build in Testing before retrying, or test a fix and start a hotfix."
-        else:
-            next_step = "Open the request before trying again."
-        return f"{action} to {target} failed. {reason + ' ' if reason else ''}{next_step}"
+        if rollback and not maintenance and confirmed_at and live == row["rollback_of_id"]:
+            return f"Rollback failed. {version(live)} is still live."
+        return f"{action} failed."
     if row.stands == Stands.DONE and live.ids == row.ids and not confirmed_at:
-        return f"{action} to {target} finished. The site has not answered its check."
+        return f"{action} finished. The site has not passed its public check."
     return ""
-
-
-def rollback_failure(row: MoveRequest, live: MoveRequest, target: str, confirmed_at: datetime | None, maintenance: bool) -> str:
-    if maintenance:
-        next_step = "Open the request to see why production could not reopen."
-    elif confirmed_at and live.ids == row["rollback_of_id"].ids:
-        next_step = f"{version(live)} is serving. Test a fix before starting a hotfix."
-    else:
-        next_step = "Production could not be confirmed. Open the request before trying again."
-    return f"Rollback to {target} failed. {next_step}"
 
 
 @dataclass(frozen=True)
@@ -201,7 +184,7 @@ class LaneRecovery(models.Model):
     recovery_health_good = fields.Boolean(compute="_compute_recovery")
     recovery_progress = fields.Char(compute="_compute_recovery")
     recovery_request_id = fields.Many2one("launchplane.request", compute="_compute_recovery")
-    recovery_live_id = fields.Many2one("launchplane.request", compute="_compute_recovery")
+    recovery_closed = fields.Boolean(compute="_compute_recovery")
     recovery_refresh = fields.Boolean(compute="_compute_recovery")
     recovery_open_testing = fields.Boolean(compute="_compute_recovery")
     recovery_held = fields.Boolean(compute="_compute_recovery")
@@ -237,10 +220,15 @@ class LaneRecovery(models.Model):
         fresh = production if production and fresh_observation(production.at, datetime.now(UTC)) else None
         maintenance = bool(fresh and fresh.address and fresh.address.shows_back_soon_page)
         rollback, hotfix = available_targets(live, tested) if not pending else (model.browse(), None)
-        closed = maintenance and product.production_use == LIVE and failed_to_reopen(latest)
-        if closed:
-            previous = latest["rollback_of_id"] or latest["release_review_id"]["baseline_id"]
-            hotfix = tested if tested and tested.build not in (latest.build, previous.build) else None
+        closed = model.browse()
+        if maintenance and fresh and fresh.address and (generation := fresh.address.maintenance_generation):
+            closed = model.search(domain & fields.Domain("generation", "=", generation), limit=1)
+        handover = product.production_use == LIVE and failed_to_reopen(closed) and (not pending or pending.ids == closed.ids)
+        if handover:
+            previous = closed["rollback_of_id"] or closed["release_review_id"]["baseline_id"]
+            hotfix = tested if tested and tested.build not in (closed.build, previous.build) else None
+            if latest.stands == Stands.CANCELLED:
+                latest = closed
         return Recovery(
             live,
             rollback,
@@ -250,7 +238,7 @@ class LaneRecovery(models.Model):
             fresh.at if fresh and fresh.serving and live else None,
             address_down(fresh),
             maintenance,
-            bool(closed and hotfix is None),
+            bool(handover and hotfix is None),
         )
 
     def _compute_recovery(self) -> None:
@@ -262,7 +250,7 @@ class LaneRecovery(models.Model):
                     "recovery_health_good",
                     "recovery_progress",
                     "recovery_request_id",
-                    "recovery_live_id",
+                    "recovery_closed",
                     "recovery_can_rollback",
                     "recovery_can_hotfix",
                     "recovery_can_stop",
@@ -276,16 +264,13 @@ class LaneRecovery(models.Model):
                 reading = lane._recovery()
                 live, latest = reading.live, reading.latest
                 confirmed = reading.confirmed
-                route = "The build on production could not be confirmed."
-                if live:
-                    label = "Live now" if confirmed else "On production"
-                    route = f"{label}: {production_version(live)}"
+                route = f"Live now: {production_version(live)}" if live and confirmed else LIVE_UNKNOWN
                 recovered = bool(confirmed and reading.recently_finished)
                 health = ""
                 if recovered and confirmed:
                     health = f"Back online. Checked at {eastern(confirmed)}."
                 elif reading.maintenance:
-                    health = "Visitors are seeing the back soon page."
+                    health = SITE_OFFLINE
                 elif reading.down:
                     health = "Down. The site is not answering."
                 line = progress(latest, live, reading.confirmed, reading.maintenance) if latest else ""
@@ -295,9 +280,9 @@ class LaneRecovery(models.Model):
                     recovery_live=route,
                     recovery_health=health,
                     recovery_health_good=bool(recovered),
-                    recovery_live_id=live.id,
+                    recovery_closed=reading.maintenance,
                     recovery_progress=line,
-                    recovery_request_id=latest.id if line else False,
+                    recovery_request_id=(latest if line else live).id,
                     recovery_can_rollback=bool(reading.rollback),
                     recovery_can_hotfix=bool(reading.hotfix),
                     recovery_can_stop=reading.can_stop,
@@ -315,6 +300,18 @@ class LaneRecovery(models.Model):
         self.check_access("read")
         if not request or not signed_in_director() or self["lane"] != "production" or not self["product_id"]:
             raise AccessError("Only the signed-in Director can change production.")
+
+    def action_recovery_details(self) -> dict[str, Any]:
+        self._check_director_lane()
+        row = self["recovery_request_id"]
+        row.check_access("read")
+        return {
+            "type": "ir.actions.act_window",
+            "name": "Release details",
+            "res_model": "launchplane.request",
+            "res_id": row.id,
+            "views": [(False, "form")],
+        }
 
     def action_recovery_testing(self) -> dict[str, Any]:
         self._check_director_lane()
@@ -343,7 +340,12 @@ class LaneRecovery(models.Model):
         reading = self._recovery()
         live, pending = reading.live, reading.pending
         name = str(self["product"])
-        params: dict[str, Any] = {"csrf": current.csrf_token(), "decision": action, "live": version(live) if live else ""}
+        params: dict[str, Any] = {
+            "csrf": current.csrf_token(),
+            "decision": action,
+            "live": version(live) if live and reading.confirmed else "",
+            "maintenance": reading.maintenance,
+        }
         if action == "rollback" and (target := reading.rollback):
             params.update(
                 url=f"/lanes/{name}/production/rollback",
@@ -356,7 +358,6 @@ class LaneRecovery(models.Model):
                 url=f"/lanes/{name}/production/hotfix",
                 build=target.build,
                 target=target.title,
-                back_soon=reading.maintenance,
                 hold_revision=release_hold_revision(self["product_id"]),
             )
         elif action == "stop" and reading.can_stop:

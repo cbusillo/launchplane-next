@@ -6,14 +6,14 @@
                 Releases are on hold for this product. Start this hotfix anyway? Other releases stay on hold.
             </div>
             <p class="text-prewrap" t-out="this.props.body"/>
-            <label for="lp_hotfix_reason" class="form-label">Reason for the hotfix</label>
+            <label for="lp_hotfix_reason" class="form-label">Reason</label>
             <textarea id="lp_hotfix_reason" class="form-control" rows="2" maxlength="4000"
                       t-att-value="this.reason()" t-on-input="(event) => this.reason.set(event.target.value)"/>
             <t t-set-slot="footer">
-                <button type="button" class="btn btn-primary lp_recovery_primary" t-on-click="this.submit"
+                <button type="button" class="btn btn-primary" t-on-click="this.submit"
                         t-att-disabled="this.busy() || !this.reason().trim()">Start hotfix</button>
                 <button type="button" class="btn btn-secondary" t-att-disabled="this.busy()"
-                        t-on-click="this.props.close">Keep the current version</button>
+                        t-on-click="this.props.close">Cancel</button>
             </t>
         </Dialog>
     </t>

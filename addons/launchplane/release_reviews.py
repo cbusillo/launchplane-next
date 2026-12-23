@@ -145,7 +145,7 @@ def observe(
             raise Refused("Production needs a separate backup source.")
         active = serving.active
         if active is None or not isinstance(active.generation, str):
-            raise Refused("The serving testing move could not be confirmed.")
+            raise Refused("Launchplane can't tell which version passed its checks in Testing.")
         with storage.open(host, reading=True) as source:
             production = Lanes(source, storage.proxy(source), store.product).read(Scope(lane=(name, "production"), storage=False))
             lane = production.lane(name, "production")

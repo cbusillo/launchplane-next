@@ -76,7 +76,7 @@ def can_replace_unhealthy_web(lane: LaneReading) -> bool:
 def stopped_release_source(lane: LaneReading, container: str) -> RunningInstance | Stop:
     route = lane.route
     if not lane.in_maintenance or not is_loaded_as_written(route) or not route.installed_by:
-        return Stop("Confirm that production is serving the back soon page before starting another hotfix.")
+        return Stop("Check that visitors see the maintenance page before starting another hotfix.")
     active = next((part for part in lane.instances if part.container == container), None)
     source = lane.data_set(active.data_set) if active else None
     if (
@@ -90,7 +90,7 @@ def stopped_release_source(lane: LaneReading, container: str) -> RunningInstance
         or source is None
         or len(source.databases) != 1
     ):
-        return Stop("Launchplane could not identify the earlier build and its production database.")
+        return Stop("Launchplane can't identify the earlier version and its production database.")
     if (
         any(part.state != InstanceState.STOPPED for part in (*lane.instances, *lane.background_services))
         or any(not data.writers_stopped for data in lane.data_sets)

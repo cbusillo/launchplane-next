@@ -68,7 +68,7 @@ from launchplane.updating import MODULE_UPDATE_SUFFIX, NOT_FINISHED
 from launchplane.worker import SECONDS_BEFORE_TAKING_UP_AGAIN
 from launchplane.workflow import Publisher
 
-from .backup_work import production_backup_host
+from .backup_work import failed_to_reopen, production_backup_host
 from .backups import (
     AcceptedRelease,
     Backup,
@@ -1574,6 +1574,12 @@ class RequestStore:
             links = readable_links(rows)
             return [as_request(row, links=links) for row in rows]
 
+    @staticmethod
+    def ready_for_turn(row: MoveRequest, now: datetime) -> bool:
+        if row.needs_operator and failed_to_reopen(row):
+            return bool(row.cancel_asked_at and not row.retry_at)
+        return not row.retry_at or row.retry_at <= now
+
     def next_up(self) -> list[Request]:
         from .release_reviews import reconcile_opening
 
@@ -1582,7 +1588,7 @@ class RequestStore:
             rows = records(env, MoveRequest).search([*self.on_host(), ("stands", "in", ["working", "waiting"])], order="id")
             now = datetime.now(UTC).replace(tzinfo=None)
             heads = [next_on_lane(lane) for lane in rows.grouped(lambda r: (r.product, r.lane)).values()]
-            ready = [row for row in heads if not row.retry_at or row.retry_at <= now]
+            ready = [row for row in heads if self.ready_for_turn(row, now)]
             ready.sort(key=lambda row: (row.retry_at or row["create_date"], row.id))
             return [as_request(row) for row in ready]
 
@@ -1629,7 +1635,7 @@ class RequestStore:
                     waiting_for = routine_move_wait(env, product, current=row)
             lock_requests(row)
             now = datetime.now(UTC).replace(tzinfo=None)
-            if row.stands not in ("working", "waiting") or (row.retry_at and row.retry_at > now):
+            if row.stands not in (Stands.WORKING, Stands.WAITING) or not self.ready_for_turn(row, now):
                 return None
             again = row.stands == "working"
             if not again:

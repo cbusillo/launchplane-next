@@ -7,8 +7,6 @@ import { useService } from "@web/core/utils/hooks";
 import { FormController } from "@web/views/form/form_controller";
 import { formView } from "@web/views/form/form_view";
 
-const PRIMARY = "btn-primary lp_recovery_primary";
-
 class HotfixDialog extends Component {
     static template = "launchplane.HotfixDialog";
     static components = { Dialog };
@@ -35,18 +33,21 @@ function recoveryAction(env, { params }) {
     const dialogs = useService("dialog");
     const actions = useService("action");
     const key = crypto.randomUUID();
-    const keep = _t("Keep the current version");
+    const cancel = _t("Cancel");
     const live = params.live
-        ? _t("On production now: %s.", params.live)
-        : _t("The build on production could not be confirmed.");
-    const data = _t("Today’s data stays. Visitors may see the back soon page during the switch.");
+        ? _t("%s is live now.", params.live)
+        : _t("Launchplane can't tell which version is live.");
+    const maintenance = _t("Site offline. Visitors see the maintenance page.");
+    const current = params.maintenance ? maintenance : live;
 
-    function showError(message) {
+    function showError(message, code) {
+        const title = code === "cancel_too_late"
+            ? _t("Too late to cancel")
+            : params.decision === "stop" ? _t("Could not cancel rollback") : _t("Could not start production request");
         dialogs.add(AlertDialog, {
-            title: params.decision === "stop" ? _t("Could not cancel rollback") : _t("Could not start production request"),
+            title,
             body: message,
             confirmLabel: _t("Close"),
-            confirmClass: PRIMARY,
         });
     }
 
@@ -76,53 +77,45 @@ function recoveryAction(env, { params }) {
         }
         if (!reply.ok) {
             showError(
-                result.error || _t("Launchplane refused the request. Refresh the production lane and check what is running.")
+                result.error || _t("Launchplane refused the request. Refresh the production lane."),
+                result.code,
             );
-            return false;
+            return result.code === "cancel_too_late";
         }
         void actions.doAction("soft_reload");
         return true;
     }
 
     if (params.decision === "hotfix") {
-        const held = Boolean(params.hold_revision);
-        const propose = _t("Put %s on production before the Client decides.", params.target);
-        let body = `${live} ${propose}\n\n${data}`;
-        if (params.back_soon) {
-            const closed = _t("Visitors are seeing the back soon page.");
-            const check = _t("Launchplane checks this version on a copy of today’s data before opening the site.");
-            body = `${closed}\n${propose}\n\n${check}`;
-        } else if (held && params.live) {
-            body = `${_t("Put %s in place of %s before the Client decides.", params.target, params.live)} ${data}`;
-        }
+        const propose = _t('This puts "%s" live before the client approves it.', params.target);
+        const check = _t("Launchplane tests this version on a copy of today's data before opening the site.");
         dialogs.add(HotfixDialog, {
-            title: held ? _t("Start hotfix") : _t("Start temporary hotfix?"),
-            body,
-            held,
+            title: _t("Start hotfix?"),
+            body: params.maintenance ? `${current} ${propose}\n\n${check}` : `${current} ${propose}`,
+            held: Boolean(params.hold_revision),
             submit,
         });
     } else if (params.decision === "rollback") {
         const check = params.copy_data
-            ? _t("Launchplane checks the earlier version on a copy of today’s data first.")
-            : _t("Launchplane checks the earlier version before switching.");
+            ? _t("Launchplane tests %s on a copy of today's data first. Your current data is kept.", params.target)
+            : _t("Launchplane tests %s first.", params.target);
+        const visitors = _t("Visitors may see the maintenance page during the switch.");
         dialogs.add(ConfirmationDialog, {
-            title: _t("Roll back"),
-            body: `${live}\n${_t("Next: %s.", params.target)}\n\n${check}\n${data}`,
+            title: _t("Roll back to %s?", params.target),
+            body: `${live} ${check} ${visitors}`,
             confirm: submit,
-            confirmLabel: _t("Roll back"),
-            confirmClass: PRIMARY,
+            confirmLabel: _t("Roll back to %s", params.target),
             cancel: () => {},
-            cancelLabel: keep,
+            cancelLabel: cancel,
         });
     } else {
         dialogs.add(ConfirmationDialog, {
             title: _t("Cancel rollback"),
-            body: `${live}\n${_t("Rollback target: %s.", params.target)}\n\n${_t(
+            body: `${current}\n${_t("Rollback target: %s.", params.target)}\n\n${_t(
                 "If the rollback stops in time, the current version and today’s data stay in place."
             )}`,
             confirm: submit,
             confirmLabel: _t("Cancel rollback"),
-            confirmClass: PRIMARY,
             cancel: () => {},
             cancelLabel: _t("Keep rolling back"),
         });

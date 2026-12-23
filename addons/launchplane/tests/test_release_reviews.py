@@ -3761,7 +3761,7 @@ class TestReleaseReviews(HttpCase):
         host.start_part.assert_not_called()
         heartbeat.assert_not_called()
         self.assertEqual(record.end.call_args.args[1], Stands.FAILED)
-        self.assertIn("failed its heartbeat on current data", record.end.call_args.args[3])
+        self.assertIn("couldn't restart", record.end.call_args.args[3])
 
     def _refuse_bot(
         self, *, restart_sent: bool = False, already_failed: bool = False, check_error: Exception | None = None
@@ -4956,12 +4956,24 @@ class TestReleaseReviews(HttpCase):
         self.store.release_recovery(str(pending.generation), original.container)
         pending.write({"release_switch_sent": True, "release_rollback_verified": True})
         self.store.leave_open(taken.attempt, FAILED_TO_REOPEN, needs_operator=True)
+        pending.retry_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=1)
+        self.assertNotIn(pending.id, [row.id for row in self.store.next_up()])
+        self.assertIsNone(self.store.take_up(pending.ids[0]))
 
         fix = f"fixture@sha256:{'c' * 64}"
         testing = self._testing_request(fix, requested=False)
         testing.stands = Stands.DONE
         proof = InvitationBackup(self.product.ids[0], original.product, fix, "tested-fix", None, reading.proof.invited_at)
         observed = replace(reading, proof=proof, testing=str(testing.generation), closed_generation=str(pending.generation))
+        ordinary_proof = self._rollback_proof(original, fix, "ordinary")
+        ordinary_reading = replace(observed, proof=ordinary_proof, closed_generation="")
+        review = release_reviews.publish_review(self.env, self.product, ordinary_reading, "Ordinary release")
+        review.write(
+            {"decision": "accept", "decided_by_id": self.client.id, "decided_at": ordinary_proof.invited_at.replace(tzinfo=None)}
+        )
+        parked = self.store.keep_accepted(review, ordinary_proof, self.client.ids[0])
+        self.assertEqual(parked.stands, Stands.WAITING)
+
         data = DataSet(
             product=original.product,
             lane="production",
@@ -4995,6 +5007,7 @@ class TestReleaseReviews(HttpCase):
 
             quiet = data.model_copy(update={"networks": (instance.HostNetwork(name="production", is_quiet=True),)})
             lane = replace(lane, data_sets=(quiet,))
+            self.assertEqual(release_reviews.release_origin(self.product, lane, fix, hotfix=True), (stopped, pending.generation))
             production.read.return_value.lane.return_value = lane
             opened = hotfix.hotfix_from_session(actor, values)
             self.assertEqual(opened.status, 202, opened.body)
@@ -5002,6 +5015,8 @@ class TestReleaseReviews(HttpCase):
 
         retry = records(self.env, MoveRequest).browse(cast(int, cast(dict[str, JsonValue], opened.body)["request"]))
         self.assertEqual(pending.stands, Stands.FAILED)
+        self.assertEqual(parked.stands, Stands.REPLACED)
+        self.assertEqual(parked["replaced_by_id"], retry)
         self.assertEqual(retry["release_review_id"]["testing_id"], testing)
         self.assertEqual(retry.build, fix)
         accepted = self.store.accepted_release(str(retry.generation))

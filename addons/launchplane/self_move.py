@@ -4,7 +4,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
-from typing import override
+from typing import NamedTuple, override
 
 from pydantic import TypeAdapter
 
@@ -150,6 +150,12 @@ def release_backup_check(
         checked = True
 
     return check_once
+
+
+class ReleaseSource(NamedTuple):
+    instance: RunningInstance | None
+    writes: ReleaseWriteCheck
+    closed_generation: str
 
 
 class BedLanes(Lanes):
@@ -667,13 +673,11 @@ class BedLanes(Lanes):
     def owns_maintenance(route: LaneRoute, witness: Witness) -> bool:
         return route.in_maintenance and route.installed_by.partition(" ")[0] == witness.generation
 
-    def release_source(
-        self, accepted: AcceptedRelease, lane: LaneReading, verdict: Verdict, witness: Witness
-    ) -> tuple[RunningInstance | None, ReleaseWriteCheck, str]:
+    def release_source(self, accepted: AcceptedRelease, lane: LaneReading, verdict: Verdict, witness: Witness) -> ReleaseSource:
         original = accepted.temporary_hotfix and lane.route.in_maintenance and not self.owns_maintenance(lane.route, witness)
         if not original or verdict != Verdict.NONE or witness.cancel_asked():
             instance, writes = self.original_release_instance(lane, verdict, witness, first=accepted.first_production)
-            return instance, writes, ""
+            return ReleaseSource(instance, writes, "")
 
         with self.store.transaction() as env:
             registration = self.store.registration(env, lane.product, accepted.invitation.registration)
@@ -682,7 +686,7 @@ class BedLanes(Lanes):
                 raise NeedsOperator("The failed release still owns production. Open its request.")
             previous = str(failed.generation)
         _, writes = self.store.release_recovery(witness.generation, instance.container)
-        return instance, writes, previous
+        return ReleaseSource(instance, writes, previous)
 
     def original_release_instance(
         self,
@@ -1397,13 +1401,13 @@ class BedLanes(Lanes):
                 raise NeedsOperator(
                     "The earlier production bot failed its heartbeat. Confirm whether it stopped before recovering it."
                 )
-            return "The earlier production bot failed its heartbeat on current data. The Director decides how to recover it."
+            return "The previous version couldn't restart on today's data."
         try:
             self.recover_bot_writer(production, lane, previous, by)
         except Waiting:
             raise
         except (Stopped, ContainerHostRefused) as error:
-            return f"The original production bot could not be recovered. The Director decides how to recover it. {error}"
+            return f"Launchplane couldn't restart the previous version. {error}"
         return None
 
     def recover_bot_writer(self, production: Lanes, lane: LaneReading, previous: RunningInstance, by: Witness) -> None:
