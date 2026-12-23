@@ -51,9 +51,24 @@ def publish(change: str, *, event: str = "push", stale: bool = False, qualified:
     on_control(
         f"printf '%s' {response} > {FIXTURE}/answer.new && mv {FIXTURE}/answer.new {FIXTURE}/current.json && "
         f"printf 'update refs/heads/main %s\nupdate refs/heads/bed-suite-passed %s\n' {main} {marker} "
-        f"| git -C {FIXTURE}/source.git update-ref --stdin && "
-        f"touch -d '5 minutes ago' {DEPLOY}/offline-backups/public-lookup"
+        f"| git -C {FIXTURE}/source.git update-ref --stdin"
     )
+    age_fixture_lookup()
+
+
+def age_fixture_lookup() -> None:
+    on_control(f"touch -d '5 minutes ago' {DEPLOY}/offline-backups/public-lookup")
+
+
+def retry_after_cut(change: str, interrupted: tuple[str, ...]) -> None:
+    if change not in ("pulled", *interrupted):
+        return
+
+    def cut_observed() -> bool:
+        return on_control(f"cat {FIXTURE}/cut-hit 2>/dev/null || true").strip() == change
+
+    wait_for(cut_observed, 350)
+    age_fixture_lookup()
 
 
 def serving() -> list[str]:
@@ -143,11 +158,11 @@ env.cr.commit()
         "reopened",
         "final",
     )
-    selected_cases = os.getenv("LAUNCHPLANE_RELEASE_WATCH_CASES")
-    for change in selected_cases.split(",") if selected_cases else cases:
+    for change in cases:
         if change not in (*failures, "good", "final"):
             on_control(f"rm -f {FIXTURE}/cut-hit && printf '%s' {change} > {FIXTURE}/cut")
         publish(change)
+        retry_after_cut(change, interrupted)
         if change in public_failures:
             wait_for(
                 lambda: bool(on_control(f"test -e {DEPLOY}/private/release-status/needs-person && echo needs-person || true")), 175
