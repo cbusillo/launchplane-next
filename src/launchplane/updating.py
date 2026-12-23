@@ -493,7 +493,13 @@ def not_updated(move: Move, why: str) -> Done[MoveResult]:
     return Done(move.answer(outcome=Outcome.NOT_UPDATED, error=f"{what} {KEPT}{line_end}{log}"))
 
 
-def open_copy_result(move: Move, of: Copying) -> Done[MoveResult] | Wait | None:
+def open_copy_result(move: Move, of: Copying, cancel: steps.Cancel | None) -> Decided | None:
+    if move.gate.verdict is Verdict.ABANDONED or plan.is_turned_back(cancel):
+        return plan.decide_move(move, cancel)
+    if refused := next((event for event in move.done if isinstance(event, steps.CheckRefused)), None):
+        if move.target.lane != "production" and refused.container == move.lane.route.sends_visitors_to:
+            return Done(move.answer(outcome=Outcome.CHECK_FAILED, error=refused.report))
+        return plan.decide_move(move, cancel)
     if why := given_up(move):
         return not_updated(move, why)
     if not move.resume_backup and move.lane.route.installed_by.split(" ")[0] == move.generation:
@@ -573,10 +579,7 @@ def decide(move: Move, cancel: steps.Cancel | None = None, inspect: Callable[[Da
     of = Copying(move.judged, move.product, move.generation, move.fresh.data_set, move.done, inspect)
     if route.in_maintenance and route.installed_by.split(" ")[0] == move.generation:
         return frozen_step(move, of, cancel)
-    refused = any(isinstance(each, steps.CheckRefused) for each in move.done)
-    if move.gate.verdict is Verdict.ABANDONED or plan.is_turned_back(cancel) or refused:
-        return plan.decide_move(move, cancel)
-    if (stopped := open_copy_result(move, of)) is not None:
+    if (stopped := open_copy_result(move, of, cancel)) is not None:
         return stopped
     required = protected or settings_move or tests_services_on_copy(move.product, move.target.lane)
     if move.product.odoo is not None and (step := before_odoo_copy(move, cancel, required=required)) is not None:
@@ -604,7 +607,23 @@ def before_odoo_copy(move: Move, cancel: steps.Cancel | None, *, required: bool)
                 return problem
             return Stop("The database serving the lane could not be read for the addon update.")
         return scope
-    return None if scope or required else plan.decide_move(move, cancel)
+    if scope and not required:
+        return check_source_attachment(move, active)
+    return None if required else plan.decide_move(move, cancel)
+
+
+def check_source_attachment(move: Move, active: RunningInstance) -> steps.Check | None:
+    odoo = move.product.odoo
+    if (
+        odoo
+        and move.target.lane != "production"
+        and active.settings_revision
+        and active.settings_revision == move.target.settings_revision
+    ):
+        check = steps.Check(active.container, command=odoo.check_data([]), source_attachment=True)
+        if check not in move.done:
+            return check
+    return None
 
 
 def begin_update(move: Move, of: Copying, protected: bool, settings_move: bool, cancel: steps.Cancel | None) -> Decided:

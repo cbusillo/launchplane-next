@@ -204,14 +204,14 @@ def test_a_missing_attachment_file_fails_the_check_of_the_next_build_and_the_lan
     on_scratch(f"docker exec {story.serving} mv {file} {held}")
     try:
         answer = move_to(LATER_RUN)
+        assert "Coastal Towne Realty" in site_answer()
+        [instance] = [each for each in ask("/running")[1]["instances"] if each["product"] == PRODUCT]
+        assert (instance["container"], instance["build"]) == (story.serving, build_of(RUN))
     finally:
         on_scratch(f"docker exec {story.serving} mv {held} {file}")
     assert (answer["outcome"], answer["container_receiving_visitors"]) == ("check failed", story.serving)
     assert f"must be there once with the SHA-256 {ATTACHMENT_SHA256}" in answer["error"]
     assert f"it has: {NO_BYTES}" in answer["error"]
-    assert "Coastal Towne Realty" in site_answer()
-    [instance] = [each for each in ask("/running")[1]["instances"] if each["product"] == PRODUCT]
-    assert (instance["container"], instance["build"]) == (story.serving, build_of(RUN))
     with_the_file_back = move_to(LATER_RUN)
     assert with_the_file_back.get("outcome") == "switched", with_the_file_back.get("error", with_the_file_back)
     assert with_the_file_back["build"] == build_of(LATER_RUN)

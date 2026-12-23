@@ -1536,6 +1536,33 @@ def test_a_build_missing_an_installed_addon_leaves_the_serving_lane_open(monkeyp
     assert not any(action.startswith("clone ") for action in proxy.host.actions)
 
 
+def test_an_unreadable_serving_attachment_refuses_the_update_before_pausing_testing(monkeypatch: pytest.MonkeyPatch) -> None:
+    lanes, proxy, old = serving()
+    assert TK.odoo is not None
+    checked = Mock(return_value=CommandResult(1, "The required attachment file could not be read."))
+    monkeypatch.setattr(proxy.host, "run_in", checked)
+
+    answer = lanes.move(BUILD_B, GENERATION, 1, first())
+
+    checked.assert_called_once_with(old, list(TK.odoo.check_data([])))
+    assert (answer.outcome, answer.container_receiving_visitors) == (Outcome.CHECK_FAILED, old)
+    assert answer.error == "The required attachment file could not be read."
+    assert proxy.loaded_to(WEB_ADDRESS) == old
+    assert not proxy.host.actions
+
+
+def test_an_update_can_supply_a_new_attachment_when_the_check_changed(monkeypatch: pytest.MonkeyPatch) -> None:
+    lanes, proxy, _old = serving()
+    assert TK.odoo is not None
+    changed = TK.model_copy(update={"odoo": TK.odoo.model_copy(update={"attachment": "new-witness"})})
+    monkeypatch.setattr(lanes, "read_product", Mock(return_value=changed))
+    source_check = Mock(return_value=CommandResult(1, "Only the new build can supply this attachment."))
+    monkeypatch.setattr(proxy.host, "run_in", source_check)
+
+    assert lanes.move(BUILD_B, GENERATION, 1, first()).outcome is Outcome.SWITCHED
+    source_check.assert_not_called()
+
+
 def test_while_the_update_is_pending_the_candidate_s_web_has_never_started_and_one_start_follows_its_success(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

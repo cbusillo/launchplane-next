@@ -122,7 +122,11 @@ NAMED: Final[dict[type, Callable[[Any], str]]] = {
     steps.StartBackgroundService: lambda step: f"start the background service of {step.instance}",
     steps.Retire: lambda step: f"retire {step.container}",
     steps.RemoveLogins: lambda step: f"remove the logins no container holds from {step.database}",
-    steps.Check: lambda step: f"check {step.container} at {step.health_path}",
+    steps.Check: lambda step: (
+        f"check the serving attachment in {step.container}"
+        if step.source_attachment
+        else f"check {step.container} at {step.health_path}"
+    ),
     steps.Initialize: lambda step: (
         f"resolve the first start of {step.found.data_set}"
         if step.found.databases
