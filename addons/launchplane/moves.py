@@ -10,26 +10,39 @@ from odoo import api, http
 from odoo.exceptions import AccessError
 from pydantic import BaseModel
 
-from launchplane.act import Cancelled, Lanes, Scope, Stopped
+from launchplane.act import ROUTES_ONLY, Cancelled, Lanes, Scope, Stopped
 from launchplane.container_host import ContainerHost
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.control_release import is_control
 from launchplane.docker_answers import ContainerHostError
 from launchplane.git_host import GitHostError, NotABuild
-from launchplane.instance import BACK_SOON, BOT_SETTINGS_NAME, Unread, Verdict
-from launchplane.judge import Shown, Work, judge
+from launchplane.instance import BACK_SOON, BOT_SETTINGS_NAME, Unread, Verdict, web_address_of
+from launchplane.judge import Shown, Work, is_loaded_as_written, judge
 from launchplane.legacy_import import DIGEST
 from launchplane.product import Product, ProductError
 from launchplane.proxy import ProxyError, TraefikProxy
-from launchplane.record import Asked, CarriesASecret, Gate, Kept, RecordError, Refused, Stands, key_digest, why_not_cancelled
+from launchplane.record import (
+    RELEASE_HELD,
+    Asked,
+    CarriesASecret,
+    Gate,
+    Kept,
+    RecordError,
+    Refused,
+    Stands,
+    key_digest,
+    why_not_cancelled,
+)
 from launchplane.secret_boundary import JsonValue
 from launchplane.sizing import SIZE_SETTING
 from launchplane.telling import Witness
-from launchplane.worker import carried_out
+from launchplane.worker import carried_out, failed_bot_restarts
 
+from .backup_work import failed_to_reopen, rollback_can_retry
 from .backups import ReleaseInvitation
 from .boundary import history_for_request, process_secrets, read_admission_gate
 from .controllers import bearer_get, bearer_post, current, has_browser_session, json_response
+from .description import product_description
 from .executor import executor_running, executor_stop
 from .hosts import Host, default_host, host_connection, lane_host
 from .operations import forward_operation
@@ -43,6 +56,7 @@ from .store import (
     RequestStore,
     lock_requests,
     set_testing_hold,
+    try_lane_turn,
     waits_for_release_window,
 )
 
@@ -240,11 +254,11 @@ def name_release_request(env: api.Environment, asked: Asked) -> tuple[Asked, tup
     return asked, (product.ids[0], client.ids[0])
 
 
-def release_work(review: ReleaseReview, *, lock: bool = False) -> MoveRequest:
+def release_work(review: ReleaseReview, *, lock: bool = False, lanes: tuple[str, ...] = ("testing", "production")) -> MoveRequest:
     pending = records(review.env, MoveRequest).search(
         [
             ("product", "=", review["product_id"]["name"]),
-            ("lane", "in", ["testing", "production"]),
+            ("lane", "in", lanes),
             ("stands", "in", [Stands.WORKING.value, Stands.WAITING.value]),
         ]
     )
@@ -276,15 +290,52 @@ def release_blocker(pending: MoveRequest, build: str) -> MoveRequest:
     )[:1]
 
 
-def admit_accepted(store: RequestStore, review: ReleaseReview, proof: ReleaseInvitation, actor: int) -> MoveRequest:
+def can_park_held_release(row: MoveRequest) -> bool:
+    attempt = row["attempt_ids"][-1:]
+    parked_attempt = attempt["saved_ended"] == "unfinished" and (row.error == RELEASE_HELD or waits_for_release_window(row))
+    return bool(
+        row.lane == "production"
+        and row["release_review_id"]
+        and not row["hotfix_hold_revision"]
+        and not row.cancel_asked_at
+        and not row.release_switch_sent
+        and not row["release_backup_task"]
+        and (row.stands == Stands.WAITING or parked_attempt)
+        and not row["attempt_ids"]["event_ids"].filtered("saved_action")
+    )
+
+
+def keep_held_releases(pending: MoveRequest) -> MoveRequest:
+    held = pending.filtered(can_park_held_release)
+    held.filtered(lambda row: row.stands == Stands.WORKING).write({"stands": Stands.WAITING, "release_original": False})
+    return pending - held
+
+
+def admit_accepted(
+    store: RequestStore,
+    review: ReleaseReview,
+    proof: ReleaseInvitation,
+    actor: int,
+    *,
+    hold_revision: str = "",
+    closed_handover: bool = False,
+) -> MoveRequest:
     from .release_reviews import require_no_failed_copy
 
     pending = review_work(review, lock=True)
+    if hold_revision:
+        if blocker := keep_held_releases(pending)[:1]:
+            raise Refused(f"Request {blocker.id} is still waiting or working. Check it before starting the hotfix.")
+        return store.keep_accepted(review, proof, actor, hold_revision=hold_revision)
+
     blockers = pending.filtered(lambda row: not waits_for_release_window(row)) if review.temporary_hotfix else pending
-    if release_blocker(blockers, proof.build):
+    parked = pending.filtered(lambda row: closed_handover and row.stands == Stands.WAITING and can_park_held_release(row))
+    if release_blocker(blockers - parked, proof.build):
         raise Refused("An operation is already waiting or working on testing or production.")
     if not review.temporary_hotfix:
         require_no_failed_copy(store, proof)
+    parked.record_end(Stands.REPLACED)
+    parked.flush_recordset(["stands"])
     replacement = store.keep_accepted(review, proof, actor)
     pending.record_end(Stands.REPLACED, {"replaced_by_id": replacement.id})
     return replacement
@@ -306,7 +357,13 @@ def owns_disposable_request(env: api.Environment, row: MoveRequest) -> bool:
 
 
 def cancel_request(
-    env: api.Environment, number: int, *, forward: bool = False, director_session: bool = False, settings_only: bool = False
+    env: api.Environment,
+    number: int,
+    *,
+    forward: bool = False,
+    director_session: bool = False,
+    settings_only: bool = False,
+    rollback_only: bool = False,
 ) -> http.Response:
     if not can_operate(env):
         return error_response("An operator is required to cancel a move.", HTTPStatus.FORBIDDEN)
@@ -315,6 +372,8 @@ def cancel_request(
         return error_response(f"Launchplane's record holds no request {number}.", HTTPStatus.NOT_FOUND)
     if settings_only and not visible.sudo()["settings_source_id"]:
         return error_response("Name a production bot settings request.", HTTPStatus.UNPROCESSABLE_CONTENT)
+    if rollback_only and not visible["rollback_to_id"]:
+        return error_response("Name a rollback request.", HTTPStatus.UNPROCESSABLE_CONTENT)
     if problem := cancellation_permission(env, visible, director_session=director_session):
         return error_response(problem, HTTPStatus.FORBIDDEN)
     if forward:
@@ -322,9 +381,55 @@ def cancel_request(
     return cancel_on_host(env, visible)
 
 
+def retry_rollback(env: api.Environment, number: int, *, director_session: bool, forward: bool = False) -> http.Response:
+    from .recovery import version
+
+    if not director_session or not is_director(env):
+        return error_response("Only the signed-in Director can try the earlier version again.", HTTPStatus.FORBIDDEN)
+    visible = operator_request(env, number)
+    if not visible:
+        return error_response("Launchplane could not find the rollback.", HTTPStatus.NOT_FOUND)
+    if not rollback_can_retry(visible.sudo()):
+        return error_response("The rollback is no longer waiting for another try.", HTTPStatus.CONFLICT)
+    if forward:
+        return forward_operation(env, "cancel", {"number": number, "retry_rollback": True})
+    try:
+        with execution(env, request_host(visible)) as (host, store, lanes), store.transaction() as transaction:
+            row = records(transaction, MoveRequest).browse(number)
+            lock_requests(row)
+            if not rollback_can_retry(row) or not try_lane_turn(transaction, str(row.product), str(row.lane)):
+                return error_response("The rollback is no longer waiting for another try.", HTTPStatus.CONFLICT)
+            address = web_address_of(str(row.product), str(row.lane))
+            route = lanes.read(ROUTES_ONLY).proxy.route_of(address)
+            if (
+                not route.in_maintenance
+                or not route.back_soon_runs
+                or not is_loaded_as_written(route)
+                or route.installed_by.partition(" ")[0] != row.generation
+            ):
+                return error_response("Refresh the production lane before trying the earlier version.", HTTPStatus.CONFLICT)
+            label = version(row["rollback_of_id"])
+            host.read_secrets()
+            if (reason := lanes.abandon(str(row.product), str(row.lane), str(row.generation))) and not row.cancel_refused:
+                row.cancel_refused = store.gate.clean(reason)
+            store.cancel_locked(row, env.user["id"])
+    except ContainerHostError, DockerException, ProductError, ProxyError, RecordError, OSError:
+        return error_response(
+            "Launchplane couldn't queue the retry. Open View details to check the request.", HTTPStatus.SERVICE_UNAVAILABLE
+        )
+    return json_response(
+        {
+            "request": number,
+            "message": f"Launchplane will check {label} again and bring it back if it passes.",
+        },
+        HTTPStatus.ACCEPTED,
+    )
+
+
 def cancel_on_host(env: api.Environment, visible: MoveRequest) -> http.Response:
     number = visible.ids[0]
     actor = env.user["id"]
+    committed = False
     try:
         with execution(env, request_host(visible)) as (host, store, lanes):
             row = store.cancel(number, actor)
@@ -338,11 +443,33 @@ def cancel_on_host(env: api.Environment, visible: MoveRequest) -> http.Response:
             kept = store.read(number)
             if kept is None:
                 raise RecordError(f"Could not confirm the status of request {number}.")
+            if kept.rollback_to_id and kept.cancel_refused:
+                committed = lanes.gate().verdict(web_address_of(row.product, row.lane), row.generation).verdict == Verdict.COMMITTED
     except ContainerHostError, DockerException, ProductError, ProxyError, RecordError, OSError:
         return error_response("Could not confirm the cancellation. Read the request and retry.", HTTPStatus.SERVICE_UNAVAILABLE)
     if reason := why_not_cancelled(kept):
+        if kept.rollback_to_id and kept.cancel_refused:
+            return late_rollback_cancel(visible, kept, committed=committed)
         return error_response(reason, HTTPStatus.CONFLICT)
     return located(kept, number, HTTPStatus.OK if kept.stands == Stands.CANCELLED else HTTPStatus.ACCEPTED)
+
+
+def late_rollback_cancel(row: MoveRequest, kept: Kept, *, committed: bool) -> http.Response:
+    from .recovery import version
+
+    row = row.sudo()
+    reason = "The switch already happened." if committed else "Launchplane is past the point where it can stop the rollback."
+    if kept.stands == Stands.WORKING and row.needs_operator and (earlier := row["rollback_of_id"]):
+        if product_description(row["accepted_description"]).single_instance and committed:
+            label = version(earlier)
+            reason = (
+                f"Launchplane already tried to restart {label}."
+                if failed_bot_restarts(kept)
+                else f"Launchplane will check whether it can restart {label}."
+            )
+        elif failed_to_reopen(row):
+            reason = f"Launchplane will check whether it can reopen {version(earlier)}."
+    return json_response({"error": reason, "code": "cancel_too_late"}, HTTPStatus.CONFLICT)
 
 
 def cancellation_permission(env: api.Environment, row: MoveRequest, *, director_session: bool = False) -> str:

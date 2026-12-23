@@ -38,7 +38,7 @@ from launchplane.secret_boundary import JsonValue
 from launchplane.worker import SECONDS_BEFORE_TAKING_UP_AGAIN
 
 from . import store as request_store
-from .backup_work import ProductionStorage, current_production
+from .backup_work import ProductionStorage, closed_release, current_production
 from .backups import Backup, FirstProductionInvitation, InvitationBackup, ReleaseInvitation, WebsiteInvitation
 from .boundary import process_secrets
 from .client import is_client
@@ -95,6 +95,7 @@ class ReleaseReading:
     original: str
     hosts: tuple[int, int]
     observed_after: int = 0
+    closed_generation: str = ""
 
 
 def assignments(env: api.Environment, product: Product) -> tuple[int, int]:
@@ -114,6 +115,7 @@ def observe(
     inviting: bool = False,
     invited_at: datetime | None = None,
     without_backup: bool = False,
+    hotfix: bool = False,
 ) -> ReleaseReading:
     name = str(product.name)
     description = RequestStore.description(product)
@@ -143,7 +145,7 @@ def observe(
             raise Refused("Production needs a separate backup source.")
         active = serving.active
         if active is None or not isinstance(active.generation, str):
-            raise Refused("The serving testing move could not be confirmed.")
+            raise Refused("Launchplane can't tell which version passed its checks in Testing.")
         with storage.open(host, reading=True) as source:
             production = Lanes(source, storage.proxy(source), store.product).read(Scope(lane=(name, "production"), storage=False))
             lane = production.lane(name, "production")
@@ -153,7 +155,7 @@ def observe(
             check_prelaunch_testing(lanes, description.odoo, serving)
             proof = FirstProductionInvitation(registration, name, build, datetime.now(UTC))
             return ReleaseReading(store, proof, str(active.generation), "", "", hosts)
-        original = current_production(lane)
+        original, closed_generation = release_origin(product, lane, build, hotfix=hotfix)
         if not original.settings_revision:
             raise ReviewNotReady("Confirm the settings serving production before release.", "Production operator")
         original_build = str(original.build)
@@ -170,7 +172,18 @@ def observe(
             invited_at=invited_at,
             without_backup=without_backup,
         )
-        return ReleaseReading(store, proof, str(active.generation), original_build, str(original.generation), hosts, observed_after)
+        return ReleaseReading(
+            store, proof, str(active.generation), original_build, str(original.generation), hosts, observed_after, closed_generation
+        )
+
+
+def release_origin(product: Product, lane: LaneReading, build: str, *, hotfix: bool) -> tuple[RunningInstance, str]:
+    if not hotfix or not lane.route.in_maintenance:
+        return current_production(lane), ""
+    failed, original = closed_release(product, lane)
+    if failed.build == build:
+        raise ReviewNotReady("Put a different fix on Testing and let it pass its checks.", "Testing operator")
+    return original, str(failed.generation)
 
 
 def check_prelaunch_testing(lanes: BedLanes, odoo: Odoo | None, testing: LaneReading) -> None:

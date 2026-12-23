@@ -2,7 +2,7 @@ import subprocess
 import sys
 from collections.abc import Callable
 from dataclasses import replace
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import Mock, call, patch
 
@@ -37,11 +37,11 @@ from launchplane.legacy_import import LEGACY_SOURCE
 from launchplane.plan import FreshNames, Move, lane_data_set
 from launchplane.product import BackgroundService, Database, Product
 from launchplane.proxy import CheckFailed
-from launchplane.record import Stands
+from launchplane.record import Event, Kept, Stands
 from launchplane.steps import CloneDataSet, Outcome, Stop, Update
-from launchplane.telling import NOBODY, Witness
+from launchplane.telling import BOT_RESTART_REFUSED, NOBODY, Witness
 from launchplane.test_settings import TestingPolicy as Policy
-from launchplane.worker import Worker
+from launchplane.worker import Worker, failed_bot_restarts
 from tests.odoo_product import BUILD_A, BUILD_B, TK_UPDATING
 from tests.pretend_host import (
     EARLIER,
@@ -316,7 +316,7 @@ def test_control_release_keeps_maintenance_until_the_switch_or_return_is_proven(
         control.proxy.failing.add(old)
 
     if scenario in {"unproven", "incompatible"}:
-        reason = "opened during" if not proven else "The Director decides how to recover"
+        reason = "opened during" if not proven else "The previous version couldn't run on today's data"
         with pytest.raises(NeedsOperator, match=reason):
             control.release()
         assert control.serving == BACK_SOON
@@ -884,6 +884,148 @@ def test_failed_release_check_reopens_only_the_checked_previous_instance(fallbac
     assert checked[-1] == old
     assert proxy.loaded_to(initial.web_address) == old
     assert proxy.host.instances.keys() == {old}
+
+
+@pytest.mark.parametrize("phase", ["sealed", "merged"])
+@pytest.mark.parametrize("would_pass", [False, True])
+def test_an_abandoned_rollback_reopens_the_previous_version_without_starting_the_target_again(
+    monkeypatch: pytest.MonkeyPatch, phase: str, would_pass: bool
+) -> None:
+    live = BUILD_A.model_copy(update={"lane": "production"})
+    lanes, proxy, previous = serving(live)
+    original = proxy.host.instances[previous]
+    candidate = BUILD_B.model_copy(update={"lane": "production", "settings_revision": TK_UPDATING.settings_revision})
+    mount_release_overlays(monkeypatch, proxy)
+    address = web_address_of(live.product, live.lane)
+    overlay_step = proxy.host.overlay_step
+
+    def stop_before_merge(step: steps.OverlayStep) -> None:
+        if step.operation == "merge":
+            raise LaunchplaneKilled()
+        overlay_step(step)
+
+    def check_plain(candidate_name: str) -> None:
+        if proxy.host.instances[candidate_name].data_set == original.data_set:
+            proxy.failing.add(candidate_name)
+
+    def release(witness: Witness) -> steps.MoveResult:
+        return lanes.move_with_backup(
+            candidate,
+            GENERATION,
+            witness.attempt,
+            witness,
+            backup=(11, Mock()),
+            original=TK_UPDATING,
+            original_instance=original,
+            writes=ReleaseWriteCheck(lambda _: None, lambda _: None),
+            requested_rollback=True,
+        )
+
+    if phase == "sealed":
+        monkeypatch.setattr(proxy.host, "overlay_step", stop_before_merge)
+        with pytest.raises(LaunchplaneKilled):
+            release(first())
+        monkeypatch.setattr(proxy.host, "overlay_step", overlay_step)
+    else:
+        proxy.while_checking = check_plain
+        with pytest.raises(NeedsOperator, match="The previous version couldn't run on today's data"):
+            release(first())
+
+    assert any(pair.overlay_state == phase for pair in proxy.host.data_sets.values())
+    assert proxy.loaded_to(address) == BACK_SOON
+    assert proxy.gate.abandon(address, GENERATION).verdict == Verdict.ABANDONED
+    proxy.failing.clear()
+    checked: list[str] = []
+
+    def checked_again(container: str) -> None:
+        checked.append(container)
+        if container != previous and not would_pass:
+            proxy.failing.add(container)
+
+    proxy.while_checking = checked_again
+    start = Mock(wraps=proxy.host.start_instance)
+    monkeypatch.setattr(proxy.host, "start_instance", start)
+    with pytest.raises(Cancelled):
+        release(replace(first(2), cancel_asked=lambda: True))
+    start.assert_not_called()
+    assert checked == [previous]
+    assert proxy.loaded_to(address) == previous
+
+
+@pytest.mark.parametrize("unknown_writer", [False, True])
+def test_a_second_hotfix_can_reopen_after_both_builds_fail_unless_a_writer_is_unknown(
+    monkeypatch: pytest.MonkeyPatch, unknown_writer: bool
+) -> None:
+    target = BUILD_A.model_copy(update={"lane": "production"})
+    lanes, proxy, old = serving(target)
+    mount_release_overlays(monkeypatch, proxy)
+    public_address = web_address_of(target.product, target.lane)
+    original = proxy.host.instances[old]
+    check = proxy.why_web_address_fails
+
+    def failed_public(address: str, container: str, port: int, path: str) -> PageFailure | None:
+        if container != old:
+            proxy.failing.add(old)
+            return PageFailure(PageState.DOWN, "The candidate failed its public check.")
+        return check(address, container, port, path)
+
+    monkeypatch.setattr(proxy, "why_web_address_fails", failed_public)
+    candidate = BUILD_B.model_copy(update={"lane": "production", "settings_revision": TK_UPDATING.settings_revision})
+    with pytest.raises(NeedsOperator, match="The previous version couldn't run on today's data"):
+        lanes.move_with_backup(
+            candidate,
+            GENERATION,
+            1,
+            first(),
+            backup=(11, Mock()),
+            original=TK_UPDATING,
+            original_instance=original,
+            writes=ReleaseWriteCheck(lambda _: None, lambda _: None),
+            replacing_unhealthy=True,
+        )
+    assert proxy.gate.verdict(public_address, GENERATION).verdict is Verdict.COMMITTED
+    assert proxy.loaded_to(public_address) == BACK_SOON
+
+    monkeypatch.setattr(proxy, "why_web_address_fails", check)
+    fresh = candidate.model_copy(update={"build": "fixture@sha256:" + "c" * 64})
+    if unknown_writer:
+        assert original.data_set is not None
+        pair = proxy.host.data_sets[original.data_set]
+        networks = tuple(each.model_copy(update={"is_quiet": False}) for each in pair.networks)
+        proxy.host.data_sets[pair.data_set] = pair.model_copy(update={"networks": networks})
+        proxy.host.networks.update(dict.fromkeys((each.name for each in networks), False))
+    proxy.host.actions.clear()
+    archive = Mock()
+    copies = Mock()
+
+    def retry() -> steps.MoveResult:
+        return lanes.move_with_backup(
+            fresh,
+            LATER,
+            2,
+            Witness(generation=LATER, attempt=2),
+            backup=(11, copies),
+            original=TK_UPDATING,
+            original_instance=original,
+            writes=ReleaseWriteCheck(lambda _: None, lambda _: None),
+            replacing_unhealthy=True,
+            closed_generation=GENERATION,
+            check_host_backup=archive,
+        )
+
+    if unknown_writer:
+        with pytest.raises(Stopped, match="production writers stopped"):
+            retry()
+        assert proxy.loaded_to(public_address) == BACK_SOON
+        assert not proxy.host.actions
+    else:
+        result = retry()
+        assert result.outcome is Outcome.SWITCHED
+        assert result.build == fresh.build
+        assert proxy.loaded_to(public_address) == result.container_receiving_visitors
+        archive.assert_called()
+        assert all(call.args[0].facts.data_set == original.data_set for call in copies.call_args_list)
+        assert {call.args[0].switching for call in copies.call_args_list} == {False, True}
 
 
 @pytest.mark.parametrize("original_events", [False, True], ids=["legacy-threaded", "worker-mode"])
@@ -1478,6 +1620,283 @@ def test_a_candidate_that_fails_its_check_after_the_update_is_never_switched_to_
     assert len([each for each in proxy.host.actions if each.startswith("update ")]) == 1
 
 
+@pytest.mark.parametrize("kind", ["database", "website", "bot", "hotfix"])
+@pytest.mark.parametrize("previous_healthy", [True, False], ids=["previous-passes", "previous-fails"])
+def test_failed_rollback_keeps_only_a_healthy_previous_build_serving(
+    monkeypatch: pytest.MonkeyPatch, kind: str, previous_healthy: bool
+) -> None:
+    database = kind in {"database", "hotfix"}
+    product = TK_UPDATING if database else Product(single_instance=kind == "bot", health_path="/heartbeat")
+    current = BUILD_A.model_copy(update={"lane": "production", "build": "website:current", "published": database})
+    lanes, proxy, old = serving(current, product=product)
+    previous = proxy.host.instances[old]
+    public_address = web_address_of(current.product, current.lane)
+    if database:
+        mount_release_overlays(monkeypatch, proxy)
+    earlier = product.model_copy(update={"health_path": "/earlier"})
+
+    def describe_earlier(_name: str) -> Product:
+        return earlier
+
+    lanes.read_product = describe_earlier
+    candidate_checked: list[str | None] = []
+    public_path = proxy.why_web_address_fails
+
+    def check_route(address: str, container: str, port: int, path: str) -> PageFailure | None:
+        assert path == (product.health_path if container == old else earlier.health_path)
+        return public_path(address, container, port, path)
+
+    monkeypatch.setattr(proxy, "why_web_address_fails", check_route)
+
+    def fail_candidate(container: str) -> None:
+        if container != old:
+            candidate_checked.append(proxy.host.instances[container].data_set)
+        if container != old or not previous_healthy:
+            proxy.failing.add(container)
+
+    if not previous_healthy:
+        proxy.not_answering[public_address] = "The previous site stopped answering."
+
+    proxy.while_checking = fail_candidate
+    target = current.model_copy(update={"build": "website:earlier", "settings_revision": earlier.settings_revision})
+    backup = Mock()
+
+    def roll_back() -> steps.MoveResult:
+        return lanes.move_with_backup(
+            target,
+            GENERATION,
+            1,
+            first(),
+            backup=(11, backup),
+            original=product,
+            original_instance=previous,
+            requested_rollback=kind != "hotfix",
+            replacing_unhealthy=True,
+        )
+
+    if not previous_healthy:
+        with pytest.raises(NeedsOperator):
+            roll_back()
+    else:
+        result = roll_back()
+        assert result.outcome == Outcome.CHECK_FAILED
+        assert result.container_receiving_visitors == old
+    assert candidate_checked
+    assert not database or candidate_checked[0] not in (None, previous.data_set)
+    assert proxy.loaded_to(public_address) == (old if previous_healthy else BACK_SOON)
+    assert proxy.gate.verdict(public_address, GENERATION).verdict is Verdict.NONE
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_website_rollback_reopens_the_prior_release_on_retry_after_it_recovers(cancel: bool) -> None:
+    product = Product()
+    current = BUILD_A.model_copy(update={"lane": "production", "build": "website:current", "published": False})
+    lanes, proxy, old = serving(current, product=product)
+    address = web_address_of(current.product, current.lane)
+    previous = proxy.host.instances[old]
+    target = current.model_copy(update={"build": "website:earlier", "settings_revision": product.settings_revision})
+
+    def fail(container: str) -> None:
+        proxy.failing.add(container)
+
+    proxy.not_answering[address] = "The prior site is down."
+    proxy.while_checking = fail
+
+    def roll_back(attempt: int, *, cancelled: bool = False) -> steps.MoveResult:
+        return lanes.move_with_backup(
+            target,
+            GENERATION,
+            attempt,
+            first(attempt, cancel_asked=lambda: cancelled),
+            backup=(11, Mock()),
+            original=product,
+            original_instance=previous,
+            requested_rollback=True,
+        )
+
+    with pytest.raises(NeedsOperator):
+        roll_back(1)
+    assert proxy.loaded_to(address) == BACK_SOON
+    if cancel:
+        with pytest.raises(NeedsOperator):
+            roll_back(2, cancelled=True)
+        assert proxy.loaded_to(address) == BACK_SOON
+    proxy.not_answering.clear()
+    proxy.failing.clear()
+    proxy.while_checking = lambda _: None
+    proxy.host.actions.clear()
+    result = roll_back(2)
+    assert result.outcome is Outcome.CHECK_FAILED
+    assert proxy.loaded_to(address) == old
+    assert all("website:earlier" not in action for action in proxy.host.actions)
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_director_cancel_allows_only_one_further_restart_of_the_previous_bot(committed: bool) -> None:
+    now = datetime.now(UTC)
+    previous = "previous-bot"
+    failed = Event(id=1, at=now, attempt=1, did=BOT_RESTART_REFUSED + previous, error="Heartbeat failed.")
+    request = Kept(
+        id=20,
+        product="site",
+        lane="production",
+        work=Work.MOVE,
+        build="bot:earlier",
+        generation=GENERATION,
+        asked_by="Director",
+        asked_at=now,
+        stands=Stands.WORKING,
+        ended_at=None,
+        answer=None,
+        error=None,
+        rollback_of_id=19,
+        rollback_to_id=18,
+        attempts=[],
+        events=[failed],
+        release_verdict=Verdict.COMMITTED if committed else Verdict.NONE,
+    )
+    assert failed_bot_restarts(request) == {previous}
+    cancelled = request.model_copy(
+        update={
+            "cancel_asked_at": now + timedelta(seconds=1),
+            "cancel_refused": "The switch already happened." if committed else None,
+        }
+    )
+    assert not failed_bot_restarts(cancelled)
+    sent = Event(
+        id=2,
+        at=now + timedelta(seconds=2),
+        attempt=2,
+        did="Restarted after cancel",
+        error=None,
+        command=steps.Command(verb="start", container=previous),
+    )
+    restarted = cancelled.model_copy(update={"events": [failed, sent]})
+    assert failed_bot_restarts(restarted) == {previous}
+
+
+def test_bot_rollback_stays_closed_if_the_candidate_cannot_start_and_the_prior_heartbeat_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    product = Product(single_instance=True, health_path="/heartbeat")
+    current = BUILD_A.model_copy(update={"lane": "production", "build": "bot:current", "published": False})
+    lanes, proxy, old = serving(current, product=product)
+    address = web_address_of(current.product, current.lane)
+    previous = proxy.host.instances[old]
+    target = current.model_copy(update={"build": "bot:earlier", "settings_revision": product.settings_revision})
+
+    def refuse_start(*_args: object) -> None:
+        raise ContainerHostRefused("The earlier build could not start.")
+
+    proxy.failing.add(old)
+    monkeypatch.setattr(proxy.host, "start_instance", refuse_start)
+
+    def roll_back(attempt: int, witness: Witness) -> steps.MoveResult:
+        return lanes.move_with_backup(
+            target,
+            GENERATION,
+            attempt,
+            witness,
+            backup=(11, Mock()),
+            original=product,
+            original_instance=previous,
+            requested_rollback=True,
+        )
+
+    with pytest.raises(NeedsOperator):
+        roll_back(1, first())
+    assert proxy.loaded_to(address) == BACK_SOON
+    with pytest.raises(NeedsOperator):
+        roll_back(2, replace(first(2), failed_bot_restarts=frozenset({old})))
+    assert proxy.loaded_to(address) == BACK_SOON
+    assert proxy.host.instances[old].state is STOPPED
+
+
+def test_website_rollback_does_not_loop_or_close_a_healthy_site_after_a_start_refusal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    product = Product()
+    current = BUILD_A.model_copy(update={"lane": "production", "build": "website:current", "published": False})
+    lanes, proxy, old = serving(current, product=product)
+    address = web_address_of(current.product, current.lane)
+    target = current.model_copy(update={"build": "website:earlier", "settings_revision": product.settings_revision})
+    start = Mock(side_effect=ContainerHostRefused("The earlier build could not start."))
+    monkeypatch.setattr(proxy.host, "start_instance", start)
+    result = lanes.move_with_backup(
+        target,
+        GENERATION,
+        1,
+        first(),
+        backup=(11, Mock()),
+        original=product,
+        original_instance=proxy.host.instances[old],
+        requested_rollback=True,
+    )
+    assert result.outcome == Outcome.CHECK_FAILED
+    assert proxy.loaded_to(address) == old
+    assert "could not start" in (result.error or "")
+    start.assert_called_once()
+
+
+@pytest.mark.parametrize("recovery", ["rollback", "hotfix"])
+@pytest.mark.parametrize("outage", ["down", "stopped", "restarting", "unknown writer", "unclear route"])
+def test_recovery_replaces_the_unhealthy_web_process_only_when_the_source_is_known(
+    monkeypatch: pytest.MonkeyPatch, outage: str, recovery: str
+) -> None:
+    current = BUILD_A.model_copy(update={"lane": "production"})
+    lanes, proxy, old = serving(current)
+    mount_release_overlays(monkeypatch, proxy)
+    public_address = web_address_of(current.product, current.lane)
+    original = proxy.host.instances[old]
+    if outage in {"stopped", "restarting"}:
+        original = original.model_copy(update={"state": InstanceState(outage)})
+        proxy.host.instances[old] = original
+    if outage == "unknown writer":
+        assert original.data_set is not None
+        data = proxy.host.data_sets[original.data_set]
+        networks = tuple(network.model_copy(update={"is_quiet": False}) for network in data.networks)
+        proxy.host.data_sets[data.data_set] = data.model_copy(update={"networks": networks})
+        proxy.host.networks.update(dict.fromkeys((network.name for network in networks), False))
+    public = proxy.why_web_address_fails
+
+    def check_route(address: str, container: str, port: int, path: str) -> PageFailure | None:
+        if container != old:
+            return public(address, container, port, path)
+        if outage == "unclear route":
+            return PageFailure(PageState.WRONG, "A different container answered.", "unrelated-container")
+        return PageFailure(PageState.UNREAD if outage in {"stopped", "restarting"} else PageState.DOWN, "Production is unavailable.")
+
+    monkeypatch.setattr(proxy, "why_web_address_fails", check_route)
+    target = BUILD_B.model_copy(update={"lane": "production", "settings_revision": TK_UPDATING.settings_revision})
+    backup = Mock()
+
+    def recover() -> steps.MoveResult:
+        return lanes.move_with_backup(
+            target,
+            GENERATION,
+            1,
+            first(),
+            backup=(11, backup),
+            original=TK_UPDATING,
+            original_instance=original,
+            writes=ReleaseWriteCheck(lambda _: None, lambda _: None),
+            requested_rollback=recovery == "rollback",
+            replacing_unhealthy=True,
+        )
+
+    if outage in {"unknown writer", "unclear route"}:
+        reason = "network.*not quiet" if outage == "unknown writer" else "different container"
+        with pytest.raises(Stopped, match=reason):
+            recover()
+        assert proxy.loaded_to(public_address) == old
+        assert not [action for action in proxy.host.actions if action.startswith("clone ")]
+    else:
+        result = recover()
+        assert result.outcome is Outcome.SWITCHED
+        assert proxy.loaded_to(public_address) == result.container_receiving_visitors
+        backup.assert_called()
+
+
 def test_an_update_whose_reply_was_lost_is_not_run_or_looked_into_again_and_the_next_attempt_brings_the_original_back() -> None:
     lanes, proxy, old = serving()
     proxy.host.updates_unanswered = {BUILD_B.build}
@@ -1607,7 +2026,7 @@ def name_of_the_candidate() -> str:
 def test_a_start_docker_refuses_behind_the_back_soon_page_does_not_end_the_request_with_the_lane_frozen() -> None:
     lanes, proxy, old = serving()
     proxy.host.commands_refused = {f"make {name_of_the_candidate()}"}
-    with pytest.raises(Waiting, match="behind the back soon page, so this is tried again"):
+    with pytest.raises(Waiting, match="The site is in maintenance"):
         lanes.move(BUILD_B, GENERATION, 1, first())
     proxy.host.commands_refused = set()
     proxy.host.actions.clear()
@@ -1739,7 +2158,7 @@ def next_attempt(told: list[tuple[str, str | None]], *, stopped_part: str = "", 
         if part:
             events.append(Mock(did=f"{verb} {part}", error=None, command=Mock(verb=verb, container=part), is_own=True))
     record = Mock()
-    record.read.return_value = Mock(events=events)
+    record.read.return_value = Mock(events=events, cancel_asked_at=None)
     record.cancel_asked.return_value = False
     worker = Worker(record, Mock(), Mock())
     with patch.object(worker, "reading_back"):

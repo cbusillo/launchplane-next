@@ -44,7 +44,15 @@ class FirstProductionInvitation:
     invited_at: datetime
 
 
-type ReleaseInvitation = InvitationBackup | WebsiteInvitation | FirstProductionInvitation
+@dataclass(frozen=True)
+class RollbackProof:
+    registration: int
+    product: str
+    build: str
+    invited_at: datetime
+
+
+type ReleaseInvitation = InvitationBackup | WebsiteInvitation | FirstProductionInvitation | RollbackProof
 
 
 @dataclass(frozen=True)
@@ -55,12 +63,15 @@ class AcceptedRelease:
     retry: bool
     review_id: int = 0
     baseline_generation: str | None = None
-    retest: bool = False
     first_live_release: bool = False
     prelaunch: bool = False
     settings_change: bool = False
     public_address: str | None = None
-    rollback: bool = False
+    temporary_hotfix: bool = False
+
+    @property
+    def rollback(self) -> bool:
+        return isinstance(self.invitation, RollbackProof)
 
     @property
     def first_production(self) -> bool:
