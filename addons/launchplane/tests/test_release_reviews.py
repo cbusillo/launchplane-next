@@ -817,6 +817,8 @@ class TestReleaseReviews(HttpCase):
         self.assertIsNotNone(self.store.cancel(cancelled.ids[0], self.env.uid))
         self.assertEqual(cancelled.stands, Stands.CANCELLED)
         intent = self._request_release_again("after-cancel")
+        refresh = self._testing_request(BASELINE, refresh=True)
+        refresh.write({"agent_move": True, "build": False})
         self._finish_testing(intent, self.reading)
         result = intent["saved_answer"]["release_review"]
         self.assertNotEqual(result.get("request"), cancelled.id, result)
@@ -825,6 +827,7 @@ class TestReleaseReviews(HttpCase):
         self.assertEqual(retried.stands, Stands.WAITING)
         self.assertEqual(retried["release_review_id"], cancelled["release_review_id"])
         self.assertEqual(cancelled["replaced_by_id"], retried)
+        self.assertEqual(refresh.stands, Stands.WAITING)
 
     def test_an_unknown_switch_needs_a_new_client_review(self) -> None:
         failed = self._accept_release()
@@ -2823,8 +2826,11 @@ class TestReleaseReviews(HttpCase):
             self.assertIsNotNone(self.store.take_up(admitted.json()["id"]))
 
     def test_a_routine_move_waiting_for_the_client_leaves_accept_available(self) -> None:
-        queued = self._testing_request(BASELINE, requested=False)
-        queued.agent_move = True
+        review = records(self.env, ReleaseReview).browse(self.number)
+        review.decision = "reject"
+        asked = Asked(product=str(self.product.name), lane="testing", work=Work.MOVE, build=BASELINE)
+        queued = records(self.env, MoveRequest).browse(self.store.admit(asked, self.env.uid, "newer", agent=True).id)
+        review.decision = False
         self.assertIsNone(self.store.take_up(queued.ids[0]))
         self.assertEqual(queued.waiting_for, "Client")
         self._sign_in(self.client)
@@ -2837,6 +2843,8 @@ class TestReleaseReviews(HttpCase):
             self.assertIsNone(accept.get("disabled"))
             self._accept_immediate_release()
         self.assertEqual(queued.stands, Stands.WAITING)
+        queued.retry_at = False
+        self.assertIsNone(self.store.take_up(queued.ids[0]))
         self.assertFalse(queued["attempt_ids"])
 
     def test_a_started_testing_move_still_blocks_acceptance(self) -> None:
@@ -4887,12 +4895,13 @@ class TestReleaseReviews(HttpCase):
     def test_a_queued_testing_move_does_not_displace_or_block_the_tested_hotfix(self) -> None:
         _, reading = self._tested_hotfix(records(self.env, ReleaseReview).browse(self.number))
         actor = self.env(user=self._director().ids[0], su=False)
-        queued = self._testing_request(BUILD, requested=False)
-        queued.agent_move = True
-        with patch.object(hotfix, "observe", return_value=reading):
+        asked = Asked(product=str(self.product.name), lane="testing", work=Work.MOVE, build=BUILD)
+        queued = records(self.env, MoveRequest).browse(self.store.admit(asked, self.env.uid, "queued", agent=True).id)
+        with patch.object(hotfix, "observe", return_value=reading) as observed:
             reply = hotfix.hotfix_from_session(
                 actor, {"product": str(self.product.name), "build": BASELINE, "reason": "Checkout unavailable", "key": "repair"}
             )
+        self.assertEqual(observed.call_args.args[2], BASELINE)
         self.assertEqual(reply.status, 202, reply.body)
         if not isinstance(reply.body, dict):
             raise AssertionError("No hotfix receipt.")
@@ -4904,13 +4913,17 @@ class TestReleaseReviews(HttpCase):
         _, reading = self._tested_hotfix(records(self.env, ReleaseReview).browse(self.number))
         actor = self.env(user=self._director().ids[0], su=False)
         refresh = self._testing_request(BASELINE, refresh=True)
-        self.assertIsNotNone(self.store.take_up(refresh.ids[0]))
+        attempt = self.store.take_up(refresh.ids[0])
+        if attempt is None:
+            raise AssertionError("The refresh did not start.")
+        self.store.leave_open(attempt.attempt, "Waiting for storage", waiting_for="Storage operator")
+        self.assertEqual(refresh.stands, Stands.WAITING)
         with patch.object(hotfix, "observe", return_value=reading):
             reply = hotfix.hotfix_from_session(
                 actor, {"product": str(self.product.name), "build": BASELINE, "reason": "Checkout unavailable", "key": "repair"}
             )
         self.assertEqual(reply.status, 409, reply.body)
-        self.assertEqual(refresh.stands, Stands.WORKING)
+        self.assertEqual(refresh.stands, Stands.WAITING)
 
     def test_director_as_client_can_still_review_a_temporary_hotfix(self) -> None:
         director = self._director()

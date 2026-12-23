@@ -1363,7 +1363,8 @@ class RequestStore:
                 return previous
             event_testing = event is not None and asked.lane == "testing"
             copy_work = agent and is_disposable_copy_operation(asked.work, asked.lane)
-            routine = copy_work or event_testing or (agent and (asked.run is not None or bool(asked.release_changes)))
+            testing_move = asked.lane == "testing" and asked.work == Work.MOVE
+            routine = copy_work or event_testing or (agent and (testing_move or asked.run is not None))
             protects_testing = event_testing or (agent and self.shares_testing(asked.lane))
             lock_admission(env, product, asked, protect_testing=protects_testing or bool(asked.release_changes))
             if observation is not None:
