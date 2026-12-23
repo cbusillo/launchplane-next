@@ -436,6 +436,7 @@ check_private_web() {
             -fsS http://127.0.0.1:8069/web/health >/dev/null
     fi
     docker stop "$one_off" >/dev/null
+    remove_one_off
 }
 
 worker_ready() {
