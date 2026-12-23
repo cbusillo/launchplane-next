@@ -211,13 +211,6 @@ def routine_move_wait(env: api.Environment, product: ProductRecord, *, current: 
     if blocker:
         actor = "Lane worker" if blocker.stands == Stands.WORKING else "Release requester"
         return "Release work is waiting or working.", str(blocker.waiting_for or actor)
-    intent = requests.search(
-        [("product_id", "=", product.id), ("stands", "=", Stands.DONE), ("saved_release_changes", "!=", False)],
-        order="id desc",
-        limit=1,
-    )
-    if intent.retry_at:
-        return "Waiting for the requested release review to open.", str(intent.waiting_for or "Lane worker")
     review = current_review(records(env, ReleaseReview), product, product["client_id"])
     if (
         review
@@ -1370,7 +1363,8 @@ class RequestStore:
                 return previous
             event_testing = event is not None and asked.lane == "testing"
             copy_work = agent and is_disposable_copy_operation(asked.work, asked.lane)
-            routine = copy_work or event_testing or (agent and (asked.run is not None or bool(asked.release_changes)))
+            testing_move = asked.lane == "testing" and asked.work == Work.MOVE
+            routine = copy_work or event_testing or (agent and (testing_move or asked.run is not None))
             protects_testing = event_testing or (agent and self.shares_testing(asked.lane))
             lock_admission(env, product, asked, protect_testing=protects_testing or bool(asked.release_changes))
             if observation is not None:
