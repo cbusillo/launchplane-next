@@ -12,7 +12,7 @@ from launchplane.act import NeedsOperator, OutsideWriterWaiting, RefreshWaiting,
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.container_host import BOT_CHECKPOINT, ContainerHost
 from launchplane.docker_answers import ContainerHostError, attempting
-from launchplane.guest_backup import GuestBackup, GuestBackupError, GuestSnapshotPending
+from launchplane.guest_backup import GuestBackup, GuestBackupError, GuestBackupTaskFailed, GuestSnapshotPending
 from launchplane.instance import BOT_STATE, InstanceState, LaneBuild, LaneReading
 from launchplane.outside_writer import MOST_STATE_BYTES, TOO_LARGE, why_not_plain, why_not_writable
 from launchplane.steps import MoveResult, Outcome
@@ -133,12 +133,12 @@ def moved_backup(guest: GuestBackup, facts: BackupFacts, by: Witness) -> Snapsho
             return guest.check_backup(task, expected)
         except GuestBackupError as error:
             unproven = task
-            problem = str(error)
+            problem = "no checked archive for this task" if isinstance(error, GuestBackupTaskFailed) else str(error)
     if failed := guest.failed_backups(FAILED_BACKUP_PAUSE, unproven=unproven):
         why = failed[0].status if failed[0].status != "OK" else problem
         raise RefreshWaiting(
-            f"The bot serves its moved state. A PBS backup of its guest failed ({why}). Launchplane "
-            f"starts the next one {FAILED_BACKUP_PAUSE // 60} minutes after the last failure.",
+            f"The bot is serving. Its guest backup is unconfirmed ({why}). Launchplane "
+            f"can start the next backup {FAILED_BACKUP_PAUSE // 60} minutes after the last task ended.",
             "Storage operator",
         )
     capture = str(uuid4())
