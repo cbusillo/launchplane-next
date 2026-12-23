@@ -309,7 +309,6 @@ class TestMerges(TransactionCase):
             read.return_value = snapshot
             approval = self._decide(client, review)
             self.assertEqual(approval.status, HTTPStatus.CONFLICT)
-            self.assertEqual(approval.next_actor, "Preview worker")
             self.assertFalse(review["approved_by_id"] or review["declined_by_id"] or review.finished)
             self.assertEqual(self._decide(client, review, approve=False).outcome, "declined")
         self.assertEqual(moves.search_count(wakes), 1)

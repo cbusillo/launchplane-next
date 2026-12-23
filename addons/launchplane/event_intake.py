@@ -258,8 +258,8 @@ def reconcile_publications(
             sleeping |= paused.newer_build
         except EventUnchanged:
             return
-        except Refused as error:
-            waiting.append(str(error))
+        except (ContainerHostError, DockerException, ProxyError, OSError, Refused) as error:
+            waiting.append(str(error) if isinstance(error, Refused) else f"Waiting for a readable host for {lane}.")
 
     for number in sorted(changes.closed):
         deliver(f"preview-{number}", None)

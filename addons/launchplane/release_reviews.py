@@ -1242,6 +1242,7 @@ def shown_status(review: ReleaseReview) -> dict[str, JsonValue]:
 
 
 RELEASE_NOW_ENDED = "This release can no longer be brought forward. See how the release is going."
+RELEASE_RESCHEDULED = "This release was rescheduled. Check the new time and try again."
 
 
 def release_now_refusal(review: ReleaseReview, row: MoveRequest, actor: int, now: datetime) -> str | None:
@@ -1269,7 +1270,7 @@ def bring_release_forward(env: api.Environment, review: ReleaseReview, reason: s
     if refusal := release_now_refusal(review, row, actor, datetime.now(UTC).replace(tzinfo=None)):
         raise Refused(refusal)
     if (scheduled or row.release_retry) and scheduled != str(row.id):
-        raise Refused(RELEASE_NOW_ENDED)
+        raise Refused(RELEASE_RESCHEDULED)
     store = decision_reason_store(env, review)
     store.gate.refuse(reason)
     return save_release_now(store, actor, number, reason, row.ids[0])
@@ -1285,7 +1286,7 @@ def save_release_now(store: RequestStore, actor: int, number: int, reason: str, 
         row = decision_request(review)
         lock_requests(row)
         if row.id != scheduled:
-            raise Refused(RELEASE_NOW_ENDED)
+            raise Refused(RELEASE_RESCHEDULED)
         if refusal := release_now_refusal(review, row, actor, datetime.now(UTC).replace(tzinfo=None)):
             raise Refused(refusal)
         review.write({"release_now": True, "reason": reason})
@@ -1324,6 +1325,7 @@ def client_release_message(reason: JsonValue, actor: JsonValue, *, decision_stat
         "Production changed. Check the current release and retry.": "Your live site changed. Reload and look again.",
         HOTFIX_LIVE: "This fix is already live. Choose Keep this fix or Reject.",
         RELEASE_NOW_ENDED: RELEASE_NOW_ENDED,
+        RELEASE_RESCHEDULED: RELEASE_RESCHEDULED,
         "This temporary hotfix has already been reviewed or replaced.": "This fix was already decided or replaced.",
     }.get(reason)
     if message:
