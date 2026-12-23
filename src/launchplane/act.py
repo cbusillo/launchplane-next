@@ -697,7 +697,7 @@ class Lanes:
         if backup is not None and target.settings_revision != product.settings_revision:
             raise Stopped("The accepted release settings no longer match the requested settings.")
         self.refuse_unusable_bridge(target, product, witness)
-        copy_required = backup is not None or testing_settings_change
+        copy_required = backup is not None or testing_settings_change or updating.tests_services_on_copy(product, target.lane)
         self.check_deployment_room(
             target.product,
             target.lane,
@@ -769,9 +769,9 @@ class Lanes:
         def take_step(action: Action, by: Witness) -> Event:
             nonlocal deferred
             if isinstance(action, steps.EditRoute) and action.to == BACK_SOON and action.was is None:
-                return self.take_release_close(take, action, by, forward, check_host_backup, resume_backup, check_copy_room)
+                return self.take_release_close(take, action, by, forward, check_host_backup, resume_backup)
             self.invalidate_backup_before_reopening(action, deferred, release_reopening)
-            event = self.try_release_step(take, action, by)
+            event = self.try_release_step(take, action, by, check_copy_room)
             if isinstance(event, steps.BackupDeferred):
                 save_deferral(event.refusal)
                 deferred = event
@@ -1159,9 +1159,9 @@ class Lanes:
         )
 
     @staticmethod
-    def try_release_step(take: Take, action: Action, by: Witness) -> Event:
+    def try_release_step(take: Take, action: Action, by: Witness, check_copy_room: Callable[[Witness], None] | None = None) -> Event:
         try:
-            return take(action, by)
+            event = take(action, by)
         except GuestBackupUnavailable as error:
             if not isinstance(action, steps.OverlayStep) or action.operation != "seal":
                 raise
@@ -1176,6 +1176,9 @@ class Lanes:
                 return take(action, by)
             except GuestBackupUnavailable as pending:
                 return steps.BackupDeferred(str(pending), BackupRefusal.STORAGE)
+        if check_copy_room and isinstance(event, steps.ReadOdooUpdate) and event.modules:
+            check_copy_room(by)
+        return event
 
     @staticmethod
     def invalidate_backup_before_reopening(
@@ -1192,11 +1195,8 @@ class Lanes:
         forward: Callable[[], str | None] | None,
         check_host_backup: Callable[[], None] | None,
         resume_backup: Callable[[], None] | None,
-        check_copy_room: Callable[[Witness], None] | None,
     ) -> Event:
         self.require_release_close(forward() if forward else None)
-        if check_copy_room is not None:
-            check_copy_room(by)
         if check_host_backup is not None:
             check_host_backup()
         if resume_backup is not None:

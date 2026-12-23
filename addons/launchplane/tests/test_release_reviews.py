@@ -1,4 +1,6 @@
 import json
+import subprocess
+import sys
 from base64 import b64encode
 from collections.abc import Callable, Generator
 from contextlib import contextmanager, nullcontext
@@ -62,7 +64,14 @@ from launchplane.instance import (
 )
 from launchplane.judge import Work
 from launchplane.legacy_import import LEGACY_SOURCE
-from launchplane.odoo import ANONYMIZATION, CHECK_LEGACY_RECORDS, LEGACY_RECORDS, PUBLIC_PICTURES, SCRUB_LEGACY_RECORDS
+from launchplane.odoo import (
+    ANONYMIZATION,
+    CHECK_LEGACY_RECORDS,
+    LEGACY_RECORDS,
+    PUBLIC_PICTURES,
+    READ_ADDON_SCOPE,
+    SCRUB_LEGACY_RECORDS,
+)
 from launchplane.product import Database
 from launchplane.product import Product as ProductDescription
 from launchplane.proxy import route_text
@@ -1025,6 +1034,23 @@ class TestReleaseReviews(HttpCase):
         fixture.original["accepted_description"] = saved | {"health_path": "/different"}
         with cast(TestCase, self).assertRaises(NeedsOperator):
             self.store.released_product(serving)
+
+    def test_update_scope_uses_the_addon_directory_odoo_found_even_when_the_image_links_the_module(self) -> None:
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            addons = root / "addons"
+            shared = root / "shared" / "linked_fixture_addon"
+            addons.mkdir()
+            shared.mkdir(parents=True)
+            (shared / "__manifest__.py").write_text(repr({"name": "Linked fixture", "license": "LGPL-3"}))
+            (addons / shared.name).symlink_to(shared)
+            result = subprocess.run(  # noqa: S603
+                [sys.executable, "-c", READ_ADDON_SCOPE, str(addons), json.dumps(["base", shared.name, "absent_fixture_addon"])],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+        self.assertEqual(json.loads(result.stdout), {"updates": [shared.name], "missing": ["absent_fixture_addon"]})
 
     def test_a_failed_serving_release_can_be_rolled_back_to_the_verified_build(self) -> None:
         fixture = self._rollback_fixture()

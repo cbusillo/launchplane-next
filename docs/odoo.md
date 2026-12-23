@@ -2,7 +2,7 @@
 
 A product whose description has an `odoo` part is of the Odoo kind. Its lane runs a build Launchplane has verified, on a data set of its own: a database server and a files volume. The first product of the kind is TK, `cbusillo/odoo-tenant-tk`, on Odoo 20.
 
-A release to another build of a product that declares `update` is made on [a copy of the lane's data, updated before the switch](#a-release-that-updates). [A lane's data is also copied](copying.md) by a call of its own. The background service that runs Odoo's scheduled jobs, previews, backups, acceptance, going back after a switch and deleting the data set a release replaced are not built.
+A release that updates installed addons is made on [a copy of the lane's data, updated before the switch](#a-release-that-updates). [A lane's data is also copied](copying.md) by a call of its own. The background service that runs Odoo's scheduled jobs, previews, backups, acceptance, going back after a switch and deleting the data set a release replaced are not built.
 
 ## The description
 
@@ -165,7 +165,7 @@ A failure answers `check failed` with what the check read, the candidate is remo
 
 ## A release that updates
 
-A move of a lane that serves one build to another build, for a product that declares `update`, is made on a copy taken inside the release's own freeze. Nothing written to the lane after the copy can be lost, because nothing can be written: visitors get the back soon page from before the lane is stopped until the release switches or gives up. The first move of a new lane, and a move to the build already serving, copy and update nothing and are [the ordinary move](the-move.md).
+A build change with installed local addons is made on a copy taken inside the release's own freeze. Visitors get the back soon page from before the lane is stopped until the release switches or gives up. The first move of a new lane and a move to the build already serving use [the ordinary move](the-move.md) unless a separate protection or settings change requires a copy.
 
 It reads the host and the proxy before every step, asks [the gate](the-move.md#the-gate), and takes the first of these that applies.
 

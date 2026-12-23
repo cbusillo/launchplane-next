@@ -93,7 +93,8 @@ READ_LOGINS: Final = Ask(
     "WHERE roleid = 'app'::regrole AND NOT rolsuper;"
 )
 READ_INSTALLED_ADDONS: Final = Ask(
-    "BEGIN READ ONLY; SELECT coalesce(json_agg(name ORDER BY name), '[]') FROM ir_module_module WHERE state = 'installed'; ROLLBACK;"
+    "BEGIN READ ONLY; SELECT coalesce(json_agg(name ORDER BY name), '[]') FROM ir_module_module "
+    "WHERE state IN ('installed', 'to upgrade', 'to remove'); ROLLBACK;"
 )
 MAKE_LOGIN: Final = Ask(
     """CREATE ROLE :"login" LOGIN IN ROLE app PASSWORD :'verifier';

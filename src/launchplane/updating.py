@@ -11,6 +11,7 @@ from launchplane.instance import BACK_SOON, DataSet, DataSetUse, InstanceState, 
 from launchplane.judge import Judgement, Work, bot_mount_of, is_loaded_as_written, judge
 from launchplane.odoo import Odoo
 from launchplane.plan import Move
+from launchplane.product import Product
 from launchplane.steps import Done, GiveUp, MoveResult, Outcome, Stop, Wait
 
 KEPT: Final = (
@@ -494,6 +495,10 @@ def applying_testing_settings(move: Move) -> bool:
     return move.target.lane == "testing" and move.testing_settings_change
 
 
+def tests_services_on_copy(product: Product, lane: str) -> bool:
+    return bool(lane == "testing" and product.odoo and product.odoo.testing.enabled_services(product.testing_settings))
+
+
 def decide(move: Move, cancel: steps.Cancel | None = None, inspect: Callable[[DataSet], DataSet] = lambda found: found) -> Decided:
     route = move.lane.route
     if move.gate.verdict is Verdict.COMMITTED:
@@ -512,7 +517,8 @@ def decide(move: Move, cancel: steps.Cancel | None = None, inspect: Callable[[Da
         return plan.decide_move(move, cancel)
     if (stopped := open_copy_result(move, of)) is not None:
         return stopped
-    if move.product.odoo is not None and (step := before_odoo_copy(move, cancel, required=protected or settings_move)) is not None:
+    required = protected or settings_move or tests_services_on_copy(move.product, move.target.lane)
+    if move.product.odoo is not None and (step := before_odoo_copy(move, cancel, required=required)) is not None:
         return step
     return begin_update(move, of, protected, settings_move, cancel)
 
@@ -522,14 +528,16 @@ def before_odoo_copy(move: Move, cancel: steps.Cancel | None, *, required: bool)
     if active is None or active.build == move.target.build:
         return None if required else plan.decide_move(move, cancel)
     data = move.lane.data_set(active.data_set)
-    if data is None or len(data.databases) != 1 or not data.databases[0].accepts_connections:
-        if data is not None:
-            problem = plan.prepared(move.judged, data.data_set, None, move.product, move.done)
-            if isinstance(problem, Stop):
-                return problem
+    if data is None or len(data.databases) != 1:
         return Stop("The database serving the lane could not be read for the addon update.")
-    scope = update_scope(move, data.databases[0].container)
+    database = data.databases[0]
+    scope = update_scope(move, database.container)
     if isinstance(scope, steps.ReadOdooUpdate):
+        if not database.accepts_connections:
+            problem = plan.prepared(move.judged, data.data_set, None, move.product, move.done)
+            if isinstance(problem, Stop | steps.StartDatabase | steps.AwaitDatabase):
+                return problem
+            return Stop("The database serving the lane could not be read for the addon update.")
         return scope
     return None if scope or required else plan.decide_move(move, cancel)
 

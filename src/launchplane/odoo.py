@@ -61,9 +61,11 @@ for name in json.loads(sys.argv[2]):
     if manifest is None or not manifest['installable']:
         missing.append(name)
     else:
-        parent = Path(manifest.path).resolve().parent
+        parent = Path(manifest.path).parent.resolve()
         if parent in local:
             updates.append(name)
+        elif parent not in core:
+            missing.append(name)
 print(json.dumps({'updates': updates, 'missing': missing}))
 """
 # Run by Odoo's own shell in the instance, so with the registry Odoo loads for its database: each declared module's
@@ -794,15 +796,9 @@ class Odoo(BaseModel, Publisher, extra="forbid", frozen=True):
     attachment: str
     sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     website_path: str | None = Field(default=None, pattern=r"^/(?:[^/\\\s?#][^\\\s?#]*)?$", exclude_if=lambda path: path is None)
+    earlier_update: list[str] = Field(default_factory=list, validation_alias="update", exclude=True)
     first_start: FirstStart | None = None
     testing: TestingPolicy = TestingPolicy()
-
-    @model_validator(mode="before")
-    @classmethod
-    def read_earlier_declarations(cls, values: dict[str, object] | Self) -> dict[str, object] | Self:
-        if isinstance(values, dict) and "update" in values:
-            return {key: value for key, value in values.items() if key != "update"}
-        return values
 
     @model_validator(mode="after")
     def check_attachment_digest(self) -> Self:

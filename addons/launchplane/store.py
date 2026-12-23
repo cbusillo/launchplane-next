@@ -583,30 +583,14 @@ class RequestStore:
                 raise NeedsOperator("The running production release does not belong to this registration. Its data was left alone.")
             saved = row["accepted_description"]
             description = product_description(saved) if saved else self.description(product)
-            if instance.settings_revision not in self.released_revisions(description, saved):
+            if instance.settings_revision != description.settings_revision and (
+                not saved or instance.settings_revision != description.revision(exclude_unset=True)
+            ):
                 raise NeedsOperator("The original instance's released description could not be verified.")
             try:
                 return description.model_copy(update={"sizing": Size.from_mark(instance.size_mark)})
             except ValueError as error:
                 raise NeedsOperator("The original instance's recorded size could not be read.") from error
-
-    @staticmethod
-    def released_revisions(description: Product, saved: dict[str, JsonValue] | bool) -> set[str]:
-        revisions = {description.settings_revision}
-        if not isinstance(saved, dict):
-            return revisions
-        revisions.add(description.revision(exclude_unset=True))
-        recipe = saved.get("odoo")
-        if (
-            isinstance(recipe, dict)
-            and isinstance(update := recipe.get("update", []), list)
-            and all(isinstance(module, str) for module in update)
-        ):
-            earlier = [module for module in update if isinstance(module, str)]
-            revisions.add(description.revision(exclude_unset=False, earlier_update=earlier))
-            if "update" in recipe:
-                revisions.add(description.revision(exclude_unset=True, earlier_update=earlier))
-        return revisions
 
     def accepted_values(
         self,
