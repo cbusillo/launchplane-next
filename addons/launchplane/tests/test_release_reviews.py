@@ -4581,7 +4581,16 @@ class TestReleaseReviews(HttpCase):
         backup["facts"] = proof.snapshot.facts.model_dump(mode="json")
         accepted = self.store.accepted_values(self.env, proof, description, serving=fixture.original)
         self.assertEqual(ProductDescription.model_validate(accepted["accepted_description"]).odoo_bundle, "current")
-        active = fixture.active.model_copy(update={"settings_revision": selected.settings_revision})
+
+        without_fields = ProductDescription.model_validate(ODOO_DESCRIPTION)
+        accepted = self.store.accepted_values(self.env, proof, without_fields, serving=fixture.original)
+        across_app_only = ProductDescription.model_validate(accepted["accepted_description"])
+        self.assertFalse(across_app_only.run.odoo_secret_names)
+        self.assertEqual(self.store.previous_private_settings(across_app_only, description, "odoo_bundle"), "current")
+        fixture.original["accepted_description"] = across_app_only.model_dump(mode="json")
+        accepted = self.store.accepted_values(self.env, proof, description, serving=fixture.original)
+        self.assertEqual(ProductDescription.model_validate(accepted["accepted_description"]).odoo_bundle, "current")
+        active = fixture.active.model_copy(update={"settings_revision": across_app_only.settings_revision})
         with patch.object(production_secrets, "read_production", return_value=(active, False)):
             self.assertEqual(production_secrets.serving_bundle(self.env, self.product), "current")
 

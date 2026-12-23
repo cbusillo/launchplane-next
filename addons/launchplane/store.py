@@ -634,7 +634,7 @@ class RequestStore:
         settings: dict[str, object] = dict(lane["settings"] or {})
         if serving and serving["accepted_description"]:
             released = product_description(serving["accepted_description"])
-            if released.odoo and released.odoo.production_secrets:
+            if released.odoo_bundle is not None:
                 settings["odoo_bundle"] = released.odoo_bundle
         return settings
 
@@ -642,7 +642,7 @@ class RequestStore:
     def with_production_private_settings(description: Product, settings: dict[str, object]) -> Product:
         if description.single_instance:
             return description.model_copy(update={"bot_settings": settings.get("bot_settings")})
-        if description.odoo and description.odoo.production_secrets:
+        if description.odoo:
             return description.model_copy(update={"odoo_bundle": settings.get("odoo_bundle")})
         return description
 
@@ -821,8 +821,12 @@ class RequestStore:
             if not description.single_instance or not declared.single_instance:
                 raise Refused("These private settings require a single-instance bot.")
             return description.bot_settings or INITIAL_BOT_SETTINGS
-        if not description.odoo or not description.odoo.production_secrets or not declared.odoo:
-            raise Refused("Release an Odoo build that declares private fields before selecting a bundle.")
+        if (
+            not description.odoo
+            or not declared.odoo
+            or not (description.odoo.production_secrets or declared.odoo.production_secrets)
+        ):
+            raise Refused("Declare the Odoo product's private fields before selecting a bundle.")
         return description.odoo_bundle
 
     @classmethod

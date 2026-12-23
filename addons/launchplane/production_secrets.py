@@ -136,7 +136,9 @@ def serving_bundle(env: api.Environment, product: Product) -> str | None:
         return None
     try:
         instance, _ = read_production(env, product)
-        return RequestStore.released_description(env, instance, product.ids[0]).odoo_bundle
+        released = RequestStore.released_description(env, instance, product.ids[0])
+        selected = released.odoo_bundle or RequestStore.production_lane_settings(env, product.ids[0]).get("odoo_bundle")
+        return selected if isinstance(selected, str) else None
     except Refused, Stopped, ContainerHostError, DockerException, ProxyError, OSError:
         raise Refused("Name the previous bundle to keep its private values while production cannot be confirmed.") from None
 

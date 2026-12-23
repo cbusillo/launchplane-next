@@ -90,8 +90,8 @@ class Product(BaseModel, extra="forbid", frozen=True):
             raise ValueError("Declare the Odoo publisher once, in odoo.")
         if self.odoo is not None and self.database is None:
             raise ValueError("Declare the database image for the Odoo product.")
-        if self.odoo_bundle and (self.odoo is None or not self.odoo.production_secrets):
-            raise ValueError("A private Odoo bundle requires declared production secrets.")
+        if self.odoo_bundle and self.odoo is None:
+            raise ValueError("A private Odoo bundle requires an Odoo description.")
         return self.check_size()
 
     def check_size(self) -> Self:

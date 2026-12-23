@@ -818,6 +818,8 @@ class ContainerHost:
         if not re.fullmatch(BOT_SETTINGS_NAME, bundle) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,30}", target.product):
             raise ContainerHostRefused("Invalid production Odoo bundle name.")
         folder = odoo_bundle_root() / target.product / bundle
+        if folder.resolve() != folder or not folder.is_dir():
+            raise ContainerHostRefused("Choose an existing private production bundle for this Odoo product.")
         values: dict[str, bytes] = {}
         redactions: list[str] = []
         for name in target.run.odoo_secret_names:

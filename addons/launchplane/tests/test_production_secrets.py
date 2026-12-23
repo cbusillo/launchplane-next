@@ -1,5 +1,6 @@
 import asyncio
 import os
+from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import cast
@@ -11,10 +12,12 @@ from odoo.tests import TransactionCase
 
 from launchplane.act import Stopped
 from launchplane.container_host import ContainerHost
-from launchplane.instance import LaneBuild
+from launchplane.docker_answers import ContainerHostRefused
+from launchplane.instance import BACK_SOON, LaneBuild, LaneRoute, Verdict, WrittenRoute
 from launchplane.odoo import DestinationCheck, Odoo
 from launchplane.product import Product
 from launchplane.record import Refused
+from launchplane.telling import Witness
 
 from .. import operations
 from ..production_secrets import Entry, store_bundle
@@ -57,6 +60,23 @@ class TestProductionSecrets(TransactionCase):
         self.assertEqual(BedLanes.odoo_destination_checks(host, target, product, previous), {"account": declared})
         with cast(TestCase, self).assertRaises(Stopped):
             BedLanes.odoo_destination_checks(host, target, product, previous)
+
+    def test_an_unreadable_destination_enters_recovery_only_in_the_requests_maintenance(self) -> None:
+        product = self.production_product()
+        host = Mock(spec=ContainerHost)
+        refusal = ContainerHostRefused("The selected bundle could not be read.")
+        host.odoo_private_values.side_effect = refusal
+        lanes = BedLanes(host, Mock(), Mock())
+        target = LaneBuild(product="fixture", lane="production", build="fixture:unchanged")
+        witness = Witness(generation="working")
+        other = LaneRoute(None, WrittenRoute(BACK_SOON, datetime.now(UTC), by="other 1"))
+        with cast(TestCase, self).assertRaises(ContainerHostRefused):
+            lanes.private_destination_proof(host, target, product, None, other, Verdict.NONE, witness, settings_only=False)
+        owned = LaneRoute(None, WrittenRoute(BACK_SOON, datetime.now(UTC), by="working 1"))
+        self.assertEqual(
+            lanes.private_destination_proof(host, target, product, None, owned, Verdict.NONE, witness, settings_only=False),
+            ({}, str(refusal)),
+        )
 
     def test_the_current_destination_declaration_covers_files_already_mounted_by_the_serving_build(self) -> None:
         product = self.production_product()
