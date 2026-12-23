@@ -196,11 +196,11 @@ def copy_step(copying: Copying) -> steps.Action | Wait:
     )
 
 
-def bring_back(copying: Copying) -> steps.Action | Wait:
+def bring_back(copying: Copying, *, unchanged_data: str | None = None) -> steps.Action | Wait:
     lane = copying.lane
     judged = judge(lane, copying.product, Work.END_MAINTENANCE)
     answer = maintenance.answer_for(lane, steps.MaintenanceOutcome.ENDED)
-    step = maintenance.bring_back(judged, copying.product, answer, copying.done)
+    step = maintenance.bring_back(judged, copying.product, answer, copying.done, unchanged_data=unchanged_data)
     if isinstance(step, Done):
         return Wait(f"The lane could not be brought back yet, and it is tried again: {step.answer.error}")
     return Wait(step.reason) if isinstance(step, Stop) else step

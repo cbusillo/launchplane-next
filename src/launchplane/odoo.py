@@ -849,10 +849,11 @@ ODOO
     def check(self) -> tuple[str, ...]:
         return self.check_data(self.modules, schema=True)
 
-    def check_data(self, modules: list[str], *, schema: bool = False) -> tuple[str, ...]:
+    def check_data(self, modules: list[str], *, schema: bool = False, stable: bool = False) -> tuple[str, ...]:
         expected = {"modules": modules, "attachment": self.attachment, "sha256": self.sha256}
         script = (CURRENT_SCHEMA if schema else "") + CHECK.format(want=json.dumps(expected))
-        return "sh", "-c", f"exec {self.shell} <<'CHECK'\n{script}CHECK\n"
+        logging = " --logfile=/dev/null" if stable else ""
+        return "sh", "-c", f"exec {self.shell}{logging} <<'CHECK'\n{script}CHECK\n"
 
     def without_anonymization(self) -> Self:
         return self.model_copy(update={"testing": self.testing.model_copy(update={"anonymize": {}})})

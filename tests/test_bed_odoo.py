@@ -36,6 +36,7 @@ from tests.bed_odoo import (
     data_set_of,
     describe,
     pull_builds,
+    retire_with_its_data,
     seed,
     serve_recorded_git_host,
     stop_recorded_git_host,
@@ -62,12 +63,7 @@ def move_to(run: int) -> dict[str, Any]:
 
 
 def clear_the_lane() -> None:
-    status, inventory = ask("/running")
-    assert status == 200, inventory
-    kept = [each["data_set"] for each in inventory["data_sets"] if each["product"] == PRODUCT]
-    for data_set in kept or [None]:
-        status, body = retire(PRODUCT, LANE, data_set)
-        assert status == 200, body
+    retire_with_its_data(PRODUCT, LANE)
     remove_product_copies(PRODUCT)
 
 
@@ -204,17 +200,101 @@ def test_a_missing_attachment_file_fails_the_check_of_the_next_build_and_the_lan
     on_scratch(f"docker exec {story.serving} mv {file} {held}")
     try:
         answer = move_to(LATER_RUN)
+        assert "Coastal Towne Realty" in site_answer()
+        [instance] = [each for each in ask("/running")[1]["instances"] if each["product"] == PRODUCT]
+        assert (instance["container"], instance["build"]) == (story.serving, build_of(RUN))
     finally:
         on_scratch(f"docker exec {story.serving} mv {held} {file}")
     assert (answer["outcome"], answer["container_receiving_visitors"]) == ("check failed", story.serving)
     assert f"must be there once with the SHA-256 {ATTACHMENT_SHA256}" in answer["error"]
     assert f"it has: {NO_BYTES}" in answer["error"]
-    assert "Coastal Towne Realty" in site_answer()
-    [instance] = [each for each in ask("/running")[1]["instances"] if each["product"] == PRODUCT]
-    assert (instance["container"], instance["build"]) == (story.serving, build_of(RUN))
     with_the_file_back = move_to(LATER_RUN)
     assert with_the_file_back.get("outcome") == "switched", with_the_file_back.get("error", with_the_file_back)
     assert with_the_file_back["build"] == build_of(LATER_RUN)
+
+
+@pytest.mark.usefixtures("story")
+def test_a_refused_update_reopens_the_serving_build_with_its_previous_schema_fault() -> None:
+    [original] = [each for each in ask("/running")[1]["instances"] if each["product"] == PRODUCT]
+    old_data = original["data_set"]
+    stored = in_the_lanes_database(STORED_FILE)
+    database = f"{PRODUCT}-{LANE}-database-{old_data}"
+    column = "crm_lead.probability"
+
+    def rename_column(statement: str) -> None:
+        command = shlex.join(
+            [
+                "docker",
+                "exec",
+                database,
+                "psql",
+                "-X",
+                "-v",
+                "ON_ERROR_STOP=1",
+                "-U",
+                "postgres",
+                "-d",
+                "app",
+                "-c",
+                statement,
+            ]
+        )
+        on_scratch(command)
+
+    rename_column("ALTER TABLE crm_lead RENAME COLUMN probability TO launchplane_held_probability")
+    try:
+        assert site_answer()
+        next_run = RUN if original["build"] == build_of(LATER_RUN) else LATER_RUN
+        with bed.launchplane_held():
+            bed.hold("before.proxy.check_instance")
+            status, requested = ask(f"/lanes/{PRODUCT}/{LANE}/move", {"run": next_run})
+            assert status == 202, requested
+            bed.wait_until_stopped_at("before.proxy.check_instance", seconds=180)
+            [candidate] = [
+                each
+                for each in ask("/running")[1]["instances"]
+                if each["product"] == PRODUCT and each["generation"] == requested["generation"]
+            ]
+            assert candidate["data_set"] != old_data
+            candidate_db = f"{PRODUCT}-{LANE}-database-{candidate['data_set']}"
+            repair = (
+                "DO $$ BEGIN IF NOT EXISTS (SELECT FROM information_schema.columns "
+                "WHERE table_name = 'crm_lead' AND column_name = 'probability') THEN "
+                "ALTER TABLE crm_lead RENAME COLUMN launchplane_held_probability TO probability; END IF; END; $$;"
+            )
+            on_scratch(
+                shlex.join(
+                    [
+                        "docker",
+                        "exec",
+                        candidate_db,
+                        "psql",
+                        "-X",
+                        "-v",
+                        "ON_ERROR_STOP=1",
+                        "-U",
+                        "postgres",
+                        "-d",
+                        "app",
+                        "-c",
+                        repair,
+                    ]
+                )
+            )
+            on_scratch(shlex.join(["docker", "exec", candidate["container"], "rm", f"{FILES_PATH}/filestore/app/{stored}"]))
+            bed.let_go()
+            ended = request_ended(requested["id"], seconds=180)
+        answer = ended["answer"]
+        assert ended["release_verdict"] == "none" and answer["container_receiving_visitors"] == original["container"]
+        assert answer["reopened_with_previous_problem"] and column in answer["error"]
+        assert any("Read through Odoo from its file" in (event["error"] or "") for event in ended["events"])
+        running = ask("/running")[1]
+        [serving] = [each for each in running["instances"] if each["product"] == PRODUCT]
+        [route] = [each for each in running["web_addresses"] if each["web_address"] == WEB_ADDRESS]
+        assert (serving["build"], serving["data_set"]) == (original["build"], old_data)
+        assert route["answers"] and route["sends_to_container"] == original["container"]
+    finally:
+        rename_column("ALTER TABLE crm_lead RENAME COLUMN launchplane_held_probability TO probability")
 
 
 def probe_command(command: str, *arguments: str) -> str:

@@ -1,6 +1,6 @@
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -37,10 +37,10 @@ from launchplane.legacy_import import LEGACY_SOURCE
 from launchplane.odoo import Odoo
 from launchplane.plan import FreshNames, Move, lane_data_set
 from launchplane.product import BackgroundService, Database, Product
-from launchplane.proxy import CheckFailed
+from launchplane.proxy import CheckFailed, kind_check_failure
 from launchplane.record import Event, Kept, Stands
 from launchplane.steps import CloneDataSet, Outcome, Stop, Update
-from launchplane.telling import BOT_RESTART_REFUSED, NOBODY, Witness
+from launchplane.telling import BOT_RESTART_REFUSED, EARLIER_CHECK, EARLIER_PROBLEM, NOBODY, Witness
 from launchplane.test_settings import TestingPolicy as Policy
 from launchplane.worker import Worker, failed_bot_restarts
 from tests.odoo_product import BUILD_A, BUILD_B, TK
@@ -1280,6 +1280,42 @@ def settings_deploy_lane(monkeypatch: pytest.MonkeyPatch) -> tuple[Lanes, Preten
     return lanes, proxy, old, source
 
 
+def test_a_same_build_settings_deploy_leaves_the_lane_open_when_its_original_attachment_is_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lanes, proxy, old, _source = settings_deploy_lane(monkeypatch)
+    selected = selected_testing_service()
+    original = selected.model_copy(update={"testing_settings": {}})
+    proxy.host.instances[old] = proxy.host.instances[old].model_copy(update={"settings_revision": original.settings_revision})
+    monkeypatch.setattr(lanes, "read_product", Mock(return_value=selected))
+    source_check = Mock(return_value=CommandResult(1, "The required attachment file could not be read."))
+    monkeypatch.setattr(proxy.host, "run_in", source_check)
+
+    answer = lanes.move_with_backup(BUILD_A, GENERATION, 1, first(), original=original, testing_settings_change=True)
+
+    source_check.assert_called_once()
+    assert answer.outcome == Outcome.CHECK_FAILED and answer.container_receiving_visitors == old
+    assert proxy.loaded_to(WEB_ADDRESS) == old
+    assert not proxy.host.actions
+
+
+def test_a_repeated_deploy_with_testing_services_does_not_check_the_source_for_a_copy(monkeypatch: pytest.MonkeyPatch) -> None:
+    lanes, proxy, _old, _source = settings_deploy_lane(monkeypatch)
+    selected = selected_testing_service()
+    original = selected.model_copy(update={"testing_settings": {}})
+    monkeypatch.setattr(lanes, "read_product", Mock(return_value=selected))
+    deployed = lanes.move_with_backup(BUILD_A, GENERATION, 1, first(), original=original, testing_settings_change=True)
+    assert deployed.outcome == Outcome.SWITCHED
+
+    source_check = Mock(return_value=CommandResult(1, "The required attachment file could not be read."))
+    monkeypatch.setattr(proxy.host, "run_in", source_check)
+    answer = lanes.move(BUILD_A, LATER, 1, Witness(generation=LATER, attempt=1))
+
+    assert answer.outcome == Outcome.UNCHANGED
+    assert answer.container_receiving_visitors == deployed.container_receiving_visitors
+    source_check.assert_not_called()
+
+
 @pytest.mark.parametrize("account_matches", [True, False])
 def test_a_same_build_settings_deploy_checks_a_private_copy_and_can_be_reversed(
     monkeypatch: pytest.MonkeyPatch, account_matches: bool
@@ -1536,6 +1572,47 @@ def test_a_build_missing_an_installed_addon_leaves_the_serving_lane_open(monkeyp
     assert not any(action.startswith("clone ") for action in proxy.host.actions)
 
 
+def test_an_unreadable_serving_attachment_refuses_the_update_before_pausing_testing(monkeypatch: pytest.MonkeyPatch) -> None:
+    lanes, proxy, old = serving()
+    assert TK.odoo is not None
+    checked = Mock(return_value=CommandResult(1, "The required attachment file could not be read."))
+    monkeypatch.setattr(proxy.host, "run_in", checked)
+
+    answer = lanes.move(BUILD_B, GENERATION, 1, first())
+
+    checked.assert_called_once_with(old, list(TK.odoo.check_data([])))
+    assert (answer.outcome, answer.container_receiving_visitors) == (Outcome.CHECK_FAILED, old)
+    assert answer.error == "The required attachment file could not be read."
+    assert proxy.loaded_to(WEB_ADDRESS) == old
+    assert not proxy.host.actions
+
+
+def test_an_update_can_supply_a_new_attachment_when_the_check_changed(monkeypatch: pytest.MonkeyPatch) -> None:
+    lanes, proxy, _old = serving()
+    assert TK.odoo is not None
+    changed = TK.model_copy(update={"odoo": TK.odoo.model_copy(update={"attachment": "new-witness"})})
+    monkeypatch.setattr(lanes, "read_product", Mock(return_value=changed))
+    source_check = Mock(return_value=CommandResult(1, "Only the new build can supply this attachment."))
+    monkeypatch.setattr(proxy.host, "run_in", source_check)
+
+    assert lanes.move(BUILD_B, GENERATION, 1, first()).outcome is Outcome.SWITCHED
+    source_check.assert_not_called()
+
+
+def test_an_addon_update_on_a_stopped_serving_web_part_still_refuses_without_running_its_attachment_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lanes, proxy, old = serving()
+    proxy.host.stop_part(old)
+    source_check = Mock()
+    monkeypatch.setattr(proxy.host, "run_in", source_check)
+
+    with pytest.raises(Stopped, match="is stopped"):
+        lanes.move(BUILD_B, GENERATION, 1, first())
+
+    source_check.assert_not_called()
+
+
 def test_while_the_update_is_pending_the_candidate_s_web_has_never_started_and_one_start_follows_its_success(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1656,6 +1733,160 @@ def test_a_candidate_that_fails_its_check_after_the_update_is_never_switched_to_
     outcome, error = given_up(lanes, proxy, old)
     assert (outcome, "The check of its kind failed" in error) == (Outcome.CHECK_FAILED, True)
     assert len([each for each in proxy.host.actions if each.startswith("update ")]) == 1
+
+
+def retry_after_recovery_interruption(
+    lanes: Lanes,
+    proxy: PretendProxy,
+    old: str,
+    witness: Witness,
+    move: Callable[[Witness], steps.MoveResult],
+    fault_state: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tell: Mock,
+) -> Witness:
+    previous = proxy.host.instances[old]
+    overlay = proxy.host.overlay_step
+    take = lanes.take
+
+    def cut_short(step: steps.OverlayStep) -> None:
+        overlay(step)
+        if step.operation == "discard":
+            raise LaunchplaneKilled
+
+    def cut_after_reopen(action: steps.Action, by: Witness, *, behind_back_soon: bool = False) -> steps.Event:
+        event = take(action, by, behind_back_soon=behind_back_soon)
+        if isinstance(action, steps.EditRoute) and action.to == old:
+            raise LaunchplaneKilled
+        return event
+
+    if fault_state == "previous after retry":
+        monkeypatch.setattr(proxy.host, "overlay_step", cut_short)
+    else:
+        monkeypatch.setattr(lanes, "take", cut_after_reopen)
+    with pytest.raises(LaunchplaneKilled):
+        move(witness)
+    observations = [
+        (did, error)
+        for did, error in (event.args for event in tell.call_args_list)
+        if did.startswith((EARLIER_CHECK, EARLIER_PROBLEM))
+    ]
+    now = datetime.now(UTC)
+    record = Mock()
+    record.read.return_value = Kept(
+        id=1,
+        product=previous.product,
+        lane=str(previous.lane),
+        work=Work.MOVE,
+        build=BUILD_B.build,
+        generation=GENERATION,
+        asked_by="fixture",
+        asked_at=now,
+        stands=Stands.WORKING,
+        ended_at=None,
+        answer=None,
+        error=None,
+        attempts=[],
+        events=[Event(id=number, attempt=1, at=now, did=did, error=error) for number, (did, error) in enumerate(observations, 1)],
+    )
+    witness = Worker(record, lanes, Mock()).with_history(first(2, tell=tell), 1)
+    monkeypatch.setattr(proxy.host, "overlay_step", overlay)
+    monkeypatch.setattr(lanes, "take", take)
+    return witness
+
+
+@pytest.mark.parametrize(
+    ("kind", "fault_state"),
+    [
+        ("testing", "previous"),
+        ("testing", "previous after retry"),
+        ("testing", "previous after reopen"),
+        ("testing", "cancelled"),
+        ("production", "previous"),
+        ("rollback", "previous"),
+        ("hotfix", "previous"),
+        ("production", "new fault"),
+        ("rollback", "merged data"),
+    ],
+)
+def test_a_refused_candidate_returns_the_serving_version_with_its_previous_kind_fault(
+    monkeypatch: pytest.MonkeyPatch, kind: str, fault_state: str
+) -> None:
+    production = kind != "testing"
+    lane = "production" if production else "testing"
+    current = BUILD_A.model_copy(update={"lane": lane})
+    lanes, proxy, old = serving(current)
+    mount_release_overlays(monkeypatch, proxy)
+    previous = proxy.host.instances[old]
+    address = web_address_of(current.product, lane)
+    target = BUILD_B.model_copy(update={"lane": lane, "settings_revision": TK.settings_revision})
+    odoo = TK.odoo
+    assert odoo is not None
+    fault = "The stored schema lacks a column used only outside the visitor pages."
+    previous_command = odoo.check_data(odoo.modules, schema=True, stable=True)
+    cancelled = False
+
+    def answer_kind(container: str, command: list[str]) -> CommandResult:
+        found = container == old and tuple(command) == previous_command and fault_state != "new fault"
+        return CommandResult(1, fault) if found else CommandResult(0, "")
+
+    check = proxy.check_instance
+
+    def fail_private_check(
+        container: str, health_path: str, command: Sequence[str] = (), port: int = 80, *, updated_copy: bool = False
+    ) -> None:
+        nonlocal cancelled
+        check(container, health_path, command, port, updated_copy=updated_copy)
+        after_merge = proxy.host.instances[container].data_set == previous.data_set
+        if command and (container == old or fault_state != "merged data" or after_merge):
+            if fault_state == "cancelled" and container != old:
+                cancelled = True
+            raise CheckFailed(kind_check_failure(container, fault))
+
+    checked = Mock(side_effect=answer_kind)
+    monkeypatch.setattr(proxy.host, "run_in", checked)
+    monkeypatch.setattr(proxy, "check_instance", fail_private_check)
+    tell = Mock()
+
+    def move(by: Witness) -> steps.MoveResult:
+        return lanes.move_with_backup(
+            target,
+            GENERATION,
+            by.attempt,
+            by,
+            backup=(11, Mock()) if production else None,
+            original=TK if production else None,
+            original_instance=previous if production else None,
+            requested_rollback=kind == "rollback",
+            replacing_unhealthy=kind == "hotfix",
+        )
+
+    witness = first(tell=tell, cancel_asked=lambda: cancelled)
+    if fault_state in ("new fault", "merged data"):
+        with pytest.raises(NeedsOperator if fault_state == "merged data" else Waiting):
+            move(witness)
+        assert proxy.loaded_to(address) == BACK_SOON
+        assert proxy.gate.verdict(address, GENERATION).verdict is Verdict.NONE
+        return
+
+    if fault_state == "cancelled":
+        with pytest.raises(Cancelled) as stopped:
+            move(witness)
+        assert proxy.loaded_to(address) == old
+        assert fault in (stopped.value.put_back.earlier_problem or "")
+        assert any(fault in finding for finding in stopped.value.put_back.findings)
+        return
+
+    if fault_state in ("previous after retry", "previous after reopen"):
+        witness = retry_after_recovery_interruption(lanes, proxy, old, witness, move, fault_state, monkeypatch, tell)
+
+    answer = move(witness)
+    assert answer.outcome in (Outcome.NOT_UPDATED, Outcome.CHECK_FAILED)
+    assert answer.reopened_with_previous_problem
+    assert answer.container_receiving_visitors == proxy.loaded_to(address) == old
+    assert proxy.gate.verdict(address, GENERATION).verdict is Verdict.NONE
+    assert any(fault in str(event.args[1]) for event in tell.call_args_list)
+    assert fault in (answer.error or "")
 
 
 @pytest.mark.parametrize("live_readable", [True, False])

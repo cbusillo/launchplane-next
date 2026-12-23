@@ -1,3 +1,4 @@
+from dataclasses import replace
 from typing import Final
 
 from launchplane.instance import BACK_SOON, DataSetUse, InstanceState, LaneReading, RunningInstance
@@ -24,6 +25,7 @@ from launchplane.steps import (
     AwaitBackgroundService,
     BackgroundServiceRefused,
     Cancel,
+    Check,
     CheckRefused,
     Done,
     EditRoute,
@@ -179,7 +181,21 @@ def rest_step(judged: Judgement, instance: RunningInstance, done: tuple[Event, .
     )
 
 
-def bring_back(judged: Judgement, product: Product, answer: MaintenanceResult, done: tuple[Event, ...]) -> Step[MaintenanceResult]:
+def earlier_check(product: Product, instance: RunningInstance, *, reopening: bool = False) -> Check:
+    check = product.check(instance.container, events=instance.events)
+    if product.odoo is None:
+        return check
+    phase = "reopening" if reopening else "before maintenance"
+    return replace(
+        check,
+        command=product.odoo.check_data(product.odoo.modules, schema=True, stable=True),
+        earlier=(instance.recovery_key, phase),
+    )
+
+
+def bring_back(
+    judged: Judgement, product: Product, answer: MaintenanceResult, done: tuple[Event, ...], *, unchanged_data: str | None = None
+) -> Step[MaintenanceResult]:
     lane = judged.lane
     refused = next((event for event in done if isinstance(event, CheckRefused | StartRefused | BackgroundServiceRefused)), None)
     if refused is not None:
@@ -194,6 +210,8 @@ def bring_back(judged: Judgement, product: Product, answer: MaintenanceResult, d
     if instance.state == InstanceState.STOPPED and start not in done:
         return start
     check = product.check(instance.container, events=instance.events)
+    if unchanged_data and instance.data_set == unchanged_data and not instance.other_image:
+        check = earlier_check(product, instance, reopening=True)
     if not is_checked(instance, check, done):
         return check
     problems = problems_switching_to(judged, instance)

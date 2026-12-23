@@ -1,5 +1,5 @@
 from collections.abc import Callable, Collection
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
 from typing import Any, Final
@@ -62,6 +62,8 @@ class Witness:
     outside_placed: bool = False
     moved_backup_task: str | None = None
     observe_pause: Callable[[bool, datetime], None] = lambda _paused, _at: None
+    earlier_checks: dict[str, str | None] = field(default_factory=dict[str, str | None])
+    earlier_problems: dict[str, str | None] = field(default_factory=dict[str, str | None])
 
     def __repr__(self) -> str:
         return f"the witness of attempt {self.attempt} of {self.generation or 'no request'}"
@@ -91,6 +93,8 @@ NOBODY: Final = Witness()
 
 # Ends the line of a change that puts a lane back. What a cancel put back is told from these lines.
 TO_PUT_BACK: Final = ", to put the lane back"
+EARLIER_CHECK: Final = "read the earlier version before maintenance "
+EARLIER_PROBLEM: Final = "check the earlier version for an already reported problem "
 
 
 NAMED: Final[dict[type, Callable[[Any], str]]] = {
@@ -122,7 +126,11 @@ NAMED: Final[dict[type, Callable[[Any], str]]] = {
     steps.StartBackgroundService: lambda step: f"start the background service of {step.instance}",
     steps.Retire: lambda step: f"retire {step.container}",
     steps.RemoveLogins: lambda step: f"remove the logins no container holds from {step.database}",
-    steps.Check: lambda step: f"check {step.container} at {step.health_path}",
+    steps.Check: lambda step: (
+        f"read the serving attachment in {step.container}"
+        if step.source_attachment
+        else f"check {step.container} at {step.health_path}"
+    ),
     steps.Initialize: lambda step: (
         f"resolve the first start of {step.found.data_set}"
         if step.found.databases
@@ -151,7 +159,7 @@ OF_A_PART: Final = (
 )
 
 # How the line of a step that only looks or waits begins. Every other line told with no refusal is a change.
-LOOKS: Final = ("wait for ", "check ", "watch ", "read the log ", "mark the release ")
+LOOKS: Final = ("wait for ", "check ", "watch ", "read the log ", "read the serving attachment ", "mark the release ", EARLIER_CHECK)
 
 
 def observed_for_deletion(data_set: str) -> str:

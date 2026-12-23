@@ -18,7 +18,16 @@ from . import inventory
 from .backup_work import can_hand_over_closed_release, failed_to_reopen, rollback_can_retry
 from .controllers import current
 from .description import product_description
-from .home import LaneCheck, address_down, fresh_observation, observe, recovery_failed, release_title, request_problem
+from .home import (
+    LaneCheck,
+    address_down,
+    cancelled_with_earlier_problem,
+    fresh_observation,
+    observe,
+    recovery_failed,
+    release_title,
+    request_problem,
+)
 from .release_reviews import completed
 from .reports import LIVE, Product, release_hold_revision
 from .requests import MoveRequest, records
@@ -196,7 +205,10 @@ def progress(row: MoveRequest, live: MoveRequest, confirmed_at: datetime | None,
     if row.stands in ACTIVE:
         return waiting_line(row, action, ongoing)
     if row.stands == Stands.CANCELLED:
-        return f"{action} stopped."
+        stopped = f"{action} stopped."
+        if cancelled_with_earlier_problem(row):
+            return f"{stopped} {request_problem('Check problem', row).reason}"
+        return stopped
     if row.stands == Stands.DONE and live.ids == row.ids and not confirmed_at:
         return f"{action} finished. The site has not passed its public check."
     return ""

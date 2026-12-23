@@ -212,6 +212,9 @@ class PretendHost:
     def read_odoo_update(self, action: ReadOdooUpdate) -> ReadOdooUpdate:
         return replace(action, modules=self.odoo_update_modules)
 
+    def run_in(self, _container: str, _command: list[str]) -> CommandResult:
+        return CommandResult(0, "")
+
     def start_instance(
         self, target: LaneBuild, container: str, use: DataSetUse | None, generation: str | None = None, by: Witness = NOBODY
     ) -> None:

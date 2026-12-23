@@ -133,7 +133,7 @@ from ..backups import (
 )
 from ..boundary import process_secrets
 from ..controllers import current
-from ..home import LaneCheck, Observed
+from ..home import LaneCheck, Observed, request_problem
 from ..hosts import Host
 from ..moves import cancellation_permission
 from ..operations import Call, Operation, Reply, perform_for_actor
@@ -5297,7 +5297,9 @@ class TestReleaseReviews(HttpCase):
 
     def test_recovery_failures_show_only_the_reason_the_worker_established(self) -> None:
         from launchplane.record import Reply as CommandReply
-        from launchplane.steps import Command
+        from launchplane.steps import PREVIOUS_CHECK_PROBLEM, Command
+
+        from ..models import latest_moves
 
         fixture = self._rollback_fixture()
         active = fixture.original
@@ -5366,6 +5368,35 @@ class TestReleaseReviews(HttpCase):
             raise AssertionError("The resumed rollback needs its earlier command history.")
         rollback.write({"stands": Stands.FAILED, "error": str(rollback.error) + history})
         self.assertEqual(progress(rollback, active, now, False), line)
+
+        rollback.write(
+            {
+                "answer": {"outcome": Outcome.NOT_UPDATED, "reopened_with_previous_problem": True},
+                "error": private_error,
+            }
+        )
+        line = progress(rollback, active, now, False)
+        self.assertIn("check problem from before maintenance", line)
+        self.assertNotIn("private-postgres", line)
+
+        problem = PREVIOUS_CHECK_PROBLEM + private_error
+        rollback.write({"stands": Stands.CANCELLED, "answer": {"earlier_problem": problem}, "error": problem})
+        latest = latest_moves(self.env, self.product.ids, ["production"], outcomes_only=True)
+        product_lane = (self.product.ids[0], "production")
+        self.assertEqual(latest[product_lane], rollback)
+        line = progress(rollback, active, now, False)
+        self.assertIn("check problem from before maintenance", line)
+        self.assertNotIn("private-postgres", line)
+
+        director = self._director()
+        actor = self.env(user=director.ids[0], su=False)
+        with patch.object(moves, "request_host", return_value=None):
+            visible = latest_moves(actor, self.product.ids, ["production"], outcomes_only=True)[product_lane]
+            self.assertEqual(visible, rollback)
+            self.assertFalse(visible["answer"])
+            surface = request_problem("Check problem", visible)
+            self.assertIn("check problem from before maintenance", surface.reason)
+            self.assertNotIn("private-postgres", surface.reason)
 
         rollback.write(
             {

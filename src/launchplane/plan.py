@@ -1,5 +1,5 @@
 from collections.abc import Callable, Collection, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any, Final
 from urllib.parse import urlsplit
 
@@ -25,6 +25,7 @@ from launchplane.odoo import CHECK_WEBSITE_IMAGES, Odoo
 from launchplane.product import Database, Product
 from launchplane.sizing import Limit
 from launchplane.steps import (
+    PREVIOUS_CHECK_PROBLEM,
     Abandon,
     Action,
     AwaitBackgroundService,
@@ -355,6 +356,7 @@ class Move:
     requested_rollback: bool = False
     replacing_unhealthy: bool = False
     closed_generation: str = ""
+    earlier_problems: dict[str, str | None] = field(default_factory=dict[str, str | None])
 
     @property
     def lane(self) -> LaneReading:
@@ -413,7 +415,29 @@ class Move:
             data_set=None if receiving is None else receiving.data_set,
             did=changes_made(done),
         )
-        return answer.model_copy(update=update)
+        answer = answer.model_copy(update=update)
+        if answer.error and (problem := self.reopened_problem()):
+            return answer.model_copy(
+                update={
+                    "error": f"{answer.error} {problem}",
+                    "reopened_with_previous_problem": True,
+                }
+            )
+        return answer
+
+    def reopened_problem(self) -> str | None:
+        route = self.lane.route
+        active = self.instance(route.sends_visitors_to)
+        if (
+            active
+            and not active.other_image
+            and self.gate.verdict is not Verdict.COMMITTED
+            and route.installed_by.partition(" ")[0] == self.generation
+            and is_loaded_as_written(route)
+            and (problem := self.earlier_problems.get(active.recovery_key))
+        ):
+            return PREVIOUS_CHECK_PROBLEM + problem
+        return None
 
 
 # Until the gate says a release is committed, nothing it made receives visitors. A routes file or a proxy that names
@@ -816,7 +840,13 @@ def put_lane_back(move: Move) -> Step[PutBack] | CannotPutBack:
     if isinstance(selected, str) and (resolution := resolve_first_start(move.lane.data_set(selected), move.target, selected=True)):
         return resolution
     put_back = put_back_or_what_is_left(move.judged, move.generation)
-    return (login_step(move.judged, move.done) or put_back) if isinstance(put_back, Done) else put_back
+    if isinstance(put_back, Done):
+        if step := login_step(move.judged, move.done):
+            return step
+        if problem := move.reopened_problem():
+            put_back.answer.earlier_problem = problem
+            put_back.answer.findings.append(problem)
+    return put_back
 
 
 # The gate's answer picks what a move does, and nothing else does. A cancel that was asked and that the gate has not

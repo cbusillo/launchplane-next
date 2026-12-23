@@ -91,6 +91,10 @@ class RunningInstance(BaseModel, frozen=True):
     size_mark: str | None = Field(default=None, exclude=True)
     events: bool = Field(default=False, exclude=True)
 
+    @property
+    def recovery_key(self) -> str:
+        return f"{self.container} {self.generation} {self.data_set} {self.build} {self.settings_revision}"
+
 
 class RunningBackgroundService(BaseModel, frozen=True):
     product: str

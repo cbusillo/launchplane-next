@@ -65,6 +65,7 @@ LOOKING = (
     steps.AwaitRoute(WEB_ADDRESS, "a"),
     steps.AwaitDatabase("database"),
     steps.Check("a"),
+    steps.Check("a", source_attachment=True),
     steps.AwaitBackgroundService("a"),
     steps.ReadLog("a"),
     steps.Abandon(WEB_ADDRESS, GENERATION),
