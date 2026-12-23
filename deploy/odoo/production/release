@@ -114,14 +114,10 @@ if [[ -f $state/rejected-production ]] && [[ $(<"$state/rejected-production") ==
 preflight=$state/preflight-refused
 preflight_delay=0
 if [[ -f $preflight ]]; then
-    read -r refused serving minimum retry_at delay < "$preflight"
+    read -r refused serving _ retry_at delay < "$preflight"
     if [[ $refused == "$revision" && $serving == "$current" ]]; then
         if (( $(date +%s) < ${retry_at:-0} )); then exit 0; fi
         preflight_delay=${delay:-0}
-        if (( minimum > 0 )); then
-            available=$(df -PB1 "$state" | awk 'NR == 2 {print $4}')
-            if (( available < minimum )); then exit 0; fi
-        fi
     fi
 fi
 if ! git -C "$source" cat-file -e "$current^{commit}" 2>/dev/null; then
@@ -185,18 +181,15 @@ if [[ $latest_main != "$main" ]]; then
     latest_main=$(git -C "$source" rev-parse "$main_ref")
 fi
 is_on_main "$revision" "$latest_main" || exit 0
-rm -f "$state/minimum-free"
 result=0
 LAUNCHPLANE_UPGRADE_DIRECTORY="$PWD" "$runner/upgrade-offline" --release "$candidate" "$revision" "$run" "$stage/deploy/odoo" "$current" || result=$?
 if (( result )); then
     if (( result == 75 )) && [[ ! -f $state/pending && ! -f $state/activating ]]; then
         exit 0
     fi
-    minimum=0
-    if [[ -f $state/minimum-free ]]; then minimum=$(<"$state/minimum-free"); fi
     delay=$((preflight_delay ? preflight_delay * 2 : 300))
     if (( delay > 1800 )); then delay=1800; fi
-    printf '%s %s %s %s %s\n' "$revision" "$current" "$minimum" "$(( $(date +%s) + delay ))" "$delay" > "$preflight.new"
+    printf '%s %s 0 %s %s\n' "$revision" "$current" "$(( $(date +%s) + delay ))" "$delay" > "$preflight.new"
     mv "$preflight.new" "$preflight"
     recover
     if ! grep -Fxq "LAUNCHPLANE_PRODUCTION_REVISION=$revision" .env; then

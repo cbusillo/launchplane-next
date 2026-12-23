@@ -9,34 +9,7 @@ if (( $# < 2 || $# > 3 )) || [[ $2 != https://* ]]; then
     echo "Usage: $0 MAIN_COMMIT PRODUCTION_ORIGIN [SERVING_COMMIT]" >&2
     exit 64
 fi
-if [[ -z ${NIGHTLY_LOCKED:-} ]]; then
-    lock_status=0
-    env NIGHTLY_LOCKED=1 lockf -t 0 "$watch/.nightly.lock" /bin/zsh "$0" "$@" || lock_status=$?
-    if (( lock_status == 75 )); then
-        echo 'The full suite launcher is busy. Check for an active request before retrying.' >&2
-    fi
-    exit "$lock_status"
-fi
-
 umask 077
-exec > >(tee -a "$watch/nightly-bed-suite.log") 2>&1
-cd "$checkout"
-git fetch -q origin
-sha=$(git rev-parse --verify --end-of-options "$1^{commit}")
-if ! git merge-base --is-ancestor "$sha" origin/main; then
-    echo "$sha is not on main."
-    exit 1
-fi
-if [[ -n $(git status --porcelain) ]]; then
-    echo 'The qualification checkout has local changes.'
-    exit 1
-fi
-git checkout -q --detach "$sha"
-if [[ ! -x scripts/nightly-bed-suite ]]; then
-    echo "$sha predates the full-suite receipt."
-    exit 1
-fi
-
 release_page="${2%/}/launchplane/release-status"
 read_serving() {
     curl -fsS --max-time 15 "$release_page?revision=1"
@@ -61,14 +34,45 @@ follow_release() {
     return 1
 }
 
+if [[ -z ${NIGHTLY_LOCKED:-} ]]; then
+    exec > >(tee -a "$watch/nightly-bed-suite.log") 2>&1
+    lock_status=0
+    sha=$(env NIGHTLY_LOCKED=1 lockf -t 0 "$watch/.nightly.lock" /bin/zsh "$0" "$@") || lock_status=$?
+    if (( lock_status == 75 )); then
+        echo 'The full suite launcher is busy. Check for an active request before retrying.' >&2
+    fi
+    if (( lock_status )); then exit "$lock_status"; fi
+    follow_release
+    exit $?
+fi
+
+exec 3>&1 >&2
+cd "$checkout"
+git fetch -q origin
+sha=$(git rev-parse --verify --end-of-options "$1^{commit}")
+print -ru3 -- "$sha"
+exec 3>&-
+if ! git merge-base --is-ancestor "$sha" origin/main; then
+    echo "$sha is not on main."
+    exit 1
+fi
+if [[ -n $(git status --porcelain) ]]; then
+    echo 'The qualification checkout has local changes.'
+    exit 1
+fi
+git checkout -q --detach "$sha"
+if [[ ! -x scripts/nightly-bed-suite ]]; then
+    echo "$sha predates the full-suite receipt."
+    exit 1
+fi
+
 ref=refs/heads/bed-suite-passed
 previous=$(git ls-remote --refs origin "$ref" | cut -f1)
 if [[ -n $previous ]]; then
     git fetch -q --no-tags origin "$previous"
 fi
 if [[ -n $previous ]] && qualified=$(deploy/odoo/production/release --bed-pass-revision . "$previous") && [[ $qualified == "$sha" ]]; then
-    follow_release
-    exit $?
+    exit 0
 fi
 
 if serving=$(read_serving); then
@@ -85,8 +89,7 @@ if serving=$(read_serving); then
         exit 1
     fi
     if [[ $serving == "$sha" ]]; then
-        follow_release
-        exit $?
+        exit 0
     fi
     echo "Release $sha from serving $serving"
     git --no-pager log --oneline "$serving..$sha"
@@ -107,7 +110,6 @@ finish_run() {
     local result=$?
     trap - EXIT
     if [[ -n ${unit_pid:-} ]]; then wait "$unit_pid" || true; fi
-    if [[ -n ${inspection_pid:-} ]]; then wait "$inspection_pid" || true; fi
     if (( result )); then
         echo "FAILED $sha: $out (exit $result; run files in $run)"
     fi
@@ -127,8 +129,12 @@ uv run python -m tests.release_evidence "$run/collection.json" "$sha" "$github/g
         uv run pytest -p no:cacheprovider --ignore=tests/test_bed_dns.py -q > "$run/unit-full.txt" 2>&1
 ) &
 unit_pid=$!
-lockf -t 600 "$watch/.inspect.lock" ./scripts/inspect > "$run/inspect.txt" 2>&1 &
-inspection_pid=$!
+(
+    git clone -q --shared --no-checkout . "$run/inspection"
+    git -C "$run/inspection" checkout -q --detach "$sha"
+    cd "$run/inspection"
+    lockf -t 600 "$watch/.inspect.lock" ./scripts/inspect
+) </dev/null > "$run/inspect.txt" 2>&1 &!
 timings="$nightly/bed-durations.txt"
 timing_input="$timings"
 if [[ ! -r $timing_input ]]; then timing_input="$watch/bed-durations.txt"; fi
@@ -136,18 +142,12 @@ bed_status=0
 uv run python -m tests.nightly_beds prox-main "$watch/keys/bed_ed25519" "$run/collection.json" "$out" \
     --qualify "$sha" "${run:t}" --durations "$timing_input" --github-results "$run/github-results.json" > "$run/receipt.json" || bed_status=$?
 unit_status=0
-inspection_status=0
 wait "$unit_pid" || unit_status=$?
 unit_pid=
-wait "$inspection_pid" || inspection_status=$?
-inspection_pid=
 if (( bed_status )); then exit "$bed_status"; fi
 if (( unit_status )); then
     echo "The unit suite failed. See $run/unit-full.txt."
     exit "$unit_status"
-fi
-if (( inspection_status )) || grep -q '^UNKNOWN: Another inspection' "$run/inspect.txt"; then
-    echo "Inspection did not finish successfully. See $run/inspect.txt."
 fi
 if [[ $(git rev-parse HEAD) != "$sha" || -n $(git status --porcelain) ]]; then
     echo "The tested checkout changed during qualification."
@@ -170,4 +170,3 @@ if ! cp "$out/durations.txt" "$timings.new" || ! mv "$timings.new" "$timings"; t
 fi
 echo "PASSED $sha: $out"
 trap - EXIT
-follow_release

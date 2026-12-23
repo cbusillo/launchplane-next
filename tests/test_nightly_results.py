@@ -185,6 +185,8 @@ def test_nightly_refuses_xfail_even_if_pytest_returns_success(tmp_path: Path) ->
         "bed",
         "busy",
         "inspection",
+        "slow-inspection",
+        "watch",
         "outside-main",
         "unpublished",
         "resume",
@@ -202,14 +204,27 @@ def test_launcher_publishes_only_passed_main_commits(tmp_path: Path, monkeypatch
         pytest.skip("the Studio launcher runs in zsh")
     launcher = Path(__file__).resolve().parents[1] / "scripts/nightly-bed-suite"
     script = shutil.copy(launcher, tmp_path)
+    lock = tmp_path / "lockf"
+    lock.write_text(
+        """#!/bin/sh
+set -eu
+shift 3
+mkdir "$ZDOTDIR/locked"
+trap 'rmdir "$ZDOTDIR/locked"' EXIT
+"$@"
+"""
+    )
+    lock.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
     (tmp_path / "scripts").mkdir()
     (tmp_path / "scripts" / launcher.name).symlink_to(script)
     (tmp_path / ".zshenv").write_text(
         """
 cd() { builtin cd "$ZDOTDIR"; }
+zmodload zsh/zselect
 git() {
     case "$1" in
-        fetch|checkout|status) return 0 ;;
+        fetch|checkout|status|clone|-C) return 0 ;;
         ls-remote) if [[ "$FAILURE" == resume ]]; then print existing-pass; fi ;;
         merge-base) [[ "$3" != "$DIVERGED" && ( "$FAILURE" != outside-main || "${@: -1}" != origin/main ) ]] ;;
         rev-parse)
@@ -221,6 +236,9 @@ git() {
     esac
 }
 curl() {
+    if [[ -d "$ZDOTDIR/locked" && ( -e "$ZDOTDIR/published" || "$FAILURE" == resume ) ]]; then
+        touch "$ZDOTDIR/watched-locked"
+    fi
     if [[ "$FAILURE" == resume ]]; then
         local reads=0
         if [[ -f "$ZDOTDIR/reads" ]]; then reads=$(<"$ZDOTDIR/reads"); fi
@@ -245,12 +263,21 @@ curl() {
 }
 function deploy/odoo/production/release { print "$CANDIDATE"; }
 function "$HOME/Developer/codex-skills/skills/github/scripts/git-push-as-bot" {
+    [[ -d "$ZDOTDIR/locked" ]] || return 1
     print "${@: -1}" > "$ZDOTDIR/published"
 }
 mktemp() { print "$ZDOTDIR"; }
 sleep() { :; }
 lockf() {
     print started >> "$ZDOTDIR/local-checks"
+    if [[ "$FAILURE" == slow-inspection && "$*" == *.inspect.lock* ]]; then
+        touch "$ZDOTDIR/inspecting"
+        for _ in {1..100}; do
+            [[ ! -f "$ZDOTDIR/published" ]] || return 0
+            zselect -t 2 || true
+        done
+        touch "$ZDOTDIR/inspection-first"
+    fi
     [[ "$FAILURE" == unit && "$1" == */.unit-db.lock ]] && return 1
     [[ "$FAILURE" == inspection && "$*" == *.inspect.lock* ]] && return 75
     return 0
@@ -282,6 +309,13 @@ uv() {
     while (( $# > 1 )) && [[ "$1" != --github-results ]]; do shift; done
     [[ "$1" == --github-results && -r "$2" && $(<"$2") == "$tested" ]] || return 95
     print "$tested" > "$ZDOTDIR/tested"
+    if [[ "$FAILURE" == slow-inspection ]]; then
+        for _ in {1..100}; do
+            [[ ! -f "$ZDOTDIR/inspecting" ]] || break
+            zselect -t 2 || true
+        done
+        [[ -f "$ZDOTDIR/inspecting" ]] || return 96
+    fi
     if [[ "$FAILURE" == busy ]]; then
         print -u2 'The test servers are already booked.'
         return 1
@@ -292,7 +326,7 @@ uv() {
     )
     serving, candidate = "1" * 40, "2" * 40
     monkeypatch.setenv("ZDOTDIR", str(tmp_path))
-    monkeypatch.setenv("NIGHTLY_LOCKED", "1")
+    monkeypatch.delenv("NIGHTLY_LOCKED", raising=False)
     monkeypatch.setenv("FAILURE", failure)
     monkeypatch.setenv("LAUNCHPLANE_EXECUTOR_PROOF", "1")
     monkeypatch.setenv("SERVING", serving)
@@ -303,7 +337,9 @@ uv() {
     command.extend([serving] if failure in {"legacy", "down"} else [])
     result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=15)  # noqa: S603
     published = tmp_path / "published"
-    if failure in {"down", "lost", "legacy"}:
+    assert not (tmp_path / "inspection-first").exists()
+    assert not (tmp_path / "watched-locked").exists()
+    if failure in {"down", "lost", "legacy", "slow-inspection", "watch"}:
         assert (tmp_path / "tested").read_text().strip() == candidate
         assert published.exists() and result.returncode == 0, result.stdout
         return
