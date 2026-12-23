@@ -51,6 +51,7 @@ case "$1:$*" in
             if [[ "$2" == -aq ]]; then echo previous; else echo "previous $BACKUP_CONTAINER"; fi
         fi ;;
     rm:"rm previous") ;;
+    inspect:*com.docker.compose.oneoff*) echo web ;;
     inspect:*'.Mounts'*'/volumes/data/filestore'*) echo "$MOUNT_ROOT/filestore" ;;
     inspect:*'.Mounts'*'/var/lib/postgresql/data'*) echo "$MOUNT_ROOT/database" ;;
     inspect:*'State.StartedAt'*'State.FinishedAt'*)

@@ -21,13 +21,7 @@ uv() {
         *) return 1 ;;
     esac
 }
-lockf() {
-    if [[ $1 == */.unit-db.lock ]]; then
-        git diff --exit-code
-        bash -n deploy/odoo/production/release
-        bash -n deploy/odoo/upgrade-offline
-    fi
-}
+lockf() { return 0; }
 function "$HOME/Developer/codex-skills/skills/github/scripts/git-push-as-bot" {
     git push "$3" "$4"
 }

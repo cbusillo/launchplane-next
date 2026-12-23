@@ -148,7 +148,7 @@ require_control_backup() {
     # Let the renewal service finish a check that began while PBS was running.
     LAUNCHPLANE_UPGRADE_LOCK_WAIT=${LAUNCHPLANE_UPGRADE_LOCK_WAIT:-360} take_lock
     if read_upgrade; then return 75; fi
-    if [[ $(docker compose ps -aq odoo) != "$web" ]] ||
+    if [[ $(production_files installed-web) != "$web" ]] ||
         ! control_data_paths || ! control_backup_inputs ||
         [[ $(printf '%s\n' "$started" "$database" "$files" "$settings" "$binding" "$host") != "$inputs" ]]; then
         echo 'The serving control or its data changed during the release backup. This release will retry.' >&2
@@ -223,12 +223,13 @@ data_mount() {
 }
 
 db_admin() {
-    docker compose exec -T db sh -ec 'export PGPASSWORD="$(cat /run/secrets/postgres_password)"; exec psql -XqAt -v ON_ERROR_STOP=1 -U postgres "$@"' psql "$@"
+    local -a client=(docker)
+    if [[ $1 == --probe ]]; then client=(timeout -k 5 15 docker); shift; fi
+    "${client[@]}" compose exec -T db sh -ec 'export PGPASSWORD="$(cat /run/secrets/postgres_password)"; exec psql -XqAt -v ON_ERROR_STOP=1 -U postgres "$@"' psql "$@"
 }
 
 require_control_database() {
-    if ! db_admin -d 'dbname=launchplane_odoo connect_timeout=10 options=-cstatement_timeout=10000' \
-        -c 'SELECT 1 FROM ir_attachment LIMIT 0' </dev/null >/dev/null; then
+    if ! db_admin --probe -d launchplane_odoo -c 'SELECT 1 FROM ir_attachment LIMIT 0' </dev/null >/dev/null; then
         echo 'Waiting for the control database to answer before releasing.' >&2
         exit 75
     fi
@@ -248,7 +249,11 @@ control_data_paths() {
     fi
 }
 
-web=$(docker compose ps -aq odoo)
+if [[ $mode == --release ]]; then
+    web=$(production_files installed-web)
+else
+    web=$(docker compose ps -aq odoo)
+fi
 
 if "$recorded"; then
     if [[ $marker == "$activating" ]]; then
