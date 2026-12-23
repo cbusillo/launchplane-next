@@ -1690,7 +1690,7 @@ class TestReleaseReviews(HttpCase):
             lanes.refresh(requests.as_request(row), 2)
         cleanup.assert_not_called()
 
-    def test_definite_failure_blocks_an_already_open_unavailable_invitation(self) -> None:
+    def test_a_refresh_that_fails_during_acceptance_blocks_an_unavailable_invitation(self) -> None:
         reading = replace(self.reading, proof=replace(self.proof, snapshot=None))
         with patch.object(release_reviews, "observe", return_value=reading):
             number = release_reviews.prepare_review(self.env, self.product, BUILD, "Test the invoice update")
@@ -1701,15 +1701,26 @@ class TestReleaseReviews(HttpCase):
             raise AssertionError("The administrator's refresh was not taken up.")
         lanes = BedLanes(Mock(), Mock(), self.store)
         witness = Witness(tell=partial(self.store.note, taken.attempt))
-        with patch.object(lanes, "take", return_value=CheckRefused("fixture", "The restored candidate check failed.")):
-            lanes.take_refresh(requests.as_request(refresh), self.snapshot, {}, Check("fixture"), witness, tested_build=BUILD)
-        self.store.end(taken.attempt, Stands.FAILED, None, "The restored candidate check failed.", decided=Verdict.NONE)
+        release_work = moves.release_work
+
+        def finish_refresh(review: ReleaseReview, *, lock: bool = False) -> MoveRequest:
+            if lock:
+                with patch.object(lanes, "take", return_value=CheckRefused("fixture", "The restored candidate check failed.")):
+                    lanes.take_refresh(
+                        requests.as_request(refresh), self.snapshot, {}, Check("fixture"), witness, tested_build=BUILD
+                    )
+                self.store.end(taken.attempt, Stands.FAILED, None, "The restored candidate check failed.", decided=Verdict.NONE)
+            return release_work(review, lock=lock)
+
         self._sign_in(self.client)
         with (
             patch.object(release_reviews, "call_operation", self._socket),
             patch.object(release_reviews, "observe", return_value=reading),
+            patch.object(moves, "release_work", side_effect=finish_refresh),
         ):
-            self.assertEqual(self._post("accept", number=number).status_code, 409)
+            reply = self._post("accept", number=number)
+        self.assertEqual(reply.status_code, 409, reply.text)
+        self.assertIn("failed its update or check", reply.text)
         self.assertFalse(records(self.env, ReleaseReview).browse(number).decision)
 
     def test_an_unavailable_retry_cannot_open_after_an_administrator_refresh_definitively_failed(self) -> None:

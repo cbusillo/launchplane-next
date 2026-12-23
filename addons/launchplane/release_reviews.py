@@ -985,7 +985,6 @@ def match_review(review: ReleaseReview, reading: ReleaseReading) -> ReleaseInvit
         raise ReviewNotReady("Testing no longer has the data set in the review. Request a new release review.", "Testing operator")
     elif not same_testing:
         raise ReviewNotReady("The build serving testing changed. Request a new release review.", "Testing operator")
-    require_no_failed_copy(reading.store, proof)
     return replace(proof, invited_at=invited)
 
 
@@ -1175,7 +1174,7 @@ def review_status(env: api.Environment, number: int, *, from_request: bool = Fal
         reading = observe_review(review)
         if from_request and review.decision:
             return Reply(status=200, body=decision_state(review, env))
-        match_review(review, reading)
+        require_no_failed_copy(reading.store, match_review(review, reading))
         ready: dict[str, JsonValue] = {"next_actor": str(review["client_id"].name)}
         return Reply(status=200, body=ready | {"review": review.ids[0]} if from_request else ready)
     except NotFound as error:
