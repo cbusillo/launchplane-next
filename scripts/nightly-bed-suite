@@ -143,10 +143,12 @@ echo "Independent inspection: $run/inspect.txt"
     trap 'result=$?; rm -r -- "$run/inspection"; echo "Inspection exit: $result"' EXIT
     trap 'exit 129' HUP
     trap 'exit 143' TERM
-    git clone -q --shared --no-checkout . "$run/inspection"
-    git -C "$run/inspection" checkout -q --detach "$sha"
-    cd "$run/inspection"
-    lockf -t 600 "$watch/.inspect.lock" ./scripts/inspect
+    git clone -q --shared --no-checkout . "$run/inspection" || exit $?
+    git -C "$run/inspection" checkout -q --detach "$sha" || exit $?
+    cd "$run/inspection" || exit $?
+    uv sync --locked || exit $?
+    lockf -t 600 "$watch/.inspect.lock" ./scripts/inspect || exit $?
+    exit 0
 ) </dev/null > "$run/inspect.txt" 2>&1 &!
 timings="$nightly/bed-durations.txt"
 timing_input="$timings"

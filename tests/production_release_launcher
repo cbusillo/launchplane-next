@@ -13,6 +13,7 @@ cat > "$ZDOTDIR/.zshenv" <<'ZSH'
 cd() { builtin cd "$ZDOTDIR/checkout"; }
 mktemp() { command mktemp -d "$ZDOTDIR/nightly-run-XXXXXXXX"; }
 uv() {
+    if [[ "$1" == sync ]]; then return 0; fi
     case "$4" in
         launchplane.git_host) jq -er .image /opt/step43/current.json ;;
         tests.nightly_results|tests.release_evidence) return 0 ;;

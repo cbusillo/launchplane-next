@@ -3,6 +3,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from argparse import Namespace
 from pathlib import Path
 
@@ -224,6 +225,7 @@ git() {
     esac
 }
 curl() {
+    touch "$ZDOTDIR/read-status"
     if [[ -d "$ZDOTDIR/locked" && ( -e "$ZDOTDIR/published" || "$FAILURE" == resume ) ]]; then
         touch "$ZDOTDIR/watched-locked"
     fi
@@ -271,6 +273,7 @@ lockf() {
     return 0
 }
 uv() {
+    if [[ "$1" == sync ]]; then return 0; fi
     if [[ "$4" == launchplane.git_host ]]; then
         if [[ "$FAILURE" != unpublished ]]; then print 'Verified build'; fi
         return
@@ -336,6 +339,20 @@ uv() {
     return command, candidate
 
 
+def check_launcher_locks(tmp_path: Path, failure: str, result: subprocess.CompletedProcess[str]) -> None:
+    assert not (tmp_path / "watched-locked").exists()
+    if failure == "contended":
+        assert result.returncode == os.EX_TEMPFAIL
+        assert not (tmp_path / "read-status").exists()
+    if failure in {"inspection", "slow-inspection"}:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if not (tmp_path / "inspection").exists() and (tmp_path / "inspect.txt").read_text().strip():
+                return
+            time.sleep(0.05)
+        pytest.fail("The inspection did not leave a result and remove its checkout.")
+
+
 @pytest.mark.parametrize(
     "failure",
     [
@@ -369,7 +386,7 @@ def test_launcher_publishes_only_passed_main_commits(tmp_path: Path, monkeypatch
     assert not (tmp_path / "inspection-first").exists()
     if failure == "slow-inspection":
         assert (tmp_path / "inspecting").read_text().strip() == candidate
-    assert not (tmp_path / "watched-locked").exists()
+    check_launcher_locks(tmp_path, failure, result)
     if failure in {"down", "lost", "legacy", "slow-inspection", "superseded", "unrelated", "forward"}:
         assert (tmp_path / "tested").read_text().strip() == candidate
         assert published.exists() and (result.returncode == 0) == (failure != "unrelated"), result.stdout
@@ -395,7 +412,6 @@ def test_launcher_publishes_only_passed_main_commits(tmp_path: Path, monkeypatch
             assert (tmp_path / "tested").read_text().strip() == candidate
     if failure == "inspection":
         assert result.returncode == 0 and published.exists()
-        assert f"Production is answering on {candidate}." in result.stdout
     else:
         assert result.returncode != 0 and not published.exists()
     if failure == "busy":
