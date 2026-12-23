@@ -14,8 +14,19 @@ from launchplane.judge import is_loaded_as_written
 from launchplane.proxy import TraefikProxy
 
 if TYPE_CHECKING:
-    from .hosts import Host
+    from .hosts import Host, HostRecord
+    from .reports import Product
     from .store import RequestStore
+
+
+def production_backup_host(product: Product) -> HostRecord:
+    from .store import RequestStore
+
+    registration = product.env["launchplane.lane.registration"].search(
+        [("product_id", "=", product.id), ("name", "=", "production")], limit=1
+    )
+    shared = not registration and RequestStore.is_bot(product)
+    return product["host_id"] if shared else registration["host_id"]
 
 
 @dataclass(frozen=True)
@@ -28,18 +39,15 @@ class ProductionStorage:
 
     @classmethod
     def for_product(cls, store: RequestStore, product: str) -> ProductionStorage | None:
+        with store.transaction() as env:
+            return cls.for_registration(store.registration(env, product))
+
+    @classmethod
+    def for_registration(cls, product: Product) -> ProductionStorage | None:
         from .hosts import host_connection
 
-        with store.transaction() as env:
-            registered = store.registration(env, product)
-            registration = env["launchplane.lane.registration"].search(
-                [("product_id", "=", registered.id), ("name", "=", "production")], limit=1
-            )
-            # A bot keeps every lane on its own host, where its identity guard sees each copy (README decision 12).
-            shared = not registration and store.is_bot(registered)
-            if assigned := registration["host_id"] or (registered["host_id"] if shared else None):
-                return cls(host_connection(assigned))
-        return None
+        assigned = production_backup_host(product)
+        return cls(host_connection(assigned)) if assigned else None
 
     @contextmanager
     def open(self, target: ContainerHost, *, reading: bool = False) -> Generator[ContainerHost]:

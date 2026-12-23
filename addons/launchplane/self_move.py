@@ -93,9 +93,9 @@ from launchplane.telling import NOBODY, REFRESH_CHECK_FAILED, REFRESH_CHECK_PASS
 from .backup_work import ProductionStorage, clear_unpublished_copy, current_production
 from .backups import (
     AcceptedRelease,
-    FirstProductionInvitation,
     InvitationBackup,
     ReleaseInvitation,
+    RollbackProof,
     WebsiteInvitation,
     tested_backup,
 )
@@ -508,9 +508,7 @@ class BedLanes(Lanes):
                 )
 
             def verify(action: VerifyReleaseBackup) -> None:
-                if not isinstance(proof, InvitationBackup):
-                    raise Stopped("The website release candidate has unexpected testing data.")
-                self.verify_release_testing(action, proof, check_host_backup)
+                self.verify_release_copy(action, proof, check_host_backup)
                 if reopened and not action.switching:
                     save_wait(None)
 
@@ -524,6 +522,8 @@ class BedLanes(Lanes):
                     first_production=first,
                     public_address=accepted.public_address,
                     check_website=not accepted.rollback,
+                    requested_rollback=accepted.rollback,
+                    replacing_unhealthy=accepted.rollback or accepted.temporary_hotfix,
                     first_live_release=accepted.first_live_release,
                     check_host_backup=check_host_backup,
                     recover_backup=recovering,
@@ -696,10 +696,12 @@ class BedLanes(Lanes):
             raise NeedsOperator("The original instance could not be identified for recovery.")
         return serving, writes
 
-    def verify_release_testing(
-        self, action: VerifyReleaseBackup, proof: InvitationBackup, check_host_backup: Callable[[], None]
+    def verify_release_copy(
+        self, action: VerifyReleaseBackup, proof: ReleaseInvitation, check_host_backup: Callable[[], None]
     ) -> None:
-        if proof.snapshot is None:
+        if not isinstance(proof, (InvitationBackup, RollbackProof)):
+            raise Stopped("The website release candidate has unexpected testing data.")
+        if isinstance(proof, RollbackProof) or proof.snapshot is None:
             if not action.switching:
                 check_host_backup()
             return
@@ -732,13 +734,14 @@ class BedLanes(Lanes):
         ):
             raise Stopped("Production changed since the release was reviewed.")
         self.require_release_close(self.store.release_permission(generation))
-        if isinstance(invitation, WebsiteInvitation):
+        if isinstance(invitation, WebsiteInvitation) or (accepted.rollback and accepted.description.guest_backup_only):
             if serving is None or serving.data_set is not None:
                 raise Stopped("Production has a data set. Request a new release review.")
+        elif accepted.rollback and (serving is None or not serving.data_set or accepted.description.database is None):
+            raise Stopped("The rollback needs the data serving production and an earlier build that can use it.")
         elif (
             isinstance(invitation, InvitationBackup)
             and invitation.snapshot is not None
-            and not accepted.retest
             and (serving is None or not invitation.snapshot.is_from_production(serving))
         ):
             raise Stopped("The checked testing data predates the production release. Refresh testing and request a new review.")
@@ -749,12 +752,9 @@ class BedLanes(Lanes):
             proof = self.require_tested_release(
                 invitation,
                 retry_generation=generation if accepted.retry else None,
-                serving=serving if accepted.retest else None,
             )
             if serving is None or proof.snapshot is None or not proof.snapshot.is_from_production(serving):
                 raise Stopped("The checked testing data predates the production release. Refresh testing and request a new review.")
-        elif accepted.retest and isinstance(invitation, (InvitationBackup, FirstProductionInvitation)):
-            proof = self.retest_release(invitation, generation, serving)
         self.require_release_window(generation)
         return proof
 
@@ -772,31 +772,28 @@ class BedLanes(Lanes):
         proof: InvitationBackup,
         *,
         retry_generation: str | None = None,
-        serving: RunningInstance | None = None,
     ) -> InvitationBackup:
         try:
-            if retry_generation and serving is not None and proof.snapshot and not proof.snapshot.is_from_production(serving):
-                raise RefreshWaiting("Refresh testing to the earlier build on current production data.", "Testing operator")
             self.require_invitation_backup(proof)
             return proof
         except RefreshWaiting as waiting:
             if retry_generation is None:
                 raise
             try:
-                return self.retest_release(proof, retry_generation, serving)
+                return self.retest_release(proof, retry_generation)
             except Stopped:
                 raise waiting from None
 
-    def retest_release(
-        self, proof: InvitationBackup | FirstProductionInvitation, generation: str, serving: RunningInstance | None
-    ) -> InvitationBackup:
+    def retest_release(self, proof: InvitationBackup, generation: str) -> InvitationBackup:
         try:
             testing = self.testing_for_invitation(proof.product, proof.build)
         except RefreshWaiting:
             raise
         except Stopped as error:
-            raise RefreshWaiting("Refresh testing to the earlier build on current production data.", "Testing operator") from error
-        tested = self.tested_proof(testing, proof.registration, proof.build, datetime.now(UTC), production=serving)
+            raise RefreshWaiting(
+                "The release needs this build checked on current production data in Testing.", "Testing operator"
+            ) from error
+        tested = self.tested_proof(testing, proof.registration, proof.build, datetime.now(UTC))
         if tested is None:
             raise RefreshWaiting("The refreshed testing copy needs a verified backup.", "Testing operator")
         proof = replace(tested, invited_at=proof.invited_at)
@@ -1357,7 +1354,7 @@ class BedLanes(Lanes):
                     accepted
                     and accepted.description.single_instance
                     and by.previous_stops
-                    and (problem := self.restore_stopped_bot(production, product, generation, by))
+                    and (problem := self.restore_stopped_bot(production, product, generation, by, keep_closed=accepted.rollback))
                 ):
                     left.append(problem)
                 return left
@@ -1367,11 +1364,15 @@ class BedLanes(Lanes):
             left.extend(refusals)
         return left
 
-    def restore_stopped_bot(self, production: Lanes, name: str, generation: str, by: Witness) -> str | None:
+    def restore_stopped_bot(
+        self, production: Lanes, name: str, generation: str, by: Witness, *, keep_closed: bool = False
+    ) -> str | None:
         original, _ = self.store.release_recovery(generation)
         if original not in by.previous_stops:
             return None
         lane = production.read(Scope(lane=(name, "production"), storage=False)).lane(name, "production")
+        if keep_closed and lane.route.in_maintenance:
+            return None
         previous = current_production(lane)
         if previous.container != original or (previous.state is InstanceState.RUNNING and original not in by.previous_starts):
             return None

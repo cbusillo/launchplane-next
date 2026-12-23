@@ -21,15 +21,27 @@ from launchplane.judge import Shown, Work, judge
 from launchplane.legacy_import import DIGEST
 from launchplane.product import Product, ProductError
 from launchplane.proxy import ProxyError, TraefikProxy
-from launchplane.record import Asked, CarriesASecret, Gate, Kept, RecordError, Refused, Stands, key_digest, why_not_cancelled
+from launchplane.record import (
+    RELEASE_HELD,
+    Asked,
+    CarriesASecret,
+    Gate,
+    Kept,
+    RecordError,
+    Refused,
+    Stands,
+    key_digest,
+    why_not_cancelled,
+)
 from launchplane.secret_boundary import JsonValue
 from launchplane.sizing import SIZE_SETTING
 from launchplane.telling import Witness
-from launchplane.worker import carried_out
+from launchplane.worker import carried_out, failed_bot_restarts
 
 from .backups import ReleaseInvitation
 from .boundary import history_for_request, process_secrets, read_admission_gate
 from .controllers import bearer_get, bearer_post, current, has_browser_session, json_response
+from .description import product_description
 from .executor import executor_running, executor_stop
 from .hosts import Host, default_host, host_connection, lane_host
 from .operations import forward_operation
@@ -240,11 +252,11 @@ def name_release_request(env: api.Environment, asked: Asked) -> tuple[Asked, tup
     return asked, (product.ids[0], client.ids[0])
 
 
-def release_work(review: ReleaseReview, *, lock: bool = False) -> MoveRequest:
+def release_work(review: ReleaseReview, *, lock: bool = False, lanes: tuple[str, ...] = ("testing", "production")) -> MoveRequest:
     pending = records(review.env, MoveRequest).search(
         [
             ("product", "=", review["product_id"]["name"]),
-            ("lane", "in", ["testing", "production"]),
+            ("lane", "in", lanes),
             ("stands", "in", [Stands.WORKING.value, Stands.WAITING.value]),
         ]
     )
@@ -266,12 +278,40 @@ def release_blocker(pending: MoveRequest, build: str) -> MoveRequest:
     )[:1]
 
 
-def admit_accepted(store: RequestStore, review: ReleaseReview, proof: ReleaseInvitation, actor: int) -> MoveRequest:
+def can_park_held_release(row: MoveRequest) -> bool:
+    attempt = row["attempt_ids"][-1:]
+    parked_attempt = attempt["saved_ended"] == "unfinished" and (row.error == RELEASE_HELD or waits_for_release_window(row))
+    return bool(
+        row.lane == "production"
+        and row["release_review_id"]
+        and not row["hotfix_hold_revision"]
+        and not row.cancel_asked_at
+        and not row.release_switch_sent
+        and not row["release_backup_task"]
+        and (row.stands == Stands.WAITING or parked_attempt)
+        and not row["attempt_ids"]["event_ids"].filtered("saved_action")
+    )
+
+
+def keep_held_releases(pending: MoveRequest) -> MoveRequest:
+    held = pending.filtered(can_park_held_release)
+    held.filtered(lambda row: row.stands == Stands.WORKING).write({"stands": Stands.WAITING, "release_original": False})
+    return pending - held
+
+
+def admit_accepted(
+    store: RequestStore, review: ReleaseReview, proof: ReleaseInvitation, actor: int, *, hold_revision: str = ""
+) -> MoveRequest:
     from .release_reviews import require_no_failed_copy
 
     pending = release_work(review, lock=True)
     if review.temporary_hotfix:
         pending = pending.filtered(lambda row: row.work != Work.REFRESH or not row.build)
+    if hold_revision:
+        if blocker := keep_held_releases(pending)[:1]:
+            raise Refused(f"Request {blocker.id} is still waiting or working. Check it before starting the hotfix.")
+        return store.keep_accepted(review, proof, actor, hold_revision=hold_revision)
+
     blockers = pending.filtered(lambda row: not waits_for_release_window(row)) if review.temporary_hotfix else pending
     if release_blocker(blockers, proof.build):
         raise Refused("An operation is already waiting or working on testing or production.")
@@ -298,7 +338,13 @@ def owns_disposable_request(env: api.Environment, row: MoveRequest) -> bool:
 
 
 def cancel_request(
-    env: api.Environment, number: int, *, forward: bool = False, director_session: bool = False, settings_only: bool = False
+    env: api.Environment,
+    number: int,
+    *,
+    forward: bool = False,
+    director_session: bool = False,
+    settings_only: bool = False,
+    rollback_only: bool = False,
 ) -> http.Response:
     if not can_operate(env):
         return error_response("An operator is required to cancel a move.", HTTPStatus.FORBIDDEN)
@@ -307,6 +353,8 @@ def cancel_request(
         return error_response(f"Launchplane's record holds no request {number}.", HTTPStatus.NOT_FOUND)
     if settings_only and not visible.sudo()["settings_source_id"]:
         return error_response("Name a production bot settings request.", HTTPStatus.UNPROCESSABLE_CONTENT)
+    if rollback_only and not visible["rollback_to_id"]:
+        return error_response("Name a rollback request.", HTTPStatus.UNPROCESSABLE_CONTENT)
     if problem := cancellation_permission(env, visible, director_session=director_session):
         return error_response(problem, HTTPStatus.FORBIDDEN)
     if forward:
@@ -333,6 +381,18 @@ def cancel_on_host(env: api.Environment, visible: MoveRequest) -> http.Response:
     except ContainerHostError, DockerException, ProductError, ProxyError, RecordError, OSError:
         return error_response("Could not confirm the cancellation. Read the request and retry.", HTTPStatus.SERVICE_UNAVAILABLE)
     if reason := why_not_cancelled(kept):
+        if (
+            kept.rollback_to_id
+            and kept.cancel_refused
+            and kept.stands == Stands.WORKING
+            and visible.needs_operator
+            and product_description(visible["accepted_description"]).single_instance
+        ):
+            reason = "The switch already happened."
+            if not failed_bot_restarts(kept):
+                reason += " Launchplane will try the previous bot once more."
+            else:
+                reason += " Open the request to see why production could not reopen."
         return error_response(reason, HTTPStatus.CONFLICT)
     return located(kept, number, HTTPStatus.OK if kept.stands == Stands.CANCELLED else HTTPStatus.ACCEPTED)
 

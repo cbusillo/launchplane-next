@@ -43,6 +43,7 @@ from launchplane.record import (
     GIVEN_UP,
     MINUTES_AN_ENDED_REQUEST_IS_SHOWN,
     RELEASE_HELD,
+    RELEASE_HOLD_CHANGED,
     Asked,
     Gate,
     Held,
@@ -67,12 +68,14 @@ from launchplane.updating import MODULE_UPDATE_SUFFIX, NOT_FINISHED
 from launchplane.worker import SECONDS_BEFORE_TAKING_UP_AGAIN
 from launchplane.workflow import Publisher
 
+from .backup_work import production_backup_host
 from .backups import (
     AcceptedRelease,
     Backup,
     FirstProductionInvitation,
     InvitationBackup,
     ReleaseInvitation,
+    RollbackProof,
     VerifiedBackup,
     WebsiteInvitation,
     receipt,
@@ -81,7 +84,7 @@ from .backups import (
 from .description import product_description
 from .people import can_work_on, is_director, is_seat
 from .provenance import resolve
-from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, has_client_release
+from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, has_client_release, release_hold_revision
 from .reports import Product as ProductRecord
 from .requests import (
     PREVIEW,
@@ -284,10 +287,20 @@ def replace_waiting(active: MoveRequest, work: Work, *, agent: bool, actor: int 
     return waiting
 
 
+def another_production_request_goes_first(row: MoveRequest) -> bool:
+    if row.lane != "production" or row.stands != Stands.WAITING:
+        return False
+    active = row.search(active_lane_request_domain(str(row.product), "production"), order="id")
+    return bool(active and next_on_lane(active).ids != row.ids)
+
+
 def next_on_lane(lane: MoveRequest) -> MoveRequest:
     working = next((row for row in lane if row.stands == Stands.WORKING), None)
     if working:
         return working
+    recovery = lane.filtered(lambda row: row["hotfix_hold_revision"] or row["rollback_of_id"])[:1]
+    if recovery:
+        return recovery
     move = next((row for row in lane if row.work != Work.REFRESH), lane[0])
     if move.agent_move:
         releasing = protects_release(move)
@@ -888,16 +901,15 @@ class RequestStore:
             proof,
             description,
             str(original.build if original else review.baseline or ""),
-            bool(row.release_retry or original),
+            row.release_retry,
             review.ids[0],
             str((original or review["baseline_id"]).generation)
             if original or review.temporary_hotfix or (isinstance(proof, InvitationBackup) and proof.snapshot is None)
             else None,
-            retest=bool(original and cls.client_rejected_hotfix(row)),
             prelaunch=review.production_use == PRELAUNCH,
             first_live_release=review.production_use == FIRST_LIVE_RELEASE and not original,
             public_address=product["public_address"] or None,
-            rollback=bool(original),
+            temporary_hotfix=not original and bool(review.temporary_hotfix),
         )
 
     @classmethod
@@ -905,7 +917,9 @@ class RequestStore:
         registration = row["product_id"].id
         product, build = str(row.product), str(row.accepted_build)
         backup: Backup = row["accepted_backup_id"]
-        if not row["rollback_of_id"] and not review["baseline_id"]:
+        if row["rollback_of_id"]:
+            return RollbackProof(registration, product, build, invited)
+        if not review["baseline_id"]:
             if (
                 review.baseline
                 or review.production_use != PRELAUNCH
@@ -919,8 +933,6 @@ class RequestStore:
             if backup or row.accepted_testing_data_set:
                 raise Refused("The website release has unexpected testing data.")
             return WebsiteInvitation(registration, product, build, invited)
-        if not backup and not review["baseline_id"] and cls.client_rejected_hotfix(row):
-            return FirstProductionInvitation(registration, product, build, invited)
         return cls.accepted_testing_backup(row, backup, registration, invited)
 
     @staticmethod
@@ -944,7 +956,7 @@ class RequestStore:
         )
 
     @staticmethod
-    def release_refusal(product: ProductRecord, review: ReleaseReview) -> str | None:
+    def release_refusal(product: ProductRecord, review: ReleaseReview, *, hold_revision: str = "") -> str | None:
         if product["client_id"] != review["client_id"]:
             return "The recorded Client no longer authorizes this release."
         if not review._matches_production_use():  # pyright: ignore[reportPrivateUsage]
@@ -955,7 +967,11 @@ class RequestStore:
             return "This acceptance was superseded by a rollback."
         if review._was_rejected():  # pyright: ignore[reportPrivateUsage]
             return RELEASE_REJECTED
-        return RELEASE_HELD if product["releases_held"] else None
+        if not product["releases_held"]:
+            return None
+        if not hold_revision:
+            return RELEASE_HELD
+        return None if hold_revision == release_hold_revision(product) else RELEASE_HOLD_CHANGED
 
     def release_permission(self, generation: str) -> str | None:
         with self.transaction() as env:
@@ -989,7 +1005,8 @@ class RequestStore:
             return "The temporary hotfix needs a recorded start from the Director."
         if row.stands == Stands.REPLACED:
             return "A newer accepted release replaced this request."
-        return self.release_refusal(product, review)
+        hold_revision = row["hotfix_hold_revision"] if not original and review.temporary_hotfix else ""
+        return self.release_refusal(product, review, hold_revision=hold_revision)
 
     def check_bot_settings_request(self, row: MoveRequest, product: ProductRecord) -> str | None:
         if not row["asked_by_id"] or not is_director(row.env(user=row["asked_by_id"].ids[0], su=False)):
@@ -998,7 +1015,7 @@ class RequestStore:
             return "The product no longer declares a single-instance bot."
         return RELEASE_HELD if product["releases_held"] else None
 
-    def keep_accepted(self, review: ReleaseReview, proof: ReleaseInvitation, actor: int) -> MoveRequest:
+    def keep_accepted(self, review: ReleaseReview, proof: ReleaseInvitation, actor: int, *, hold_revision: str = "") -> MoveRequest:
         env = review.env
         product = self.registration(env, proof.product, proof.registration)
         model = records(env, MoveRequest)
@@ -1022,6 +1039,7 @@ class RequestStore:
                 "build": proof.build,
                 "work": Work.MOVE.value,
                 "release_review_id": review.id,
+                "hotfix_hold_revision": hold_revision or False,
                 "release_client_id": review["client_id"].id,
                 "asked_by_id": actor,
                 "asked_by": self.gate.clean(env["res.users"].browse(actor)["name"]),
@@ -1032,11 +1050,7 @@ class RequestStore:
 
     def bind_retry_backup(self, generation: str, proof: InvitationBackup) -> None:
         with self.transaction() as env:
-            row = (
-                records(env, MoveRequest)
-                .search([("generation", "=", generation), "|", ("release_retry", "=", True), ("rollback_to_id", "!=", False)])
-                .ensure_one()
-            )
+            row = records(env, MoveRequest).search([("generation", "=", generation), ("release_retry", "=", True)]).ensure_one()
             values = self.accepted_values(env, proof, product_description(row["accepted_description"]))
             row.write({name: values[name] for name in ("accepted_backup_id", "accepted_testing_data_set")})
 
@@ -1611,6 +1625,8 @@ class RequestStore:
     def take_up(self, request: int) -> Taken | None:
         with self.transaction() as env:
             row = records(env, MoveRequest).browse(request)
+            if another_production_request_goes_first(row):
+                return None
             waiting_for = None
             if row.agent_move and row.stands == Stands.WAITING:
                 product: ProductRecord = row["product_id"]
@@ -1624,7 +1640,7 @@ class RequestStore:
             again = row.stands == "working"
             if not again:
                 try:
-                    if self.wait_for_release_hours(row, now):
+                    if self.wait_for_release_hold(row, now) or self.wait_for_release_hours(row, now):
                         return None
                 except Refused as error:
                     row.write(
@@ -1648,6 +1664,26 @@ class RequestStore:
             row.write({"stands": "working", "retry_at": False} | waiting)
             attempt = records(env, AttemptRecord).create({"request_id": request})
             return Taken(attempt["id"], again)
+
+    @staticmethod
+    def wait_for_release_hold(row: MoveRequest, now: datetime) -> bool:
+        if (
+            row.lane != "production"
+            or not (row["release_review_id"] or row["rollback_to_id"])
+            or row["hotfix_hold_revision"]
+            or not row["product_id"].releases_held
+        ):
+            return False
+        row.write(
+            {
+                "error": RELEASE_HELD,
+                "waiting_for": "Control administrator",
+                "waiting_since": row.waiting_since or now,
+                "wait_error_digest": wait_fingerprint(RELEASE_HELD),
+                "retry_at": now + timedelta(seconds=SECONDS_BEFORE_TAKING_UP_AGAIN),
+            }
+        )
+        return True
 
     @staticmethod
     def wait_for_release_hours(row: MoveRequest, now: datetime) -> bool:
@@ -2027,6 +2063,7 @@ class RequestStore:
         if (
             not (request["release_review_id"] or request["rollback_to_id"])
             or request["release_retry"]
+            or request["hotfix_hold_revision"]
             or answer.get("outcome") != Outcome.NOT_UPDATED
             or not request.release_original
             or answer.get("container_receiving_visitors") != request.release_original
@@ -2060,9 +2097,10 @@ class RequestStore:
             "rollback_of_id",
             "rollback_to_id",
         )
-        row = request.create(
-            {name: request[name] for name in names} | {name: request[name].id or False for name in links} | {"release_retry": True}
-        )
+        values = {name: request[name] for name in names} | {name: request[name].id or False for name in links}
+        if request["rollback_to_id"] and (host := production_backup_host(request["product_id"])):
+            values["host_id"] = host.id
+        row = request.create(values | {"release_retry": True})
         request.replaced_by_id = row
         return row
 

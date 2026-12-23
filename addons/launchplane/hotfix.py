@@ -7,7 +7,7 @@ from launchplane.act import RefreshWaiting, Stopped
 from launchplane.docker_answers import ContainerHostError
 from launchplane.product import ProductError
 from launchplane.proxy import ProxyError
-from launchplane.record import RELEASE_HELD, CarriesASecret, RecordError, Refused, key_digest
+from launchplane.record import RELEASE_HELD, RELEASE_HOLD_CHANGED, RELEASES_ON_HOLD, CarriesASecret, RecordError, Refused, key_digest
 from launchplane.secret_boundary import JsonValue
 
 from .controllers import current, json_response
@@ -25,7 +25,7 @@ from .release_reviews import (
     review_for,
     valid_text,
 )
-from .reports import Product
+from .reports import Product, release_hold_revision
 from .requests import MoveRequest, RequestKey, records
 from .reviews import REVIEW_REPLACED, ReleaseReview, existing_decision, review_lock
 from .rollback import admit_rollback, observe_hotfix, rejection_key, signed_in_director
@@ -40,12 +40,15 @@ def hotfix_reply(row: MoveRequest, *, replayed: bool = False) -> Reply:
     )
 
 
-def replay(env: api.Environment, product: Product, build: str, reason: str, digest: str, actor: int) -> MoveRequest:
+def replay(
+    env: api.Environment, product: Product, build: str, reason: str, digest: str, actor: int, hold_revision: str = ""
+) -> MoveRequest:
     row: MoveRequest = records(env, RequestKey).search([("digest", "=", digest)], limit=1)["request_id"]
     if row and (
         row["product_id"] != product
         or row["release_client_id"] != product["client_id"]
         or row.build != build
+        or (row["hotfix_hold_revision"] or "") != hold_revision
         or row["asked_by_id"].id != actor
         or not row["release_review_id"].temporary_hotfix
         or row["release_review_id"].changes != reason
@@ -54,19 +57,26 @@ def replay(env: api.Environment, product: Product, build: str, reason: str, dige
     return row
 
 
-def start_hotfix(env: api.Environment, name: str, build: str, reason: str, digest: str) -> Reply:
+def require_hotfix_hold(product: Product, confirmed_revision: str) -> None:
+    current_revision = release_hold_revision(product)
+    if confirmed_revision and confirmed_revision != current_revision:
+        raise Refused(RELEASE_HOLD_CHANGED)
+    if current_revision and not confirmed_revision:
+        raise ReviewNotReady(RELEASE_HELD, "Control administrator")
+
+
+def start_hotfix(env: api.Environment, name: str, build: str, reason: str, digest: str, hold_revision: str = "") -> Reply:
     actor = env.uid
     env = env(su=True)
     product = RequestStore.registration(env, name)
-    if saved := replay(env, product, build, reason, digest, actor):
+    if saved := replay(env, product, build, reason, digest, actor, hold_revision):
         return hotfix_reply(saved, replayed=True)
-    if product["releases_held"]:
-        raise ReviewNotReady(RELEASE_HELD, "Control administrator")
+    require_hotfix_hold(product, hold_revision)
     reading = observe(env, product, build, without_backup=True)
-    return keep_hotfix(reading, reason, digest, actor)
+    return keep_hotfix(reading, reason, digest, actor, hold_revision)
 
 
-def keep_hotfix(reading: ReleaseReading, reason: str, digest: str, actor: int) -> Reply:
+def keep_hotfix(reading: ReleaseReading, reason: str, digest: str, actor: int, hold_revision: str = "") -> Reply:
     store, proof = reading.store, reading.proof
     with store.transaction() as env:
         if not is_director(env(user=actor, su=False)):
@@ -76,12 +86,11 @@ def keep_hotfix(reading: ReleaseReading, reason: str, digest: str, actor: int) -
         review_lock(product)
         lock_lane(env, proof.product, "testing")
         lock_lane(env, proof.product, "production")
-        if row := replay(env, product, proof.build, reason, digest, actor):
+        if row := replay(env, product, proof.build, reason, digest, actor, hold_revision):
             return hotfix_reply(row, replayed=True)
-        if product["releases_held"]:
-            raise ReviewNotReady(RELEASE_HELD, "Control administrator")
+        require_hotfix_hold(product, hold_revision)
         review = publish_review(env, product, reading, reason, hotfix_actor=actor)
-        row = admit_accepted(store, review, proof, actor)
+        row = admit_accepted(store, review, proof, actor, hold_revision=hold_revision)
         records(env, RequestKey).create({"digest": digest, "request_id": row.id})
         return hotfix_reply(row)
 
@@ -120,6 +129,7 @@ def hotfix_from_session(env: api.Environment, values: dict[str, JsonValue]) -> R
     if not is_director(env):
         return Reply(status=403, body={"error": "Only the signed-in Director can start a hotfix."})
     name, build, reason, key = (values.get(field) for field in ("product", "build", "reason", "key"))
+    hold_revision = values.get("hold_revision", "")
     if (
         not isinstance(name, str)
         or not SLUG.fullmatch(name)
@@ -129,13 +139,15 @@ def hotfix_from_session(env: api.Environment, values: dict[str, JsonValue]) -> R
         or not isinstance(key, str)
         or not key
         or not (digest := key_digest(key))
-        or values.keys() != {"product", "build", "reason", "key"}
+        or not isinstance(hold_revision, str)
+        or not {"product", "build", "reason", "key"} <= values.keys() <= {"product", "build", "reason", "key", "hold_revision"}
     ):
         return Reply(status=422, body={"error": "Supply a product, tested image digest, hotfix reason and Idempotency-Key."})
     try:
-        return start_hotfix(env, name, build, reason, digest)
+        return start_hotfix(env, name, build, reason, digest, hold_revision)
     except (ReviewNotReady, RefreshWaiting) as error:
-        return Reply(status=409, body={"error": str(error), "next_actor": error.actor})
+        message = RELEASES_ON_HOLD if str(error) == RELEASE_HELD else str(error)
+        return Reply(status=409, body={"error": message, "next_actor": error.actor})
     except (Refused, Stopped) as error:
         return Reply(status=409, body={"error": str(error), "next_actor": "Director"})
     except (CarriesASecret, ProductError) as error:
@@ -146,7 +158,7 @@ def hotfix_from_session(env: api.Environment, values: dict[str, JsonValue]) -> R
 
 class Hotfixes(http.Controller):
     @http.route("/lanes/<product>/production/hotfix", type="http", auth="user", methods=["POST"], csrf=True)
-    def hotfix(self, product: str, build: str = "", reason: str = "", **other: object) -> http.Response:
+    def hotfix(self, product: str, build: str = "", reason: str = "", hold_revision: str = "", **other: object) -> http.Response:
         if not signed_in_director():
             return json_response({"error": "Only the signed-in Director can start a hotfix."}, HTTPStatus.FORBIDDEN)
         if other:
@@ -154,5 +166,11 @@ class Hotfixes(http.Controller):
         return forward_operation(
             current.env,
             "hotfix",
-            {"product": product, "build": build, "reason": reason, "key": current.httprequest.headers.get("Idempotency-Key", "")},
+            {
+                "product": product,
+                "build": build,
+                "reason": reason,
+                "hold_revision": hold_revision,
+                "key": current.httprequest.headers.get("Idempotency-Key", ""),
+            },
         )

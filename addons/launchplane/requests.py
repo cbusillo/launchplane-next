@@ -204,6 +204,7 @@ class MoveRequest(models.Model):
     )
     rollback_of_id = fields.Many2one("launchplane.request", readonly=True, ondelete="restrict", copy=False)
     rollback_to_id = fields.Many2one("launchplane.request", readonly=True, ondelete="restrict", copy=False)
+    hotfix_hold_revision = fields.Char(readonly=True, copy=False, groups=fields.NO_ACCESS)
     release_retry = fields.Boolean(default=False, required=True, readonly=True, copy=False)
     accepted_build = fields.Char(readonly=True)
     invited_at = fields.Datetime(readonly=True)
@@ -263,7 +264,13 @@ class MoveRequest(models.Model):
     attempt_ids = fields.One2many("launchplane.attempt", "request_id")
 
     _generation = models.Constraint("unique(generation)", "A release generation identifies one request.")
-    _place = models.UniqueIndex("(product, lane, stands) WHERE stands = 'working' OR (stands = 'waiting' AND work <> 'refreshing')")
+    _place = models.UniqueIndex(
+        "(product, lane, stands) WHERE stands = 'working' OR "
+        "(stands = 'waiting' AND work <> 'refreshing' AND hotfix_hold_revision IS NULL AND rollback_of_id IS NULL)"
+    )
+    _recovery_place = models.UniqueIndex(
+        "(product, lane) WHERE stands = 'waiting' AND (hotfix_hold_revision IS NOT NULL OR rollback_of_id IS NOT NULL)"
+    )
     _refresh_place = models.UniqueIndex("(product, lane) WHERE stands = 'waiting' AND work = 'refreshing'")
 
     @api.private
