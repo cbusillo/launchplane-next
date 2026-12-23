@@ -554,8 +554,15 @@ def read_managed_checks(env: api.Environment, host_id: int, lanes: Collection[in
     return {number: managed_check(snapshot, observed.checks.get((number, "production")), number, now) for number in lanes}
 
 
+def cancelled_with_earlier_problem(move: MoveRequest) -> bool:
+    answer: dict[str, Any] = move["answer"] or {}
+    return move.stands == Stands.CANCELLED and bool(answer.get("earlier_problem"))
+
+
 def failed_over_previous(check: LaneCheck | None, last: MoveRequest, serving: MoveRequest) -> bool:
-    if not check or not check.serving or not check.active or not last or last.stands != Stands.FAILED:
+    if not check or not check.serving or not check.active or not last:
+        return False
+    if last.stands != Stands.FAILED and not cancelled_with_earlier_problem(last):
         return False
     if last.release_original:
         return check.active.container == last.release_original
@@ -591,7 +598,13 @@ def recovery_failure_reason(move: MoveRequest, target: str, previous: str) -> st
         return f"{previous or 'The previous version'} couldn't restart."
     answer: dict[str, Any] = move["answer"] or {}
     if answer.get("reopened_with_previous_problem") is True:
-        return f"{previous or 'The previous version'} still has a check problem from before maintenance."
+        attempted = target or "The requested version"
+        failed = (
+            f"{attempted} didn't pass its checks."
+            if answer.get("outcome") == MoveOutcome.CHECK_FAILED
+            else f"The update to {attempted} did not finish."
+        )
+        return f"{failed} {previous or 'The previous version'} still has a check problem from before maintenance."
     match answer.get("outcome"):
         case MoveOutcome.PUBLIC_CHECK_FAILED:
             return f"{target or 'The requested version'} didn't pass the public check."
@@ -616,6 +629,9 @@ def recovery_failure_reason(move: MoveRequest, target: str, previous: str) -> st
 def request_problem(
     label: str, move: MoveRequest, *, failure_summary: bool = False, target: str = "", previous: str = ""
 ) -> Surface:
+    if cancelled_with_earlier_problem(move):
+        who = "Director" if move.lane == "production" else "Testing operator"
+        return Surface(label, "The serving version still has a check problem from before maintenance.", move.ids[0], who)
     recovery = move.lane == "production" and (move["rollback_to_id"] or move["release_review_id"].temporary_hotfix)
     reason = (
         recovery_failure_reason(move, target, previous)
@@ -660,7 +676,10 @@ def lane_surface(check: LaneCheck | None, unread: bool, move: MoveRequest, data:
     if unread:
         return Surface("Stuck", "Host check unavailable")
     if failed:
-        return request_problem("Release failed" if failed.lane == "production" else "Stuck", failed)
+        label = (
+            "Check problem" if failed.stands == Stands.CANCELLED else "Release failed" if failed.lane == "production" else "Stuck"
+        )
+        return request_problem(label, failed)
     if data.status:
         return Surface(data.status)
     if check and (not check.serving or check.lane.condition != Condition.GOOD):

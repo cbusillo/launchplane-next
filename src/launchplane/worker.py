@@ -35,6 +35,7 @@ from launchplane.telling import (
     BOT_RESTART_REFUSED,
     CAPACITY_CHECK,
     EARLIER_CHECK,
+    EARLIER_PROBLEM,
     LOOKS,
     MOVED_BACKUP,
     NOBODY,
@@ -387,6 +388,11 @@ class Worker:
             earlier_checks={
                 event.did.removeprefix(EARLIER_CHECK): event.error for event in kept.events if event.did.startswith(EARLIER_CHECK)
             },
+            earlier_problems={
+                event.did.removeprefix(EARLIER_PROBLEM): event.error
+                for event in kept.events
+                if event.did.startswith(EARLIER_PROBLEM)
+            },
             capacity_checks=frozenset(
                 event.did for event in kept.events if not event.error and event.did.startswith(CAPACITY_CHECK)
             ),
@@ -480,7 +486,7 @@ class Worker:
             told = [] if kept is None else put_back_told(kept)
             unanswered = [] if kept is None else kept.commands_not_answered()
             answer = cancelled.put_back.model_copy(update={"put_back": told, "not_answered": unanswered})
-            return Ending(Stands.CANCELLED, answer, verdict=Verdict.ABANDONED)
+            return Ending(Stands.CANCELLED, answer, error=answer.earlier_problem, verdict=Verdict.ABANDONED)
         except CouldNotPutBack as error:
             return Ending(Stands.FAILED, error=str(error), verdict=Verdict.ABANDONED)
         except STOPPED as error:

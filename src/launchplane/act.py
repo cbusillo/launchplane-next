@@ -72,6 +72,7 @@ from launchplane.telling import (
     BOT_RESTART_REFUSED,
     CAPACITY_CHECK,
     EARLIER_CHECK,
+    EARLIER_PROBLEM,
     NOBODY,
     OF_A_PART,
     PREVIOUS_RESTART_EXHAUSTED,
@@ -380,8 +381,10 @@ def taken_and_told(action: Action, take: Take, witness: Witness, *, back: bool) 
         raise
     if isinstance(event, steps.ReadOdooUpdate) and event.rollback == "live" and event.modules is None:
         by.tell("The serving addon list could not be read. The rollback will check its copy.", None)
-    if isinstance(action, steps.PrepareBuild | steps.ReadOdooUpdate) or (
-        isinstance(action, steps.Check) and action.earlier and action.earlier[1] == "before maintenance"
+    if (
+        isinstance(action, steps.PrepareBuild | steps.ReadOdooUpdate)
+        or (isinstance(action, steps.Check) and action.earlier and action.earlier[1] == "before maintenance")
+        or (isinstance(event, steps.Check) and event.earlier_problem is not None)
     ):
         return event
     did, refusal = told(action, event)
@@ -1483,7 +1486,17 @@ class Lanes:
         fresh: FreshNames | None = None,
     ) -> plan.Move:
         verdict = self.gate(by).verdict(web_address_of(to.product, to.lane), generation)
-        return plan.Move(judged, to, product, fresh or self.name_fresh(to), done, generation, attempt, verdict)
+        return plan.Move(
+            judged,
+            to,
+            product,
+            fresh or self.name_fresh(to),
+            done,
+            generation,
+            attempt,
+            verdict,
+            earlier_problems=by.earlier_problems,
+        )
 
     def refresh(self, request: Request, attempt: int, witness: Witness = NOBODY) -> MoveResult:
         raise Stopped("No backup storage is configured for testing refresh.")
@@ -1763,18 +1776,25 @@ class Lanes:
         key, phase = check.earlier
         if phase == "before maintenance":
             result = self.host.run_in(check.container, list(check.command))
-            problem = None if result.succeeded else kind_check_failure(check.container, result.output)
+            problem = kind_check_failure(check.container, result.output) if not result.succeeded and result.output.strip() else None
             witness.tell(f"{EARLIER_CHECK}{key}", problem)
             witness.earlier_checks[key] = problem
+            if witness.earlier_problems.get(key):
+                witness.tell(f"{EARLIER_PROBLEM}{key}", None)
+                witness.earlier_problems[key] = None
             return check
         previous = witness.earlier_checks.get(key)
         result = self.check(check, with_log=with_log and not previous)
+        if isinstance(result, steps.Check) and witness.earlier_problems.get(key):
+            witness.tell(f"{EARLIER_PROBLEM}{key}", None)
+            witness.earlier_problems[key] = None
         if not previous or not isinstance(result, steps.CheckRefused) or result.report != previous:
             return result
         visitors = self.check(replace(check, command=()), with_log=with_log)
         if not isinstance(visitors, steps.Check):
             return visitors
-        witness.tell(f"check the earlier version {check.container} for a pre-existing problem", previous)
+        witness.tell(f"{EARLIER_PROBLEM}{key}", previous)
+        witness.earlier_problems[key] = previous
         return replace(check, earlier_problem=previous)
 
     @observing()

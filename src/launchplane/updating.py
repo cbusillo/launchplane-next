@@ -673,7 +673,7 @@ def begin_checked_copy(move: Move, of: Copying) -> Decided:
         and active.settings_revision in (of.product.settings_revision, of.product.revision(exclude_unset=True))
         and copying.can_replace_unhealthy_web(lane)
     ):
-        check = replace(of.product.check(active.container), earlier=(maintenance.earlier_check_key(active), "before maintenance"))
+        check = maintenance.earlier_check(of.product, active)
         if check.command and check not in move.done:
             return check
     return step

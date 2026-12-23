@@ -5297,7 +5297,9 @@ class TestReleaseReviews(HttpCase):
 
     def test_recovery_failures_show_only_the_reason_the_worker_established(self) -> None:
         from launchplane.record import Reply as CommandReply
-        from launchplane.steps import Command
+        from launchplane.steps import PREVIOUS_CHECK_PROBLEM, Command
+
+        from ..models import latest_moves
 
         fixture = self._rollback_fixture()
         active = fixture.original
@@ -5373,6 +5375,14 @@ class TestReleaseReviews(HttpCase):
                 "error": private_error,
             }
         )
+        line = progress(rollback, active, now, False)
+        self.assertIn("check problem from before maintenance", line)
+        self.assertNotIn("private-postgres", line)
+
+        problem = PREVIOUS_CHECK_PROBLEM + private_error
+        rollback.write({"stands": Stands.CANCELLED, "answer": {"earlier_problem": problem}, "error": problem})
+        latest = latest_moves(self.env, self.product.ids, ["production"], outcomes_only=True)
+        self.assertEqual(latest[self.product.id, "production"], rollback)
         line = progress(rollback, active, now, False)
         self.assertIn("check problem from before maintenance", line)
         self.assertNotIn("private-postgres", line)

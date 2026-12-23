@@ -8,6 +8,7 @@ from odoo.exceptions import UserError
 from odoo.tools import SQL
 
 from launchplane.judge import Work
+from launchplane.steps import PREVIOUS_CHECK_PROBLEM
 
 from . import inventory
 from .backups import Backup, BackupHealth, live_backups
@@ -124,20 +125,29 @@ def latest_moves(
     env: api.Environment, product_ids: list[int], lanes: list[str], *, outcomes_only: bool = False
 ) -> dict[tuple[int, str], MoveRequest]:
     model = records(env, MoveRequest)
+    scope = [
+        fields.Domain("product_id", "in", product_ids),
+        fields.Domain("lane", "in", lanes),
+        fields.Domain("work", "=", Work.MOVE.value),
+    ]
+    outcome = fields.Domain("stands", "not in", ["waiting", "working"])
+    if outcomes_only:
+        reopened = model.sudo().search(
+            fields.Domain.AND(  # pyright: ignore[reportUnknownMemberType]
+                [
+                    *scope,
+                    fields.Domain("stands", "=", "cancelled"),
+                    fields.Domain("saved_error", "=like", PREVIOUS_CHECK_PROBLEM + "%"),
+                ]
+            )
+        )
+        outcome = fields.Domain.OR(  # pyright: ignore[reportUnknownMemberType]
+            [fields.Domain("stands", "in", ["done", "failed"]), fields.Domain("id", "in", reopened.ids)]
+        )
     latest = cast(
         list[tuple[int, str, int]],
         model.read_group(  # pyright: ignore[reportUnknownMemberType]
-            fields.Domain.AND(  # pyright: ignore[reportUnknownMemberType]
-                [
-                    fields.Domain("product_id", "in", product_ids),
-                    fields.Domain("lane", "in", lanes),
-                    fields.Domain("work", "=", Work.MOVE.value),
-                    fields.Domain("stands", "in", ["done", "failed"])
-                    if outcomes_only
-                    else fields.Domain("stands", "not in", ["waiting", "working"]),
-                    fields.Domain("attempt_ids", "!=", False),
-                ]
-            ),
+            fields.Domain.AND([*scope, outcome, fields.Domain("attempt_ids", "!=", False)]),  # pyright: ignore[reportUnknownMemberType]
             groupby=["product_id", "lane"],
             aggregates=["id:max"],
         ),

@@ -97,6 +97,9 @@ class CopyResult(Result):
 
 
 # The answer of a request that a cancel ended: what was done to put its lane back as it was.
+PREVIOUS_CHECK_PROBLEM: Final = "The earlier version reopened with its previous check problem: "
+
+
 class PutBack(Result):
     not_answered: list[str] = Field(default_factory=list, exclude_if=lambda lines: not lines)
     put_back: list[str] = []
@@ -104,6 +107,7 @@ class PutBack(Result):
     data_sets_kept: list[str] = []
     # What was found on the lane when the cancel ended, whoever left it.
     findings: list[str] = []
+    earlier_problem: str | None = Field(default=None, exclude_if=lambda problem: problem is None)
 
 
 @dataclass(frozen=True)

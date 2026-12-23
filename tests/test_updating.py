@@ -40,7 +40,7 @@ from launchplane.product import BackgroundService, Database, Product
 from launchplane.proxy import CheckFailed, kind_check_failure
 from launchplane.record import Event, Kept, Stands
 from launchplane.steps import CloneDataSet, Outcome, Stop, Update
-from launchplane.telling import BOT_RESTART_REFUSED, EARLIER_CHECK, NOBODY, Witness
+from launchplane.telling import BOT_RESTART_REFUSED, EARLIER_CHECK, EARLIER_PROBLEM, NOBODY, Witness
 from launchplane.test_settings import TestingPolicy as Policy
 from launchplane.worker import Worker, failed_bot_restarts
 from tests.odoo_product import BUILD_A, BUILD_B, TK
@@ -1735,11 +1735,73 @@ def test_a_candidate_that_fails_its_check_after_the_update_is_never_switched_to_
     assert len([each for each in proxy.host.actions if each.startswith("update ")]) == 1
 
 
+def retry_after_recovery_interruption(
+    lanes: Lanes,
+    proxy: PretendProxy,
+    old: str,
+    witness: Witness,
+    move: Callable[[Witness], steps.MoveResult],
+    fault_state: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tell: Mock,
+) -> Witness:
+    previous = proxy.host.instances[old]
+    overlay = proxy.host.overlay_step
+    take = lanes.take
+
+    def cut_short(step: steps.OverlayStep) -> None:
+        overlay(step)
+        if step.operation == "discard":
+            raise LaunchplaneKilled
+
+    def cut_after_reopen(action: steps.Action, by: Witness, *, behind_back_soon: bool = False) -> steps.Event:
+        event = take(action, by, behind_back_soon=behind_back_soon)
+        if isinstance(action, steps.EditRoute) and action.to == old:
+            raise LaunchplaneKilled
+        return event
+
+    if fault_state == "previous after retry":
+        monkeypatch.setattr(proxy.host, "overlay_step", cut_short)
+    else:
+        monkeypatch.setattr(lanes, "take", cut_after_reopen)
+    with pytest.raises(LaunchplaneKilled):
+        move(witness)
+    observations = [
+        (did, error)
+        for did, error in (event.args for event in tell.call_args_list)
+        if did.startswith((EARLIER_CHECK, EARLIER_PROBLEM))
+    ]
+    now = datetime.now(UTC)
+    record = Mock()
+    record.read.return_value = Kept(
+        id=1,
+        product=previous.product,
+        lane=str(previous.lane),
+        work=Work.MOVE,
+        build=BUILD_B.build,
+        generation=GENERATION,
+        asked_by="fixture",
+        asked_at=now,
+        stands=Stands.WORKING,
+        ended_at=None,
+        answer=None,
+        error=None,
+        attempts=[],
+        events=[Event(id=number, attempt=1, at=now, did=did, error=error) for number, (did, error) in enumerate(observations, 1)],
+    )
+    witness = Worker(record, lanes, Mock()).with_history(first(2, tell=tell), 1)
+    monkeypatch.setattr(proxy.host, "overlay_step", overlay)
+    monkeypatch.setattr(lanes, "take", take)
+    return witness
+
+
 @pytest.mark.parametrize(
     ("kind", "fault_state"),
     [
         ("testing", "previous"),
         ("testing", "previous after retry"),
+        ("testing", "previous after reopen"),
+        ("testing", "cancelled"),
         ("production", "previous"),
         ("rollback", "previous"),
         ("hotfix", "previous"),
@@ -1761,9 +1823,11 @@ def test_a_refused_candidate_returns_the_serving_version_with_its_previous_kind_
     odoo = TK.odoo
     assert odoo is not None
     fault = "The stored schema lacks a column used only outside the visitor pages."
+    previous_command = odoo.check_data(odoo.modules, schema=True, stable=True)
+    cancelled = False
 
     def answer_kind(container: str, command: list[str]) -> CommandResult:
-        found = container == old and tuple(command) == odoo.check and fault_state != "new fault"
+        found = container == old and tuple(command) == previous_command and fault_state != "new fault"
         return CommandResult(1, fault) if found else CommandResult(0, "")
 
     check = proxy.check_instance
@@ -1771,9 +1835,12 @@ def test_a_refused_candidate_returns_the_serving_version_with_its_previous_kind_
     def fail_private_check(
         container: str, health_path: str, command: Sequence[str] = (), port: int = 80, *, updated_copy: bool = False
     ) -> None:
+        nonlocal cancelled
         check(container, health_path, command, port, updated_copy=updated_copy)
         after_merge = proxy.host.instances[container].data_set == previous.data_set
         if command and (container == old or fault_state != "merged data" or after_merge):
+            if fault_state == "cancelled" and container != old:
+                cancelled = True
             raise CheckFailed(kind_check_failure(container, fault))
 
     checked = Mock(side_effect=answer_kind)
@@ -1794,7 +1861,7 @@ def test_a_refused_candidate_returns_the_serving_version_with_its_previous_kind_
             replacing_unhealthy=kind == "hotfix",
         )
 
-    witness = first(tell=tell)
+    witness = first(tell=tell, cancel_asked=lambda: cancelled)
     if fault_state in ("new fault", "merged data"):
         with pytest.raises(NeedsOperator if fault_state == "merged data" else Waiting):
             move(witness)
@@ -1802,38 +1869,16 @@ def test_a_refused_candidate_returns_the_serving_version_with_its_previous_kind_
         assert proxy.gate.verdict(address, GENERATION).verdict is Verdict.NONE
         return
 
-    if fault_state == "previous after retry":
-        overlay = proxy.host.overlay_step
-
-        def cut_short(step: steps.OverlayStep) -> None:
-            overlay(step)
-            if step.operation == "discard":
-                raise LaunchplaneKilled
-
-        monkeypatch.setattr(proxy.host, "overlay_step", cut_short)
-        with pytest.raises(LaunchplaneKilled):
+    if fault_state == "cancelled":
+        with pytest.raises(Cancelled) as stopped:
             move(witness)
-        [(did, error)] = [event.args for event in tell.call_args_list if str(event.args[0]).startswith(EARLIER_CHECK)]
-        now = datetime.now(UTC)
-        record = Mock()
-        record.read.return_value = Kept(
-            id=1,
-            product=current.product,
-            lane=lane,
-            work=Work.MOVE,
-            build=target.build,
-            generation=GENERATION,
-            asked_by="fixture",
-            asked_at=now,
-            stands=Stands.WORKING,
-            ended_at=None,
-            answer=None,
-            error=None,
-            attempts=[],
-            events=[Event(id=1, attempt=1, at=now, did=did, error=error)],
-        )
-        witness = Worker(record, lanes, Mock()).with_history(first(2, tell=tell), 1)
-        monkeypatch.setattr(proxy.host, "overlay_step", overlay)
+        assert proxy.loaded_to(address) == old
+        assert fault in (stopped.value.put_back.earlier_problem or "")
+        assert any(fault in finding for finding in stopped.value.put_back.findings)
+        return
+
+    if fault_state in ("previous after retry", "previous after reopen"):
+        witness = retry_after_recovery_interruption(lanes, proxy, old, witness, move, fault_state, monkeypatch, tell)
 
     answer = move(witness)
     assert answer.outcome in (Outcome.NOT_UPDATED, Outcome.CHECK_FAILED)

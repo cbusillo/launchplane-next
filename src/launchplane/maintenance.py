@@ -25,6 +25,7 @@ from launchplane.steps import (
     AwaitBackgroundService,
     BackgroundServiceRefused,
     Cancel,
+    Check,
     CheckRefused,
     Done,
     EditRoute,
@@ -180,8 +181,16 @@ def rest_step(judged: Judgement, instance: RunningInstance, done: tuple[Event, .
     )
 
 
-def earlier_check_key(instance: RunningInstance) -> str:
-    return f"{instance.container} {instance.generation} {instance.data_set} {instance.build} {instance.settings_revision}"
+def earlier_check(product: Product, instance: RunningInstance, *, reopening: bool = False) -> Check:
+    check = product.check(instance.container, events=instance.events)
+    if product.odoo is None:
+        return check
+    phase = "reopening" if reopening else "before maintenance"
+    return replace(
+        check,
+        command=product.odoo.check_data(product.odoo.modules, schema=True, stable=True),
+        earlier=(instance.recovery_key, phase),
+    )
 
 
 def bring_back(
@@ -201,8 +210,8 @@ def bring_back(
     if instance.state == InstanceState.STOPPED and start not in done:
         return start
     check = product.check(instance.container, events=instance.events)
-    if unchanged_data and instance.data_set == unchanged_data and check.command and not instance.other_image:
-        check = replace(check, earlier=(earlier_check_key(instance), "reopening"))
+    if unchanged_data and instance.data_set == unchanged_data and not instance.other_image:
+        check = earlier_check(product, instance, reopening=True)
     if not is_checked(instance, check, done):
         return check
     problems = problems_switching_to(judged, instance)

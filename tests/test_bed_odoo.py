@@ -255,11 +255,37 @@ def test_a_refused_update_reopens_the_serving_build_with_its_previous_schema_fau
             assert status == 202, requested
             bed.wait_until_stopped_at("before.proxy.check_instance", seconds=180)
             [candidate] = [
-                each["container"]
+                each
                 for each in ask("/running")[1]["instances"]
                 if each["product"] == PRODUCT and each["generation"] == requested["generation"]
             ]
-            on_scratch(shlex.join(["docker", "exec", candidate, "rm", f"{FILES_PATH}/filestore/app/{stored}"]))
+            assert candidate["data_set"] != old_data
+            candidate_db = f"{PRODUCT}-{LANE}-database-{candidate['data_set']}"
+            repair = (
+                "DO $$ BEGIN IF NOT EXISTS (SELECT FROM information_schema.columns "
+                "WHERE table_name = 'crm_lead' AND column_name = 'probability') THEN "
+                "ALTER TABLE crm_lead RENAME COLUMN launchplane_held_probability TO probability; END IF; END; $$;"
+            )
+            on_scratch(
+                shlex.join(
+                    [
+                        "docker",
+                        "exec",
+                        candidate_db,
+                        "psql",
+                        "-X",
+                        "-v",
+                        "ON_ERROR_STOP=1",
+                        "-U",
+                        "postgres",
+                        "-d",
+                        "app",
+                        "-c",
+                        repair,
+                    ]
+                )
+            )
+            on_scratch(shlex.join(["docker", "exec", candidate["container"], "rm", f"{FILES_PATH}/filestore/app/{stored}"]))
             bed.let_go()
             ended = request_ended(requested["id"], seconds=180)
         answer = ended["answer"]

@@ -63,6 +63,7 @@ class Witness:
     moved_backup_task: str | None = None
     observe_pause: Callable[[bool, datetime], None] = lambda _paused, _at: None
     earlier_checks: dict[str, str | None] = field(default_factory=dict[str, str | None])
+    earlier_problems: dict[str, str | None] = field(default_factory=dict[str, str | None])
 
     def __repr__(self) -> str:
         return f"the witness of attempt {self.attempt} of {self.generation or 'no request'}"
@@ -93,6 +94,7 @@ NOBODY: Final = Witness()
 # Ends the line of a change that puts a lane back. What a cancel put back is told from these lines.
 TO_PUT_BACK: Final = ", to put the lane back"
 EARLIER_CHECK: Final = "read the earlier version before maintenance "
+EARLIER_PROBLEM: Final = "check the earlier version for an already reported problem "
 
 
 NAMED: Final[dict[type, Callable[[Any], str]]] = {
