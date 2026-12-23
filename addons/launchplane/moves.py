@@ -21,7 +21,18 @@ from launchplane.judge import Shown, Work, judge
 from launchplane.legacy_import import DIGEST
 from launchplane.product import Product, ProductError
 from launchplane.proxy import ProxyError, TraefikProxy
-from launchplane.record import Asked, CarriesASecret, Gate, Kept, RecordError, Refused, Stands, key_digest, why_not_cancelled
+from launchplane.record import (
+    RELEASE_HELD,
+    Asked,
+    CarriesASecret,
+    Gate,
+    Kept,
+    RecordError,
+    Refused,
+    Stands,
+    key_digest,
+    why_not_cancelled,
+)
 from launchplane.secret_boundary import JsonValue
 from launchplane.sizing import SIZE_SETTING
 from launchplane.telling import Witness
@@ -266,15 +277,23 @@ def release_blocker(pending: MoveRequest, build: str) -> MoveRequest:
     )[:1]
 
 
-def waits_on_held_production(row: MoveRequest) -> bool:
+def can_park_held_release(row: MoveRequest) -> bool:
     return bool(
         row.lane == "production"
-        and row.stands == Stands.WAITING
-        and not row.release_switch_sent
+        and row["release_review_id"]
         and not row["hotfix_hold_revision"]
-        and (row["release_review_id"] or row["rollback_to_id"])
-        and not row["settings_source_id"]
+        and not row.cancel_asked_at
+        and not row.release_switch_sent
+        and not row["release_backup_task"]
+        and (row.stands == Stands.WAITING or row.error == RELEASE_HELD or waits_for_release_window(row))
+        and not row["attempt_ids"]["event_ids"].filtered("saved_action")
     )
+
+
+def keep_held_releases(pending: MoveRequest) -> MoveRequest:
+    held = pending.filtered(can_park_held_release)
+    held.filtered(lambda row: row.stands == Stands.WORKING).write({"stands": Stands.WAITING})
+    return pending - held
 
 
 def admit_accepted(
@@ -282,7 +301,7 @@ def admit_accepted(
 ) -> MoveRequest:
     pending = release_work(review, lock=True)
     if hold_revision:
-        if pending.filtered(lambda row: not waits_on_held_production(row)):
+        if keep_held_releases(pending):
             raise Refused("Another operation is already waiting or working on testing or production.")
         return store.keep_accepted(review, proof, actor, hold_revision=hold_revision)
 

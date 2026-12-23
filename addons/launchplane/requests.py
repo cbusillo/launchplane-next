@@ -266,9 +266,11 @@ class MoveRequest(models.Model):
     _generation = models.Constraint("unique(generation)", "A release generation identifies one request.")
     _place = models.UniqueIndex(
         "(product, lane, stands) WHERE stands = 'working' OR "
-        "(stands = 'waiting' AND work <> 'refreshing' AND hotfix_hold_revision IS NULL)"
+        "(stands = 'waiting' AND work <> 'refreshing' AND hotfix_hold_revision IS NULL AND rollback_of_id IS NULL)"
     )
-    _held_hotfix_place = models.UniqueIndex("(product, lane) WHERE stands = 'waiting' AND hotfix_hold_revision IS NOT NULL")
+    _recovery_place = models.UniqueIndex(
+        "(product, lane) WHERE stands = 'waiting' AND (hotfix_hold_revision IS NOT NULL OR rollback_of_id IS NOT NULL)"
+    )
     _refresh_place = models.UniqueIndex("(product, lane) WHERE stands = 'waiting' AND work = 'refreshing'")
 
     @api.private

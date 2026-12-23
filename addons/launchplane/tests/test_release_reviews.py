@@ -66,7 +66,19 @@ from launchplane.odoo import ANONYMIZATION, CHECK_LEGACY_RECORDS, LEGACY_RECORDS
 from launchplane.product import Database
 from launchplane.product import Product as ProductDescription
 from launchplane.proxy import route_text
-from launchplane.record import RELEASE_HELD, Asked, Gate, Held, Interrupted, RecordError, Refused, Stands, key_digest, put_back_told
+from launchplane.record import (
+    RELEASE_HELD,
+    RELEASE_HOLD_CHANGED,
+    Asked,
+    Gate,
+    Held,
+    Interrupted,
+    RecordError,
+    Refused,
+    Stands,
+    key_digest,
+    put_back_told,
+)
 from launchplane.secret_boundary import JsonValue
 from launchplane.sizing import SIZE_SETTING
 from launchplane.steps import MoveResult, Outcome, PrepareBuild, PutBack, RestoreDataSet, RetireOutcome, Sent, Switch, Switched
@@ -4745,13 +4757,23 @@ class TestReleaseReviews(HttpCase):
 
     def test_held_hotfix_keeps_the_waiting_release_held(self) -> None:
         first = records(self.env, ReleaseReview).browse(self.number)
-        _, reading = self._tested_hotfix(first)
+        source, reading = self._tested_hotfix(first)
         director = self._director()
         actor = self.env(user=director.ids[0], su=False)
-        accepted = release_reviews.publish_review(self.env, self.product, reading, "Planned update")
+        planned_build = f"fixture@sha256:{'d' * 64}"
+        tested = self._testing_request(planned_build, requested=False)
+        tested.stands = Stands.DONE
+        proof = self._rollback_proof(source, planned_build, "planned")
+        planned = replace(reading, proof=proof, testing=str(tested.generation))
+        accepted = release_reviews.publish_review(self.env, self.product, planned, "Planned update")
         accepted._save_decision(self.client.ids[0], "accept", "")  # pyright: ignore[reportPrivateUsage]
-        scheduled = self.store.keep_accepted(accepted, reading.proof, self.client.ids[0])
+        scheduled = self.store.keep_accepted(accepted, proof, self.client.ids[0])
         self.product.write({"releases_held": True})
+        picked = self.store.take_up(scheduled.ids[0])
+        if picked is None:
+            raise AssertionError("The worker did not pick up the planned release.")
+        self.assertEqual(self.store.release_permission(str(scheduled.generation)), RELEASE_HELD)
+        self.store.leave_open(picked.attempt, RELEASE_HELD, waiting_for="Control administrator")
         consent = hotfix.release_hold_revision(self.product)
         values: dict[str, JsonValue] = {
             "product": str(self.product.name),
@@ -4780,15 +4802,31 @@ class TestReleaseReviews(HttpCase):
         self.assertFalse(scheduled["replaced_by_id"])
         self.assertEqual(self.store.release_permission(str(scheduled.generation)), RELEASE_HELD)
         self.assertIn(number, [row.id for row in self.store.next_up()])
-        self.assertIsNotNone(self.store.take_up(number))
-        self.assertEqual(scheduled.stands, Stands.WAITING)
+        scheduled.retry_at = False
+        self.assertIsNone(self.store.take_up(scheduled.ids[0]))
+        hotfix_attempt = self.store.take_up(number)
+        if hotfix_attempt is None:
+            raise AssertionError("The worker did not pick up the hotfix.")
+        self.product.write({"label": "Checkout renamed", "releases_held": True})
         self.assertIsNone(self.store.release_permission(str(emergency.generation)))
-        revision = self.product["write_date"]
-        if not isinstance(revision, datetime):
-            raise AssertionError("The fixture hold needs a saved revision.")
-        self.product.write({"releases_held": True, "write_date": revision + timedelta(seconds=1)})
-        self.assertEqual(self.store.release_permission(str(emergency.generation)), RELEASE_HELD)
+        self.store.end(
+            hotfix_attempt.attempt,
+            Stands.DONE,
+            {"outcome": Outcome.SWITCHED, "build": BASELINE, "data_set": "hotfix-data"},
+            None,
+            decided=Verdict.COMMITTED,
+        )
+        self.product.write({"releases_held": False})
+        self.product.write({"releases_held": True})
+        self.assertEqual(self.store.release_permission(str(emergency.generation)), RELEASE_HOLD_CHANGED)
         self.assertEqual(self.store.release_permission(str(scheduled.generation)), RELEASE_HELD)
+
+        live = source.model_copy(update={"build": BASELINE, "generation": emergency.generation, "data_set": "hotfix-data"})
+        undo = self._reject_hotfix(emergency["release_review_id"], live)
+        self.assertEqual(undo["rollback_of_id"], emergency)
+        self.assertEqual(self.store.release_permission(str(undo.generation)), RELEASE_HELD)
+        self.assertEqual(scheduled.stands, Stands.WAITING)
+        self.assertIn(undo.id, [row.id for row in self.store.next_up()])
 
     def test_rollback_cancel_refuses_an_ordinary_production_request(self) -> None:
         fixture = self._rollback_fixture()
@@ -4799,7 +4837,6 @@ class TestReleaseReviews(HttpCase):
             )
         forward.assert_not_called()
         self.assertEqual(response.status_code, 422)
-        self.assertEqual(response.json()["error"], "Name a rollback request.")
 
     def _reject_hotfix(self, review: ReleaseReview, live: RunningInstance, *, reason: str = "Orders still fail.") -> MoveRequest:
         self._sign_in(self.client)

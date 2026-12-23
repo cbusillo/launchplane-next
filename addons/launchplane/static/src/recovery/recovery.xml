@@ -9,7 +9,8 @@
             <t t-set-slot="footer">
                 <button type="button" class="btn btn-primary lp_recovery_primary" t-on-click="this.submit"
                         t-att-disabled="this.busy() || !this.reason().trim()">Start hotfix</button>
-                <button type="button" class="btn btn-secondary" t-on-click="this.props.close">Keep the current version</button>
+                <button type="button" class="btn btn-secondary" t-att-disabled="this.busy()"
+                        t-on-click="this.props.close">Keep the current version</button>
             </t>
         </Dialog>
     </t>

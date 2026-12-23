@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from datetime import datetime
 from typing import Any, Literal, Self
+from uuid import uuid4
 
 from odoo import api, fields, models
 from odoo.exceptions import AccessError, UserError, ValidationError
@@ -21,8 +21,7 @@ PRODUCTION_USES = [(PRELAUNCH, "Prelaunch"), (FIRST_LIVE_RELEASE, "First live re
 def release_hold_revision(product: Product) -> str:
     if not product["releases_held"]:
         return ""
-    revision = product["write_date"]
-    return revision.isoformat() if isinstance(revision, datetime) else ""
+    return str(product.sudo()["release_hold_marker"] or product.id)
 
 
 class Product(models.Model):
@@ -38,6 +37,7 @@ class Product(models.Model):
     public_address = fields.Char(string="Public production address", groups="base.group_system", copy=False)
     production_use = fields.Selection(PRODUCTION_USES, default=LIVE, required=True, copy=False, groups="base.group_system")  # pyright: ignore[reportArgumentType]
     releases_held = fields.Boolean(string="Hold releases", groups="base.group_system", copy=False)
+    release_hold_marker = fields.Char(readonly=True, copy=False, groups=".")
     backup_binding = fields.Char(string="Host backup binding", groups="base.group_system", copy=False)
     host_id = fields.Many2one("launchplane.host", ondelete="restrict", groups="base.group_system")
     seat_user_ids = fields.Many2many(
@@ -132,7 +132,14 @@ class Product(models.Model):
             self["team_id"]._lock_release()  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType]
         if "production_use" in vals:
             self._check_production_use_change(vals["production_use"])
-        return super().write(vals)
+        newly_held = self.browse()
+        if vals.get("releases_held"):
+            self.invalidate_recordset(["releases_held"])
+            newly_held = self.filtered(lambda product: not product.releases_held)
+        result = super().write(vals)
+        if newly_held:
+            super(Product, newly_held.sudo()).write({"release_hold_marker": uuid4().hex})
+        return result
 
     def _check_production_use_change(self, target: object) -> None:
         from .people import is_director

@@ -43,6 +43,7 @@ from launchplane.record import (
     GIVEN_UP,
     MINUTES_AN_ENDED_REQUEST_IS_SHOWN,
     RELEASE_HELD,
+    RELEASE_HOLD_CHANGED,
     Asked,
     Gate,
     Held,
@@ -284,13 +285,20 @@ def replace_waiting(active: MoveRequest, work: Work, *, agent: bool, actor: int 
     return waiting
 
 
+def another_production_request_goes_first(row: MoveRequest) -> bool:
+    if row.lane != "production" or row.stands != Stands.WAITING:
+        return False
+    active = row.search(active_lane_request_domain(str(row.product), "production"), order="id")
+    return bool(active and next_on_lane(active).ids != row.ids)
+
+
 def next_on_lane(lane: MoveRequest) -> MoveRequest:
     working = next((row for row in lane if row.stands == Stands.WORKING), None)
     if working:
         return working
-    override = lane.filtered("hotfix_hold_revision")[:1]
-    if override:
-        return override
+    recovery = lane.filtered(lambda row: row["hotfix_hold_revision"] or row["rollback_of_id"])[:1]
+    if recovery:
+        return recovery
     move = next((row for row in lane if row.work != Work.REFRESH), lane[0])
     if move.agent_move:
         releasing = protects_release(move)
@@ -947,9 +955,11 @@ class RequestStore:
             return "This acceptance was superseded by a rollback."
         if review._was_rejected():  # pyright: ignore[reportPrivateUsage]
             return RELEASE_REJECTED
-        if product["releases_held"] and not (hold_revision and hold_revision == release_hold_revision(product)):
+        if not product["releases_held"]:
+            return None
+        if not hold_revision:
             return RELEASE_HELD
-        return None
+        return None if hold_revision == release_hold_revision(product) else RELEASE_HOLD_CHANGED
 
     def release_permission(self, generation: str) -> str | None:
         with self.transaction() as env:
@@ -1580,6 +1590,8 @@ class RequestStore:
     def take_up(self, request: int) -> Taken | None:
         with self.transaction() as env:
             row = records(env, MoveRequest).browse(request)
+            if another_production_request_goes_first(row):
+                return None
             waiting_for = None
             if row.agent_move and row.stands == Stands.WAITING:
                 product: ProductRecord = row["product_id"]

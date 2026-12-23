@@ -7,7 +7,7 @@ from launchplane.act import RefreshWaiting, Stopped
 from launchplane.docker_answers import ContainerHostError
 from launchplane.product import ProductError
 from launchplane.proxy import ProxyError
-from launchplane.record import RELEASE_HELD, CarriesASecret, RecordError, Refused, key_digest
+from launchplane.record import RELEASE_HELD, RELEASE_HOLD_CHANGED, RELEASES_ON_HOLD, CarriesASecret, RecordError, Refused, key_digest
 from launchplane.secret_boundary import JsonValue
 
 from .controllers import current, json_response
@@ -58,11 +58,11 @@ def replay(
 
 
 def require_hotfix_hold(product: Product, confirmed_revision: str) -> None:
-    if product["releases_held"]:
-        if not confirmed_revision or confirmed_revision != release_hold_revision(product):
-            raise ReviewNotReady(RELEASE_HELD, "Control administrator")
-    elif confirmed_revision:
-        raise Refused("The release hold changed. Review the hotfix again.")
+    current = release_hold_revision(product)
+    if confirmed_revision and confirmed_revision != current:
+        raise Refused(RELEASE_HOLD_CHANGED)
+    if current and not confirmed_revision:
+        raise ReviewNotReady(RELEASE_HELD, "Control administrator")
 
 
 def start_hotfix(env: api.Environment, name: str, build: str, reason: str, digest: str, hold_revision: str = "") -> Reply:
@@ -146,7 +146,8 @@ def hotfix_from_session(env: api.Environment, values: dict[str, JsonValue]) -> R
     try:
         return start_hotfix(env, name, build, reason, digest, hold_revision)
     except (ReviewNotReady, RefreshWaiting) as error:
-        return Reply(status=409, body={"error": str(error), "next_actor": error.actor})
+        message = RELEASES_ON_HOLD if str(error) == RELEASE_HELD else str(error)
+        return Reply(status=409, body={"error": message, "next_actor": error.actor})
     except (Refused, Stopped) as error:
         return Reply(status=409, body={"error": str(error), "next_actor": "Director"})
     except (CarriesASecret, ProductError) as error:

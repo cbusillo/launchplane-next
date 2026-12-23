@@ -2,18 +2,19 @@ from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
-from zoneinfo import ZoneInfo
 
 from odoo import fields, models
 from odoo.exceptions import AccessError, UserError
 from odoo.http import request
 
+from launchplane.down_alert import eastern_time
 from launchplane.instance import InstanceState
 from launchplane.record import RELEASE_HELD, Refused, Stands
+from launchplane.steps import Outcome
 
 from . import inventory
 from .controllers import current
-from .home import CHECK_FRESHNESS, LaneCheck, address_down, observe, release_title
+from .home import CHECK_FRESHNESS, LaneCheck, address_down, observe, release_title, request_problem
 from .release_reviews import completed
 from .reports import LIVE, Product
 from .requests import MoveRequest, records
@@ -21,13 +22,10 @@ from .rollback import signed_in_director
 from .store import RequestStore
 
 ACTIVE = (Stands.WAITING, Stands.WORKING)
-EASTERN = ZoneInfo("America/New_York")
 
 
-def eastern(value: datetime, *, date: bool = False) -> str:
-    local = value.replace(tzinfo=UTC).astimezone(EASTERN)
-    clock = local.strftime("%I:%M %p").lstrip("0")
-    return f"{local:%b} {local.day}, {clock} ET" if date else f"{clock} ET"
+def eastern(value: datetime, *, show_date: bool = False) -> str:
+    return eastern_time(value.replace(tzinfo=value.tzinfo or UTC), datetime.now(UTC), show_date=show_date)
 
 
 def version(row: MoveRequest) -> str:
@@ -41,7 +39,7 @@ def version(row: MoveRequest) -> str:
 
 def production_version(row: MoveRequest) -> str:
     if isinstance(row.ended_at, datetime):
-        return f"{version(row)}, since {eastern(row.ended_at, date=True)}"
+        return f"{version(row)}, since {eastern(row.ended_at, show_date=True)}"
     return version(row)
 
 
@@ -66,7 +64,7 @@ def available_targets(live: MoveRequest, tested: MoveRequest) -> tuple[MoveReque
     if not live:
         return rollback, hotfix
     with suppress(Refused):
-        if not RequestStore.settings_origin(live)["rollback_to_id"]:
+        if not live["product_id"].releases_held and not RequestStore.settings_origin(live)["rollback_to_id"]:
             rollback = RequestStore.rollback_target(live)
     if tested and tested.build != live.build and live["product_id"].production_use == LIVE:
         with suppress(Refused):
@@ -75,27 +73,39 @@ def available_targets(live: MoveRequest, tested: MoveRequest) -> tuple[MoveReque
     return rollback, hotfix
 
 
+def check_failed(row: MoveRequest) -> bool:
+    answer: dict[str, Any] = row["answer"] or {}
+    return row.stands == Stands.FAILED and answer.get("outcome") == Outcome.CHECK_FAILED
+
+
+def waiting_line(row: MoveRequest, action: str, ongoing: str, target: str) -> str:
+    if isinstance(row.cancel_asked_at, datetime) and not row.cancel_refused:
+        return f"Asked to stop at {eastern(row.cancel_asked_at)}. The {action.lower()} has not stopped yet."
+    if row.error == RELEASE_HELD:
+        return f"{action} to {target} is on hold."
+    if row.error or row.needs_operator or row.overdue:
+        reason = request_problem("Waiting", row).reason.replace("The lane worker", "Launchplane")
+        return f"{action} to {target} is waiting. {reason}"
+    attempt = row["attempt_ids"][-1:]
+    if row.stands == Stands.WORKING and attempt:
+        return f"{ongoing} to {target}. Started {eastern(attempt['create_date'])}."
+    return f"{action} to {target} is waiting to start."
+
+
 def progress(row: MoveRequest, live: MoveRequest, confirmed_at: datetime | None, maintenance: bool) -> str:
     action, ongoing = ("Rollback", "Rolling back") if row["rollback_to_id"] else ("Hotfix", "Starting hotfix")
     target = version(row)
     if row.stands in ACTIVE:
-        if isinstance(row.cancel_asked_at, datetime) and not row.cancel_refused:
-            return f"Asked to stop at {eastern(row.cancel_asked_at)}. The rollback has not stopped yet."
-        if row.wait_reason == RELEASE_HELD:
-            return f"{action} to {target} is on hold. Other releases stay on hold."
-        attempt = row["attempt_ids"][-1:]
-        if row.stands == Stands.WORKING and attempt:
-            return f"{ongoing} to {target}. Started {eastern(attempt['create_date'])}."
-        return f"{action} to {target} is waiting to start."
+        return waiting_line(row, action, ongoing, target)
     if row.stands == Stands.CANCELLED:
         return f"{action} to {target} stopped."
     if row.stands == Stands.FAILED:
-        next_step = (
-            "The back soon page is up. Check the request before trying again."
-            if maintenance
-            else "Check the build in Testing before retrying, or test a fix and start a hotfix."
-        )
-        return f"{action} to {target} failed. {next_step}"
+        reason = request_problem("Release failed", row).reason if row.error else ""
+        if check_failed(row) and not maintenance:
+            next_step = "Check the build in Testing before retrying, or test a fix and start a hotfix."
+        else:
+            next_step = "Open the request before trying again."
+        return f"{action} to {target} failed. {reason + ' ' if reason else ''}{next_step}"
     if row.stands == Stands.DONE and live.ids == row.ids and not confirmed_at:
         return f"{action} to {target} finished. The site has not answered its check."
     return ""
@@ -117,14 +127,11 @@ class Recovery:
         return bool(self.pending["rollback_to_id"] and not self.pending.cancel_asked_at)
 
     @property
-    def refresh(self) -> bool:
-        if self.pending:
-            return True
+    def recently_finished(self) -> bool:
         finish = self.latest.ended_at
         return (
             self.live.ids == self.latest.ids
             and self.latest.stands == Stands.DONE
-            and self.confirmed is None
             and isinstance(finish, datetime)
             and datetime.now(UTC) - finish.replace(tzinfo=UTC) < timedelta(minutes=2)
         )
@@ -144,6 +151,7 @@ class LaneRecovery(models.Model):
     recovery_live_id = fields.Many2one("launchplane.request", compute="_compute_recovery")
     recovery_refresh = fields.Boolean(compute="_compute_recovery")
     recovery_open_testing = fields.Boolean(compute="_compute_recovery")
+    recovery_held = fields.Boolean(compute="_compute_recovery")
 
     def _recovery(self) -> Recovery:
         product = self["product_id"].sudo()
@@ -201,6 +209,7 @@ class LaneRecovery(models.Model):
                     "recovery_can_stop",
                     "recovery_refresh",
                     "recovery_open_testing",
+                    "recovery_held",
                 ),
                 False,
             )
@@ -212,7 +221,7 @@ class LaneRecovery(models.Model):
                 if live:
                     label = "Live now" if confirmed else "On production"
                     route = f"{label}: {production_version(live)}"
-                recovered = confirmed is not None and latest.ids == live.ids and latest.stands == Stands.DONE
+                recovered = bool(confirmed and reading.recently_finished)
                 health = ""
                 if recovered and confirmed:
                     health = f"Back online. Checked at {eastern(confirmed)}."
@@ -231,8 +240,9 @@ class LaneRecovery(models.Model):
                     recovery_can_rollback=bool(reading.rollback),
                     recovery_can_hotfix=bool(reading.hotfix),
                     recovery_can_stop=reading.can_stop,
-                    recovery_refresh=reading.refresh,
-                    recovery_open_testing=bool(latest.stands == Stands.FAILED and not reading.maintenance),
+                    recovery_refresh=bool(reading.pending or (reading.recently_finished and not confirmed)),
+                    recovery_open_testing=bool(check_failed(latest) and not reading.maintenance),
+                    recovery_held=lane["product_id"].releases_held,
                 )
             lane.update(values)
 

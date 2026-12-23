@@ -73,10 +73,12 @@ function recoveryAction(env, { params }) {
         }
         if (!reply.ok) {
             showError(
-                result.error === "Releases are paused. Waiting for the administrator."
-                    ? _t("Releases are on hold for this product. Open the production lane again to see the current hold.")
-                    : result.error || _t("Launchplane refused the request. Refresh the production lane and check what is running.")
+                result.error || _t("Launchplane refused the request. Refresh the production lane and check what is running.")
             );
+            if (reply.status === 409) {
+                void actions.doAction("soft_reload");
+                return true;
+            }
             return false;
         }
         void actions.doAction("soft_reload");

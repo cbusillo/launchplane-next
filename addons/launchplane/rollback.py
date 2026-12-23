@@ -11,7 +11,7 @@ from launchplane.instance import RunningInstance, Verdict
 from launchplane.judge import Work
 from launchplane.product import ProductError
 from launchplane.proxy import ProxyError
-from launchplane.record import RELEASE_HELD, Gate, RecordError, Refused, Stands, key_digest
+from launchplane.record import RELEASE_HELD, RELEASES_ON_HOLD, Gate, RecordError, Refused, Stands, key_digest
 from launchplane.secret_boundary import JsonValue
 
 from .backup_work import ProductionStorage, current_production
@@ -19,7 +19,7 @@ from .boundary import process_secrets
 from .controllers import current, has_browser_session, json_response
 from .description import product_description
 from .hosts import lane_host
-from .moves import SLUG, cancel_request, release_work
+from .moves import SLUG, cancel_request, keep_held_releases, release_work
 from .operations import Reply, forward_operation
 from .people import is_director
 from .release_reviews import (
@@ -189,6 +189,15 @@ def observe_rollback(env: api.Environment, product: Product, target: MoveRequest
         raise ReviewNotReady(f"The earlier build must pass testing before rollback. {error}", "Testing operator") from error
 
 
+def rollback_blocker(review: ReleaseReview, original: MoveRequest, *, rejected_hotfix: bool) -> MoveRequest:
+    pending = release_work(review, lock=True)
+    if rejected_hotfix:
+        pending = pending.filtered(lambda row: row.lane == "production")
+        if original["hotfix_hold_revision"]:
+            pending = keep_held_releases(pending)
+    return pending[:1]
+
+
 def keep_rollback(
     store: RequestStore,
     name: str,
@@ -217,13 +226,10 @@ def keep_rollback(
             return previous.ids[0]
         target = store.rollback_target(original)
         review = store.review_binding(target)
-        pending = release_work(review, lock=True)
-        if rejection is not None:
-            pending = pending.filtered(lambda request: request.lane == "production")
-        if blocker := pending[:1]:
-            raise lane_work_wait(blocker, env)
         if not try_lane_turn(env, name, "production"):
             raise ReviewNotReady("Waiting for the production lane worker to finish.", "Lane worker")
+        if blocker := rollback_blocker(review, original, rejected_hotfix=rejection is not None):
+            raise lane_work_wait(blocker, env)
         check_original(original, generation, build, observed_after, "Director" if rejection is None else "Client")
         if target.id != target_id:
             raise Refused("The earlier accepted release changed. Read the current production release.")
@@ -324,7 +330,8 @@ def rollback_from_session(env: api.Environment, values: dict[str, JsonValue]) ->
     try:
         return admit_rollback(env, name, number, digest, env.uid)
     except (ReviewNotReady, RefreshWaiting) as error:
-        return Reply(status=409, body={"error": str(error), "next_actor": error.actor})
+        message = RELEASES_ON_HOLD if str(error) == RELEASE_HELD else str(error)
+        return Reply(status=409, body={"error": message, "next_actor": error.actor})
     except Refused as error:
         return Reply(status=409, body={"error": str(error), "next_actor": "Director"})
     except ContainerHostError, DockerException, ProxyError, RecordError, ProductError, OSError:
