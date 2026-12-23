@@ -15,7 +15,7 @@ from launchplane.container_host import ContainerHost
 from launchplane.control_barrier import BarrierReceipt, BarrierUnproven
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.data_set import login_of
-from launchplane.docker_answers import CommandResult, ContainerHostError, ContainerHostRefused
+from launchplane.docker_answers import CommandResult, ContainerHostError, ContainerHostRefused, RollbackAddonsMissing
 from launchplane.gate import Answer as GateAnswer
 from launchplane.guest_backup import GuestBackupUnavailable
 from launchplane.host_backup import BackupRefusal
@@ -34,6 +34,7 @@ from launchplane.instance import (
 )
 from launchplane.judge import Condition, Work
 from launchplane.legacy_import import LEGACY_SOURCE
+from launchplane.odoo import Odoo
 from launchplane.plan import FreshNames, Move, lane_data_set
 from launchplane.product import BackgroundService, Database, Product
 from launchplane.proxy import CheckFailed
@@ -42,7 +43,7 @@ from launchplane.steps import CloneDataSet, Outcome, Stop, Update
 from launchplane.telling import BOT_RESTART_REFUSED, NOBODY, Witness
 from launchplane.test_settings import TestingPolicy as Policy
 from launchplane.worker import Worker, failed_bot_restarts
-from tests.odoo_product import BUILD_A, BUILD_B, TK_UPDATING
+from tests.odoo_product import BUILD_A, BUILD_B, TK
 from tests.pretend_host import (
     EARLIER,
     GENERATION,
@@ -59,12 +60,12 @@ from tests.test_copying import DATABASE, SOURCE, brought_back, copy_of_d1, copy_
 
 STOPPED = InstanceState.STOPPED
 LATER = "01900000-0000-7000-8000-00000000000c"
-UPDATE = "timeout 600 /odoo/odoo-bin --update tk_website --stop-after-init --no-http"
+UPDATE = " ".join(Odoo.update_command(("tk_website",)))
 
 
 # One lane of TK on its first build, serving, whose releases update a module.
 def serving(
-    target: LaneBuild = BUILD_A, source: str | None = None, product: Product = TK_UPDATING, *, public_address: str | None = None
+    target: LaneBuild = BUILD_A, source: str | None = None, product: Product = TK, *, public_address: str | None = None
 ) -> tuple[Lanes, PretendProxy, str]:
     proxy = PretendProxy(PretendHost())
     lanes = lanes_on(proxy, product)
@@ -118,7 +119,7 @@ def test_release_pause_is_observed_from_the_loaded_back_soon_route_until_the_pub
     [("testing", "refused"), ("production", "refused"), ("production", "accepted"), ("production", "rollback")],
 )
 def test_canonical_check_applies_to_deploy_and_promote(monkeypatch: pytest.MonkeyPatch, lane: str, check_result: str) -> None:
-    description = TK_UPDATING.model_dump(mode="json")
+    description = TK.model_dump(mode="json")
     description["odoo"]["website_path"] = "/shop"
     product = Product.model_validate(description)
     target = BUILD_A.model_copy(update={"lane": lane})
@@ -201,7 +202,7 @@ def test_an_overlay_update_carries_the_source_data_set_whose_logins_must_survive
 def test_overlay_release_checks_again_on_plain_data_before_opening(monkeypatch: pytest.MonkeyPatch, refuse: str | None) -> None:
     lanes, proxy, old = serving()
     original = proxy.host.instances[old].data_set
-    proxy.host.instances[old] = proxy.host.instances[old].model_copy(update={"settings_revision": TK_UPDATING.settings_revision})
+    proxy.host.instances[old] = proxy.host.instances[old].model_copy(update={"settings_revision": TK.settings_revision})
     mount_release_overlays(monkeypatch, proxy)
     operation = proxy.host.overlay_step
     wait = Mock()
@@ -243,7 +244,7 @@ def test_overlay_release_checks_again_on_plain_data_before_opening(monkeypatch: 
 # A control release on the pretend host, with a barrier that keeps its receipt as the real one does.
 class ControlRelease:
     def __init__(self, monkeypatch: pytest.MonkeyPatch, *, failed: bool = False, proven: bool = True, writer: bool = False) -> None:
-        self.product = TK_UPDATING.model_copy(
+        self.product = TK.model_copy(
             update={"health_path": "/web/health", "background_service": BackgroundService(command=["work"]) if writer else None}
         )
         original = BUILD_A.model_copy(
@@ -446,7 +447,7 @@ def test_a_plain_instance_left_by_an_earlier_attempt_that_fails_its_check_brings
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     lanes, proxy, old = serving()
-    proxy.host.instances[old] = proxy.host.instances[old].model_copy(update={"settings_revision": TK_UPDATING.settings_revision})
+    proxy.host.instances[old] = proxy.host.instances[old].model_copy(update={"settings_revision": TK.settings_revision})
     mount_release_overlays(monkeypatch, proxy)
     start = proxy.host.start_instance
 
@@ -469,7 +470,7 @@ def test_a_plain_instance_left_by_an_earlier_attempt_that_fails_its_check_brings
 
 def test_a_control_release_cannot_fall_back_to_the_ordinary_wal_check() -> None:
     proxy = PretendProxy(PretendHost())
-    lanes = lanes_on(proxy, TK_UPDATING)
+    lanes = lanes_on(proxy, TK)
     target = BUILD_A.model_copy(update={"product": CONTROL_PRODUCT, "lane": "production"})
 
     with pytest.raises(Stopped, match="on its host with the NGINX write barrier"):
@@ -480,8 +481,8 @@ def test_a_control_release_cannot_fall_back_to_the_ordinary_wal_check() -> None:
 
 def test_a_control_release_without_odoo_checks_cannot_return_to_the_earlier_build(monkeypatch: pytest.MonkeyPatch) -> None:
     proxy = PretendProxy(PretendHost())
-    lanes = lanes_on(proxy, TK_UPDATING)
-    product = TK_UPDATING.model_copy(update={"health_path": "/web/health", "odoo": None})
+    lanes = lanes_on(proxy, TK)
+    product = TK.model_copy(update={"health_path": "/web/health", "odoo": None})
     monkeypatch.setattr(lanes, "control_barrier", Mock(return_value=Mock(generation=GENERATION)))
     monkeypatch.setattr(lanes, "read_product", Mock(return_value=product))
     target = BUILD_A.model_copy(
@@ -894,7 +895,7 @@ def test_an_abandoned_rollback_reopens_the_previous_version_without_starting_the
     live = BUILD_A.model_copy(update={"lane": "production"})
     lanes, proxy, previous = serving(live)
     original = proxy.host.instances[previous]
-    candidate = BUILD_B.model_copy(update={"lane": "production", "settings_revision": TK_UPDATING.settings_revision})
+    candidate = BUILD_B.model_copy(update={"lane": "production", "settings_revision": TK.settings_revision})
     mount_release_overlays(monkeypatch, proxy)
     address = web_address_of(live.product, live.lane)
     overlay_step = proxy.host.overlay_step
@@ -915,7 +916,7 @@ def test_an_abandoned_rollback_reopens_the_previous_version_without_starting_the
             witness.attempt,
             witness,
             backup=(11, Mock()),
-            original=TK_UPDATING,
+            original=TK,
             original_instance=original,
             writes=ReleaseWriteCheck(lambda _: None, lambda _: None),
             requested_rollback=True,
@@ -970,7 +971,7 @@ def test_a_second_hotfix_can_reopen_after_both_builds_fail_unless_a_writer_is_un
         return check(address, container, port, path)
 
     monkeypatch.setattr(proxy, "why_web_address_fails", failed_public)
-    candidate = BUILD_B.model_copy(update={"lane": "production", "settings_revision": TK_UPDATING.settings_revision})
+    candidate = BUILD_B.model_copy(update={"lane": "production", "settings_revision": TK.settings_revision})
     with pytest.raises(NeedsOperator, match="The previous version couldn't run on today's data"):
         lanes.move_with_backup(
             candidate,
@@ -978,7 +979,7 @@ def test_a_second_hotfix_can_reopen_after_both_builds_fail_unless_a_writer_is_un
             1,
             first(),
             backup=(11, Mock()),
-            original=TK_UPDATING,
+            original=TK,
             original_instance=original,
             writes=ReleaseWriteCheck(lambda _: None, lambda _: None),
             replacing_unhealthy=True,
@@ -1005,7 +1006,7 @@ def test_a_second_hotfix_can_reopen_after_both_builds_fail_unless_a_writer_is_un
             2,
             Witness(generation=LATER, attempt=2),
             backup=(11, copies),
-            original=TK_UPDATING,
+            original=TK,
             original_instance=original,
             writes=ReleaseWriteCheck(lambda _: None, lambda _: None),
             replacing_unhealthy=True,
@@ -1033,18 +1034,18 @@ def test_a_production_candidate_with_a_failed_websocket_check_reopens_the_origin
     monkeypatch: pytest.MonkeyPatch, original_events: bool
 ) -> None:
     proxy = PretendProxy(PretendHost())
-    lanes = lanes_on(proxy, TK_UPDATING)
+    lanes = lanes_on(proxy, TK)
     production = BUILD_A.model_copy(update={"lane": "production"})
     original = lanes.move(production, EARLIER, 1)
     old = original.container_receiving_visitors
     assert old
     proxy.host.instances[old] = proxy.host.instances[old].model_copy(
-        update={"settings_revision": TK_UPDATING.settings_revision, "events": original_events}
+        update={"settings_revision": TK.settings_revision, "events": original_events}
     )
     if not original_events:
         proxy.events_for.discard(old)
         proxy.route(original.web_address, old)
-    sized = TK_UPDATING.with_lane_size({"sizing": {"cpu_millis": 2000, "memory_mib": 4096}})
+    sized = TK.with_lane_size({"sizing": {"cpu_millis": 2000, "memory_mib": 4096}})
 
     def chosen(_name: str) -> Product:
         return sized
@@ -1063,7 +1064,7 @@ def test_a_production_candidate_with_a_failed_websocket_check_reopens_the_origin
         raise CheckFailed("The candidate did not answer /websocket/health.")
 
     monkeypatch.setattr(proxy, "check_websocket", fail_candidate_websocket)
-    result = lanes.move_with_backup(candidate, GENERATION, 1, first(), backup=(11, lambda _: None), original=TK_UPDATING)
+    result = lanes.move_with_backup(candidate, GENERATION, 1, first(), backup=(11, lambda _: None), original=TK)
     assert result.outcome == Outcome.CHECK_FAILED and "/websocket/health" in (result.error or "")
     assert proxy.loaded_to(original.web_address) == old
     restored = proxy.loaded[original.web_address]
@@ -1120,8 +1121,8 @@ def test_an_update_cannot_open_data_restored_from_production_when_the_scrub_chec
 ) -> None:
     lanes, proxy, old = restored_lane(monkeypatch, lane)
     run_once = proxy.host.run_once
-    assert TK_UPDATING.odoo is not None
-    expected_check = TK_UPDATING.odoo.check_testing_data({})
+    assert TK.odoo is not None
+    expected_check = TK.odoo.check_testing_data({})
 
     def check(update: Update, by: Witness) -> CommandResult:
         if update.command == expected_check:
@@ -1136,7 +1137,7 @@ def test_an_update_cannot_open_data_restored_from_production_when_the_scrub_chec
 
 
 def selected_testing_service() -> Product:
-    assert TK_UPDATING.odoo is not None
+    assert TK.odoo is not None
     testing = Policy.model_validate(
         {
             "services": {
@@ -1151,7 +1152,7 @@ def selected_testing_service() -> Product:
             }
         }
     )
-    described = TK_UPDATING.model_copy(update={"odoo": TK_UPDATING.odoo.model_copy(update={"testing": testing})})
+    described = TK.model_copy(update={"odoo": TK.odoo.model_copy(update={"testing": testing})})
     return described.with_testing_settings({"store": True})
 
 
@@ -1165,11 +1166,12 @@ def test_the_preview_source_runs_its_checks_without_testing_credentials_or_route
     move.generation = GENERATION
     move.fresh = FreshNames("replacement", "copy")
     use = DataSetUse("copy", "quiet-copy", "copied-db", "copied-files")
+    move.done = (steps.ReadOdooUpdate(move.target, use.database_container, ("tk_website",)),)
     snapshot = Mock(facts=Mock(lane=LEGACY_SOURCE if legacy else "production", build=BUILD_A.build))
     clean = refreshing.steps_on_copy(move, snapshot, use, selected.odoo)
     configured = selected.odoo.prepare_testing(move.target, "replacement", use, GENERATION, selected.testing_settings, restored=True)
-    assert all(not update.setting_secrets and not update.testing_endpoints for update in clean)
-    assert all((refreshing.PRIVATE_IMPORT in update.command) == legacy for update in clean)
+    assert all(isinstance(update, Update) and not update.setting_secrets and not update.testing_endpoints for update in clean)
+    assert all(isinstance(update, Update) and (refreshing.PRIVATE_IMPORT in update.command) == legacy for update in clean)
     assert any(update.setting_secrets for update in configured)
     assert any(update.testing_endpoints for update in configured)
 
@@ -1343,7 +1345,7 @@ def test_a_settings_deploy_refuses_unchecked_testing_data(monkeypatch: pytest.Mo
     selected = selected_testing_service()
     monkeypatch.setattr(lanes, "read_product", Mock(return_value=selected))
     with pytest.raises(Stopped, match="checked copy"):
-        lanes.move_with_backup(BUILD_A, GENERATION, 1, first(), original=TK_UPDATING, testing_settings_change=True)
+        lanes.move_with_backup(BUILD_A, GENERATION, 1, first(), original=TK, testing_settings_change=True)
     assert proxy.loaded_to(WEB_ADDRESS) == old
 
 
@@ -1498,6 +1500,42 @@ def test_a_release_to_another_build_updates_once_on_a_copy_made_in_its_own_freez
     assert [each.condition for each in lanes.read_status().lanes] == [Condition.GOOD]
 
 
+def test_the_next_build_catches_up_an_installed_shared_addon_even_if_the_serving_build_skipped_it() -> None:
+    lanes, proxy, _old = serving()
+    proxy.host.odoo_update_modules = ("fixture_website", "fixture_dependency", "fixture_shared")
+
+    result = lanes.move(BUILD_B, GENERATION, 1, first())
+
+    [command] = updates(proxy)
+    assert result.outcome is Outcome.SWITCHED
+    assert command.endswith("with " + " ".join(Odoo.update_command(proxy.host.odoo_update_modules)))
+
+
+def test_a_new_testing_build_with_no_installed_local_addons_reuses_its_data() -> None:
+    lanes, proxy, old = serving()
+    previous = proxy.host.instances[old].data_set
+    proxy.host.odoo_update_modules = ()
+
+    result = lanes.move(BUILD_B, GENERATION, 1, first())
+
+    assert result.outcome is Outcome.SWITCHED and result.data_set == previous
+    assert not updates(proxy) and not any(action.startswith("clone ") for action in proxy.host.actions)
+
+
+def test_a_build_missing_an_installed_addon_leaves_the_serving_lane_open(monkeypatch: pytest.MonkeyPatch) -> None:
+    lanes, proxy, old = serving()
+
+    def missing(_action: steps.ReadOdooUpdate) -> steps.ReadOdooUpdate:
+        raise ContainerHostRefused("The requested build is missing installed addons: fixture_shared.")
+
+    monkeypatch.setattr(proxy.host, "read_odoo_update", missing)
+    with pytest.raises(ContainerHostRefused, match="fixture_shared"):
+        lanes.move(BUILD_B, GENERATION, 1, first())
+
+    assert proxy.loaded_to(WEB_ADDRESS) == old
+    assert not any(action.startswith("clone ") for action in proxy.host.actions)
+
+
 def test_while_the_update_is_pending_the_candidate_s_web_has_never_started_and_one_start_follows_its_success(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1550,7 +1588,7 @@ def test_the_instance_of_a_first_move_docker_started_again_once_is_checked_and_s
         proxy.host.restarted[container] = 1
 
     proxy.while_checking = crash_and_start_again
-    result = lanes_on(proxy, TK_UPDATING).move(BUILD_A, GENERATION, 1, first())
+    result = lanes_on(proxy, TK).move(BUILD_A, GENERATION, 1, first())
     assert (result.outcome, result.container_receiving_visitors) == (Outcome.SWITCHED, proxy.loaded_to(WEB_ADDRESS))
 
 
@@ -1620,13 +1658,82 @@ def test_a_candidate_that_fails_its_check_after_the_update_is_never_switched_to_
     assert len([each for each in proxy.host.actions if each.startswith("update ")]) == 1
 
 
+@pytest.mark.parametrize("live_readable", [True, False])
+def test_rollback_stops_before_a_pause_only_when_the_live_addon_check_finds_a_missing_addon(
+    monkeypatch: pytest.MonkeyPatch, live_readable: bool
+) -> None:
+    current = BUILD_B.model_copy(update={"lane": "production"})
+    lanes, proxy, old = serving(current)
+    original = proxy.host.instances[old]
+    address = web_address_of(current.product, current.lane)
+    target = BUILD_A.model_copy(update={"lane": "production", "settings_revision": TK.settings_revision})
+    phases: list[str | None] = []
+
+    def read_addons(action: steps.ReadOdooUpdate) -> steps.ReadOdooUpdate:
+        phases.append(action.rollback)
+        if action.rollback == "live":
+            assert proxy.loaded_to(address) == old
+            if live_readable:
+                raise RollbackAddonsMissing("Installed addon later_addon is missing.")
+            return action
+        assert proxy.loaded_to(address) == BACK_SOON
+        return replace(action, modules=("retained_addon",))
+
+    monkeypatch.setattr(proxy.host, "read_odoo_update", read_addons)
+    mount_release_overlays(monkeypatch, proxy)
+    backup = Mock()
+    tell = Mock()
+
+    def roll_back() -> steps.MoveResult:
+        return lanes.move_with_backup(
+            target,
+            GENERATION,
+            1,
+            first(tell=tell),
+            backup=(11, backup),
+            original=TK,
+            original_instance=original,
+            requested_rollback=True,
+            writes=ReleaseWriteCheck(lambda _: None, lambda _: None),
+        )
+
+    if live_readable:
+
+        def accepted_move(_target: LaneBuild, _generation: str, _attempt: int, _witness: Witness) -> steps.MoveResult:
+            return roll_back()
+
+        monkeypatch.setattr(lanes, "move", accepted_move)
+        cleanup = Mock()
+        monkeypatch.setattr(lanes, "clean_up", cleanup)
+        fence = Mock(wraps=lanes.fence)
+        monkeypatch.setattr(lanes, "fence", fence)
+        record = Mock()
+        record.read.return_value = None
+        request = Mock(product=current.product, lane="production", build=target.build, work=Work.MOVE, generation=GENERATION)
+        assert Worker(record, lanes, Mock()).ended_or_left_open(request, 1, first(), False)
+        assert "later_addon" in record.end.call_args.args[3]
+        cleanup.assert_not_called()
+        fence.assert_called_once_with(current.product, "production", GENERATION, 1)
+        assert phases == ["live"]
+        assert proxy.loaded_to(address) == old
+        assert proxy.host.actions == []
+        assert proxy.gate.verdict(address, GENERATION).verdict is Verdict.NONE
+    else:
+        result = roll_back()
+        assert result.outcome == Outcome.SWITCHED
+        assert phases == ["live", "copy"]
+        backup.assert_called()
+        assert proxy.loaded_to(address) == result.container_receiving_visitors != old
+        assert any("addon list could not be read" in str(event.args[0]) for event in tell.call_args_list)
+
+
 @pytest.mark.parametrize("kind", ["database", "website", "bot", "hotfix"])
 @pytest.mark.parametrize("previous_healthy", [True, False], ids=["previous-passes", "previous-fails"])
 def test_failed_rollback_keeps_only_a_healthy_previous_build_serving(
     monkeypatch: pytest.MonkeyPatch, kind: str, previous_healthy: bool
 ) -> None:
     database = kind in {"database", "hotfix"}
-    product = TK_UPDATING if database else Product(single_instance=kind == "bot", health_path="/heartbeat")
+    product = TK if database else Product(single_instance=kind == "bot", health_path="/heartbeat")
     current = BUILD_A.model_copy(update={"lane": "production", "build": "website:current", "published": database})
     lanes, proxy, old = serving(current, product=product)
     previous = proxy.host.instances[old]
@@ -1867,7 +1974,7 @@ def test_recovery_replaces_the_unhealthy_web_process_only_when_the_source_is_kno
         return PageFailure(PageState.UNREAD if outage in {"stopped", "restarting"} else PageState.DOWN, "Production is unavailable.")
 
     monkeypatch.setattr(proxy, "why_web_address_fails", check_route)
-    target = BUILD_B.model_copy(update={"lane": "production", "settings_revision": TK_UPDATING.settings_revision})
+    target = BUILD_B.model_copy(update={"lane": "production", "settings_revision": TK.settings_revision})
     backup = Mock()
 
     def recover() -> steps.MoveResult:
@@ -1877,7 +1984,7 @@ def test_recovery_replaces_the_unhealthy_web_process_only_when_the_source_is_kno
             1,
             first(),
             backup=(11, backup),
-            original=TK_UPDATING,
+            original=TK,
             original_instance=original,
             writes=ReleaseWriteCheck(lambda _: None, lambda _: None),
             requested_rollback=recovery == "rollback",
@@ -2051,7 +2158,7 @@ def test_a_lane_with_no_instance_does_not_pick_between_its_data_set_and_a_copy_a
 
 def test_the_first_move_of_a_lane_whose_product_updates_copies_nothing() -> None:
     proxy = PretendProxy(PretendHost())
-    result = lanes_on(proxy, TK_UPDATING).move(BUILD_A, GENERATION, 1, first())
+    result = lanes_on(proxy, TK).move(BUILD_A, GENERATION, 1, first())
     assert result.outcome is Outcome.SWITCHED
     assert not [each for each in proxy.host.actions if each.startswith(("copy ", "update ", "show back soon"))]
     assert DATABASE in [each.container for found in proxy.host.data_sets.values() for each in found.databases]

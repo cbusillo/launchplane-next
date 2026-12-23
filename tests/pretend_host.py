@@ -52,7 +52,7 @@ from launchplane.judge import Judgement, Work, judge
 from launchplane.product import BackgroundService, Database, Product, ProductError
 from launchplane.proxy import CheckFailed, ProxyError
 from launchplane.sizing import Limit
-from launchplane.steps import CloneDataSet, FreshNames, Initialize, OverlayStep, Update, Verb
+from launchplane.steps import CloneDataSet, FreshNames, Initialize, OverlayStep, ReadOdooUpdate, Update, Verb
 from launchplane.telling import NOBODY, Said, Witness
 from launchplane.test_settings import TestEndpoint
 
@@ -101,6 +101,7 @@ class PretendHost:
         # The builds whose update ends with an error, and those whose update runs and whose reply never comes.
         self.updates_that_fail: set[str | None] = set()
         self.updates_unanswered: set[str | None] = set()
+        self.odoo_update_modules: tuple[str, ...] = ("tk_website",)
         # How often Docker has started each container again by itself.
         self.restarted: dict[str, int] = {}
         # Each login a database server was sent the making or the removing of.
@@ -207,6 +208,9 @@ class PretendHost:
 
     def prepare_build(self, target: LaneBuild) -> None:
         pass
+
+    def read_odoo_update(self, action: ReadOdooUpdate) -> ReadOdooUpdate:
+        return replace(action, modules=self.odoo_update_modules)
 
     def start_instance(
         self, target: LaneBuild, container: str, use: DataSetUse | None, generation: str | None = None, by: Witness = NOBODY

@@ -1,7 +1,7 @@
 from dataclasses import replace
 from typing import Final
 
-from launchplane import plan, steps
+from launchplane import plan, steps, updating
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.instance import DataSet, DataSetUse, InstanceState, Verdict
 from launchplane.legacy_import import LEGACY_SOURCE
@@ -113,33 +113,32 @@ if status:
 """
 
 
-def steps_on_copy(move: plan.Move, snapshot: Snapshot, use: DataSetUse, odoo: Odoo) -> tuple[Update, ...]:
+def steps_on_copy(move: plan.Move, snapshot: Snapshot, use: DataSetUse, odoo: Odoo) -> tuple[Update | steps.ReadOdooUpdate, ...]:
     legacy = snapshot.facts.lane == LEGACY_SOURCE
     testing = odoo.without_anonymization() if legacy else odoo
-    commands = [("scrub", testing.scrub)]
+
+    def update(name: str, command: tuple[str, ...]) -> Update:
+        call = private_import_command(name, command) if legacy else command
+        return Update(move.target, f"{move.fresh.container}-{name}", use, call, move.generation)
+
+    before = [update("scrub", testing.scrub)]
     if legacy:
-        commands.append(("remove-private-records", odoo.legacy_records(check_pair=True)))
-    commands.append(("restore-check", odoo.check_data([])))
-    if move.product.update and snapshot.facts.build != move.target.build:
-        commands.append(("update", move.product.update))
-        if legacy:
-            commands.append(("remove-updated-private-records", odoo.legacy_records()))
+        before.append(update("remove-private-records", odoo.legacy_records(check_pair=True)))
+    before.append(update("restore-check", odoo.check_data([])))
+    if snapshot.facts.build != move.target.build:
+        scope = updating.update_scope(move, use.database_container)
+        if isinstance(scope, steps.ReadOdooUpdate):
+            return (*before, scope)
+        if scope:
+            before.append(update("update", odoo.update_command(scope)))
+            if legacy:
+                before.append(update("remove-updated-private-records", odoo.legacy_records()))
     if legacy:
-        commands.append(("verify-private-records", odoo.legacy_records(check=True)))
-    before = tuple(
-        Update(
-            move.target,
-            f"{move.fresh.container}-{name}",
-            use,
-            private_import_command(name, command) if legacy else command,
-            move.generation,
-        )
-        for name, command in commands
-    )
+        before.append(update("verify-private-records", odoo.legacy_records(check=True)))
     checks = testing.prepare_testing(move.target, f"{move.fresh.container}-preview-source", use, move.generation, {}, restored=True)
     if legacy:
         checks = tuple(replace(step, command=private_import_command("testing-check", step.command)) for step in checks)
-    return before + checks
+    return (*before, *checks)
 
 
 def private_import_command(stage: str, command: tuple[str, ...]) -> tuple[str, ...]:

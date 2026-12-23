@@ -95,6 +95,7 @@ type Lane = tuple[str, str]
 class InstanceHost(Protocol):
     def deployment_room(self, limit: Limit, by: Witness, *, first: bool) -> None: ...
     def prepare_build(self, target: LaneBuild) -> None: ...
+    def read_odoo_update(self, action: steps.ReadOdooUpdate) -> steps.ReadOdooUpdate: ...
     def read(self, lane: Lane | None = None) -> OnHost: ...
     def read_for_move(self, lane: Lane | str) -> OnHost: ...
     def inspect_data(self, found: DataSet) -> DataSet: ...
@@ -345,6 +346,7 @@ TAKE: Final[dict[type, Callable[[InstanceHost, Proxy, Any, Witness], object]]] =
     steps.AwaitDatabase: observing()(lambda host, _proxy, step, _by: host.await_database(step.container)),
     steps.DeleteDataSet: lambda host, _proxy, step, _by: host.delete_data_set(step.found, automatic=step.automatic),
     steps.PrepareBuild: lambda host, _proxy, step, _by: host.prepare_build(step.target),
+    steps.ReadOdooUpdate: lambda host, _proxy, step, _by: host.read_odoo_update(step),
     steps.StartInstance: lambda host, _proxy, step, by: host.start_instance(
         step.target, step.container, step.use, step.generation, by
     ),
@@ -374,7 +376,9 @@ def taken_and_told(action: Action, take: Take, witness: Witness, *, back: bool) 
     except (ContainerHostError, ProxyError) as error:
         by.tell_of_step(named(action), str(error))
         raise
-    if isinstance(action, steps.PrepareBuild):
+    if isinstance(event, steps.ReadOdooUpdate) and event.rollback == "live" and event.modules is None:
+        by.tell("The serving addon list could not be read. The rollback will check its copy.", None)
+    if isinstance(action, steps.PrepareBuild | steps.ReadOdooUpdate):
         return event
     did, refusal = told(action, event)
     if not isinstance(action, OF_A_PART) or refusal is not None:
@@ -715,13 +719,19 @@ class Lanes:
         if backup is not None and target.settings_revision != product.settings_revision:
             raise Stopped("The accepted release settings no longer match the requested settings.")
         self.refuse_unusable_bridge(target, product, witness)
+        copy_required = backup is not None or testing_settings_change or updating.tests_services_on_copy(product, target.lane)
         self.check_deployment_room(
             target.product,
             target.lane,
             product,
             witness,
             build=None if first_live_release else target.build,
-            protected=backup is not None or testing_settings_change,
+            protected=copy_required,
+        )
+        check_copy_room = (
+            None
+            if copy_required
+            else partial(self.check_deployment_room, target.product, target.lane, product, build=target.build, protected=True)
         )
         of = (
             target.model_copy(update={"run": product.run, "settings_revision": product.settings_revision}),
@@ -792,7 +802,9 @@ class Lanes:
             if isinstance(action, steps.EditRoute) and action.to == BACK_SOON and action.was is None:
                 return self.take_release_close(take, action, by, forward, check_host_backup, resume_backup)
             self.invalidate_backup_before_reopening(action, deferred, release_reopening)
-            event = self.try_release_step(take, action, by, record_start_refusal=requested_rollback and product.guest_backup_only)
+            event = self.try_release_step(
+                take, action, by, check_copy_room, record_start_refusal=requested_rollback and product.guest_backup_only
+            )
             if isinstance(event, steps.BackupDeferred):
                 save_deferral(event.refusal)
                 deferred = event
@@ -1201,9 +1213,16 @@ class Lanes:
         )
 
     @staticmethod
-    def try_release_step(take: Take, action: Action, by: Witness, *, record_start_refusal: bool = False) -> Event:
+    def try_release_step(
+        take: Take,
+        action: Action,
+        by: Witness,
+        check_copy_room: Callable[[Witness], None] | None = None,
+        *,
+        record_start_refusal: bool = False,
+    ) -> Event:
         try:
-            return take(action, by)
+            event = take(action, by)
         except ContainerHostRefused as error:
             if record_start_refusal and isinstance(action, steps.StartInstance):
                 return steps.StartRefused(action.container, str(error))
@@ -1222,6 +1241,9 @@ class Lanes:
                 return take(action, by)
             except GuestBackupUnavailable as pending:
                 return steps.BackupDeferred(str(pending), BackupRefusal.STORAGE)
+        if check_copy_room and isinstance(event, steps.ReadOdooUpdate) and event.modules:
+            check_copy_room(by)
+        return event
 
     @staticmethod
     def invalidate_backup_before_reopening(
@@ -1275,19 +1297,20 @@ class Lanes:
         if size is None or by.cancel_asked():
             return
         checked = f"{CAPACITY_CHECK}{size.label} ({size.mark})"
+        if protected:
+            checked += " with a database copy"
         if checked in by.capacity_checks:
             return
         found = self.read(Scope(lane=(product, lane), storage=False)).lane(product, lane)
         if by.generation and found.route.installed_by.partition(" ")[0] == by.generation:
             return
         active = found.active
-        clone = bool(description.update or protected)
         app, database = size.parts(database=description.database is not None)
         if active and build is not None:
             same_build = active.build == build
             if same_build and active.settings_revision == description.settings_revision and active.size_mark == size.mark:
                 return
-            if active.data_set and (not clone or (same_build and not protected)):
+            if active.data_set and not protected:
                 database = None
         demand = app if database is None else Limit(app.cpu_millis + database.cpu_millis, app.memory + database.memory)
         self.host.deployment_room(demand, by, first=found.route.file is None and found.route.loaded is None)
@@ -1665,8 +1688,8 @@ class Lanes:
             return steps.Switched(action.container, answer == GateAnswer(Verdict.COMMITTED, action.container))
         if isinstance(action, steps.Discard):
             return self.discard(action, witness)
-        refused = TAKE[type(action)](self.host, self.proxy, action, witness)
-        return refused if isinstance(refused, steps.Refused) else action
+        result = TAKE[type(action)](self.host, self.proxy, action, witness)
+        return result if isinstance(result, steps.Refused | steps.ReadOdooUpdate) else action
 
     # Behind the back soon page Docker's no ends nothing: a copy refused is given up, and any other step is tried again
     # from a later reading until the lane is back. While the routes file sends visitors elsewhere, a refusal fails the
@@ -1682,6 +1705,8 @@ class Lanes:
                 raise
             if isinstance(action, steps.CloneDataSet):
                 return steps.CopyRefused(action.destination, str(error))
+            if isinstance(action, steps.ReadOdooUpdate) and self.proxy.read().route_of(web_address).in_maintenance:
+                return steps.GiveUp(str(error))
             if not self.proxy.read().route_of(web_address).in_maintenance:
                 raise
             raise Waiting(f"{error} The site is in maintenance. Launchplane will try again.") from error

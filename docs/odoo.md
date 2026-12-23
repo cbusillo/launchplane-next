@@ -2,7 +2,7 @@
 
 A product whose description has an `odoo` part is of the Odoo kind. Its lane runs a build Launchplane has verified, on a data set of its own: a database server and a files volume. The first product of the kind is TK, `cbusillo/odoo-tenant-tk`, on Odoo 20.
 
-A release to another build of a product that declares `update` is made on [a copy of the lane's data, updated before the switch](#a-release-that-updates). [A lane's data is also copied](copying.md) by a call of its own. The background service that runs Odoo's scheduled jobs, previews, backups, acceptance, going back after a switch and deleting the data set a release replaced are not built.
+A release that updates installed addons is made on [a copy of the lane's data, updated before the switch](#a-release-that-updates). [A lane's data is also copied](copying.md) by a call of its own. The background service that runs Odoo's scheduled jobs, previews, backups, acceptance, going back after a switch and deleting the data set a release replaced are not built.
 
 ## The description
 
@@ -23,8 +23,7 @@ The product page shows which running parts are capped. A reused database and an 
     "addons_path": ["/opt/project/addons", "/opt/project/addons/shared", "/opt/launchplane/addons", "/odoo/addons", "/odoo/odoo/addons"],
     "modules": ["launchplane_settings", "disable_odoo_online", "crm", "contacts", "website_crm", "website_livechat", "crm_livechat", "base_automation", "auth_passkey", "tk_website", "tk_listings"],
     "attachment": "launchplane-check",
-    "sha256": "5b8e2378c01c9392fc415eb0d02888d76f0a04ea8dec78a3860b07181260ffb4",
-    "update": ["tk_website"]
+    "sha256": "5b8e2378c01c9392fc415eb0d02888d76f0a04ea8dec78a3860b07181260ffb4"
   }
 }
 ```
@@ -36,7 +35,12 @@ The product page shows which running parts are capped. A reused database and an 
 | `modules` | The modules the check requires installed. TK's are those its build manifest lists as `odoo_install_modules`. |
 | `attachment`, `sha256` | The name of one attachment in the lane's data, and the SHA-256 of its bytes. The check reads it. |
 | `first_start.attachment` | Optional. Supply the initial attachment bytes in base64 to have an ordinary first move install the modules and lock the factory login. The bytes must match `sha256`. |
-| `update` | The modules a release to another build updates. It may be left out: such a product's releases run on the data the lane has, and nothing is copied or updated. |
+
+On a build change, Launchplane reads installed addon names from the database and resolves their manifests in the candidate image with Odoo's own resolver. It updates every installed addon from the build's configured addon folders outside Odoo's core folders. The recorded build and addon version strings do not exclude an addon, so a later build catches up an installed shared addon that an earlier move skipped. A normal move refuses a missing installed addon. Restore its code, or uninstall it in a release that still contains the code.
+
+Before pausing for a production rollback, Launchplane compares the installed addons in the serving database with the earlier image. If an addon is missing, the current build keeps serving. The failed request names the addons and points the Director to a hotfix that keeps their code. This also applies when a Client rejects a temporary hotfix. Launchplane records the rejection before the worker checks the rollback. If the serving addon list is unreadable, the usual backup and candidate checks still apply. The candidate must load the installed addons on its copy before it can switch.
+
+Testing deploys and existing previews reuse their data if the selection is empty and no testing settings need a copy. Refreshes and new previews apply the selection to their restored pair when the source build differs. Production releases retain their checked backup and private copy protections. An empty selection skips the update command.
 
 `database` is as for [any lane with a database](data-sets.md) and must be there. On the addon, create or edit a `launchplane.product` record with the product slug in `name` and the JSON object in `description`. Odoo validates the description. An empty description registers a website that accepts a literal build.
 
@@ -163,7 +167,7 @@ A failure answers `check failed` with what the check read, the candidate is remo
 
 ## A release that updates
 
-A move of a lane that serves one build to another build, for a product that declares `update`, is made on a copy taken inside the release's own freeze. Nothing written to the lane after the copy can be lost, because nothing can be written: visitors get the back soon page from before the lane is stopped until the release switches or gives up. The first move of a new lane, and a move to the build already serving, copy and update nothing and are [the ordinary move](the-move.md).
+A build change with installed local addons is made on a copy taken inside the release's own freeze. Visitors get the back soon page from before the lane is stopped until the release switches or gives up. The first move of a new lane and a move to the build already serving use [the ordinary move](the-move.md) unless a separate protection or settings change requires a copy.
 
 It reads the host and the proxy before every step, asks [the gate](the-move.md#the-gate), and takes the first of these that applies.
 
@@ -198,7 +202,6 @@ The data set of an Odoo lane has a files volume beside the database's: `launchpl
 
 - **The shared Odoo tools cannot start Odoo on a lane's login.** `run_odoo_startup.py` of `odoo-devkit` connects to the database `postgres`, which a lane's login is refused. It waited there until stopped, with 66 refusals in the server's log. So an instance runs Odoo's server directly, and none of that script's work is done: no install of missing modules, no website settings, no admin password. Its module update will meet the same refusal.
 - **Without `first_start`, the seed above is a person's work.** The update of a release updates modules that are installed, and installs none.
-- **A build that needs its modules updated fails its check where the product declares no `update`.** TK's run 45359350705, four commits after the first, answered `500` at `/web/login` on data seeded from the first build. The lane kept serving.
 - **The check knows nothing of a product's records.** It requires the declared modules and the declared attachment's bytes. That a lead became an opportunity on its team is read by `tests/test_bed_tk_update.py`, on the updated copy before the switch and at the web address after it, and by nothing in Launchplane.
 - **A release that switched leaves the data set it replaced,** both volumes, its network and its stopped database server, until the next one switches. A retire cannot delete it while the copy made from it is on the host, which is what the lane serves. One that gave up leaves its copy the same way, and the next release that switches [deletes it](copying.md#old-copies-go).
 - **The update has 600 s,** chosen with nothing measured at real size, and the back soon page shows for that long. When it runs out the request ends `not updated`. Only the last 20 lines it wrote are kept.

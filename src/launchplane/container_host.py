@@ -33,6 +33,7 @@ from launchplane.data_set import (
     DATABASE_NAME,
     FIRST_SET_UP_SCRIPT,
     FIRST_START_COMMITTED,
+    READ_INSTALLED_ADDONS,
     READY_COMMAND,
     SET_UP_COMPLETE,
     SET_UP_PATH,
@@ -70,6 +71,7 @@ from launchplane.docker_answers import (
     InventoryDeadline,
     Listed,
     Part,
+    RollbackAddonsMissing,
     TornRead,
     attempting,
     checked,
@@ -130,7 +132,7 @@ from launchplane.overlay_copy import FolderRead, uses_restore_receipt
 from launchplane.secret_scan import CONFIG as SCANNER_CONFIG
 from launchplane.secret_scan import COPY_CONFIG, COPY_MODULE, COPY_SCANNER, GITLEAKS
 from launchplane.sizing import MIB, MILLICPU, SIZE_LABEL, Limit, room_after_reserve
-from launchplane.steps import CloneDataSet, Initialize, OverlayStep, RestoreDataSet, Update
+from launchplane.steps import CloneDataSet, Initialize, OverlayStep, ReadOdooUpdate, RestoreDataSet, Update
 from launchplane.storage import DATA, OVERLAY_IMAGE, SCRUB_PATH, STORAGE_PATHS, Storage, read_snapshot, read_storage_on
 from launchplane.telling import NOBODY, Said, Witness
 from launchplane.test_settings import TestEndpoint
@@ -812,6 +814,56 @@ class ContainerHost:
         if target.run.files == BOT_STATE:
             private = self.bot_inputs(target)
             self.bot_volume(target.product, private, production=target.lane == "production", create=True)
+
+    def read_odoo_update(self, action: ReadOdooUpdate) -> ReadOdooUpdate:
+        from launchplane.odoo import READ_ADDON_SCOPE, USER
+
+        rollback = action.rollback if action.target.lane == "production" else None
+        try:
+            installed = self.logins.read(
+                action.database, "Reading installed addons", READ_INSTALLED_ADDONS, TypeAdapter(tuple[str, ...])
+            )
+        except ContainerHostError:
+            if rollback == "live":
+                return action
+            raise
+        paths = action.target.run.environment["ODOO_ADDONS_PATH"]
+        with attempting("Reading installed addon code in the requested build", self.address):
+            reader = self.client.containers.create(
+                action.target.build,
+                ["-c", READ_ADDON_SCOPE, paths, json.dumps(installed)],
+                entrypoint=["python3"],
+                user=USER,
+                network_mode="none",
+                read_only=True,
+                tmpfs={"/tmp": "rw,nosuid,nodev,noexec,size=16m"},  # noqa: S108
+            )
+            try:
+                reader.start()
+                if reader.wait(timeout=60)["StatusCode"]:
+                    raise ContainerHostRefused("The requested build could not identify its installed addons.")
+                found = TypeAdapter(dict[str, tuple[str, ...]]).validate_json(reader.logs(stderr=False))
+            except ValidationError:
+                raise ContainerHostRefused("The requested build did not answer with installed addon names.") from None
+            finally:
+                reader.remove(force=True)
+        if set(found) != {"updates", "missing"} or any(
+            not name.isidentifier() or name == "all" or name not in installed for names in found.values() for name in names
+        ):
+            raise ContainerHostRefused("The requested build did not answer with installed addon names.")
+        if missing := ", ".join(found["missing"]):
+            if rollback == "live":
+                raise RollbackAddonsMissing(
+                    f"The earlier build is missing installed addons: {missing}. Production was left as it was. "
+                    "Test and release a hotfix that keeps those addons' code."
+                )
+            if rollback == "copy":
+                return replace(action, modules=found["updates"])
+            raise ContainerHostRefused(
+                f"The requested build is missing installed addons: {missing}. "
+                "Put them back, or uninstall them in a release that still contains their code."
+            )
+        return replace(action, modules=found["updates"])
 
     def bot_inputs(self, target: LaneBuild) -> dict[str, str]:
         if not target.published or not re.fullmatch(r"[^@\s]+@sha256:[0-9a-f]{64}", target.build):

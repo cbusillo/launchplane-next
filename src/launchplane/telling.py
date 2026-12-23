@@ -117,6 +117,7 @@ NAMED: Final[dict[type, Callable[[Any], str]]] = {
     steps.AwaitDatabase: lambda step: f"wait for the database {step.container} to accept connections",
     steps.DeleteDataSet: lambda step: f"delete the data set {step.found.data_set}",
     steps.PrepareBuild: lambda step: f"check for build {step.target.build} and fetch it if missing",
+    steps.ReadOdooUpdate: lambda _step: "check installed addons in the requested build",
     steps.StartInstance: lambda step: f"start the instance {step.container} of {step.target.build}",
     steps.StartBackgroundService: lambda step: f"start the background service of {step.instance}",
     steps.Retire: lambda step: f"retire {step.container}",

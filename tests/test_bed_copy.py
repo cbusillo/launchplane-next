@@ -50,6 +50,10 @@ pytestmark = [needs_test_bed, pytest.mark.usefixtures("storage_worker")]
 PRODUCT, LANE = f"test-copy-{uuid4().hex[:10]}", "testing"
 WEB_ADDRESS = f"{LANE}.{PRODUCT}.test"
 UPDATE_IMAGE = f"{PRODUCT}:update"
+SOURCE_IMAGE = f"{PRODUCT}:source"
+LOCAL_ADDON = "lp_copy_update"
+SEED_MODULES = ["crm", LOCAL_ADDON]
+ADDON_ROOTS = ["/opt/launchplane/addons", "/odoo/addons", "/odoo/odoo/addons"]
 COPY = f"/lanes/{PRODUCT}/{LANE}/copy"
 ATTACHMENT = hashlib.sha256(LEAD_BYTES).hexdigest()
 BACK_SOON = "503"
@@ -116,11 +120,19 @@ def lane() -> Iterator[None]:
     dockerfile = Path(__file__).resolve().parents[1] / "deploy/odoo/Dockerfile"
     reference = next(line.split()[1] for line in dockerfile.read_text().splitlines() if line.startswith("FROM "))
     tagged, digest = reference.split("@")
-    image = tagged.rsplit(":", 1)[0]
-    build = f"{image}@{digest}"
-    on_scratch(f"docker image inspect {build} >/dev/null 2>&1 || docker pull -q {build}")
+    base = f"{tagged.rsplit(':', 1)[0]}@{digest}"
+    on_scratch(f"docker image inspect {base} >/dev/null 2>&1 || docker pull -q {base}")
+    module = f"/opt/launchplane/addons/{LOCAL_ADDON}"
+    manifest = {"name": "Copy update fixture", "version": "1.0", "depends": ["crm"], "license": "LGPL-3"}
+    on_scratch(
+        f"docker build -q --network none -t {SOURCE_IMAGE} -",
+        given=f"FROM {base}\nUSER root\nRUN mkdir -p {module} && touch {module}/__init__.py "
+        f"&& printf '%s' {shlex.quote(repr(manifest))} > {module}/__manifest__.py\nUSER ubuntu\n",
+    )
+    image = SOURCE_IMAGE.partition(":")[0]
+    build = f"{image}@{on_scratch(f'docker image inspect -f {{{{.Id}}}} {SOURCE_IMAGE}').strip()}"
     description = TK.model_dump(mode="json")
-    description["odoo"].update(image=image, modules=["crm"], update=["crm"], addons_path=["/odoo/addons", "/odoo/odoo/addons"])
+    description["odoo"].update(image=image, modules=SEED_MODULES, addons_path=ADDON_ROOTS)
     describe_bed_product(PRODUCT, description)
     folder = shlex.quote(publisher_directory())
     publication = {"run": 1}
@@ -131,7 +143,7 @@ def lane() -> Iterator[None]:
         try:
             status, refused = ask_and_wait(move, publication)
             assert (status, refused["outcome"]) == (422, "check failed"), refused
-            seed(PRODUCT, LANE, ["crm"], build=build)
+            seed(PRODUCT, LANE, SEED_MODULES, build=build)
             status, moved = ask_and_wait(move, publication)
             assert (status, moved["outcome"], moved["build"]) == (200, "switched", build), moved
         finally:
@@ -142,6 +154,7 @@ def lane() -> Iterator[None]:
     finally:
         remove_fixture_lane(PRODUCT, LANE)
         on_scratch(f"if docker image inspect {UPDATE_IMAGE} >/dev/null 2>&1; then docker image rm {UPDATE_IMAGE}; fi")
+        on_scratch(f"docker image rm {SOURCE_IMAGE}")
         odoo_shell(f'env["launchplane.product"].search([("name", "=", {PRODUCT!r})]).unlink()\nenv.cr.commit()')
 
 
@@ -286,9 +299,7 @@ def test_losing_the_final_inventory_reply_rechecks_the_existing_clone() -> None:
 @pytest.mark.usefixtures("lane")
 def test_updating_move_rereads_the_clone_after_its_network_exists_and_before_its_database_starts() -> None:
     serving = read_lane(PRODUCT, LANE)
-    on_scratch(
-        f"docker build -q --network none -t {UPDATE_IMAGE} -", given=f"FROM {serving['build']}\nLABEL launchplane.test=update\n"
-    )
+    on_scratch(f"docker build -q --network none -t {UPDATE_IMAGE} -", given=f"FROM {SOURCE_IMAGE}\nLABEL launchplane.test=update\n")
     digest = on_scratch(f"docker image inspect -f '{{{{.Id}}}}' {UPDATE_IMAGE}").strip()
     image = UPDATE_IMAGE.partition(":")[0]
     candidate = f"{image}@{digest}"
@@ -297,9 +308,8 @@ def test_updating_move_rereads_the_clone_after_its_network_exists_and_before_its
         image=image,
         repository=REPOSITORY,
         workflow=WORKFLOW,
-        modules=["crm"],
-        update=["crm"],
-        addons_path=["/odoo/addons", "/odoo/odoo/addons"],
+        modules=SEED_MODULES,
+        addons_path=ADDON_ROOTS,
     )
     describe_bed_product(PRODUCT, description)
     folder = shlex.quote(publisher_directory())

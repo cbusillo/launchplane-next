@@ -253,6 +253,14 @@ class PrepareBuild:
 
 
 @dataclass(frozen=True)
+class ReadOdooUpdate:
+    target: LaneBuild
+    database: str
+    modules: tuple[str, ...] | None = field(default=None, compare=False)
+    rollback: Literal["live", "copy"] | None = None
+
+
+@dataclass(frozen=True)
 class StartInstance:
     target: LaneBuild
     container: str
@@ -558,6 +566,7 @@ type Action = (
     | AwaitDatabase
     | DeleteDataSet
     | PrepareBuild
+    | ReadOdooUpdate
     | StartInstance
     | StartBackgroundService
     | Retire

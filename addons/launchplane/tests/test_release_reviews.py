@@ -1,4 +1,6 @@
 import json
+import subprocess
+import sys
 from base64 import b64encode
 from collections.abc import Callable, Generator
 from contextlib import contextmanager, nullcontext
@@ -62,7 +64,14 @@ from launchplane.instance import (
 )
 from launchplane.judge import Standing, WebAddressJudged, Work
 from launchplane.legacy_import import LEGACY_SOURCE
-from launchplane.odoo import ANONYMIZATION, CHECK_LEGACY_RECORDS, LEGACY_RECORDS, PUBLIC_PICTURES, SCRUB_LEGACY_RECORDS
+from launchplane.odoo import (
+    ANONYMIZATION,
+    CHECK_LEGACY_RECORDS,
+    LEGACY_RECORDS,
+    PUBLIC_PICTURES,
+    READ_ADDON_SCOPE,
+    SCRUB_LEGACY_RECORDS,
+)
 from launchplane.product import Database
 from launchplane.product import Product as ProductDescription
 from launchplane.proxy import route_text
@@ -1071,6 +1080,24 @@ class TestReleaseReviews(HttpCase):
         fixture.original["accepted_description"] = saved | {"health_path": "/different"}
         with cast(TestCase, self).assertRaises(NeedsOperator):
             self.store.released_product(serving)
+
+    def test_update_scope_uses_the_addon_directory_odoo_found_even_when_the_image_links_the_module(self) -> None:
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            addons = root / "addons"
+            shared = root / "shared" / "linked_fixture_addon"
+            addons.mkdir()
+            shared.mkdir(parents=True)
+            (shared / "__manifest__.py").write_text(repr({"name": "Linked fixture", "license": "LGPL-3"}))
+            (shared / "__init__.py").touch()
+            (addons / shared.name).symlink_to(shared)
+            result = subprocess.run(  # noqa: S603
+                [sys.executable, "-c", READ_ADDON_SCOPE, str(addons), json.dumps(["base", shared.name, "absent_fixture_addon"])],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+        self.assertEqual(json.loads(result.stdout), {"updates": [shared.name], "missing": ["absent_fixture_addon"]})
 
     def test_a_failed_serving_release_can_be_rolled_back_to_the_verified_build(self) -> None:
         fixture = self._rollback_fixture()
@@ -5269,6 +5296,9 @@ class TestReleaseReviews(HttpCase):
         self.assertEqual(undo.stands, Stands.WAITING)
 
     def test_recovery_failures_show_only_the_reason_the_worker_established(self) -> None:
+        from launchplane.record import Reply as CommandReply
+        from launchplane.steps import Command
+
         fixture = self._rollback_fixture()
         active = fixture.original
         model = records(self.env, MoveRequest)
@@ -5325,6 +5355,17 @@ class TestReleaseReviews(HttpCase):
         line = progress(rollback, active, now, False)
         self.assertIn(f"{recovery.version(rollback)} is missing an installed add-on.", line)
         self.assertNotIn("private_addon", line)
+
+        rollback.stands = Stands.WORKING
+        attempt = records(self.env, AttemptRecord).create({"request_id": rollback.id})
+        stop = Command(verb="stop", container="earlier-attempt-web")
+        sent = self.store.about_to(attempt.ids[0], stop.line, stop)
+        self.store.complete(attempt.ids[0], sent, CommandReply(made=True))
+        kept = self.store.read(rollback.ids[0])
+        if kept is None or not (history := kept.commands_said()):
+            raise AssertionError("The resumed rollback needs its earlier command history.")
+        rollback.write({"stands": Stands.FAILED, "error": str(rollback.error) + history})
+        self.assertEqual(progress(rollback, active, now, False), line)
 
         rollback.write(
             {
@@ -5664,6 +5705,18 @@ class TestReleaseReviews(HttpCase):
         self.assertEqual(proof.build, fixture.target.build)
         backup.assert_called_once()
         testing.assert_not_called()
+
+        taken = self.store.take_up(row.ids[0])
+        if taken is None:
+            raise AssertionError("The worker did not take the rollback.")
+        reason = "The earlier build is missing installed addons: later_addon. Test and release a hotfix that keeps its code."
+        self.store.end(taken.attempt, Stands.FAILED, None, reason, decided=Verdict.NONE)
+        row.invalidate_recordset()
+        review.invalidate_recordset()
+        failed = cast(dict[str, JsonValue], rollback.rollback_reply(row).body)
+        self.assertEqual((review.decision, failed["stands"], failed["next_actor"]), ("reject", Stands.FAILED, "Director"))
+        self.assertIn("later_addon", str(failed["error"]))
+        self.assertEqual(fixture.original.stands, Stands.DONE)
 
     def test_client_can_repeat_the_same_hotfix_rejection_after_rollback_stopped_before_switching(self) -> None:
         fixture = self._rollback_fixture()
