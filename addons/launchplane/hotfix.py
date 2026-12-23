@@ -62,7 +62,7 @@ def start_hotfix(env: api.Environment, name: str, build: str, reason: str, diges
         return hotfix_reply(saved, replayed=True)
     if product["releases_held"]:
         raise ReviewNotReady(RELEASE_HELD, "Control administrator")
-    reading = observe(env, product, build)
+    reading = observe(env, product, build, without_backup=True)
     return keep_hotfix(reading, reason, digest, actor)
 
 

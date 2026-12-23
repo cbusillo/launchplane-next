@@ -20,6 +20,7 @@ class Outcome(StrEnum):
     SERVING = "serving"
     CHECK_FAILED = "check failed"
     NOT_UPDATED = "not updated"
+    REFRESH_UNAVAILABLE = "refresh unavailable"
     BACKGROUND_SERVICE_FAILED = "background service failed"
 
 

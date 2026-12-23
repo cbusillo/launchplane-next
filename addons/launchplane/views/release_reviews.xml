@@ -30,6 +30,13 @@
                     <p t-if="senders[row.id]">Sent to you by <t t-out="senders[row.id]"/></p>
                     <p>Sent <time t-att-datetime="row.create_date.isoformat(timespec='seconds') + 'Z'"
                                   t-out="client_time(row.client_id, row.create_date, compact=True)"/></p>
+                    <p t-if="refresh_checks.get(row.id)">
+                        The update passed on a copy of production data at
+                        <t t-out="client_time(row.client_id, refresh_checks[row.id], compact=True)"/>.
+                    </p>
+                    <p t-elif="row.id in refresh_checks">
+                        The update could not be checked on a copy of production data. The release will check a fresh copy before switching.
+                    </p>
                     <p t-if="row.source_link"><a t-att-href="row.source_link">See the original request</a></p>
                     <t t-if="note.summary">
                         <h3 t-if="row.temporary_hotfix" class="h6">Why we did this without asking first</h3>

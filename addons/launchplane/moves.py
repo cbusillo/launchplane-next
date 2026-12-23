@@ -268,6 +268,8 @@ def release_blocker(pending: MoveRequest, build: str) -> MoveRequest:
 
 def admit_accepted(store: RequestStore, review: ReleaseReview, proof: ReleaseInvitation, actor: int) -> MoveRequest:
     pending = release_work(review, lock=True)
+    if review.temporary_hotfix:
+        pending = pending.filtered(lambda row: row.work != Work.REFRESH or not row.build)
     blockers = pending.filtered(lambda row: not waits_for_release_window(row)) if review.temporary_hotfix else pending
     if release_blocker(blockers, proof.build):
         raise Refused("An operation is already waiting or working on testing or production.")

@@ -20,7 +20,7 @@ from launchplane.control_release import DIGEST
 from launchplane.docker_answers import ContainerHostError
 from launchplane.git_host import GitHostError, linked_change_body
 from launchplane.instance import LaneReading, RunningInstance, Verdict
-from launchplane.judge import Work
+from launchplane.judge import Work, serving_data_set
 from launchplane.odoo import Odoo
 from launchplane.product import ProductError
 from launchplane.proxy import ProxyError, TraefikProxy
@@ -67,7 +67,7 @@ from .reviews import (
     uses_standing_acceptance,
 )
 from .self_move import BedLanes, InvitationRefresh
-from .store import RequestStore, lock_lane, lock_requests, try_lane_turn, was_review_testing_replaced
+from .store import RequestStore, is_testing_held, lock_lane, lock_requests, try_lane_turn, was_review_testing_replaced
 
 REVIEW_LIMIT = 4000
 REVIEW_WINDOW = timedelta(hours=24)
@@ -107,7 +107,13 @@ def assignments(env: api.Environment, product: Product) -> tuple[int, int]:
 
 
 def observe(
-    env: api.Environment, product: Product, build: str, *, inviting: bool = False, invited_at: datetime | None = None
+    env: api.Environment,
+    product: Product,
+    build: str,
+    *,
+    inviting: bool = False,
+    invited_at: datetime | None = None,
+    without_backup: bool = False,
 ) -> ReleaseReading:
     name = str(product.name)
     description = RequestStore.description(product)
@@ -154,7 +160,15 @@ def observe(
         if original_build == build and use != FIRST_LIVE_RELEASE:
             raise ReviewNotReady("Production already serves this build.", "Release requester")
         proof = invitation_evidence(
-            lanes, serving, original, registration, build, stateless=stateless, inviting=inviting, invited_at=invited_at
+            lanes,
+            serving,
+            original,
+            registration,
+            build,
+            stateless=stateless,
+            inviting=inviting,
+            invited_at=invited_at,
+            without_backup=without_backup or (inviting and is_testing_held(env, registration)),
         )
         return ReleaseReading(store, proof, str(active.generation), original_build, str(original.generation), hosts, observed_after)
 
@@ -178,12 +192,18 @@ def invitation_evidence(
     stateless: bool,
     inviting: bool,
     invited_at: datetime | None,
+    without_backup: bool = False,
 ) -> ReleaseInvitation:
     at = invited_at or datetime.now(UTC)
     if stateless:
         if production.data_set is not None:
             raise ReviewNotReady("Production still has a data set. Verify the product's release configuration.", "Testing operator")
         return WebsiteInvitation(registration, production.product, build, at)
+    if without_backup:
+        data_set = serving_data_set(testing)
+        if not isinstance(data_set, str):
+            raise ReviewNotReady("Confirm the data serving testing.", "Testing operator")
+        return InvitationBackup(registration, production.product, build, data_set, None, at)
     if inviting:
         return lanes.invitation_backup(production.product, build, at, defer=True, testing=testing, production=production)
     proof, _ = lanes.tested_proof(testing, registration, build, at, production=production)
@@ -374,7 +394,7 @@ class Opening:
     retry: bool = False
 
 
-def requested_release(row: MoveRequest, build: str) -> MoveRequest:
+def requested_release(row: MoveRequest, build: str, *, linked: bool = False) -> MoveRequest:
     if row.lane != "testing" or not row["product_id"] or not build:
         return row.browse()
     if row.work == Work.MOVE:
@@ -398,7 +418,7 @@ def requested_release(row: MoveRequest, build: str) -> MoveRequest:
         limit=1,
     )
     product: Product = row["product_id"]
-    if intent and is_director_client(product["client_id"]):
+    if intent and (linked or is_director_client(product["client_id"])):
         answer: dict[str, JsonValue] = intent["saved_answer"] or {}
         invitation = answer.get("release_review")
         if not isinstance(invitation, dict) or invitation.get("refresh") != row.id:
@@ -406,27 +426,29 @@ def requested_release(row: MoveRequest, build: str) -> MoveRequest:
     return intent
 
 
-def plan_opening(store: RequestStore, attempt: int, build: str, decided: Verdict | None) -> Opening | None:
+def plan_opening(
+    store: RequestStore, attempt: int, build: str, decided: Verdict | None, *, unavailable: bool = False
+) -> Opening | None:
     with store.transaction() as env:
         attempt_row = records(env, AttemptRecord).browse(attempt)
         row: MoveRequest = attempt_row["request_id"]
         if attempt_row.ended or row.stands != Stands.WORKING or row.cancel_asked_at:
             return None
-        if row.work == Work.REFRESH and decided is not Verdict.COMMITTED:
+        if row.work == Work.REFRESH and decided is not Verdict.COMMITTED and not unavailable:
             return None
-        intent = requested_release(row, build)
+        intent = requested_release(row, build, linked=unavailable)
         if not intent:
             return None
-        return read_opening(intent, build, inviting=row.work == Work.MOVE)
+        return read_opening(intent, build, inviting=row.work == Work.MOVE, unavailable=unavailable)
 
 
-def read_opening(intent: MoveRequest, build: str, *, inviting: bool) -> Opening:
+def read_opening(intent: MoveRequest, build: str, *, inviting: bool, unavailable: bool = False) -> Opening:
     number = intent.ids[0]
     product: Product = intent["product_id"]
     if refusal := opening_refusal(intent, product):
         return Opening(number, reason=refusal, actor="Release requester")
     try:
-        return Opening(number, observe(intent.env, product, build, inviting=inviting))
+        return Opening(number, observe(intent.env, product, build, inviting=inviting, without_backup=unavailable))
     except InvitationRefresh as error:
         return Opening(number, refresh=error.asked)
     except (RefreshWaiting, ReviewNotReady) as error:
@@ -734,7 +756,7 @@ def decide(env: api.Environment, number: int, decision: str, reason: str, *, rel
         raise Refused(refusal)
     if accepting:
         check_review_age(review)
-        reading = observe(env, review["product_id"], str(review.build), invited_at=invitation_time(review))
+        reading = observe_review(review)
         return save_decision(reading.store, actor, number, decision, reason, reading, release_now=release_now)
     return save_decision(decision_reason_store(env, review), actor, number, decision, reason)
 
@@ -928,6 +950,16 @@ def save_decision(
         return reply_for(review, admitted=reading is not None)
 
 
+def observe_review(review: ReleaseReview) -> ReleaseReading:
+    return observe(
+        review.env,
+        review["product_id"],
+        str(review.build),
+        invited_at=invitation_time(review),
+        without_backup=not review["backup_id"],
+    )
+
+
 def match_review(review: ReleaseReview, reading: ReleaseReading) -> ReleaseInvitation:
     proof = reading.proof
     product: Product = review["product_id"]
@@ -936,11 +968,11 @@ def match_review(review: ReleaseReview, reading: ReleaseReading) -> ReleaseInvit
     if proof.registration != product.id or proof.build != review.build or assignments(review.env, product) != reading.hosts:
         raise ReviewNotReady("The build or tested backup changed. A new release review is needed.", "Testing operator")
     invited = invitation_time(review)
-    if isinstance(proof, InvitationBackup) and proof.snapshot.needs_refresh_at(invited):
+    if isinstance(proof, InvitationBackup) and proof.snapshot and proof.snapshot.needs_refresh_at(invited):
         raise ReviewNotReady("The tested backup is too old. Refresh testing before a new review.", "Testing operator")
     backup: Backup = review["backup_id"]
     same_testing = review["testing_id"].generation == reading.testing
-    if isinstance(proof, InvitationBackup):
+    if isinstance(proof, InvitationBackup) and proof.snapshot is not None:
         if (
             not same_testing
             or backup != reading.store.backup_record(backup, proof.registration, proof.snapshot)
@@ -1039,7 +1071,7 @@ def refresh_wait(row: MoveRequest, saved: dict[str, JsonValue]) -> dict[str, Jso
         }
     return {
         "refresh": number,
-        "waiting": f"Testing refresh {number} {refresh.stands}.",
+        "waiting": str(refresh.error or f"Testing refresh {number} {refresh.stands}."),
         "next_actor": "Release requester" if refresh.stands in (Stands.REPLACED, Stands.CANCELLED) else "Testing operator",
     }
 
@@ -1128,7 +1160,7 @@ def review_status(env: api.Environment, number: int, *, from_request: bool = Fal
             return Reply(status=409, body=wait | {"review": review.ids[0]} if from_request else wait)
         if review.temporary_hotfix:
             return Reply(status=200, body={"next_actor": str(review["client_id"].name)})
-        reading = observe(review.env, review["product_id"], str(review.build), invited_at=invitation_time(review))
+        reading = observe_review(review)
         if from_request and review.decision:
             return Reply(status=200, body=decision_state(review, env))
         match_review(review, reading)
@@ -1394,6 +1426,11 @@ def render_review(*, number: int | None = None, reply: Reply | None = None) -> h
         "release_schedules": schedules,
         "release_times": release_times,
         "release_now_times": release_now_times,
+        "refresh_checks": {
+            row.id: row.sudo()["testing_id"].ended_at if row["backup_id"] else False
+            for row in shown
+            if row["baseline_id"] and not row.temporary_hotfix and RequestStore.description(row["product_id"].sudo()).odoo
+        },
         "release_pauses": {row.id: row._last_release_pause() for row in pending},  # pyright: ignore[reportPrivateUsage]
         "review_limit": REVIEW_LIMIT,
     }
