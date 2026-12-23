@@ -73,6 +73,8 @@ from launchplane.telling import (
     CAPACITY_CHECK,
     NOBODY,
     OF_A_PART,
+    PREVIOUS_RESTART_EXHAUSTED,
+    PREVIOUS_RESTART_FAILED,
     TO_PUT_BACK,
     Said,
     Witness,
@@ -1167,10 +1169,9 @@ class Lanes:
     @staticmethod
     def require_restart(container: str, by: Witness, *, waiting: bool = False) -> None:
         if container in by.failed_bot_restarts:
-            if waiting and not by.cancel_asked():
-                raise NeedsOperator("The previous version couldn't restart. Cancel rollback to try it once more.")
-            error = NeedsOperator if waiting else Stopped
-            raise error(
+            if waiting:
+                raise NeedsOperator(PREVIOUS_RESTART_EXHAUSTED if by.cancel_asked() else PREVIOUS_RESTART_FAILED)
+            raise Stopped(
                 f"{container} failed its heartbeat after an earlier restart by this request. Starting the bot again opens "
                 "another Discord session, so the Director checks it first."
             )

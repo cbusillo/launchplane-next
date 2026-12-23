@@ -59,6 +59,7 @@
                         <form t-if="scheduled_at" class="mb-3" method="post"
                               t-attf-action="/release-reviews/#{row.id}/decision">
                             <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
+                            <input type="hidden" name="scheduled" t-att-value="requests[row.id]"/>
                             <p>Scheduled for <time t-att-datetime="scheduled_at.isoformat(timespec='seconds') + 'Z'"
                                                    t-out="client_time(row.client_id, scheduled_at)"/>.</p>
                             <p>This release will take the site offline briefly if it starts now.</p>

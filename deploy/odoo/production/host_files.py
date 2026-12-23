@@ -1,6 +1,7 @@
 import json
 import re
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -64,8 +65,24 @@ def check_ports() -> None:
         raise SystemExit("The production web and WebSocket ports must match the door's loopback routes.")
 
 
+def installed_web() -> str:
+    docker = shutil.which("docker")
+    if docker is None:
+        raise SystemExit("Docker is unavailable.")
+    names = subprocess.check_output([docker, "compose", "ps", "-aq", "odoo"], text=True).split()  # noqa: S603
+    service = '{{if eq (index .Config.Labels "com.docker.compose.oneoff") "False"}}{{.Id}}{{end}}'
+    if names:
+        command = [docker, "inspect", "--format", service, *names]
+        names = subprocess.check_output(command, text=True).split()  # noqa: S603
+    if len(names) != 1:
+        raise SystemExit("Cannot identify one installed Odoo service container. Check the control installation.")
+    return names[0]
+
+
 def main() -> None:
     match sys.argv[1:]:
+        case ["installed-web"]:
+            sys.stdout.write(installed_web() + "\n")
         case ["replace", source, target]:
             replace(Path(source), Path(target))
         case ["prune", backups]:
@@ -75,7 +92,7 @@ def main() -> None:
         case ["check-ports"]:
             check_ports()
         case _:
-            raise SystemExit("Supply replace SOURCE TARGET, prune BACKUPS, healthy-images BACKUPS, or check-ports.")
+            raise SystemExit("Supply installed-web, replace SOURCE TARGET, prune BACKUPS, healthy-images BACKUPS, or check-ports.")
 
 
 if __name__ == "__main__":

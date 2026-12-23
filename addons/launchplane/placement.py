@@ -88,8 +88,9 @@ def place_registered_lane(env: api.Environment, product: Product, lane: str, des
             return Reply(
                 status=409, body={"error": "A single-instance product keeps testing on its production host and has no previews."}
             )
+        unchanged = bool(registered and registered["host_id"] == destination)
         source = lane_host(env, name, lane) or target
-        if reason := placement_blocker(env, (name, lane), destination, target, source):
+        if reason := placement_blocker(env, (name, lane), destination, target, source, unchanged=unchanged):
             return Reply(status=409, body={"error": reason})
     except ContainerHostError, DockerException, OSError, ProxyError:
         return Reply(status=503, body={"error": "Could not verify that the current and chosen hosts are ready for placement."})
@@ -104,15 +105,19 @@ def place_registered_lane(env: api.Environment, product: Product, lane: str, des
                 "placement_only": lane != "testing",
             }
         )
-    elif registered["host_id"] != destination:
+    elif not unchanged:
         registered.write({"host_id": destination.id})
     return Reply(status=200, body={"host": str(destination.name)})
 
 
-def placement_blocker(env: api.Environment, lane: Lane, destination: HostRecord, target: Host, source: Host) -> str | None:
+def placement_blocker(
+    env: api.Environment, lane: Lane, destination: HostRecord, target: Host, source: Host, *, unchanged: bool
+) -> str | None:
     with closing(target.connect(process_secrets, reading=True)) as connection:
         if not env.is_admin() and agent_host_is_live(env, destination, connection):
             return "An agent cannot assign a lane to a host that serves Live production."
+        if unchanged:
+            return None
         if reason := occupied_lane(connection, lane):
             return reason
     if source == target:

@@ -1152,8 +1152,6 @@ class BedLanes(Lanes):
         production = self.production_for_testing(request.product)
         with self.production_pbs(request.product) as guest:
             found = [copy for copy in guest.checked_archives(registration) if copy.is_from_production(production)]
-            if any(copy.facts.generation == request.generation and copy.needs_refresh_at(at) for copy in found):
-                raise Stopped("This refresh's production copy is more than 24 hours old. Request a new testing refresh.")
             copies = [copy for copy in found if not copy.needs_refresh_at(at)]
             for copy in copies:
                 self.store.record_replica(registration, copy)
@@ -1164,6 +1162,8 @@ class BedLanes(Lanes):
                 return recheck
             if any(copy.facts.generation == request.generation for copy in copies):
                 raise Stopped("This refresh's PBS archive failed its restore. Request a new testing refresh.")
+            if any(copy.facts.generation == request.generation for copy in found):
+                raise Stopped("This refresh's production copy is more than 24 hours old. Request a new testing refresh.")
             self.request_refresh_archive(request, production, guest, witness)
         raise RefreshWaiting("Waiting for a fresh checked PBS archive. Testing still serves its previous data.", "Storage operator")
 

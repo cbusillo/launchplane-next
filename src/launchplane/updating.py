@@ -13,6 +13,7 @@ from launchplane.odoo import Odoo
 from launchplane.plan import Move
 from launchplane.product import Product
 from launchplane.steps import Done, GiveUp, MoveResult, Outcome, Stop, Wait
+from launchplane.telling import PREVIOUS_RESTART_FAILED
 
 KEPT: Final = (
     "Nothing was switched, and the lane serves from its own data again. What was copied is kept offline, and asking "
@@ -252,7 +253,10 @@ def seal_candidate(move: Move, copy: DataSet) -> Decided:
 
 
 def merge_step(move: Move, of: Copying, copy: DataSet, cancel: steps.Cancel | None) -> Decided:
-    if plan.is_turned_back(cancel):
+    abandoned = move.gate.verdict is Verdict.ABANDONED
+    if abandoned and copy.overlay_state == "merged":
+        return back_step(move, of)
+    if not abandoned and plan.is_turned_back(cancel):
         return steps.TooLate("The candidate passed and the merge is underway. The release is still in maintenance.")
     if copy.copy_of is None or (source := move.lane.data_set(copy.copy_of)) is None:
         return steps.OperatorWait("The site is in maintenance. Its base data set could not be identified.")
@@ -526,7 +530,7 @@ def recover_guest_rollback(move: Move, *, cancelling: bool) -> Decided | None:
     if route.in_maintenance:
         step = reopen_original(move)
         if move.product.single_instance and isinstance(step, steps.OperatorWait) and not cancelling:
-            return steps.OperatorWait("The previous version couldn't restart. Cancel rollback to try it once more.")
+            return steps.OperatorWait(PREVIOUS_RESTART_FAILED)
         return step
     active = lane.active
     if not recovering and active is not None and active.state is InstanceState.RUNNING:

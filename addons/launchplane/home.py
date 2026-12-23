@@ -32,10 +32,13 @@ from launchplane.instance import InstanceState, web_address_of
 from launchplane.judge import Condition, Kind, Standing, Work
 from launchplane.proxy import public_lane_url
 from launchplane.public_check import SITE_UNREACHABLE, Outcome, Result, Target, check_products
-from launchplane.record import Stands
+from launchplane.record import ATTEMPTED, Stands
 from launchplane.running import InstanceAnswer, LaneAnswer, RunningAnswer, WebAddressJudged
+from launchplane.steps import Outcome as MoveOutcome
+from launchplane.updating import FAILED_TO_REOPEN
 
 from . import inventory
+from .backup_work import REOPEN_FAILURES, RESTART_FAILURES
 from .controllers import current as current_request
 from .controllers import product_form_path
 from .decisions import Question, is_director_session
@@ -559,8 +562,63 @@ def failed_over_previous(check: LaneCheck | None, last: MoveRequest, serving: Mo
     return bool(serving and serving.ids[0] < last.ids[0] and serving.stands == Stands.DONE and serving.lane == last.lane)
 
 
-def request_problem(label: str, move: MoveRequest) -> Surface:
-    reason = move.wait_reason or move.error or "Reason unavailable."
+def recovery_failed(move: MoveRequest) -> bool:
+    return move.stands == Stands.FAILED or (
+        move.needs_operator and (move.error in REOPEN_FAILURES or move.error in RESTART_FAILURES)
+    )
+
+
+def missing_installed_addon(move: MoveRequest, error: str) -> bool:
+    if not move["rollback_to_id"]:
+        return False
+    attempted = ATTEMPTED[Work.MOVE].format(lane=move.lane, product=move.product, build=move.build)
+    prefix = f"{attempted} stopped: The earlier build is missing installed addons: "
+    names, separator, next_step = error.removeprefix(prefix).partition(". Production was left as it was. ")
+    return (
+        error.startswith(prefix)
+        and bool(separator)
+        and next_step == "Test and release a hotfix that keeps those addons' code."
+        and all(name.isidentifier() for name in names.split(", "))
+    )
+
+
+def recovery_failure_reason(move: MoveRequest, target: str, previous: str) -> str:
+    error = str(move.error or "")
+    if error in REOPEN_FAILURES:
+        return f"{previous} couldn't run on today's data." if previous else FAILED_TO_REOPEN
+    if error in RESTART_FAILURES:
+        return f"{previous or 'The previous version'} couldn't restart."
+    answer: dict[str, Any] = move["answer"] or {}
+    match answer.get("outcome"):
+        case MoveOutcome.PUBLIC_CHECK_FAILED:
+            return f"{target or 'The requested version'} didn't pass the public check."
+        case MoveOutcome.CHECK_FAILED:
+            return (
+                f"{target or 'The requested version'} didn't pass its checks."
+                if move["rollback_to_id"]
+                else "It didn't pass its checks."
+            )
+        case MoveOutcome.BACKGROUND_SERVICE_FAILED:
+            return (
+                f"A background service for {target} didn't start correctly."
+                if target
+                else "A background service didn't start correctly."
+            )
+        case _:
+            if missing_installed_addon(move, error):
+                return f"{target or 'The earlier version'} is missing an installed add-on."
+            return "Launchplane couldn't tell why."
+
+
+def request_problem(
+    label: str, move: MoveRequest, *, failure_summary: bool = False, target: str = "", previous: str = ""
+) -> Surface:
+    recovery = move.lane == "production" and (move["rollback_to_id"] or move["release_review_id"].temporary_hotfix)
+    reason = (
+        recovery_failure_reason(move, target, previous)
+        if failure_summary or (recovery and (recovery_failed(move) or move.needs_operator))
+        else move.wait_reason or move.error or "Reason unavailable."
+    )
     return Surface(label, reason, move.ids[0], move.next_actor or "Control administrator")
 
 
