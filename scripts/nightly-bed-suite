@@ -71,24 +71,28 @@ if [[ -n $previous ]] && qualified=$(deploy/odoo/production/release --bed-pass-r
     exit $?
 fi
 
-serving=$(read_serving) || {
-    echo "Could not read production at $release_page. Retry when it answers."
-    exit 1
-}
-revision_pattern='^[0-9a-f]{40}$'
-if [[ ! $serving =~ $revision_pattern && $serving == 'No release needs attention.' ]]; then
-    serving=${3:-}
+if serving=$(read_serving); then
+    revision_pattern='^[0-9a-f]{40}$'
+    if [[ $serving == 'No release needs attention.' ]]; then
+        serving=${3:-}
+    fi
+    if [[ ! $serving =~ $revision_pattern ]]; then
+        echo 'Check the production origin. For an older door, supply its verified serving SHA.'
+        exit 1
+    fi
+    if ! git merge-base --is-ancestor "$serving" "$sha"; then
+        echo 'Choose the serving main commit or a descendant.'
+        exit 1
+    fi
+    if [[ $serving == "$sha" ]]; then
+        follow_release
+        exit $?
+    fi
+    echo "Release $sha from serving $serving"
+    git --no-pager log --oneline "$serving..$sha"
+else
+    echo "Production did not answer. The installed updater will check the local revision before releasing $sha."
 fi
-if [[ ! $serving =~ $revision_pattern ]] || ! git merge-base --is-ancestor "$serving" "$sha"; then
-    echo 'Choose the serving main commit or a descendant. For an older door, supply its verified serving SHA.'
-    exit 1
-fi
-if [[ $serving == "$sha" ]]; then
-    follow_release
-    exit $?
-fi
-echo "Release $sha from serving $serving"
-git --no-pager log --oneline "$serving..$sha"
 
 repository=cbusillo/launchplane-next
 build=$(uv run python -m launchplane.git_host "$repository" "ghcr.io/$repository" "$sha")
