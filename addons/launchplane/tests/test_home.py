@@ -398,6 +398,9 @@ class TestHome(TransactionCase):
                 row = next(row for row in self._dashboard()["rows"] if row["id"] == product.id)
                 self.assertEqual(row["stage"], labels[use] if use != LIVE else "")
                 self.assertEqual(row["production"]["label"], Outcome.HEALTHY)
+            product.production_use = PRELAUNCH
+            records(self.env, LaneRegistration).create({"product_id": product.id, "name": "testing"})
+            self.assertNotIn(product.id, home.public_targets(self.env))
 
     def test_initial_registration_survives_missing_inventory_without_claiming_health(self) -> None:
         product = self._product(PRODUCT)
@@ -968,21 +971,26 @@ class TestHome(TransactionCase):
             cancels=[],
         )
         snapshot = Snapshot(b"", {}, {}, {}, {}, {})
-        products = {name: self._product(name) for name in ("outage", "failed-update", "stale-check", "rolling-out")}
+        products = {name: self._product(name) for name in ("outage", "failed-update", "stale-check", "rolling-out", "testing-first")}
+        outside = products["testing-first"]
+        outside.public_address = "https://example.com"
+        home.save_public_checks(self.env, home.public_targets(self.env), {outside.ids[0]: Result(Outcome.HEALTHY, at=now)})
+        records(self.env, LaneRegistration).create({"product_id": outside.id, "name": "testing"})
         working = self._move(products["rolling-out"], stands="working")
         original = self._move(products["failed-update"])
         failed = self._move(products["failed-update"], stands="failed", release_original="failed-update-web")
         self._move(products["failed-update"], stands="cancelled")
         for name, product in products.items():
-            key = name, "production"
+            lane_name = "testing" if product == outside else "production"
+            key = name, lane_name
             addresses = answer.web_addresses
-            answering = name != "outage"
+            answering = name not in {"outage", "testing-first"}
             host = web_address_of(*key)
             generation = original.generation if name == "failed-update" else working.generation if name == "rolling-out" else name
             part = InstanceAnswer(
                 container=f"{name}-web",
                 product=name,
-                lane="production",
+                lane=lane_name,
                 state=InstanceState.RUNNING,
                 generation=str(generation),
                 build="private-image-hash",
@@ -994,7 +1002,7 @@ class TestHome(TransactionCase):
                 WebAddressJudged(
                     web_address=host,
                     product=name,
-                    lane="production",
+                    lane=lane_name,
                     sends_to_container=part.container,
                     answers=answering,
                     shows_back_soon_page=False,
@@ -1006,7 +1014,7 @@ class TestHome(TransactionCase):
             answer.lanes.append(
                 LaneAnswer(
                     product=name,
-                    lane="production",
+                    lane=lane_name,
                     condition=Condition.GOOD,
                     work=None,
                     a_move_is_at_work=False,
@@ -1030,6 +1038,9 @@ class TestHome(TransactionCase):
             rows = {row["name"]: row for row in self._dashboard()["rows"]}
         read.assert_called_once()
         self.assertEqual(rows["outage"]["production"]["label"], "Down")
+        self.assertEqual(rows["testing-first"]["testing"]["label"], "Down")
+        card = rows["testing-first"]["production"]
+        self.assertEqual((card["label"], card["url"]), ("Healthy", outside.public_address))
         self.assertEqual(rows["failed-update"]["production"]["label"], "Release failed")
         self.assertEqual(rows["failed-update"]["production"]["serving"], original.display_name)
         self.assertEqual(rows["failed-update"]["production"]["url"], public_lane_url(web_address_of("failed-update", "production")))
