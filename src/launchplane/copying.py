@@ -68,7 +68,7 @@ def can_replace_unhealthy_web(lane: LaneReading) -> bool:
         and (
             failure is None
             or (failure.state is PageState.DOWN and failure.responding_container in (None, active.container))
-            or (active.state is InstanceState.STOPPED and failure.state is PageState.UNREAD)
+            or (active.state in (InstanceState.STOPPED, InstanceState.RESTARTING) and failure.state is PageState.UNREAD)
         )
     )
 
@@ -83,12 +83,16 @@ def begin_step(copying: Copying, *, release_copy: bool = False, replacing_unheal
             finding
             for finding in found
             if finding.kind not in {Kind.PUBLIC_PAGE, Kind.PAGE_NOT_CHECKED, Kind.NOT_ANSWERING}
-            and (finding.kind != Kind.STOPPED or finding.subject != active.container)
+            and not (
+                finding.subject == active.container
+                and (finding.kind == Kind.STOPPED or (finding.kind == Kind.NOT_RUNNING and active.state is InstanceState.RESTARTING))
+            )
         ]
     elif (failure := lane.web_address_failure) and failure.unconfirmed:
         file = lane.route.file
         if (
-            failure.state is PageState.NO_HEADER
+            not replacing_unhealthy
+            and failure.state is PageState.NO_HEADER
             and isinstance(file, WrittenRoute)
             and not file.identified
             and is_loaded_as_written(lane.route)

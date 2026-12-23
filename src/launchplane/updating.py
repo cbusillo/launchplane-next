@@ -503,8 +503,11 @@ def recover_guest_rollback(move: Move) -> Decided | None:
         return problem
     if route.in_maintenance:
         return reopen_original(move)
-    if not recovering and lane.active and lane.active.state is InstanceState.RUNNING and lane.web_address_failure is None:
-        return None
+    if lane.active and lane.active.state is InstanceState.RUNNING:
+        if (failure := lane.web_address_failure) is not None and failure.unconfirmed:
+            return steps.ReadPageAgain(failure.why)
+        if not recovering and failure is None:
+            return None
     if recovering:
         return Done(
             move.answer(outcome=Outcome.CHECK_FAILED, error="The earlier version failed its check. The previous version reopened.")
@@ -523,11 +526,11 @@ def decide(move: Move, cancel: steps.Cancel | None = None, inspect: Callable[[Da
     route = move.lane.route
     if move.gate.verdict is Verdict.COMMITTED:
         return finish_step(move, cancel)
+    recovering = route.in_maintenance and route.installed_by.partition(" ")[0] == move.generation
     if (
         move.requested_rollback
         and move.product.guest_backup_only
-        and move.gate.verdict is Verdict.NONE
-        and not plan.is_turned_back(cancel)
+        and (recovering or (move.gate.verdict is Verdict.NONE and not plan.is_turned_back(cancel)))
         and (failure := recover_guest_rollback(move)) is not None
     ):
         return failure

@@ -1035,9 +1035,9 @@ class Lanes:
         def handoff(action: Action, by: Witness) -> Event:
             nonlocal previous
             if isinstance(action, steps.StartStopped):
-                self.require_restart(action.container, by)
+                self.require_restart(action.container, by, waiting=requested_rollback)
             if isinstance(action, steps.StartInstance | steps.StartStopped):
-                current = self.writer(target.product, target.lane)
+                current = self.writer(target.product, target.lane, previous=previous_release[0] if previous_release else None)
                 previous = previous or current
                 self.pause_writer(current, by)
                 if self.outside is not None and isinstance(action, steps.StartInstance):
@@ -1091,7 +1091,7 @@ class Lanes:
         self.resume_writer(previous, product, by)
 
     # Each lane of a bot has its own Discord identity, so a bot's writer is the one running copy in its lane.
-    def writer(self, name: str, lane: str) -> RunningInstance | None:
+    def writer(self, name: str, lane: str, *, previous: RunningInstance | None = None) -> RunningInstance | None:
         host = self.host.read_for_move((name, lane))
         copies = [
             part for part in host.instances if part.product == name and part.lane == lane and part.state != InstanceState.STOPPED
@@ -1101,7 +1101,17 @@ class Lanes:
         if not copies:
             return None
         current = copies[0]
-        if current.is_update or not current.lane or current.state != InstanceState.RUNNING or current.other_image:
+        known_restart = (
+            previous is not None
+            and current.state is InstanceState.RESTARTING
+            and (current.container, current.generation, current.build) == (previous.container, previous.generation, previous.build)
+        )
+        if (
+            current.is_update
+            or not current.lane
+            or current.other_image
+            or (current.state != InstanceState.RUNNING and not known_restart)
+        ):
             raise Stopped(f"Confirm the current writer {current.container} before moving {name}.")
         return current
 
@@ -1135,9 +1145,10 @@ class Lanes:
         return any(part.container == container and part.generation != generation for part in parts)
 
     @staticmethod
-    def require_restart(container: str, by: Witness) -> None:
+    def require_restart(container: str, by: Witness, *, waiting: bool = False) -> None:
         if container in by.failed_bot_restarts:
-            raise Stopped(
+            error = NeedsOperator if waiting else Stopped
+            raise error(
                 f"{container} failed its heartbeat after an earlier restart by this request. Starting the bot again opens "
                 "another Discord session, so the Director checks it first."
             )

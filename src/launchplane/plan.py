@@ -595,7 +595,14 @@ def prepare(move: Move) -> Step[MoveResult] | CannotPutBack:
     lane, candidate, done = move.lane, move.candidate, move.done
     if (wait := own_named_by_route(move)) is not None:
         return wait
-    refused = next((event for event in done if isinstance(event, CheckRefused)), None)
+    refused = next(
+        (
+            event
+            for event in done
+            if isinstance(event, CheckRefused) or (move.requested_rollback and isinstance(event, StartRefused))
+        ),
+        None,
+    )
     if refused is not None:
         return (
             Done(move.answer(outcome=Outcome.CHECK_FAILED, error=refused.report)) if candidate is None else discard(move, candidate)

@@ -5553,6 +5553,8 @@ class TestReleaseReviews(HttpCase):
         row.invalidate_recordset()
         self.assertEqual(row["host_id"], production)
         row.write({"stands": Stands.WORKING, "host_id": testing.id})
+        active_attempt = records(self.env, AttemptRecord).create({"request_id": row.id})
+        active_attempt.flush_recordset()
         row.flush_recordset()
         migrate(self.env.cr, "")
         row.invalidate_recordset()
