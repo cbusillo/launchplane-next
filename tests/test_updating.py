@@ -888,7 +888,7 @@ def test_database_hotfix_stays_closed_when_the_candidate_public_check_and_origin
     target = BUILD_A.model_copy(update={"lane": "production"})
     lanes, proxy, old = serving(target)
     mount_release_overlays(monkeypatch, proxy)
-    address = web_address_of(target.product, target.lane)
+    public_address = web_address_of(target.product, target.lane)
     original = proxy.host.instances[old]
     check = proxy.why_web_address_fails
 
@@ -900,7 +900,7 @@ def test_database_hotfix_stays_closed_when_the_candidate_public_check_and_origin
 
     monkeypatch.setattr(proxy, "why_web_address_fails", failed_public)
     candidate = BUILD_B.model_copy(update={"lane": "production", "settings_revision": TK_UPDATING.settings_revision})
-    with pytest.raises(NeedsOperator):
+    with pytest.raises(NeedsOperator, match="The Director decides how to recover"):
         lanes.move_with_backup(
             candidate,
             GENERATION,
@@ -912,8 +912,8 @@ def test_database_hotfix_stays_closed_when_the_candidate_public_check_and_origin
             writes=ReleaseWriteCheck(lambda _: None, lambda _: None),
             replacing_unhealthy=True,
         )
-    assert proxy.gate.verdict(address, GENERATION).verdict is Verdict.COMMITTED
-    assert proxy.loaded_to(address) == BACK_SOON
+    assert proxy.gate.verdict(public_address, GENERATION).verdict is Verdict.COMMITTED
+    assert proxy.loaded_to(public_address) == BACK_SOON
 
 
 @pytest.mark.parametrize("original_events", [False, True], ids=["legacy-threaded", "worker-mode"])
@@ -1443,7 +1443,7 @@ def test_failed_rollback_keeps_only_a_healthy_previous_build_serving(
     current = BUILD_A.model_copy(update={"lane": "production", "build": "website:current", "published": database})
     lanes, proxy, old = serving(current, product=product)
     previous = proxy.host.instances[old]
-    address = web_address_of(current.product, current.lane)
+    public_address = web_address_of(current.product, current.lane)
     if database:
         mount_release_overlays(monkeypatch, proxy)
     earlier = product.model_copy(update={"health_path": "/earlier"})
@@ -1468,7 +1468,7 @@ def test_failed_rollback_keeps_only_a_healthy_previous_build_serving(
             proxy.failing.add(container)
 
     if not previous_healthy:
-        proxy.not_answering[address] = "The previous site stopped answering."
+        proxy.not_answering[public_address] = "The previous site stopped answering."
 
     proxy.while_checking = fail_candidate
     target = current.model_copy(update={"build": "website:earlier", "settings_revision": earlier.settings_revision})
@@ -1496,8 +1496,8 @@ def test_failed_rollback_keeps_only_a_healthy_previous_build_serving(
         assert result.container_receiving_visitors == old
     assert candidate_checked
     assert not database or candidate_checked[0] not in (None, previous.data_set)
-    assert proxy.loaded_to(address) == (old if previous_healthy else BACK_SOON)
-    assert proxy.gate.verdict(address, GENERATION).verdict is Verdict.NONE
+    assert proxy.loaded_to(public_address) == (old if previous_healthy else BACK_SOON)
+    assert proxy.gate.verdict(public_address, GENERATION).verdict is Verdict.NONE
 
 
 @pytest.mark.parametrize("cancel", [False, True])
@@ -1620,7 +1620,7 @@ def test_bot_rollback_stays_closed_if_the_candidate_cannot_start_and_the_prior_h
         roll_back(1, first())
     assert proxy.loaded_to(address) == BACK_SOON
     with pytest.raises(NeedsOperator):
-        roll_back(2, replace(first(2), failed_bot_restarts=(old,)))
+        roll_back(2, replace(first(2), failed_bot_restarts=frozenset({old})))
     assert proxy.loaded_to(address) == BACK_SOON
     assert proxy.host.instances[old].state is STOPPED
 
@@ -1659,7 +1659,7 @@ def test_recovery_replaces_the_unhealthy_web_process_only_when_the_source_is_kno
     current = BUILD_A.model_copy(update={"lane": "production"})
     lanes, proxy, old = serving(current)
     mount_release_overlays(monkeypatch, proxy)
-    address = web_address_of(current.product, current.lane)
+    public_address = web_address_of(current.product, current.lane)
     original = proxy.host.instances[old]
     if outage in {"stopped", "restarting"}:
         original = original.model_copy(update={"state": InstanceState(outage)})
@@ -1701,12 +1701,12 @@ def test_recovery_replaces_the_unhealthy_web_process_only_when_the_source_is_kno
         reason = "network.*not quiet" if outage == "unknown writer" else "different container"
         with pytest.raises(Stopped, match=reason):
             recover()
-        assert proxy.loaded_to(address) == old
+        assert proxy.loaded_to(public_address) == old
         assert not [action for action in proxy.host.actions if action.startswith("clone ")]
     else:
         result = recover()
         assert result.outcome is Outcome.SWITCHED
-        assert proxy.loaded_to(address) == result.container_receiving_visitors
+        assert proxy.loaded_to(public_address) == result.container_receiving_visitors
         backup.assert_called()
 
 

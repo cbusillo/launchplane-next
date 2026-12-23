@@ -36,7 +36,7 @@ from launchplane.record import (
 from launchplane.secret_boundary import JsonValue
 from launchplane.sizing import SIZE_SETTING
 from launchplane.telling import Witness
-from launchplane.worker import carried_out
+from launchplane.worker import carried_out, failed_bot_restarts
 
 from .backups import ReleaseInvitation
 from .boundary import history_for_request, process_secrets, read_admission_gate
@@ -384,10 +384,15 @@ def cancel_on_host(env: api.Environment, visible: MoveRequest) -> http.Response:
         if (
             kept.rollback_to_id
             and kept.cancel_refused
+            and kept.stands == Stands.WORKING
             and visible.needs_operator
             and product_description(visible["accepted_description"]).single_instance
         ):
-            reason += " This cancellation allows one retry of the previous bot."
+            reason = "The switch already happened."
+            if not failed_bot_restarts(kept):
+                reason += " Launchplane will try the previous bot once more."
+            else:
+                reason += " Open the request to see why production could not reopen."
         return error_response(reason, HTTPStatus.CONFLICT)
     return located(kept, number, HTTPStatus.OK if kept.stands == Stands.CANCELLED else HTTPStatus.ACCEPTED)
 

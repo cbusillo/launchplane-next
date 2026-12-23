@@ -506,7 +506,8 @@ def recover_guest_rollback(move: Move, *, cancelling: bool) -> Decided | None:
         if move.product.single_instance and isinstance(step, steps.OperatorWait) and not cancelling:
             return steps.OperatorWait("The previous bot did not restart. Cancel rollback to let Launchplane try it once more.")
         return step
-    if not recovering and lane.active and lane.active.state is InstanceState.RUNNING:
+    active = lane.active
+    if not recovering and active is not None and active.state is InstanceState.RUNNING:
         failure = lane.web_address_failure
         if failure is None or failure.unconfirmed:
             return None
@@ -533,12 +534,10 @@ def decide(move: Move, cancel: steps.Cancel | None = None, inspect: Callable[[Da
         move.requested_rollback
         and move.product.guest_backup_only
         and (recovering or (move.gate.verdict is Verdict.NONE and not plan.is_turned_back(cancel)))
-        and (
-            failure := recover_guest_rollback(move, cancelling=plan.is_turned_back(cancel) or move.gate.verdict is Verdict.ABANDONED)
-        )
-        is not None
     ):
-        return failure
+        cancelling = plan.is_turned_back(cancel) or move.gate.verdict is Verdict.ABANDONED
+        if (recovery := recover_guest_rollback(move, cancelling=cancelling)) is not None:
+            return recovery
     protected = move.backup_registration is not None and move.product.database is not None
     settings_move = applying_testing_settings(move)
     if move.first_production or (not protected and not move.product.update and not settings_move):
