@@ -1,7 +1,10 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <templates xml:space="preserve">
     <t t-name="launchplane.HotfixDialog">
-        <Dialog title="'Start temporary hotfix?'" size="'sm'">
+        <Dialog title="this.props.title" size="'sm'">
+            <div t-if="this.props.held" class="alert alert-warning" role="note">
+                Releases are on hold for this product. Start this hotfix anyway? Other releases stay on hold.
+            </div>
             <p class="text-prewrap" t-out="this.props.body"/>
             <label for="lp_hotfix_reason" class="form-label">Reason for the hotfix</label>
             <textarea id="lp_hotfix_reason" class="form-control" rows="2" maxlength="4000"

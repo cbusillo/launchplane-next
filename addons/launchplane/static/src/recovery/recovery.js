@@ -12,7 +12,7 @@ const PRIMARY = "btn-primary lp_recovery_primary";
 class HotfixDialog extends Component {
     static template = "launchplane.HotfixDialog";
     static components = { Dialog };
-    props = useProps({ body: t.string(), submit: t.function(), close: t.function() });
+    props = useProps({ title: t.string(), body: t.string(), held: t.boolean(), submit: t.function(), close: t.function() });
     reason = signal("");
     busy = signal(false);
 
@@ -58,6 +58,9 @@ function recoveryAction(env, { params }) {
         if (params.build) {
             fields.set("build", params.build);
             fields.set("reason", reason);
+            if (params.hold_revision) {
+                fields.set("hold_revision", params.hold_revision);
+            }
         }
         let reply, result;
         try {
@@ -82,8 +85,13 @@ function recoveryAction(env, { params }) {
     }
 
     if (params.decision === "hotfix") {
+        const held = Boolean(params.hold_revision);
         dialogs.add(HotfixDialog, {
-            body: `${live} ${_t("Put %s on production before the Client decides.", params.target)}\n\n${data}`,
+            title: held ? _t("Start hotfix") : _t("Start temporary hotfix?"),
+            body: held && params.live
+                ? `${_t("Put %s in place of %s before the Client decides.", params.target, params.live)} ${data}`
+                : `${live} ${_t("Put %s on production before the Client decides.", params.target)}\n\n${data}`,
+            held,
             submit,
         });
     } else if (params.decision === "rollback") {

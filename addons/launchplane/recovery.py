@@ -16,7 +16,7 @@ from . import inventory
 from .controllers import current
 from .home import LaneCheck, address_down, fresh_observation, observe, release_title, request_problem
 from .release_reviews import completed
-from .reports import LIVE, Product
+from .reports import LIVE, Product, release_hold_revision
 from .requests import MoveRequest, records
 from .rollback import signed_in_director
 from .store import RequestStore
@@ -283,7 +283,12 @@ class LaneRecovery(models.Model):
         if action == "rollback" and (target := reading.rollback):
             params.update(url=f"/lanes/{name}/production/rollback", number=live.id, target=version(target))
         elif action == "hotfix" and (target := reading.hotfix):
-            params.update(url=f"/lanes/{name}/production/hotfix", build=target.build, target=version(target))
+            params.update(
+                url=f"/lanes/{name}/production/hotfix",
+                build=target.build,
+                target=version(target),
+                hold_revision=release_hold_revision(self["product_id"]),
+            )
         elif action == "stop" and reading.can_stop:
             params.update(url=f"/requests/{pending.id}/rollback/cancel", target=version(pending))
         else:
