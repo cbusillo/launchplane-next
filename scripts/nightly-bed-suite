@@ -72,13 +72,17 @@ if [[ -n $previous ]] && qualified=$(deploy/odoo/production/release --bed-pass-r
 fi
 
 legacy_serving=${3:-}
+reported=''
 compare_serving() {
     local serving revision_pattern='^[0-9a-f]{40}$'
     serving=$(read_serving) || return 1
     if [[ $serving == 'No release needs attention.' ]]; then
         serving=$legacy_serving
     fi
-    [[ $serving =~ $revision_pattern ]] || return 1
+    if [[ ! $serving =~ $revision_pattern ]]; then
+        echo 'Check the production origin. For an older door, supply its verified serving SHA.'
+        exit 1
+    fi
     if ! git merge-base --is-ancestor "$serving" "$sha"; then
         echo 'Choose the serving main commit or a descendant.'
         exit 1
@@ -87,8 +91,11 @@ compare_serving() {
         follow_release
         exit $?
     fi
-    echo "Release $sha from serving $serving"
-    git --no-pager log --oneline "$serving..$sha" || exit 1
+    if [[ $serving != "$reported" ]]; then
+        echo "Release $sha from serving $serving"
+        git --no-pager log --oneline "$serving..$sha" || exit 1
+        reported=$serving
+    fi
 }
 compare_serving || echo 'Production revision unavailable. Testing can start. Publication still needs a serving revision.'
 
@@ -151,10 +158,16 @@ if [[ $(git rev-parse HEAD) != "$sha" || -n $(git status --porcelain) ]]; then
     echo "The tested checkout changed during qualification."
     exit 1
 fi
-compare_serving || {
-    echo "No receipt published. Could not confirm production at $release_page. For an older door, supply its verified serving SHA."
-    exit 1
+confirm_before_publication() {
+    local delay
+    for delay in 0 30 30; do
+        sleep "$delay"
+        if compare_serving; then return 0; fi
+    done
+    echo "No receipt published. Restore readback at $release_page before requesting another full run."
+    return 1
 }
+confirm_before_publication
 blob=$(git hash-object -w --stdin < "$run/receipt.json")
 tree=$(printf '100644 blob %s\tbed-suite-pass\n' "$blob" | git mktree)
 parents=(-p "$sha")
