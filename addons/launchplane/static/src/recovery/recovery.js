@@ -75,10 +75,6 @@ function recoveryAction(env, { params }) {
             showError(
                 result.error || _t("Launchplane refused the request. Refresh the production lane and check what is running.")
             );
-            if (reply.status === 409) {
-                void actions.doAction("soft_reload");
-                return true;
-            }
             return false;
         }
         void actions.doAction("soft_reload");

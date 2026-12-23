@@ -4768,10 +4768,11 @@ class TestReleaseReviews(HttpCase):
         accepted = release_reviews.publish_review(self.env, self.product, planned, "Planned update")
         accepted._save_decision(self.client.ids[0], "accept", "")  # pyright: ignore[reportPrivateUsage]
         scheduled = self.store.keep_accepted(accepted, proof, self.client.ids[0])
-        self.product.write({"releases_held": True})
         picked = self.store.take_up(scheduled.ids[0])
         if picked is None:
             raise AssertionError("The worker did not pick up the planned release.")
+        self.store.release_recovery(str(scheduled.generation), source.container)
+        self.product.write({"releases_held": True})
         self.assertEqual(self.store.release_permission(str(scheduled.generation)), RELEASE_HELD)
         self.store.leave_open(picked.attempt, RELEASE_HELD, waiting_for="Control administrator")
         consent = hotfix.release_hold_revision(self.product)
@@ -4800,6 +4801,7 @@ class TestReleaseReviews(HttpCase):
         self.assertTrue(self.product.releases_held)
         self.assertEqual(scheduled.stands, Stands.WAITING)
         self.assertFalse(scheduled["replaced_by_id"])
+        self.assertFalse(scheduled.release_original)
         self.assertEqual(self.store.release_permission(str(scheduled.generation)), RELEASE_HELD)
         self.assertIn(number, [row.id for row in self.store.next_up()])
         scheduled.retry_at = False
@@ -4816,6 +4818,10 @@ class TestReleaseReviews(HttpCase):
             None,
             decided=Verdict.COMMITTED,
         )
+        scheduled.retry_at = False
+        self.assertIsNone(self.store.take_up(scheduled.ids[0]))
+        self.assertEqual(scheduled.stands, Stands.WAITING)
+        self.assertEqual(scheduled.error, RELEASE_HELD)
         self.product.write({"releases_held": False})
         self.product.write({"releases_held": True})
         self.assertEqual(self.store.release_permission(str(emergency.generation)), RELEASE_HOLD_CHANGED)
@@ -4827,6 +4833,8 @@ class TestReleaseReviews(HttpCase):
         self.assertEqual(self.store.release_permission(str(undo.generation)), RELEASE_HELD)
         self.assertEqual(scheduled.stands, Stands.WAITING)
         self.assertIn(undo.id, [row.id for row in self.store.next_up()])
+        self.assertIsNone(self.store.take_up(undo.ids[0]))
+        self.assertEqual(undo.stands, Stands.WAITING)
 
     def test_rollback_cancel_refuses_an_ordinary_production_request(self) -> None:
         fixture = self._rollback_fixture()

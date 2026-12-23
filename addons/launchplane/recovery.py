@@ -81,14 +81,14 @@ def check_failed(row: MoveRequest) -> bool:
 def waiting_line(row: MoveRequest, action: str, ongoing: str, target: str) -> str:
     if isinstance(row.cancel_asked_at, datetime) and not row.cancel_refused:
         return f"Asked to stop at {eastern(row.cancel_asked_at)}. The {action.lower()} has not stopped yet."
+    attempt = row["attempt_ids"][-1:]
+    if row.stands == Stands.WORKING and attempt and not attempt.ended_at and not row.overdue and not row.needs_operator:
+        return f"{ongoing} to {target}. Started {eastern(attempt['create_date'])}."
     if row.error == RELEASE_HELD:
         return f"{action} to {target} is on hold."
     if row.error or row.needs_operator or row.overdue:
         reason = request_problem("Waiting", row).reason.replace("The lane worker", "Launchplane")
         return f"{action} to {target} is waiting. {reason}"
-    attempt = row["attempt_ids"][-1:]
-    if row.stands == Stands.WORKING and attempt:
-        return f"{ongoing} to {target}. Started {eastern(attempt['create_date'])}."
     return f"{action} to {target} is waiting to start."
 
 

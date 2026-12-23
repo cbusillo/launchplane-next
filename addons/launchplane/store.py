@@ -1605,7 +1605,7 @@ class RequestStore:
             again = row.stands == "working"
             if not again:
                 try:
-                    if self.wait_for_release_hours(row, now):
+                    if self.wait_for_release_hold(row, now) or self.wait_for_release_hours(row, now):
                         return None
                 except Refused as error:
                     row.write(
@@ -1629,6 +1629,26 @@ class RequestStore:
             row.write({"stands": "working", "retry_at": False} | waiting)
             attempt = records(env, AttemptRecord).create({"request_id": request})
             return Taken(attempt["id"], again)
+
+    @staticmethod
+    def wait_for_release_hold(row: MoveRequest, now: datetime) -> bool:
+        if (
+            row.lane != "production"
+            or not (row["release_review_id"] or row["rollback_to_id"])
+            or row["hotfix_hold_revision"]
+            or not row["product_id"].releases_held
+        ):
+            return False
+        row.write(
+            {
+                "error": RELEASE_HELD,
+                "waiting_for": "Control administrator",
+                "waiting_since": row.waiting_since or now,
+                "wait_error_digest": wait_fingerprint(RELEASE_HELD),
+                "retry_at": now + timedelta(seconds=SECONDS_BEFORE_TAKING_UP_AGAIN),
+            }
+        )
+        return True
 
     @staticmethod
     def wait_for_release_hours(row: MoveRequest, now: datetime) -> bool:

@@ -278,6 +278,8 @@ def release_blocker(pending: MoveRequest, build: str) -> MoveRequest:
 
 
 def can_park_held_release(row: MoveRequest) -> bool:
+    attempt = row["attempt_ids"][-1:]
+    parked_attempt = attempt["saved_ended"] == "unfinished" and (row.error == RELEASE_HELD or waits_for_release_window(row))
     return bool(
         row.lane == "production"
         and row["release_review_id"]
@@ -285,14 +287,14 @@ def can_park_held_release(row: MoveRequest) -> bool:
         and not row.cancel_asked_at
         and not row.release_switch_sent
         and not row["release_backup_task"]
-        and (row.stands == Stands.WAITING or row.error == RELEASE_HELD or waits_for_release_window(row))
+        and (row.stands == Stands.WAITING or parked_attempt)
         and not row["attempt_ids"]["event_ids"].filtered("saved_action")
     )
 
 
 def keep_held_releases(pending: MoveRequest) -> MoveRequest:
     held = pending.filtered(can_park_held_release)
-    held.filtered(lambda row: row.stands == Stands.WORKING).write({"stands": Stands.WAITING})
+    held.filtered(lambda row: row.stands == Stands.WORKING).write({"stands": Stands.WAITING, "release_original": False})
     return pending - held
 
 
@@ -301,8 +303,8 @@ def admit_accepted(
 ) -> MoveRequest:
     pending = release_work(review, lock=True)
     if hold_revision:
-        if keep_held_releases(pending):
-            raise Refused("Another operation is already waiting or working on testing or production.")
+        if blocker := keep_held_releases(pending)[:1]:
+            raise Refused(f"Request {blocker.id} is still waiting or working. Check it before starting the hotfix.")
         return store.keep_accepted(review, proof, actor, hold_revision=hold_revision)
 
     blockers = pending.filtered(lambda row: not waits_for_release_window(row)) if review.temporary_hotfix else pending
