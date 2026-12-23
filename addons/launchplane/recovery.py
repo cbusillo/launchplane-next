@@ -110,38 +110,39 @@ def check_failed(row: MoveRequest) -> bool:
     return row.stands == Stands.FAILED and answer.get("outcome") == Outcome.CHECK_FAILED
 
 
-def waiting_line(row: MoveRequest, action: str, ongoing: str, target: str) -> str:
+def waiting_line(row: MoveRequest, action: str, ongoing: str) -> str:
     if isinstance(row.cancel_asked_at, datetime) and not row.cancel_refused:
-        return f"Asked to stop at {eastern(row.cancel_asked_at)}. The {action.lower()} has not stopped yet."
+        return f"Asked to stop at {eastern(row.cancel_asked_at)}. The request has not stopped yet."
     attempt = row["attempt_ids"][-1:]
     if row.stands == Stands.WORKING and attempt and not attempt.ended_at and not row.overdue and not row.needs_operator:
-        return f"{ongoing} to {target}. Started {eastern(attempt['create_date'])}."
+        return f"{ongoing}. Started {eastern(attempt['create_date'])}."
     if row.error == RELEASE_HELD:
-        return f"{action} to {target} is on hold."
+        return f"{action} is on hold."
     if row.error or row.needs_operator or row.overdue:
-        return f"{action} to {target} is paused."
-    return f"{action} to {target} is waiting to start."
+        return f"{action} is paused."
+    return f"{action} is waiting to start."
 
 
 def progress(row: MoveRequest, live: MoveRequest, confirmed_at: datetime | None, maintenance: bool) -> str:
     rollback = bool(row["rollback_to_id"])
-    action, ongoing = ("Rollback", "Rolling back") if rollback else ("Hotfix", "Starting hotfix")
     target = version(row)
+    action = f"Rollback to {target}" if rollback else f'The hotfix "{target}"'
+    ongoing = f"Rolling back to {target}" if rollback else f'Starting hotfix "{target}"'
     if maintenance and row.needs_operator and row.stands in (*ACTIVE, Stands.FAILED):
         if rollback:
             return f"Rollback to {target} failed."
         if failed_to_reopen(row):
             return "Hotfix failed. The previous version couldn't run on today's data."
     if row.stands in ACTIVE:
-        return waiting_line(row, action, ongoing, target)
+        return waiting_line(row, action, ongoing)
     if row.stands == Stands.CANCELLED:
-        return f"{action} to {target} stopped."
+        return f"{action} stopped."
     if row.stands == Stands.FAILED:
         if rollback and not maintenance and confirmed_at and live == row["rollback_of_id"]:
             return f"Rollback failed. {version(live)} is still live."
-        return f"{action} to {target} failed."
+        return f"{action} failed."
     if row.stands == Stands.DONE and live.ids == row.ids and not confirmed_at:
-        return f"{action} to {target} finished. The site has not passed its public check."
+        return f"{action} finished. The site has not passed its public check."
     return ""
 
 
