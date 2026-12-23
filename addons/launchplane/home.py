@@ -4,7 +4,7 @@ import logging
 import re
 from ast import literal_eval
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from os import environ
@@ -90,15 +90,19 @@ def latest_public_checks(env: api.Environment, products: list[int]) -> dict[int,
     return {row["product_id"].id: row for row in rows}
 
 
+def public_target(product: Product, registered: Collection[str]) -> Target | None:
+    managed = "production" in registered if product.production_use == LIVE else bool(registered or product["host_id"])
+    if managed or not (address := product.public_address):
+        return None
+    return Target(address, product_description(product["description"]).health_path)
+
+
 def public_targets(env: api.Environment) -> dict[int, Target]:
-    products = records(env, Product).search([("public_address", "!=", False), ("host_id", "=", False)])
-    registrations = records(env, LaneRegistration).search([("product_id", "in", products.ids)])
-    managed = set(registrations["product_id"].ids)
-    return {
-        row.ids[0]: Target(row["public_address"], product_description(row["description"]).health_path)
-        for row in products
-        if row.ids[0] not in managed
-    }
+    products = records(env, Product).search([("public_address", "!=", False)])
+    registered: dict[int, set[str]] = defaultdict(set)
+    for lane in records(env, LaneRegistration).search([("product_id", "in", products.ids)]):
+        registered[lane["product_id"].id].add(str(lane.name))
+    return {row.ids[0]: target for row in products if (target := public_target(row, registered[row.ids[0]]))}
 
 
 @dataclass(frozen=True)
@@ -620,8 +624,12 @@ def product_row(
     testing, production = cards.pop("testing"), cards.pop("production")
     details = product.sudo() if is_watch_viewer(product.env) else product
     host = details["host_id"]
-    if not description.single_instance and not host and not registered and not checks and (address := details["public_address"]):
-        production = public_card(production, Target(address, description.health_path), public)
+    if (
+        not description.single_instance
+        and (details.production_use == LIVE or not checks)
+        and (target := public_target(details, registered))
+    ):
+        production = public_card(production, target, public)
     previews_unread = not cards and host and (observed.unavailable or host.name in observed.failed_hosts)
     backup = (
         describe_backup(
