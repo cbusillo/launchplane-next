@@ -825,7 +825,7 @@ class ContainerHost:
             )
         except ContainerHostError:
             if rollback == "live":
-                return replace(action, modules=())
+                return action
             raise
         paths = action.target.run.environment["ODOO_ADDONS_PATH"]
         with attempting("Reading installed addon code in the requested build", self.address):

@@ -224,7 +224,7 @@ def test_an_unreadable_live_addon_list_does_not_suppress_the_rollback_copy_check
     host = database_made(docker)
     docker.containers.by_name[DATABASE].answers = [ExecResult(1), ExecResult(1)]
     target = TARGET.model_copy(update={"lane": "production", "run": TK.run})
-    assert host.read_odoo_update(ReadOdooUpdate(target, DATABASE, rollback="live")).modules == ()
+    assert host.read_odoo_update(ReadOdooUpdate(target, DATABASE, rollback="live")).modules is None
     with pytest.raises(ContainerHostError, match="Reading installed addons"):
         host.read_odoo_update(ReadOdooUpdate(target, DATABASE, rollback="copy"))
 

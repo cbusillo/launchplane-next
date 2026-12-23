@@ -1567,44 +1567,56 @@ def test_rollback_stops_before_a_pause_only_when_the_live_addon_check_finds_a_mi
             assert proxy.loaded_to(address) == old
             if live_readable:
                 raise RollbackAddonsMissing("Installed addon later_addon is missing.")
-            return replace(action, modules=())
+            return action
         assert proxy.loaded_to(address) == BACK_SOON
         return replace(action, modules=("retained_addon",))
 
     monkeypatch.setattr(proxy.host, "read_odoo_update", read_addons)
     mount_release_overlays(monkeypatch, proxy)
     backup = Mock()
+    tell = Mock()
 
     def roll_back() -> steps.MoveResult:
         return lanes.move_with_backup(
-            target, GENERATION, 1, first(), backup=(11, backup), original=TK, original_instance=original, requested_rollback=True
+            target,
+            GENERATION,
+            1,
+            first(tell=tell),
+            backup=(11, backup),
+            original=TK,
+            original_instance=original,
+            requested_rollback=True,
+            writes=ReleaseWriteCheck(lambda _: None, lambda _: None),
         )
 
     if live_readable:
-        monkeypatch.setattr(lanes, "move", lambda *_args: roll_back())
+
+        def accepted_move(_target: LaneBuild, _generation: str, _attempt: int, _witness: Witness) -> steps.MoveResult:
+            return roll_back()
+
+        monkeypatch.setattr(lanes, "move", accepted_move)
         cleanup = Mock()
         monkeypatch.setattr(lanes, "clean_up", cleanup)
+        fence = Mock(wraps=lanes.fence)
+        monkeypatch.setattr(lanes, "fence", fence)
         record = Mock()
         record.read.return_value = None
         request = Mock(product=current.product, lane="production", build=target.build, work=Work.MOVE, generation=GENERATION)
         assert Worker(record, lanes, Mock()).ended_or_left_open(request, 1, first(), False)
         assert "later_addon" in record.end.call_args.args[3]
         cleanup.assert_not_called()
+        fence.assert_called_once_with(current.product, "production", GENERATION, 1)
         assert phases == ["live"]
         assert proxy.loaded_to(address) == old
         assert proxy.host.actions == []
         assert proxy.gate.verdict(address, GENERATION).verdict is Verdict.NONE
     else:
-
-        def fail_candidate(container: str) -> None:
-            if container != old:
-                proxy.failing_its_kind.add(container)
-
-        proxy.while_checking = fail_candidate
-        assert roll_back().outcome == Outcome.CHECK_FAILED
+        result = roll_back()
+        assert result.outcome == Outcome.SWITCHED
         assert phases == ["live", "copy"]
         backup.assert_called()
-        assert proxy.loaded_to(address) == old
+        assert proxy.loaded_to(address) == result.container_receiving_visitors != old
+        assert any("addon list could not be read" in str(event.args[0]) for event in tell.call_args_list)
 
 
 @pytest.mark.parametrize("kind", ["database", "website", "bot", "hotfix"])

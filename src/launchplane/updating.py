@@ -33,11 +33,7 @@ def update_scope(move: Move, database: str, *, live: bool = False) -> tuple[str,
     rollback = ("live" if live else "copy") if move.target.lane == "production" and move.requested_rollback else None
     read = steps.ReadOdooUpdate(move.target, database, rollback=rollback)
     return next(
-        (
-            event.modules
-            for event in move.done
-            if isinstance(event, steps.ReadOdooUpdate) and event == read and event.modules is not None
-        ),
+        (event.modules or () for event in move.done if isinstance(event, steps.ReadOdooUpdate) and event == read),
         read,
     )
 

@@ -374,6 +374,8 @@ def taken_and_told(action: Action, take: Take, witness: Witness, *, back: bool) 
     except (ContainerHostError, ProxyError) as error:
         by.tell_of_step(named(action), str(error))
         raise
+    if isinstance(event, steps.ReadOdooUpdate) and event.rollback == "live" and event.modules is None:
+        by.tell("The serving addon list could not be read. The rollback will check its copy.", None)
     if isinstance(action, steps.PrepareBuild | steps.ReadOdooUpdate):
         return event
     did, refusal = told(action, event)
