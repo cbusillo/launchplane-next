@@ -266,8 +266,26 @@ def release_blocker(pending: MoveRequest, build: str) -> MoveRequest:
     )[:1]
 
 
-def admit_accepted(store: RequestStore, review: ReleaseReview, proof: ReleaseInvitation, actor: int) -> MoveRequest:
+def waits_on_held_production(row: MoveRequest) -> bool:
+    return bool(
+        row.lane == "production"
+        and row.stands == Stands.WAITING
+        and not row.release_switch_sent
+        and not row["hotfix_hold_revision"]
+        and (row["release_review_id"] or row["rollback_to_id"])
+        and not row["settings_source_id"]
+    )
+
+
+def admit_accepted(
+    store: RequestStore, review: ReleaseReview, proof: ReleaseInvitation, actor: int, *, hold_revision: str = ""
+) -> MoveRequest:
     pending = release_work(review, lock=True)
+    if hold_revision:
+        if pending.filtered(lambda row: not waits_on_held_production(row)):
+            raise Refused("Another operation is already waiting or working on testing or production.")
+        return store.keep_accepted(review, proof, actor, hold_revision=hold_revision)
+
     blockers = pending.filtered(lambda row: not waits_for_release_window(row)) if review.temporary_hotfix else pending
     if release_blocker(blockers, proof.build):
         raise Refused("An operation is already waiting or working on testing or production.")
@@ -292,7 +310,13 @@ def owns_disposable_request(env: api.Environment, row: MoveRequest) -> bool:
 
 
 def cancel_request(
-    env: api.Environment, number: int, *, forward: bool = False, director_session: bool = False, settings_only: bool = False
+    env: api.Environment,
+    number: int,
+    *,
+    forward: bool = False,
+    director_session: bool = False,
+    settings_only: bool = False,
+    rollback_only: bool = False,
 ) -> http.Response:
     if not can_operate(env):
         return error_response("An operator is required to cancel a move.", HTTPStatus.FORBIDDEN)
@@ -301,6 +325,8 @@ def cancel_request(
         return error_response(f"Launchplane's record holds no request {number}.", HTTPStatus.NOT_FOUND)
     if settings_only and not visible.sudo()["settings_source_id"]:
         return error_response("Name a production bot settings request.", HTTPStatus.UNPROCESSABLE_CONTENT)
+    if rollback_only and not visible["rollback_to_id"]:
+        return error_response("Name a rollback request.", HTTPStatus.UNPROCESSABLE_CONTENT)
     if problem := cancellation_permission(env, visible, director_session=director_session):
         return error_response(problem, HTTPStatus.FORBIDDEN)
     if forward:

@@ -1,3 +1,6 @@
+from __future__ import annotations
+
+from datetime import datetime
 from typing import Any, Literal, Self
 
 from odoo import api, fields, models
@@ -13,6 +16,13 @@ PRELAUNCH = "prelaunch"
 FIRST_LIVE_RELEASE = "first_live_release"
 LIVE = "live"
 PRODUCTION_USES = [(PRELAUNCH, "Prelaunch"), (FIRST_LIVE_RELEASE, "First live release"), (LIVE, "Live")]
+
+
+def release_hold_revision(product: Product) -> str:
+    if not product["releases_held"]:
+        return ""
+    revision = product["write_date"]
+    return revision.isoformat() if isinstance(revision, datetime) else ""
 
 
 class Product(models.Model):

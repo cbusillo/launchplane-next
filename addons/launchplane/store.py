@@ -81,7 +81,7 @@ from .backups import (
 from .description import product_description
 from .people import can_work_on, is_director, is_seat
 from .provenance import resolve
-from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, has_client_release
+from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, has_client_release, release_hold_revision
 from .reports import Product as ProductRecord
 from .requests import (
     PREVIEW,
@@ -288,6 +288,9 @@ def next_on_lane(lane: MoveRequest) -> MoveRequest:
     working = next((row for row in lane if row.stands == Stands.WORKING), None)
     if working:
         return working
+    override = lane.filtered("hotfix_hold_revision")[:1]
+    if override:
+        return override
     move = next((row for row in lane if row.work != Work.REFRESH), lane[0])
     if move.agent_move:
         releasing = protects_release(move)
@@ -933,7 +936,7 @@ class RequestStore:
         )
 
     @staticmethod
-    def release_refusal(product: ProductRecord, review: ReleaseReview) -> str | None:
+    def release_refusal(product: ProductRecord, review: ReleaseReview, *, hold_revision: str = "") -> str | None:
         if product["client_id"] != review["client_id"]:
             return "The recorded Client no longer authorizes this release."
         if not review._matches_production_use():  # pyright: ignore[reportPrivateUsage]
@@ -944,7 +947,9 @@ class RequestStore:
             return "This acceptance was superseded by a rollback."
         if review._was_rejected():  # pyright: ignore[reportPrivateUsage]
             return RELEASE_REJECTED
-        return RELEASE_HELD if product["releases_held"] else None
+        if product["releases_held"] and not (hold_revision and hold_revision == release_hold_revision(product)):
+            return RELEASE_HELD
+        return None
 
     def release_permission(self, generation: str) -> str | None:
         with self.transaction() as env:
@@ -978,7 +983,8 @@ class RequestStore:
             return "The temporary hotfix needs a recorded start from the Director."
         if row.stands == Stands.REPLACED:
             return "A newer accepted release replaced this request."
-        return self.release_refusal(product, review)
+        hold_revision = row["hotfix_hold_revision"] if not original and review.temporary_hotfix else ""
+        return self.release_refusal(product, review, hold_revision=hold_revision)
 
     def check_bot_settings_request(self, row: MoveRequest, product: ProductRecord) -> str | None:
         if not row["asked_by_id"] or not is_director(row.env(user=row["asked_by_id"].ids[0], su=False)):
@@ -987,7 +993,7 @@ class RequestStore:
             return "The product no longer declares a single-instance bot."
         return RELEASE_HELD if product["releases_held"] else None
 
-    def keep_accepted(self, review: ReleaseReview, proof: ReleaseInvitation, actor: int) -> MoveRequest:
+    def keep_accepted(self, review: ReleaseReview, proof: ReleaseInvitation, actor: int, *, hold_revision: str = "") -> MoveRequest:
         env = review.env
         product = self.registration(env, proof.product, proof.registration)
         model = records(env, MoveRequest)
@@ -1011,6 +1017,7 @@ class RequestStore:
                 "build": proof.build,
                 "work": Work.MOVE.value,
                 "release_review_id": review.id,
+                "hotfix_hold_revision": hold_revision or False,
                 "release_client_id": review["client_id"].id,
                 "asked_by_id": actor,
                 "asked_by": self.gate.clean(env["res.users"].browse(actor)["name"]),
@@ -1985,6 +1992,7 @@ class RequestStore:
         if (
             not (request["release_review_id"] or request["rollback_to_id"])
             or request["release_retry"]
+            or request["hotfix_hold_revision"]
             or answer.get("outcome") != Outcome.NOT_UPDATED
             or not request.release_original
             or answer.get("container_receiving_visitors") != request.release_original

@@ -4743,6 +4743,62 @@ class TestReleaseReviews(HttpCase):
             self.assertEqual(review["decided_by_id"], self.client)
             self.assertEqual(row.search_count([("release_review_id", "=", review_number)]), 1)
 
+    def test_held_hotfix_keeps_the_waiting_release_held(self) -> None:
+        first = records(self.env, ReleaseReview).browse(self.number)
+        _, reading = self._tested_hotfix(first)
+        director = self._director()
+        actor = self.env(user=director.ids[0], su=False)
+        accepted = release_reviews.publish_review(self.env, self.product, reading, "Planned update")
+        accepted._save_decision(self.client.ids[0], "accept", "")  # pyright: ignore[reportPrivateUsage]
+        scheduled = self.store.keep_accepted(accepted, reading.proof, self.client.ids[0])
+        self.product.write({"releases_held": True})
+        consent = hotfix.release_hold_revision(self.product)
+        values: dict[str, JsonValue] = {
+            "product": str(self.product.name),
+            "build": BASELINE,
+            "reason": "The checkout page is down.",
+            "key": "held-hotfix",
+        }
+        with patch.object(hotfix, "observe", return_value=reading) as observe:
+            self.assertEqual(hotfix.hotfix_from_session(actor, values).status, 409)
+            self.assertEqual(hotfix.hotfix_from_session(actor, values | {"hold_revision": "earlier hold"}).status, 409)
+            client = self.env(user=self.client.ids[0], su=False)
+            confirmed = values | {"hold_revision": consent}
+            self.assertEqual(hotfix.hotfix_from_session(client, confirmed).status, 403)
+            observe.assert_not_called()
+
+            opened = hotfix.hotfix_from_session(actor, confirmed)
+            self.assertEqual(opened.status, 202, opened.body)
+            self.assertEqual(hotfix.hotfix_from_session(actor, confirmed).body, opened.body)
+            self.assertEqual(hotfix.hotfix_from_session(actor, values).status, 409)
+            self.assertEqual(hotfix.hotfix_from_session(actor, confirmed | {"key": "second hotfix"}).status, 409)
+
+        number = cast(int, cast(dict[str, JsonValue], opened.body)["request"])
+        emergency = records(self.env, MoveRequest).browse(number)
+        self.assertTrue(self.product.releases_held)
+        self.assertEqual(scheduled.stands, Stands.WAITING)
+        self.assertFalse(scheduled["replaced_by_id"])
+        self.assertEqual(self.store.release_permission(str(scheduled.generation)), RELEASE_HELD)
+        self.assertIn(number, [row.id for row in self.store.next_up()])
+        self.assertIsNone(self.store.release_permission(str(emergency.generation)))
+        self.env.cr.execute(
+            "UPDATE launchplane_product SET write_date = write_date + interval '1 second' WHERE id = %s", (self.product.id,)
+        )
+        self.product.invalidate_recordset(["write_date"])
+        self.assertEqual(self.store.release_permission(str(emergency.generation)), RELEASE_HELD)
+        self.assertEqual(self.store.release_permission(str(scheduled.generation)), RELEASE_HELD)
+
+    def test_rollback_cancel_refuses_an_ordinary_production_request(self) -> None:
+        fixture = self._rollback_fixture()
+        self._sign_in(self._director())
+        with patch.object(moves, "forward_operation") as forward:
+            response = self.url_open(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+                f"/requests/{fixture.original.id}/rollback/cancel", data={"csrf_token": self.csrf_token()}
+            )
+        forward.assert_not_called()
+        self.assertEqual(response.status_code, 422)
+        self.assertEqual(response.json()["error"], "Name a rollback request.")
+
     def _reject_hotfix(self, review: ReleaseReview, live: RunningInstance, *, reason: str = "Orders still fail.") -> MoveRequest:
         self._sign_in(self.client)
         with (
