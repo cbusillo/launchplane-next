@@ -1577,7 +1577,7 @@ class RequestStore:
     @staticmethod
     def ready_for_turn(row: MoveRequest, now: datetime) -> bool:
         if row.needs_operator and failed_to_reopen(row):
-            return bool(row.cancel_asked_at and not row.retry_at)
+            return bool(row.cancel_asked_at and not row.retry_at and row.waiting_for != "Director")
         return not row.retry_at or row.retry_at <= now
 
     def next_up(self) -> list[Request]:
@@ -1757,8 +1757,11 @@ class RequestStore:
             since = request.waiting_since if request.error == error and request.waiting_since else now
             if waiting_for and request.work == Work.REFRESH:
                 self.wait_for_refresh(request, now)
-            retry = now + timedelta(seconds=SECONDS_BEFORE_TAKING_UP_AGAIN)
-            if waiting_for == "Release window":
+            retry: datetime | Literal[False] = now + timedelta(seconds=SECONDS_BEFORE_TAKING_UP_AGAIN)
+            if needs_operator and isinstance(error, str) and failed_to_reopen(request, reason=error):
+                after_start = isinstance(request.cancel_asked_at, datetime) and request.cancel_asked_at > row["create_date"]
+                retry, waiting_for = False, None if after_start else "Director"
+            elif waiting_for == "Release window":
                 try:
                     retry = self.next_release_at(request, now.replace(tzinfo=UTC)).replace(tzinfo=None)
                 except Refused as refused:
@@ -2115,7 +2118,12 @@ class RequestStore:
             return as_request(row)
 
     def cancel_locked(self, row: MoveRequest, by: int) -> None:
-        if row.stands in ENDED or row.cancel_asked_at:
+        if row.stands in ENDED:
+            return
+        parked = row.needs_operator and failed_to_reopen(row)
+        if row.cancel_asked_at:
+            if parked and (row.waiting_for == "Director" or row.retry_at):
+                row.write({"waiting_for": False, "retry_at": False})
             return
         now = datetime.now(UTC).replace(tzinfo=None)
         values: dict[str, Any] = {
@@ -2124,6 +2132,8 @@ class RequestStore:
             "cancel_asked_by": self.gate.clean(actor_label(row.env, by)),
             "retry_at": False,
         }
+        if parked:
+            values["waiting_for"] = False
         if row.stands == Stands.WAITING:
             row.record_end(Stands.CANCELLED, values | {"answer": PutBack().model_dump()}, at=now)
         else:

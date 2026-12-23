@@ -5243,6 +5243,47 @@ class TestReleaseReviews(HttpCase):
         self.assertIsNone(self.store.take_up(undo.ids[0]))
         self.assertEqual(undo.stands, Stands.WAITING)
 
+    def test_late_cancel_names_the_version_and_allows_another_checked_recovery(self) -> None:
+        fixture = self._rollback_fixture()
+        fixture.original["release_review_id"].changes = "Release 18"
+        self._sign_in(self._director())
+        with patch.object(rollback, "read_production", return_value=rollback.ProductionReading(fixture.active, True)):
+            opened = self._post_rollback(fixture.original)
+        self.assertEqual(opened.status_code, 202, opened.text)
+        number = opened.json()["request"]
+        row = records(self.env, MoveRequest).browse(number)
+        taken = self.store.take_up(number)
+        if taken is None:
+            raise AssertionError("The rollback did not start.")
+        self.store.release_recovery(str(row.generation), fixture.active.container)
+        self.store.leave_open(taken.attempt, FAILED_TO_REOPEN, needs_operator=True)
+        self.assertEqual(row.waiting_for, "Director")
+        self.assertFalse(row.retry_at)
+
+        def forward(env: api.Environment, operation: Operation, arguments: dict[str, JsonValue]) -> http.Response:
+            reply = self._socket(env, operation, arguments, seconds=45)
+            return moves.json_response(reply.body, HTTPStatus(reply.status))
+
+        lanes = Mock()
+        lanes.abandon.return_value = "The switch already happened."
+        lanes.gate.return_value.verdict.return_value.verdict = Verdict.COMMITTED
+        with (
+            patch.object(moves, "forward_operation", side_effect=forward),
+            patch.object(moves, "execution", return_value=nullcontext((Mock(), self.store, lanes))),
+        ):
+            for _ in range(2):
+                response = self.url_open(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+                    f"/requests/{number}/rollback/cancel", data={"csrf_token": self.csrf_token()}
+                )
+                self.assertEqual(response.status_code, 409, response.text)
+                self.assertEqual(response.json()["code"], "cancel_too_late")
+                self.assertIn("Release 18", response.json()["error"])
+                next_attempt = self.store.take_up(number)
+                if next_attempt is None:
+                    raise AssertionError("The Director could not ask Launchplane to reopen the previous version.")
+                self.store.leave_open(next_attempt.attempt, FAILED_TO_REOPEN, needs_operator=True)
+                self.assertIsNone(self.store.take_up(number))
+
     def test_rollback_cancel_refuses_an_ordinary_production_request(self) -> None:
         fixture = self._rollback_fixture()
         self._sign_in(self._director())

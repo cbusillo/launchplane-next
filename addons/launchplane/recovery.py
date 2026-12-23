@@ -160,7 +160,7 @@ class Recovery:
 
     @property
     def can_stop(self) -> bool:
-        return bool(self.pending["rollback_to_id"] and not self.pending.cancel_asked_at)
+        return bool(self.pending["rollback_to_id"] and (not self.pending.cancel_asked_at or self.pending.waiting_for == "Director"))
 
     @property
     def recently_finished(self) -> bool:

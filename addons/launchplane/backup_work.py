@@ -79,13 +79,13 @@ def current_production(lane: LaneReading) -> RunningInstance:
     return serving
 
 
-def failed_to_reopen(row: MoveRequest) -> bool:
+def failed_to_reopen(row: MoveRequest, *, reason: str | None = None) -> bool:
     return bool(
         row
         and row.lane == "production"
         and row.product != CONTROL_PRODUCT
         and (row["rollback_to_id"] or row["release_review_id"].temporary_hotfix)
-        and row.error
+        and (reason if reason is not None else row.error)
         in (
             FAILED_TO_REOPEN,
             "The earlier build could not serve the current data. The Director decides how to recover.",
