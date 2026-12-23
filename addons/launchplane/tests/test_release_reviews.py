@@ -5499,9 +5499,18 @@ class TestReleaseReviews(HttpCase):
         self.assertEqual(ordinary_progress.latest, ordinary)
         self.assertNotIn("Rollback", progress(ordinary_progress.latest, ordinary_progress.live, None, True))
         old.stands = Stands.REPLACED
-        ordinary.write({"stands": Stands.FAILED, "error": FAILED_TO_REOPEN, "needs_operator": True})
+        ordinary.write(
+            {
+                "stands": Stands.WORKING,
+                "error": FAILED_TO_REOPEN,
+                "needs_operator": True,
+                "cancel_asked_at": now.replace(tzinfo=None),
+            }
+        )
         self.assertIn("Open View details", screen(ordinary).maintenance_next_step)
-        self.assertIn("Open Requests", screen(ordinary, route_known=False).maintenance_next_step)
+        unknown_owner = screen(ordinary, route_known=False)
+        self.assertIn("Open Requests", unknown_owner.maintenance_next_step)
+        self.assertTrue(unknown_owner.should_refresh)
         review = fixture.original["release_review_id"]
         review.temporary_hotfix = True
         ordinary.write({"stands": Stands.WORKING, "release_review_id": review.id, "error": RELEASE_HELD, "needs_operator": False})

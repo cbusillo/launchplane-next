@@ -131,7 +131,8 @@ def is_recovery_request(row: MoveRequest) -> bool:
 def retry_pending(row: MoveRequest) -> bool:
     asked = row.cancel_asked_at
     if (
-        not isinstance(asked, datetime)
+        not row["rollback_to_id"]
+        or not isinstance(asked, datetime)
         or row.stands != Stands.WORKING
         or not row.needs_operator
         or row.error == PREVIOUS_RESTART_EXHAUSTED
@@ -226,6 +227,10 @@ class Recovery:
             and not pending.release_switch_sent
             and pending.release_verdict in (False, Verdict.NONE)
         )
+
+    @property
+    def should_refresh(self) -> bool:
+        return bool(self.maintenance or self.pending or (self.recently_finished and not self.confirmed))
 
     @property
     def recently_finished(self) -> bool:
@@ -369,7 +374,7 @@ class LaneRecovery(models.Model):
                     recovery_can_hotfix=bool(reading.hotfix),
                     recovery_can_stop=reading.can_stop,
                     recovery_retry_label=f"Try {reading.retry_label} again" if reading.retry_label else False,
-                    recovery_refresh=bool(reading.pending or reading.open_testing or (reading.recently_finished and not confirmed)),
+                    recovery_refresh=reading.should_refresh,
                     recovery_open_requests=reading.maintenance and not latest,
                     recovery_open_testing=reading.open_testing
                     or bool(check_failed(latest) and not latest["rollback_to_id"] and not reading.maintenance),
