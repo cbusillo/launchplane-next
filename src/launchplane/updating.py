@@ -33,10 +33,10 @@ type Decided = plan.Step[MoveResult] | plan.StepBack | steps.CannotPutBack
 def update_scope(move: Move, database: str, *, live: bool = False) -> tuple[str, ...] | steps.ReadOdooUpdate:
     rollback = ("live" if live else "copy") if move.target.lane == "production" and move.requested_rollback else None
     read = steps.ReadOdooUpdate(move.target, database, rollback=rollback)
-    return next(
-        (event.modules or () for event in move.done if isinstance(event, steps.ReadOdooUpdate) and event == read),
-        read,
-    )
+    for event in move.done:
+        if isinstance(event, steps.ReadOdooUpdate) and event == read:
+            return event.modules or ()
+    return read
 
 
 def given_up(move: Move) -> str | None:
