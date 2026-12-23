@@ -266,6 +266,7 @@ def test_a_new_lane_of_an_odoo_product_gets_a_files_volume_before_its_database_a
 
 def test_a_candidate_that_answers_and_fails_the_check_of_its_kind_is_removed_and_the_lane_keeps_what_it_served() -> None:
     proxy = PretendProxy(PretendHost())
+    proxy.host.odoo_update_modules = ()
     serving = moved_to_a(proxy)
     proxy.failing_its_kind = {f"site-testing-{number}" for number in range(100)} - {serving}
     moved = lanes_on(proxy, TK).move(BUILD_B, GENERATION, 1)

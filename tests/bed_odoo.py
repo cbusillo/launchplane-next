@@ -36,7 +36,7 @@ from tests.bed import (
     retire,
     visitor_url,
 )
-from tests.odoo_product import ATTACHMENT, ATTACHMENT_BYTES, MODULES, TK, TK_UPDATING
+from tests.odoo_product import ATTACHMENT, ATTACHMENT_BYTES, MODULES, TK
 from tests.recorded_git_host import ANSWERS, LATER_RUN, PORT, RUN, build_of
 
 PUBLISHER = "/run/launchplane-proof/publisher"
@@ -59,8 +59,7 @@ WRITTEN = "Written "
 # The watch's product once its lead is written: its check reads the lead's own attachment, and its releases update a module.
 UPDATING = TK.model_copy(
     update={
-        "odoo": TK_UPDATING.odoo
-        and TK_UPDATING.odoo.model_copy(update={"attachment": LEAD_FILE, "sha256": hashlib.sha256(LEAD_BYTES).hexdigest()})
+        "odoo": TK.odoo and TK.odoo.model_copy(update={"attachment": LEAD_FILE, "sha256": hashlib.sha256(LEAD_BYTES).hexdigest()})
     }
 )
 # Run by Odoo's own shell in an instance: the lead and its attachment as that instance's Odoo reads them.

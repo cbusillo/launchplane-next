@@ -9,6 +9,7 @@ from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.copying import Copying
 from launchplane.instance import BACK_SOON, DataSet, DataSetUse, InstanceState, LaneReading, RunningInstance, Verdict, WrittenRoute
 from launchplane.judge import Judgement, Work, bot_mount_of, is_loaded_as_written, judge
+from launchplane.odoo import Odoo
 from launchplane.plan import Move
 from launchplane.steps import Done, GiveUp, MoveResult, Outcome, Stop, Wait
 
@@ -25,6 +26,18 @@ MOST_DELETIONS: Final = 2
 COPIED_FROM: Final = "Kept: the lane's data was copied from it by an earlier release."
 MODULE_UPDATE_SUFFIX: Final = "-update"
 type Decided = plan.Step[MoveResult] | plan.StepBack | steps.CannotPutBack
+
+
+def update_scope(move: Move, database: str) -> tuple[str, ...] | steps.ReadOdooUpdate:
+    read = steps.ReadOdooUpdate(move.target, database)
+    return next(
+        (
+            event.modules
+            for event in move.done
+            if isinstance(event, steps.ReadOdooUpdate) and event == read and event.modules is not None
+        ),
+        read,
+    )
 
 
 def given_up(move: Move) -> str | None:
@@ -59,9 +72,15 @@ def candidate_step(move: Move, copy: DataSet) -> steps.Action | Stop:
     same_build = applying_testing_settings(move) and any(
         part.data_set == source.data_set and part.build == move.target.build for part in lane.instances
     )
-    if same_build or not move.product.update or any(isinstance(each, steps.Update) for each in move.done):
-        return steps.StartInstance(move.target, move.fresh.container, use, move.generation)
-    return steps.Update(move.target, f"{move.fresh.container}{MODULE_UPDATE_SUFFIX}", use, move.product.update, move.generation)
+    if not same_build and move.product.odoo is not None and not any(isinstance(each, steps.Update) for each in move.done):
+        scope = update_scope(move, use.database_container)
+        if isinstance(scope, steps.ReadOdooUpdate):
+            return scope
+        if scope:
+            return steps.Update(
+                move.target, f"{move.fresh.container}{MODULE_UPDATE_SUFFIX}", use, Odoo.update_command(scope), move.generation
+            )
+    return steps.StartInstance(move.target, move.fresh.container, use, move.generation)
 
 
 # What the release started on the copy goes first, through the gate, and the copy's server stops. Then the lane comes
@@ -481,7 +500,7 @@ def decide(move: Move, cancel: steps.Cancel | None = None, inspect: Callable[[Da
         return finish_step(move, cancel)
     protected = move.backup_registration is not None and move.product.database is not None
     settings_move = applying_testing_settings(move)
-    if move.first_production or (not protected and not move.product.update and not settings_move):
+    if move.first_production or (not protected and move.product.odoo is None and not settings_move):
         return plan.decide_move(move, cancel)
     if (step := plan.loading_step(move.judged)) is not None:
         return step
@@ -493,7 +512,26 @@ def decide(move: Move, cancel: steps.Cancel | None = None, inspect: Callable[[Da
         return plan.decide_move(move, cancel)
     if (stopped := open_copy_result(move, of)) is not None:
         return stopped
+    if move.product.odoo is not None and (step := before_odoo_copy(move, cancel, required=protected or settings_move)) is not None:
+        return step
     return begin_update(move, of, protected, settings_move, cancel)
+
+
+def before_odoo_copy(move: Move, cancel: steps.Cancel | None, *, required: bool) -> Decided | None:
+    active = move.instance(move.lane.route.written)
+    if active is None or active.build == move.target.build:
+        return None if required else plan.decide_move(move, cancel)
+    data = move.lane.data_set(active.data_set)
+    if data is None or len(data.databases) != 1 or not data.databases[0].accepts_connections:
+        if data is not None:
+            problem = plan.prepared(move.judged, data.data_set, None, move.product, move.done)
+            if isinstance(problem, Stop):
+                return problem
+        return Stop("The database serving the lane could not be read for the addon update.")
+    scope = update_scope(move, data.databases[0].container)
+    if isinstance(scope, steps.ReadOdooUpdate):
+        return scope
+    return None if scope or required else plan.decide_move(move, cancel)
 
 
 def begin_update(move: Move, of: Copying, protected: bool, settings_move: bool, cancel: steps.Cancel | None) -> Decided:

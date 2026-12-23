@@ -51,7 +51,6 @@ def fixture_data(repo: str, *, odoo: bool) -> dict[str, Any]:
         | {
             "addons_path": ADDONS_PATH,
             "modules": ["website", "lp_journey"],
-            "update": ["lp_journey"],
             "attachment": "journey-check",
             "sha256": hashlib.sha256(ATTACHMENT).hexdigest(),
             "first_start": {"attachment": base64.b64encode(ATTACHMENT).decode()},

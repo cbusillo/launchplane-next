@@ -12,11 +12,11 @@ from launchplane.container_host import RUN_ONCE_DEADLINE_SECONDS, ContainerHost
 from launchplane.data_set import RULES_AS_READ
 from launchplane.docker_answers import EVENTS_LABEL, CommandResult, ContainerHostError, ContainerHostRefused
 from launchplane.instance import DataSet, DataSetUse, LaneBuild
-from launchplane.odoo import FILES_PATH, UPDATE_DEADLINE_SECONDS
+from launchplane.odoo import FILES_PATH, UPDATE_DEADLINE_SECONDS, Odoo
 from launchplane.proxy import CheckFailed
 from launchplane.steps import Update
 from launchplane.storage import DATA, Storage
-from tests.odoo_product import TK, TK_UPDATING
+from tests.odoo_product import TK
 from tests.pretend_host import GENERATION
 from tests.recording_docker import ExecResult, RecordingContainer, RecordingDocker, as_docker_client
 from tests.test_container_host import (
@@ -131,7 +131,7 @@ def test_a_build_that_starts_by_itself_is_given_no_command_user_or_volume_also_o
     assert set(cast("dict[str, str]", options["environment"])) == {"PGHOST", "PGPORT", "PGDATABASE", "PGUSER", "PGPASSWORD"}
 
 
-UPDATE = [*TK_UPDATING.update]
+UPDATE = list(Odoo.update_command(("tk_website",)))
 UPDATER = f"{WEB}-update"
 
 

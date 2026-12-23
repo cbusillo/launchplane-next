@@ -75,8 +75,10 @@ class Product(BaseModel, extra="forbid", frozen=True):
     def settings_revision(self) -> str:
         return self.revision(exclude_unset=False)
 
-    def revision(self, *, exclude_unset: bool) -> str:
+    def revision(self, *, exclude_unset: bool, earlier_update: list[str] | None = None) -> str:
         facts = self.model_dump(mode="json", exclude={"publisher", "bridge", SIZE_SETTING}, exclude_unset=exclude_unset)
+        if earlier_update is not None and self.odoo is not None:
+            facts["odoo"]["update"] = earlier_update
         return sha256(json.dumps([facts, self.testing_settings], sort_keys=True).encode()).hexdigest()
 
     @model_validator(mode="after")
@@ -169,8 +171,3 @@ class Product(BaseModel, extra="forbid", frozen=True):
             events=self.odoo is not None and events,
             heartbeat=self.single_instance,
         )
-
-    # A product whose releases change its data says how. With no command, a release is made on the data its lane has.
-    @property
-    def update(self) -> tuple[str, ...]:
-        return self.odoo.update_command if self.odoo is not None and self.odoo.update else ()

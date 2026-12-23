@@ -43,6 +43,29 @@ SETTINGS: Final = {
 }
 # How long an update may take. Its lane shows the back soon page for that long.
 UPDATE_DEADLINE_SECONDS: Final = 600
+READ_ADDON_SCOPE: Final = r"""import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, '/odoo')
+from odoo.modules.module import Manifest, initialize_sys_path
+from odoo.tools import config
+
+config.parse_config(['-c', '/dev/null', '--addons-path', sys.argv[1]], setup_logging=False)
+initialize_sys_path()
+core = {Path(config.addons_base_dir).resolve(), Path(config.addons_community_dir).resolve()}
+local = {Path(path).resolve() for path in config['addons_path']} - core
+updates, missing = [], []
+for name in json.loads(sys.argv[2]):
+    manifest = Manifest.for_addon(name, display_warning=False)
+    if manifest is None or not manifest['installable']:
+        missing.append(name)
+    else:
+        parent = Path(manifest.path).resolve().parent
+        if parent in local:
+            updates.append(name)
+print(json.dumps({'updates': updates, 'missing': missing}))
+"""
 # Run by Odoo's own shell in the instance, so with the registry Odoo loads for its database: each declared module's
 # state, and the declared attachment read through Odoo from its file.
 CHECK: Final = """\
@@ -771,10 +794,15 @@ class Odoo(BaseModel, Publisher, extra="forbid", frozen=True):
     attachment: str
     sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     website_path: str | None = Field(default=None, pattern=r"^/(?:[^/\\\s?#][^\\\s?#]*)?$", exclude_if=lambda path: path is None)
-    # The modules a release to another build updates, on a copy of the lane's data. With none, a release copies nothing.
-    update: list[str] = []
     first_start: FirstStart | None = None
     testing: TestingPolicy = TestingPolicy()
+
+    @model_validator(mode="before")
+    @classmethod
+    def read_earlier_declarations(cls, values: dict[str, object] | Self) -> dict[str, object] | Self:
+        if isinstance(values, dict) and "update" in values:
+            return {key: value for key, value in values.items() if key != "update"}
+        return values
 
     @model_validator(mode="after")
     def check_attachment_digest(self) -> Self:
@@ -814,10 +842,9 @@ ODOO
         return shlex.join((SERVER, "shell", f"--addons-path={self.addon_paths}", "--no-http", "--log-level=error"))
 
     # Run by the build before its server is started: with a login, the files and no way out, and no scheduled job is run.
-    @property
-    def update_command(self) -> tuple[str, ...]:
-        modules = ",".join(self.update)
-        return "timeout", str(UPDATE_DEADLINE_SECONDS), SERVER, "--update", modules, "--stop-after-init", "--no-http"
+    @staticmethod
+    def update_command(modules: tuple[str, ...]) -> tuple[str, ...]:
+        return "timeout", str(UPDATE_DEADLINE_SECONDS), SERVER, "--update", ",".join(modules), "--stop-after-init", "--no-http"
 
     @property
     def check(self) -> tuple[str, ...]:
