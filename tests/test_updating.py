@@ -886,6 +886,72 @@ def test_failed_release_check_reopens_only_the_checked_previous_instance(fallbac
     assert proxy.host.instances.keys() == {old}
 
 
+@pytest.mark.parametrize("phase", ["sealed", "merged"])
+@pytest.mark.parametrize("would_pass", [False, True])
+def test_an_abandoned_rollback_reopens_the_previous_version_without_starting_the_target_again(
+    monkeypatch: pytest.MonkeyPatch, phase: str, would_pass: bool
+) -> None:
+    live = BUILD_A.model_copy(update={"lane": "production"})
+    lanes, proxy, previous = serving(live)
+    original = proxy.host.instances[previous]
+    candidate = BUILD_B.model_copy(update={"lane": "production", "settings_revision": TK_UPDATING.settings_revision})
+    mount_release_overlays(monkeypatch, proxy)
+    address = web_address_of(live.product, live.lane)
+    overlay_step = proxy.host.overlay_step
+
+    def stop_before_merge(step: steps.OverlayStep) -> None:
+        if step.operation == "merge":
+            raise LaunchplaneKilled()
+        overlay_step(step)
+
+    def check_plain(candidate_name: str) -> None:
+        if proxy.host.instances[candidate_name].data_set == original.data_set:
+            proxy.failing.add(candidate_name)
+
+    def release(witness: Witness) -> steps.MoveResult:
+        return lanes.move_with_backup(
+            candidate,
+            GENERATION,
+            witness.attempt,
+            witness,
+            backup=(11, Mock()),
+            original=TK_UPDATING,
+            original_instance=original,
+            writes=ReleaseWriteCheck(lambda _: None, lambda _: None),
+            requested_rollback=True,
+        )
+
+    if phase == "sealed":
+        monkeypatch.setattr(proxy.host, "overlay_step", stop_before_merge)
+        with pytest.raises(LaunchplaneKilled):
+            release(first())
+        monkeypatch.setattr(proxy.host, "overlay_step", overlay_step)
+    else:
+        proxy.while_checking = check_plain
+        with pytest.raises(NeedsOperator, match="The previous version couldn't run on today's data"):
+            release(first())
+
+    assert any(pair.overlay_state == phase for pair in proxy.host.data_sets.values())
+    assert proxy.loaded_to(address) == BACK_SOON
+    assert proxy.gate.abandon(address, GENERATION).verdict == Verdict.ABANDONED
+    proxy.failing.clear()
+    checked: list[str] = []
+
+    def checked_again(container: str) -> None:
+        checked.append(container)
+        if container != previous and not would_pass:
+            proxy.failing.add(container)
+
+    proxy.while_checking = checked_again
+    start = Mock(wraps=proxy.host.start_instance)
+    monkeypatch.setattr(proxy.host, "start_instance", start)
+    with pytest.raises(Cancelled):
+        release(replace(first(2), cancel_asked=lambda: True))
+    start.assert_not_called()
+    assert checked == [previous]
+    assert proxy.loaded_to(address) == previous
+
+
 @pytest.mark.parametrize("unknown_writer", [False, True])
 def test_a_second_hotfix_can_reopen_after_both_builds_fail_unless_a_writer_is_unknown(
     monkeypatch: pytest.MonkeyPatch, unknown_writer: bool

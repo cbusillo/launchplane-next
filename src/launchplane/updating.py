@@ -236,7 +236,10 @@ def seal_candidate(move: Move, copy: DataSet) -> Decided:
 
 
 def merge_step(move: Move, of: Copying, copy: DataSet, cancel: steps.Cancel | None) -> Decided:
-    if plan.is_turned_back(cancel):
+    abandoned = move.gate.verdict is Verdict.ABANDONED
+    if abandoned and copy.overlay_state == "merged":
+        return back_step(move, of)
+    if not abandoned and plan.is_turned_back(cancel):
         return steps.TooLate("The candidate passed and the merge is underway. The release is still in maintenance.")
     if copy.copy_of is None or (source := move.lane.data_set(copy.copy_of)) is None:
         return steps.OperatorWait("The site is in maintenance. Its base data set could not be identified.")

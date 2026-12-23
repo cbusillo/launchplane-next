@@ -60,7 +60,7 @@ from launchplane.instance import (
     Verdict,
     WrittenRoute,
 )
-from launchplane.judge import Work
+from launchplane.judge import Standing, WebAddressJudged, Work
 from launchplane.legacy_import import LEGACY_SOURCE
 from launchplane.odoo import ANONYMIZATION, CHECK_LEGACY_RECORDS, LEGACY_RECORDS, PUBLIC_PICTURES, SCRUB_LEGACY_RECORDS
 from launchplane.product import Database
@@ -94,11 +94,22 @@ from launchplane.steps import (
     Switch,
     Switched,
 )
-from launchplane.telling import NOBODY, Witness
+from launchplane.telling import NOBODY, PREVIOUS_RESTART_EXHAUSTED, Witness
 from launchplane.updating import FAILED_TO_REOPEN
 from launchplane.worker import Worker, of_every_attempt
 
-from .. import event_intake, hotfix, moves, preview_idle, release_reviews, requests, rollback, self_move, snapshot_retention
+from .. import (
+    event_intake,
+    hotfix,
+    moves,
+    preview_idle,
+    recovery,
+    release_reviews,
+    requests,
+    rollback,
+    self_move,
+    snapshot_retention,
+)
 from .. import inventory as monitor
 from .. import models as lane_models
 from ..backup_work import ProductionStorage
@@ -113,10 +124,11 @@ from ..backups import (
 )
 from ..boundary import process_secrets
 from ..controllers import current
+from ..home import LaneCheck, Observed
 from ..hosts import Host
 from ..moves import cancellation_permission
 from ..operations import Call, Operation, Reply, perform_for_actor
-from ..recovery import HotfixTarget, hotfix_target, progress
+from ..recovery import HotfixTarget, LaneRecovery, hotfix_target, progress
 from ..release_reviews import ReleaseReading, ReviewNotReady
 from ..reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
 from ..requests import AttemptRecord, EventRecord, MoveRequest, client_time, records
@@ -4982,6 +4994,8 @@ class TestReleaseReviews(HttpCase):
             lane = replace(lane, data_sets=(quiet,))
             self.assertEqual(release_reviews.release_origin(self.product, lane, fix, hotfix=True), (stopped, pending.generation))
             production.read.return_value.lane.return_value = lane
+            pending.record_end(Stands.FAILED, {"error": "Unexpected host error"})
+            self.assertEqual(release_reviews.release_origin(self.product, lane, fix, hotfix=True), (stopped, pending.generation))
             opened = hotfix.hotfix_from_session(actor, values)
             self.assertEqual(opened.status, 202, opened.body)
             production.fence.assert_called_once_with(original.product, "production", pending.generation, taken.attempt)
@@ -5269,17 +5283,26 @@ class TestReleaseReviews(HttpCase):
                 with self.subTest(rollback=failed == rollback, maintenance=maintenance):
                     failed.write({"stands": Stands.FAILED, "error": private_error, "answer": False})
                     line = progress(failed, active, now, maintenance)
-                    self.assertTrue(line.endswith("Launchplane couldn't tell why."))
+                    self.assertIn("Launchplane couldn't tell why.", line)
+                    if failed == rollback and not maintenance:
+                        self.assertIn(f"Launchplane couldn't tell why. {recovery.version(active)} is still live.", line)
                     self.assertNotIn("private-postgres", line)
                     self.assertNotIn("Customer Blue", line)
                     failed.write({"answer": {"outcome": Outcome.PUBLIC_CHECK_FAILED, "error": private_error}})
                     line = progress(failed, active, now, maintenance)
-                    self.assertTrue(line.endswith("The requested version didn't pass the public check."))
+                    self.assertIn("didn't pass the public check.", line)
+                    self.assertIn(recovery.version(failed), line)
+                    if failed == rollback and not maintenance:
+                        self.assertTrue(line.endswith(f"{recovery.version(active)} is still live."))
                     self.assertNotIn("fixture-only", line)
 
         for failed in (rollback, active):
             failed.write({"error": FAILED_TO_REOPEN, "needs_operator": True, "answer": False})
-            self.assertTrue(progress(failed, active, None, True).endswith(FAILED_TO_REOPEN))
+            self.assertTrue(
+                progress(failed, active, None, True).endswith(
+                    f"{recovery.version(fixture.original if failed == rollback else fixture.target)} couldn't run on today's data."
+                )
+            )
 
         attempted = Asked(
             product=fixture.active.product, lane="production", work=Work.MOVE, build=str(fixture.target.build)
@@ -5289,8 +5312,138 @@ class TestReleaseReviews(HttpCase):
             "Production was left as it was. Test and release a hotfix that keeps those addons' code."
         )
         line = progress(rollback, active, now, False)
-        self.assertTrue(line.endswith("The earlier version was missing an installed add-on."))
+        self.assertIn(f"{recovery.version(rollback)} is missing an installed add-on.", line)
         self.assertNotIn("private_addon", line)
+
+        rollback.write(
+            {
+                "stands": Stands.WORKING,
+                "needs_operator": True,
+                "error": PREVIOUS_RESTART_EXHAUSTED,
+                "cancel_asked_at": now.replace(tzinfo=None) - timedelta(seconds=5),
+                "accepted_description": {"single_instance": True},
+            }
+        )
+        records(self.env, AttemptRecord).create(
+            {
+                "request_id": rollback.id,
+                "ended": "unfinished",
+                "ended_at": now.replace(tzinfo=None),
+            }
+        )
+        line = progress(rollback, active, None, True)
+        self.assertTrue(line.endswith(f"{recovery.version(active)} couldn't restart."))
+        self.assertNotIn("Trying", line)
+
+    def test_every_offline_recovery_failure_offers_an_action_or_a_next_step(self) -> None:
+        fixture = self._rollback_fixture()
+        model = records(self.env, MoveRequest)
+        lane = cast(
+            LaneRecovery,
+            self.env["launchplane.lane"].new(
+                {
+                    "product_id": self.product.id,
+                    "product": self.product.name,
+                    "lane": "production",
+                }
+            ),
+        )
+        base = {
+            "product_id": self.product.id,
+            "product": self.product.name,
+            "lane": "production",
+            "work": Work.MOVE,
+            "stands": Stands.FAILED,
+            "accepted_description": fixture.original["accepted_description"],
+        }
+        rollback = model.create(
+            base
+            | {
+                "build": fixture.target.build,
+                "rollback_of_id": fixture.original.id,
+                "rollback_to_id": fixture.target.id,
+            }
+        )
+        review = fixture.original["release_review_id"]
+        review.temporary_hotfix = True
+        hotfix = model.create(base | {"build": fixture.original.build, "release_review_id": review.id})
+        now = datetime.now(UTC)
+        for row in (rollback, hotfix):
+            records(self.env, AttemptRecord).create({"request_id": row.id, "ended": "failed", "ended_at": now.replace(tzinfo=None)})
+
+        fix = HotfixTarget("fixture@sha256:" + "c" * 64, "Restore checkout")
+        cases = (
+            (Stands.FAILED, FAILED_TO_REOPEN, True, False),
+            (Stands.FAILED, "Unexpected host error", True, False),
+            (Stands.FAILED, "Unexpected host error", True, True),
+            (Stands.FAILED, "Unexpected host error", False, False),
+            (Stands.WORKING, FAILED_TO_REOPEN, True, False),
+            (Stands.WORKING, "An earlier write could not be checked.", True, True),
+        )
+        for failed in (rollback, hotfix):
+            other = hotfix if failed == rollback else rollback
+            other.stands = Stands.REPLACED
+            for stands, recorded, source, unverified_switch in cases:
+                for has_route in (False, True):
+                    for tested in (fix, None):
+                        with self.subTest(
+                            rollback=failed == rollback, recorded=recorded, source=source, tested=tested, route=has_route
+                        ):
+                            failed.write(
+                                {
+                                    "stands": stands,
+                                    "release_original": "production" if source else False,
+                                    "error": recorded,
+                                    "release_verdict": Verdict.COMMITTED if unverified_switch else Verdict.NONE,
+                                    "needs_operator": stands == Stands.WORKING,
+                                    "waiting_for": "Director",
+                                }
+                            )
+                            key = str(self.product.name), "production"
+                            address = WebAddressJudged(
+                                web_address=instance.web_address_of(*key),
+                                product=key[0],
+                                lane=key[1],
+                                sends_to_container=instance.BACK_SOON,
+                                answers=False,
+                                shows_back_soon_page=True,
+                                maintenance_generation=str(failed.generation) if has_route else None,
+                                error=None,
+                                says="",
+                                standing=Standing.ON_PURPOSE,
+                            )
+                            observed = Observed(
+                                checks={
+                                    (self.product.ids[0], "production"): LaneCheck(
+                                        Mock(in_maintenance=True, findings=[]),
+                                        address,
+                                        None,
+                                        now,
+                                        False,
+                                        False,
+                                    ),
+                                }
+                            )
+                            with (
+                                patch.object(recovery.inventory, "read_snapshot", return_value=None),
+                                patch.object(recovery, "observe", return_value=observed),
+                                patch.object(recovery, "hotfix_target", return_value=tested),
+                            ):
+                                screen = lane._recovery()  # pyright: ignore[reportPrivateUsage]
+                            self.assertTrue(screen.hotfix or screen.retry_label or screen.maintenance_next_step)
+                            eligible = (
+                                has_route
+                                and source
+                                and not unverified_switch
+                                and (stands == Stands.FAILED or recorded == FAILED_TO_REOPEN)
+                            )
+                            self.assertEqual(screen.hotfix, tested if eligible else None)
+                            if not screen.hotfix and not screen.retry_label:
+                                if not tested:
+                                    self.assertTrue(screen.open_testing)
+                                    self.assertIn("Put a fix on Testing", screen.maintenance_next_step)
+                                else:
+                                    self.assertIn("Open View details", screen.maintenance_next_step)
 
     def test_try_again_names_the_version_and_allows_another_checked_recovery(self) -> None:
         fixture = self._rollback_fixture()

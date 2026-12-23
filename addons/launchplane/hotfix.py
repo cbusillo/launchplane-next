@@ -127,13 +127,13 @@ def end_closed_failure(product: Product, reading: ReleaseReading) -> str:
             reading.baseline,
         ):
             raise Refused("Production changed. Refresh the lane before starting the hotfix.")
+        attempt = failed["attempt_ids"][-1:]
+        if not attempt.ended_at or (failed.stands == Stands.WORKING and attempt["saved_ended"] != "unfinished"):
+            raise Refused("The earlier release has not finished stopping. Try again after it stops.")
+        verdict = lanes.fence(name, "production", str(failed.generation), attempt.ids[0]).verdict
+        if verdict is Verdict.COMMITTED and not failed.release_rollback_verified:
+            raise Refused("Production writes after the earlier switch are unconfirmed. Open the request.")
         if failed.stands == Stands.WORKING:
-            attempt = failed["attempt_ids"][-1:]
-            if not attempt or attempt["saved_ended"] != "unfinished":
-                raise Refused("The earlier release has not finished stopping. Try again after it stops.")
-            verdict = lanes.fence(name, "production", str(failed.generation), attempt.ids[0]).verdict
-            if verdict is Verdict.COMMITTED and not failed.release_rollback_verified:
-                raise Refused("Production writes after the earlier switch are unconfirmed. Open the request.")
             failed.record_end(Stands.FAILED, {"release_verdict": verdict})
         source.read_secrets()
     return original.container

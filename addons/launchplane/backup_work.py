@@ -11,12 +11,12 @@ from launchplane.container_host import ContainerHost
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.copying import stopped_release_source
 from launchplane.docker_answers import ContainerHostRefused
-from launchplane.instance import LaneReading, RunningInstance
+from launchplane.instance import LaneReading, RunningInstance, Verdict
 from launchplane.judge import is_loaded_as_written
 from launchplane.proxy import TraefikProxy
 from launchplane.record import Stands
 from launchplane.steps import Stop
-from launchplane.telling import PREVIOUS_RESTART_FAILED
+from launchplane.telling import PREVIOUS_RESTART_EXHAUSTED, PREVIOUS_RESTART_FAILED
 from launchplane.updating import FAILED_TO_REOPEN
 
 from .description import product_description
@@ -86,18 +86,32 @@ REOPEN_FAILURES = (
 )
 RESTART_FAILURES = (
     PREVIOUS_RESTART_FAILED,
+    PREVIOUS_RESTART_EXHAUSTED,
     "The previous version couldn't restart. Cancel rollback to try it once more.",
 )
 
 
-def failed_to_reopen(row: MoveRequest, *, reason: str | None = None) -> bool:
+def database_recovery(row: MoveRequest) -> bool:
     return bool(
         row
         and row.lane == "production"
         and row.product != CONTROL_PRODUCT
         and (row["rollback_to_id"] or row["release_review_id"].temporary_hotfix)
-        and (reason if reason is not None else row.error) in REOPEN_FAILURES
         and product_description(row["accepted_description"]).database is not None
+    )
+
+
+def failed_to_reopen(row: MoveRequest, *, reason: str | None = None) -> bool:
+    return database_recovery(row) and (reason if reason is not None else row.error) in REOPEN_FAILURES
+
+
+def can_hand_over_closed_release(row: MoveRequest) -> bool:
+    return bool(
+        database_recovery(row)
+        and row.release_original
+        and (row.release_rollback_verified or (not row.release_switch_sent and row.release_verdict != Verdict.COMMITTED))
+        and (row.stands == Stands.FAILED or (row.stands == Stands.WORKING and row.needs_operator and failed_to_reopen(row)))
+        and row["attempt_ids"][-1:].ended_at
     )
 
 
@@ -117,15 +131,9 @@ def closed_release(product: Product, lane: LaneReading) -> tuple[MoveRequest, Ru
         [("product_id", "=", product.id), ("lane", "=", "production"), ("generation", "=", generation)],
         limit=1,
     )
-    if (
-        not failed_to_reopen(row)
-        or not row.release_original
-        or (row.stands == Stands.WORKING and not row.needs_operator)
-        or row.stands not in (Stands.WORKING, Stands.FAILED)
-        or (row.release_switch_sent and not row.release_rollback_verified)
-    ):
+    if not can_hand_over_closed_release(row):
         raise NeedsOperator("Launchplane could not verify the failed release and its production data. Open its request.")
-    original = stopped_release_source(lane, row.release_original)
+    original = stopped_release_source(lane, str(row.release_original))
     if isinstance(original, Stop):
         raise NeedsOperator(original.reason)
     if any(not data.overlay_offline for data in lane.data_sets):

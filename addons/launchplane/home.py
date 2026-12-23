@@ -582,31 +582,37 @@ def missing_installed_addon(move: MoveRequest, error: str) -> bool:
     )
 
 
-def recovery_failure_reason(move: MoveRequest) -> str:
+def recovery_failure_reason(move: MoveRequest, target: str, previous: str) -> str:
     error = str(move.error or "")
     if error in REOPEN_FAILURES:
-        return FAILED_TO_REOPEN
+        return f"{previous} couldn't run on today's data." if previous else FAILED_TO_REOPEN
     if error in RESTART_FAILURES:
-        return "The previous version couldn't restart."
+        return f"{previous or 'The previous version'} couldn't restart."
     answer: dict[str, Any] = move["answer"] or {}
     match answer.get("outcome"):
         case MoveOutcome.PUBLIC_CHECK_FAILED:
-            return "The requested version didn't pass the public check."
+            return f"{target or 'The requested version'} didn't pass the public check."
         case MoveOutcome.CHECK_FAILED:
-            return "The requested version didn't pass its checks."
+            return (
+                f"{target or 'The requested version'} didn't pass its checks."
+                if move["rollback_to_id"]
+                else "It didn't pass its checks."
+            )
         case MoveOutcome.BACKGROUND_SERVICE_FAILED:
             return "A background service didn't start correctly."
         case _:
             if missing_installed_addon(move, error):
-                return "The earlier version was missing an installed add-on."
+                return f"{target or 'The earlier version'} is missing an installed add-on."
             return "Launchplane couldn't tell why."
 
 
-def request_problem(label: str, move: MoveRequest, *, failure_summary: bool = False) -> Surface:
+def request_problem(
+    label: str, move: MoveRequest, *, failure_summary: bool = False, target: str = "", previous: str = ""
+) -> Surface:
     recovery = move.lane == "production" and (move["rollback_to_id"] or move["release_review_id"].temporary_hotfix)
     reason = (
-        recovery_failure_reason(move)
-        if failure_summary or (recovery and recovery_failed(move))
+        recovery_failure_reason(move, target, previous)
+        if failure_summary or (recovery and (recovery_failed(move) or move.needs_operator))
         else move.wait_reason or move.error or "Reason unavailable."
     )
     return Surface(label, reason, move.ids[0], move.next_actor or "Control administrator")

@@ -9,12 +9,12 @@ from odoo.http import request
 
 from launchplane.down_alert import eastern_time
 from launchplane.instance import InstanceState, Verdict
-from launchplane.judge import Work
+from launchplane.judge import Kind, Work
 from launchplane.record import RELEASE_HELD, Refused, Stands
 from launchplane.steps import Outcome
 
 from . import inventory
-from .backup_work import failed_to_reopen, rollback_can_retry
+from .backup_work import can_hand_over_closed_release, failed_to_reopen, rollback_can_retry
 from .controllers import current
 from .description import product_description
 from .home import LaneCheck, address_down, fresh_observation, observe, recovery_failed, release_title, request_problem
@@ -123,20 +123,32 @@ def waiting_line(row: MoveRequest, action: str, ongoing: str) -> str:
     return f"{action} is waiting to start."
 
 
+def retry_pending(row: MoveRequest) -> bool:
+    asked = row.cancel_asked_at
+    if not isinstance(asked, datetime) or row.stands != Stands.WORKING or not row.needs_operator or rollback_can_retry(row):
+        return False
+    attempt = row["attempt_ids"][-1:]
+    return bool(
+        (failed_to_reopen(row) and not row.retry_at and not row.waiting_for) or not attempt.ended_at or attempt.ended_at < asked
+    )
+
+
 def progress(row: MoveRequest, live: MoveRequest, confirmed_at: datetime | None, maintenance: bool) -> str:
     rollback = bool(row["rollback_to_id"])
     target = version(row)
     action = f"Rollback to {target}" if rollback else f'The hotfix "{target}"'
     ongoing = f"Rolling back to {target}" if rollback else f'Starting hotfix "{target}"'
-    if maintenance and rollback and row.stands == Stands.WORKING and row.cancel_asked_at and not rollback_can_retry(row):
+    if maintenance and rollback and retry_pending(row):
         return f"Trying {version(row['rollback_of_id'])} again."
     if recovery_failed(row):
-        failure = f"{action} failed."
-        if rollback and not maintenance and confirmed_at and live == row["rollback_of_id"]:
-            failure = f"Rollback failed. {version(live)} is still live."
-        elif maintenance and not rollback and failed_to_reopen(row):
-            failure = "Hotfix failed."
-        return f"{failure} {request_problem('Release failed', row, failure_summary=True).reason}"
+        previous = row["rollback_of_id"] or row["release_review_id"]["baseline_id"]
+        reason = request_problem(
+            "Release failed", row, failure_summary=True, target=target, previous=version(previous) if previous else ""
+        ).reason
+        if rollback and not maintenance and confirmed_at and live == previous:
+            return f"Rollback failed. {reason} {version(live)} is still live."
+        failure = "Hotfix failed." if maintenance and not rollback and failed_to_reopen(row) else f"{action} failed."
+        return f"{failure} {reason}"
     if row.stands in ACTIVE:
         return waiting_line(row, action, ongoing)
     if row.stands == Stands.CANCELLED:
@@ -156,7 +168,8 @@ class Recovery:
     confirmed: datetime | None
     down: bool
     maintenance: bool
-    needs_tested_hotfix: bool
+    maintenance_next_step: str
+    open_testing: bool
     retry_label: str
 
     @property
@@ -233,7 +246,14 @@ class LaneRecovery(models.Model):
         closed = model.browse()
         if maintenance and fresh and fresh.address and (generation := fresh.address.maintenance_generation):
             closed = model.search(domain & fields.Domain("generation", "=", generation), limit=1)
-        handover = product.production_use == LIVE and failed_to_reopen(closed) and (not pending or pending.ids == closed.ids)
+        handover = (
+            product.production_use == LIVE
+            and fresh is not None
+            and fresh.lane.in_maintenance
+            and not any(finding.kind == Kind.NOT_QUIET for finding in fresh.lane.findings)
+            and can_hand_over_closed_release(closed)
+            and (not pending or pending.ids == closed.ids)
+        )
         if handover:
             previous = closed["rollback_of_id"] or closed["release_review_id"]["baseline_id"]
             hotfix = tested if tested and tested.build not in (closed.build, previous.build) else None
@@ -242,6 +262,14 @@ class LaneRecovery(models.Model):
         retry_label = (
             version(pending["rollback_of_id"]) if closed and closed.ids == pending.ids and rollback_can_retry(pending) else ""
         )
+        guidance = ""
+        open_testing = False
+        if maintenance and latest and (recovery_failed(latest) or latest.needs_operator) and not (hotfix or retry_label):
+            if tested is None or (handover and hotfix is None):
+                guidance = "No tested fix is ready. Put a fix on Testing and let it pass its checks."
+                open_testing = True
+            else:
+                guidance = "Open View details to check the production data and writers before starting a hotfix."
         return Recovery(
             live,
             rollback,
@@ -251,7 +279,8 @@ class LaneRecovery(models.Model):
             fresh.at if fresh and fresh.serving and live else None,
             address_down(fresh),
             maintenance,
-            bool(handover and hotfix is None),
+            guidance,
+            open_testing,
             retry_label,
         )
 
@@ -289,8 +318,8 @@ class LaneRecovery(models.Model):
                 elif reading.down:
                     health = "Down. The site is not answering."
                 line = progress(latest, live, reading.confirmed, reading.maintenance) if latest else ""
-                if reading.needs_tested_hotfix:
-                    line += " No tested fix is ready. Put a fix on Testing and let it pass its checks."
+                if reading.maintenance_next_step:
+                    line = f"{line} {reading.maintenance_next_step}".strip()
                 values.update(
                     recovery_live=route,
                     recovery_health=health,
@@ -302,10 +331,8 @@ class LaneRecovery(models.Model):
                     recovery_can_hotfix=bool(reading.hotfix),
                     recovery_can_stop=reading.can_stop,
                     recovery_retry_label=f"Try {reading.retry_label} again" if reading.retry_label else False,
-                    recovery_refresh=bool(
-                        reading.pending or reading.needs_tested_hotfix or (reading.recently_finished and not confirmed)
-                    ),
-                    recovery_open_testing=reading.needs_tested_hotfix
+                    recovery_refresh=bool(reading.pending or reading.open_testing or (reading.recently_finished and not confirmed)),
+                    recovery_open_testing=reading.open_testing
                     or bool(check_failed(latest) and not latest["rollback_to_id"] and not reading.maintenance),
                     recovery_held=lane["product_id"].releases_held,
                 )
