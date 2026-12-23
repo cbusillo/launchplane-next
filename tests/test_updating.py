@@ -1,6 +1,9 @@
+import subprocess
+import sys
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from unittest.mock import Mock, call, patch
 
 import pytest
@@ -30,6 +33,7 @@ from launchplane.instance import (
     web_address_of,
 )
 from launchplane.judge import Condition, Work
+from launchplane.legacy_import import LEGACY_SOURCE
 from launchplane.plan import FreshNames, Move, lane_data_set
 from launchplane.product import BackgroundService, Database, Product
 from launchplane.proxy import CheckFailed
@@ -1043,7 +1047,8 @@ def selected_testing_service() -> Product:
     return described.with_testing_settings({"store": True})
 
 
-def test_the_preview_source_runs_its_checks_without_testing_credentials_or_routes() -> None:
+@pytest.mark.parametrize("legacy", [False, True])
+def test_the_preview_source_runs_its_checks_without_testing_credentials_or_routes(legacy: bool) -> None:
     selected = selected_testing_service()
     assert selected.odoo is not None
     move = Mock(spec=Move)
@@ -1052,11 +1057,85 @@ def test_the_preview_source_runs_its_checks_without_testing_credentials_or_route
     move.generation = GENERATION
     move.fresh = FreshNames("replacement", "copy")
     use = DataSetUse("copy", "quiet-copy", "copied-db", "copied-files")
-    clean = refreshing.steps_on_copy(move, Mock(), use, selected.odoo)
+    snapshot = Mock(facts=Mock(lane=LEGACY_SOURCE if legacy else "production", build=BUILD_A.build))
+    clean = refreshing.steps_on_copy(move, snapshot, use, selected.odoo)
     configured = selected.odoo.prepare_testing(move.target, "replacement", use, GENERATION, selected.testing_settings, restored=True)
     assert all(not update.setting_secrets and not update.testing_endpoints for update in clean)
+    assert all((refreshing.PRIVATE_IMPORT in update.command) == legacy for update in clean)
     assert any(update.setting_secrets for update in configured)
     assert any(update.testing_endpoints for update in configured)
+
+
+def test_a_failed_import_reports_the_step_and_exit_without_disclosing_private_output() -> None:
+    private_value = "Someone's private invoice and address"
+    child = (
+        sys.executable,
+        "-c",
+        (
+            "import sys; print(sys.argv[1]); print('x' * 4096 + 'AttributeError: ' + sys.argv[1]); "
+            "print('ValueError: ' + sys.argv[1], file=sys.stderr); sys.exit(23)"
+        ),
+        private_value,
+    )
+
+    result = subprocess.run(  # noqa: S603
+        refreshing.private_import_command("update", child), capture_output=True, text=True, check=False
+    )
+
+    assert result.returncode == 23
+    assert result.stdout.splitlines() == ["The isolated import step failed (update).", "Observed exception types: ValueError"]
+    assert not result.stderr
+
+
+def test_import_reports_the_innermost_addon_frame_and_ignores_frames_in_the_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    addon = tmp_path / "fixture_addon"
+    addon.mkdir()
+    (addon / "__manifest__.py").write_text("{}")
+    planted = addon / "planted.py"
+    planted.write_text("pass\n")
+    private = f'private row value\nTraceback (most recent call last):\n  File "{planted}", line 1, in planted'
+    (addon / "inner.py").write_text(f"raise ValueError({private!r})\n")
+    entry = addon / "entry.py"
+    entry.write_text("import inner\n")
+    monkeypatch.setenv("ODOO_ADDONS_PATH", str(tmp_path))
+
+    result = subprocess.run(  # noqa: S603
+        refreshing.private_import_command("update", (sys.executable, str(entry))), capture_output=True, text=True, check=False
+    )
+
+    assert result.returncode == 1
+    assert result.stdout.splitlines() == [
+        "The isolated import step failed (update).",
+        "Observed exception types: ValueError",
+        "First traceback: addon fixture_addon, file fixture_addon/inner.py, line 1.",
+    ]
+    assert not result.stderr
+
+
+@pytest.mark.parametrize("path, number", [("missing.py", 1), ("outside_link.py", 1), ("real.py", 891234567)])
+def test_an_addon_location_requires_a_real_line_in_an_addon_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str, number: int
+) -> None:
+    addons = tmp_path / "addons"
+    addon = addons / "fixture_addon"
+    addon.mkdir(parents=True)
+    (addon / "__manifest__.py").write_text("{}")
+    (addon / "real.py").write_text("pass\n")
+    outside = tmp_path / "outside.py"
+    outside.write_text("pass\n")
+    (addon / "outside_link.py").symlink_to(outside)
+    monkeypatch.setenv("ODOO_ADDONS_PATH", str(addons))
+    traceback = f'Traceback (most recent call last):\n  File "{addon / path}", line {number}, in update\nValueError: private'
+    child = (sys.executable, "-c", f"print({traceback!r}); raise SystemExit(1)")
+
+    result = subprocess.run(  # noqa: S603
+        refreshing.private_import_command("update", child), capture_output=True, text=True, check=False
+    )
+
+    assert result.stdout.splitlines() == ["The isolated import step failed (update).", "Observed exception types: ValueError"]
+    assert not result.stderr
 
 
 def test_a_same_build_move_cannot_report_a_disabled_service_as_applied() -> None:
