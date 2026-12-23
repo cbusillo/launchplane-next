@@ -177,7 +177,24 @@ def test_nightly_refuses_xfail_even_if_pytest_returns_success(tmp_path: Path) ->
 
 
 @pytest.mark.parametrize(
-    "failure", ["collection", "github", "unit", "bed", "busy", "inspection", "outside-main", "unpublished", "resume"]
+    "failure",
+    [
+        "collection",
+        "github",
+        "unit",
+        "bed",
+        "busy",
+        "inspection",
+        "outside-main",
+        "unpublished",
+        "resume",
+        "down",
+        "lost",
+        "legacy",
+        "missing-sha",
+        "wrong-door",
+        "ahead",
+    ],
 )
 def test_launcher_publishes_only_passed_main_commits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
     zsh = shutil.which("zsh")
@@ -194,7 +211,7 @@ git() {
     case "$1" in
         fetch|checkout|status) return 0 ;;
         ls-remote) if [[ "$FAILURE" == resume ]]; then print existing-pass; fi ;;
-        merge-base) [[ "$FAILURE" != outside-main || "${@: -1}" != origin/main ]] ;;
+        merge-base) [[ "$3" != "$DIVERGED" && ( "$FAILURE" != outside-main || "${@: -1}" != origin/main ) ]] ;;
         rev-parse)
             if [[ "$2" == HEAD || "${@: -1}" == "$CANDIDATE^{commit}" ]]; then print "$CANDIDATE"; else print "$SERVING"; fi ;;
 
@@ -214,6 +231,14 @@ curl() {
         esac
     elif [[ -e "$ZDOTDIR/published" ]]; then
         print "$CANDIDATE"
+    elif [[ "$FAILURE" == legacy || "$FAILURE" == missing-sha ]]; then
+        print 'No release needs attention.'
+    elif [[ "$FAILURE" == wrong-door ]]; then
+        print '<html></html>'
+    elif [[ "$FAILURE" == ahead ]]; then
+        print "$DIVERGED"
+    elif [[ "$FAILURE" == down || ( "$FAILURE" == lost && -e "$ZDOTDIR/tested" ) ]]; then
+        return 22
     else
         print "$SERVING"
     fi
@@ -272,10 +297,16 @@ uv() {
     monkeypatch.setenv("LAUNCHPLANE_EXECUTOR_PROOF", "1")
     monkeypatch.setenv("SERVING", serving)
     monkeypatch.setenv("CANDIDATE", candidate)
+    monkeypatch.setenv("DIVERGED", "3" * 40)
 
     command = [zsh, str(script), candidate, "https://control.example"]
+    command.extend([serving] if failure in {"legacy", "down"} else [])
     result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=15)  # noqa: S603
     published = tmp_path / "published"
+    if failure in {"down", "lost", "legacy"}:
+        assert (tmp_path / "tested").read_text().strip() == candidate
+        assert published.exists() and result.returncode == 0, result.stdout
+        return
     if failure == "resume":
         assert result.returncode == 0 and not published.exists()
         assert not (tmp_path / "tested").exists()
@@ -287,7 +318,7 @@ uv() {
         assert not (tmp_path / "local-checks").exists()
         assert "no completed bed reports" in result.stdout
         return
-    if failure in {"outside-main", "unpublished"}:
+    if failure in {"outside-main", "unpublished", "missing-sha", "wrong-door", "ahead"}:
         assert result.returncode != 0
         assert not (tmp_path / "tested").exists()
     else:
