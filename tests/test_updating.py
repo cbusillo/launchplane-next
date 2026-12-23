@@ -1280,6 +1280,25 @@ def settings_deploy_lane(monkeypatch: pytest.MonkeyPatch) -> tuple[Lanes, Preten
     return lanes, proxy, old, source
 
 
+def test_a_same_build_settings_deploy_leaves_the_lane_open_when_its_original_attachment_is_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lanes, proxy, old, _source = settings_deploy_lane(monkeypatch)
+    selected = selected_testing_service()
+    original = selected.model_copy(update={"testing_settings": {}})
+    proxy.host.instances[old] = proxy.host.instances[old].model_copy(update={"settings_revision": original.settings_revision})
+    monkeypatch.setattr(lanes, "read_product", Mock(return_value=selected))
+    source_check = Mock(return_value=CommandResult(1, "The required attachment file could not be read."))
+    monkeypatch.setattr(proxy.host, "run_in", source_check)
+
+    answer = lanes.move_with_backup(BUILD_A, GENERATION, 1, first(), original=original, testing_settings_change=True)
+
+    source_check.assert_called_once()
+    assert answer.outcome == Outcome.CHECK_FAILED and answer.container_receiving_visitors == old
+    assert proxy.loaded_to(WEB_ADDRESS) == old
+    assert not proxy.host.actions
+
+
 @pytest.mark.parametrize("account_matches", [True, False])
 def test_a_same_build_settings_deploy_checks_a_private_copy_and_can_be_reversed(
     monkeypatch: pytest.MonkeyPatch, account_matches: bool

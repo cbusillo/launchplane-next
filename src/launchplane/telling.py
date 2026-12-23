@@ -123,7 +123,7 @@ NAMED: Final[dict[type, Callable[[Any], str]]] = {
     steps.Retire: lambda step: f"retire {step.container}",
     steps.RemoveLogins: lambda step: f"remove the logins no container holds from {step.database}",
     steps.Check: lambda step: (
-        f"check the serving attachment in {step.container}"
+        f"read the serving attachment in {step.container}"
         if step.source_attachment
         else f"check {step.container} at {step.health_path}"
     ),
@@ -155,7 +155,7 @@ OF_A_PART: Final = (
 )
 
 # How the line of a step that only looks or waits begins. Every other line told with no refusal is a change.
-LOOKS: Final = ("wait for ", "check ", "watch ", "read the log ", "mark the release ")
+LOOKS: Final = ("wait for ", "check ", "watch ", "read the log ", "read the serving attachment ", "mark the release ")
 
 
 def observed_for_deletion(data_set: str) -> str:
