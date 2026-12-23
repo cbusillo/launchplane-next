@@ -521,6 +521,7 @@ class BedLanes(Lanes):
                     public_address=accepted.public_address,
                     check_website=not accepted.rollback,
                     requested_rollback=accepted.rollback,
+                    replacing_unhealthy=accepted.rollback or accepted.temporary_hotfix,
                     first_live_release=accepted.first_live_release,
                     check_host_backup=check_host_backup,
                     recover_backup=recovering,

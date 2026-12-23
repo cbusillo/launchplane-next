@@ -4928,7 +4928,9 @@ class TestReleaseReviews(HttpCase):
             self.assertEqual(hotfix.hotfix_from_session(actor, values).body, opened.body)
             self.assertEqual(hotfix.hotfix_from_session(actor, values | {"reason": "Different reason"}).status, 409)
             self.assertIsNone(self.store.release_permission(str(row.generation)))
-            self.assertIsNotNone(self.store.accepted_release(str(row.generation)))
+            accepted_hotfix = self.store.accepted_release(str(row.generation))
+            self.assertIsNotNone(accepted_hotfix)
+            self.assertTrue(accepted_hotfix and accepted_hotfix.temporary_hotfix)
             calendar = self.env["resource.calendar"].create(
                 {
                     "name": "Fixture business hours",
@@ -5521,6 +5523,40 @@ class TestReleaseReviews(HttpCase):
             self.assertEqual(live.call_count, reads)
             review: ReleaseReview = fixture.original["release_review_id"]
             self.assertFalse(review._superseded())  # pyright: ignore[reportPrivateUsage]
+
+    def test_rollback_keeps_production_size_and_rebinds_old_waiting_requests(self) -> None:
+        fixture = self._rollback_fixture()
+        actor = self.env(user=self._director().ids[0], su=False)
+        with patch.object(Host, "prepared") as prepared:
+            prepared.return_value.name = "fixture-testing"
+            prepared.return_value.address = "tcp://fixture-testing.example:2376"
+            testing = self.env["launchplane.host"].create({"name": prepared.return_value.name})
+            prepared.return_value.name = "fixture-production"
+            prepared.return_value.address = "tcp://fixture-production.example:2376"
+            production = self.env["launchplane.host"].create({"name": prepared.return_value.name})
+        size = {"cpu_millis": 2000, "memory_mib": 4096}
+        fixture.original["lane_id"].write({"host_id": production.id, "settings": {SIZE_SETTING: size}})
+        reading = rollback.ProductionReading(fixture.active, True, production.ids[0])
+        with patch.object(rollback, "read_production", return_value=reading):
+            reply = rollback.rollback_from_session(actor, self._rollback_args(fixture.original))
+        self.assertEqual(reply.status, 202, reply.body)
+        row = records(self.env, MoveRequest).browse(cast(int, cast(dict[str, JsonValue], reply.body)["request"]))
+        accepted = self.store.accepted_release(str(row.generation))
+        if accepted is None or accepted.description.sizing is None:
+            raise AssertionError("The rollback needs the current production lane size.")
+        self.assertEqual(accepted.description.sizing.model_dump(), size)
+        path = Path(__file__).resolve().parents[1] / "upgrades/20.0.1.34.0/post-rollback-hosts.py"
+        migrate = run_path(str(path))["migrate"]
+        row["host_id"] = testing
+        row.flush_recordset()
+        migrate(self.env.cr, "")
+        row.invalidate_recordset()
+        self.assertEqual(row["host_id"], production)
+        row.write({"stands": Stands.WORKING, "host_id": testing.id})
+        row.flush_recordset()
+        migrate(self.env.cr, "")
+        row.invalidate_recordset()
+        self.assertEqual(row["host_id"], testing)
 
     def test_rollback_reads_the_production_attachment_directly(self) -> None:
         fixture = self._rollback_fixture()

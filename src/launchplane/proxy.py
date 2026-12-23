@@ -576,11 +576,11 @@ async def routed_health(
 ) -> tuple[str, bool] | PageFailure:
     url = health_url(urlsplit(origin), health_path).geturl()
     async with visitor.get(url, headers=headers, allow_redirects=False) as response:
-        if not health_status_ok(response.status):
-            return PageFailure(PageState.DOWN, f"The configured health check returned HTTP {response.status}.")
         stamp = response.headers.get(INSTANCE_HEADER)
         if stamp is not None and stamp != container:
             return PageFailure(PageState.WRONG, f"The health check did not come through the route to {container}.", stamp)
+        if not health_status_ok(response.status):
+            return PageFailure(PageState.DOWN, f"The configured health check returned HTTP {response.status}.", stamp)
         return await page_text(response), stamp is not None
 
 
@@ -663,12 +663,12 @@ async def public_page_failure(
                 async with visitor.get(url, headers=headers, allow_redirects=False) as response:
                     redirect = page_redirect(response.status, response.headers.get("Location"))
                     private_root = protected_root(response.status, health_body is not None, target.path)
-                    if not redirect and response.status != 200 and not private_root:
-                        return PageFailure(PageState.DOWN, f"The public page returned HTTP {response.status}.")
                     stamp = response.headers.get(INSTANCE_HEADER)
                     identified = identified and stamp is not None
                     if stamp is not None and stamp != container:
                         return PageFailure(PageState.WRONG, f"The public page did not come through the route to {container}.", stamp)
+                    if not redirect and response.status != 200 and not private_root:
+                        return PageFailure(PageState.DOWN, f"The public page returned HTTP {response.status}.", stamp)
                     if private_root and health_body is not None:
                         return await compare_health(
                             container, health_body, read_candidate, health_path, identified, response.status, root_status

@@ -68,6 +68,7 @@ from launchplane.updating import MODULE_UPDATE_SUFFIX, NOT_FINISHED
 from launchplane.worker import SECONDS_BEFORE_TAKING_UP_AGAIN
 from launchplane.workflow import Publisher
 
+from .backup_work import production_backup_host
 from .backups import (
     AcceptedRelease,
     Backup,
@@ -900,7 +901,7 @@ class RequestStore:
             proof,
             description,
             str(original.build if original else review.baseline or ""),
-            bool(row.release_retry or original),
+            row.release_retry,
             review.ids[0],
             str((original or review["baseline_id"]).generation)
             if original or review.temporary_hotfix or (isinstance(proof, InvitationBackup) and proof.snapshot is None)
@@ -908,6 +909,7 @@ class RequestStore:
             prelaunch=review.production_use == PRELAUNCH,
             first_live_release=review.production_use == FIRST_LIVE_RELEASE and not original,
             public_address=product["public_address"] or None,
+            temporary_hotfix=not original and bool(review.temporary_hotfix),
         )
 
     @classmethod
@@ -2095,9 +2097,10 @@ class RequestStore:
             "rollback_of_id",
             "rollback_to_id",
         )
-        row = request.create(
-            {name: request[name] for name in names} | {name: request[name].id or False for name in links} | {"release_retry": True}
-        )
+        values = {name: request[name] for name in names} | {name: request[name].id or False for name in links}
+        if request["rollback_to_id"] and (host := production_backup_host(request["product_id"])):
+            values["host_id"] = host.id
+        row = request.create(values | {"release_retry": True})
         request.replaced_by_id = row
         return row
 

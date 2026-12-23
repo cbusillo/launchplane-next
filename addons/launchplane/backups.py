@@ -67,6 +67,7 @@ class AcceptedRelease:
     prelaunch: bool = False
     settings_change: bool = False
     public_address: str | None = None
+    temporary_hotfix: bool = False
 
     @property
     def rollback(self) -> bool:

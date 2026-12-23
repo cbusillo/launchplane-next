@@ -78,9 +78,7 @@ def back_step(move: Move, of: Copying) -> steps.Action | Stop:
         return steps.StopDatabase(running)
     if copy is not None and copy.copy_of and copy.overlay_state == "mounted":
         return steps.OverlayStep("discard", copy.copy_of, copy.data_set)
-    started = own_parts(move)
-    seen = tuple(each for each in move.done if not (isinstance(each, steps.Refused) and each.container in started))
-    restore = replace(of, product=move.original or of.product, done=seen)
+    restore = replace(of, product=move.original or of.product, done=original_events(move))
     return bring_back_for_release(
         restore, require_director_after_failure=move.requested_rollback or (copy is not None and copy.overlay_state == "merged")
     )
@@ -115,8 +113,19 @@ def started_on(move: Move, data_set: str) -> set[str]:
 # parts, so a refused part discarded since is still its own and not the original's.
 def own_parts(move: Move) -> set[str]:
     started = {each.container for each in move.done if isinstance(each, steps.StartInstance)}
+    if move.requested_rollback and move.original_instance is not None:
+        started.update(
+            event.container
+            for event in move.done
+            if isinstance(event, steps.StartRefused) and event.container != move.original_instance.container
+        )
     discarded = {each.container for each in move.done if isinstance(each, steps.Discarded)}
     return started | discarded | {part.container for part in move.lane.instances if part.generation == move.generation}
+
+
+def original_events(move: Move) -> tuple[steps.Event, ...]:
+    started = own_parts(move)
+    return tuple(event for event in move.done if not (isinstance(event, steps.Refused) and event.container in started))
 
 
 def frozen_step(move: Move, of: Copying, cancel: steps.Cancel | None) -> Decided:
@@ -420,12 +429,15 @@ def reopen_original(move: Move) -> Decided:
     own = [part for part in (*lane.background_services, *lane.instances) if part.generation == move.generation]
     if own:
         return steps.Retire(own[0].container)
-    frozen = Copying(move.judged, move.original, move.generation, move.fresh.data_set, move.done)
+    done = original_events(move) if move.requested_rollback else move.done
+    frozen = Copying(move.judged, move.original, move.generation, move.fresh.data_set, done)
     if (copy := frozen.copy) is not None:
         running = next((part for part in copy.databases if part.state is not InstanceState.STOPPED), None)
         if running is not None:
             return steps.StopDatabase(running.container)
-    return bring_back_for_release(frozen, require_director_after_failure=move.target.product == CONTROL_PRODUCT)
+    return bring_back_for_release(
+        frozen, require_director_after_failure=move.requested_rollback or move.target.product == CONTROL_PRODUCT
+    )
 
 
 def undo_first_release(move: Move) -> Decided:
@@ -477,40 +489,31 @@ def applying_testing_settings(move: Move) -> bool:
     return move.target.lane == "testing" and move.testing_settings_change
 
 
-def failed_rollback_route(move: Move) -> Decided | None:
-    previous = move.original_instance
-    if previous is None or move.product.single_instance or move.candidate is not None:
-        return None
-    refused = next(
-        (event for event in move.done if isinstance(event, steps.CheckRefused) and event.container in own_parts(move)), None
-    )
-    if refused is None:
-        return None
+def recover_guest_rollback(move: Move) -> Decided | None:
     lane, route = move.lane, move.lane.route
-    closed = any(
-        isinstance(event, steps.EditRoute) and event.to == BACK_SOON and event.was == previous.container for event in move.done
+    recovering = route.installed_by.partition(" ")[0] == move.generation
+    refused = any(
+        isinstance(event, steps.CheckRefused | steps.StartRefused) and event.container in own_parts(move) for event in move.done
     )
-    if closed and route.in_maintenance:
-        return plan.loading_step(move.judged) or Done(move.answer(outcome=Outcome.CHECK_FAILED, error=refused.report))
-    active = lane.active
-    if (
-        active is None
-        or active.other_image
-        or (active.container, active.generation, active.build) != (previous.container, previous.generation, previous.build)
-        or route.written != previous.container
-        or not is_loaded_as_written(route)
-    ):
+    if not recovering and not refused:
         return None
-    failure = lane.web_address_failure
-    if failure is None:
+    if (loading := plan.loading_step(move.judged)) is not None:
+        return loading
+    if (problem := guest_recovery_refusal(move)) is not None:
+        return problem
+    if route.in_maintenance:
+        return reopen_original(move)
+    if not recovering and lane.active and lane.active.state is InstanceState.RUNNING and lane.web_address_failure is None:
         return None
-    if failure.unconfirmed:
-        return steps.ReadPageAgain(failure.why)
+    if recovering:
+        return Done(
+            move.answer(outcome=Outcome.CHECK_FAILED, error="The earlier version failed its check. The previous version reopened.")
+        )
     return steps.EditRoute(
         lane.web_address,
         BACK_SOON,
         route.installed,
-        was=previous.container,
+        was=route.written,
         private=move.product.single_instance,
         bridge=move.product.bridge_sources,
     )
@@ -522,9 +525,10 @@ def decide(move: Move, cancel: steps.Cancel | None = None, inspect: Callable[[Da
         return finish_step(move, cancel)
     if (
         move.requested_rollback
+        and move.product.guest_backup_only
         and move.gate.verdict is Verdict.NONE
         and not plan.is_turned_back(cancel)
-        and (failure := failed_rollback_route(move)) is not None
+        and (failure := recover_guest_rollback(move)) is not None
     ):
         return failure
     protected = move.backup_registration is not None and move.product.database is not None
@@ -561,4 +565,6 @@ def begin_update(move: Move, of: Copying, protected: bool, settings_move: bool, 
         return plan.decide_move(move, cancel)
     if protected and backup_facts(move, receiving.data_set) is None:
         return Stop("Production does not report the build, data and settings needed for the release backup.")
-    return plan.in_service(move) or copying.begin_step(on_original(of, move), release_copy=True)
+    return plan.in_service(move) or copying.begin_step(
+        on_original(of, move), release_copy=True, replacing_unhealthy=move.replacing_unhealthy
+    )

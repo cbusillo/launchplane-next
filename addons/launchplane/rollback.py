@@ -261,7 +261,8 @@ def retry_hotfix_rollback(
 
 def rollback_values(store: RequestStore, product: Product, target: MoveRequest) -> dict[str, object]:
     description = product_description(target["accepted_description"])
-    description = store.with_production_bot_settings(description, store.production_lane_settings(product.env, product.ids[0]))
+    settings = store.production_lane_settings(product.env, product.ids[0])
+    description = store.with_production_bot_settings(description.with_lane_size(settings), settings)
     return {
         "accepted_build": target.accepted_build,
         "invited_at": target.invited_at,

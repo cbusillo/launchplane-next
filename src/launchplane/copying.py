@@ -2,7 +2,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from launchplane import maintenance, plan, steps
-from launchplane.instance import BACK_SOON, DataSet, LaneReading, PageState, WrittenRoute
+from launchplane.instance import BACK_SOON, DataSet, InstanceState, LaneReading, PageState, WrittenRoute
 from launchplane.judge import LOGIN_KINDS, Judgement, Kind, Work, is_loaded_as_written, judge, subjects_of
 from launchplane.product import Product
 from launchplane.steps import CloneDataSet, CopyOutcome, CopyResult, Done, GiveUp, Stop, Wait
@@ -55,12 +55,37 @@ class Copying:
         return Done(result)
 
 
+def can_replace_unhealthy_web(lane: LaneReading) -> bool:
+    route, active, failure = lane.route, lane.active, lane.web_address_failure
+    return (
+        active is not None
+        and isinstance(active.generation, str)
+        and bool(active.build)
+        and not active.other_image
+        and isinstance(route.file, WrittenRoute)
+        and route.file.identified
+        and is_loaded_as_written(route)
+        and (
+            failure is None
+            or (failure.state is PageState.DOWN and failure.responding_container in (None, active.container))
+            or (active.state is InstanceState.STOPPED and failure.state is PageState.UNREAD)
+        )
+    )
+
+
 # Which instance comes back can be read only while the proxy still sends visitors to it.
-def begin_step(copying: Copying, *, release_copy: bool = False) -> steps.Action | Stop:
+def begin_step(copying: Copying, *, release_copy: bool = False, replacing_unhealthy: bool = False) -> steps.Action | Stop:
     lane, copy, active = copying.lane, copying.copy, copying.lane.active
     source = None if active is None else lane.data_set(active.data_set)
     found = [] if active is None else plan.left_for_a_move(copying.judged, active)
-    if (failure := lane.web_address_failure) and failure.unconfirmed:
+    if replacing_unhealthy and active is not None and can_replace_unhealthy_web(lane):
+        found = [
+            finding
+            for finding in found
+            if finding.kind not in {Kind.PUBLIC_PAGE, Kind.PAGE_NOT_CHECKED, Kind.NOT_ANSWERING}
+            and (finding.kind != Kind.STOPPED or finding.subject != active.container)
+        ]
+    elif (failure := lane.web_address_failure) and failure.unconfirmed:
         file = lane.route.file
         if (
             failure.state is PageState.NO_HEADER

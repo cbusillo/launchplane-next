@@ -353,6 +353,7 @@ class Move:
     public_address: str | None = None
     check_website: bool = True
     requested_rollback: bool = False
+    replacing_unhealthy: bool = False
 
     @property
     def lane(self) -> LaneReading:
