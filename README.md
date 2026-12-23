@@ -230,7 +230,7 @@ Under **Release hours** on the Client’s contact card, an administrator can set
 
 The review reads the contact card when it opens. The same rules apply to websites and Odoo products.
 
-- With a calendar, the review shows the planned time. Accepting schedules the exact build for outside business hours or starts it right away when outside those hours. Choose **Release now** and give a reason to start sooner. The Client who accepted the release can also do this while it still waits for its scheduled time. The site goes offline briefly and Launchplane saves the reason.
+- With a calendar, the review shows the planned time. Accepting schedules the exact build for outside business hours or starts it right away when outside those hours. Choose **Release now** and give a reason to start sooner. The Client who accepted the release can also do this while it waits for its scheduled time, including an unstarted replacement after a safe interruption. Reopen the page to act on the current request. The site goes offline briefly and Launchplane saves the reason.
 - With **Release any time**, **Accept and go live now** starts the release immediately.
 - With neither choice set, **Heads up** warns that the release will start immediately. Administrators can open the contact card from the notice. The notice never blocks acceptance. To clear it, set the calendar or choose **Release any time** on the card.
 

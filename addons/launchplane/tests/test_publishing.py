@@ -533,3 +533,8 @@ class TestPublishing(TransactionCase):
             [(call.args[-2], call.args[-1]) for call in admit.call_args_list],
             [("preview-5", None), ("preview-7", publication), ("testing", publication)],
         )
+        git.previews.side_effect = GitHostError("Preview list unavailable")
+        with patch.object(event_intake, "admit_event") as admit:
+            retry = event_intake.reconcile_publications(self.env.registry, git, "site", self.site.ids[0], {5}, Event())
+        self.assertTrue(retry)
+        self.assertEqual([(call.args[-2], call.args[-1]) for call in admit.call_args_list], [("testing", publication)])
