@@ -45,6 +45,7 @@ case "$1:$*" in
     compose:*"ps -aq door") echo door ;;
     compose:*"ps -q db") echo db ;;
     compose:*"ps -q worker") echo worker ;;
+    compose:*"exec -T db "*"launchplane_odoo"*) [[ ! -e $MOUNT_ROOT/db-down ]] ;;
     ps:*"name=^/launchplane-control-backup$"*)
         if [[ -n ${BACKUP_CONTAINER:-} ]]; then
             if [[ "$2" == -aq ]]; then echo previous; else echo "previous $BACKUP_CONTAINER"; fi
@@ -62,6 +63,7 @@ case "$1:$*" in
         printf '{"services":{"odoo":{"image":"%s"},"worker":{"image":"%s"}}}\n' "$selected" "$selected" ;;
     run:*"--entrypoint /venv/bin/python "*)
         printf 'pbs\n' >> "$MOUNT_ROOT/locks"
+        if [[ -n ${DB_FAILS_DURING_BACKUP:-} ]]; then touch "$MOUNT_ROOT/db-down"; fi
         if [[ -n ${RESTART_ON_EXEC:-} ]]; then touch "$MOUNT_ROOT/restarted"; fi
         if [[ -n ${RENEW_DURING_BACKUP:-} ]]; then touch "$MOUNT_ROOT/renewing"; fi
         if [[ -n ${PBS_TASK:-} ]]; then
@@ -259,6 +261,24 @@ def test_release_and_rollback_renew_with_their_own_threshold_despite_frozen_sour
         script = installed / "host_access.py"
         actual = subprocess.check_output([sys.executable, script], text=True)  # noqa: S603
         assert int(actual) == expected
+
+
+@pytest.mark.parametrize("during_backup", [False, True])
+def test_an_unresponsive_database_stops_release_before_shutdown(
+    pbs_control: Path, monkeypatch: pytest.MonkeyPatch, during_backup: bool
+) -> None:
+    if during_backup:
+        monkeypatch.setenv("DB_FAILS_DURING_BACKUP", "1")
+        monkeypatch.setenv("BACKUP_EXIT", "0")
+    else:
+        (pbs_control / "db-down").touch()
+    result = upgrade(*release_args(pbs_control))
+    assert result.returncode == 75
+    assert not (pbs_control / "offline-backups/pending").exists()
+    assert not list((pbs_control / "offline-backups").glob("upgrade-*"))
+    calls = (pbs_control / "calls").read_text()
+    assert ("run --rm -i" in calls) == during_backup
+    assert "stop door" not in calls
 
 
 def test_release_checks_archive_space_before_starting_pbs(pbs_control: Path) -> None:

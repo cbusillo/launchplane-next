@@ -104,7 +104,8 @@ def test_only_the_passed_main_commit_reaches_the_release(
         scripts / "docker",
         """
 case "$1:$*" in
-    compose:*) echo web ;;
+    compose:"compose ps -q odoo") [[ -n ${WEB_STOPPED:-} ]] || echo web ;;
+    compose:"compose ps -aq odoo") echo web ;;
     run:*)
         printf '%s\n' "${@: -1}" >> "$VISITS"
         if [[ ${LOOKUP_ERROR:-} ]]; then exit 1; fi
@@ -120,7 +121,7 @@ case "$1:$*" in
         fi
         ;;
     inspect:*launchplane.run-attempt*) printf '%s 42 3\n' "$PASSED" ;;
-    inspect:*org.opencontainers.image.revision*) printf '%s\n' "$SERVING" ;;
+    inspect:*org.opencontainers.image.revision*) [[ ${@: -1} == web ]] && printf '%s\n' "$SERVING" || exit 1 ;;
     inspect:*) printf '%s\n' "$IMAGE" ;;
     *) exit 1 ;;
 esac
@@ -185,6 +186,7 @@ printf "LAUNCHPLANE_PRODUCTION_REVISION=%s\n" "$3" > "$LAUNCHPLANE_UPGRADE_DIREC
         assert marker in result.stderr
         assert status.is_file() and not visits.exists() and not selected.exists()
     git(remote, "update-ref", PASSED, good)
+    monkeypatch.setenv("WEB_STOPPED", "1")
     monkeypatch.setenv("SERVING", tip)
     subprocess.run([release], check=True)  # noqa: S603
     assert not visits.exists() and not selected.exists()

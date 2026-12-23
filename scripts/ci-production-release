@@ -15,6 +15,10 @@ cleanup() {
     printf 'Total seconds: %d\n' "$((SECONDS - start))" >> "$out/timing.txt"
 }
 trap cleanup EXIT
+if ! command -v zsh >/dev/null; then
+    sudo apt-get -qq update
+    sudo apt-get -yq install zsh
+fi
 sudo mkdir -p "$fixture/source.git"
 git archive HEAD | sudo tar -xf - -C "$fixture/source.git"
 sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted bash "$fixture/source.git/tests/production_release_setup" |

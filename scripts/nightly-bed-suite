@@ -71,13 +71,10 @@ if [[ -n $previous ]] && qualified=$(deploy/odoo/production/release --bed-pass-r
     exit $?
 fi
 
-legacy_serving=${3:-}
-reported=''
-compare_serving() {
-    local serving revision_pattern='^[0-9a-f]{40}$'
-    serving=$(read_serving) || return 1
+if serving=$(read_serving); then
+    revision_pattern='^[0-9a-f]{40}$'
     if [[ $serving == 'No release needs attention.' ]]; then
-        serving=$legacy_serving
+        serving=${3:-}
     fi
     if [[ ! $serving =~ $revision_pattern ]]; then
         echo 'Check the production origin. For an older door, supply its verified serving SHA.'
@@ -91,13 +88,11 @@ compare_serving() {
         follow_release
         exit $?
     fi
-    if [[ $serving != "$reported" ]]; then
-        echo "Release $sha from serving $serving"
-        git --no-pager log --oneline "$serving..$sha" || exit 1
-        reported=$serving
-    fi
-}
-compare_serving || echo 'Production revision unavailable. Testing can start. Publication still needs a serving revision.'
+    echo "Release $sha from serving $serving"
+    git --no-pager log --oneline "$serving..$sha"
+else
+    echo "Production did not answer. The installed updater will check the local revision before releasing $sha."
+fi
 
 repository=cbusillo/launchplane-next
 build=$(uv run python -m launchplane.git_host "$repository" "ghcr.io/$repository" "$sha")
@@ -158,16 +153,6 @@ if [[ $(git rev-parse HEAD) != "$sha" || -n $(git status --porcelain) ]]; then
     echo "The tested checkout changed during qualification."
     exit 1
 fi
-confirm_before_publication() {
-    local delay
-    for delay in 0 30 30; do
-        sleep "$delay"
-        if compare_serving; then return 0; fi
-    done
-    echo "No receipt published. Restore readback at $release_page before requesting another full run."
-    return 1
-}
-confirm_before_publication
 blob=$(git hash-object -w --stdin < "$run/receipt.json")
 tree=$(printf '100644 blob %s\tbed-suite-pass\n' "$blob" | git mktree)
 parents=(-p "$sha")

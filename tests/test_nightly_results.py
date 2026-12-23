@@ -189,10 +189,7 @@ def test_nightly_refuses_xfail_even_if_pytest_returns_success(tmp_path: Path) ->
         "unpublished",
         "resume",
         "down",
-        "recovered",
-        "diverged",
         "lost",
-        "brief-loss",
         "legacy",
         "missing-sha",
         "wrong-door",
@@ -240,17 +237,7 @@ curl() {
         print '<html></html>'
     elif [[ "$FAILURE" == ahead ]]; then
         print "$DIVERGED"
-    elif [[ -e "$ZDOTDIR/tested" ]]; then
-        if [[ "$FAILURE" == brief-loss && ! -f "$ZDOTDIR/missed" ]]; then
-            touch "$ZDOTDIR/missed"
-            return 22
-        fi
-        case "$FAILURE" in
-            down|lost) return 22 ;;
-            diverged) print "$DIVERGED" ;;
-            *) print "$SERVING" ;;
-        esac
-    elif [[ "$FAILURE" == down || "$FAILURE" == recovered ]]; then
+    elif [[ "$FAILURE" == down || ( "$FAILURE" == lost && -e "$ZDOTDIR/tested" ) ]]; then
         return 22
     else
         print "$SERVING"
@@ -316,12 +303,9 @@ uv() {
     command.extend([serving] if failure in {"legacy", "down"} else [])
     result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=15)  # noqa: S603
     published = tmp_path / "published"
-    if failure in {"down", "recovered", "diverged", "lost", "brief-loss", "legacy"}:
-        assert (tmp_path / "tested").is_file(), result.stdout
+    if failure in {"down", "lost", "legacy"}:
         assert (tmp_path / "tested").read_text().strip() == candidate
-        recovered = failure in {"recovered", "brief-loss", "legacy"}
-        assert published.exists() == recovered
-        assert (result.returncode == 0) == recovered
+        assert published.exists() and result.returncode == 0, result.stdout
         return
     if failure == "resume":
         assert result.returncode == 0 and not published.exists()
