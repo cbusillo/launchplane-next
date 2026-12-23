@@ -5296,6 +5296,9 @@ class TestReleaseReviews(HttpCase):
         self.assertEqual(undo.stands, Stands.WAITING)
 
     def test_recovery_failures_show_only_the_reason_the_worker_established(self) -> None:
+        from launchplane.record import Reply as CommandReply
+        from launchplane.steps import Command
+
         fixture = self._rollback_fixture()
         active = fixture.original
         model = records(self.env, MoveRequest)
@@ -5352,6 +5355,17 @@ class TestReleaseReviews(HttpCase):
         line = progress(rollback, active, now, False)
         self.assertIn(f"{recovery.version(rollback)} is missing an installed add-on.", line)
         self.assertNotIn("private_addon", line)
+
+        rollback.stands = Stands.WORKING
+        attempt = records(self.env, AttemptRecord).create({"request_id": rollback.id})
+        stop = Command(verb="stop", container="earlier-attempt-web")
+        sent = self.store.about_to(attempt.ids[0], stop.line, stop)
+        self.store.complete(attempt.ids[0], sent, CommandReply(made=True))
+        kept = self.store.read(rollback.ids[0])
+        if kept is None or not (history := kept.commands_said()):
+            raise AssertionError("The resumed rollback needs its earlier command history.")
+        rollback.write({"stands": Stands.FAILED, "error": str(rollback.error) + history})
+        self.assertEqual(progress(rollback, active, now, False), line)
 
         rollback.write(
             {

@@ -32,7 +32,7 @@ from launchplane.instance import InstanceState, web_address_of
 from launchplane.judge import Condition, Kind, Standing, Work
 from launchplane.proxy import public_lane_url
 from launchplane.public_check import SITE_UNREACHABLE, Outcome, Result, Target, check_products
-from launchplane.record import ATTEMPTED, Stands
+from launchplane.record import ATTEMPTED, COMMAND_HISTORY_PREFIX, Stands
 from launchplane.running import InstanceAnswer, LaneAnswer, RunningAnswer, WebAddressJudged
 from launchplane.steps import Outcome as MoveOutcome
 from launchplane.updating import FAILED_TO_REOPEN
@@ -571,11 +571,12 @@ def recovery_failed(move: MoveRequest) -> bool:
 def missing_installed_addon(move: MoveRequest, error: str) -> bool:
     if not move["rollback_to_id"]:
         return False
+    reason, _, _ = error.partition(COMMAND_HISTORY_PREFIX)
     attempted = ATTEMPTED[Work.MOVE].format(lane=move.lane, product=move.product, build=move.build)
     prefix = f"{attempted} stopped: The earlier build is missing installed addons: "
-    names, separator, next_step = error.removeprefix(prefix).partition(". Production was left as it was. ")
+    names, separator, next_step = reason.removeprefix(prefix).partition(". Production was left as it was. ")
     return (
-        error.startswith(prefix)
+        reason.startswith(prefix)
         and bool(separator)
         and next_step == "Test and release a hotfix that keeps those addons' code."
         and all(name.isidentifier() for name in names.split(", "))
