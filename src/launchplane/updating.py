@@ -607,18 +607,19 @@ def before_odoo_copy(move: Move, cancel: steps.Cancel | None, *, required: bool)
                 return problem
             return Stop("The database serving the lane could not be read for the addon update.")
         return scope
-    if scope and not required:
+    if scope:
         return check_source_attachment(move, active)
     return None if required else plan.decide_move(move, cancel)
 
 
 def check_source_attachment(move: Move, active: RunningInstance) -> steps.Check | None:
-    odoo = move.product.odoo
+    source = move.original or move.product
+    odoo = source.odoo
     if (
         odoo
         and move.target.lane != "production"
-        and active.settings_revision
-        and active.settings_revision == move.target.settings_revision
+        and active.state == InstanceState.RUNNING
+        and active.settings_revision == source.settings_revision
     ):
         check = steps.Check(active.container, command=odoo.check_data([]), source_attachment=True)
         if check not in move.done:

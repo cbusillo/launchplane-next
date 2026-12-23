@@ -1563,6 +1563,20 @@ def test_an_update_can_supply_a_new_attachment_when_the_check_changed(monkeypatc
     source_check.assert_not_called()
 
 
+def test_an_addon_update_on_a_stopped_serving_web_part_still_refuses_without_running_its_attachment_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lanes, proxy, old = serving()
+    proxy.host.stop_part(old)
+    source_check = Mock()
+    monkeypatch.setattr(proxy.host, "run_in", source_check)
+
+    with pytest.raises(Stopped, match="is stopped"):
+        lanes.move(BUILD_B, GENERATION, 1, first())
+
+    source_check.assert_not_called()
+
+
 def test_while_the_update_is_pending_the_candidate_s_web_has_never_started_and_one_start_follows_its_success(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
