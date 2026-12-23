@@ -1652,17 +1652,30 @@ class TestReleaseReviews(HttpCase):
         self.assertFalse(candidate)
         self.assertEqual(reply.outcome, Outcome.REFRESH_UNAVAILABLE)
 
-    def test_unavailable_copy_waits_if_the_candidate_cannot_be_retired(self) -> None:
+    def test_unconfirmed_candidate_retirement_cannot_be_replaced_or_cancelled_as_waiting(self) -> None:
         row = self._testing_request(BUILD, refresh=True)
+        attempt = self.store.take_up(row.ids[0])
+        if attempt is None:
+            raise AssertionError("The refresh was not taken up.")
+        queued = self._testing_request(BUILD, refresh=True)
         proxy = Mock()
         proxy.gate.fence.return_value.verdict = Verdict.NONE
-        lanes = BedLanes(Mock(), proxy, self.store)
+        host = Mock()
+        lanes = BedLanes(host, proxy, self.store)
+        worker = Worker(self.store, lanes, host)
         with (
             patch.object(lanes, "refresh_testing", side_effect=self_move.InvitationCopyUnavailable("No archive.")),
             patch.object(lanes, "clean_up", side_effect=ContainerHostError("Testing host could not be read.")),
-            cast(TestCase, self).assertRaisesRegex(RefreshWaiting, "No archive.*Could not confirm retirement"),
         ):
-            lanes.refresh(requests.as_request(row), 1)
+            worker.ended_or_left_open(requests.as_request(row), attempt.attempt, NOBODY, again=False)
+        row.invalidate_recordset()
+        self.assertEqual(row.stands, Stands.WORKING)
+        self.assertEqual(queued.stands, Stands.WAITING)
+        self.assertIn("No archive. Could not confirm retirement", row.error)
+        self.assertIsNotNone(self.store.cancel(row.ids[0], self.env.uid))
+        self.assertEqual(row.stands, Stands.WORKING)
+        retry = self.store.take_up(row.ids[0])
+        self.assertTrue(retry and retry.again)
 
     def test_a_post_switch_failure_keeps_its_original_error_and_serving_candidate(self) -> None:
         row = self._testing_request(BUILD, refresh=True)

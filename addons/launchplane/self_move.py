@@ -954,10 +954,14 @@ class BedLanes(Lanes):
             try:
                 retired = self.retire_refresh_candidate(request, attempt, witness)
             except (Stopped, ContainerHostError, ProxyError) as cleanup_error:
-                raise RefreshWaiting(
-                    f"{error} Could not confirm retirement of the unpublished testing copy. {cleanup_error}", "Testing operator"
+                # Keep the attempt working until the gate and the candidate are known.
+                wait = NeedsOperator if any(isinstance(each, NeedsOperator) for each in (error, cleanup_error)) else Waiting
+                raise wait(
+                    f"{error} Could not confirm retirement of the unpublished testing copy. {cleanup_error}"
                 ) from cleanup_error
             if not retired:
+                if isinstance(error, RefreshWaiting):
+                    raise Waiting(str(error)) from error
                 raise
             if not isinstance(error, InvitationCopyUnavailable):
                 raise
