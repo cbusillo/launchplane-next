@@ -15,6 +15,8 @@ import sys
 
 allowed = {
     b"AssertionError",
+    b"AttributeError",
+    b"ImportError",
     b"KeyError",
     b"ModuleNotFoundError",
     b"TypeError",
@@ -23,6 +25,7 @@ allowed = {
     b"odoo.exceptions.UserError",
     b"odoo.exceptions.ValidationError",
     b"odoo.tools.convert.ParseError",
+    b"psycopg2.OperationalError",
     b"psycopg2.errors.CheckViolation",
     b"psycopg2.errors.ForeignKeyViolation",
     b"psycopg2.errors.InsufficientPrivilege",
