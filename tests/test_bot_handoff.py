@@ -600,7 +600,6 @@ def test_a_bot_serving_its_moved_state_keeps_its_request_open_until_its_pbs_back
         outcome=Outcome.SWITCHED,
         container_receiving_visitors="bot-production-0",
     )
-    guest.release_archive.return_value = None
     guest.failed_backups.return_value = []
     for waiting in ("UPID:vzdump", None):
         guest.start_backup.return_value = waiting
@@ -934,7 +933,7 @@ def test_a_moved_backup_task_that_ended_without_a_checked_archive_pauses_like_a_
     by = Witness(moved_backup_task=recorded)
     with patch.object(guest, "ask", side_effect=pve_tasks(tasks, started)), patch.object(guest, "bind_folder"):
         for _retry in range(2):
-            with pytest.raises(RefreshWaiting, match="no checked archive") as wait:
+            with pytest.raises(RefreshWaiting) as wait:
                 back_up_moved_state(host_of(guest), moved_state(RELEASE, 7, GENERATION), switched_bot(), by)
             assert wait.value.actor == "Storage operator"
         assert not started
@@ -994,13 +993,10 @@ def test_a_failed_pbs_backup_of_the_moved_state_is_not_started_again_at_every_re
         assert started == ["/nodes/bed/vzdump"]
 
 
-def moved_guest(*, archive: bool = False, failed: bool = False) -> tuple[ContainerHost, Mock]:
-    from launchplane.backup import Snapshot
-
+def moved_guest(*, failed: bool = False) -> tuple[ContainerHost, Mock]:
     host: Mock = Mock(spec=ContainerHost)
     guest = Mock()
     host.open_guest_backup.return_value = guest
-    guest.release_archive.return_value = Mock(spec=Snapshot) if archive else None
     guest.failed_backups.return_value = [Mock(status="job errors")] if failed else []
     guest.start_backup.return_value = "UPID:bed:2:vzdump:301:root@pam:"
     return host, guest
@@ -1022,7 +1018,7 @@ def test_the_moved_states_backup_counts_only_once_its_own_pbs_task_succeeded() -
     from launchplane.bot_handoff import back_up_moved_state, moved_state
 
     facts = moved_state(RELEASE, 7, GENERATION)
-    host, guest = moved_guest(archive=True)
+    host, guest = moved_guest()
     by = Witness(moved_backup_task="UPID:bed:2:vzdump:301:root@pam:")
     guest.check_backup.return_value = None
     with pytest.raises(RefreshWaiting, match="waiting for the new guest's PBS backup"):
@@ -1032,40 +1028,119 @@ def test_the_moved_states_backup_counts_only_once_its_own_pbs_task_succeeded() -
     guest.start_backup.assert_not_called()
 
 
-def test_a_readable_archive_never_counts_after_its_pbs_task_failed() -> None:
+def test_a_failed_task_waits_then_starts_a_different_capture() -> None:
     from launchplane.bot_handoff import back_up_moved_state, moved_state
     from launchplane.guest_backup import GuestBackupTaskFailed
 
     facts = moved_state(RELEASE, 7, GENERATION)
     by = Witness(moved_backup_task="UPID:bed:1:vzdump:301:root@pam:")
-    for failed, refusal in ((True, "job errors"), (False, "no successful PBS task")):
-        host, guest = moved_guest(archive=True, failed=failed)
-        guest.check_backup.side_effect = GuestBackupTaskFailed("This request's PBS task failed.")
-        with pytest.raises(RefreshWaiting, match=refusal) as wait:
-            back_up_moved_state(host, facts, switched_bot(), by)
-        assert wait.value.actor == "Storage operator"
-        guest.start_backup.assert_not_called()
-
-
-def test_an_archive_this_request_started_no_task_for_never_counts() -> None:
-    from launchplane.bot_handoff import back_up_moved_state, moved_state
-
-    host, guest = moved_guest(archive=True)
-    with pytest.raises(RefreshWaiting, match="no successful PBS task") as wait:
-        back_up_moved_state(host, moved_state(RELEASE, 7, GENERATION), switched_bot(), Witness())
+    host, guest = moved_guest(failed=True)
+    guest.check_backup.side_effect = GuestBackupTaskFailed("This request's PBS task failed.")
+    with pytest.raises(RefreshWaiting) as wait:
+        back_up_moved_state(host, facts, switched_bot(), by)
     assert wait.value.actor == "Storage operator"
     guest.start_backup.assert_not_called()
+    guest.failed_backups.return_value = []
+    with pytest.raises(RefreshWaiting):
+        back_up_moved_state(host, facts, switched_bot(), by)
+    assert guest.start_backup.call_args.args[0].capture != facts.capture
+
+
+def visible_archives(archives: list[dict[str, object]], problem: str) -> list[dict[str, object]]:
+    if problem == "missing":
+        return archives[:1]
+    if problem == "duplicate":
+        return [*archives, archives[1] | {"volid": "pbs:backup/ct/301/duplicate"}]
+    return archives
+
+
+@pytest.mark.parametrize("unusable", ["missing", "wrong-volume", "unreadable", "duplicate", "missing-task"])
+def test_a_lost_backup_reply_keeps_the_archive_and_requires_a_new_task_with_its_own_copy(unusable: str) -> None:
+    from time import time
+
+    import requests
+
+    from launchplane.bot_handoff import FAILED_BACKUP_PAUSE, moved_backup, moved_state
+    from launchplane.guest_backup import GuestBackupError, GuestBackupUnavailable
+    from launchplane.worker import moved_backup_task
+
+    guest = GuestBackup(requests.Session(), "https://pve.example.invalid", "bed", "pbs", 301)
+    facts = moved_state(RELEASE, 7, GENERATION)
+    archives: list[dict[str, object]] = []
+    tasks: list[str] = []
+    history: list[Mock] = []
+    guest.data_volume = ("rootfs", "bed:bot-data")
+    problem = ""
+    finished: list[dict[str, object]] = []
+
+    def pve(method: str, path: str, **fields: str | int) -> object:
+        if method == "POST":
+            assert path.endswith("/vzdump")
+            task = f"UPID:bed:{len(tasks)}:vzdump:301:root@pam:"
+            tasks.append(task)
+            archives.append(
+                {
+                    "vmid": 301,
+                    "volid": f"pbs:backup/ct/301/{len(tasks)}",
+                    "ctime": 100,
+                    "size": 100,
+                    "notes": fields["notes-template"],
+                }
+            )
+            if len(tasks) == 1:
+                raise GuestBackupUnavailable("Reply lost after the guest started the task")
+            return task
+        assert method == "GET"
+        if path.endswith("/content"):
+            return visible_archives(archives, problem)
+        if path.endswith("/status"):
+            assert quote(tasks[-1], safe="") in path
+            if problem == "missing-task":
+                raise GuestBackupError("Task no longer known")
+            return {"type": "vzdump", "id": "301", "status": "stopped", "exitstatus": "OK"}
+        if path.endswith("/extractconfig"):
+            if problem == "unreadable":
+                raise GuestBackupUnavailable("Configuration unavailable")
+            return "rootfs: bed:other" if problem == "wrong-volume" else "rootfs: bed:bot-data"
+        if path.endswith("/tasks") and fields.get("vmid"):
+            return finished
+        return {} if path.endswith("/config") else []
+
+    recorder = Witness(tell=lambda did, error: history.append(Mock(did=did, error=error)))
+    with patch.object(guest, "ask", side_effect=pve):
+        with pytest.raises(GuestBackupUnavailable):
+            moved_backup(guest, facts, recorder)
+        assert not history
+        assert moved_backup(guest, facts, recorder) is None
+        assert len(archives) == 2
+        retry = Witness(moved_backup_task=moved_backup_task(Mock(events=history)))
+        checked = moved_backup(guest, facts, retry)
+        assert checked is not None and checked.name == archives[1]["volid"]
+        assert len(tasks) == 2
+        problem = unusable
+        finished.append({"upid": tasks[1], "type": "vzdump", "id": "301", "status": "OK", "endtime": int(time())})
+        with pytest.raises(RefreshWaiting):
+            moved_backup(guest, facts, retry)
+        assert len(tasks) == 2
+        finished[0]["endtime"] = int(time()) - FAILED_BACKUP_PAUSE - 1
+        assert moved_backup(guest, facts, retry) is None
+        assert len(tasks) == 3
 
 
 def test_a_new_backup_of_the_moved_state_is_told_by_its_task_after_the_earlier_one_failed() -> None:
     from launchplane.bot_handoff import back_up_moved_state, moved_state
     from launchplane.guest_backup import GuestBackupTaskFailed
-    from launchplane.telling import MOVED_BACKUP
+    from launchplane.worker import moved_backup_task
 
-    told: list[tuple[str, str | None]] = []
-    by = Witness(tell=lambda did, error: told.append((did, error)), moved_backup_task="UPID:bed:1:vzdump:301:root@pam:")
+    told: list[Mock] = []
+    by = Witness(
+        tell=lambda did, error: told.append(Mock(did=did, error=error)), moved_backup_task="UPID:bed:1:vzdump:301:root@pam:"
+    )
     host, guest = moved_guest()
     guest.check_backup.side_effect = GuestBackupTaskFailed("This request's PBS task failed.")
     with pytest.raises(RefreshWaiting, match="waiting for the new guest's PBS backup"):
         back_up_moved_state(host, moved_state(RELEASE, 7, GENERATION), switched_bot(), by)
-    assert told == [(f"{MOVED_BACKUP}UPID:bed:2:vzdump:301:root@pam:", None)]
+    by.moved_backup_task = moved_backup_task(Mock(events=told))
+    guest.check_backup.side_effect = None
+    back_up_moved_state(host, moved_state(RELEASE, 7, GENERATION), switched_bot(), by)
+    guest.check_backup.assert_called_with(guest.start_backup.return_value, guest.start_backup.call_args.args[0])
