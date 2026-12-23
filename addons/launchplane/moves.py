@@ -251,11 +251,11 @@ def name_release_request(env: api.Environment, asked: Asked) -> tuple[Asked, tup
     return asked, (product.ids[0], client.ids[0])
 
 
-def release_work(review: ReleaseReview, *, lock: bool = False) -> MoveRequest:
+def release_work(review: ReleaseReview, *, lock: bool = False, lanes: tuple[str, ...] = ("testing", "production")) -> MoveRequest:
     pending = records(review.env, MoveRequest).search(
         [
             ("product", "=", review["product_id"]["name"]),
-            ("lane", "in", ["testing", "production"]),
+            ("lane", "in", lanes),
             ("stands", "in", [Stands.WORKING.value, Stands.WAITING.value]),
         ]
     )

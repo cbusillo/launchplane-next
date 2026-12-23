@@ -15,6 +15,7 @@ from launchplane.steps import Outcome
 
 from . import inventory
 from .controllers import current
+from .description import product_description
 from .home import LaneCheck, address_down, fresh_observation, observe, release_title, request_problem
 from .release_reviews import completed
 from .reports import LIVE, Product, release_hold_revision
@@ -124,10 +125,14 @@ def progress(row: MoveRequest, live: MoveRequest, confirmed_at: datetime | None,
     action, ongoing = ("Rollback", "Rolling back") if row["rollback_to_id"] else ("Hotfix", "Starting hotfix")
     target = version(row)
     if row.stands in ACTIVE:
+        if row["rollback_to_id"] and row.needs_operator and maintenance:
+            return f"Rollback to {target} needs attention. Open the request to see why production could not reopen."
         return waiting_line(row, action, ongoing, target)
     if row.stands == Stands.CANCELLED:
         return f"{action} to {target} stopped."
     if row.stands == Stands.FAILED:
+        if row["rollback_to_id"]:
+            return rollback_failure(row, live, target, confirmed_at, maintenance)
         reason = request_problem("Release failed", row).reason if row.error else ""
         if check_failed(row) and not maintenance:
             next_step = "Check the build in Testing before retrying, or test a fix and start a hotfix."
@@ -137,6 +142,16 @@ def progress(row: MoveRequest, live: MoveRequest, confirmed_at: datetime | None,
     if row.stands == Stands.DONE and live.ids == row.ids and not confirmed_at:
         return f"{action} to {target} finished. The site has not answered its check."
     return ""
+
+
+def rollback_failure(row: MoveRequest, live: MoveRequest, target: str, confirmed_at: datetime | None, maintenance: bool) -> str:
+    if maintenance:
+        next_step = "Open the request to see why production could not reopen."
+    elif confirmed_at and live.ids == row["rollback_of_id"].ids:
+        next_step = f"{version(live)} is serving. Test a fix before starting a hotfix."
+    else:
+        next_step = "Production could not be confirmed. Open the request before trying again."
+    return f"Rollback to {target} failed. {next_step}"
 
 
 @dataclass(frozen=True)
@@ -269,7 +284,7 @@ class LaneRecovery(models.Model):
                     recovery_can_hotfix=bool(reading.hotfix),
                     recovery_can_stop=reading.can_stop,
                     recovery_refresh=bool(reading.pending or (reading.recently_finished and not confirmed)),
-                    recovery_open_testing=bool(check_failed(latest) and not reading.maintenance),
+                    recovery_open_testing=bool(check_failed(latest) and not latest["rollback_to_id"] and not reading.maintenance),
                     recovery_held=lane["product_id"].releases_held,
                 )
             lane.update(values)
@@ -309,7 +324,12 @@ class LaneRecovery(models.Model):
         name = str(self["product"])
         params: dict[str, Any] = {"csrf": current.csrf_token(), "decision": action, "live": version(live) if live else ""}
         if action == "rollback" and (target := reading.rollback):
-            params.update(url=f"/lanes/{name}/production/rollback", number=live.id, target=version(target))
+            params.update(
+                url=f"/lanes/{name}/production/rollback",
+                number=live.id,
+                target=version(target),
+                copy_data=bool(product_description(target["accepted_description"]).database),
+            )
         elif action == "hotfix" and (target := reading.hotfix):
             params.update(
                 url=f"/lanes/{name}/production/hotfix",

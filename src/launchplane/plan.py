@@ -352,6 +352,7 @@ class Move:
     original_instance: RunningInstance | None = None
     public_address: str | None = None
     check_website: bool = True
+    requested_rollback: bool = False
 
     @property
     def lane(self) -> LaneReading:

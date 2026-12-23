@@ -74,6 +74,7 @@ from .backups import (
     FirstProductionInvitation,
     InvitationBackup,
     ReleaseInvitation,
+    RollbackProof,
     VerifiedBackup,
     WebsiteInvitation,
     receipt,
@@ -904,11 +905,9 @@ class RequestStore:
             str((original or review["baseline_id"]).generation)
             if original or review.temporary_hotfix or (isinstance(proof, InvitationBackup) and proof.snapshot is None)
             else None,
-            retest=bool(original and cls.client_rejected_hotfix(row)),
             prelaunch=review.production_use == PRELAUNCH,
             first_live_release=review.production_use == FIRST_LIVE_RELEASE and not original,
             public_address=product["public_address"] or None,
-            rollback=bool(original),
         )
 
     @classmethod
@@ -916,7 +915,9 @@ class RequestStore:
         registration = row["product_id"].id
         product, build = str(row.product), str(row.accepted_build)
         backup: Backup = row["accepted_backup_id"]
-        if not row["rollback_of_id"] and not review["baseline_id"]:
+        if row["rollback_of_id"]:
+            return RollbackProof(registration, product, build, invited)
+        if not review["baseline_id"]:
             if (
                 review.baseline
                 or review.production_use != PRELAUNCH
@@ -930,8 +931,6 @@ class RequestStore:
             if backup or row.accepted_testing_data_set:
                 raise Refused("The website release has unexpected testing data.")
             return WebsiteInvitation(registration, product, build, invited)
-        if not backup and not review["baseline_id"] and cls.client_rejected_hotfix(row):
-            return FirstProductionInvitation(registration, product, build, invited)
         return cls.accepted_testing_backup(row, backup, registration, invited)
 
     @staticmethod
@@ -1049,11 +1048,7 @@ class RequestStore:
 
     def bind_retry_backup(self, generation: str, proof: InvitationBackup) -> None:
         with self.transaction() as env:
-            row = (
-                records(env, MoveRequest)
-                .search([("generation", "=", generation), "|", ("release_retry", "=", True), ("rollback_to_id", "!=", False)])
-                .ensure_one()
-            )
+            row = records(env, MoveRequest).search([("generation", "=", generation), ("release_retry", "=", True)]).ensure_one()
             values = self.accepted_values(env, proof, product_description(row["accepted_description"]))
             row.write({name: values[name] for name in ("accepted_backup_id", "accepted_testing_data_set")})
 

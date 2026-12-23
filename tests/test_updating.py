@@ -1399,6 +1399,62 @@ def test_a_candidate_that_fails_its_check_after_the_update_is_never_switched_to_
     assert len([each for each in proxy.host.actions if each.startswith("update ")]) == 1
 
 
+@pytest.mark.parametrize("kind", ["database", "website", "bot"])
+@pytest.mark.parametrize("previous_healthy", [True, False], ids=["previous-passes", "previous-fails"])
+def test_failed_rollback_keeps_only_a_healthy_previous_build_serving(
+    monkeypatch: pytest.MonkeyPatch, kind: str, previous_healthy: bool
+) -> None:
+    database = kind == "database"
+    product = TK_UPDATING if database else Product(single_instance=kind == "bot", health_path="/heartbeat")
+    current = BUILD_A.model_copy(update={"lane": "production", "build": "website:current", "published": database})
+    lanes, proxy, old = serving(current, product=product)
+    previous = proxy.host.instances[old]
+    address = web_address_of(current.product, current.lane)
+    if database:
+        mount_release_overlays(monkeypatch, proxy)
+    candidate_checked: list[str | None] = []
+
+    def fail_candidate(container: str) -> None:
+        if container == old:
+            if not previous_healthy:
+                proxy.failing.add(container)
+            return
+        candidate_checked.append(proxy.host.instances[container].data_set)
+        proxy.failing.add(container)
+        if not database and not previous_healthy:
+            proxy.not_answering[address] = "The previous site stopped answering."
+
+    proxy.while_checking = fail_candidate
+    target = current.model_copy(update={"build": "website:earlier", "settings_revision": product.settings_revision})
+    backup = Mock()
+
+    def roll_back() -> steps.MoveResult:
+        return lanes.move_with_backup(
+            target,
+            GENERATION,
+            1,
+            first(),
+            backup=(11, backup),
+            original=product,
+            original_instance=previous,
+            requested_rollback=True,
+        )
+
+    if kind != "website" and not previous_healthy:
+        with pytest.raises(NeedsOperator if database else Stopped):
+            roll_back()
+    else:
+        result = roll_back()
+        assert result.outcome == Outcome.CHECK_FAILED
+        assert result.container_receiving_visitors == (old if previous_healthy else BACK_SOON)
+    assert candidate_checked
+    if database:
+        assert candidate_checked[0] is not None and candidate_checked[0] != previous.data_set
+        backup.assert_called()
+    assert proxy.loaded_to(address) == (old if previous_healthy else BACK_SOON)
+    assert proxy.gate.verdict(address, GENERATION).verdict is Verdict.NONE
+
+
 def test_an_update_whose_reply_was_lost_is_not_run_or_looked_into_again_and_the_next_attempt_brings_the_original_back() -> None:
     lanes, proxy, old = serving()
     proxy.host.updates_unanswered = {BUILD_B.build}

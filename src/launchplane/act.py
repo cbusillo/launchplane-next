@@ -678,6 +678,7 @@ class Lanes:
         forward: Callable[[], str | None] | None = None,
         public_address: str | None = None,
         check_website: bool = True,
+        requested_rollback: bool = False,
     ) -> MoveResult:
         product = self.operation_product(target.product, generation)
         write_barrier = self.control_barrier(target, generation, backed=backup is not None)
@@ -734,6 +735,7 @@ class Lanes:
                 rollback_verified=rollback_verified,
                 public_address=public_address,
                 check_website=check_website,
+                requested_rollback=requested_rollback,
             )
             step = self.protect_first_start(updating.decide(protected, cancel, self.host.inspect_data), witness)
             if not done and cancel is None and move.gate.verdict is Verdict.NONE and not move.lane.route.in_maintenance:
@@ -779,6 +781,7 @@ class Lanes:
                 ran=(generation, attempt),
                 earlier=original,
                 write_barrier=write_barrier,
+                requested_rollback=requested_rollback,
             )
             self.finish_control_barrier(write_barrier, result, original_instance)
         self.wait_after_release_recovery(target, generation, attempt, witness, result, deferred)
@@ -1003,6 +1006,7 @@ class Lanes:
         ran: tuple[str, int],
         earlier: Product | None = None,
         write_barrier: ControlWriteBarrier | None = None,
+        requested_rollback: bool = False,
     ) -> MoveResult:
         previous = self.previous_writer(target.product, target.lane, ran[0], witness) if product.single_instance else None
         recovery = earlier or product
@@ -1043,8 +1047,31 @@ class Lanes:
                 self.return_to_previous(target, ran, previous, recovery, witness)
             raise
         if previous and result.outcome is steps.Outcome.CHECK_FAILED:
-            self.resume_writer(previous, recovery, witness)
+            self.restore_failed_move_writer(target, recovery, previous, witness, close_on_failure=requested_rollback)
         return result
+
+    def restore_failed_move_writer(
+        self, target: LaneBuild, product: Product, previous: RunningInstance, witness: Witness, *, close_on_failure: bool
+    ) -> None:
+        try:
+            self.resume_writer(previous, product, witness)
+        except Stopped:
+            if close_on_failure:
+                self.close_failed_writer(target, product, previous, witness)
+            raise
+
+    def close_failed_writer(self, target: LaneBuild, product: Product, previous: RunningInstance, witness: Witness) -> None:
+        address = web_address_of(target.product, target.lane)
+        route = self.proxy.read().route_of(address)
+        if route.written != previous.container or not is_loaded_as_written(route):
+            return
+        self.take(
+            steps.EditRoute(
+                address, BACK_SOON, route.installed, was=previous.container, private=True, bridge=product.bridge_sources
+            ),
+            witness,
+        )
+        self.take(steps.AwaitRoute(address, BACK_SOON, enabled=True, private=True), witness)
 
     # A candidate the gate never switched to holds the lane's Discord identity without being accepted there, so it stops
     # before the earlier copy reconnects. The fence keeps a switch still on its way from landing on it afterwards; a

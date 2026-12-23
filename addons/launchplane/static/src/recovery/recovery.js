@@ -95,9 +95,12 @@ function recoveryAction(env, { params }) {
             submit,
         });
     } else if (params.decision === "rollback") {
+        const check = params.copy_data
+            ? _t("Launchplane checks the earlier version on a copy of today’s data first.")
+            : _t("Launchplane checks the earlier version before switching.");
         dialogs.add(ConfirmationDialog, {
             title: _t("Roll back"),
-            body: `${live}\n${_t("Next: %s.", params.target)}\n\n${data}`,
+            body: `${live}\n${_t("Next: %s.", params.target)}\n\n${check}\n${data}`,
             confirm: submit,
             confirmLabel: _t("Roll back"),
             confirmClass: PRIMARY,

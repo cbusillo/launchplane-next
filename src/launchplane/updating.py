@@ -81,7 +81,9 @@ def back_step(move: Move, of: Copying) -> steps.Action | Stop:
     started = own_parts(move)
     seen = tuple(each for each in move.done if not (isinstance(each, steps.Refused) and each.container in started))
     restore = replace(of, product=move.original or of.product, done=seen)
-    return bring_back_for_release(restore, require_director_after_failure=copy is not None and copy.overlay_state == "merged")
+    return bring_back_for_release(
+        restore, require_director_after_failure=move.requested_rollback or (copy is not None and copy.overlay_state == "merged")
+    )
 
 
 def bring_back_for_release(of: Copying, *, require_director_after_failure: bool) -> steps.Action | Wait:
@@ -475,10 +477,56 @@ def applying_testing_settings(move: Move) -> bool:
     return move.target.lane == "testing" and move.testing_settings_change
 
 
+def failed_rollback_route(move: Move) -> Decided | None:
+    previous = move.original_instance
+    if previous is None or move.product.single_instance or move.candidate is not None:
+        return None
+    refused = next(
+        (event for event in move.done if isinstance(event, steps.CheckRefused) and event.container in own_parts(move)), None
+    )
+    if refused is None:
+        return None
+    lane, route = move.lane, move.lane.route
+    closed = any(
+        isinstance(event, steps.EditRoute) and event.to == BACK_SOON and event.was == previous.container for event in move.done
+    )
+    if closed and route.in_maintenance:
+        return plan.loading_step(move.judged) or Done(move.answer(outcome=Outcome.CHECK_FAILED, error=refused.report))
+    active = lane.active
+    if (
+        active is None
+        or active.other_image
+        or (active.container, active.generation, active.build) != (previous.container, previous.generation, previous.build)
+        or route.written != previous.container
+        or not is_loaded_as_written(route)
+    ):
+        return None
+    failure = lane.web_address_failure
+    if failure is None:
+        return None
+    if failure.unconfirmed:
+        return steps.ReadPageAgain(failure.why)
+    return steps.EditRoute(
+        lane.web_address,
+        BACK_SOON,
+        route.installed,
+        was=previous.container,
+        private=move.product.single_instance,
+        bridge=move.product.bridge_sources,
+    )
+
+
 def decide(move: Move, cancel: steps.Cancel | None = None, inspect: Callable[[DataSet], DataSet] = lambda found: found) -> Decided:
     route = move.lane.route
     if move.gate.verdict is Verdict.COMMITTED:
         return finish_step(move, cancel)
+    if (
+        move.requested_rollback
+        and move.gate.verdict is Verdict.NONE
+        and not plan.is_turned_back(cancel)
+        and (failure := failed_rollback_route(move)) is not None
+    ):
+        return failure
     protected = move.backup_registration is not None and move.product.database is not None
     settings_move = applying_testing_settings(move)
     if move.first_production or (not protected and not move.product.update and not settings_move):
