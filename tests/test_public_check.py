@@ -62,6 +62,11 @@ def test_transport_failure_uses_an_independent_reference_even_for_one_product(fa
     assert run_checks({SITE: failure, REFERENCE: TimeoutError()}, targets) == {1: (Outcome.STUCK, "Internet check unavailable")}
 
 
+def test_a_rejected_public_address_gives_no_site_verdict() -> None:
+    results = run_checks({SITE: PublicAddressError("Fixture address"), REFERENCE: Page(204)}, {1: Target(SITE, "/")})
+    assert results[1][0] is Outcome.STUCK
+
+
 def test_shared_product_outage_stays_red_and_http_failure_does_not_need_a_reference() -> None:
     targets = {1: Target(SITE, "/"), 2: Target(OTHER_SITE, "/")}
     pages = {SITE: TimeoutError(), OTHER_SITE: TimeoutError(), REFERENCE: Page(204)}

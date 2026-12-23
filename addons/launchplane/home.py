@@ -241,16 +241,22 @@ def production_is_still_paused(product: Product) -> bool:
 
 def check_gap_notice(product: Product, check: PublicCheck | None, started: datetime, now: datetime) -> tuple[Outcome, str] | None:
     paused = bool(check and check.reason == PAUSED_CHECK)
-    observed = check.observed.replace(tzinfo=UTC) if check and check.observed else None
+    verdict = check.checked.replace(tzinfo=UTC) if check and check.checked else None
+    last = verdict
     notified = product.check_gap_notified
-    if observed is not None and fresh_observation(observed, now):
-        return (Outcome.HEALTHY, f"Launchplane is checking {product.display_name} again.") if notified and not paused else None
+    if check and check.outcome == Outcome.STUCK:
+        if not check_unread(check.reason):
+            last = check.observed.replace(tzinfo=UTC) if check.observed else None
+        elif check.observed and fresh_observation(check.observed, now) and Outcome.STUCK in notified_outcomes(check):
+            return None
+    elif verdict is not None and fresh_observation(verdict, now):
+        return (Outcome.HEALTHY, f"Launchplane is checking {product.display_name} again.") if notified else None
 
     changed = product["write_date"]
-    since = max(started, changed.replace(tzinfo=UTC) if isinstance(changed, datetime) else started, observed or started)
+    since = max(started, changed.replace(tzinfo=UTC) if isinstance(changed, datetime) else started, last or started)
     if notified or now - since < CHECK_GAP_GRACE or (paused and production_is_still_paused(product)):
         return None
-    return Outcome.STUCK, f"Launchplane is not checking {product.display_name}."
+    return Outcome.STUCK, f"Launchplane cannot tell whether {product.display_name} is up. No recent check reached a verdict."
 
 
 def record_check_gap_notice(registry: Registry, number: int, notified: bool) -> None:

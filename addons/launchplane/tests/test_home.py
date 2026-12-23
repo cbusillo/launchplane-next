@@ -637,9 +637,54 @@ class TestHome(TransactionCase):
         self.assertEqual(post.call_args.args[1], paused.display_name)
         for call in post.call_args_list:
             self.assertEqual(call.args[2], Outcome.STUCK)
-            self.assertIn("not checking", call.kwargs["message"])
+            self.assertIn("cannot tell whether", call.kwargs["message"])
             self.assertNotIn("down", call.kwargs["message"].lower())
         self.assertFalse(home.latest_public_checks(self.env, unseen.ids))
+
+    def test_inconclusive_public_checks_report_a_gap_until_a_verdict_returns(self) -> None:
+        old = datetime.now(UTC).replace(microsecond=0)
+        now = old + timedelta(minutes=6)
+        failures = {
+            "Sweep failure fixture": "Public check unavailable",
+            "Unread address fixture": "Public address or health path unavailable",
+            "Failed reference fixture": "Internet check unavailable",
+        }
+        products: list[Product] = []
+        for name in failures:
+            product = self._product(name)
+            product.public_address = "https://example.com"
+            products.append(product)
+        releasing = self._product("Releasing fixture")
+        records(self.env, LaneRegistration).create({"product_id": releasing.id, "name": "production"})
+        targets = home.production_targets(self.env)
+        checked = {product.ids[0]: Result(Outcome.HEALTHY, at=old) for product in (*products, releasing)}
+        home.save_public_checks(self.env, targets, checked)
+        with (
+            patch.object(home, "read_alert_webhook", return_value="fixture-sender"),
+            patch.object(home, "post_notice", return_value=True) as post,
+        ):
+            for _ in range(2):
+                failed = {
+                    product.ids[0]: Result(Outcome.STUCK, reason, at=now)
+                    for product, reason in zip(products, failures.values(), strict=True)
+                }
+                failed[releasing.ids[0]] = home.ManagedCheck(Outcome.STUCK, at=now)
+                home.save_public_checks(self.env, targets, failed)
+                self._checking_tick(now)
+                now += timedelta(seconds=home.PUBLIC_CHECK_INTERVAL)
+            self.assertCountEqual([call.args[1] for call in post.call_args_list], [p.display_name for p in products])
+            for call in post.call_args_list:
+                self.assertEqual(call.args[2], Outcome.STUCK)
+                self.assertIn("cannot tell whether", call.kwargs["message"])
+            home.save_public_checks(self.env, targets, {product.ids[0]: Result(Outcome.DOWN, at=now) for product in products})
+            self._checking_tick(now)
+            self._checking_tick(now + timedelta(seconds=home.PUBLIC_CHECK_INTERVAL))
+        resumed = post.call_args_list[len(products) :]
+        self.assertCountEqual([call.args[1] for call in resumed], [p.display_name for p in products])
+        for call in resumed:
+            self.assertIn("checking", call.kwargs["message"])
+            self.assertIn("again", call.kwargs["message"])
+            self.assertNotIn("is back", call.kwargs["message"])
 
     def test_check_gap_waits_through_restart_and_resumption_does_not_claim_recovery(self) -> None:
         old = datetime.now(UTC).replace(microsecond=0)
@@ -659,8 +704,15 @@ class TestHome(TransactionCase):
             self._checking_tick(now + timedelta(seconds=home.PUBLIC_CHECK_INTERVAL))
             self.assertEqual(post.call_count, 2)
             self.assertEqual(post.call_args_list[0].kwargs["message"], post.call_args_list[1].kwargs["message"])
+            records(self.env, LaneRegistration).create({"product_id": number, "name": "production"})
+            managed_targets = home.production_targets(self.env)
             now += timedelta(seconds=2 * home.PUBLIC_CHECK_INTERVAL)
-            home.save_public_checks(self.env, targets, {number: Result(Outcome.DOWN, at=now)})
+            unread = home.ManagedCheck(Outcome.STUCK, home.HOST_UNREAD, at=now)
+            home.save_public_checks(self.env, managed_targets, {number: unread})
+            self._checking_tick(now)
+            self.assertEqual(post.call_count, 2)
+            now += timedelta(seconds=home.PUBLIC_CHECK_INTERVAL)
+            home.save_public_checks(self.env, managed_targets, {number: home.ManagedCheck(Outcome.DOWN, at=now)})
             self._checking_tick(now)
             self._checking_tick(now + timedelta(seconds=home.PUBLIC_CHECK_INTERVAL))
         self.assertEqual(post.call_count, 3)
