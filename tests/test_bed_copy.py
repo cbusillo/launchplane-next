@@ -299,9 +299,7 @@ def test_losing_the_final_inventory_reply_rechecks_the_existing_clone() -> None:
 @pytest.mark.usefixtures("lane")
 def test_updating_move_rereads_the_clone_after_its_network_exists_and_before_its_database_starts() -> None:
     serving = read_lane(PRODUCT, LANE)
-    on_scratch(
-        f"docker build -q --network none -t {UPDATE_IMAGE} -", given=f"FROM {serving['build']}\nLABEL launchplane.test=update\n"
-    )
+    on_scratch(f"docker build -q --network none -t {UPDATE_IMAGE} -", given=f"FROM {SOURCE_IMAGE}\nLABEL launchplane.test=update\n")
     digest = on_scratch(f"docker image inspect -f '{{{{.Id}}}}' {UPDATE_IMAGE}").strip()
     image = UPDATE_IMAGE.partition(":")[0]
     candidate = f"{image}@{digest}"
