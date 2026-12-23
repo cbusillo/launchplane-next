@@ -2813,25 +2813,50 @@ class TestReleaseReviews(HttpCase):
         self.assertEqual(refused.status_code, 409, refused.text)
         self.assertIn("testing lane and a production lane only", refused.json()["error"])
 
-    def test_routine_admission_and_pickup_wait_for_release_opening(self) -> None:
+    def test_a_finished_move_retrying_its_invitation_does_not_block_a_new_deploy(self) -> None:
+        records(self.env, ReleaseReview).browse(self.number).decision = "reject"
+        intent = self._testing_request(BASELINE)
+        intent.write({"stands": Stands.DONE, "retry_at": datetime.now(UTC).replace(tzinfo=None)})
+        with self._routine_publisher() as (_, headers):
+            admitted = self._run_move(headers)
+            self.assertEqual(admitted.status_code, 202, admitted.text)
+            self.assertIsNotNone(self.store.take_up(admitted.json()["id"]))
+
+    def test_a_routine_move_waiting_for_the_client_leaves_accept_available(self) -> None:
+        queued = self._testing_request(BASELINE, requested=False)
+        queued.agent_move = True
+        self.assertIsNone(self.store.take_up(queued.ids[0]))
+        self.assertEqual(queued.waiting_for, "Client")
+        self._sign_in(self.client)
+        with (
+            patch.object(release_reviews, "call_operation", self._socket),
+            patch.object(release_reviews, "observe", return_value=self.reading),
+        ):
+            page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+            (accept,) = document_fromstring(page.content).findall(".//section/form/button[@value='accept']")
+            self.assertIsNone(accept.get("disabled"))
+            self._accept_immediate_release()
+        self.assertEqual(queued.stands, Stands.WAITING)
+        self.assertFalse(queued["attempt_ids"])
+
+    def test_a_started_testing_move_still_blocks_acceptance(self) -> None:
+        queued = self._testing_request(BASELINE, requested=False)
+        queued.write({"agent_move": True, "stands": Stands.WORKING})
+        self._sign_in(self.client)
+        with (
+            patch.object(release_reviews, "call_operation", self._socket),
+            patch.object(release_reviews, "observe", return_value=self.reading),
+        ):
+            self.assertEqual(self._post("accept").status_code, 409)
+        self.assertFalse(records(self.env, ReleaseReview).browse(self.number).decision)
+
+    def test_routine_pickup_waits_for_an_open_client_review(self) -> None:
         review = records(self.env, ReleaseReview).browse(self.number)
         review.decision = "reject"
-        intent = self._testing_request(BASELINE)
-        intent.stands = Stands.DONE
-        intent.flush_recordset(["stands"])
         with self._routine_publisher() as (_, headers), patch.object(requests, "executor_running", return_value=True):
             admitted = self._run_move(headers)
             self.assertEqual(admitted.status_code, 202, admitted.text)
             routine = records(self.env, MoveRequest).browse(admitted.json()["id"])
-            intent.write({"retry_at": datetime.now(UTC).replace(tzinfo=None), "waiting_for": "Tester"})
-            refused = self._run_move(headers, run=124)
-            self.assertEqual(refused.status_code, 409, refused.text)
-            self.assertIn("requested release review", refused.json()["error"])
-            self.assertIsNone(self.store.take_up(routine.ids[0]))
-            self.assertFalse(routine["attempt_ids"])
-
-            intent.retry_at = False
-            routine.retry_at = False
             review.decision = False
             self.assertIsNone(self.store.take_up(routine.ids[0]))
             self.assertEqual(routine.stands, Stands.WAITING)
@@ -4858,6 +4883,34 @@ class TestReleaseReviews(HttpCase):
             self.reading, proof=proof, testing=str(testing.generation), baseline=BUILD, original=str(target.generation)
         )
         return source, reading
+
+    def test_a_queued_testing_move_does_not_displace_or_block_the_tested_hotfix(self) -> None:
+        _, reading = self._tested_hotfix(records(self.env, ReleaseReview).browse(self.number))
+        actor = self.env(user=self._director().ids[0], su=False)
+        queued = self._testing_request(BUILD, requested=False)
+        queued.agent_move = True
+        with patch.object(hotfix, "observe", return_value=reading):
+            reply = hotfix.hotfix_from_session(
+                actor, {"product": str(self.product.name), "build": BASELINE, "reason": "Checkout unavailable", "key": "repair"}
+            )
+        self.assertEqual(reply.status, 202, reply.body)
+        if not isinstance(reply.body, dict):
+            raise AssertionError("No hotfix receipt.")
+        self.assertEqual(reply.body["build"], reading.proof.build)
+        self.assertEqual(queued.stands, Stands.WAITING)
+        self.assertFalse(queued["replaced_by_id"])
+
+    def test_a_hotfix_waits_for_a_testing_refresh_that_has_started(self) -> None:
+        _, reading = self._tested_hotfix(records(self.env, ReleaseReview).browse(self.number))
+        actor = self.env(user=self._director().ids[0], su=False)
+        refresh = self._testing_request(BASELINE, refresh=True)
+        self.assertIsNotNone(self.store.take_up(refresh.ids[0]))
+        with patch.object(hotfix, "observe", return_value=reading):
+            reply = hotfix.hotfix_from_session(
+                actor, {"product": str(self.product.name), "build": BASELINE, "reason": "Checkout unavailable", "key": "repair"}
+            )
+        self.assertEqual(reply.status, 409, reply.body)
+        self.assertEqual(refresh.stands, Stands.WORKING)
 
     def test_director_as_client_can_still_review_a_temporary_hotfix(self) -> None:
         director = self._director()

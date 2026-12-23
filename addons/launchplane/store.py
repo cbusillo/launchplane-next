@@ -211,13 +211,6 @@ def routine_move_wait(env: api.Environment, product: ProductRecord, *, current: 
     if blocker:
         actor = "Lane worker" if blocker.stands == Stands.WORKING else "Release requester"
         return "Release work is waiting or working.", str(blocker.waiting_for or actor)
-    intent = requests.search(
-        [("product_id", "=", product.id), ("stands", "=", Stands.DONE), ("saved_release_changes", "!=", False)],
-        order="id desc",
-        limit=1,
-    )
-    if intent.retry_at:
-        return "Waiting for the requested release review to open.", str(intent.waiting_for or "Lane worker")
     review = current_review(records(env, ReleaseReview), product, product["client_id"])
     if (
         review
