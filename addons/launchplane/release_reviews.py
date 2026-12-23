@@ -168,7 +168,7 @@ def observe(
             stateless=stateless,
             inviting=inviting,
             invited_at=invited_at,
-            without_backup=without_backup or (inviting and is_testing_held(env, registration)),
+            without_backup=without_backup,
         )
         return ReleaseReading(store, proof, str(active.generation), original_build, str(original.generation), hosts, observed_after)
 
@@ -450,6 +450,8 @@ def read_opening(intent: MoveRequest, build: str, *, inviting: bool, unavailable
     try:
         return Opening(number, observe(intent.env, product, build, inviting=inviting, without_backup=unavailable))
     except InvitationRefresh as error:
+        if is_testing_held(intent.env, product.ids[0]) and not failed_invitation_refresh(intent, build):
+            return read_opening(intent, build, inviting=False, unavailable=True)
         return Opening(number, refresh=error.asked)
     except (RefreshWaiting, ReviewNotReady) as error:
         return Opening(number, reason=str(error), actor=error.actor, retry=isinstance(error, RefreshWaiting))
@@ -457,6 +459,15 @@ def read_opening(intent: MoveRequest, build: str, *, inviting: bool, unavailable
         return Opening(number, reason=str(error), actor="Release requester")
     except DockerException, ContainerHostError, ProxyError, OSError:
         return Opening(number, reason="Could not confirm testing and production for a review.", actor="Testing operator", retry=True)
+
+
+def failed_invitation_refresh(intent: MoveRequest, build: str) -> bool:
+    refresh = intent.search(
+        [("product_id", "=", intent["product_id"].id), ("work", "=", Work.REFRESH), ("build", "=", build)],
+        order="id desc",
+        limit=1,
+    )
+    return refresh.stands == Stands.FAILED
 
 
 def keep_latest_opening(row: MoveRequest, *, due_by: datetime | None = None) -> bool:

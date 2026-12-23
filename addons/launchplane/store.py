@@ -1296,7 +1296,7 @@ class RequestStore:
                 ("product_id", "=", registration),
                 ("lane", "=", "testing"),
                 ("work", "=", Work.REFRESH),
-                ("build", "=", asked.build),
+                ("build", "in", [asked.build, False]),
                 ("agent_move", "=", False),
                 ("stands", "in", ["waiting", "working"]),
             ],

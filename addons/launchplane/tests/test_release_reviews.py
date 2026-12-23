@@ -2804,6 +2804,9 @@ class TestReleaseReviews(HttpCase):
                 lanes.backup_for_refresh(request, NOBODY)
             self.assertNotIsInstance(stopped.exception, act.Waiting)
             capture.assert_not_called()
+            bound = request.model_copy(update={"build": BUILD, "generation": "invitation-retry"})
+            with cast(TestCase, self).assertRaisesRegex(Stopped, "restored database and files"):
+                lanes.backup_for_refresh(bound, NOBODY)
             guest.checked_archives.return_value = [failed, self.snapshot]
             self.assertEqual(lanes.backup_for_refresh(request, NOBODY), self.snapshot)
 
@@ -4877,6 +4880,21 @@ class TestReleaseReviews(HttpCase):
         if snapshot is None:
             raise AssertionError("The rollback did not bind the checked testing snapshot.")
         self.assertTrue(snapshot.is_from_production(fixture.active))
+
+    def test_rejected_hotfix_with_no_fallback_receipt_still_requires_testing_the_earlier_build(self) -> None:
+        fixture, _, _ = self._hotfix_with_followup()
+        fixture.target["release_review_id"].write({"backup_id": False})
+        fixture.target.write({"accepted_backup_id": False})
+        row = self._reject_hotfix(fixture.original["release_review_id"], fixture.active)
+        accepted = self.store.accepted_release(str(row.generation))
+        if accepted is None:
+            raise AssertionError("The rollback did not have a release binding.")
+        lanes = BedLanes(Mock(), Mock(), self.store)
+        with (
+            patch.object(lanes, "testing_for_invitation", side_effect=Stopped("Testing serves another build.")),
+            cast(TestCase, self).assertRaises(RefreshWaiting),
+        ):
+            lanes.require_release_start(accepted, fixture.active, str(row.generation), Mock())
 
     def test_client_can_repeat_the_same_hotfix_rejection_after_rollback_stopped_before_switching(self) -> None:
         fixture = self._rollback_fixture()

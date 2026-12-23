@@ -744,7 +744,7 @@ class BedLanes(Lanes):
             )
             if serving is None or proof.snapshot is None or not proof.snapshot.is_from_production(serving):
                 raise Stopped("The checked testing data predates the production release. Refresh testing and request a new review.")
-        elif accepted.retest and isinstance(invitation, FirstProductionInvitation):
+        elif accepted.retest and isinstance(invitation, (InvitationBackup, FirstProductionInvitation)):
             proof = self.retest_release(invitation, generation, serving)
         self.require_release_window(generation)
         return proof
@@ -946,9 +946,7 @@ class BedLanes(Lanes):
     def refresh(self, request: Request, attempt: int, witness: Witness = NOBODY) -> MoveResult:
         try:
             return self.refresh_testing(request, attempt, witness)
-        except (RefreshWaiting, InvitationCopyUnavailable) as error:
-            if not request.build:
-                raise
+        except InvitationCopyUnavailable as error:
             reading = self.read(Scope(lane=(request.product, request.lane), storage=False)).lane(request.product, request.lane)
             return unchanged_refresh(reading, witness, str(error))
 
@@ -971,7 +969,7 @@ class BedLanes(Lanes):
             description = self.store.staged_refresh_settings(request, self.store.product(product))
         else:
             self.check_refresh_room(request, description, witness)
-        replica = self.backup_for_refresh(request, witness) if needs_source else None
+        replica = self.refresh_backup(request, witness) if needs_source else None
         target = LaneBuild(
             product=product,
             lane=lane,
@@ -995,6 +993,14 @@ class BedLanes(Lanes):
         if result.outcome == Outcome.SWITCHED:
             self.confirm_refresh(request, result, witness)
         return result
+
+    def refresh_backup(self, request: Request, witness: Witness) -> Snapshot:
+        try:
+            return self.backup_for_refresh(request, witness)
+        except RefreshWaiting as error:
+            if not request.build:
+                raise
+            raise InvitationCopyUnavailable(str(error)) from error
 
     def check_refresh_room(self, request: Request, description: Product, witness: Witness) -> None:
         try:
@@ -1099,9 +1105,8 @@ class BedLanes(Lanes):
         production = self.production_for_testing(request.product)
         with self.production_pbs(request.product) as guest:
             found = [copy for copy in guest.checked_archives(registration) if copy.is_from_production(production)]
-            for copy in found:
-                if copy.facts.generation == request.generation and copy.needs_refresh_at(at):
-                    raise Stopped("This refresh's production copy is more than 24 hours old. Request a new testing refresh.")
+            if any(copy.facts.generation == request.generation and copy.needs_refresh_at(at) for copy in found):
+                raise Stopped("This refresh's production copy is more than 24 hours old. Request a new testing refresh.")
             copies = [copy for copy in found if not copy.needs_refresh_at(at)]
             for copy in copies:
                 self.store.record_replica(registration, copy)
@@ -1112,6 +1117,8 @@ class BedLanes(Lanes):
                 return recheck
             if any(copy.facts.generation == request.generation for copy in copies):
                 raise Stopped("This refresh's PBS archive failed its restore. Request a new testing refresh.")
+            if request.build and any(self.store.restore_failed(registration, copy) for copy in found):
+                raise Stopped("The restored database and files did not pass their check.")
             self.request_refresh_archive(request, production, guest, witness)
         raise RefreshWaiting("Waiting for a fresh checked PBS archive. Testing still serves its previous data.", "Storage operator")
 
