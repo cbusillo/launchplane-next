@@ -1671,7 +1671,7 @@ class TestReleaseReviews(HttpCase):
         row.invalidate_recordset()
         self.assertEqual(row.stands, Stands.WORKING)
         self.assertEqual(queued.stands, Stands.WAITING)
-        self.assertIn("No archive. Could not confirm retirement", row.error)
+        self.assertIn("No archive. Could not confirm retirement", row.error or "")
         self.assertIsNotNone(self.store.cancel(row.ids[0], self.env.uid))
         self.assertEqual(row.stands, Stands.WORKING)
         retry = self.store.take_up(row.ids[0])
