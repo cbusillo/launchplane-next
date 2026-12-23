@@ -53,10 +53,6 @@ class GuestBackupTaskFailed(GuestBackupError):
     pass
 
 
-class UnusableArchive(GuestBackupError):
-    pass
-
-
 def tar_chunks(chunks: Iterator[bytes]) -> Iterator[bytes]:
     end = b""
     size = 0
@@ -340,17 +336,17 @@ class GuestBackup:
             if snapshot is not None and snapshot.facts == facts:
                 matches.append(snapshot)
         if len(matches) > 1:
-            raise UnusableArchive("PBS reported more than one archive for the same release.")
+            raise GuestBackupError("PBS reported more than one archive for the same release.")
         if not matches:
             return None
         [archive] = matches
         archived_config = self.ask("GET", f"{self.node}/vzdump/extractconfig", volume=archive.name)
         if not isinstance(archived_config, str) or not any(line.startswith("rootfs: ") for line in archived_config.splitlines()):
-            raise UnusableArchive("PBS could not read the container configuration from the release archive.")
+            raise GuestBackupError("PBS could not read the container configuration from the release archive.")
         if self.data_volume is not None:
             key, volume = self.data_volume
             if not any(line.partition(",")[0] == f"{key}: {volume}" for line in archived_config.splitlines()):
-                raise UnusableArchive("The release archive does not cover the running data volume.")
+                raise GuestBackupError("The release archive does not cover the running data volume.")
         return archive
 
     def list_snapshots(self) -> list[dict[str, object]]:

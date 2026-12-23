@@ -933,7 +933,7 @@ def test_a_moved_backup_task_that_ended_without_a_checked_archive_pauses_like_a_
     by = Witness(moved_backup_task=recorded)
     with patch.object(guest, "ask", side_effect=pve_tasks(tasks, started)), patch.object(guest, "bind_folder"):
         for _retry in range(2):
-            with pytest.raises(RefreshWaiting, match="no checked archive") as wait:
+            with pytest.raises(RefreshWaiting) as wait:
                 back_up_moved_state(host_of(guest), moved_state(RELEASE, 7, GENERATION), switched_bot(), by)
             assert wait.value.actor == "Storage operator"
         assert not started
@@ -1046,12 +1046,20 @@ def test_a_failed_task_waits_then_starts_a_different_capture() -> None:
     assert guest.start_backup.call_args.args[0].capture != facts.capture
 
 
-@pytest.mark.parametrize("unusable", ["missing", "wrong-volume", "unreadable", "duplicate"])
+def visible_archives(archives: list[dict[str, object]], problem: str) -> list[dict[str, object]]:
+    if problem == "missing":
+        return archives[:1]
+    if problem == "duplicate":
+        return [*archives, archives[1] | {"volid": "pbs:backup/ct/301/duplicate"}]
+    return archives
+
+
+@pytest.mark.parametrize("unusable", ["missing", "wrong-volume", "unreadable", "duplicate", "missing-task"])
 def test_a_lost_backup_reply_keeps_the_archive_and_requires_a_new_task_with_its_own_copy(unusable: str) -> None:
     import requests
 
     from launchplane.bot_handoff import moved_backup, moved_state
-    from launchplane.guest_backup import GuestBackupUnavailable
+    from launchplane.guest_backup import GuestBackupError, GuestBackupUnavailable
     from launchplane.worker import moved_backup_task
 
     guest = GuestBackup(requests.Session(), "https://pve.example.invalid", "bed", "pbs", 301)
@@ -1060,10 +1068,11 @@ def test_a_lost_backup_reply_keeps_the_archive_and_requires_a_new_task_with_its_
     tasks: list[str] = []
     history: list[Mock] = []
     guest.data_volume = ("rootfs", "bed:bot-data")
-    checking_retry = False
+    problem = ""
 
     def pve(method: str, path: str, **fields: str | int) -> object:
-        if method == "POST" and path.endswith("/vzdump"):
+        if method == "POST":
+            assert path.endswith("/vzdump")
             task = f"UPID:bed:{len(tasks)}:vzdump:301:root@pam:"
             tasks.append(task)
             archives.append(
@@ -1080,18 +1089,16 @@ def test_a_lost_backup_reply_keeps_the_archive_and_requires_a_new_task_with_its_
             return task
         assert method == "GET"
         if path.endswith("/content"):
-            if checking_retry and unusable == "missing":
-                return archives[:1]
-            if checking_retry and unusable == "duplicate":
-                return [*archives, archives[1] | {"volid": "pbs:backup/ct/301/duplicate"}]
-            return archives
+            return visible_archives(archives, problem)
         if path.endswith("/status"):
             assert quote(tasks[-1], safe="") in path
+            if problem == "missing-task":
+                raise GuestBackupError("Task no longer known")
             return {"type": "vzdump", "id": "301", "status": "stopped", "exitstatus": "OK"}
         if path.endswith("/extractconfig"):
-            if checking_retry:
-                return "rootfs: bed:other" if unusable == "wrong-volume" else ""
-            return "rootfs: bed:bot-data"
+            if problem == "unreadable":
+                raise GuestBackupUnavailable("Configuration unavailable")
+            return "rootfs: bed:other" if problem == "wrong-volume" else "rootfs: bed:bot-data"
         return {} if path.endswith("/config") else []
 
     recorder = Witness(tell=lambda did, error: history.append(Mock(did=did, error=error)))
@@ -1106,7 +1113,10 @@ def test_a_lost_backup_reply_keeps_the_archive_and_requires_a_new_task_with_its_
         checked = moved_backup(guest, facts, retry)
         assert checked is not None and checked.name == archives[1]["volid"]
         assert len(tasks) == 2
-        checking_retry = True
+        problem = unusable
+        with patch.object(guest, "failed_backups", return_value=[Mock(status="OK")]) as failed, pytest.raises(RefreshWaiting):
+            moved_backup(guest, facts, retry)
+        assert failed.call_args.kwargs["unproven"] == tasks[1]
         assert moved_backup(guest, facts, retry) is None
         assert archives[0] == original and len(tasks) == 3
 

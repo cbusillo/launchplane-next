@@ -12,7 +12,7 @@ from launchplane.act import NeedsOperator, OutsideWriterWaiting, RefreshWaiting,
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.container_host import BOT_CHECKPOINT, ContainerHost
 from launchplane.docker_answers import ContainerHostError, attempting
-from launchplane.guest_backup import GuestBackup, GuestBackupError, GuestBackupTaskFailed, GuestSnapshotPending, UnusableArchive
+from launchplane.guest_backup import GuestBackup, GuestBackupError, GuestSnapshotPending
 from launchplane.instance import BOT_STATE, InstanceState, LaneBuild, LaneReading
 from launchplane.outside_writer import MOST_STATE_BYTES, TOO_LARGE, why_not_plain, why_not_writable
 from launchplane.steps import MoveResult, Outcome
@@ -125,15 +125,17 @@ def back_up_moved_state(host: ContainerHost, facts: BackupFacts | None, result: 
 # archive PBS shows while its task still runs, or one a failed task wrote, never counts.
 def moved_backup(guest: GuestBackup, facts: BackupFacts, by: Witness) -> Snapshot | None:
     unproven = None
+    problem = ""
     if by.moved_backup_task:
         task, _, capture = by.moved_backup_task.partition(" capture ")
         expected = facts.model_copy(update={"capture": capture}) if capture else facts
         try:
             return guest.check_backup(task, expected)
-        except GuestBackupTaskFailed, UnusableArchive:
+        except GuestBackupError as error:
             unproven = task
+            problem = str(error)
     if failed := guest.failed_backups(FAILED_BACKUP_PAUSE, unproven=unproven):
-        why = failed[0].status if failed[0].status != "OK" else "it ended with no checked archive"
+        why = failed[0].status if failed[0].status != "OK" else problem
         raise RefreshWaiting(
             f"The bot serves its moved state. A PBS backup of its guest failed ({why}). Launchplane "
             f"starts the next one {FAILED_BACKUP_PAUSE // 60} minutes after the last failure.",
