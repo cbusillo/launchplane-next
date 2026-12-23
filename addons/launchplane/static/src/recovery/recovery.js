@@ -80,7 +80,7 @@ function recoveryAction(env, { params }) {
                 result.error || _t("Launchplane refused the request. Refresh the production lane."),
                 result.code,
             );
-            return false;
+            return result.code === "cancel_too_late";
         }
         void actions.doAction("soft_reload");
         return true;
