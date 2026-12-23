@@ -204,7 +204,7 @@ class MoveRequest(models.Model):
     )
     rollback_of_id = fields.Many2one("launchplane.request", readonly=True, ondelete="restrict", copy=False)
     rollback_to_id = fields.Many2one("launchplane.request", readonly=True, ondelete="restrict", copy=False)
-    hotfix_hold_revision = fields.Char(readonly=True, copy=False, groups=".")
+    hotfix_hold_revision = fields.Char(readonly=True, copy=False, groups=fields.NO_ACCESS)
     release_retry = fields.Boolean(default=False, required=True, readonly=True, copy=False)
     accepted_build = fields.Char(readonly=True)
     invited_at = fields.Datetime(readonly=True)

@@ -58,10 +58,10 @@ def replay(
 
 
 def require_hotfix_hold(product: Product, confirmed_revision: str) -> None:
-    current = release_hold_revision(product)
-    if confirmed_revision and confirmed_revision != current:
+    current_revision = release_hold_revision(product)
+    if confirmed_revision and confirmed_revision != current_revision:
         raise Refused(RELEASE_HOLD_CHANGED)
-    if current and not confirmed_revision:
+    if current_revision and not confirmed_revision:
         raise ReviewNotReady(RELEASE_HELD, "Control administrator")
 
 

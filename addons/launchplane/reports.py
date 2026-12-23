@@ -38,7 +38,7 @@ class Product(models.Model):
     check_gap_notified = fields.Boolean(readonly=True, groups=".", copy=False)
     production_use = fields.Selection(PRODUCTION_USES, default=LIVE, required=True, copy=False, groups="base.group_system")  # pyright: ignore[reportArgumentType]
     releases_held = fields.Boolean(string="Hold releases", groups="base.group_system", copy=False)
-    release_hold_marker = fields.Char(readonly=True, copy=False, groups=".")
+    release_hold_marker = fields.Char(readonly=True, copy=False, groups=fields.NO_ACCESS)
     backup_binding = fields.Char(string="Host backup binding", groups="base.group_system", copy=False)
     host_id = fields.Many2one("launchplane.host", ondelete="restrict", groups="base.group_system")
     seat_user_ids = fields.Many2many(
