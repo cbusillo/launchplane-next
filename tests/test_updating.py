@@ -1299,6 +1299,23 @@ def test_a_same_build_settings_deploy_leaves_the_lane_open_when_its_original_att
     assert not proxy.host.actions
 
 
+def test_a_repeated_deploy_with_testing_services_does_not_check_the_source_for_a_copy(monkeypatch: pytest.MonkeyPatch) -> None:
+    lanes, proxy, _old, _source = settings_deploy_lane(monkeypatch)
+    selected = selected_testing_service()
+    original = selected.model_copy(update={"testing_settings": {}})
+    monkeypatch.setattr(lanes, "read_product", Mock(return_value=selected))
+    deployed = lanes.move_with_backup(BUILD_A, GENERATION, 1, first(), original=original, testing_settings_change=True)
+    assert deployed.outcome == Outcome.SWITCHED
+
+    source_check = Mock(return_value=CommandResult(1, "The required attachment file could not be read."))
+    monkeypatch.setattr(proxy.host, "run_in", source_check)
+    answer = lanes.move(BUILD_A, LATER, 1, Witness(generation=LATER, attempt=1))
+
+    assert answer.outcome == Outcome.UNCHANGED
+    assert answer.container_receiving_visitors == deployed.container_receiving_visitors
+    source_check.assert_not_called()
+
+
 @pytest.mark.parametrize("account_matches", [True, False])
 def test_a_same_build_settings_deploy_checks_a_private_copy_and_can_be_reversed(
     monkeypatch: pytest.MonkeyPatch, account_matches: bool

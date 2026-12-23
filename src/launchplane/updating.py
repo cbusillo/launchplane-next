@@ -587,7 +587,9 @@ def decide(move: Move, cancel: steps.Cancel | None = None, inspect: Callable[[Da
 def before_odoo_copy(move: Move, cancel: steps.Cancel | None, *, required: bool) -> Decided | None:
     active = move.instance(move.lane.route.written)
     if active is None or active.build == move.target.build:
-        return check_source_attachment(move, active) if required else plan.decide_move(move, cancel)
+        if not required:
+            return plan.decide_move(move, cancel)
+        return check_source_attachment(move, active) if applying_testing_settings(move) else None
     data = move.lane.data_set(active.data_set)
     if data is None or len(data.databases) != 1:
         if move.requested_rollback:
