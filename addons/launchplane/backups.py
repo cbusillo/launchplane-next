@@ -24,7 +24,7 @@ class InvitationBackup:
     product: str
     build: str
     data_set: str
-    snapshot: Snapshot
+    snapshot: Snapshot | None
     invited_at: datetime
 
 
