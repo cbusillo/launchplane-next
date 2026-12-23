@@ -59,7 +59,7 @@ from launchplane.judge import Judgement, Work, serving_data_set
 from launchplane.legacy_import import IMPORT_DIRECTORY, LEGACY_SOURCE, LegacyImportError, legacy_archive, legacy_snapshot
 from launchplane.plan import Step, StepBack, decide_retire, own_part_step, put_back_or_what_is_left
 from launchplane.product import MissingProductRegistration, Product, ProductError
-from launchplane.proxy import TraefikProxy
+from launchplane.proxy import ProxyError, TraefikProxy
 from launchplane.record import Asked, Interrupted, Refused, Request
 from launchplane.refreshing import Decision
 from launchplane.refreshing import decide as decide_refresh
@@ -950,7 +950,7 @@ class BedLanes(Lanes):
             raise Stopped("Only a product testing lane can refresh from a replica.")
         try:
             return self.refresh_testing(request, attempt, witness)
-        except Stopped as error:
+        except (Stopped, ContainerHostError, ProxyError) as error:
             if not self.retire_refresh_candidate(request, attempt, witness):
                 raise
             if not isinstance(error, InvitationCopyUnavailable):
@@ -965,7 +965,7 @@ class BedLanes(Lanes):
         if self.fence(*lane, witness).verdict is not Verdict.NONE:
             return False
         if left := self.clean_up(*lane, witness, logins=True):
-            raise RefreshWaiting("; ".join(left), "Testing operator")
+            witness.tell("read database logins after retiring the testing candidate", "; ".join(left))
         self.scratch.discard_restores(request.product, request.lane, request.generation)
         return True
 
@@ -1099,12 +1099,11 @@ class BedLanes(Lanes):
         if request.legacy_import is not None:
             if replica.facts.lane != LEGACY_SOURCE or replica.guid != request.legacy_import:
                 raise Stopped("The switched testing copy did not come from this request's legacy capture.")
-            self.finish_displaced(request, result, witness)
-            return
-        if not (self.store.can_use_replica(request.product_id, replica) or self.store.restore_failed(request.product_id, replica)):
+        elif not (self.store.can_use_replica(request.product_id, replica) or self.store.restore_failed(request.product_id, replica)):
             raise Stopped("The replica that supplied the testing copy no longer has a verified receipt.")
         self.finish_displaced(request, result, witness)
-        self.store.checked_replica(request.product_id, replica, build=result.build, data_set=result.data_set)
+        if request.legacy_import is None:
+            self.store.checked_replica(request.product_id, replica, build=result.build, data_set=result.data_set)
         witness.tell(REFRESH_CHECK_PASSED + result.build, None)
 
     def backup_for_refresh(self, request: Request, witness: Witness) -> Snapshot:

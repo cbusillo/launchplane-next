@@ -1614,32 +1614,41 @@ class TestReleaseReviews(HttpCase):
         proxy = Mock()
         lanes = BedLanes(Mock(), proxy, self.store)
         target = LaneBuild(product=request.product, lane="testing", build=BUILD)
-        candidate = [target.build]
+        candidate: list[str] = []
         proxy.gate.fence.return_value.verdict = Verdict.NONE
         proxy.gate.verdict.return_value.verdict = Verdict.NONE
         reading = LaneReading(request.product, request.lane, LaneRoute(None, None))
 
         def retire(*_args: object, **_kwargs: object) -> list[str]:
             candidate.clear()
-            return []
+            return ["Could not read the serving database's logins."]
 
-        with (
-            patch.object(lanes, "clean_up", side_effect=retire) as cleanup,
-            patch.object(lanes, "refresh_testing", side_effect=RefreshWaiting("Production turn busy.", "Lane worker")),
-            cast(TestCase, self).assertRaises(RefreshWaiting),
+        for error in (
+            RefreshWaiting("Production turn busy.", "Lane worker"),
+            ContainerHostError("Production could not be read."),
+            Stopped("The candidate failed its check."),
         ):
-            lanes.refresh(request, 1)
-        cleanup.assert_called_once()
-        self.assertFalse(candidate)
+            with (
+                cast(TestCase, self).subTest(error=type(error).__name__),
+                patch.object(lanes, "clean_up", side_effect=retire) as cleanup,
+                patch.object(lanes, "refresh_testing", side_effect=error),
+                cast(TestCase, self).assertRaisesRegex(type(error), str(error)),
+            ):
+                candidate.append(target.build)
+                lanes.refresh(request, 1)
+            cleanup.assert_called_once()
+            self.assertFalse(candidate)
 
         candidate.append(target.build)
         with (
             patch.object(lanes, "refresh_testing", side_effect=self_move.InvitationCopyUnavailable("No archive.")),
             patch.object(lanes, "read", return_value=Mock(lane=Mock(return_value=reading))),
             patch.object(lanes, "clean_up", side_effect=retire) as cleanup,
+            patch.object(lanes.scratch, "discard_restores") as discard,
         ):
             reply = lanes.refresh(request, 2)
         cleanup.assert_called_once()
+        discard.assert_called_once_with(request.product, request.lane, request.generation)
         self.assertFalse(candidate)
         self.assertEqual(reply.outcome, Outcome.REFRESH_UNAVAILABLE)
 
