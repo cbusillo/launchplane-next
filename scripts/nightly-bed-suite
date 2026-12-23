@@ -141,6 +141,8 @@ echo "Independent inspection: $run/inspect.txt"
 (
     mkdir "$run/inspection"
     trap 'result=$?; rm -r -- "$run/inspection"; echo "Inspection exit: $result"' EXIT
+    trap 'exit 129' HUP
+    trap 'exit 143' TERM
     git clone -q --shared --no-checkout . "$run/inspection"
     git -C "$run/inspection" checkout -q --detach "$sha"
     cd "$run/inspection"

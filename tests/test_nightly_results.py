@@ -210,10 +210,11 @@ zmodload zsh/zselect
 git() {
     case "$1" in
         fetch|checkout|status) return 0 ;;
-        clone|-C)
-            if [[ "$FAILURE" == slow-inspection ]]; then command git "$@"; fi ;;
-        ls-remote) if [[ "$FAILURE" == resume || "$FAILURE" == older ]]; then print existing-pass; fi ;;
-        merge-base) [[ "$3" != "$DIVERGED" && ( "$FAILURE" != outside-main || "${@: -1}" != origin/main ) ]] ;;
+        clone|merge-base) command git "$@" ;;
+        -C)
+            if [[ "$3" == merge-base ]]; then shift 2; command git -C "$ZDOTDIR" "$@"
+            else command git "$@"; fi ;;
+        ls-remote) if [[ -n "$QUALIFIED" ]]; then print "$QUALIFIED"; fi ;;
         rev-parse)
             if [[ "$2" == HEAD || "${@: -1}" == "$CANDIDATE^{commit}" ]]; then print "$CANDIDATE"; else print "$SERVING"; fi ;;
 
@@ -235,7 +236,7 @@ curl() {
             *) print "$CANDIDATE" ;;
         esac
     elif [[ -e "$ZDOTDIR/published" ]]; then
-        if [[ "$FAILURE" == superseded ]]; then print "$NEWER"; else print "$CANDIDATE"; fi
+        print "$LIVE"
     elif [[ "$FAILURE" == legacy || "$FAILURE" == missing-sha ]]; then
         print 'No release needs attention.'
     elif [[ "$FAILURE" == wrong-door ]]; then
@@ -248,15 +249,13 @@ curl() {
         print "$SERVING"
     fi
 }
-function deploy/odoo/production/release {
-    if [[ "$FAILURE" == older ]]; then print "$NEWER"; else print "$CANDIDATE"; fi
-}
+function deploy/odoo/production/release { print "$QUALIFIED"; }
 function "$HOME/Developer/codex-skills/skills/github/scripts/git-push-as-bot" {
     [[ -d "$ZDOTDIR/locked" ]] || return 1
     print "${@: -1}" > "$ZDOTDIR/published"
 }
 mktemp() { print "$ZDOTDIR"; }
-sleep() { if [[ "$FAILURE" == superseded ]]; then (( SECONDS += 900 )); fi; }
+sleep() { (( SECONDS += 300 )); }
 lockf() {
     print started >> "$ZDOTDIR/local-checks"
     if [[ "$FAILURE" == slow-inspection && "$*" == *.inspect.lock* ]]; then
@@ -313,21 +312,24 @@ uv() {
 }
 """
     )
-    serving, candidate = "1" * 40, "2" * 40
-    if failure == "slow-inspection":
-        from tests.test_production_release_branch import commit, git
+    from tests.test_production_release_branch import commit, git
 
-        git(tmp_path, "init", "-b", "main")
-        candidate = commit(tmp_path, "Requested build")
-        commit(tmp_path, "Another build in the shared checkout")
+    git(tmp_path, "init", "-b", "main")
+    serving = commit(tmp_path, "Original")
+    candidate = commit(tmp_path, "Requested build")
+    newer = commit(tmp_path, "Another build in the shared checkout")
+    git(tmp_path, "branch", "origin/main", serving if failure == "outside-main" else newer)
+    git(tmp_path, "switch", "--detach", serving)
+    diverged = commit(tmp_path, "Unrelated build")
     monkeypatch.setenv("ZDOTDIR", str(tmp_path))
     monkeypatch.delenv("NIGHTLY_LOCKED", raising=False)
     monkeypatch.setenv("FAILURE", failure)
     monkeypatch.setenv("LAUNCHPLANE_EXECUTOR_PROOF", "1")
     monkeypatch.setenv("SERVING", serving)
     monkeypatch.setenv("CANDIDATE", candidate)
-    monkeypatch.setenv("DIVERGED", "3" * 40)
-    monkeypatch.setenv("NEWER", "4" * 40)
+    monkeypatch.setenv("DIVERGED", diverged)
+    monkeypatch.setenv("LIVE", {"superseded": newer, "unrelated": diverged}.get(failure, candidate))
+    monkeypatch.setenv("QUALIFIED", {"resume": candidate, "older": newer, "forward": serving}.get(failure, ""))
 
     command = [zsh, str(script), candidate, "https://control.example"]
     command.extend([serving] if failure in {"legacy", "down"} else [])
@@ -345,6 +347,8 @@ uv() {
         "inspection",
         "slow-inspection",
         "superseded",
+        "unrelated",
+        "forward",
         "older",
         "contended",
         "outside-main",
@@ -366,9 +370,9 @@ def test_launcher_publishes_only_passed_main_commits(tmp_path: Path, monkeypatch
     if failure == "slow-inspection":
         assert (tmp_path / "inspecting").read_text().strip() == candidate
     assert not (tmp_path / "watched-locked").exists()
-    if failure in {"down", "lost", "legacy", "slow-inspection", "superseded"}:
+    if failure in {"down", "lost", "legacy", "slow-inspection", "superseded", "unrelated", "forward"}:
         assert (tmp_path / "tested").read_text().strip() == candidate
-        assert published.exists() and result.returncode == 0, result.stdout
+        assert published.exists() and (result.returncode == 0) == (failure != "unrelated"), result.stdout
         return
     if failure == "resume":
         assert result.returncode == 0 and not published.exists()
