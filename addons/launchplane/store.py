@@ -796,7 +796,7 @@ class RequestStore:
             previous = self.previous_private_settings(description, self.description(product), key)
             if previous == settings:
                 raise Refused("Production already uses these private settings.")
-            if not self.matches_host(source["host_id"].id) or source["lane_id"]["host_id"] != source["host_id"]:
+            if not self.matches_host(source["lane_id"]["host_id"].id):
                 raise Refused("Production changed. Check the serving request before changing its settings.")
             if source.search_count(
                 [("product_id", "=", product.id), ("lane", "=", "production"), ("stands", "in", ["waiting", "working"])],

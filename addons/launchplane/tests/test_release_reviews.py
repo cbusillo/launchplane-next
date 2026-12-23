@@ -2038,6 +2038,63 @@ class TestReleaseReviews(HttpCase):
         self.assertEqual(ProductDescription.model_validate(kept["accepted_description"]).odoo_bundle, "serving")
         self.assertEqual(lane["settings"]["odoo_bundle"], "retained")
 
+    def test_odoo_settings_are_admitted_on_production_and_queued_on_the_release_worker(self) -> None:
+        self.product["description"] = ODOO_DESCRIPTION | {"odoo": ODOO_DESCRIPTION["odoo"] | {"production_secrets": ["account"]}}
+        with patch.object(Host, "prepared") as prepared:
+            prepared.return_value.name = "settings-coordinator"
+            prepared.return_value.address = "tcp://settings-coordinator.example:2376"
+            coordinator = self.env["launchplane.host"].create({"name": "settings-coordinator"})
+            prepared.return_value.name = "settings-production"
+            prepared.return_value.address = "tcp://settings-production.example:2376"
+            production = self.env["launchplane.host"].create({"name": "settings-production"})
+        lane = self.env["launchplane.lane.registration"].create(
+            {"product_id": self.product.id, "name": "production", "host_id": production.id}
+        )
+        worker = RequestStore(self.env.registry, self.store.gate, host_id=coordinator.ids[0])
+        review = records(self.env, ReleaseReview).browse(self.number)
+        review.write({"decision": "accept", "decided_by_id": self.client.id, "decided_at": review.invited_at})
+        serving = worker.keep_accepted(review, self.proof, self.client.ids[0])
+        serving.write(
+            {
+                "stands": Stands.DONE,
+                "release_verdict": Verdict.COMMITTED,
+                "answer": {"outcome": Outcome.SWITCHED, "build": serving.build, "data_set": "production"},
+            }
+        )
+        director = self._director()
+        key = "odoo-settings-split-host"
+        digest = key_digest(key)
+        if digest is None:
+            raise AssertionError("The fixture idempotency key is invalid.")
+        with cast(TestCase, self).assertRaises(Refused):
+            worker.admit_private_settings(str(self.product.name), serving.ids[0], "next", digest, director.ids[0], key="odoo_bundle")
+        self._sign_in(director)
+        target = Host(production.ids[0], str(production["name"]), str(production["address"]), Path("fixture"))
+        with (
+            patch.object(Host, "prepared", return_value=target) as prepared,
+            patch.object(moves, "read_admission_gate", return_value=self.store.gate),
+        ):
+            admitted = self.url_open(  # pyright: ignore[reportUnknownMemberType]
+                f"/lanes/{self.product.name}/production/odoo-settings",
+                data={"number": str(serving.id), "settings": "next", "csrf_token": self.csrf_token()},
+                headers={"Idempotency-Key": key},
+            )
+        prepared.assert_called_once_with(target.name, target.id)
+        self.assertEqual(admitted.status_code, 202, admitted.text)
+        request = records(self.env, MoveRequest).browse(admitted.json()["id"])
+        self.assertEqual(request["settings_source_id"], serving)
+        self.assertEqual(request["host_id"], coordinator)
+        self.assertEqual(request["lane_id"], lane)
+        self.assertEqual(request["lane_id"]["host_id"], production)
+        production_store = RequestStore(self.env.registry, self.store.gate, host_id=production.ids[0])
+        self.assertIn(request.id, {row.id for row in worker.unfinished()})
+        self.assertNotIn(request.id, {row.id for row in production_store.unfinished()})
+        accepted = worker.accepted_release(str(request.generation))
+        if accepted is None:
+            raise AssertionError("The queued settings request did not resolve as a production release.")
+        self.assertEqual(accepted.baseline_generation, serving.generation)
+        self.assertEqual(accepted.description.odoo_bundle, "next")
+
     def test_production_settings_request_keeps_the_serving_build_and_requires_the_director(self) -> None:
         description = ProductDescription(single_instance=True, health_path="/health")
         self.product["description"] = description.model_dump(mode="json")
