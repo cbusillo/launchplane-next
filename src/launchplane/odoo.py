@@ -53,7 +53,7 @@ from odoo.tools import config
 
 config.parse_config(['-c', '/dev/null', '--addons-path', sys.argv[1]], setup_logging=False)
 initialize_sys_path()
-core = {Path(config.addons_base_dir).resolve(), Path(config.addons_community_dir).resolve()}
+core = {Path(path).resolve() for path in (config.addons_base_dir, config.addons_community_dir, '/opt/enterprise')}
 local = {Path(path).resolve() for path in config['addons_path']} - core
 updates, missing = [], []
 for name in json.loads(sys.argv[2]):
@@ -61,10 +61,13 @@ for name in json.loads(sys.argv[2]):
     if manifest is None or not manifest['installable']:
         missing.append(name)
     else:
-        parent = Path(manifest.path).parent.resolve()
+        directory = Path(manifest.path)
+        parent = directory.parent.resolve()
+        if parent in core or directory.resolve().parent in core:
+            continue
         if parent in local:
             updates.append(name)
-        elif parent not in core:
+        else:
             missing.append(name)
 print(json.dumps({'updates': updates, 'missing': missing}))
 """
