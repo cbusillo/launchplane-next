@@ -60,14 +60,14 @@ UPDATE = "timeout 600 /odoo/odoo-bin --update tk_website --stop-after-init --no-
 
 # One lane of TK on its first build, serving, whose releases update a module.
 def serving(
-    target: LaneBuild = BUILD_A, source: str | None = None, product: Product = TK_UPDATING
+    target: LaneBuild = BUILD_A, source: str | None = None, product: Product = TK_UPDATING, *, public_address: str | None = None
 ) -> tuple[Lanes, PretendProxy, str]:
     proxy = PretendProxy(PretendHost())
     lanes = lanes_on(proxy, product)
     names = lanes.name_fresh
     if source:
         lanes.name_fresh = Mock(return_value=FreshNames(names(target).container, source))
-    lanes.move(target, EARLIER, 1)
+    lanes.move_with_backup(target, EARLIER, 1, NOBODY, public_address=public_address)
     lanes.name_fresh = names
     proxy.host.actions.clear()
     return lanes, proxy, proxy.written[web_address_of(target.product, target.lane)]
@@ -107,6 +107,55 @@ def test_release_pause_is_observed_from_the_loaded_back_soon_route_until_the_pub
 
     assert observed[1:] == [(True, BACK_SOON), (False, release.container_receiving_visitors)]
     assert release.outcome is Outcome.SWITCHED
+
+
+@pytest.mark.parametrize(
+    ("lane", "check_result"),
+    [("testing", "refused"), ("production", "refused"), ("production", "accepted"), ("production", "rollback")],
+)
+def test_canonical_check_applies_to_deploy_and_promote(monkeypatch: pytest.MonkeyPatch, lane: str, check_result: str) -> None:
+    description = TK_UPDATING.model_dump(mode="json")
+    description["odoo"]["website_path"] = "/shop"
+    product = Product.model_validate(description)
+    target = BUILD_A.model_copy(update={"lane": lane})
+    public_address = "https://example.test" if lane == "production" else None
+    lanes, proxy, old = serving(target, product=product, public_address=public_address)
+    mount_release_overlays(monkeypatch, proxy)
+    address = web_address_of(target.product, lane)
+    checked: list[str] = []
+    rollback = check_result == "rollback"
+
+    def check_canonical(container: str, _port: int, website_url: str, *, match_origin: bool) -> None:
+        if container == old:
+            return
+        assert website_url == f"{public_address or f'https://{address}'}/shop"
+        assert match_origin == (lane == "production")
+        assert proxy.loaded_to(address) == BACK_SOON
+        assert any(action.startswith("update ") for action in proxy.host.actions)
+        checked.append(container)
+        if check_result == "refused":
+            raise CheckFailed("The public page has the wrong canonical link.")
+
+    monkeypatch.setattr(proxy, "check_canonical", check_canonical)
+    result = lanes.move_with_backup(
+        BUILD_B.model_copy(update={"lane": lane}),
+        GENERATION,
+        1,
+        first(),
+        public_address=None if rollback else public_address,
+        check_website=not rollback,
+    )
+    if rollback:
+        assert not checked
+        assert result.outcome is Outcome.SWITCHED
+    elif check_result == "accepted":
+        assert len(set(checked)) == 2
+        assert result.outcome is Outcome.SWITCHED
+        assert proxy.loaded_to(address) == checked[-1]
+    else:
+        assert checked
+        assert result.outcome is Outcome.CHECK_FAILED
+        assert proxy.loaded_to(address) == old
 
 
 def test_successive_overlay_releases_use_distinct_logins_on_the_plain_database(monkeypatch: pytest.MonkeyPatch) -> None:
