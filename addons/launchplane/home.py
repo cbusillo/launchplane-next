@@ -590,6 +590,8 @@ def recovery_failure_reason(move: MoveRequest, target: str, previous: str) -> st
     if error in RESTART_FAILURES:
         return f"{previous or 'The previous version'} couldn't restart."
     answer: dict[str, Any] = move["answer"] or {}
+    if answer.get("reopened_with_previous_problem") is True:
+        return f"{previous or 'The previous version'} still has a check problem from before maintenance."
     match answer.get("outcome"):
         case MoveOutcome.PUBLIC_CHECK_FAILED:
             return f"{target or 'The requested version'} didn't pass the public check."

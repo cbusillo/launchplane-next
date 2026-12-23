@@ -50,7 +50,7 @@ from launchplane.judge import (
     web_addresses_judged,
 )
 from launchplane.product import Product, ProductError
-from launchplane.proxy import CONTROL_HEALTH_PATH, POLL_SECONDS, CheckFailed, ProxyError, TraefikProxy
+from launchplane.proxy import CONTROL_HEALTH_PATH, POLL_SECONDS, CheckFailed, ProxyError, TraefikProxy, kind_check_failure
 from launchplane.record import RELEASE_HELD, Kept, RecordError, Request, Stands
 from launchplane.sizing import Limit
 from launchplane.steps import (
@@ -71,6 +71,7 @@ from launchplane.steps import (
 from launchplane.telling import (
     BOT_RESTART_REFUSED,
     CAPACITY_CHECK,
+    EARLIER_CHECK,
     NOBODY,
     OF_A_PART,
     PREVIOUS_RESTART_EXHAUSTED,
@@ -379,7 +380,9 @@ def taken_and_told(action: Action, take: Take, witness: Witness, *, back: bool) 
         raise
     if isinstance(event, steps.ReadOdooUpdate) and event.rollback == "live" and event.modules is None:
         by.tell("The serving addon list could not be read. The rollback will check its copy.", None)
-    if isinstance(action, steps.PrepareBuild | steps.ReadOdooUpdate):
+    if isinstance(action, steps.PrepareBuild | steps.ReadOdooUpdate) or (
+        isinstance(action, steps.Check) and action.earlier and action.earlier[1] == "before maintenance"
+    ):
         return event
     did, refusal = told(action, event)
     if not isinstance(action, OF_A_PART) or refusal is not None:
@@ -1661,7 +1664,7 @@ class Lanes:
         if isinstance(action, steps.EditRoute):
             return self.edit_route(action, witness)
         if isinstance(action, steps.Check):
-            return self.check(action, with_log=not behind_back_soon)
+            return self.check_for_move(action, witness, with_log=not behind_back_soon)
         if isinstance(action, steps.AwaitBackgroundService):
             return self.await_background_service(action.container, with_log=not behind_back_soon)
         if isinstance(action, steps.ReadLog):
@@ -1752,6 +1755,27 @@ class Lanes:
 
     def refusal(self, error: CheckFailed | PartStopped, container: str, *, with_log: bool) -> str:
         return plan.failure_report(str(error), self.host.read_log_tail(container)) if with_log else str(error)
+
+    @observing()
+    def check_for_move(self, check: steps.Check, witness: Witness, *, with_log: bool) -> Event:
+        if check.earlier is None:
+            return self.check(check, with_log=with_log)
+        key, phase = check.earlier
+        if phase == "before maintenance":
+            result = self.host.run_in(check.container, list(check.command))
+            problem = None if result.succeeded else kind_check_failure(check.container, result.output)
+            witness.tell(f"{EARLIER_CHECK}{key}", problem)
+            witness.earlier_checks[key] = problem
+            return check
+        previous = witness.earlier_checks.get(key)
+        result = self.check(check, with_log=with_log and not previous)
+        if not previous or not isinstance(result, steps.CheckRefused) or result.report != previous:
+            return result
+        visitors = self.check(replace(check, command=()), with_log=with_log)
+        if not isinstance(visitors, steps.Check):
+            return visitors
+        witness.tell(f"check the earlier version {check.container} for a pre-existing problem", previous)
+        return replace(check, earlier_problem=previous)
 
     @observing()
     def check(self, check: steps.Check, *, with_log: bool) -> Event:

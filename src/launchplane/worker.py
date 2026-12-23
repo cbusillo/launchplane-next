@@ -34,6 +34,7 @@ from launchplane.steps import (
 from launchplane.telling import (
     BOT_RESTART_REFUSED,
     CAPACITY_CHECK,
+    EARLIER_CHECK,
     LOOKS,
     MOVED_BACKUP,
     NOBODY,
@@ -383,6 +384,9 @@ class Worker:
             outside_ready=outside_ready,
             outside_placed=outside_placed,
             moved_backup_task=moved_backup_task(kept),
+            earlier_checks={
+                event.did.removeprefix(EARLIER_CHECK): event.error for event in kept.events if event.did.startswith(EARLIER_CHECK)
+            },
             capacity_checks=frozenset(
                 event.did for event in kept.events if not event.error and event.did.startswith(CAPACITY_CHECK)
             ),

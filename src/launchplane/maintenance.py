@@ -1,3 +1,4 @@
+from dataclasses import replace
 from typing import Final
 
 from launchplane.instance import BACK_SOON, DataSetUse, InstanceState, LaneReading, RunningInstance
@@ -179,7 +180,13 @@ def rest_step(judged: Judgement, instance: RunningInstance, done: tuple[Event, .
     )
 
 
-def bring_back(judged: Judgement, product: Product, answer: MaintenanceResult, done: tuple[Event, ...]) -> Step[MaintenanceResult]:
+def earlier_check_key(instance: RunningInstance) -> str:
+    return f"{instance.container} {instance.generation} {instance.data_set} {instance.build} {instance.settings_revision}"
+
+
+def bring_back(
+    judged: Judgement, product: Product, answer: MaintenanceResult, done: tuple[Event, ...], *, unchanged_data: str | None = None
+) -> Step[MaintenanceResult]:
     lane = judged.lane
     refused = next((event for event in done if isinstance(event, CheckRefused | StartRefused | BackgroundServiceRefused)), None)
     if refused is not None:
@@ -194,6 +201,8 @@ def bring_back(judged: Judgement, product: Product, answer: MaintenanceResult, d
     if instance.state == InstanceState.STOPPED and start not in done:
         return start
     check = product.check(instance.container, events=instance.events)
+    if unchanged_data and instance.data_set == unchanged_data and check.command and not instance.other_image:
+        check = replace(check, earlier=(earlier_check_key(instance), "reopening"))
     if not is_checked(instance, check, done):
         return check
     problems = problems_switching_to(judged, instance)

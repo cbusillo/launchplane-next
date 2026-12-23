@@ -5369,6 +5369,16 @@ class TestReleaseReviews(HttpCase):
 
         rollback.write(
             {
+                "answer": {"outcome": Outcome.NOT_UPDATED, "reopened_with_previous_problem": True},
+                "error": private_error,
+            }
+        )
+        line = progress(rollback, active, now, False)
+        self.assertIn("check problem from before maintenance", line)
+        self.assertNotIn("private-postgres", line)
+
+        rollback.write(
+            {
                 "stands": Stands.WORKING,
                 "needs_operator": True,
                 "error": PREVIOUS_RESTART_EXHAUSTED,

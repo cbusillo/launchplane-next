@@ -1,6 +1,6 @@
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -37,10 +37,10 @@ from launchplane.legacy_import import LEGACY_SOURCE
 from launchplane.odoo import Odoo
 from launchplane.plan import FreshNames, Move, lane_data_set
 from launchplane.product import BackgroundService, Database, Product
-from launchplane.proxy import CheckFailed
+from launchplane.proxy import CheckFailed, kind_check_failure
 from launchplane.record import Event, Kept, Stands
 from launchplane.steps import CloneDataSet, Outcome, Stop, Update
-from launchplane.telling import BOT_RESTART_REFUSED, NOBODY, Witness
+from launchplane.telling import BOT_RESTART_REFUSED, EARLIER_CHECK, NOBODY, Witness
 from launchplane.test_settings import TestingPolicy as Policy
 from launchplane.worker import Worker, failed_bot_restarts
 from tests.odoo_product import BUILD_A, BUILD_B, TK
@@ -1733,6 +1733,115 @@ def test_a_candidate_that_fails_its_check_after_the_update_is_never_switched_to_
     outcome, error = given_up(lanes, proxy, old)
     assert (outcome, "The check of its kind failed" in error) == (Outcome.CHECK_FAILED, True)
     assert len([each for each in proxy.host.actions if each.startswith("update ")]) == 1
+
+
+@pytest.mark.parametrize(
+    ("kind", "fault_state"),
+    [
+        ("testing", "previous"),
+        ("testing", "previous after retry"),
+        ("production", "previous"),
+        ("rollback", "previous"),
+        ("hotfix", "previous"),
+        ("production", "new fault"),
+        ("rollback", "merged data"),
+    ],
+)
+def test_a_refused_candidate_returns_the_serving_version_with_its_previous_kind_fault(
+    monkeypatch: pytest.MonkeyPatch, kind: str, fault_state: str
+) -> None:
+    production = kind != "testing"
+    lane = "production" if production else "testing"
+    current = BUILD_A.model_copy(update={"lane": lane})
+    lanes, proxy, old = serving(current)
+    mount_release_overlays(monkeypatch, proxy)
+    previous = proxy.host.instances[old]
+    address = web_address_of(current.product, lane)
+    target = BUILD_B.model_copy(update={"lane": lane, "settings_revision": TK.settings_revision})
+    odoo = TK.odoo
+    assert odoo is not None
+    fault = "The stored schema lacks a column used only outside the visitor pages."
+
+    def answer_kind(container: str, command: list[str]) -> CommandResult:
+        found = container == old and tuple(command) == odoo.check and fault_state != "new fault"
+        return CommandResult(1, fault) if found else CommandResult(0, "")
+
+    check = proxy.check_instance
+
+    def fail_private_check(
+        container: str, health_path: str, command: Sequence[str] = (), port: int = 80, *, updated_copy: bool = False
+    ) -> None:
+        check(container, health_path, command, port, updated_copy=updated_copy)
+        after_merge = proxy.host.instances[container].data_set == previous.data_set
+        if command and (container == old or fault_state != "merged data" or after_merge):
+            raise CheckFailed(kind_check_failure(container, fault))
+
+    checked = Mock(side_effect=answer_kind)
+    monkeypatch.setattr(proxy.host, "run_in", checked)
+    monkeypatch.setattr(proxy, "check_instance", fail_private_check)
+    tell = Mock()
+
+    def move(by: Witness) -> steps.MoveResult:
+        return lanes.move_with_backup(
+            target,
+            GENERATION,
+            by.attempt,
+            by,
+            backup=(11, Mock()) if production else None,
+            original=TK if production else None,
+            original_instance=previous if production else None,
+            requested_rollback=kind == "rollback",
+            replacing_unhealthy=kind == "hotfix",
+        )
+
+    witness = first(tell=tell)
+    if fault_state in ("new fault", "merged data"):
+        with pytest.raises(NeedsOperator if fault_state == "merged data" else Waiting):
+            move(witness)
+        assert proxy.loaded_to(address) == BACK_SOON
+        assert proxy.gate.verdict(address, GENERATION).verdict is Verdict.NONE
+        return
+
+    if fault_state == "previous after retry":
+        overlay = proxy.host.overlay_step
+
+        def cut_short(step: steps.OverlayStep) -> None:
+            overlay(step)
+            if step.operation == "discard":
+                raise LaunchplaneKilled
+
+        monkeypatch.setattr(proxy.host, "overlay_step", cut_short)
+        with pytest.raises(LaunchplaneKilled):
+            move(witness)
+        [(did, error)] = [event.args for event in tell.call_args_list if str(event.args[0]).startswith(EARLIER_CHECK)]
+        now = datetime.now(UTC)
+        record = Mock()
+        record.read.return_value = Kept(
+            id=1,
+            product=current.product,
+            lane=lane,
+            work=Work.MOVE,
+            build=target.build,
+            generation=GENERATION,
+            asked_by="fixture",
+            asked_at=now,
+            stands=Stands.WORKING,
+            ended_at=None,
+            answer=None,
+            error=None,
+            attempts=[],
+            events=[Event(id=1, attempt=1, at=now, did=did, error=error)],
+        )
+        witness = Worker(record, lanes, Mock()).with_history(first(2, tell=tell), 1)
+        monkeypatch.setattr(proxy.host, "overlay_step", overlay)
+
+    answer = move(witness)
+    assert answer.outcome in (Outcome.NOT_UPDATED, Outcome.CHECK_FAILED)
+    assert answer.reopened_with_previous_problem
+    assert answer.container_receiving_visitors == proxy.loaded_to(address) == old
+    assert proxy.gate.verdict(address, GENERATION).verdict is Verdict.NONE
+    assert any(fault in str(event.args[1]) for event in tell.call_args_list)
+    assert fault in (answer.error or "")
 
 
 @pytest.mark.parametrize("live_readable", [True, False])

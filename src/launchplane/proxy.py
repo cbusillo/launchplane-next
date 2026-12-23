@@ -131,6 +131,10 @@ class CheckFailed(Exception):
     pass
 
 
+def kind_check_failure(container: str, output: str) -> str:
+    return f"{container} answers the proxy, and the check of its kind, run in it, failed: {output}"
+
+
 class HelperHost(Protocol):
     def ensure_helper(self, helper: HelperContainer) -> None: ...
     def is_running(self, container: str) -> bool: ...
@@ -1024,7 +1028,7 @@ wget -q -O - -T "$1" "$2" | awk '
                 return
             ran = self.host.run_in(container, list(command))
         if not ran.succeeded:
-            raise CheckFailed(f"{container} answers the proxy, and the check of its kind, run in it, failed: {ran.output}")
+            raise CheckFailed(kind_check_failure(container, ran.output))
 
     def check_websocket(self, container: str, port: int) -> None:
         self.await_steady_http(container, "/websocket/health", events_port_for(port), page=False)

@@ -217,6 +217,64 @@ def test_a_missing_attachment_file_fails_the_check_of_the_next_build_and_the_lan
     assert with_the_file_back["build"] == build_of(LATER_RUN)
 
 
+@pytest.mark.usefixtures("story")
+def test_a_refused_update_reopens_the_serving_build_with_its_previous_schema_fault() -> None:
+    [original] = [each for each in ask("/running")[1]["instances"] if each["product"] == PRODUCT]
+    old_data = original["data_set"]
+    stored = in_the_lanes_database(STORED_FILE)
+    database = f"{PRODUCT}-{LANE}-database-{old_data}"
+    column = "crm_lead.probability"
+
+    def rename(source: str, target: str) -> None:
+        command = shlex.join(
+            [
+                "docker",
+                "exec",
+                database,
+                "psql",
+                "-X",
+                "-v",
+                "ON_ERROR_STOP=1",
+                "-U",
+                "postgres",
+                "-d",
+                "app",
+                "-c",
+                f"ALTER TABLE crm_lead RENAME COLUMN {source} TO {target}",
+            ]
+        )
+        on_scratch(command)
+
+    rename("probability", "launchplane_held_probability")
+    try:
+        assert site_answer()
+        next_run = RUN if original["build"] == build_of(LATER_RUN) else LATER_RUN
+        with bed.launchplane_held():
+            bed.hold("before.proxy.check_instance")
+            status, requested = ask(f"/lanes/{PRODUCT}/{LANE}/move", {"run": next_run})
+            assert status == 202, requested
+            bed.wait_until_stopped_at("before.proxy.check_instance", seconds=180)
+            [candidate] = [
+                each["container"]
+                for each in ask("/running")[1]["instances"]
+                if each["product"] == PRODUCT and each["generation"] == requested["generation"]
+            ]
+            on_scratch(shlex.join(["docker", "exec", candidate, "rm", f"{FILES_PATH}/filestore/app/{stored}"]))
+            bed.let_go()
+            ended = request_ended(requested["id"], seconds=180)
+        answer = ended["answer"]
+        assert ended["release_verdict"] == "none" and answer["container_receiving_visitors"] == original["container"]
+        assert answer["reopened_with_previous_problem"] and column in answer["error"]
+        assert any("Read through Odoo from its file" in (event["error"] or "") for event in ended["events"])
+        running = ask("/running")[1]
+        [serving] = [each for each in running["instances"] if each["product"] == PRODUCT]
+        [route] = [each for each in running["web_addresses"] if each["web_address"] == WEB_ADDRESS]
+        assert (serving["build"], serving["data_set"]) == (original["build"], old_data)
+        assert route["answers"] and route["sends_to_container"] == original["container"]
+    finally:
+        rename("launchplane_held_probability", "probability")
+
+
 def probe_command(command: str, *arguments: str) -> str:
     container = os.environ["LAUNCHPLANE_CONTROL_CONTAINER"]
     script = 'cd "${LAUNCHPLANE_HOLDS:?}"; ' + command

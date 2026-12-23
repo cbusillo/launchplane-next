@@ -413,7 +413,24 @@ class Move:
             data_set=None if receiving is None else receiving.data_set,
             did=changes_made(done),
         )
-        return answer.model_copy(update=update)
+        answer = answer.model_copy(update=update)
+        visible = self.lane.route.sends_visitors_to
+        problem = next(
+            (
+                event.earlier_problem
+                for event in done
+                if isinstance(event, Check) and event.container == visible and event.earlier_problem
+            ),
+            None,
+        )
+        if problem and answer.error and self.gate.verdict is not Verdict.COMMITTED:
+            return answer.model_copy(
+                update={
+                    "error": f"{answer.error} The earlier version reopened with its previous check problem: {problem}",
+                    "reopened_with_previous_problem": True,
+                }
+            )
+        return answer
 
 
 # Until the gate says a release is committed, nothing it made receives visitors. A routes file or a proxy that names

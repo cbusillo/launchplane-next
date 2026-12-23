@@ -43,6 +43,7 @@ class MoveResult(Result):
     # Each command for a part that may have been sent and had no answer, so `did` cannot say whether it was done.
     not_answered: list[str] = []
     error: str | None = None
+    reopened_with_previous_problem: bool = Field(default=False, exclude_if=lambda present: not present)
 
 
 class RetireOutcome(StrEnum):
@@ -282,6 +283,8 @@ class Check:
     website_url: str | None = None
     match_origin: bool = False
     source_attachment: bool = False
+    earlier: tuple[str, Literal["before maintenance", "reopening"]] | None = None
+    earlier_problem: str | None = field(default=None, compare=False)
 
 
 # The update of the product's kind, run once to its end by the build in `container`, on a copy of the lane's data and

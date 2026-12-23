@@ -98,13 +98,22 @@ def back_step(move: Move, of: Copying) -> steps.Action | Stop:
     if copy is not None and copy.copy_of and copy.overlay_state == "mounted":
         return steps.OverlayStep("discard", copy.copy_of, copy.data_set)
     restore = replace(of, product=move.original or of.product, done=original_events(move))
+    unchanged_data = (
+        copy.copy_of
+        if copy and copy.release_copy and copy.overlay_state == "absent" and not copy.storage_error and copy.writers_stopped
+        else None
+    )
     return bring_back_for_release(
-        restore, require_director_after_failure=move.replacing_unhealthy or (copy is not None and copy.overlay_state == "merged")
+        restore,
+        require_director_after_failure=move.replacing_unhealthy or (copy is not None and copy.overlay_state == "merged"),
+        unchanged_data=unchanged_data,
     )
 
 
-def bring_back_for_release(of: Copying, *, require_director_after_failure: bool) -> steps.Action | Wait:
-    restore = copying.bring_back(of)
+def bring_back_for_release(
+    of: Copying, *, require_director_after_failure: bool, unchanged_data: str | None = None
+) -> steps.Action | Wait:
+    restore = copying.bring_back(of, unchanged_data=unchanged_data)
     if (
         require_director_after_failure
         and isinstance(restore, Wait)
@@ -650,6 +659,21 @@ def begin_update(move: Move, of: Copying, protected: bool, settings_move: bool, 
         return plan.decide_move(move, cancel)
     if protected and backup_facts(move, receiving.data_set) is None:
         return Stop("Production does not report the build, data and settings needed for the release backup.")
-    return plan.in_service(move) or copying.begin_step(
-        on_original(of, move), release_copy=True, replacing_unhealthy=move.replacing_unhealthy
-    )
+    return plan.in_service(move) or begin_checked_copy(move, on_original(of, move))
+
+
+def begin_checked_copy(move: Move, of: Copying) -> Decided:
+    step = copying.begin_step(of, release_copy=True, replacing_unhealthy=move.replacing_unhealthy)
+    lane, active = of.lane, of.lane.active
+    if (
+        isinstance(step, steps.EditRoute)
+        and active
+        and active.state == InstanceState.RUNNING
+        and lane.web_address_failure is None
+        and active.settings_revision in (of.product.settings_revision, of.product.revision(exclude_unset=True))
+        and copying.can_replace_unhealthy_web(lane)
+    ):
+        check = replace(of.product.check(active.container), earlier=(maintenance.earlier_check_key(active), "before maintenance"))
+        if check.command and check not in move.done:
+            return check
+    return step
