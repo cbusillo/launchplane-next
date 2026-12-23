@@ -22,6 +22,26 @@ write_fixture() {
         "UPDATE ir_config_parameter SET value='$1' WHERE key='step43.release-proof';"
 }
 
+fixture_upgrade_lock() {
+    local status=0 looked_up delay
+    local -a caller
+    "$real" "$@" || status=$?
+    if (( status != 75 )); then return "$status"; fi
+    if mapfile -d '' -t caller < "/proc/$PPID/cmdline" &&
+        [[ ${caller[1]:-} == "$state/runner/upgrade-offline" && ${caller[2]:-} == --release ]] &&
+        read -r looked_up delay < "$state/public-lookup" &&
+        [[ $looked_up =~ ^[0-9a-f]{40}$ && $looked_up == "${caller[4]:-}" && $delay =~ ^[1-9][0-9]{1,2}$ ]]; then
+        touch -d "@$(($(date +%s) - delay))" "$state/public-lookup"
+        printf 'Fixture advanced lookup for %s after the release lock refused it.\n' "$looked_up" >&2
+    fi
+    return "$status"
+}
+
+if [[ $command == flock && $# == 6 && $1 == -E && $2 == 75 && $3 == -x && $4 == -w && $6 == 9 ]]; then
+    fixture_upgrade_lock "$@"
+    exit
+fi
+
 case "$phase:$command" in
     public-000:curl|public-502:curl|public-403:curl)
         if [[ -f $state/activating && $* == *https://*/web ]]; then
