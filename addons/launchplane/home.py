@@ -34,6 +34,7 @@ from launchplane.proxy import public_lane_url
 from launchplane.public_check import SITE_UNREACHABLE, Outcome, Result, Target, check_products
 from launchplane.record import ATTEMPTED, COMMAND_HISTORY_PREFIX, Stands
 from launchplane.running import InstanceAnswer, LaneAnswer, RunningAnswer, WebAddressJudged
+from launchplane.steps import PREVIOUS_CHECK_PROBLEM
 from launchplane.steps import Outcome as MoveOutcome
 from launchplane.updating import FAILED_TO_REOPEN
 
@@ -555,8 +556,7 @@ def read_managed_checks(env: api.Environment, host_id: int, lanes: Collection[in
 
 
 def cancelled_with_earlier_problem(move: MoveRequest) -> bool:
-    answer: dict[str, Any] = move["answer"] or {}
-    return move.stands == Stands.CANCELLED and bool(answer.get("earlier_problem"))
+    return move.stands == Stands.CANCELLED and str(move.sudo()["saved_error"] or "").startswith(PREVIOUS_CHECK_PROBLEM)
 
 
 def failed_over_previous(check: LaneCheck | None, last: MoveRequest, serving: MoveRequest) -> bool:

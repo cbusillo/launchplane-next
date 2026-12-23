@@ -133,7 +133,7 @@ from ..backups import (
 )
 from ..boundary import process_secrets
 from ..controllers import current
-from ..home import LaneCheck, Observed
+from ..home import LaneCheck, Observed, request_problem
 from ..hosts import Host
 from ..moves import cancellation_permission
 from ..operations import Call, Operation, Reply, perform_for_actor
@@ -5382,10 +5382,21 @@ class TestReleaseReviews(HttpCase):
         problem = PREVIOUS_CHECK_PROBLEM + private_error
         rollback.write({"stands": Stands.CANCELLED, "answer": {"earlier_problem": problem}, "error": problem})
         latest = latest_moves(self.env, self.product.ids, ["production"], outcomes_only=True)
-        self.assertEqual(latest[self.product.id, "production"], rollback)
+        product_lane = (self.product.ids[0], "production")
+        self.assertEqual(latest[product_lane], rollback)
         line = progress(rollback, active, now, False)
         self.assertIn("check problem from before maintenance", line)
         self.assertNotIn("private-postgres", line)
+
+        director = self._director()
+        actor = self.env(user=director.ids[0], su=False)
+        with patch.object(moves, "request_host", return_value=None):
+            visible = latest_moves(actor, self.product.ids, ["production"], outcomes_only=True)[product_lane]
+            self.assertEqual(visible, rollback)
+            self.assertFalse(visible["answer"])
+            surface = request_problem("Check problem", visible)
+            self.assertIn("check problem from before maintenance", surface.reason)
+            self.assertNotIn("private-postgres", surface.reason)
 
         rollback.write(
             {
