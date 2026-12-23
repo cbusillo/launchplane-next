@@ -2,6 +2,7 @@ import json
 import os
 import shlex
 from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
 import requests
@@ -31,10 +32,21 @@ def publish(change: str, *, event: str = "push", stale: bool = False, qualified:
     ref = f"git -C {FIXTURE}/source.git"
     marker = revision
     if qualified:
+        collection = json.loads(Path(os.environ["LAUNCHPLANE_RELEASE_WATCH_COLLECTION"]).read_text())
+        receipt = json.dumps(
+            {
+                "revision": revision,
+                "run": "nightly-run-bedproof",
+                "collection": collection,
+                "passed": list(collection),
+                "skipped": {},
+            }
+        )
         marker = on_control(
-            f"blob=$(printf '%s nightly-run-bedproof 1 1 0 0\n' {revision} | {ref} hash-object -w --stdin) && "
+            f"blob=$({ref} hash-object -w --stdin) && "
             f"tree=$(printf '100644 blob %s\tbed-suite-pass\n' \"$blob\" | {ref} mktree) && "
-            f"{ref} -c user.name=Proof -c user.email=proof@example.invalid commit-tree \"$tree\" -p {revision} -m 'Bed receipt'"
+            f"{ref} -c user.name=Proof -c user.email=proof@example.invalid commit-tree \"$tree\" -p {revision} -m 'Bed receipt'",
+            given=receipt,
         ).strip()
     on_control(
         f"printf '%s' {response} > {FIXTURE}/answer.new && mv {FIXTURE}/answer.new {FIXTURE}/current.json && "
@@ -69,8 +81,7 @@ def door() -> Iterator[requests.Session]:
 
 def check_door(session: requests.Session, change: str) -> None:
     front = session.get(URL, headers={"Accept": "text/html"}, allow_redirects=False, timeout=10)
-    destination = "/authentik/login?redirect=/odoo/launchplane-home" if change else "/authentik/login"
-    assert front.status_code == 303 and front.headers["Location"] == destination
+    assert front.status_code == 303 and front.headers["Location"] == "/authentik/login?redirect=/odoo/launchplane-home"
     if change:
         assert front.headers["X-Release-Proof"] == change
     write = session.post(URL + "/web/dataset/call_kw", json={}, timeout=10)

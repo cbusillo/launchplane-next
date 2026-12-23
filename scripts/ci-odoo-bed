@@ -5,6 +5,12 @@ umask 077
 out=$1
 group=$2
 mkdir -p "$out"
+uv run python -m tests.nightly_results --collect "$out/collection.json" "$(git rev-parse HEAD)" > "$out/collect.log"
+uv run python -m tests.hosted_bed_plan "$out/collection.json" "$group" "$out/reports.args"
+if [[ $group == production-release ]]; then
+    exec bash scripts/ci-production-release "$out"
+fi
+
 scratch_dir=$(mktemp -d)
 control=lp-tb300
 scratch=lp-tb300-host
@@ -18,9 +24,6 @@ cleanup() {
     rm -rf "$scratch_dir"
 }
 trap cleanup EXIT
-
-uv run python -m tests.nightly_results --collect "$out/collection.json" "$(git rev-parse HEAD)" > "$out/collect.log"
-uv run python -m tests.hosted_bed_plan "$out/collection.json" "$group" "$out/reports.args"
 
 if ! snap list lxd >/dev/null 2>&1; then sudo snap install lxd --channel=5.21/stable; fi
 sudo lxd waitready --timeout=120
