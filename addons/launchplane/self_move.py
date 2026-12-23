@@ -60,7 +60,7 @@ from launchplane.legacy_import import IMPORT_DIRECTORY, LEGACY_SOURCE, LegacyImp
 from launchplane.plan import Step, StepBack, decide_retire, own_part_step, put_back_or_what_is_left
 from launchplane.product import MissingProductRegistration, Product, ProductError
 from launchplane.proxy import ProxyError, TraefikProxy
-from launchplane.record import Asked, Interrupted, Refused, Request
+from launchplane.record import Asked, Interrupted, Refused, Request, Stands
 from launchplane.refreshing import Decision
 from launchplane.refreshing import decide as decide_refresh
 from launchplane.steps import (
@@ -90,7 +90,7 @@ from launchplane.steps import (
 from launchplane.steps import Event as HostEvent
 from launchplane.telling import NOBODY, REFRESH_CHECK_FAILED, REFRESH_CHECK_PASSED, TO_PUT_BACK, Witness
 
-from .backup_work import ProductionStorage, clear_unpublished_copy, current_production
+from .backup_work import ProductionStorage, clear_unpublished_copy, closed_release, current_production
 from .backups import (
     AcceptedRelease,
     InvitationBackup,
@@ -465,7 +465,7 @@ class BedLanes(Lanes):
             address = web_address_of(target.product, target.lane)
             verdict = self.release_verdict(production, address, witness, first=first)
             lane = production.read(Scope(lane=(target.product, target.lane), storage=False)).lane(target.product, target.lane)
-            serving, writes = self.original_release_instance(lane, verdict, witness, first=first)
+            serving, writes, closed_generation = self.release_source(accepted, lane, verdict, witness)
             original = self.store.released_product(serving, proof.registration) if serving else None
             description = (
                 description.model_copy(update={"sizing": original.sizing})
@@ -521,6 +521,7 @@ class BedLanes(Lanes):
                     public_address=accepted.public_address,
                     check_website=not accepted.rollback,
                     requested_rollback=accepted.rollback,
+                    closed_generation=closed_generation,
                     replacing_unhealthy=accepted.rollback or accepted.temporary_hotfix,
                     first_live_release=accepted.first_live_release,
                     check_host_backup=check_host_backup,
@@ -665,6 +666,23 @@ class BedLanes(Lanes):
     @staticmethod
     def owns_maintenance(route: LaneRoute, witness: Witness) -> bool:
         return route.in_maintenance and route.installed_by.partition(" ")[0] == witness.generation
+
+    def release_source(
+        self, accepted: AcceptedRelease, lane: LaneReading, verdict: Verdict, witness: Witness
+    ) -> tuple[RunningInstance | None, ReleaseWriteCheck, str]:
+        original = accepted.temporary_hotfix and lane.route.in_maintenance and not self.owns_maintenance(lane.route, witness)
+        if not original or verdict != Verdict.NONE or witness.cancel_asked():
+            instance, writes = self.original_release_instance(lane, verdict, witness, first=accepted.first_production)
+            return instance, writes, ""
+
+        with self.store.transaction() as env:
+            registration = self.store.registration(env, lane.product, accepted.invitation.registration)
+            failed, instance = closed_release(registration, lane)
+            if failed.stands != Stands.FAILED:
+                raise NeedsOperator("The failed release still owns production. Open its request.")
+            previous = str(failed.generation)
+        _, writes = self.store.release_recovery(witness.generation, instance.container)
+        return instance, writes, previous
 
     def original_release_instance(
         self,

@@ -886,8 +886,9 @@ def test_failed_release_check_reopens_only_the_checked_previous_instance(fallbac
     assert proxy.host.instances.keys() == {old}
 
 
-def test_database_hotfix_stays_closed_when_the_candidate_public_check_and_original_both_fail(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("unknown_writer", [False, True])
+def test_a_second_hotfix_can_reopen_after_both_builds_fail_unless_a_writer_is_unknown(
+    monkeypatch: pytest.MonkeyPatch, unknown_writer: bool
 ) -> None:
     target = BUILD_A.model_copy(update={"lane": "production"})
     lanes, proxy, old = serving(target)
@@ -918,6 +919,47 @@ def test_database_hotfix_stays_closed_when_the_candidate_public_check_and_origin
         )
     assert proxy.gate.verdict(public_address, GENERATION).verdict is Verdict.COMMITTED
     assert proxy.loaded_to(public_address) == BACK_SOON
+
+    monkeypatch.setattr(proxy, "why_web_address_fails", check)
+    fresh = candidate.model_copy(update={"build": "fixture@sha256:" + "c" * 64})
+    if unknown_writer:
+        assert original.data_set is not None
+        pair = proxy.host.data_sets[original.data_set]
+        networks = tuple(each.model_copy(update={"is_quiet": False}) for each in pair.networks)
+        proxy.host.data_sets[pair.data_set] = pair.model_copy(update={"networks": networks})
+        proxy.host.networks.update(dict.fromkeys((each.name for each in networks), False))
+    proxy.host.actions.clear()
+    archive = Mock()
+    copies = Mock()
+
+    def retry() -> steps.MoveResult:
+        return lanes.move_with_backup(
+            fresh,
+            LATER,
+            2,
+            Witness(generation=LATER, attempt=2),
+            backup=(11, copies),
+            original=TK_UPDATING,
+            original_instance=original,
+            writes=ReleaseWriteCheck(lambda _: None, lambda _: None),
+            replacing_unhealthy=True,
+            closed_generation=GENERATION,
+            check_host_backup=archive,
+        )
+
+    if unknown_writer:
+        with pytest.raises(Stopped, match="production writers stopped"):
+            retry()
+        assert proxy.loaded_to(public_address) == BACK_SOON
+        assert not proxy.host.actions
+    else:
+        result = retry()
+        assert result.outcome is Outcome.SWITCHED
+        assert result.build == fresh.build
+        assert proxy.loaded_to(public_address) == result.container_receiving_visitors
+        archive.assert_called()
+        assert all(call.args[0].facts.data_set == original.data_set for call in copies.call_args_list)
+        assert {call.args[0].switching for call in copies.call_args_list} == {False, True}
 
 
 @pytest.mark.parametrize("original_events", [False, True], ids=["legacy-threaded", "worker-mode"])

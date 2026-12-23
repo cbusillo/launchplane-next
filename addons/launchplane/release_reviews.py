@@ -38,7 +38,7 @@ from launchplane.secret_boundary import JsonValue
 from launchplane.worker import SECONDS_BEFORE_TAKING_UP_AGAIN
 
 from . import store as request_store
-from .backup_work import ProductionStorage, current_production
+from .backup_work import ProductionStorage, closed_release, current_production
 from .backups import Backup, FirstProductionInvitation, InvitationBackup, ReleaseInvitation, WebsiteInvitation
 from .boundary import process_secrets
 from .client import is_client
@@ -95,6 +95,7 @@ class ReleaseReading:
     original: str
     hosts: tuple[int, int]
     observed_after: int = 0
+    closed_generation: str = ""
 
 
 def assignments(env: api.Environment, product: Product) -> tuple[int, int]:
@@ -114,6 +115,7 @@ def observe(
     inviting: bool = False,
     invited_at: datetime | None = None,
     without_backup: bool = False,
+    hotfix: bool = False,
 ) -> ReleaseReading:
     name = str(product.name)
     description = RequestStore.description(product)
@@ -153,7 +155,12 @@ def observe(
             check_prelaunch_testing(lanes, description.odoo, serving)
             proof = FirstProductionInvitation(registration, name, build, datetime.now(UTC))
             return ReleaseReading(store, proof, str(active.generation), "", "", hosts)
-        original = current_production(lane)
+        closed_generation = ""
+        if hotfix and lane.route.in_maintenance:
+            failed, original = closed_release(product, lane)
+            closed_generation = str(failed.generation)
+        else:
+            original = current_production(lane)
         if not original.settings_revision:
             raise ReviewNotReady("Confirm the settings serving production before release.", "Production operator")
         original_build = str(original.build)
@@ -170,7 +177,9 @@ def observe(
             invited_at=invited_at,
             without_backup=without_backup,
         )
-        return ReleaseReading(store, proof, str(active.generation), original_build, str(original.generation), hosts, observed_after)
+        return ReleaseReading(
+            store, proof, str(active.generation), original_build, str(original.generation), hosts, observed_after, closed_generation
+        )
 
 
 def check_prelaunch_testing(lanes: BedLanes, odoo: Odoo | None, testing: LaneReading) -> None:

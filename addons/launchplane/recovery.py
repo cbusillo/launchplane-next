@@ -14,6 +14,7 @@ from launchplane.record import RELEASE_HELD, Refused, Stands
 from launchplane.steps import Outcome
 
 from . import inventory
+from .backup_work import failed_to_reopen
 from .controllers import current
 from .description import product_description
 from .home import LaneCheck, address_down, fresh_observation, observe, release_title, request_problem
@@ -124,6 +125,8 @@ def waiting_line(row: MoveRequest, action: str, ongoing: str, target: str) -> st
 def progress(row: MoveRequest, live: MoveRequest, confirmed_at: datetime | None, maintenance: bool) -> str:
     action, ongoing = ("Rollback", "Rolling back") if row["rollback_to_id"] else ("Hotfix", "Starting hotfix")
     target = version(row)
+    if maintenance and failed_to_reopen(row) and not row["rollback_to_id"]:
+        return f"""The hotfix "{target}" failed, and the earlier build could not serve today's data."""
     if row.stands in ACTIVE:
         if row["rollback_to_id"] and row.needs_operator and maintenance:
             description = product_description(row["accepted_description"])
@@ -170,6 +173,7 @@ class Recovery:
     confirmed: datetime | None
     down: bool
     maintenance: bool
+    needs_tested_hotfix: bool
 
     @property
     def can_stop(self) -> bool:
@@ -230,8 +234,13 @@ class LaneRecovery(models.Model):
             and latest.ended_at < live.ended_at
         ):
             latest = model.browse()
-        rollback, hotfix = available_targets(live, tested) if not pending else (model.browse(), None)
         fresh = production if production and fresh_observation(production.at, datetime.now(UTC)) else None
+        maintenance = bool(fresh and fresh.address and fresh.address.shows_back_soon_page)
+        rollback, hotfix = available_targets(live, tested) if not pending else (model.browse(), None)
+        closed = maintenance and product.production_use == LIVE and failed_to_reopen(latest)
+        if closed:
+            previous = latest["rollback_of_id"] or latest["release_review_id"]["baseline_id"]
+            hotfix = tested if tested and tested.build not in (latest.build, previous.build) else None
         return Recovery(
             live,
             rollback,
@@ -240,7 +249,8 @@ class LaneRecovery(models.Model):
             latest,
             fresh.at if fresh and fresh.serving and live else None,
             address_down(fresh),
-            bool(fresh and fresh.address and fresh.address.shows_back_soon_page),
+            maintenance,
+            bool(closed and hotfix is None),
         )
 
     def _compute_recovery(self) -> None:
@@ -279,6 +289,8 @@ class LaneRecovery(models.Model):
                 elif reading.down:
                     health = "Down. The site is not answering."
                 line = progress(latest, live, reading.confirmed, reading.maintenance) if latest else ""
+                if reading.needs_tested_hotfix:
+                    line += " No tested fix is ready. Put a fix on Testing and let it pass its checks."
                 values.update(
                     recovery_live=route,
                     recovery_health=health,
@@ -290,7 +302,8 @@ class LaneRecovery(models.Model):
                     recovery_can_hotfix=bool(reading.hotfix),
                     recovery_can_stop=reading.can_stop,
                     recovery_refresh=bool(reading.pending or (reading.recently_finished and not confirmed)),
-                    recovery_open_testing=bool(check_failed(latest) and not latest["rollback_to_id"] and not reading.maintenance),
+                    recovery_open_testing=reading.needs_tested_hotfix
+                    or bool(check_failed(latest) and not latest["rollback_to_id"] and not reading.maintenance),
                     recovery_held=lane["product_id"].releases_held,
                 )
             lane.update(values)
