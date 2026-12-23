@@ -895,7 +895,7 @@ def test_an_abandoned_rollback_reopens_the_previous_version_without_starting_the
     live = BUILD_A.model_copy(update={"lane": "production"})
     lanes, proxy, previous = serving(live)
     original = proxy.host.instances[previous]
-    candidate = BUILD_B.model_copy(update={"lane": "production", "settings_revision": TK_UPDATING.settings_revision})
+    candidate = BUILD_B.model_copy(update={"lane": "production", "settings_revision": TK.settings_revision})
     mount_release_overlays(monkeypatch, proxy)
     address = web_address_of(live.product, live.lane)
     overlay_step = proxy.host.overlay_step
@@ -916,7 +916,7 @@ def test_an_abandoned_rollback_reopens_the_previous_version_without_starting_the
             witness.attempt,
             witness,
             backup=(11, Mock()),
-            original=TK_UPDATING,
+            original=TK,
             original_instance=original,
             writes=ReleaseWriteCheck(lambda _: None, lambda _: None),
             requested_rollback=True,
