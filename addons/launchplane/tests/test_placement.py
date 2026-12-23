@@ -109,8 +109,10 @@ class TestPlacement(HttpCase):
 
     def test_agent_assigns_and_repeats_without_changing_product_default_or_production(self) -> None:
         production = self.registrations.create({"product_id": self.product.id, "name": "production", "host_id": self.source.id})
-        for _ in range(2):
-            self.assertEqual(self.assign().status_code, 200)
+        self.assertEqual(self.assign().status_code, 200)
+        self.connections["target"].read_for_move.return_value = OnHost([self.running], [], [])
+        self.assertEqual(self.assign().status_code, 200)
+        self.assertEqual(self.assign(host="source").status_code, 409)
         self.assertEqual(self._testing()["host_id"], self.target)
         self.assertEqual(self.product["host_id"], self.source)
         self.assertEqual(production["host_id"], self.source)

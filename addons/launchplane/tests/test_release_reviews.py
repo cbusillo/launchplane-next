@@ -528,7 +528,7 @@ class TestReleaseReviews(HttpCase):
             self.assertFalse(review.release_now)
             self.assertEqual(row.retry_at, opening.replace(tzinfo=None))
 
-    def test_release_now_stays_hidden_when_an_interrupted_release_gets_a_new_request(self) -> None:
+    def test_the_accepting_client_can_advance_an_unstarted_replacement(self) -> None:
         self._sign_in(self.client)
         with patch.object(release_reviews, "call_operation", self._socket):
             row = self._accept_scheduled_release()
@@ -550,8 +550,17 @@ class TestReleaseReviews(HttpCase):
             with patch.object(ReleaseReview, "_release_at", return_value=opening):
                 self.assertIsNone(self.store.take_up(retry.ids[0]))
             page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
-            self.assertFalse(document_fromstring(page.content).findall(".//button[@value='release_now']"))
+            (form,) = document_fromstring(page.content).xpath(".//form[button[@value='release_now']]")
             self.assertEqual(self._post("release_now", reason="Stale form.").status_code, 409)
+            reply = self.url_open(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+                form.action,
+                data=dict(form.form_values(), decision="release_now", reason="We closed early."),
+                headers={"Accept": "application/json"},
+            )
+            self.assertEqual(reply.status_code, 200, reply.text)
+            self.assertEqual(reply.json()["request"], retry.id)
+            self.assertFalse(retry.retry_at)
+            self.assertEqual(row.stands, Stands.FAILED)
 
     def test_release_now_cannot_override_a_hold_or_be_used_by_another_account(self) -> None:
         self._sign_in(self.client)
@@ -4368,11 +4377,13 @@ class TestReleaseReviews(HttpCase):
         with (
             patch.object(lanes, "production_pbs", return_value=nullcontext(guest)),
             patch.object(lanes, "production_for_testing", return_value=self.production_source),
-            patch.object(self.store, "eligible_replica", return_value=stale),
-            cast(TestCase, self).assertRaises(Stopped) as stopped,
         ):
-            lanes.backup_for_refresh(request, NOBODY)
-        self.assertIn("more than 24 hours old", str(stopped.exception))
+            with cast(TestCase, self).assertRaises(Stopped) as stopped:
+                lanes.backup_for_refresh(request, NOBODY)
+            self.assertNotIsInstance(stopped.exception, act.Waiting)
+            guest.checked_archives.return_value = [stale, self.snapshot]
+            self.assertEqual(lanes.backup_for_refresh(request, NOBODY), self.snapshot)
+            guest.start_backup.assert_not_called()
 
     def test_an_accepted_release_uses_the_checked_restore_after_its_pbs_archive_is_pruned(self) -> None:
         invited = datetime.now(UTC) - FRESHNESS - timedelta(days=1)
