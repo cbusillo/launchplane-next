@@ -624,17 +624,17 @@
  "in maintenance with the back soon page not running": {
   "at rest": [
    "wrong",
-   "wrong | the back soon page is not running | The back soon page's container launchplane-back-soon is not running, so the web address answers the proxy's own error",
+   "wrong | the back soon page is not running | The maintenance page's container launchplane-back-soon is not running, so the web address answers the proxy's own error",
    "parts: web on purpose, web-background-service on purpose, database-d1 on purpose"
   ],
   "at work": [
    "wrong",
-   "wrong | the back soon page is not running | The back soon page's container launchplane-back-soon is not running, so the web address answers the proxy's own error",
+   "wrong | the back soon page is not running | The maintenance page's container launchplane-back-soon is not running, so the web address answers the proxy's own error",
    "parts: web on purpose, web-background-service on purpose, database-d1 on purpose"
   ],
   "ending maintenance": [
    "wrong",
-   "wrong | the back soon page is not running | The back soon page's container launchplane-back-soon is not running, so the web address answers the proxy's own error",
+   "wrong | the back soon page is not running | The maintenance page's container launchplane-back-soon is not running, so the web address answers the proxy's own error",
    "under way | stopped | The instance web is stopped",
    "under way | stopped | The database database-d1 is stopped",
    "under way | stopped | The background service web-background-service is stopped",
@@ -664,17 +664,17 @@
  "in maintenance with the proxy down": {
   "at rest": [
    "unfinished",
-   "left unfinished | the proxy is not running | The proxy is not running, so testing.site.test answers nothing, not the back soon page",
+   "left unfinished | the proxy is not running | The proxy is not running, so testing.site.test cannot show the maintenance page",
    "parts: web on purpose, web-background-service on purpose, database-d1 on purpose"
   ],
   "at work": [
    "entering maintenance",
-   "under way | the proxy is not running | The proxy is not running, so testing.site.test answers nothing, not the back soon page",
+   "under way | the proxy is not running | The proxy is not running, so testing.site.test cannot show the maintenance page",
    "parts: web on purpose, web-background-service on purpose, database-d1 on purpose"
   ],
   "ending maintenance": [
    "work under way",
-   "under way | the proxy is not running | The proxy is not running, so testing.site.test answers nothing, not the back soon page",
+   "under way | the proxy is not running | The proxy is not running, so testing.site.test cannot show the maintenance page",
    "under way | stopped | The instance web is stopped",
    "under way | stopped | The database database-d1 is stopped",
    "under way | stopped | The background service web-background-service is stopped",

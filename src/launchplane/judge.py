@@ -549,7 +549,7 @@ def proxy_findings(lane: LaneReading) -> list[Found]:
     route, web_address = lane.route, lane.web_address
     if not route.proxy_runs:
         down = (
-            f"The proxy is not running, so {web_address} answers nothing, not the back soon page"
+            f"The proxy is not running, so {web_address} cannot show the maintenance page"
             if route.in_maintenance
             else "No instance receives visitors: the proxy is not running"
         )
@@ -599,7 +599,7 @@ def bridge_findings(route: LaneRoute, web_address: str) -> list[Found]:
 
 
 def route_findings(lane: LaneReading, *, private: bool = False) -> list[Found]:
-    page = f"The back soon page's container {BACK_SOON} is not running, so the web address answers the proxy's own error"
+    page = f"The maintenance page's container {BACK_SOON} is not running, so the web address answers the proxy's own error"
     page_down = lane.route.in_maintenance and not lane.route.back_soon_runs
     active, failure = lane.active, lane.web_address_failure
     file = lane.route.file
@@ -738,9 +738,10 @@ class WebAddressJudged(BaseModel):
     error: str | None
     says: str
     standing: Standing
+    maintenance_generation: str | None = None
 
 
-ANSWERING, BACK_SOON_SHOWN, UNASKED = "answering", "shows the back soon page", "was not asked"
+ANSWERING, BACK_SOON_SHOWN, UNASKED = "answering", "shows the maintenance page", "was not asked"
 
 
 def address_answer(web_address: str, reading: Reading, sends_to: str | None) -> tuple[str, Standing, str | None, bool | None]:
@@ -754,7 +755,7 @@ def address_answer(web_address: str, reading: Reading, sends_to: str | None) -> 
     if sends_to == BACK_SOON:
         if reading.proxy.back_soon_runs:
             return BACK_SOON_SHOWN, Standing.ON_PURPOSE, None, False
-        return "not answering", Standing.WRONG, f"The back soon page's container {BACK_SOON} is not running.", False
+        return "not answering", Standing.WRONG, f"The maintenance page's container {BACK_SOON} is not running.", False
     if web_address not in reading.web_address_failures:
         return UNASKED, Standing.UNREAD, f"{web_address} was not asked, so whether it answers is unknown.", None
     failure = reading.web_address_failures[web_address]
@@ -768,8 +769,11 @@ def address_answer(web_address: str, reading: Reading, sends_to: str | None) -> 
 def web_address_judged(web_address: str, owner: tuple[str, str | None] | None, reading: Reading) -> WebAddressJudged:
     sends_to = reading.proxy.sends_visitors_to().get(web_address) if reading.proxy.runs else None
     says, standing, error, answers = address_answer(web_address, reading, sends_to)
+    route = reading.proxy.route_of(web_address)
+    maintenance = says == BACK_SOON_SHOWN and is_loaded_as_written(route)
     return WebAddressJudged(
         web_address=web_address,
+        maintenance_generation=(route.installed_by.partition(" ")[0] or None) if maintenance else None,
         product=None if owner is None else owner[0],
         lane=None if owner is None else owner[1],
         sends_to_container=sends_to,

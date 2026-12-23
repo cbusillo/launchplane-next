@@ -225,6 +225,14 @@ def reconcile(registry: Registry, wake: Wake, stopped: Event) -> str:
         return reconcile_publications(registry, git, product, product_id, registered, stopped, previews=not bot)
 
 
+def listed_previews(git: EventSource, registered: set[int], waiting: list[str]) -> PreviewChanges:
+    try:
+        return git.previews(registered)
+    except GitHostError, GitHubException, ValueError:
+        waiting.append("Waiting to confirm the open previews.")
+        return PreviewChanges([], set(), set())
+
+
 def reconcile_publications(
     registry: Registry,
     git: EventSource,
@@ -235,8 +243,9 @@ def reconcile_publications(
     *,
     previews: bool = True,
 ) -> str:
-    changes = git.previews(registered) if previews else PreviewChanges([], set(), set())
-    waiting = [f"Waiting to confirm whether preview-{number} closed." for number in sorted(changes.unconfirmed)]
+    waiting: list[str] = []
+    changes = listed_previews(git, registered, waiting) if previews else PreviewChanges([], set(), set())
+    waiting.extend(f"Waiting to confirm whether preview-{number} closed." for number in sorted(changes.unconfirmed))
     sleeping = False
 
     def deliver(lane: str, publication: Publication | None) -> None:
@@ -249,8 +258,8 @@ def reconcile_publications(
             sleeping |= paused.newer_build
         except EventUnchanged:
             return
-        except Refused as error:
-            waiting.append(str(error))
+        except (ContainerHostError, DockerException, ProxyError, OSError, Refused) as error:
+            waiting.append(str(error) if isinstance(error, Refused) else f"Waiting for a readable host for {lane}.")
 
     for number in sorted(changes.closed):
         deliver(f"preview-{number}", None)

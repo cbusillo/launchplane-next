@@ -38,7 +38,7 @@ from launchplane.secret_boundary import JsonValue
 from launchplane.worker import SECONDS_BEFORE_TAKING_UP_AGAIN
 
 from . import store as request_store
-from .backup_work import ProductionStorage, current_production
+from .backup_work import ProductionStorage, closed_release, current_production
 from .backups import Backup, FirstProductionInvitation, InvitationBackup, ReleaseInvitation, WebsiteInvitation
 from .boundary import process_secrets
 from .client import is_client
@@ -95,6 +95,7 @@ class ReleaseReading:
     original: str
     hosts: tuple[int, int]
     observed_after: int = 0
+    closed_generation: str = ""
 
 
 def assignments(env: api.Environment, product: Product) -> tuple[int, int]:
@@ -114,6 +115,7 @@ def observe(
     inviting: bool = False,
     invited_at: datetime | None = None,
     without_backup: bool = False,
+    hotfix: bool = False,
 ) -> ReleaseReading:
     name = str(product.name)
     description = RequestStore.description(product)
@@ -143,7 +145,7 @@ def observe(
             raise Refused("Production needs a separate backup source.")
         active = serving.active
         if active is None or not isinstance(active.generation, str):
-            raise Refused("The serving testing move could not be confirmed.")
+            raise Refused("Launchplane can't tell which version passed its checks in Testing.")
         with storage.open(host, reading=True) as source:
             production = Lanes(source, storage.proxy(source), store.product).read(Scope(lane=(name, "production"), storage=False))
             lane = production.lane(name, "production")
@@ -153,7 +155,7 @@ def observe(
             check_prelaunch_testing(lanes, description.odoo, serving)
             proof = FirstProductionInvitation(registration, name, build, datetime.now(UTC))
             return ReleaseReading(store, proof, str(active.generation), "", "", hosts)
-        original = current_production(lane)
+        original, closed_generation = release_origin(product, lane, build, hotfix=hotfix)
         if not original.settings_revision:
             raise ReviewNotReady("Confirm the settings serving production before release.", "Production operator")
         original_build = str(original.build)
@@ -170,7 +172,18 @@ def observe(
             invited_at=invited_at,
             without_backup=without_backup,
         )
-        return ReleaseReading(store, proof, str(active.generation), original_build, str(original.generation), hosts, observed_after)
+        return ReleaseReading(
+            store, proof, str(active.generation), original_build, str(original.generation), hosts, observed_after, closed_generation
+        )
+
+
+def release_origin(product: Product, lane: LaneReading, build: str, *, hotfix: bool) -> tuple[RunningInstance, str]:
+    if not hotfix or not lane.route.in_maintenance:
+        return current_production(lane), ""
+    failed, original = closed_release(product, lane)
+    if failed.build == build:
+        raise ReviewNotReady("Put a different fix on Testing and let it pass its checks.", "Testing operator")
+    return original, str(failed.generation)
 
 
 def check_prelaunch_testing(lanes: BedLanes, odoo: Odoo | None, testing: LaneReading) -> None:
@@ -744,13 +757,15 @@ def review_for(env: api.Environment, number: int) -> ReleaseReview:
     return review
 
 
-def decide(env: api.Environment, number: int, decision: str, reason: str, *, release_now: bool = False) -> Reply:
+def decide(
+    env: api.Environment, number: int, decision: str, reason: str, *, release_now: bool = False, scheduled: str = ""
+) -> Reply:
     review = review_for(env, number)
     actor = env.uid
     if review.temporary_hotfix:
         return decide_hotfix_review(env, review, decision, reason, release_now=release_now)
     if release_now and review.decision == "accept":
-        return bring_release_forward(env, review, reason)
+        return bring_release_forward(env, review, reason, scheduled)
     if existing_decision(review, actor, decision, reason, release_now=release_now):
         return reply_for(review)
     accepting = decision == "accept"
@@ -1189,6 +1204,7 @@ def review_status(env: api.Environment, number: int, *, from_request: bool = Fal
 
 def decide_from_session(env: api.Environment, values: dict[str, JsonValue]) -> Reply:
     number, decision, reason = values.get("number"), values.get("decision"), values.get("reason", "")
+    scheduled = values.get("scheduled", "")
     if (
         not isinstance(number, int)
         or not isinstance(decision, str)
@@ -1197,14 +1213,16 @@ def decide_from_session(env: api.Environment, values: dict[str, JsonValue]) -> R
             (decision in ("accept", "undo_rejection") and not reason)
             or (decision in ("release_now", "reject") and valid_text(reason))
         )
-        or values.keys() - {"number", "decision", "reason"}
+        or not isinstance(scheduled, str)
+        or (scheduled and decision != "release_now")
+        or values.keys() - {"number", "decision", "reason", "scheduled"}
     ):
         return Reply(status=422, body={"error": RELEASE_INPUT})
     try:
         if decision == "undo_rejection":
             return undo_rejection(env, number)
         release_now = decision == "release_now"
-        return decide(env, number, "accept" if release_now else decision, reason, release_now=release_now)
+        return decide(env, number, "accept" if release_now else decision, reason, release_now=release_now, scheduled=scheduled)
     except NotFound as error:
         return Reply(status=404, body={"error": error.description})
     except (ReviewNotReady, RefreshWaiting) as error:
@@ -1237,6 +1255,7 @@ def shown_status(review: ReleaseReview) -> dict[str, JsonValue]:
 
 
 RELEASE_NOW_ENDED = "This release can no longer be brought forward. See how the release is going."
+RELEASE_RESCHEDULED = "This release was rescheduled. Check the new time and try again."
 
 
 def release_now_refusal(review: ReleaseReview, row: MoveRequest, actor: int, now: datetime) -> str | None:
@@ -1250,26 +1269,27 @@ def release_now_refusal(review: ReleaseReview, row: MoveRequest, actor: int, now
         or not request_store.waits_for_release_window(row)
         or not row.retry_at
         or row.retry_at <= now
-        or row.release_retry
         or row["attempt_ids"]
     ):
         return RELEASE_NOW_ENDED
     return RequestStore.release_refusal(review["product_id"], review)
 
 
-def bring_release_forward(env: api.Environment, review: ReleaseReview, reason: str) -> Reply:
+def bring_release_forward(env: api.Environment, review: ReleaseReview, reason: str, scheduled: str) -> Reply:
     actor, number = env.uid, review.ids[0]
     if review.release_now and existing_decision(review, actor, "accept", reason, release_now=True):
         return reply_for(review)
     row = decision_request(review)
     if refusal := release_now_refusal(review, row, actor, datetime.now(UTC).replace(tzinfo=None)):
         raise Refused(refusal)
+    if (scheduled or row.release_retry) and scheduled != str(row.id):
+        raise Refused(RELEASE_RESCHEDULED)
     store = decision_reason_store(env, review)
     store.gate.refuse(reason)
-    return save_release_now(store, actor, number, reason)
+    return save_release_now(store, actor, number, reason, row.ids[0])
 
 
-def save_release_now(store: RequestStore, actor: int, number: int, reason: str) -> Reply:
+def save_release_now(store: RequestStore, actor: int, number: int, reason: str, scheduled: int) -> Reply:
     with store.transaction() as env:
         client_env = env(user=actor, su=False)
         review_lock(review_for(client_env, number)["product_id"])
@@ -1278,6 +1298,8 @@ def save_release_now(store: RequestStore, actor: int, number: int, reason: str) 
             return reply_for(review)
         row = decision_request(review)
         lock_requests(row)
+        if row.id != scheduled:
+            raise Refused(RELEASE_RESCHEDULED)
         if refusal := release_now_refusal(review, row, actor, datetime.now(UTC).replace(tzinfo=None)):
             raise Refused(refusal)
         review.write({"release_now": True, "reason": reason})
@@ -1316,6 +1338,7 @@ def client_release_message(reason: JsonValue, actor: JsonValue, *, decision_stat
         "Production changed. Check the current release and retry.": "Your live site changed. Reload and look again.",
         HOTFIX_LIVE: "This fix is already live. Choose Keep this fix or Reject.",
         RELEASE_NOW_ENDED: RELEASE_NOW_ENDED,
+        RELEASE_RESCHEDULED: RELEASE_RESCHEDULED,
         "This temporary hotfix has already been reviewed or replaced.": "This fix was already decided or replaced.",
     }.get(reason)
     if message:
