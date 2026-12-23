@@ -811,9 +811,9 @@ class ContainerHost:
             made.start()
         return made
 
-    def odoo_private_values(self, target: LaneBuild) -> dict[str, bytes]:
+    def odoo_private_values(self, target: LaneBuild, *, validate_empty: bool = False) -> dict[str, bytes]:
         bundle = target.run.odoo_bundle
-        if target.lane != "production" or bundle is None:
+        if target.lane != "production" or bundle is None or not (target.run.odoo_secret_names or validate_empty):
             return {}
         if not re.fullmatch(BOT_SETTINGS_NAME, bundle) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,30}", target.product):
             raise ContainerHostRefused("Invalid production Odoo bundle name.")

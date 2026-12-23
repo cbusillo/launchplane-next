@@ -223,11 +223,12 @@ class Judged:
 
     def private_mounts(self, container: str, mounts: tuple[Mount, ...], revision: str | None) -> tuple[Mount, ...]:
         product = self.product
-        if self.lane.lane != "production" or not (product and product.odoo and product.odoo.production_secrets):
+        if self.lane.lane != "production" or not (product and product.odoo):
             return ()
         expected = odoo_private_mount(container)
-        selected = product.odoo_bundle is not None and revision == product.settings_revision
-        return (expected,) if selected or expected in mounts else ()
+        if revision != product.settings_revision:
+            return (expected,) if expected in mounts else ()
+        return (expected,) if product.odoo_bundle and product.odoo.production_secrets else ()
 
 
 type Part = RunningInstance | RunningBackgroundService | DataSetDatabase

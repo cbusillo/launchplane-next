@@ -2090,6 +2090,7 @@ class TestReleaseReviews(HttpCase):
         self.assertIsNone(self.store.release_permission(asked.generation))
         failed = records(self.env, MoveRequest).browse(asked.id)
         failed.record_end(Stands.FAILED, {"release_verdict": Verdict.COMMITTED})
+        self.assertEqual(self.store.production_lane_settings(self.env, self.product.ids[0], serving=failed)["bot_settings"], "next")
         repair = self.store.admit_bot_settings(name, asked.id, "corrected", "correct-settings", director.ids[0])
         self.assertEqual(self.store.checked_acceptance(failed), original)
         self.assertIsNone(self.store.release_permission(repair.generation))

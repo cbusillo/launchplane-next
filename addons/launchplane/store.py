@@ -633,10 +633,16 @@ class RequestStore:
         lane = records(env, LaneRegistration).search([("product_id", "=", registration), ("name", "=", "production")], limit=1)
         settings: dict[str, object] = dict(lane["settings"] or {})
         if serving and serving["accepted_description"]:
-            released = product_description(serving["accepted_description"])
-            if released.odoo_bundle is not None:
-                settings["odoo_bundle"] = released.odoo_bundle
+            return RequestStore.serving_private_settings(product_description(serving["accepted_description"]), settings)
         return settings
+
+    @staticmethod
+    def serving_private_settings(description: Product, recorded: dict[str, object]) -> dict[str, object]:
+        if description.odoo_bundle is not None:
+            return recorded | {"odoo_bundle": description.odoo_bundle}
+        if description.bot_settings is not None:
+            return recorded | {"bot_settings": description.bot_settings}
+        return recorded
 
     @staticmethod
     def with_production_private_settings(description: Product, settings: dict[str, object]) -> Product:

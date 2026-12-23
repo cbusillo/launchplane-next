@@ -86,6 +86,18 @@ def test_a_testing_credential_is_scoped_to_its_lane_and_registered_for_redaction
         host.read_testing_secrets(TARGET, {"SETTING": "other"})
 
 
+def test_a_bundle_selection_without_files_does_not_mount_a_volume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LAUNCHPLANE_ODOO_SETTINGS_DIR", str(tmp_path))
+    host = ContainerHost(RecordingDocker().as_client(), "test")
+    target = TARGET.model_copy(update={"lane": "production", "run": replace(TARGET.run, odoo_bundle="selected")})
+    options = host.instance_options(target, "production-instance", None, GENERATION, "instance")
+
+    with host.with_odoo_private_mount(options, target) as mounted:
+        assert mounted is options
+    with pytest.raises(ContainerHostRefused):
+        host.odoo_private_values(target, validate_empty=True)
+
+
 def test_a_hosts_restart_does_not_expose_logs_from_a_private_odoo_container(monkeypatch: pytest.MonkeyPatch) -> None:
     host = ContainerHost(RecordingDocker().as_client(), "test")
     mounted = Mock(labels={container_host.ODOO_PRIVATE_VOLUME: "owned-private-volume"})
