@@ -14,6 +14,9 @@ pytestmark = optional_bed_fixture(not URL, reason="needs a production install wi
 UNIT = "launchplane-production-release.service"
 DEPLOY = "/opt/launchplane-odoo/deploy/odoo"
 FIXTURE = "/opt/step43"
+FAILED_RELEASES = ("failed-check", "failed-reader", "failed-worker")
+INTERRUPTED_RELEASES = ("pending", "backup", "migration", "private")
+PUBLIC_FAILURES = ("public-000", "public-502", "public-403")
 
 
 def answer(change: str) -> dict[str, int | str]:
@@ -60,8 +63,8 @@ def age_fixture_lookup() -> None:
     on_control(f"touch -d '5 minutes ago' {DEPLOY}/offline-backups/public-lookup")
 
 
-def retry_after_cut(change: str, interrupted: tuple[str, ...]) -> None:
-    if change not in ("pulled", *interrupted):
+def retry_after_cut(change: str) -> None:
+    if change not in ("pulled", *INTERRUPTED_RELEASES):
         return
 
     def cut_observed() -> bool:
@@ -114,7 +117,7 @@ def release_status_refuses_marker(door: requests.Session, healthy: requests.Resp
     return True
 
 
-def test_tip_release_keeps_data_and_recovers_after_every_interruption(door: requests.Session) -> None:
+def seed_release_data() -> list[str]:
     original = serving()
     assert len(original) == 2 and original[0] == original[1]
     odoo_shell(
@@ -125,6 +128,10 @@ env['ir.config_parameter'].set_str('step43.release-proof', 'original')
 env.cr.commit()
 """
     )
+    return original
+
+
+def assert_refuses_unqualified_release(door: requests.Session, original: list[str]) -> None:
     healthy = door.get(URL + "/launchplane/release-status", timeout=10)
     publish("good", qualified=False)
     wait_for(lambda: release_status_refuses_marker(door, healthy), 45)
@@ -141,29 +148,14 @@ env.cr.commit()
         assert serving() == original
         assert not release_result("good")
 
-    expected = original
-    previous_door = ""
-    failures = ("failed-check", "failed-reader", "failed-worker")
-    interrupted = ("pending", "backup", "migration", "private")
-    public_failures = ("public-000", "public-502", "public-403")
-    cases = (
-        "failed-check",
-        "good",
-        "failed-reader",
-        "failed-worker",
-        "pulled",
-        *interrupted,
-        "activating",
-        *public_failures,
-        "reopened",
-        "final",
-    )
-    for change in cases:
-        if change not in (*failures, "good", "final"):
+
+def run_candidate(door: requests.Session, change: str) -> str:
+    try:
+        if change not in (*FAILED_RELEASES, "good", "final"):
             on_control(f"rm -f {FIXTURE}/cut-hit && printf '%s' {change} > {FIXTURE}/cut")
         publish(change)
-        retry_after_cut(change, interrupted)
-        if change in public_failures:
+        retry_after_cut(change)
+        if change in PUBLIC_FAILURES:
             wait_for(
                 lambda: bool(on_control(f"test -e {DEPLOY}/private/release-status/needs-person && echo needs-person || true")), 175
             )
@@ -171,24 +163,44 @@ env.cr.commit()
             assert seen.status_code == 503 and "Release needs a person" in seen.text
             assert serving() == [str(answer(change)["revision"])] * 2
             assert not release_result(change)
-            on_control(f"rm {FIXTURE}/cut")
-        result_word = "rolled-back" if change in failures else "released"
-        wait_for(lambda selected=change, word=result_word: f"production {word}" in release_result(selected), 350)
-        result = release_result(change)
-        if change in interrupted:
+            on_control(f"rm -f {FIXTURE}/cut")
+        result_word = "rolled-back" if change in FAILED_RELEASES else "released"
+        wait_for(lambda: f"production {result_word}" in release_result(change), 350)
+        return release_result(change)
+    finally:
+        on_control(f"rm -f {FIXTURE}/cut")
+
+
+def check_candidates(door: requests.Session, original: list[str], cases: tuple[str, ...]) -> None:
+    expected = original
+    previous_door = ""
+    for change in cases:
+        result = run_candidate(door, change)
+        if change in INTERRUPTED_RELEASES:
             assert "production interrupted" in result
-        if change not in failures:
+        if change not in FAILED_RELEASES:
             expected = [str(answer(change)["revision"])] * 2
             previous_door = change
         assert serving() == expected
         check_door(door, previous_door)
         current = on_control(f"cat {FIXTURE}/cut-hit 2>/dev/null || true").strip()
-        if change not in (*failures, *public_failures, "good", "final"):
+        if change not in (*FAILED_RELEASES, *PUBLIC_FAILURES, "good", "final"):
             assert current == change
         if change in ("migration", "reopened"):
             value = odoo_shell("print(env['ir.config_parameter'].get_str('step43.release-proof'))").strip()
             assert value == ("written-after-opening" if change == "reopened" else "original")
         assert "restore" not in on_control(f"test -e {DEPLOY}/offline-backups/pending && echo restore || true")
+
+
+def test_tip_release_keeps_data_and_recovers_before_activation(door: requests.Session) -> None:
+    original = seed_release_data()
+    assert_refuses_unqualified_release(door, original)
+    check_candidates(door, original, ("failed-check", "good", "failed-reader", "failed-worker", "pulled", *INTERRUPTED_RELEASES))
+
+
+def test_tip_release_keeps_data_and_recovers_during_activation(door: requests.Session) -> None:
+    original = seed_release_data()
+    check_candidates(door, original, ("good", "activating", *PUBLIC_FAILURES, "reopened", "final"))
 
 
 def test_final_release_keeps_the_attachment_and_recent_backups() -> None:

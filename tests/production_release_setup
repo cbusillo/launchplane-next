@@ -73,7 +73,7 @@ done
 git restore --staged --worktree --source="$base" -- deploy/odoo/{production/door.conf,production/compose.yaml,odoo.conf}
 
 systemd-run --unit=step43-publisher --working-directory="$source" /usr/bin/python3 -m tests.production_release_publisher "$ip"
-for tool in docker curl; do
+for tool in docker curl flock; do
     install -D -m 0755 tests/production_release_cut "$fixture/cut-bin/$tool"
 done
 unit=/etc/systemd/system/launchplane-production-release

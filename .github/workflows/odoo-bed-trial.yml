@@ -34,7 +34,7 @@ jobs:
           case "$BED_SUITE" in
             hosted) groups=$(jq -c 'keys' tests/answers/hosted-bed-groups.json) ;;
             public-odoo) groups='["public-odoo-story","public-odoo-start-1","public-odoo-start-2"]' ;;
-            production-release) groups='["production-release"]' ;;
+            production-release) groups=$(jq -c 'keys | map(select(startswith("production-release-")))' tests/answers/hosted-bed-groups.json) ;;
             *) printf 'Unknown bed suite: %s\n' "$BED_SUITE" >&2; exit 2 ;;
           esac
           printf 'groups=%s\n' "$groups" >> "$GITHUB_OUTPUT"

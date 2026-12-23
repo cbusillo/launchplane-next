@@ -7,7 +7,7 @@ group=$2
 mkdir -p "$out"
 uv run python -m tests.nightly_results --collect "$out/collection.json" "$(git rev-parse HEAD)" > "$out/collect.log"
 uv run python -m tests.hosted_bed_plan "$out/collection.json" "$group" "$out/reports.args"
-if [[ $group == production-release ]]; then
+if [[ $group == production-release-* ]]; then
     exec bash scripts/ci-production-release "$out"
 fi
 
