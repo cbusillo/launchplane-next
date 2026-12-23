@@ -18,16 +18,54 @@
         <field name="name">launchplane.lane.status.form</field>
         <field name="model">launchplane.lane</field>
         <field name="arch" type="xml">
-            <form create="0" edit="0" delete="0"><sheet>
-                <group>
-                    <field name="product"/><field name="lane"/><field name="serving_build"/>
-                    <field name="condition"/><field name="work"/><field name="last_move_id" string="Last move result" invisible="not last_move_id"/>
-                    <field name="staff_testing" widget="badge" invisible="not staff_testing"/>
-                    <field name="backup_status" string="Testing copy status" widget="badge" decoration-warning="backup_status" invisible="not backup_status"/>
-                    <field name="last_backup" string="Latest testing copy"/>
-                </group>
-                <group invisible="not problems"><field name="problems"/></group>
-            </sheet></form>
+            <form create="0" edit="0" delete="0" js_class="launchplane_recovery_lane" disable_autofocus="1">
+                <header>
+                    <button name="action_rollback" type="object" string="Roll back" class="btn-primary lp_recovery_primary"
+                            invisible="not recovery_can_rollback"/>
+                    <button name="action_hotfix" type="object" string="Start hotfix"
+                            invisible="not recovery_can_hotfix"/>
+                    <button name="action_cancel_rollback" type="object" string="Cancel rollback"
+                            invisible="not recovery_can_stop"/>
+                </header>
+                <sheet>
+                    <field name="recovery_can_rollback" invisible="1"/>
+                    <field name="recovery_can_hotfix" invisible="1"/>
+                    <field name="recovery_can_stop" invisible="1"/>
+                    <field name="recovery_refresh" invisible="1"/>
+                    <field name="recovery_open_testing" invisible="1"/>
+                    <div class="oe_title" invisible="not recovery_live">
+                        <h1><field name="product_id" options="{'no_open': True}"/></h1>
+                        <p>Production</p>
+                    </div>
+                    <field name="recovery_health_good" invisible="1"/>
+                    <div role="status" class="alert alert-success" invisible="not recovery_health or not recovery_health_good">
+                        <field name="recovery_health"/>
+                    </div>
+                    <div role="status" class="alert alert-danger" invisible="not recovery_health or recovery_health_good">
+                        <field name="recovery_health"/>
+                    </div>
+                    <p class="mb-2" invisible="not recovery_live">
+                        <strong><field name="recovery_live"/></strong>
+                        <field name="recovery_live_id" class="ms-2 small" invisible="not recovery_live_id"/>
+                    </p>
+                    <p role="status" invisible="not recovery_progress">
+                        <field name="recovery_progress"/>
+                        <field name="recovery_request_id" class="ms-2 small"/>
+                        <button name="action_recovery_testing" type="object" string="Open Testing"
+                                class="btn-link p-0 ms-2" invisible="not recovery_open_testing"/>
+                    </p>
+                    <group invisible="recovery_live">
+                        <field name="product"/><field name="lane"/><field name="serving_build"/>
+                        <field name="condition"/><field name="work"/>
+                        <field name="last_move_id" string="Last move result" invisible="not last_move_id"/>
+                        <field name="staff_testing" widget="badge" invisible="not staff_testing"/>
+                        <field name="backup_status" string="Testing copy status" widget="badge"
+                               decoration-warning="backup_status" invisible="not backup_status"/>
+                        <field name="last_backup" string="Latest testing copy"/>
+                    </group>
+                    <group invisible="not problems or recovery_live"><field name="problems"/></group>
+                </sheet>
+            </form>
         </field>
     </record>
     <record id="action_lanes" model="ir.actions.act_window">

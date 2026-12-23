@@ -243,8 +243,10 @@ def live_release_title(env: api.Environment, number: int, generation: str | None
     move = records(env, MoveRequest).search(
         [("product_id", "=", number), ("lane", "=", "production"), ("generation", "=", generation)], limit=1
     )
-    if not move:
-        return ""
+    return release_title(move) if move else ""
+
+
+def release_title(move: MoveRequest) -> str:
     review = move["release_review_id"]
     for note in (review["changes"] if review and not review["temporary_hotfix"] else "", move["saved_release_changes"]):
         title = note_title(str(note or ""))

@@ -4780,11 +4780,13 @@ class TestReleaseReviews(HttpCase):
         self.assertFalse(scheduled["replaced_by_id"])
         self.assertEqual(self.store.release_permission(str(scheduled.generation)), RELEASE_HELD)
         self.assertIn(number, [row.id for row in self.store.next_up()])
+        self.assertIsNotNone(self.store.take_up(number))
+        self.assertEqual(scheduled.stands, Stands.WAITING)
         self.assertIsNone(self.store.release_permission(str(emergency.generation)))
-        self.env.cr.execute(
-            "UPDATE launchplane_product SET write_date = write_date + interval '1 second' WHERE id = %s", (self.product.id,)
-        )
-        self.product.invalidate_recordset(["write_date"])
+        revision = self.product["write_date"]
+        if not isinstance(revision, datetime):
+            raise AssertionError("The fixture hold needs a saved revision.")
+        self.product.write({"releases_held": True, "write_date": revision + timedelta(seconds=1)})
         self.assertEqual(self.store.release_permission(str(emergency.generation)), RELEASE_HELD)
         self.assertEqual(self.store.release_permission(str(scheduled.generation)), RELEASE_HELD)
 
