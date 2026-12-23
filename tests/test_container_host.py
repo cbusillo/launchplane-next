@@ -90,7 +90,7 @@ def test_a_bundle_selection_without_files_does_not_mount_a_volume(tmp_path: Path
     monkeypatch.setenv("LAUNCHPLANE_ODOO_SETTINGS_DIR", str(tmp_path))
     host = ContainerHost(RecordingDocker().as_client(), "test")
     target = TARGET.model_copy(update={"lane": "production", "run": replace(TARGET.run, odoo_bundle="selected")})
-    options = host.instance_options(target, "production-instance", None, GENERATION, "instance")
+    options = host.instance_options(target, "production-instance", None, GENERATION, "web")
 
     with host.with_odoo_private_mount(options, target) as mounted:
         assert mounted is options
