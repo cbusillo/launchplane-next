@@ -17,6 +17,7 @@ from urllib.parse import urljoin
 from odoo import api, fields, models
 from odoo.exceptions import AccessError, MissingError, ValidationError
 from odoo.http import request
+from odoo.http.retrying import retrying
 from odoo.orm.registry import Registry
 from odoo.orm.utils import SUPERUSER_ID
 from psycopg2 import ProgrammingError
@@ -229,20 +230,39 @@ def read_alert_webhook() -> str:
         return ""
 
 
+def production_is_still_paused(product: Product) -> bool:
+    number = product.ids[0]
+    lane = records(product.env, LaneRegistration).search([("product_id", "=", number), ("name", "=", "production")], limit=1)
+    if not lane:
+        return False
+    host: HostRecord = lane["host_id"] or default_host_record(product.env)
+    return bool(host and read_managed_checks(product.env, host.ids[0], {number})[number].reason == PAUSED_CHECK)
+
+
 def check_gap_notice(product: Product, check: PublicCheck | None, started: datetime, now: datetime) -> tuple[Outcome, str] | None:
-    if check and check.reason == PAUSED_CHECK:
-        return None
+    paused = bool(check and check.reason == PAUSED_CHECK)
     observed = check.observed.replace(tzinfo=UTC) if check and check.observed else None
     notified = product.check_gap_notified
     if observed is not None and fresh_observation(observed, now):
-        return (Outcome.HEALTHY, f"Launchplane is checking {product.display_name} again.") if notified else None
+        return (Outcome.HEALTHY, f"Launchplane is checking {product.display_name} again.") if notified and not paused else None
 
-    created = product["create_date"]
-    last = observed or (created.replace(tzinfo=UTC) if isinstance(created, datetime) else started)
-    since = max(started, last)
-    if notified or now - since < CHECK_GAP_GRACE:
+    changed = product["write_date"]
+    since = max(started, changed.replace(tzinfo=UTC) if isinstance(changed, datetime) else started, observed or started)
+    if notified or now - since < CHECK_GAP_GRACE or (paused and production_is_still_paused(product)):
         return None
     return Outcome.STUCK, f"Launchplane is not checking {product.display_name}."
+
+
+def record_check_gap_notice(registry: Registry, number: int, notified: bool) -> None:
+    with registry.cursor() as cursor:
+        env = api.Environment(cursor, SUPERUSER_ID, {})
+
+        def record_delivery() -> None:
+            live = records(env, Product).search([("id", "=", number), ("production_use", "=", LIVE)], limit=1)
+            if live:
+                live.check_gap_notified = notified
+
+        retrying(record_delivery, env, close_on_commit=False)
 
 
 def report_check_gaps(registry: Registry, stopped: Event, started: datetime, now: datetime) -> None:
@@ -266,8 +286,7 @@ def report_check_gaps(registry: Registry, stopped: Event, started: datetime, now
                 outcome, message = notice
                 link = urljoin(origin, f"{HOME}?product={product.id}") if origin else ""
                 if post_notice(webhook, product.display_name or str(product.name), outcome, link=link, message=message):
-                    product.check_gap_notified = outcome is Outcome.STUCK
-                    cursor.commit()
+                    record_check_gap_notice(registry, product.ids[0], outcome is Outcome.STUCK)
                 else:
                     _logger.warning("Could not deliver the check-gap notice for product %s. Housekeeping will retry.", product.id)
 
@@ -504,7 +523,7 @@ def managed_check(snapshot: inventory.Snapshot, check: LaneCheck | None, number:
     return ManagedCheck(Outcome.STUCK, LANE_UNVERIFIED, check.at, generation)
 
 
-def read_managed_checks(env: api.Environment, host_id: int, lanes: Mapping[int, Target]) -> dict[int, ManagedCheck]:
+def read_managed_checks(env: api.Environment, host_id: int, lanes: Collection[int]) -> dict[int, ManagedCheck]:
     host = records(env, HostRecord).browse(host_id).exists()
     snapshot = None
     observed = Observed()

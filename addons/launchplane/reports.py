@@ -123,7 +123,10 @@ class Product(models.Model):
             self["team_id"]._lock_release()  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType]
         if "production_use" in vals:
             self._check_production_use_change(vals["production_use"])
-        return super().write(vals)
+        saved = super().write(vals)
+        if vals.get("production_use", LIVE) != LIVE:
+            self.sudo().filtered("check_gap_notified").check_gap_notified = False
+        return saved
 
     def _check_production_use_change(self, target: object) -> None:
         from .people import is_director

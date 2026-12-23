@@ -595,7 +595,10 @@ class TestHome(TransactionCase):
         missing.public_address = "https://example.com"
         home.save_public_checks(self.env, home.public_targets(self.env), {missing.ids[0]: Result(Outcome.HEALTHY, at=old)})
         missing.public_address = False
-        records(self.env, LaneRegistration).create({"product_id": paused.id, "name": "production"})
+        host = self._external_host()
+        registration = records(self.env, LaneRegistration).create(
+            {"product_id": paused.id, "name": "production", "host_id": host.id}
+        )
         lane = LaneAnswer(
             product=str(paused.name),
             lane="production",
@@ -619,13 +622,19 @@ class TestHome(TransactionCase):
         with (
             patch.object(home, "read_alert_webhook", return_value="fixture-sender"),
             patch.object(home, "post_notice", return_value=True) as post,
+            patch.object(home, "read_managed_checks", return_value={paused_id: replace(sample, at=now)}) as read,
         ):
             with patch.dict(os.environ, {"LAUNCHPLANE_PRIVATE_WORKER_CHECK": "1"}):
                 self._checking_tick(now)
             post.assert_not_called()
             self._checking_tick(now)
             self._checking_tick(now + timedelta(seconds=home.PUBLIC_CHECK_INTERVAL))
-        self.assertCountEqual([call.args[1] for call in post.call_args_list], [missing.display_name, unseen.display_name])
+            self.assertCountEqual([call.args[1] for call in post.call_args_list], [missing.display_name, unseen.display_name])
+            self.assertEqual(read.call_args.args[1:], (host.id, {paused_id}))
+            registration.unlink()
+            self._checking_tick(now + timedelta(seconds=2 * home.PUBLIC_CHECK_INTERVAL))
+        self.assertEqual(post.call_count, 3)
+        self.assertEqual(post.call_args.args[1], paused.display_name)
         for call in post.call_args_list:
             self.assertEqual(call.args[2], Outcome.STUCK)
             self.assertIn("not checking", call.kwargs["message"])
@@ -633,8 +642,8 @@ class TestHome(TransactionCase):
         self.assertFalse(home.latest_public_checks(self.env, unseen.ids))
 
     def test_check_gap_waits_through_restart_and_resumption_does_not_claim_recovery(self) -> None:
-        now = datetime.now(UTC).replace(microsecond=0)
-        old = now - timedelta(minutes=6)
+        old = datetime.now(UTC).replace(microsecond=0)
+        now = old + timedelta(minutes=6)
         product = self._product("Recovering checker fixture")
         product.public_address = "https://example.com"
         number = product.ids[0]
@@ -659,6 +668,30 @@ class TestHome(TransactionCase):
         self.assertIn("checking", resumed)
         self.assertIn("again", resumed)
         self.assertNotIn("is back", resumed)
+
+    def test_live_transition_gets_grace_and_leaving_live_resets_the_gap_notice(self) -> None:
+        product = self._product("Newly live fixture")
+        product.public_address = "https://example.com"
+        old = datetime.now(UTC) - timedelta(minutes=10)
+        home.save_public_checks(self.env, home.public_targets(self.env), {product.ids[0]: Result(Outcome.HEALTHY, at=old)})
+        product.production_use = reports.PRELAUNCH
+        product.production_use = reports.LIVE
+        now = datetime.now(UTC)
+        with (
+            patch.object(home, "read_alert_webhook", return_value="fixture-sender"),
+            patch.object(home, "post_notice", return_value=True) as post,
+        ):
+            self._checking_tick(now)
+            post.assert_not_called()
+            self._checking_tick(now + timedelta(minutes=6))
+            self.assertEqual(post.call_count, 1)
+            product.production_use = reports.PRELAUNCH
+            self._checking_tick(now + timedelta(minutes=7))
+            self.assertEqual(post.call_count, 1)
+            product.production_use = reports.LIVE
+            self._checking_tick(now + timedelta(minutes=7))
+        self.assertEqual(post.call_count, 2)
+        self.assertEqual([call.args[2] for call in post.call_args_list], [Outcome.STUCK, Outcome.STUCK])
 
     def test_raw_home_shows_stuck_when_a_healthy_public_sample_ages_out(self) -> None:
         product = self._product("Old public fixture")
