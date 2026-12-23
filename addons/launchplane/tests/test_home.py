@@ -32,7 +32,7 @@ from launchplane.public_check import Outcome, Result
 from launchplane.record import Gate
 from launchplane.running import InstanceAnswer, LaneAnswer, RunningAnswer
 
-from .. import decisions, event_intake, home, inventory, preview_idle, reports, requests
+from .. import decisions, event_intake, home, inventory, preview_idle, release_reviews, reports, requests, snapshot_retention
 from .. import models as lane_models
 from ..backups import Backup, BackupHealth, BackupReading
 from ..boundary import process_secrets
@@ -563,6 +563,198 @@ class TestHome(TransactionCase):
         self.assertEqual(cell["observed"], (start + timedelta(seconds=30)).isoformat())
         self.assertEqual(cell["checked"], (start + timedelta(seconds=10)).isoformat())
 
+    def _checking_tick(self, now: datetime, *, started: datetime | None = None) -> None:
+        registry = MagicMock(spec=Registry)
+        registry.cursor.side_effect = lambda: nullcontext(self.env.cr)
+        stopped = Event()
+
+        def finish_tick(_delay: float) -> bool:
+            stopped.set()
+            return True
+
+        with (
+            patch.object(self.env.cr, "commit"),
+            patch.object(stopped, "wait", side_effect=finish_tick),
+            patch.object(event_intake, "datetime") as clock,
+            patch.object(preview_idle, "refresh_idle_previews"),
+            patch.object(snapshot_retention, "prune_snapshots"),
+            patch.object(release_reviews, "clear_recovered_rejections"),
+        ):
+            clock.now.side_effect = [started or now - timedelta(minutes=10), now]
+            event_intake.run_housekeeping(registry, stopped)
+
+    def test_silent_live_products_are_found_without_a_sweep_and_paused_sites_stay_quiet(self) -> None:
+        old = datetime.now(UTC).replace(microsecond=0)
+        now = old + timedelta(minutes=6)
+        missing = self._product("Missing fixture")
+        unseen = self._product("Never sampled fixture")
+        prelaunch = self._product("Prelaunch fixture")
+        self._product(PRODUCT)
+        paused = self._product("Paused fixture")
+        prelaunch.production_use = reports.PRELAUNCH
+        missing.public_address = "https://example.com"
+        home.save_public_checks(self.env, home.public_targets(self.env), {missing.ids[0]: Result(Outcome.HEALTHY, at=old)})
+        missing.public_address = False
+        host = self._external_host()
+        registration = records(self.env, LaneRegistration).create(
+            {"product_id": paused.id, "name": "production", "host_id": host.id}
+        )
+        lane = LaneAnswer(
+            product=str(paused.name),
+            lane="production",
+            condition=Condition.GOOD,
+            work=None,
+            a_move_is_at_work=False,
+            in_maintenance=False,
+            in_maintenance_since=None,
+            findings=[],
+            problems=[],
+            release_under_way=[],
+            left_unfinished=[],
+            parts={},
+        )
+        check = home.LaneCheck(lane, None, None, old, serving=False, paused=True)
+        paused_id = paused.ids[0]
+        sample = home.managed_check(Snapshot(b"", {}, {}, {}, {}, {}), check, paused_id, old)
+        home.save_public_checks(self.env, home.production_targets(self.env), {paused_id: sample})
+        self.assertTrue({missing.id, unseen.id}.isdisjoint(home.production_targets(self.env)))
+
+        with (
+            patch.object(home, "read_alert_webhook", return_value="fixture-sender"),
+            patch.object(home, "post_notice", return_value=True) as post,
+            patch.object(home, "read_managed_checks", return_value={paused_id: replace(sample, at=now)}) as read,
+        ):
+            with patch.dict(os.environ, {"LAUNCHPLANE_PRIVATE_WORKER_CHECK": "1"}):
+                self._checking_tick(now)
+            post.assert_not_called()
+            self._checking_tick(now)
+            self._checking_tick(now + timedelta(seconds=home.PUBLIC_CHECK_INTERVAL))
+            self.assertCountEqual([call.args[1] for call in post.call_args_list], [missing.display_name, unseen.display_name])
+            self.assertEqual(read.call_args.args[1:], (host.id, {paused_id}))
+            registration.unlink()
+            self._checking_tick(now + timedelta(seconds=2 * home.PUBLIC_CHECK_INTERVAL))
+        self.assertEqual(post.call_count, 3)
+        self.assertEqual(post.call_args.args[1], paused.display_name)
+        for call in post.call_args_list:
+            self.assertEqual(call.args[2], Outcome.STUCK)
+            self.assertIn("cannot tell whether", call.kwargs["message"])
+            self.assertNotIn("down", call.kwargs["message"].lower())
+        self.assertFalse(home.latest_public_checks(self.env, unseen.ids))
+
+    def test_inconclusive_public_checks_report_a_gap_until_a_verdict_returns(self) -> None:
+        old = datetime.now(UTC).replace(microsecond=0)
+        now = old + timedelta(minutes=6)
+        failures = {
+            "Sweep failure fixture": "Public check unavailable",
+            "Unread address fixture": "Public address or health path unavailable",
+            "Failed reference fixture": "Internet check unavailable",
+        }
+        products: list[Product] = []
+        for name in failures:
+            product = self._product(name)
+            product.public_address = "https://example.com"
+            products.append(product)
+        releasing = self._product("Releasing fixture")
+        records(self.env, LaneRegistration).create({"product_id": releasing.id, "name": "production"})
+        targets = home.production_targets(self.env)
+        checked = {product.ids[0]: Result(Outcome.HEALTHY, at=old) for product in (*products, releasing)}
+        home.save_public_checks(self.env, targets, checked)
+        with (
+            patch.object(home, "read_alert_webhook", return_value="fixture-sender"),
+            patch.object(home, "post_notice", return_value=True) as post,
+        ):
+            for _ in range(2):
+                failed = {
+                    product.ids[0]: Result(Outcome.STUCK, reason, at=now)
+                    for product, reason in zip(products, failures.values(), strict=True)
+                }
+                failed[releasing.ids[0]] = home.ManagedCheck(Outcome.STUCK, at=now)
+                home.save_public_checks(self.env, targets, failed)
+                self._checking_tick(now)
+                now += timedelta(seconds=home.PUBLIC_CHECK_INTERVAL)
+            self.assertCountEqual([call.args[1] for call in post.call_args_list], [p.display_name for p in products])
+            for call in post.call_args_list:
+                self.assertEqual(call.args[2], Outcome.STUCK)
+                self.assertIn("cannot tell whether", call.kwargs["message"])
+            home.save_public_checks(self.env, targets, {product.ids[0]: Result(Outcome.DOWN, at=now) for product in products})
+            self._checking_tick(now)
+            self._checking_tick(now + timedelta(seconds=home.PUBLIC_CHECK_INTERVAL))
+        resumed = post.call_args_list[len(products) :]
+        self.assertCountEqual([call.args[1] for call in resumed], [p.display_name for p in products])
+        for call in resumed:
+            self.assertIn("checking", call.kwargs["message"])
+            self.assertIn("again", call.kwargs["message"])
+            self.assertNotIn("is back", call.kwargs["message"])
+
+    def test_check_gap_waits_through_restart_and_resumption_does_not_claim_recovery(self) -> None:
+        old = datetime.now(UTC).replace(microsecond=0)
+        now = old + timedelta(minutes=6)
+        product = self._product("Recovering checker fixture")
+        product.public_address = "https://example.com"
+        number = product.ids[0]
+        targets = home.public_targets(self.env)
+        home.save_public_checks(self.env, targets, {number: Result(Outcome.HEALTHY, at=old)})
+        with (
+            patch.object(home, "read_alert_webhook", return_value="fixture-sender"),
+            patch.object(home, "post_notice", side_effect=[False, True, True]) as post,
+        ):
+            self._checking_tick(now, started=now - timedelta(minutes=2))
+            post.assert_not_called()
+            self._checking_tick(now)
+            self._checking_tick(now + timedelta(seconds=home.PUBLIC_CHECK_INTERVAL))
+            self.assertEqual(post.call_count, 2)
+            self.assertEqual(post.call_args_list[0].kwargs["message"], post.call_args_list[1].kwargs["message"])
+            records(self.env, LaneRegistration).create({"product_id": number, "name": "production"})
+            managed_targets = home.production_targets(self.env)
+            now += timedelta(seconds=2 * home.PUBLIC_CHECK_INTERVAL)
+            unread = home.ManagedCheck(Outcome.STUCK, home.HOST_UNREAD, at=now)
+            home.save_public_checks(self.env, managed_targets, {number: unread})
+            self._checking_tick(now)
+            self.assertEqual(post.call_count, 2)
+            now += timedelta(seconds=home.PUBLIC_CHECK_INTERVAL)
+            home.save_public_checks(self.env, managed_targets, {number: home.ManagedCheck(Outcome.DOWN, at=now)})
+            self._checking_tick(now)
+            self._checking_tick(now + timedelta(seconds=home.PUBLIC_CHECK_INTERVAL))
+        self.assertEqual(post.call_count, 3)
+        resumed = post.call_args.kwargs["message"]
+        self.assertIn("checking", resumed)
+        self.assertIn("again", resumed)
+        self.assertNotIn("is back", resumed)
+
+    def test_live_transition_gets_grace_and_leaving_live_resets_the_gap_notice(self) -> None:
+        product = self._product("Newly live fixture")
+        product.public_address = "https://example.com"
+        old = datetime.now(UTC) - timedelta(minutes=10)
+        home.save_public_checks(self.env, home.public_targets(self.env), {product.ids[0]: Result(Outcome.HEALTHY, at=old)})
+        product.production_use = reports.PRELAUNCH
+        product.production_use = reports.LIVE
+        now = datetime.now(UTC)
+        with (
+            patch.object(home, "read_alert_webhook", return_value="fixture-sender"),
+            patch.object(home, "post_notice", return_value=True) as post,
+        ):
+            self._checking_tick(now)
+            post.assert_not_called()
+            self._checking_tick(now + timedelta(minutes=6))
+            self.assertEqual(post.call_count, 1)
+            product.production_use = reports.PRELAUNCH
+            self._checking_tick(now + timedelta(minutes=7))
+            self.assertEqual(post.call_count, 1)
+            product.production_use = reports.LIVE
+            self._checking_tick(now + timedelta(minutes=7))
+        self.assertEqual(post.call_count, 2)
+        self.assertEqual([call.args[2] for call in post.call_args_list], [Outcome.STUCK, Outcome.STUCK])
+
+    def test_raw_home_shows_stuck_when_a_healthy_public_sample_ages_out(self) -> None:
+        product = self._product("Old public fixture")
+        product.public_address = "https://example.com"
+        now = datetime.now(UTC).replace(microsecond=0)
+        old = now - 2 * home.CHECK_FRESHNESS
+        home.save_public_checks(self.env, home.public_targets(self.env), {product.ids[0]: Result(Outcome.HEALTHY, at=old)})
+        with patch.object(inventory, "read_snapshot", return_value=None):
+            card = next(row["production"] for row in self._dashboard()["rows"] if row["id"] == product.id)
+        self.assertEqual((card["label"], card["observed"]), (Outcome.STUCK, old.isoformat()))
+
     def test_public_checks_have_no_direct_admin_model_access(self) -> None:
         with cast(TestCase, self).assertRaises(AccessError):
             records(self.env, home.PublicCheck).with_user(self.env.ref("base.user_admin")).search([])
@@ -769,7 +961,7 @@ class TestHome(TransactionCase):
                 previous_sweep = at
                 saved = home.latest_public_checks(self.env, [product.ids[0]])[product.ids[0]]
                 self.assertEqual(saved.outcome, Outcome.STUCK if guard else Outcome.DOWN, guard)
-                if guard in {"maintenance", "release", "back-soon"}:
+                if guard in {"release", "back-soon"}:
                     self.assertFalse(saved.reason, guard)
                 self.assertEqual(post.call_count, int(step == 6), guard)
             self.assertEqual(read.call_args.args[1], {product.ids[0]})
@@ -1045,6 +1237,7 @@ class TestHome(TransactionCase):
         self.assertEqual(rows["failed-update"]["production"]["serving"], original.display_name)
         self.assertEqual(rows["failed-update"]["production"]["url"], public_lane_url(web_address_of("failed-update", "production")))
         self.assertEqual(rows["failed-update"]["last"]["id"], failed.id)
+        self.assertEqual(rows["stale-check"]["production"]["label"], Outcome.STUCK)
         self.assertEqual(rows["stale-check"]["production"]["checked"], (now - timedelta(minutes=4)).isoformat())
         self.assertEqual(rows["rolling-out"]["production"]["label"], "Deploying")
         self.assertNotIn("private-image-hash", str(rows))
