@@ -1951,6 +1951,8 @@ class RequestStore:
                 },
                 at=now,
             )
+            if request.work == Work.REFRESH and request.build and stands == Stands.FAILED:
+                request.write({"wait_reason": self.gate.clean(error), "next_actor": "Testing operator"})
             if opening is not None:
                 if request.work == Work.MOVE:
                     stale = records(request.env, MoveRequest).search(

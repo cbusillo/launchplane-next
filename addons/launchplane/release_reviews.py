@@ -67,7 +67,7 @@ from .reviews import (
     uses_standing_acceptance,
 )
 from .self_move import BedLanes, InvitationRefresh
-from .store import RequestStore, is_testing_held, lock_lane, lock_requests, try_lane_turn, was_review_testing_replaced
+from .store import RequestStore, lock_lane, lock_requests, try_lane_turn, was_review_testing_replaced
 
 REVIEW_LIMIT = 4000
 REVIEW_WINDOW = timedelta(hours=24)
@@ -450,8 +450,6 @@ def read_opening(intent: MoveRequest, build: str, *, inviting: bool, unavailable
     try:
         return Opening(number, observe(intent.env, product, build, inviting=inviting, without_backup=unavailable))
     except InvitationRefresh as error:
-        if is_testing_held(intent.env, product.ids[0]) and not failed_invitation_refresh(intent, build):
-            return read_opening(intent, build, inviting=False, unavailable=True)
         return Opening(number, refresh=error.asked)
     except (RefreshWaiting, ReviewNotReady) as error:
         return Opening(number, reason=str(error), actor=error.actor, retry=isinstance(error, RefreshWaiting))
@@ -459,15 +457,6 @@ def read_opening(intent: MoveRequest, build: str, *, inviting: bool, unavailable
         return Opening(number, reason=str(error), actor="Release requester")
     except DockerException, ContainerHostError, ProxyError, OSError:
         return Opening(number, reason="Could not confirm testing and production for a review.", actor="Testing operator", retry=True)
-
-
-def failed_invitation_refresh(intent: MoveRequest, build: str) -> bool:
-    refresh = intent.search(
-        [("product_id", "=", intent["product_id"].id), ("work", "=", Work.REFRESH), ("build", "=", build)],
-        order="id desc",
-        limit=1,
-    )
-    return refresh.stands == Stands.FAILED
 
 
 def keep_latest_opening(row: MoveRequest, *, due_by: datetime | None = None) -> bool:
