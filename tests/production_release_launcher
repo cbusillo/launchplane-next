@@ -1,8 +1,11 @@
 #!/bin/bash
 set -euo pipefail
 [[ $PWD == /opt/step43 && -f ca.pem && -d source.git/.git ]]
-export ZDOTDIR=$PWD/studio NIGHTLY_LOCKED=1 CURL_CA_BUNDLE=$PWD/ca.pem
+export ZDOTDIR=$PWD/studio CURL_CA_BUNDLE=$PWD/ca.pem
 mkdir "$ZDOTDIR"
+printf '%s\n' '#!/bin/sh' 'shift 3' 'exec "$@"' > "$ZDOTDIR/lockf"
+chmod +x "$ZDOTDIR/lockf"
+export PATH="$ZDOTDIR:$PATH"
 git clone -q "$PWD/source.git" "$ZDOTDIR/checkout"
 cp source.git/scripts/nightly-bed-suite "$ZDOTDIR/"
 cat > "$ZDOTDIR/bed-pass"
@@ -10,6 +13,7 @@ cat > "$ZDOTDIR/.zshenv" <<'ZSH'
 cd() { builtin cd "$ZDOTDIR/checkout"; }
 mktemp() { command mktemp -d "$ZDOTDIR/nightly-run-XXXXXXXX"; }
 uv() {
+    if [[ "$1" == sync ]]; then return 0; fi
     case "$4" in
         launchplane.git_host) jq -er .image /opt/step43/current.json ;;
         tests.nightly_results|tests.release_evidence) return 0 ;;

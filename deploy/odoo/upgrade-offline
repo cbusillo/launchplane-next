@@ -481,7 +481,6 @@ stage_production() {
     production_files prune "$PWD/offline-backups"
     available=$(df -PB1 "$work" | awk 'NR == 2 {print $4}')
     if (( available < needed )); then
-        printf '%s\n' "$needed" > offline-backups/minimum-free
         echo "Production release needs $needed free bytes for its paired backup. Found $available." >&2
         return 1
     fi

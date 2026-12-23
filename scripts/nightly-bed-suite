@@ -9,20 +9,54 @@ if (( $# < 2 || $# > 3 )) || [[ $2 != https://* ]]; then
     echo "Usage: $0 MAIN_COMMIT PRODUCTION_ORIGIN [SERVING_COMMIT]" >&2
     exit 64
 fi
+umask 077
+release_page="${2%/}/launchplane/release-status"
+revision_pattern='^[0-9a-f]{40}$'
+read_serving() {
+    curl -fsS --max-time 15 "$release_page?revision=1"
+}
+
+follow_release() {
+    local serving_now seen='' deadline=$(( SECONDS + 2700 ))
+    echo "Waiting for $sha to answer at $release_page."
+    while (( SECONDS < deadline )); do
+        if serving_now=$(read_serving) && [[ $serving_now =~ $revision_pattern ]]; then
+            if [[ $seen == "$serving_now" && $serving_now == "$sha" ]]; then
+                echo "Production is answering on $serving_now."
+                return 0
+            fi
+            if [[ $seen == "$serving_now" ]] && git -C "$checkout" merge-base --is-ancestor "$sha" "$serving_now" 2>/dev/null; then
+                echo "Production is answering on $serving_now, a newer commit that includes $sha."
+                return 0
+            fi
+            seen=$serving_now
+        else
+            seen=
+        fi
+        sleep 30
+    done
+    echo "Production did not confirm $sha within 45 minutes. See $release_page and journalctl -u launchplane-production-release. A rolled-back build needs a newer commit."
+    return 1
+}
+
 if [[ -z ${NIGHTLY_LOCKED:-} ]]; then
+    exec > >(tee -a "$watch/nightly-bed-suite.log") 2>&1
     lock_status=0
-    env NIGHTLY_LOCKED=1 lockf -t 0 "$watch/.nightly.lock" /bin/zsh "$0" "$@" || lock_status=$?
+    sha=$(env NIGHTLY_LOCKED=1 lockf -t 0 "$watch/.nightly.lock" /bin/zsh "$0" "$@") || lock_status=$?
     if (( lock_status == 75 )); then
         echo 'The full suite launcher is busy. Check for an active request before retrying.' >&2
     fi
-    exit "$lock_status"
+    if (( lock_status )); then exit "$lock_status"; fi
+    follow_release
+    exit $?
 fi
 
-umask 077
-exec > >(tee -a "$watch/nightly-bed-suite.log") 2>&1
+exec 3>&1 >&2
 cd "$checkout"
 git fetch -q origin
 sha=$(git rev-parse --verify --end-of-options "$1^{commit}")
+print -ru3 -- "$sha"
+exec 3>&-
 if ! git merge-base --is-ancestor "$sha" origin/main; then
     echo "$sha is not on main."
     exit 1
@@ -37,42 +71,20 @@ if [[ ! -x scripts/nightly-bed-suite ]]; then
     exit 1
 fi
 
-release_page="${2%/}/launchplane/release-status"
-read_serving() {
-    curl -fsS --max-time 15 "$release_page?revision=1"
-}
-
-follow_release() {
-    local serving_now seen='' deadline=$(( SECONDS + 2700 ))
-    echo "Waiting for $sha to answer at $release_page."
-    while (( SECONDS < deadline )); do
-        if serving_now=$(read_serving) && [[ $serving_now == "$sha" ]]; then
-            if [[ $seen == "$sha" ]]; then
-                echo "Production is answering on $sha."
-                return 0
-            fi
-            seen=$sha
-        else
-            seen=
-        fi
-        sleep 30
-    done
-    echo "Production did not confirm $sha within 45 minutes. See $release_page and journalctl -u launchplane-production-release. A rolled-back build needs a newer commit."
-    return 1
-}
-
 ref=refs/heads/bed-suite-passed
 previous=$(git ls-remote --refs origin "$ref" | cut -f1)
 if [[ -n $previous ]]; then
     git fetch -q --no-tags origin "$previous"
 fi
-if [[ -n $previous ]] && qualified=$(deploy/odoo/production/release --bed-pass-revision . "$previous") && [[ $qualified == "$sha" ]]; then
-    follow_release
-    exit $?
+if [[ -n $previous ]] && qualified=$(deploy/odoo/production/release --bed-pass-revision . "$previous"); then
+    if [[ $qualified == "$sha" ]]; then exit 0; fi
+    if git merge-base --is-ancestor "$sha" "$qualified" && git merge-base --is-ancestor "$qualified" origin/main; then
+        echo "A newer commit on main already passed qualification: $qualified."
+        exit 1
+    fi
 fi
 
 if serving=$(read_serving); then
-    revision_pattern='^[0-9a-f]{40}$'
     if [[ $serving == 'No release needs attention.' ]]; then
         serving=${3:-}
     fi
@@ -85,8 +97,7 @@ if serving=$(read_serving); then
         exit 1
     fi
     if [[ $serving == "$sha" ]]; then
-        follow_release
-        exit $?
+        exit 0
     fi
     echo "Release $sha from serving $serving"
     git --no-pager log --oneline "$serving..$sha"
@@ -107,7 +118,6 @@ finish_run() {
     local result=$?
     trap - EXIT
     if [[ -n ${unit_pid:-} ]]; then wait "$unit_pid" || true; fi
-    if [[ -n ${inspection_pid:-} ]]; then wait "$inspection_pid" || true; fi
     if (( result )); then
         echo "FAILED $sha: $out (exit $result; run files in $run)"
     fi
@@ -127,8 +137,19 @@ uv run python -m tests.release_evidence "$run/collection.json" "$sha" "$github/g
         uv run pytest -p no:cacheprovider --ignore=tests/test_bed_dns.py -q > "$run/unit-full.txt" 2>&1
 ) &
 unit_pid=$!
-lockf -t 600 "$watch/.inspect.lock" ./scripts/inspect > "$run/inspect.txt" 2>&1 &
-inspection_pid=$!
+echo "Independent inspection: $run/inspect.txt"
+(
+    mkdir "$run/inspection"
+    trap 'result=$?; rm -r -- "$run/inspection"; echo "Inspection exit: $result"' EXIT
+    trap 'exit 129' HUP
+    trap 'exit 143' TERM
+    git clone -q --shared --no-checkout . "$run/inspection" || exit $?
+    git -C "$run/inspection" checkout -q --detach "$sha" || exit $?
+    cd "$run/inspection" || exit $?
+    uv sync --locked || exit $?
+    lockf -t 600 "$watch/.inspect.lock" ./scripts/inspect || exit $?
+    exit 0
+) </dev/null > "$run/inspect.txt" 2>&1 &!
 timings="$nightly/bed-durations.txt"
 timing_input="$timings"
 if [[ ! -r $timing_input ]]; then timing_input="$watch/bed-durations.txt"; fi
@@ -136,18 +157,12 @@ bed_status=0
 uv run python -m tests.nightly_beds prox-main "$watch/keys/bed_ed25519" "$run/collection.json" "$out" \
     --qualify "$sha" "${run:t}" --durations "$timing_input" --github-results "$run/github-results.json" > "$run/receipt.json" || bed_status=$?
 unit_status=0
-inspection_status=0
 wait "$unit_pid" || unit_status=$?
 unit_pid=
-wait "$inspection_pid" || inspection_status=$?
-inspection_pid=
 if (( bed_status )); then exit "$bed_status"; fi
 if (( unit_status )); then
     echo "The unit suite failed. See $run/unit-full.txt."
     exit "$unit_status"
-fi
-if (( inspection_status )) || grep -q '^UNKNOWN: Another inspection' "$run/inspect.txt"; then
-    echo "Inspection did not finish successfully. See $run/inspect.txt."
 fi
 if [[ $(git rev-parse HEAD) != "$sha" || -n $(git status --porcelain) ]]; then
     echo "The tested checkout changed during qualification."
@@ -170,4 +185,3 @@ if ! cp "$out/durations.txt" "$timings.new" || ! mv "$timings.new" "$timings"; t
 fi
 echo "PASSED $sha: $out"
 trap - EXIT
-follow_release

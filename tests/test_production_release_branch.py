@@ -269,6 +269,8 @@ printf "LAUNCHPLANE_PRODUCTION_REVISION=%s\n" "$3" > "$LAUNCHPLANE_UPGRADE_DIREC
 
     clock.write_text(next_retry)
     monkeypatch.delenv("PREFLIGHT_BROKEN")
+    preflight.write_text(f"{passed} {serving} 9999999999 {next_retry} {next_delay}\n")
+    executable(scripts / "df", "echo Header; echo disk 0 0 999999999")
     executable(production.parent / "upgrade-offline", 'touch "$SELECTED.new"')
     (runner.parent / "public-lookup").unlink()
     future = {"unchanged": tip, "advanced": ahead, "rewritten": outside}[main_after_pull]
