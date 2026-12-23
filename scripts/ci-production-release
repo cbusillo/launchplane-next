@@ -6,6 +6,7 @@ fixture=/opt/step43
 start=$SECONDS
 cleanup() {
     local status=$?
+    sudo docker logs --timestamps step43-edge 2>&1 | tee "$out/edge.log" >/dev/null || true
     if (( status )); then
         sudo journalctl -u launchplane-production-release.service -u step43-publisher -o short-iso --no-pager |
             tee "$out/release.log" >/dev/null || true
