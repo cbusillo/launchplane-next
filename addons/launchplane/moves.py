@@ -16,7 +16,7 @@ from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.control_release import is_control
 from launchplane.docker_answers import ContainerHostError
 from launchplane.git_host import GitHostError, NotABuild
-from launchplane.instance import BACK_SOON, BOT_SETTINGS_NAME, Unread, Verdict
+from launchplane.instance import BACK_SOON, BOT_SETTINGS_NAME, Unread, Verdict, web_address_of
 from launchplane.judge import Shown, Work, judge
 from launchplane.legacy_import import DIGEST
 from launchplane.product import Product, ProductError
@@ -38,6 +38,7 @@ from launchplane.sizing import SIZE_SETTING
 from launchplane.telling import Witness
 from launchplane.worker import carried_out, failed_bot_restarts
 
+from .backup_work import failed_to_reopen
 from .backups import ReleaseInvitation
 from .boundary import history_for_request, process_secrets, read_admission_gate
 from .controllers import bearer_get, bearer_post, current, has_browser_session, json_response
@@ -382,6 +383,7 @@ def cancel_request(
 def cancel_on_host(env: api.Environment, visible: MoveRequest) -> http.Response:
     number = visible.ids[0]
     actor = env.user["id"]
+    committed = False
     try:
         with execution(env, request_host(visible)) as (host, store, lanes):
             row = store.cancel(number, actor)
@@ -395,33 +397,32 @@ def cancel_on_host(env: api.Environment, visible: MoveRequest) -> http.Response:
             kept = store.read(number)
             if kept is None:
                 raise RecordError(f"Could not confirm the status of request {number}.")
+            if kept.rollback_to_id and kept.cancel_refused:
+                committed = lanes.gate().verdict(web_address_of(row.product, row.lane), row.generation).verdict == Verdict.COMMITTED
     except ContainerHostError, DockerException, ProductError, ProxyError, RecordError, OSError:
         return error_response("Could not confirm the cancellation. Read the request and retry.", HTTPStatus.SERVICE_UNAVAILABLE)
     if reason := why_not_cancelled(kept):
         if kept.rollback_to_id and kept.cancel_refused:
-            return late_rollback_cancel(visible, kept)
+            return late_rollback_cancel(visible, kept, committed=committed)
         return error_response(reason, HTTPStatus.CONFLICT)
     return located(kept, number, HTTPStatus.OK if kept.stands == Stands.CANCELLED else HTTPStatus.ACCEPTED)
 
 
-def late_rollback_cancel(row: MoveRequest, kept: Kept) -> http.Response:
+def late_rollback_cancel(row: MoveRequest, kept: Kept, *, committed: bool) -> http.Response:
     from .recovery import version
 
-    earlier = row["rollback_of_id"]
-    if (
-        earlier
-        and kept.stands == Stands.WORKING
-        and row.needs_operator
-        and product_description(row["accepted_description"]).single_instance
-    ):
-        label = version(earlier)
-        reason = (
-            f"Launchplane already tried to restart {label}."
-            if failed_bot_restarts(kept)
-            else f"Launchplane will check whether it can restart {label}."
-        )
-    else:
-        reason = "The switch already happened."
+    row = row.sudo()
+    reason = "The switch already happened." if committed else "Launchplane is past the point where it can stop the rollback."
+    if kept.stands == Stands.WORKING and row.needs_operator and (earlier := row["rollback_of_id"]):
+        if product_description(row["accepted_description"]).single_instance and committed:
+            label = version(earlier)
+            reason = (
+                f"Launchplane already tried to restart {label}."
+                if failed_bot_restarts(kept)
+                else f"Launchplane will check whether it can restart {label}."
+            )
+        elif failed_to_reopen(row):
+            reason = f"Launchplane will check whether it can reopen {version(earlier)}."
     return json_response({"error": reason, "code": "cancel_too_late"}, HTTPStatus.CONFLICT)
 
 

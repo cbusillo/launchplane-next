@@ -392,6 +392,8 @@ class MoveRequest(models.Model):
                     deadline = max(since, ahead) + window if ahead else since + window
                     if actor == "Release window" and isinstance(row.retry_at, datetime):
                         deadline = row.retry_at
+                    elif actor == "Director" and not row.retry_at:
+                        deadline = None
             row.wait_reason = reason or False
             row.wait_since = since or False
             row.blocked_by_id = previous or False
