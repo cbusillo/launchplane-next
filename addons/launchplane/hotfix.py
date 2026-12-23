@@ -72,7 +72,7 @@ def start_hotfix(env: api.Environment, name: str, build: str, reason: str, diges
     if saved := replay(env, product, build, reason, digest, actor, hold_revision):
         return hotfix_reply(saved, replayed=True)
     require_hotfix_hold(product, hold_revision)
-    reading = observe(env, product, build)
+    reading = observe(env, product, build, without_backup=True)
     return keep_hotfix(reading, reason, digest, actor, hold_revision)
 
 

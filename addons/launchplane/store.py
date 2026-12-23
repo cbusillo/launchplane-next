@@ -63,7 +63,7 @@ from launchplane.record import (
 from launchplane.secret_boundary import JsonValue
 from launchplane.sizing import SIZE_SETTING, Size
 from launchplane.steps import Command, Initialize, Outcome, PutBack, Sent, Stop
-from launchplane.telling import UPDATE_DATA_LINE, named
+from launchplane.telling import REFRESH_CHECK_FAILED, REFRESH_CHECK_PASSED, UPDATE_DATA_LINE, named
 from launchplane.updating import MODULE_UPDATE_SUFFIX, NOT_FINISHED
 from launchplane.worker import SECONDS_BEFORE_TAKING_UP_AGAIN
 from launchplane.workflow import Publisher
@@ -616,10 +616,12 @@ class RequestStore:
             raise Refused("The product's database configuration changed. Request a new release review.")
         backup_id, testing_data_set = False, False
         if isinstance(proof, InvitationBackup):
+            testing_data_set = proof.data_set
+        if isinstance(proof, InvitationBackup) and proof.snapshot is not None:
             row = self.backup_record(records(env, Backup), proof.registration, proof.snapshot)
             if not row or row.replica_problem or not self.matches_testing(row, proof):
                 raise Refused("The tested backup could not be confirmed for this acceptance.")
-            backup_id, testing_data_set = row.id, proof.data_set
+            backup_id = row.id
         settings = self.production_lane_settings(env, proof.registration)
         description = self.with_production_bot_settings(description.with_lane_size(settings), settings)
         return {
@@ -644,7 +646,8 @@ class RequestStore:
     @staticmethod
     def matches_testing(row: Backup, proof: InvitationBackup) -> bool:
         return (
-            BackupFacts.model_validate(row["facts"]) == proof.snapshot.facts
+            proof.snapshot is not None
+            and BackupFacts.model_validate(row["facts"]) == proof.snapshot.facts
             and row.captured_at == proof.snapshot.created.astimezone(UTC).replace(tzinfo=None)
             and (row.testing_build, row.testing_data_set) == (proof.build, proof.data_set)
             and not proof.snapshot.needs_refresh_at(proof.invited_at)
@@ -898,10 +901,14 @@ class RequestStore:
             str(original.build if original else review.baseline or ""),
             bool(row.release_retry or original),
             review.ids[0],
-            str((original or review["baseline_id"]).generation) if original or review.temporary_hotfix else None,
+            str((original or review["baseline_id"]).generation)
+            if original or review.temporary_hotfix or (isinstance(proof, InvitationBackup) and proof.snapshot is None)
+            else None,
             retest=bool(original and cls.client_rejected_hotfix(row)),
             prelaunch=review.production_use == PRELAUNCH,
             first_live_release=review.production_use == FIRST_LIVE_RELEASE and not original,
+            public_address=product["public_address"] or None,
+            rollback=bool(original),
         )
 
     @classmethod
@@ -929,6 +936,10 @@ class RequestStore:
 
     @staticmethod
     def accepted_testing_backup(row: MoveRequest, backup: Backup, registration: int, invited: datetime) -> InvitationBackup:
+        if not backup and row.accepted_testing_data_set and not row["release_review_id"]["backup_id"]:
+            return InvitationBackup(
+                registration, str(row.product), str(row.accepted_build), row.accepted_testing_data_set, None, invited
+            )
         captured = backup.captured_at
         if not isinstance(captured, datetime) or not backup.snapshot or not backup.guid or not row.accepted_testing_data_set:
             raise Refused("The accepted release is missing its tested backup binding.")
@@ -1290,6 +1301,32 @@ class RequestStore:
 
         return self.keep(asked, by, digest, build, source, verified_product_id, release_client=release_client, agent=agent)
 
+    def invitation_copy_failed(self, product: int | None, build: str | None) -> bool:
+        if not product or not build:
+            return False
+        with self.transaction() as env:
+            failure = REFRESH_CHECK_FAILED + build
+            result = (
+                records(env, EventRecord)
+                .sudo()
+                .search(
+                    [
+                        ("attempt_id.request_id.product_id", "=", product),
+                        ("attempt_id.request_id.work", "=", Work.REFRESH),
+                        "|",
+                        ("saved_did", "in", [failure, REFRESH_CHECK_PASSED + build]),
+                        "&",
+                        "&",
+                        ("attempt_id.request_id.build", "=", build),
+                        ("saved_did", "=like", f"{UPDATE_DATA_LINE}%"),
+                        ("saved_error", "=like", f"{DATA_UPDATE_EXIT}%"),
+                    ],
+                    order="id desc",
+                    limit=1,
+                )
+            )
+            return bool(result.saved_error)
+
     def invitation_refresh(
         self, env: api.Environment, asked: Asked, registration: int, *, re_request_release: bool = False
     ) -> dict[str, JsonValue]:
@@ -1304,6 +1341,7 @@ class RequestStore:
                 ("product_id", "=", registration),
                 ("lane", "=", "testing"),
                 ("work", "=", Work.REFRESH),
+                ("build", "in", [asked.build, False]),
                 ("agent_move", "=", False),
                 ("stands", "in", ["waiting", "working"]),
             ],
@@ -1956,7 +1994,11 @@ class RequestStore:
         from .release_reviews import plan_opening, save_opening, tell_hotfix_client
 
         build = (answer or {}).get("build")
-        opening = plan_opening(self, attempt, build, decided) if stands == Stands.DONE and isinstance(build, str) else None
+        opening = (
+            plan_opening(self, attempt, build, decided, unavailable=(answer or {}).get("outcome") == Outcome.REFRESH_UNAVAILABLE)
+            if stands == Stands.DONE and isinstance(build, str)
+            else None
+        )
         with self.open_attempt(attempt, release_lock=opening is not None, release_commit=decided == Verdict.COMMITTED) as row:
             request: MoveRequest = row["request_id"]
             if (

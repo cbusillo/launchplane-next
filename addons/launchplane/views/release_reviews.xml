@@ -36,6 +36,14 @@
                         <h3 t-else="" class="h6">What changed</h3>
                         <div class="text-break mb-3" style="white-space: pre-wrap" t-out="note.summary"/>
                     </t>
+                    <p t-if="refresh_checks.get(row.id)">
+                        The update passed on a copy of production data at
+                        <time t-att-datetime="refresh_checks[row.id].isoformat(timespec='seconds') + 'Z'"
+                              t-out="client_time(row.client_id, refresh_checks[row.id], compact=True)"/>.
+                    </p>
+                    <p t-elif="row.id in refresh_checks">
+                        The update could not be checked on a copy of production data. The release will check a fresh copy before switching.
+                    </p>
                     <details class="mb-3">
                         <summary>Technical details</summary>
                         <p class="text-break">Release <t t-out="row.id"/><br/>Exact version <code t-out="row.build"/><br/>

@@ -301,7 +301,11 @@ def keep_held_releases(pending: MoveRequest) -> MoveRequest:
 def admit_accepted(
     store: RequestStore, review: ReleaseReview, proof: ReleaseInvitation, actor: int, *, hold_revision: str = ""
 ) -> MoveRequest:
+    from .release_reviews import require_no_failed_copy
+
     pending = release_work(review, lock=True)
+    if review.temporary_hotfix:
+        pending = pending.filtered(lambda row: row.work != Work.REFRESH or not row.build)
     if hold_revision:
         if blocker := keep_held_releases(pending)[:1]:
             raise Refused(f"Request {blocker.id} is still waiting or working. Check it before starting the hotfix.")
@@ -310,6 +314,8 @@ def admit_accepted(
     blockers = pending.filtered(lambda row: not waits_for_release_window(row)) if review.temporary_hotfix else pending
     if release_blocker(blockers, proof.build):
         raise Refused("An operation is already waiting or working on testing or production.")
+    if not review.temporary_hotfix:
+        require_no_failed_copy(store, proof)
     replacement = store.keep_accepted(review, proof, actor)
     pending.record_end(Stands.REPLACED, {"replaced_by_id": replacement.id})
     return replacement
