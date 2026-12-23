@@ -14,7 +14,7 @@ from launchplane.steps import Outcome
 
 from . import inventory
 from .controllers import current
-from .home import CHECK_FRESHNESS, LaneCheck, address_down, observe, release_title, request_problem
+from .home import LaneCheck, address_down, fresh_observation, observe, release_title, request_problem
 from .release_reviews import completed
 from .reports import LIVE, Product
 from .requests import MoveRequest, records
@@ -182,7 +182,7 @@ class LaneRecovery(models.Model):
         ):
             latest = model.browse()
         rollback, hotfix = available_targets(live, tested) if not pending else (model.browse(), model.browse())
-        fresh = production if production and datetime.now(UTC) - production.at < CHECK_FRESHNESS else None
+        fresh = production if production and fresh_observation(production.at, datetime.now(UTC)) else None
         return Recovery(
             live,
             rollback,

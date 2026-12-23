@@ -35,6 +35,7 @@ class Product(models.Model):
     description = Description()
     sizing_lines = fields.Text(compute="_compute_sizing_lines", groups="base.group_system")
     public_address = fields.Char(string="Public production address", groups="base.group_system", copy=False)
+    check_gap_notified = fields.Boolean(readonly=True, groups=".", copy=False)
     production_use = fields.Selection(PRODUCTION_USES, default=LIVE, required=True, copy=False, groups="base.group_system")  # pyright: ignore[reportArgumentType]
     releases_held = fields.Boolean(string="Hold releases", groups="base.group_system", copy=False)
     release_hold_marker = fields.Char(readonly=True, copy=False, groups=".")
@@ -136,10 +137,12 @@ class Product(models.Model):
         if vals.get("releases_held"):
             self.invalidate_recordset(["releases_held"])
             newly_held = self.filtered(lambda product: not product.releases_held)
-        result = super().write(vals)
+        saved = super().write(vals)
         if newly_held:
             super(Product, newly_held.sudo()).write({"release_hold_marker": uuid4().hex})
-        return result
+        if vals.get("production_use", LIVE) != LIVE:
+            self.sudo().filtered("check_gap_notified").check_gap_notified = False
+        return saved
 
     def _check_production_use_change(self, target: object) -> None:
         from .people import is_director
