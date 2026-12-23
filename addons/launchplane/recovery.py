@@ -12,6 +12,7 @@ from launchplane.instance import InstanceState, Verdict
 from launchplane.judge import Kind, Work
 from launchplane.record import RELEASE_HELD, Refused, Stands
 from launchplane.steps import Outcome
+from launchplane.telling import PREVIOUS_RESTART_EXHAUSTED
 
 from . import inventory
 from .backup_work import can_hand_over_closed_release, failed_to_reopen, rollback_can_retry
@@ -123,17 +124,59 @@ def waiting_line(row: MoveRequest, action: str, ongoing: str) -> str:
     return f"{action} is waiting to start."
 
 
+def is_recovery_request(row: MoveRequest) -> bool:
+    return bool(row["rollback_to_id"] or row["release_review_id"].temporary_hotfix)
+
+
 def retry_pending(row: MoveRequest) -> bool:
     asked = row.cancel_asked_at
-    if not isinstance(asked, datetime) or row.stands != Stands.WORKING or not row.needs_operator or rollback_can_retry(row):
+    if (
+        not isinstance(asked, datetime)
+        or row.stands != Stands.WORKING
+        or not row.needs_operator
+        or row.error == PREVIOUS_RESTART_EXHAUSTED
+        or rollback_can_retry(row)
+    ):
         return False
-    attempt = row["attempt_ids"][-1:]
-    return bool(
-        (failed_to_reopen(row) and not row.retry_at and not row.waiting_for) or not attempt.ended_at or attempt.ended_at < asked
-    )
+    if failed_to_reopen(row):
+        return not row.retry_at and not row.waiting_for
+    return not any(item.ended_at and item["create_date"] >= asked for item in row["attempt_ids"])
+
+
+def maintenance_request(owner: MoveRequest, latest: MoveRequest) -> MoveRequest:
+    if (
+        owner
+        and is_recovery_request(owner)
+        and owner.stands == Stands.FAILED
+        and latest["release_review_id"].temporary_hotfix
+        and latest.ids[0] > owner.ids[0]
+        and latest.stands != Stands.CANCELLED
+        and owner.release_original
+        and latest.release_original == owner.release_original
+    ):
+        return latest
+    return owner
+
+
+def offline_guidance(row: MoveRequest, *, handover: bool) -> tuple[str, bool]:
+    if handover:
+        return "No tested fix is ready. Put a fix on Testing and let it pass its checks.", True
+    if not row:
+        return "Open Requests to check why production is in maintenance.", False
+    if not is_recovery_request(row):
+        return "Open View details to check the production request.", False
+    if recovery_failed(row) or row.needs_operator:
+        return "Open View details to check what is stopping recovery.", False
+    if row.error or row.waiting_for or row.overdue:
+        return "Open View details to see what the request is waiting for.", False
+    return "", False
 
 
 def progress(row: MoveRequest, live: MoveRequest, confirmed_at: datetime | None, maintenance: bool) -> str:
+    if not is_recovery_request(row):
+        if recovery_failed(row):
+            return "Production change failed."
+        return "Production work is in progress." if row.stands in ACTIVE else ""
     rollback = bool(row["rollback_to_id"])
     target = version(row)
     action = f"Rollback to {target}" if rollback else f'The hotfix "{target}"'
@@ -210,6 +253,7 @@ class LaneRecovery(models.Model):
     recovery_closed = fields.Boolean(compute="_compute_recovery")
     recovery_refresh = fields.Boolean(compute="_compute_recovery")
     recovery_open_testing = fields.Boolean(compute="_compute_recovery")
+    recovery_open_requests = fields.Boolean(compute="_compute_recovery")
     recovery_held = fields.Boolean(compute="_compute_recovery")
 
     def _recovery(self) -> Recovery:
@@ -221,14 +265,9 @@ class LaneRecovery(models.Model):
         testing = observed.checks.get((product.id, "testing"))
         live = observed_move(model, product, "production", production)
         tested = hotfix_target(model, product, testing)
+        production_scope = [("product_id", "=", product.id), ("lane", "=", "production")]
         domain = fields.Domain(
-            [
-                ("product_id", "=", product.id),
-                ("lane", "=", "production"),
-                "|",
-                ("rollback_to_id", "!=", False),
-                ("release_review_id.temporary_hotfix", "=", True),
-            ]
+            [*production_scope, "|", ("rollback_to_id", "!=", False), ("release_review_id.temporary_hotfix", "=", True)]
         )
         pending = model.search(domain & fields.Domain("stands", "in", ACTIVE), order="id desc", limit=1)
         latest = pending or model.search(domain & fields.Domain("stands", "!=", Stands.REPLACED), order="id desc", limit=1)
@@ -244,8 +283,11 @@ class LaneRecovery(models.Model):
         maintenance = bool(fresh and fresh.address and fresh.address.shows_back_soon_page)
         rollback, hotfix = available_targets(live, tested) if not pending else (model.browse(), None)
         closed = model.browse()
-        if maintenance and fresh and fresh.address and (generation := fresh.address.maintenance_generation):
-            closed = model.search(domain & fields.Domain("generation", "=", generation), limit=1)
+        if maintenance:
+            if fresh and fresh.address and (generation := fresh.address.maintenance_generation):
+                closed = model.search(fields.Domain([*production_scope, ("generation", "=", generation)]), limit=1)
+            latest = maintenance_request(closed, latest)
+            pending = latest if latest.stands in ACTIVE else model.browse()
         handover = (
             product.production_use == LIVE
             and fresh is not None
@@ -257,19 +299,14 @@ class LaneRecovery(models.Model):
         if handover:
             previous = closed["rollback_of_id"] or closed["release_review_id"]["baseline_id"]
             hotfix = tested if tested and tested.build not in (closed.build, previous.build) else None
-            if latest.stands == Stands.CANCELLED:
-                latest = closed
         retry_label = (
             version(pending["rollback_of_id"]) if closed and closed.ids == pending.ids and rollback_can_retry(pending) else ""
         )
-        guidance = ""
-        open_testing = False
-        if maintenance and latest and (recovery_failed(latest) or latest.needs_operator) and not (hotfix or retry_label):
-            if tested is None or (handover and hotfix is None):
-                guidance = "No tested fix is ready. Put a fix on Testing and let it pass its checks."
-                open_testing = True
-            else:
-                guidance = "Open View details to check the production data and writers before starting a hotfix."
+        guidance, open_testing = (
+            offline_guidance(latest, handover=handover)
+            if maintenance and not (hotfix or retry_label or retry_pending(latest))
+            else ("", False)
+        )
         return Recovery(
             live,
             rollback,
@@ -300,6 +337,7 @@ class LaneRecovery(models.Model):
                     "recovery_retry_label",
                     "recovery_refresh",
                     "recovery_open_testing",
+                    "recovery_open_requests",
                     "recovery_held",
                 ),
                 False,
@@ -332,6 +370,7 @@ class LaneRecovery(models.Model):
                     recovery_can_stop=reading.can_stop,
                     recovery_retry_label=f"Try {reading.retry_label} again" if reading.retry_label else False,
                     recovery_refresh=bool(reading.pending or reading.open_testing or (reading.recently_finished and not confirmed)),
+                    recovery_open_requests=reading.maintenance and not latest,
                     recovery_open_testing=reading.open_testing
                     or bool(check_failed(latest) and not latest["rollback_to_id"] and not reading.maintenance),
                     recovery_held=lane["product_id"].releases_held,
@@ -354,6 +393,16 @@ class LaneRecovery(models.Model):
             "res_model": "launchplane.request",
             "res_id": row.id,
             "views": [(False, "form")],
+        }
+
+    def action_recovery_requests(self) -> dict[str, Any]:
+        self._check_director_lane()
+        return {
+            "type": "ir.actions.act_window",
+            "name": "Requests",
+            "res_model": "launchplane.request",
+            "domain": [("product_id", "=", self["product_id"].id), ("lane", "=", "production")],
+            "views": [(False, "list"), (False, "form")],
         }
 
     def action_recovery_testing(self) -> dict[str, Any]:

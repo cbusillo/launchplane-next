@@ -26,6 +26,7 @@
                     <field name="recovery_retry_label" invisible="1"/>
                     <field name="recovery_refresh" invisible="1"/>
                     <field name="recovery_open_testing" invisible="1"/>
+                    <field name="recovery_open_requests" invisible="1"/>
                     <field name="recovery_held" invisible="1"/>
                     <div class="oe_title" invisible="not recovery_live">
                         <h1><field name="product_id" options="{'no_open': True}"/></h1>
@@ -56,12 +57,14 @@
                             <field name="recovery_retry_label" nolabel="1"/>
                         </button>
                     </div>
-                    <div class="d-flex align-items-center gap-3" invisible="not recovery_request_id and not recovery_open_testing">
+                    <div class="d-flex align-items-center gap-3" invisible="not recovery_request_id and not recovery_open_testing and not recovery_open_requests">
                         <field name="recovery_request_id" invisible="1"/>
                         <button name="action_recovery_details" type="object" string="View details" class="btn-link p-0"
                                 invisible="not recovery_request_id"/>
                         <button name="action_recovery_testing" type="object" string="Open Testing" class="btn-link p-0"
                                 invisible="not recovery_open_testing"/>
+                        <button name="action_recovery_requests" type="object" string="Open Requests" class="btn-link p-0"
+                                invisible="not recovery_open_requests"/>
                     </div>
                     <group invisible="recovery_live">
                         <field name="product"/><field name="lane"/><field name="serving_build"/>

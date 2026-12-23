@@ -5321,7 +5321,7 @@ class TestReleaseReviews(HttpCase):
                 "needs_operator": True,
                 "error": PREVIOUS_RESTART_EXHAUSTED,
                 "cancel_asked_at": now.replace(tzinfo=None) - timedelta(seconds=5),
-                "accepted_description": {"single_instance": True},
+                "accepted_description": {"single_instance": True, "health_path": "/heartbeat"},
             }
         )
         records(self.env, AttemptRecord).create(
@@ -5332,7 +5332,7 @@ class TestReleaseReviews(HttpCase):
             }
         )
         line = progress(rollback, active, None, True)
-        self.assertTrue(line.endswith(f"{recovery.version(active)} couldn't restart."))
+        self.assertTrue(line.endswith(f"{recovery.version(active)} couldn't restart."), line)
         self.assertNotIn("Trying", line)
 
     def test_every_offline_recovery_failure_offers_an_action_or_a_next_step(self) -> None:
@@ -5439,11 +5439,73 @@ class TestReleaseReviews(HttpCase):
                             )
                             self.assertEqual(screen.hotfix, tested if eligible else None)
                             if not screen.hotfix and not screen.retry_label:
-                                if not tested:
+                                if eligible and not tested:
                                     self.assertTrue(screen.open_testing)
                                     self.assertIn("Put a fix on Testing", screen.maintenance_next_step)
-                                else:
+                                elif has_route:
                                     self.assertIn("Open View details", screen.maintenance_next_step)
+                                else:
+                                    self.assertIn("Open Requests", screen.maintenance_next_step)
+
+    def test_offline_lane_follows_its_current_request_and_shows_a_next_step(self) -> None:
+        fixture = self._rollback_fixture()
+        model = records(self.env, MoveRequest)
+        lane = cast(
+            LaneRecovery,
+            self.env["launchplane.lane"].new({"product_id": self.product.id, "product": self.product.name, "lane": "production"}),
+        )
+        base = {"product_id": self.product.id, "product": self.product.name, "lane": "production", "work": Work.MOVE}
+        old = model.create(
+            base
+            | {
+                "stands": Stands.FAILED,
+                "build": fixture.target.build,
+                "rollback_to_id": fixture.target.id,
+                "rollback_of_id": fixture.original.id,
+            }
+        )
+        ordinary = model.create(base | {"stands": Stands.WORKING, "build": fixture.original.build})
+        now = datetime.now(UTC)
+
+        def screen(owner: MoveRequest, route_known: bool = True) -> recovery.Recovery:
+            key = str(self.product.name), "production"
+            address = WebAddressJudged(
+                web_address=instance.web_address_of(*key),
+                product=key[0],
+                lane=key[1],
+                sends_to_container=instance.BACK_SOON,
+                answers=False,
+                shows_back_soon_page=True,
+                maintenance_generation=str(owner.generation) if route_known else None,
+                error=None,
+                says="",
+                standing=Standing.ON_PURPOSE,
+            )
+            observed = Observed(
+                checks={
+                    (self.product.ids[0], "production"): LaneCheck(
+                        Mock(in_maintenance=True, findings=[]), address, None, now, False, False
+                    ),
+                }
+            )
+            with (
+                patch.object(recovery.inventory, "read_snapshot", return_value=None),
+                patch.object(recovery, "observe", return_value=observed),
+                patch.object(recovery, "hotfix_target", return_value=None),
+            ):
+                return lane._recovery()  # pyright: ignore[reportPrivateUsage]
+
+        ordinary_progress = screen(ordinary)
+        self.assertEqual(ordinary_progress.latest, ordinary)
+        self.assertNotIn("Rollback", progress(ordinary_progress.latest, ordinary_progress.live, None, True))
+        old.stands = Stands.REPLACED
+        ordinary.write({"stands": Stands.FAILED, "error": FAILED_TO_REOPEN, "needs_operator": True})
+        self.assertIn("Open View details", screen(ordinary).maintenance_next_step)
+        self.assertIn("Open Requests", screen(ordinary, route_known=False).maintenance_next_step)
+        review = fixture.original["release_review_id"]
+        review.temporary_hotfix = True
+        ordinary.write({"stands": Stands.WORKING, "release_review_id": review.id, "error": RELEASE_HELD, "needs_operator": False})
+        self.assertIn("Open View details", screen(ordinary).maintenance_next_step)
 
     def test_try_again_names_the_version_and_allows_another_checked_recovery(self) -> None:
         fixture = self._rollback_fixture()

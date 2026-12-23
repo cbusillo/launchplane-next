@@ -102,7 +102,7 @@ def database_recovery(row: MoveRequest) -> bool:
 
 
 def failed_to_reopen(row: MoveRequest, *, reason: str | None = None) -> bool:
-    return database_recovery(row) and (reason if reason is not None else row.error) in REOPEN_FAILURES
+    return bool(row and (reason if reason is not None else row.error) in REOPEN_FAILURES and database_recovery(row))
 
 
 def can_hand_over_closed_release(row: MoveRequest) -> bool:

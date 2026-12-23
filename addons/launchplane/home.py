@@ -599,7 +599,11 @@ def recovery_failure_reason(move: MoveRequest, target: str, previous: str) -> st
                 else "It didn't pass its checks."
             )
         case MoveOutcome.BACKGROUND_SERVICE_FAILED:
-            return "A background service didn't start correctly."
+            return (
+                f"A background service for {target} didn't start correctly."
+                if target
+                else "A background service didn't start correctly."
+            )
         case _:
             if missing_installed_addon(move, error):
                 return f"{target or 'The earlier version'} is missing an installed add-on."
