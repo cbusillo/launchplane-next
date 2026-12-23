@@ -951,7 +951,13 @@ class BedLanes(Lanes):
         try:
             return self.refresh_testing(request, attempt, witness)
         except (Stopped, ContainerHostError, ProxyError) as error:
-            if not self.retire_refresh_candidate(request, attempt, witness):
+            try:
+                retired = self.retire_refresh_candidate(request, attempt, witness)
+            except (Stopped, ContainerHostError, ProxyError) as cleanup_error:
+                raise RefreshWaiting(
+                    f"{error} Could not confirm retirement of the unpublished testing copy. {cleanup_error}", "Testing operator"
+                ) from cleanup_error
+            if not retired:
                 raise
             if not isinstance(error, InvitationCopyUnavailable):
                 raise
@@ -964,8 +970,7 @@ class BedLanes(Lanes):
         lane = (request.product, request.lane, request.generation, attempt)
         if self.fence(*lane, witness).verdict is not Verdict.NONE:
             return False
-        if left := self.clean_up(*lane, witness, logins=True):
-            witness.tell("read database logins after retiring the testing candidate", "; ".join(left))
+        self.clean_up(*lane, witness, logins=False)
         self.scratch.discard_restores(request.product, request.lane, request.generation)
         return True
 

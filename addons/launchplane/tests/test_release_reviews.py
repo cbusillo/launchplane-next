@@ -1647,10 +1647,22 @@ class TestReleaseReviews(HttpCase):
             patch.object(lanes.scratch, "discard_restores") as discard,
         ):
             reply = lanes.refresh(request, 2)
-        cleanup.assert_called_once()
+        cleanup.assert_called_once_with(request.product, request.lane, request.generation, 2, NOBODY, logins=False)
         discard.assert_called_once_with(request.product, request.lane, request.generation)
         self.assertFalse(candidate)
         self.assertEqual(reply.outcome, Outcome.REFRESH_UNAVAILABLE)
+
+    def test_unavailable_copy_waits_if_the_candidate_cannot_be_retired(self) -> None:
+        row = self._testing_request(BUILD, refresh=True)
+        proxy = Mock()
+        proxy.gate.fence.return_value.verdict = Verdict.NONE
+        lanes = BedLanes(Mock(), proxy, self.store)
+        with (
+            patch.object(lanes, "refresh_testing", side_effect=self_move.InvitationCopyUnavailable("No archive.")),
+            patch.object(lanes, "clean_up", side_effect=ContainerHostError("Testing host could not be read.")),
+            cast(TestCase, self).assertRaisesRegex(RefreshWaiting, "No archive.*Could not confirm retirement"),
+        ):
+            lanes.refresh(requests.as_request(row), 1)
 
     def test_a_post_switch_failure_keeps_its_original_error_and_serving_candidate(self) -> None:
         row = self._testing_request(BUILD, refresh=True)
