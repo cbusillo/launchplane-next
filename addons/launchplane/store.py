@@ -62,7 +62,7 @@ from launchplane.record import (
 from launchplane.secret_boundary import JsonValue
 from launchplane.sizing import SIZE_SETTING, Size
 from launchplane.steps import Command, Initialize, Outcome, PutBack, Sent, Stop
-from launchplane.telling import REFRESH_CHECK_FAILED, UPDATE_DATA_LINE, named
+from launchplane.telling import REFRESH_CHECK_FAILED, REFRESH_CHECK_PASSED, UPDATE_DATA_LINE, named
 from launchplane.updating import MODULE_UPDATE_SUFFIX, NOT_FINISHED
 from launchplane.worker import SECONDS_BEFORE_TAKING_UP_AGAIN
 from launchplane.workflow import Publisher
@@ -1282,36 +1282,31 @@ class RequestStore:
 
         return self.keep(asked, by, digest, build, source, verified_product_id, release_client=release_client, agent=agent)
 
-    def invitation_copy_failed(self, request: Request) -> bool:
+    def invitation_copy_failed(self, product: int | None, build: str | None) -> bool:
+        if not product or not build:
+            return False
         with self.transaction() as env:
-            moves = records(env, MoveRequest)
-            product = ("product_id", "=", request.product_id)
-            linked: list[int] = []
-            for intent in moves.search([product, ("build", "=", request.build), ("saved_release_changes", "!=", False)]):
-                answer: dict[str, JsonValue] = intent["saved_answer"] or {}
-                if isinstance(result := answer.get("release_review"), dict) and type(number := result.get("refresh")) is int:
-                    linked.append(number)
-            refusals = fields.Domain("saved_did", "=", REFRESH_CHECK_FAILED) | (
-                fields.Domain("saved_did", "=like", f"{UPDATE_DATA_LINE}%")
-                & fields.Domain("saved_error", "=like", f"{DATA_UPDATE_EXIT}%")
+            failure = REFRESH_CHECK_FAILED + build
+            result = (
+                records(env, EventRecord)
+                .sudo()
+                .search(
+                    [
+                        ("attempt_id.request_id.product_id", "=", product),
+                        ("attempt_id.request_id.work", "=", Work.REFRESH),
+                        "|",
+                        ("saved_did", "in", [failure, REFRESH_CHECK_PASSED + build]),
+                        "&",
+                        "&",
+                        ("attempt_id.request_id.build", "=", build),
+                        ("saved_did", "=like", f"{UPDATE_DATA_LINE}%"),
+                        ("saved_error", "=like", f"{DATA_UPDATE_EXIT}%"),
+                    ],
+                    order="id desc",
+                    limit=1,
+                )
             )
-            latest = moves.search(
-                [
-                    product,
-                    ("work", "=", Work.REFRESH),
-                    "|",
-                    ("build", "=", request.build),
-                    ("id", "in", linked),
-                    "|",
-                    "&",
-                    ("stands", "=", Stands.DONE),
-                    ("release_verdict", "=", Verdict.COMMITTED),
-                    ("attempt_ids", "any", [("event_ids", "any", refusals)]),
-                ],
-                order="id desc",
-                limit=1,
-            )
-            return bool(latest and (latest.stands, latest.release_verdict) != (Stands.DONE, Verdict.COMMITTED))
+            return bool(result.saved_error)
 
     def invitation_refresh(
         self, env: api.Environment, asked: Asked, registration: int, *, re_request_release: bool = False
@@ -1982,8 +1977,6 @@ class RequestStore:
                 },
                 at=now,
             )
-            if request.work == Work.REFRESH and request.build and stands == Stands.FAILED:
-                request.write({"wait_reason": self.gate.clean(error), "next_actor": "Testing operator"})
             if opening is not None:
                 if request.work == Work.MOVE:
                     stale = records(request.env, MoveRequest).search(

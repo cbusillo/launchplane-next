@@ -87,7 +87,7 @@ from launchplane.steps import (
     VerifyReleaseBackup,
 )
 from launchplane.steps import Event as HostEvent
-from launchplane.telling import NOBODY, REFRESH_CHECK_FAILED, TO_PUT_BACK, Witness
+from launchplane.telling import NOBODY, REFRESH_CHECK_FAILED, REFRESH_CHECK_PASSED, TO_PUT_BACK, Witness
 
 from .backup_work import ProductionStorage, clear_unpublished_copy, current_production
 from .backups import (
@@ -222,7 +222,7 @@ class BedLanes(Lanes):
         registration = self.store.product_registration(product)
         if testing is None:
             testing = self.testing_for_invitation(product, build)
-        proof, _ = self.tested_proof(testing, registration, build, at, production=production)
+        proof = self.tested_proof(testing, registration, build, at, production=production)
         if proof is not None:
             return proof
         asked = Asked(product=product, lane="testing", work=Work.REFRESH, build=build)
@@ -273,7 +273,7 @@ class BedLanes(Lanes):
 
     def tested_proof(
         self, testing: LaneReading, registration: int, build: str, at: datetime, *, production: RunningInstance | None = None
-    ) -> tuple[InvitationBackup | None, list[Snapshot]]:
+    ) -> InvitationBackup | None:
         product, data_set = testing.product, serving_data_set(testing)
         if not isinstance(data_set, str):
             raise Stopped("The testing data set could not be identified.")
@@ -283,8 +283,8 @@ class BedLanes(Lanes):
         replicas = [origin] if origin is not None and origin.is_from_production(production) else []
         verified = self.store.verified_replicas(registration, replicas)
         if (replica := tested_backup(verified, build, data_set, at)) and origin is not None and replica.matches(origin):
-            return InvitationBackup(registration, product, build, data_set, replica, at), replicas
-        return None, replicas
+            return InvitationBackup(registration, product, build, data_set, replica, at)
+        return None
 
     @contextmanager
     def production_pbs(self, product: str) -> Generator[GuestBackup]:
@@ -789,7 +789,7 @@ class BedLanes(Lanes):
             raise
         except Stopped as error:
             raise RefreshWaiting("Refresh testing to the earlier build on current production data.", "Testing operator") from error
-        tested, _ = self.tested_proof(testing, proof.registration, proof.build, datetime.now(UTC), production=serving)
+        tested = self.tested_proof(testing, proof.registration, proof.build, datetime.now(UTC), production=serving)
         if tested is None:
             raise RefreshWaiting("The refreshed testing copy needs a verified backup.", "Testing operator")
         proof = replace(tested, invited_at=proof.invited_at)
@@ -946,27 +946,31 @@ class BedLanes(Lanes):
 
     @override
     def refresh(self, request: Request, attempt: int, witness: Witness = NOBODY) -> MoveResult:
+        if request.lane != "testing" or is_control(request.product, request.lane):
+            raise Stopped("Only a product testing lane can refresh from a replica.")
         try:
             return self.refresh_testing(request, attempt, witness)
-        except InvitationCopyUnavailable as error:
-            self.retire_refresh_candidate(request, attempt, witness)
-            self.scratch.discard_restores(request.product, request.lane, request.generation)
-            if self.store.invitation_copy_failed(request):
-                raise Stopped(REFRESH_CHECK_FAILED) from error
+        except Stopped as error:
+            if not self.retire_refresh_candidate(request, attempt, witness):
+                raise
+            if not isinstance(error, InvitationCopyUnavailable):
+                raise
+            if self.store.invitation_copy_failed(request.product_id, request.build):
+                raise Stopped("The testing copy did not pass its update or check.") from error
             reading = self.read(Scope(lane=(request.product, request.lane), storage=False)).lane(request.product, request.lane)
             return unchanged_refresh(reading, witness, str(error))
 
-    def retire_refresh_candidate(self, request: Request, attempt: int, witness: Witness) -> None:
+    def retire_refresh_candidate(self, request: Request, attempt: int, witness: Witness) -> bool:
         lane = (request.product, request.lane, request.generation, attempt)
         if self.fence(*lane, witness).verdict is not Verdict.NONE:
-            raise RefreshWaiting("The testing switch must be reconciled before discarding its copy.", "Lane worker")
+            return False
         if left := self.clean_up(*lane, witness, logins=True):
             raise RefreshWaiting("; ".join(left), "Testing operator")
+        self.scratch.discard_restores(request.product, request.lane, request.generation)
+        return True
 
     def refresh_testing(self, request: Request, attempt: int, witness: Witness) -> MoveResult:
         product, lane, generation = request.product, request.lane, request.generation
-        if lane != "testing" or is_control(product, lane):
-            raise Stopped("Only a product testing lane can refresh from a replica.")
         description = self.operation_product(product, generation)
         verdict = self.gate(witness).verdict(web_address_of(product, lane), generation).verdict
         reading = self.read(Scope(lane=(product, lane), storage=False)).lane(product, lane)
@@ -997,14 +1001,10 @@ class BedLanes(Lanes):
         generation = request.generation
         cancelled = None
         try:
-            take = partial(self.take_refresh, request, replica, description.lane_settings())
+            take = partial(self.take_refresh, request, replica, description.lane_settings(), tested_build=target.build)
             result = self.restore_copy(target, description, generation, attempt, witness, replica, take)
         except Cancelled as error:
             cancelled = error
-            raise
-        except Stopped as error:
-            if request.build and not isinstance(error, InvitationCopyUnavailable):
-                self.retire_refresh_candidate(request, attempt, witness)
             raise
         finally:
             if self.gate(witness).verdict(web_address_of(target.product, target.lane), generation).verdict is not Verdict.COMMITTED:
@@ -1105,6 +1105,7 @@ class BedLanes(Lanes):
             raise Stopped("The replica that supplied the testing copy no longer has a verified receipt.")
         self.finish_displaced(request, result, witness)
         self.store.checked_replica(request.product_id, replica, build=result.build, data_set=result.data_set)
+        witness.tell(REFRESH_CHECK_PASSED + result.build, None)
 
     def backup_for_refresh(self, request: Request, witness: Witness) -> Snapshot:
         registration = request.product_id
@@ -1131,8 +1132,6 @@ class BedLanes(Lanes):
                 return recheck
             if any(copy.facts.generation == request.generation for copy in copies):
                 raise Stopped("This refresh's PBS archive failed its restore. Request a new testing refresh.")
-            if request.build and any(self.store.restore_failed(registration, copy) for copy in found):
-                raise Stopped("The restored database and files did not pass their check.")
             self.request_refresh_archive(request, production, guest, witness)
         raise RefreshWaiting("Waiting for a fresh checked PBS archive. Testing still serves its previous data.", "Storage operator")
 
@@ -1183,6 +1182,8 @@ class BedLanes(Lanes):
         settings: dict[str, object],
         action: Action,
         witness: Witness,
+        *,
+        tested_build: str,
     ) -> HostEvent:
         if isinstance(action, SavePreviewSource):
             self.scratch.require_idle_storage(action.facts.data_set, action.volumes)
@@ -1194,7 +1195,7 @@ class BedLanes(Lanes):
             return self.switch_refresh(request, replica, settings, action, witness)
         event = self.take(action, witness)
         if isinstance(event, UpdateRefused | CheckRefused | StartRefused):
-            witness.tell(REFRESH_CHECK_FAILED, event.report)
+            witness.tell(REFRESH_CHECK_FAILED + tested_build, event.report)
         if isinstance(action, Update) and isinstance(event, UpdateRefused):
             self.refused_restore_check(request, action, replica, witness)
         return event

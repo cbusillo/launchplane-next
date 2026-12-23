@@ -206,7 +206,7 @@ def invitation_evidence(
         return InvitationBackup(registration, production.product, build, data_set, None, at)
     if inviting:
         return lanes.invitation_backup(production.product, build, at, defer=True, testing=testing, production=production)
-    proof, _ = lanes.tested_proof(testing, registration, build, at, production=production)
+    proof = lanes.tested_proof(testing, registration, build, at, production=production)
     if proof is None:
         raise ReviewNotReady("Refresh testing from a fresh, verified backup of the data serving production.", "Testing operator")
     return proof
@@ -284,6 +284,8 @@ def publish_review(
     testing = completed(model, product, "testing", reading.testing)
     baseline = review_baseline(env, product, reading, hotfix_actor is not None)
     description = reading.store.description(product)
+    if hotfix_actor is None:
+        require_no_failed_copy(reading.store, proof)
     values = reading.store.accepted_values(env, proof, description)
     reading.store.gate.refuse(changes)
     opener = intent["asked_by_id"] if intent is not None else env.user
@@ -983,7 +985,17 @@ def match_review(review: ReleaseReview, reading: ReleaseReading) -> ReleaseInvit
         raise ReviewNotReady("Testing no longer has the data set in the review. Request a new release review.", "Testing operator")
     elif not same_testing:
         raise ReviewNotReady("The build serving testing changed. Request a new release review.", "Testing operator")
+    require_no_failed_copy(reading.store, proof)
     return replace(proof, invited_at=invited)
+
+
+def require_no_failed_copy(store: RequestStore, proof: ReleaseInvitation) -> None:
+    if (
+        isinstance(proof, InvitationBackup)
+        and proof.snapshot is None
+        and store.invitation_copy_failed(proof.registration, proof.build)
+    ):
+        raise ReviewNotReady("The testing copy failed its update or check. Request the release again.", "Testing operator")
 
 
 def invitation_time(review: ReleaseReview) -> datetime:
