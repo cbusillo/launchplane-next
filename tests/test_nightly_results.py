@@ -176,29 +176,7 @@ def test_nightly_refuses_xfail_even_if_pytest_returns_success(tmp_path: Path) ->
         shard_results(shard)
 
 
-@pytest.mark.parametrize(
-    "failure",
-    [
-        "collection",
-        "github",
-        "unit",
-        "bed",
-        "busy",
-        "inspection",
-        "slow-inspection",
-        "watch",
-        "outside-main",
-        "unpublished",
-        "resume",
-        "down",
-        "lost",
-        "legacy",
-        "missing-sha",
-        "wrong-door",
-        "ahead",
-    ],
-)
-def test_launcher_publishes_only_passed_main_commits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
+def launcher_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str) -> tuple[list[str], str]:
     zsh = shutil.which("zsh")
     if zsh is None:
         pytest.skip("the Studio launcher runs in zsh")
@@ -209,6 +187,7 @@ def test_launcher_publishes_only_passed_main_commits(tmp_path: Path, monkeypatch
         """#!/bin/sh
 set -eu
 shift 3
+if [ "$FAILURE" = contended ]; then exit 75; fi
 mkdir "$ZDOTDIR/locked"
 trap 'rmdir "$ZDOTDIR/locked"' EXIT
 "$@"
@@ -220,12 +199,20 @@ trap 'rmdir "$ZDOTDIR/locked"' EXIT
     (tmp_path / "scripts" / launcher.name).symlink_to(script)
     (tmp_path / ".zshenv").write_text(
         """
-cd() { builtin cd "$ZDOTDIR"; }
+cd() {
+    if [[ $1 == "$ZDOTDIR/inspection" && "$FAILURE" == slow-inspection ]]; then
+        builtin cd "$1"
+    else
+        builtin cd "$ZDOTDIR"
+    fi
+}
 zmodload zsh/zselect
 git() {
     case "$1" in
-        fetch|checkout|status|clone|-C) return 0 ;;
-        ls-remote) if [[ "$FAILURE" == resume ]]; then print existing-pass; fi ;;
+        fetch|checkout|status) return 0 ;;
+        clone|-C)
+            if [[ "$FAILURE" == slow-inspection ]]; then command git "$@"; fi ;;
+        ls-remote) if [[ "$FAILURE" == resume || "$FAILURE" == older ]]; then print existing-pass; fi ;;
         merge-base) [[ "$3" != "$DIVERGED" && ( "$FAILURE" != outside-main || "${@: -1}" != origin/main ) ]] ;;
         rev-parse)
             if [[ "$2" == HEAD || "${@: -1}" == "$CANDIDATE^{commit}" ]]; then print "$CANDIDATE"; else print "$SERVING"; fi ;;
@@ -248,7 +235,7 @@ curl() {
             *) print "$CANDIDATE" ;;
         esac
     elif [[ -e "$ZDOTDIR/published" ]]; then
-        print "$CANDIDATE"
+        if [[ "$FAILURE" == superseded ]]; then print "$NEWER"; else print "$CANDIDATE"; fi
     elif [[ "$FAILURE" == legacy || "$FAILURE" == missing-sha ]]; then
         print 'No release needs attention.'
     elif [[ "$FAILURE" == wrong-door ]]; then
@@ -261,17 +248,19 @@ curl() {
         print "$SERVING"
     fi
 }
-function deploy/odoo/production/release { print "$CANDIDATE"; }
+function deploy/odoo/production/release {
+    if [[ "$FAILURE" == older ]]; then print "$NEWER"; else print "$CANDIDATE"; fi
+}
 function "$HOME/Developer/codex-skills/skills/github/scripts/git-push-as-bot" {
     [[ -d "$ZDOTDIR/locked" ]] || return 1
     print "${@: -1}" > "$ZDOTDIR/published"
 }
 mktemp() { print "$ZDOTDIR"; }
-sleep() { :; }
+sleep() { if [[ "$FAILURE" == superseded ]]; then (( SECONDS += 900 )); fi; }
 lockf() {
     print started >> "$ZDOTDIR/local-checks"
     if [[ "$FAILURE" == slow-inspection && "$*" == *.inspect.lock* ]]; then
-        touch "$ZDOTDIR/inspecting"
+        command git rev-parse HEAD > "$ZDOTDIR/inspecting"
         for _ in {1..100}; do
             [[ ! -f "$ZDOTDIR/published" ]] || return 0
             zselect -t 2 || true
@@ -325,6 +314,12 @@ uv() {
 """
     )
     serving, candidate = "1" * 40, "2" * 40
+    if failure == "slow-inspection":
+        from tests.test_production_release_branch import commit, git
+
+        git(tmp_path, "init", "-b", "main")
+        candidate = commit(tmp_path, "Requested build")
+        commit(tmp_path, "Another build in the shared checkout")
     monkeypatch.setenv("ZDOTDIR", str(tmp_path))
     monkeypatch.delenv("NIGHTLY_LOCKED", raising=False)
     monkeypatch.setenv("FAILURE", failure)
@@ -332,14 +327,46 @@ uv() {
     monkeypatch.setenv("SERVING", serving)
     monkeypatch.setenv("CANDIDATE", candidate)
     monkeypatch.setenv("DIVERGED", "3" * 40)
+    monkeypatch.setenv("NEWER", "4" * 40)
 
     command = [zsh, str(script), candidate, "https://control.example"]
     command.extend([serving] if failure in {"legacy", "down"} else [])
+    return command, candidate
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "collection",
+        "github",
+        "unit",
+        "bed",
+        "busy",
+        "inspection",
+        "slow-inspection",
+        "superseded",
+        "older",
+        "contended",
+        "outside-main",
+        "unpublished",
+        "resume",
+        "down",
+        "lost",
+        "legacy",
+        "missing-sha",
+        "wrong-door",
+        "ahead",
+    ],
+)
+def test_launcher_publishes_only_passed_main_commits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
+    command, candidate = launcher_command(tmp_path, monkeypatch, failure)
     result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=15)  # noqa: S603
     published = tmp_path / "published"
     assert not (tmp_path / "inspection-first").exists()
+    if failure == "slow-inspection":
+        assert (tmp_path / "inspecting").read_text().strip() == candidate
     assert not (tmp_path / "watched-locked").exists()
-    if failure in {"down", "lost", "legacy", "slow-inspection", "watch"}:
+    if failure in {"down", "lost", "legacy", "slow-inspection", "superseded"}:
         assert (tmp_path / "tested").read_text().strip() == candidate
         assert published.exists() and result.returncode == 0, result.stdout
         return
@@ -354,7 +381,7 @@ uv() {
         assert not (tmp_path / "local-checks").exists()
         assert "no completed bed reports" in result.stdout
         return
-    if failure in {"outside-main", "unpublished", "missing-sha", "wrong-door", "ahead"}:
+    if failure in {"outside-main", "unpublished", "missing-sha", "wrong-door", "ahead", "older", "contended"}:
         assert result.returncode != 0
         assert not (tmp_path / "tested").exists()
     else:

@@ -11,6 +11,7 @@ if (( $# < 2 || $# > 3 )) || [[ $2 != https://* ]]; then
 fi
 umask 077
 release_page="${2%/}/launchplane/release-status"
+revision_pattern='^[0-9a-f]{40}$'
 read_serving() {
     curl -fsS --max-time 15 "$release_page?revision=1"
 }
@@ -19,12 +20,16 @@ follow_release() {
     local serving_now seen='' deadline=$(( SECONDS + 2700 ))
     echo "Waiting for $sha to answer at $release_page."
     while (( SECONDS < deadline )); do
-        if serving_now=$(read_serving) && [[ $serving_now == "$sha" ]]; then
-            if [[ $seen == "$sha" ]]; then
-                echo "Production is answering on $sha."
+        if serving_now=$(read_serving) && [[ $serving_now =~ $revision_pattern ]]; then
+            if [[ $seen == "$serving_now" && $serving_now == "$sha" ]]; then
+                echo "Production is answering on $serving_now."
                 return 0
             fi
-            seen=$sha
+            if [[ $seen == "$serving_now" ]] && git -C "$checkout" merge-base --is-ancestor "$sha" "$serving_now" 2>/dev/null; then
+                echo "Production is answering on $serving_now, a newer commit that includes $sha."
+                return 0
+            fi
+            seen=$serving_now
         else
             seen=
         fi
@@ -71,12 +76,15 @@ previous=$(git ls-remote --refs origin "$ref" | cut -f1)
 if [[ -n $previous ]]; then
     git fetch -q --no-tags origin "$previous"
 fi
-if [[ -n $previous ]] && qualified=$(deploy/odoo/production/release --bed-pass-revision . "$previous") && [[ $qualified == "$sha" ]]; then
-    exit 0
+if [[ -n $previous ]] && qualified=$(deploy/odoo/production/release --bed-pass-revision . "$previous"); then
+    if [[ $qualified == "$sha" ]]; then exit 0; fi
+    if git merge-base --is-ancestor "$sha" "$qualified" && git merge-base --is-ancestor "$qualified" origin/main; then
+        echo "A newer commit on main already passed qualification: $qualified."
+        exit 1
+    fi
 fi
 
 if serving=$(read_serving); then
-    revision_pattern='^[0-9a-f]{40}$'
     if [[ $serving == 'No release needs attention.' ]]; then
         serving=${3:-}
     fi
@@ -129,7 +137,10 @@ uv run python -m tests.release_evidence "$run/collection.json" "$sha" "$github/g
         uv run pytest -p no:cacheprovider --ignore=tests/test_bed_dns.py -q > "$run/unit-full.txt" 2>&1
 ) &
 unit_pid=$!
+echo "Independent inspection: $run/inspect.txt"
 (
+    mkdir "$run/inspection"
+    trap 'result=$?; rm -r -- "$run/inspection"; echo "Inspection exit: $result"' EXIT
     git clone -q --shared --no-checkout . "$run/inspection"
     git -C "$run/inspection" checkout -q --detach "$sha"
     cd "$run/inspection"
