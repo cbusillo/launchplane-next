@@ -6,7 +6,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path, PurePosixPath
 from stat import S_ISDIR
 from typing import Final
-from uuid import NAMESPACE_URL, uuid5
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from launchplane.act import NeedsOperator, OutsideWriterWaiting, RefreshWaiting, Stopped
 from launchplane.backup import BackupFacts, Snapshot
@@ -126,10 +126,12 @@ def back_up_moved_state(host: ContainerHost, facts: BackupFacts | None, result: 
 def moved_backup(guest: GuestBackup, facts: BackupFacts, by: Witness) -> Snapshot | None:
     unproven = None
     if by.moved_backup_task:
+        task, _, capture = by.moved_backup_task.partition(" capture ")
+        expected = facts.model_copy(update={"capture": capture}) if capture else facts
         try:
-            return guest.check_backup(by.moved_backup_task, facts)
+            return guest.check_backup(task, expected)
         except GuestBackupTaskFailed:
-            unproven = by.moved_backup_task
+            unproven = task
     if failed := guest.failed_backups(FAILED_BACKUP_PAUSE, unproven=unproven):
         why = failed[0].status if failed[0].status != "OK" else "it ended with no checked archive"
         raise RefreshWaiting(
@@ -137,14 +139,9 @@ def moved_backup(guest: GuestBackup, facts: BackupFacts, by: Witness) -> Snapsho
             f"starts the next one {FAILED_BACKUP_PAUSE // 60} minutes after the last failure.",
             "Storage operator",
         )
-    if guest.release_archive(facts) is not None:
-        raise RefreshWaiting(
-            "The bot serves its moved state. PBS holds an archive of it from no successful PBS task of this request. "
-            "Check the guest's backup tasks in Proxmox, then remove that archive so Launchplane takes a new one.",
-            "Storage operator",
-        )
-    if isinstance(task := guest.start_backup(facts), str):
-        by.tell(f"{MOVED_BACKUP}{task}", None)
+    capture = str(uuid4())
+    if isinstance(task := guest.start_backup(facts.model_copy(update={"capture": capture})), str):
+        by.tell(f"{MOVED_BACKUP}{task} capture {capture}", None)
     return None
 
 
