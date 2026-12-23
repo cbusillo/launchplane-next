@@ -95,6 +95,7 @@ from launchplane.steps import (
     Switched,
 )
 from launchplane.telling import NOBODY, Witness
+from launchplane.updating import FAILED_TO_REOPEN
 from launchplane.worker import Worker, of_every_attempt
 
 from .. import event_intake, hotfix, moves, preview_idle, release_reviews, requests, rollback, self_move, snapshot_retention
@@ -4909,6 +4910,83 @@ class TestReleaseReviews(HttpCase):
         )
         return source, reading
 
+    def test_a_second_hotfix_takes_the_failed_turn_only_after_the_writers_are_stopped(self) -> None:
+        original, reading = self._tested_hotfix(records(self.env, ReleaseReview).browse(self.number))
+        actor = self.env(user=self._director().ids[0], su=False)
+        values: dict[str, JsonValue] = {
+            "product": str(self.product.name),
+            "build": BASELINE,
+            "reason": "Fix the checkout.",
+            "key": "first-hotfix",
+        }
+        with patch.object(hotfix, "observe", return_value=reading):
+            first = hotfix.hotfix_from_session(actor, values)
+        self.assertEqual(first.status, 202, first.body)
+        pending = records(self.env, MoveRequest).browse(cast(int, cast(dict[str, JsonValue], first.body)["request"]))
+        taken = self.store.take_up(pending.ids[0])
+        if taken is None:
+            raise AssertionError("The first hotfix did not start.")
+        self.store.release_recovery(str(pending.generation), original.container)
+        pending.write({"release_switch_sent": True, "release_rollback_verified": True})
+        self.store.leave_open(taken.attempt, FAILED_TO_REOPEN, needs_operator=True)
+
+        fix = f"fixture@sha256:{'c' * 64}"
+        testing = self._testing_request(fix, requested=False)
+        testing.stands = Stands.DONE
+        proof = InvitationBackup(self.product.ids[0], original.product, fix, "tested-fix", None, reading.proof.invited_at)
+        observed = replace(reading, proof=proof, testing=str(testing.generation), closed_generation=str(pending.generation))
+        data = DataSet(
+            product=original.product,
+            lane="production",
+            data_set=str(original.data_set),
+            networks=(instance.HostNetwork(name="production", is_quiet=False),),
+            volumes=("production",),
+            databases=(instance.DataSetDatabase(container="postgres", state=InstanceState.STOPPED, networks=("production",)),),
+            storage_ready=True,
+        )
+        route = LaneRoute(
+            LoadedRoute(instance.BACK_SOON, RouteStatus.ENABLED),
+            WrittenRoute(instance.BACK_SOON, datetime.now(UTC), by=f"{pending.generation} {taken.attempt}"),
+        )
+        stopped = original.model_copy(update={"state": InstanceState.STOPPED})
+        lane = LaneReading(original.product, "production", route, instances=(stopped,), data_sets=(data,))
+        storage = Mock()
+        values |= {"build": fix, "reason": "Try the tested checkout fix.", "key": "second-hotfix"}
+        with (
+            patch.object(hotfix, "observe", return_value=observed),
+            patch.object(ProductionStorage, "for_registration", return_value=storage),
+            patch.object(hotfix, "Lanes") as lanes,
+        ):
+            production = lanes.return_value
+            production.read.return_value.lane.return_value = lane
+            production.fence.return_value.verdict = Verdict.COMMITTED
+            blocked = hotfix.hotfix_from_session(actor, values)
+            self.assertEqual(blocked.status, 409)
+            self.assertIn("production writers stopped", str(blocked.body))
+            self.assertEqual(pending.stands, Stands.WORKING)
+            production.fence.assert_not_called()
+
+            quiet = data.model_copy(update={"networks": (instance.HostNetwork(name="production", is_quiet=True),)})
+            lane = replace(lane, data_sets=(quiet,))
+            production.read.return_value.lane.return_value = lane
+            opened = hotfix.hotfix_from_session(actor, values)
+            self.assertEqual(opened.status, 202, opened.body)
+            production.fence.assert_called_once_with(original.product, "production", pending.generation, taken.attempt)
+
+        retry = records(self.env, MoveRequest).browse(cast(int, cast(dict[str, JsonValue], opened.body)["request"]))
+        self.assertEqual(pending.stands, Stands.FAILED)
+        self.assertEqual(retry["release_review_id"]["testing_id"], testing)
+        self.assertEqual(retry.build, fix)
+        accepted = self.store.accepted_release(str(retry.generation))
+        if accepted is None:
+            raise AssertionError("The second hotfix is missing its tested build.")
+        worker = object.__new__(BedLanes)
+        worker.store = self.store
+        source, _, previous = worker.release_source(
+            accepted, lane, Verdict.NONE, Witness(generation=str(retry.generation), attempt=2)
+        )
+        self.assertEqual((source, previous), (stopped, pending.generation))
+
     def test_a_queued_testing_move_does_not_displace_or_block_the_tested_hotfix(self) -> None:
         _, reading = self._tested_hotfix(records(self.env, ReleaseReview).browse(self.number))
         actor = self.env(user=self._director().ids[0], su=False)
@@ -4918,7 +4996,7 @@ class TestReleaseReviews(HttpCase):
             reply = hotfix.hotfix_from_session(
                 actor, {"product": str(self.product.name), "build": BASELINE, "reason": "Checkout unavailable", "key": "repair"}
             )
-        observed.assert_called_once_with(ANY, self.product, BASELINE, without_backup=True)
+        observed.assert_called_once_with(ANY, self.product, BASELINE, without_backup=True, hotfix=True)
         self.assertEqual(reply.status, 202, reply.body)
         if not isinstance(reply.body, dict):
             raise AssertionError("No hotfix receipt.")

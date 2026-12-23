@@ -107,6 +107,8 @@ def closed_release(product: Product, lane: LaneReading) -> tuple[MoveRequest, Ru
     original = stopped_release_source(lane, row.release_original)
     if isinstance(original, Stop):
         raise NeedsOperator(original.reason)
+    if any(not data.overlay_offline for data in lane.data_sets):
+        raise NeedsOperator("Production storage has an unfinished copy. Open the failed release request.")
     baseline = records(product.env, MoveRequest).search(
         [("product_id", "=", product.id), ("lane", "=", "production"), ("generation", "=", original.generation)],
         limit=1,

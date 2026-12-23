@@ -155,12 +155,7 @@ def observe(
             check_prelaunch_testing(lanes, description.odoo, serving)
             proof = FirstProductionInvitation(registration, name, build, datetime.now(UTC))
             return ReleaseReading(store, proof, str(active.generation), "", "", hosts)
-        closed_generation = ""
-        if hotfix and lane.route.in_maintenance:
-            failed, original = closed_release(product, lane)
-            closed_generation = str(failed.generation)
-        else:
-            original = current_production(lane)
+        original, closed_generation = release_origin(product, lane, build, hotfix=hotfix)
         if not original.settings_revision:
             raise ReviewNotReady("Confirm the settings serving production before release.", "Production operator")
         original_build = str(original.build)
@@ -180,6 +175,15 @@ def observe(
         return ReleaseReading(
             store, proof, str(active.generation), original_build, str(original.generation), hosts, observed_after, closed_generation
         )
+
+
+def release_origin(product: Product, lane: LaneReading, build: str, *, hotfix: bool) -> tuple[RunningInstance, str]:
+    if not hotfix or not lane.route.in_maintenance:
+        return current_production(lane), ""
+    failed, original = closed_release(product, lane)
+    if failed.build == build:
+        raise ReviewNotReady("Put a different fix on Testing and let it pass its checks.", "Testing operator")
+    return original, str(failed.generation)
 
 
 def check_prelaunch_testing(lanes: BedLanes, odoo: Odoo | None, testing: LaneReading) -> None:

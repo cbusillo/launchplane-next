@@ -86,11 +86,18 @@ function recoveryAction(env, { params }) {
 
     if (params.decision === "hotfix") {
         const held = Boolean(params.hold_revision);
+        const propose = _t("Put %s on production before the Client decides.", params.target);
+        let body = `${live} ${propose}\n\n${data}`;
+        if (params.back_soon) {
+            const closed = _t("Visitors are seeing the back soon page.");
+            const check = _t("Launchplane checks this version on a copy of today’s data before opening the site.");
+            body = `${closed}\n${propose}\n\n${check}`;
+        } else if (held && params.live) {
+            body = `${_t("Put %s in place of %s before the Client decides.", params.target, params.live)} ${data}`;
+        }
         dialogs.add(HotfixDialog, {
             title: held ? _t("Start hotfix") : _t("Start temporary hotfix?"),
-            body: held && params.live
-                ? `${_t("Put %s in place of %s before the Client decides.", params.target, params.live)} ${data}`
-                : `${live} ${_t("Put %s on production before the Client decides.", params.target)}\n\n${data}`,
+            body,
             held,
             submit,
         });

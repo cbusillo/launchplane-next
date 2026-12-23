@@ -301,7 +301,9 @@ class LaneRecovery(models.Model):
                     recovery_can_rollback=bool(reading.rollback),
                     recovery_can_hotfix=bool(reading.hotfix),
                     recovery_can_stop=reading.can_stop,
-                    recovery_refresh=bool(reading.pending or (reading.recently_finished and not confirmed)),
+                    recovery_refresh=bool(
+                        reading.pending or reading.needs_tested_hotfix or (reading.recently_finished and not confirmed)
+                    ),
                     recovery_open_testing=reading.needs_tested_hotfix
                     or bool(check_failed(latest) and not latest["rollback_to_id"] and not reading.maintenance),
                     recovery_held=lane["product_id"].releases_held,
@@ -354,6 +356,7 @@ class LaneRecovery(models.Model):
                 url=f"/lanes/{name}/production/hotfix",
                 build=target.build,
                 target=target.title,
+                back_soon=reading.maintenance,
                 hold_revision=release_hold_revision(self["product_id"]),
             )
         elif action == "stop" and reading.can_stop:
