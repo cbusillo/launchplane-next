@@ -43,7 +43,8 @@ function recoveryAction(env, { params }) {
     function showError(message, code) {
         const title = code === "cancel_too_late"
             ? _t("Too late to cancel")
-            : params.decision === "stop" ? _t("Could not cancel rollback") : _t("Could not start production request");
+            : params.decision === "stop" ? _t("Could not cancel rollback")
+                : params.decision === "retry" ? _t("Could not start retry") : _t("Could not start production request");
         dialogs.add(AlertDialog, {
             title,
             body: message,
@@ -82,7 +83,18 @@ function recoveryAction(env, { params }) {
             );
             return result.code === "cancel_too_late";
         }
-        void actions.doAction("soft_reload");
+        const reload = () => { void actions.doAction("soft_reload"); };
+        if (params.decision === "retry") {
+            dialogs.add(AlertDialog, {
+                title: _t("Trying %s again", params.target),
+                body: result.message,
+                confirmLabel: _t("Close"),
+                confirm: reload,
+                dismiss: reload,
+            });
+        } else {
+            reload();
+        }
         return true;
     }
 
@@ -105,6 +117,15 @@ function recoveryAction(env, { params }) {
             body: `${live} ${check} ${visitors}`,
             confirm: submit,
             confirmLabel: _t("Roll back to %s", params.target),
+            cancel: () => {},
+            cancelLabel: cancel,
+        });
+    } else if (params.decision === "retry") {
+        dialogs.add(ConfirmationDialog, {
+            title: _t("Try %s again?", params.target),
+            body: _t("Launchplane will check %s and bring it back if it passes. Until then visitors see the maintenance page.", params.target),
+            confirm: submit,
+            confirmLabel: _t("Try %s again", params.target),
             cancel: () => {},
             cancelLabel: cancel,
         });

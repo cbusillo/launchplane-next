@@ -73,6 +73,7 @@ from launchplane.telling import (
     CAPACITY_CHECK,
     NOBODY,
     OF_A_PART,
+    PREVIOUS_RESTART_FAILED,
     TO_PUT_BACK,
     Said,
     Witness,
@@ -1156,7 +1157,7 @@ class Lanes:
     def require_restart(container: str, by: Witness, *, waiting: bool = False) -> None:
         if container in by.failed_bot_restarts:
             if waiting and not by.cancel_asked():
-                raise NeedsOperator("The previous version couldn't restart. Cancel rollback to try it once more.")
+                raise NeedsOperator(PREVIOUS_RESTART_FAILED)
             error = NeedsOperator if waiting else Stopped
             raise error(
                 f"{container} failed its heartbeat after an earlier restart by this request. Starting the bot again opens "

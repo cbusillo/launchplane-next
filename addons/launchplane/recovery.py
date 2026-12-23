@@ -8,13 +8,13 @@ from odoo.exceptions import AccessError, UserError
 from odoo.http import request
 
 from launchplane.down_alert import eastern_time
-from launchplane.instance import InstanceState
+from launchplane.instance import InstanceState, Verdict
 from launchplane.judge import Work
 from launchplane.record import RELEASE_HELD, Refused, Stands
 from launchplane.steps import Outcome
 
 from . import inventory
-from .backup_work import failed_to_reopen
+from .backup_work import failed_to_reopen, rollback_can_retry
 from .controllers import current
 from .description import product_description
 from .home import LaneCheck, address_down, fresh_observation, observe, release_title
@@ -128,6 +128,8 @@ def progress(row: MoveRequest, live: MoveRequest, confirmed_at: datetime | None,
     target = version(row)
     action = f"Rollback to {target}" if rollback else f'The hotfix "{target}"'
     ongoing = f"Rolling back to {target}" if rollback else f'Starting hotfix "{target}"'
+    if maintenance and rollback and row.stands == Stands.WORKING and row.cancel_asked_at and not rollback_can_retry(row):
+        return f"Trying {version(row['rollback_of_id'])} again."
     if maintenance and row.needs_operator and row.stands in (*ACTIVE, Stands.FAILED):
         if rollback:
             return f"Rollback to {target} failed."
@@ -157,10 +159,19 @@ class Recovery:
     down: bool
     maintenance: bool
     needs_tested_hotfix: bool
+    retry_label: str
 
     @property
     def can_stop(self) -> bool:
-        return bool(self.pending["rollback_to_id"] and (not self.pending.cancel_asked_at or self.pending.waiting_for == "Director"))
+        pending = self.pending
+        return bool(
+            pending["rollback_to_id"]
+            and pending.stands == Stands.WORKING
+            and not pending.needs_operator
+            and not pending.cancel_asked_at
+            and not pending.release_switch_sent
+            and pending.release_verdict in (False, Verdict.NONE)
+        )
 
     @property
     def recently_finished(self) -> bool:
@@ -179,6 +190,7 @@ class LaneRecovery(models.Model):
     recovery_can_rollback = fields.Boolean(compute="_compute_recovery")
     recovery_can_hotfix = fields.Boolean(compute="_compute_recovery")
     recovery_can_stop = fields.Boolean(compute="_compute_recovery")
+    recovery_retry_label = fields.Char(compute="_compute_recovery")
     recovery_live = fields.Char(compute="_compute_recovery")
     recovery_health = fields.Char(compute="_compute_recovery")
     recovery_health_good = fields.Boolean(compute="_compute_recovery")
@@ -229,6 +241,9 @@ class LaneRecovery(models.Model):
             hotfix = tested if tested and tested.build not in (closed.build, previous.build) else None
             if latest.stands == Stands.CANCELLED:
                 latest = closed
+        retry_label = (
+            version(pending["rollback_of_id"]) if closed and closed.ids == pending.ids and rollback_can_retry(pending) else ""
+        )
         return Recovery(
             live,
             rollback,
@@ -239,6 +254,7 @@ class LaneRecovery(models.Model):
             address_down(fresh),
             maintenance,
             bool(handover and hotfix is None),
+            retry_label,
         )
 
     def _compute_recovery(self) -> None:
@@ -254,6 +270,7 @@ class LaneRecovery(models.Model):
                     "recovery_can_rollback",
                     "recovery_can_hotfix",
                     "recovery_can_stop",
+                    "recovery_retry_label",
                     "recovery_refresh",
                     "recovery_open_testing",
                     "recovery_held",
@@ -286,6 +303,7 @@ class LaneRecovery(models.Model):
                     recovery_can_rollback=bool(reading.rollback),
                     recovery_can_hotfix=bool(reading.hotfix),
                     recovery_can_stop=reading.can_stop,
+                    recovery_retry_label=f"Try {reading.retry_label} again" if reading.retry_label else False,
                     recovery_refresh=bool(
                         reading.pending or reading.needs_tested_hotfix or (reading.recently_finished and not confirmed)
                     ),
@@ -335,7 +353,10 @@ class LaneRecovery(models.Model):
     def action_cancel_rollback(self) -> dict[str, Any]:
         return self._recovery_dialog("stop")
 
-    def _recovery_dialog(self, action: Literal["rollback", "hotfix", "stop"]) -> dict[str, Any]:
+    def action_retry_rollback(self) -> dict[str, Any]:
+        return self._recovery_dialog("retry")
+
+    def _recovery_dialog(self, action: Literal["rollback", "hotfix", "stop", "retry"]) -> dict[str, Any]:
         self._check_director_lane()
         reading = self._recovery()
         live, pending = reading.live, reading.pending
@@ -362,6 +383,8 @@ class LaneRecovery(models.Model):
             )
         elif action == "stop" and reading.can_stop:
             params.update(url=f"/requests/{pending.id}/rollback/cancel", target=version(pending))
+        elif action == "retry" and reading.retry_label:
+            params.update(url=f"/requests/{pending.id}/rollback/retry", target=reading.retry_label)
         else:
             raise UserError("This action is no longer available. Refresh the production lane.")
         return {"type": "ir.actions.client", "tag": "launchplane.recovery", "params": params}

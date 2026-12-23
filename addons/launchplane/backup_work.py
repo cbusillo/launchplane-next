@@ -16,6 +16,7 @@ from launchplane.judge import is_loaded_as_written
 from launchplane.proxy import TraefikProxy
 from launchplane.record import Stands
 from launchplane.steps import Stop
+from launchplane.telling import PREVIOUS_RESTART_FAILED
 from launchplane.updating import FAILED_TO_REOPEN
 
 from .description import product_description
@@ -91,6 +92,17 @@ def failed_to_reopen(row: MoveRequest, *, reason: str | None = None) -> bool:
             "The earlier build could not serve the current data. The Director decides how to recover.",
         )
         and product_description(row["accepted_description"]).database is not None
+    )
+
+
+def rollback_can_retry(row: MoveRequest) -> bool:
+    if not row["rollback_to_id"] or row.lane != "production" or row.stands != Stands.WORKING or not row.needs_operator:
+        return False
+    if failed_to_reopen(row):
+        return row.waiting_for == "Director" or bool(row.retry_at)
+    return not row.cancel_asked_at and row.error in (
+        PREVIOUS_RESTART_FAILED,
+        "The previous version couldn't restart. Cancel rollback to try it once more.",
     )
 
 

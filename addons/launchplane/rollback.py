@@ -19,7 +19,7 @@ from .backup_work import ProductionStorage, current_production, production_backu
 from .boundary import process_secrets
 from .controllers import current, has_browser_session, json_response
 from .description import product_description
-from .moves import SLUG, cancel_request, keep_held_releases, release_work
+from .moves import SLUG, cancel_request, keep_held_releases, release_work, retry_rollback
 from .operations import Reply, forward_operation
 from .people import is_director
 from .release_reviews import (
@@ -337,3 +337,7 @@ class Rollbacks(http.Controller):
         if not signed_in_director():
             return json_response({"error": "Only the signed-in Director can cancel a rollback."}, HTTPStatus.FORBIDDEN)
         return cancel_request(current.env, number, forward=True, director_session=True, rollback_only=True)
+
+    @http.route("/requests/<int:number>/rollback/retry", type="http", auth="user", methods=["POST"], csrf=True)
+    def retry(self, number: int) -> http.Response:
+        return retry_rollback(current.env, number, forward=True, director_session=signed_in_director())

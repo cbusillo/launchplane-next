@@ -10,14 +10,14 @@ from odoo import api, http
 from odoo.exceptions import AccessError
 from pydantic import BaseModel
 
-from launchplane.act import Cancelled, Lanes, Scope, Stopped
+from launchplane.act import ROUTES_ONLY, Cancelled, Lanes, Scope, Stopped
 from launchplane.container_host import ContainerHost
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.control_release import is_control
 from launchplane.docker_answers import ContainerHostError
 from launchplane.git_host import GitHostError, NotABuild
 from launchplane.instance import BACK_SOON, BOT_SETTINGS_NAME, Unread, Verdict, web_address_of
-from launchplane.judge import Shown, Work, judge
+from launchplane.judge import Shown, Work, is_loaded_as_written, judge
 from launchplane.legacy_import import DIGEST
 from launchplane.product import Product, ProductError
 from launchplane.proxy import ProxyError, TraefikProxy
@@ -38,7 +38,7 @@ from launchplane.sizing import SIZE_SETTING
 from launchplane.telling import Witness
 from launchplane.worker import carried_out, failed_bot_restarts
 
-from .backup_work import failed_to_reopen
+from .backup_work import failed_to_reopen, rollback_can_retry
 from .backups import ReleaseInvitation
 from .boundary import history_for_request, process_secrets, read_admission_gate
 from .controllers import bearer_get, bearer_post, current, has_browser_session, json_response
@@ -56,6 +56,7 @@ from .store import (
     RequestStore,
     lock_requests,
     set_testing_hold,
+    try_lane_turn,
     waits_for_release_window,
 )
 
@@ -378,6 +379,51 @@ def cancel_request(
     if forward:
         return forward_operation(env, "cancel", {"number": number})
     return cancel_on_host(env, visible)
+
+
+def retry_rollback(env: api.Environment, number: int, *, director_session: bool, forward: bool = False) -> http.Response:
+    from .recovery import version
+
+    if not director_session or not is_director(env):
+        return error_response("Only the signed-in Director can try the earlier version again.", HTTPStatus.FORBIDDEN)
+    visible = operator_request(env, number)
+    if not visible:
+        return error_response("Launchplane could not find the rollback.", HTTPStatus.NOT_FOUND)
+    if not rollback_can_retry(visible.sudo()):
+        return error_response("The rollback is no longer waiting for another try.", HTTPStatus.CONFLICT)
+    if forward:
+        return forward_operation(env, "cancel", {"number": number, "retry_rollback": True})
+    try:
+        with execution(env, request_host(visible)) as (host, store, lanes), store.transaction() as transaction:
+            row = records(transaction, MoveRequest).browse(number)
+            lock_requests(row)
+            if not rollback_can_retry(row) or not try_lane_turn(transaction, str(row.product), str(row.lane)):
+                return error_response("The rollback is no longer waiting for another try.", HTTPStatus.CONFLICT)
+            address = web_address_of(str(row.product), str(row.lane))
+            route = lanes.read(ROUTES_ONLY).proxy.route_of(address)
+            if (
+                not route.in_maintenance
+                or not route.back_soon_runs
+                or not is_loaded_as_written(route)
+                or route.installed_by.partition(" ")[0] != row.generation
+            ):
+                return error_response("Refresh the production lane before trying the earlier version.", HTTPStatus.CONFLICT)
+            label = version(row["rollback_of_id"])
+            host.read_secrets()
+            if (reason := lanes.abandon(str(row.product), str(row.lane), str(row.generation))) and not row.cancel_refused:
+                row.cancel_refused = store.gate.clean(reason)
+            store.cancel_locked(row, env.user["id"])
+    except ContainerHostError, DockerException, ProductError, ProxyError, RecordError, OSError:
+        return error_response(
+            "Launchplane couldn't queue the retry. Open View details to check the request.", HTTPStatus.SERVICE_UNAVAILABLE
+        )
+    return json_response(
+        {
+            "request": number,
+            "message": f"Launchplane will check {label} again and bring it back if it passes.",
+        },
+        HTTPStatus.ACCEPTED,
+    )
 
 
 def cancel_on_host(env: api.Environment, visible: MoveRequest) -> http.Response:

@@ -23,6 +23,7 @@
                     <field name="recovery_can_rollback" invisible="1"/>
                     <field name="recovery_can_hotfix" invisible="1"/>
                     <field name="recovery_can_stop" invisible="1"/>
+                    <field name="recovery_retry_label" invisible="1"/>
                     <field name="recovery_refresh" invisible="1"/>
                     <field name="recovery_open_testing" invisible="1"/>
                     <field name="recovery_held" invisible="1"/>
@@ -42,14 +43,18 @@
                         <strong><field name="recovery_live"/></strong>
                     </p>
                     <p role="status" class="mb-2" invisible="not recovery_progress"><field name="recovery_progress"/></p>
-                    <div class="o_statusbar_buttons d-flex align-items-center flex-wrap gap-2"
-                         invisible="not recovery_can_rollback and not recovery_can_hotfix and not recovery_can_stop">
+                    <div class="o_statusbar_buttons d-flex align-items-center flex-wrap gap-2 mb-2"
+                         invisible="not recovery_can_rollback and not recovery_can_hotfix and not recovery_can_stop and not recovery_retry_label">
                         <button name="action_rollback" type="object" string="Roll back" class="btn-primary"
                                 invisible="not recovery_can_rollback"/>
                         <button name="action_hotfix" type="object" string="Start hotfix" class="btn-primary"
                                 invisible="not recovery_can_hotfix"/>
                         <button name="action_cancel_rollback" type="object" string="Cancel rollback" class="btn-secondary"
                                 invisible="not recovery_can_stop"/>
+                        <button name="action_retry_rollback" type="object" class="btn-secondary"
+                                invisible="not recovery_retry_label">
+                            <field name="recovery_retry_label" nolabel="1"/>
+                        </button>
                     </div>
                     <div class="d-flex align-items-center gap-3" invisible="not recovery_request_id and not recovery_open_testing">
                         <field name="recovery_request_id" invisible="1"/>

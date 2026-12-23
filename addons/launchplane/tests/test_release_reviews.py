@@ -5243,7 +5243,7 @@ class TestReleaseReviews(HttpCase):
         self.assertIsNone(self.store.take_up(undo.ids[0]))
         self.assertEqual(undo.stands, Stands.WAITING)
 
-    def test_late_cancel_names_the_version_and_allows_another_checked_recovery(self) -> None:
+    def test_try_again_names_the_version_and_allows_another_checked_recovery(self) -> None:
         fixture = self._rollback_fixture()
         fixture.original["release_review_id"].changes = "Release 18"
         self._sign_in(self._director())
@@ -5267,17 +5267,34 @@ class TestReleaseReviews(HttpCase):
         lanes = Mock()
         lanes.abandon.return_value = "The switch already happened."
         lanes.gate.return_value.verdict.return_value.verdict = Verdict.COMMITTED
+        route = LaneRoute(
+            LoadedRoute(instance.BACK_SOON, RouteStatus.ENABLED),
+            WrittenRoute(instance.BACK_SOON, datetime.now(UTC), by=f"{row.generation} {taken.attempt}"),
+        )
+        proxy = lanes.read.return_value.proxy
+        proxy.route_of.return_value = LaneRoute(None, None)
         with (
             patch.object(moves, "forward_operation", side_effect=forward),
             patch.object(moves, "execution", return_value=nullcontext((Mock(), self.store, lanes))),
         ):
-            for _ in range(2):
+            rejected = self.url_open(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+                f"/requests/{number}/rollback/retry", data={"csrf_token": self.csrf_token()}
+            )
+            self.assertEqual(rejected.status_code, 409)
+            self.assertFalse(row.cancel_asked_at)
+            lanes.abandon.assert_not_called()
+            proxy.route_of.return_value = route
+            for action in ("retry", "retry", "cancel"):
                 response = self.url_open(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
-                    f"/requests/{number}/rollback/cancel", data={"csrf_token": self.csrf_token()}
+                    f"/requests/{number}/rollback/{action}", data={"csrf_token": self.csrf_token()}
                 )
-                self.assertEqual(response.status_code, 409, response.text)
-                self.assertEqual(response.json()["code"], "cancel_too_late")
-                self.assertIn("Release 18", response.json()["error"])
+                if action == "retry":
+                    self.assertEqual(response.status_code, 202, response.text)
+                    self.assertIn("Release 18", response.json()["message"])
+                else:
+                    self.assertEqual(response.status_code, 409, response.text)
+                    self.assertEqual(response.json()["code"], "cancel_too_late")
+                    self.assertIn("Release 18", response.json()["error"])
                 next_attempt = self.store.take_up(number)
                 if next_attempt is None:
                     raise AssertionError("The Director could not ask Launchplane to reopen the previous version.")
