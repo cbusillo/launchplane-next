@@ -27,7 +27,7 @@ SELECT format(
   'CREATE DATABASE app OWNER app TEMPLATE template0 ENCODING %L LC_COLLATE %L LC_CTYPE %L;',
   pg_encoding_to_char(encoding), datcollate, datctype
 )
-FROM pg_database WHERE datname=current_database() AND datlocprovider='c';
+FROM pg_database d WHERE datname=current_database() AND coalesce(to_jsonb(d)->>'datlocprovider', 'c')='c';
 """
 SET_UP_MATCHING_DATABASE: Final = set_up_app(r"\i /tmp/create-app.sql")
 DATABASE_SETTINGS: Final = """
@@ -193,6 +193,9 @@ def load_stopped_pair(host: ContainerHost, source: StoppedPair, image: str, work
         raise ContainerHostError("The private load folder is outside the backed-up production storage.")
     if any(work.is_relative_to(path) or path.is_relative_to(work) for path in (source.database_path, source.filestore_path)):
         raise ContainerHostRefused("The legacy source and managed destination must use separate storage.")
+    host.images.ensure(image)
+    host.images.ensure(OVERLAY_IMAGE)
+    fence_loader(host, work, image)
     database = work / "plain" / "database"
     work_mount = Mount("/work", str(work), type="bind")
     mounts = [work_mount, legacy_mount(source.database_path, "/old"), Mount(DATA_PATH, str(database), type="bind")]

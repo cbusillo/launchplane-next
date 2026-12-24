@@ -7,7 +7,7 @@ from docker.types import Mount
 from launchplane.container_host import ContainerHost
 from launchplane.data_set import DATA_PATH, PSQL
 from launchplane.instance import new_generation
-from launchplane.legacy_load import StoppedPair, load_stopped_pair
+from launchplane.legacy_load import LEGACY_LOAD, StoppedPair, fence_loader, load_stopped_pair
 from launchplane.storage import OVERLAY_IMAGE
 
 SEED = f"""
@@ -66,9 +66,19 @@ def exercise(host: ContainerHost, image: str) -> None:
         )
         storage.overlay("prepare", target, "database", owner)
         storage.overlay("prepare", target, "files", owner)
+        abandoned = f"{target}-abandoned"
+        host.client.containers.run(
+            OVERLAY_IMAGE,
+            ["sleep", "60"],
+            name=abandoned,
+            network_mode="none",
+            detach=True,
+            labels={LEGACY_LOAD: str(target_folder)},
+        )
         started = monotonic()
         source = StoppedPair(database / cluster.decode().strip().splitlines()[-1], filestore, "postgres", "legacy")
         load_stopped_pair(host, source, image, target_folder)
+        assert host.find_container(abandoned) is None
         observed = inside(
             host, image, ["bash", "-ec", CHECK], [Mount(DATA_PATH, str(target_folder / "plain" / "database"), type="bind")]
         )
@@ -82,6 +92,7 @@ def exercise(host: ContainerHost, image: str) -> None:
         assert saved == b"test"
         print(f"Stopped-source copy, load and readback took {monotonic() - started:.2f}s.")  # noqa: T201
     finally:
+        fence_loader(host, target_folder, image)
         for name in (target, legacy):
             storage.overlay("remove", name, "record", owner)
         for name in (target, legacy):
