@@ -26,7 +26,10 @@
             "launchplane/static/src/lane_placement/*",
             "launchplane/static/src/recovery/*",
         ],
-        "web.assets_frontend": ["launchplane/static/src/preview_entry.scss"],
+        "web.assets_frontend": [
+            "launchplane/static/src/preview_entry.scss",
+            "launchplane/static/src/production_secrets.js",
+        ],
         "web.assets_unit_tests": ["launchplane/static/tests/home.test.js"],
     },
     "post_load": "install",

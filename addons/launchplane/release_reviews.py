@@ -24,6 +24,7 @@ from launchplane.git_host import GitHostError, linked_change_body
 from launchplane.instance import LaneReading, RunningInstance, Verdict, WrittenRoute
 from launchplane.judge import Work, serving_data_set
 from launchplane.odoo import Odoo
+from launchplane.product import Product as ProductDescription
 from launchplane.product import ProductError
 from launchplane.proxy import ProxyError, TraefikProxy
 from launchplane.record import (
@@ -142,11 +143,7 @@ def observe(
     hosts = assignments(env, product)
     observed_after = last_switch(product)
     adoption_candidate = not hotfix and not observed_after and product["production_use"] == LIVE and description.odoo is not None
-    adopted_settings = (
-        description.with_lane_size(RequestStore.production_lane_settings(env, product.id)).settings_revision
-        if adoption_candidate
-        else ""
-    )
+    adopted_settings = adoption_settings(env, product, description).settings_revision if adoption_candidate else ""
     use = product["production_use"]
     first_production = inviting and use == PRELAUNCH
     registry, registration = env.registry, product.ids[0]
@@ -207,6 +204,11 @@ def observe(
             closed_generation,
             addresses,
         )
+
+
+def adoption_settings(env: api.Environment, product: Product, description: ProductDescription) -> ProductDescription:
+    settings = RequestStore.production_lane_settings(env, product.id)
+    return RequestStore.with_production_private_settings(description.with_lane_size(settings), settings)
 
 
 def observe_adoption(
@@ -348,7 +350,7 @@ def publish_review(
     description = reading.store.description(product)
     if hotfix_actor is None:
         require_no_failed_copy(reading.store, proof)
-    values = reading.store.accepted_values(env, proof, description)
+    values = reading.store.accepted_values(env, proof, description, serving=baseline)
     reading.store.gate.refuse(changes)
     opener = intent["asked_by_id"] if intent is not None else env.user
     asker = (intent["release_asked_by_id"] or opener) if intent is not None else opener
@@ -545,7 +547,10 @@ def rehearse_if_needed(env: api.Environment, product: Product, build: str) -> No
     if storage is None:
         return
     name = str(product.name)
-    settings = RequestStore.production_lane_settings(env, product.id)
+    description = adoption_settings(env, product, description)
+    image = description.database
+    if image is None:
+        return
     with closing(storage.attached.connect(process_secrets)) as host:
         lane = (
             Lanes(host, storage.proxy(host), lambda _product: description)
@@ -559,8 +564,8 @@ def rehearse_if_needed(env: api.Environment, product: Product, build: str) -> No
                 registration=product.id,
                 build=build,
                 address=str(product["public_address"]),
-                settings=description.with_lane_size(settings).settings_revision,
-                image=description.database.image,
+                settings=description.settings_revision,
+                image=image.image,
             )
 
 

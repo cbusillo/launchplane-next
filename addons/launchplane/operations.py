@@ -36,8 +36,10 @@ type Operation = Literal[
     "release_status",
     "hotfix",
     "rollback",
+    "store_odoo_secrets",
 ]
 SOCKET = Path("/run/launchplane-operations/reader.sock")
+PRIVATE_SETTINGS_SOCKET = SOCKET.with_name("private-settings.sock")
 DATABASE_ATTEMPTS = 3
 
 
@@ -54,7 +56,7 @@ class Call(BaseModel):
     operation: Operation
     user: int
     context: dict[str, JsonValue]
-    arguments: dict[str, JsonValue]
+    arguments: dict[str, JsonValue] = Field(repr=False)
     bearer: str = Field(default="", repr=False)
     session_id: str = Field(default="", repr=False)
 
@@ -66,15 +68,16 @@ class Reply(BaseModel):
 
 
 class SocketConnection(HTTPConnection):
-    def __init__(self, seconds: float) -> None:
+    def __init__(self, seconds: float, path: Path = SOCKET) -> None:
         super().__init__("localhost", timeout=seconds)
+        self.path = path
 
     @override
     def connect(self) -> None:
         stream = socket.socket(socket.AF_UNIX)
         try:
             stream.settimeout(self.timeout)
-            stream.connect(str(SOCKET))
+            stream.connect(str(self.path))
         except OSError:
             stream.close()
             raise
@@ -92,8 +95,11 @@ def call_operation(env: api.Environment, operation: Operation, arguments: dict[s
     if not (bearer or session_id):
         raise OperationsUnavailable("The operation needs the caller's Launchplane authentication.")
     call = Call(operation=operation, user=env.uid, context=context, arguments=arguments, bearer=bearer, session_id=session_id)
+    connection = (
+        SocketConnection(seconds, PRIVATE_SETTINGS_SOCKET) if operation == "store_odoo_secrets" else SocketConnection(seconds)
+    )
     try:
-        with closing(SocketConnection(seconds)) as connection:
+        with closing(connection):
             connection.request("POST", "/", call.model_dump_json(), {"Content-Type": "application/json"})
             with connection.getresponse() as answer:
                 if answer.status != HTTPStatus.OK:
@@ -154,6 +160,10 @@ def authenticated(env: api.Environment, call: Call) -> bool:
 def director_operation(env: api.Environment, call: Call) -> Reply:
     if call.bearer or not call.session_id:
         return Reply(status=403, body={"error": "A signed-in Director session is required."})
+    if call.operation == "store_odoo_secrets":
+        from .production_secrets import save_from_session
+
+        return save_from_session(env, call.arguments)
     if call.operation == "hotfix":
         from .hotfix import hotfix_from_session
 
@@ -172,7 +182,7 @@ def gate_operation(env: api.Environment, call: Call) -> Reply:
         if call.bearer:
             return Reply(status=403, body={"error": "A signed-in Client session is required."})
         return decide_from_session(env, call.arguments)
-    if call.operation in ("hotfix", "rollback"):
+    if call.operation in ("hotfix", "rollback", "store_odoo_secrets"):
         return director_operation(env, call)
     number = call.arguments["number"]
     if type(number) is not int:
@@ -225,7 +235,7 @@ def connect_database(registry: Registry, call: Call) -> tuple[ExitStack, api.Env
         try:
             with ExitStack() as connection:
                 cursor = connection.enter_context(registry.cursor())
-                if call.operation == "placement":
+                if call.operation in ("placement", "store_odoo_secrets"):
                     cursor.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")  # pyright: ignore[reportUnknownMemberType]
                 env = api.Environment(cursor, call.user, call.context)
                 return connection.pop_all(), env
@@ -266,21 +276,27 @@ def perform_for_actor(env: api.Environment, call: Call) -> Reply:
     return gate_operation(env, call)
 
 
-def serve_operations(registry: Registry) -> None:
+def operation_app(registry: Registry, *, private_settings: bool = False) -> web.Application:
     async def handle(incoming: web.Request) -> web.Response:
         try:
             call = Call.model_validate_json(await incoming.read())
         except ValidationError:
             return web.Response(status=400)
+        if private_settings != (call.operation == "store_odoo_secrets"):
+            return web.Response(status=403)
         answer = await asyncio.to_thread(perform, registry, call)
         return web.Response(body=answer.model_dump_json(), content_type="application/json")
 
     async def health(_incoming: web.Request) -> web.Response:
         return web.Response(text="ready")
 
-    os.umask(0o077)
-    SOCKET.unlink(missing_ok=True)
     application = web.Application()
     application.router.add_post("/", handle)
     application.router.add_get("/health", health)
-    web.run_app(application, path=str(SOCKET), access_log=None, print=None)
+    return application
+
+
+def serve_operations(registry: Registry) -> None:
+    os.umask(0o077)
+    SOCKET.unlink(missing_ok=True)
+    web.run_app(operation_app(registry), path=str(SOCKET), access_log=None, print=None)

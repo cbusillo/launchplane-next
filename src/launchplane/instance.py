@@ -26,6 +26,7 @@ def events_port_for(http_port: int) -> int:
 
 
 BOT_STATE: Final = "/var/lib/discord-blue"
+ODOO_PRIVATE_FILES: Final = "/run/launchplane-secrets"
 BOT_SETTINGS_NAME: Final = r"[a-z0-9][a-z0-9-]{0,30}"
 INITIAL_BOT_SETTINGS: Final = "initial"
 
@@ -48,6 +49,11 @@ class InstanceState(StrEnum):
 class Mount(BaseModel, frozen=True):
     source: str
     path: str
+    read_only: bool = Field(default=False, exclude_if=lambda read_only: not read_only)
+
+
+def odoo_private_mount(container: str) -> Mount:
+    return Mount(source=f"{container}-private", path=ODOO_PRIVATE_FILES, read_only=True)
 
 
 # No answer: the question was put and what came back cannot be used. Never taken for nothing there.
@@ -225,6 +231,8 @@ class Run:
     size_mark: str | None = None
     bot_settings: str | None = None
     events: bool = False
+    odoo_bundle: str | None = None
+    odoo_secret_names: tuple[str, ...] = ()
 
 
 # `run` is filled in from the product's description by the call that moves the lane.

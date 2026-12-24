@@ -7,6 +7,7 @@ from odoo import api, fields, models
 from odoo.exceptions import AccessError, UserError, ValidationError
 
 from launchplane.judge import Work
+from launchplane.product import ProductError
 from launchplane.public_check import lane_public_host
 from launchplane.record import Stands
 
@@ -51,6 +52,8 @@ class Product(models.Model):
     releases_held = fields.Boolean(string="Hold releases", groups="base.group_system", copy=False)
     release_hold_marker = fields.Char(readonly=True, copy=False, groups=fields.NO_ACCESS)
     backup_binding = fields.Char(string="Host backup binding", groups="base.group_system", copy=False)
+    has_production_secrets = fields.Boolean(compute="_compute_production_secrets", groups="base.group_system")
+    production_secrets_waiting = fields.Boolean(compute="_compute_production_secrets", groups="base.group_system")
     host_id = fields.Many2one("launchplane.host", ondelete="restrict", groups="base.group_system")
     seat_user_ids = fields.Many2many(
         "res.users",
@@ -118,6 +121,37 @@ class Product(models.Model):
         missing = hosts - set(existing.mapped("hostname"))
         existing.filtered(lambda claim: claim["hostname"] not in hosts).unlink()
         claims.create([{"product_id": self.id, "hostname": host} for host in sorted(missing)])
+
+    @api.depends("description")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
+    @api.depends_context("uid")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
+    def _compute_production_secrets(self) -> None:
+        from odoo.http import request
+
+        from .production_secrets import declared_names, worker_settings
+        from .rollback import signed_in_director
+
+        director = bool(request and signed_in_director())
+        for product in self:
+            product.has_production_secrets = False
+            product.production_secrets_waiting = False
+            if director:
+                try:
+                    product.has_production_secrets = bool(declared_names(product))
+                except ProductError:
+                    continue
+            if product.has_production_secrets:
+                reply = worker_settings(self.env, str(product.name), "pending")
+                product.production_secrets_waiting = (
+                    reply.status == 200 and isinstance(reply.body, dict) and reply.body.get("pending") is True
+                )
+
+    def action_production_secrets(self) -> dict[str, object]:
+        from .people import is_director
+
+        self.ensure_one()
+        if not is_director(self.env):
+            raise AccessError(self.env._("Only the Director can enter production secrets."))  # pyright: ignore[reportUnknownMemberType]
+        return {"type": "ir.actions.act_url", "url": f"/products/{self.id}/production-secrets", "target": "self"}
 
     @api.depends("team_id.name")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
     def _compute_name(self) -> None:

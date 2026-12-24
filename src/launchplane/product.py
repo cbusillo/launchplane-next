@@ -42,6 +42,7 @@ class Product(BaseModel, extra="forbid", frozen=True):
     sizing: Size | None = Field(default=None, exclude_if=lambda size: size is None)
     testing_settings: dict[str, object] = Field(default_factory=dict, exclude=True)
     bot_settings: str | None = Field(default=None, pattern=f"^{BOT_SETTINGS_NAME}$", exclude_if=lambda value: value is None)
+    odoo_bundle: str | None = Field(default=None, pattern=f"^{BOT_SETTINGS_NAME}$", exclude_if=lambda value: value is None)
     # The callers that may reach a bot's production lane on the proxy's bridge port, by exact IPv4 address: Docker hands
     # IPv6 and host-local callers to the proxy from its own network's gateway, which a range could take in.
     bridge: tuple[IPv4Address, ...] = Field(default=(), exclude_if=lambda value: not value)
@@ -125,6 +126,8 @@ class Product(BaseModel, extra="forbid", frozen=True):
                 raise ValueError("Declare the database image for the Odoo product.")
             if self.odoo.production_jobs is not None and self.background_service is not None:
                 raise ValueError("Declare one production background service. Use production_jobs for Odoo.")
+        if self.odoo_bundle and self.odoo is None:
+            raise ValueError("A private Odoo bundle requires an Odoo description.")
         return self.check_size()
 
     def check_size(self) -> Self:
@@ -183,6 +186,8 @@ class Product(BaseModel, extra="forbid", frozen=True):
             testing_web_endpoints=(*policy.sign_in_endpoints(settings), *policy.service_endpoints(settings, "website")),
             limit=app,
             size_mark=mark,
+            odoo_bundle=self.odoo_bundle,
+            odoo_secret_names=self.odoo.production_secrets,
         )
 
     @property

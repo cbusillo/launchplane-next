@@ -114,6 +114,7 @@ from .. import (
     hotfix,
     moves,
     preview_idle,
+    production_secrets,
     recovery,
     release_reviews,
     requests,
@@ -127,6 +128,7 @@ from ..backup_work import ProductionStorage
 from ..backups import (
     AcceptedRelease,
     AdoptionInvitation,
+    Backup,
     FirstProductionInvitation,
     InvitationBackup,
     ReleaseAddresses,
@@ -2368,6 +2370,121 @@ class TestReleaseReviews(HttpCase):
             with cast(TestCase, self).assertRaisesRegex(OutsideWriterWaiting, "beside production"):
                 lanes.release_lanes(self.proof.product, description, source, Mock(), first=True)
 
+    def test_a_serving_build_without_secret_fields_keeps_the_lane_bundle_for_the_next_release(self) -> None:
+        lane = self.env["launchplane.lane.registration"].create(
+            {"product_id": self.product.id, "name": "production", "settings": {"odoo_bundle": "retained"}}
+        )
+        serving = records(self.env, MoveRequest).search([("generation", "=", self.reading.original)], limit=1)
+        serving["accepted_description"] = ODOO_DESCRIPTION
+        description = ProductDescription.model_validate(
+            ODOO_DESCRIPTION | {"odoo": ODOO_DESCRIPTION["odoo"] | {"production_secrets": ["account"]}}
+        )
+        kept = self.store.accepted_values(self.env, self.proof, description, serving=serving)
+        self.assertEqual(ProductDescription.model_validate(kept["accepted_description"]).odoo_bundle, "retained")
+
+        serving["accepted_description"] = description.model_copy(update={"odoo_bundle": "serving"}).model_dump(mode="json")
+        kept = self.store.accepted_values(self.env, self.proof, description, serving=serving)
+        self.assertEqual(ProductDescription.model_validate(kept["accepted_description"]).odoo_bundle, "serving")
+        self.assertEqual(lane["settings"]["odoo_bundle"], "retained")
+
+    def test_odoo_settings_are_admitted_on_production_and_queued_on_the_release_worker(self) -> None:
+        self.product["description"] = ODOO_DESCRIPTION | {"odoo": ODOO_DESCRIPTION["odoo"] | {"production_secrets": ["account"]}}
+        with patch.object(Host, "prepared") as prepared:
+            prepared.return_value.name = "settings-coordinator"
+            prepared.return_value.address = "tcp://settings-coordinator.example:2376"
+            coordinator = self.env["launchplane.host"].create({"name": "settings-coordinator"})
+            prepared.return_value.name = "settings-production"
+            prepared.return_value.address = "tcp://settings-production.example:2376"
+            production = self.env["launchplane.host"].create({"name": "settings-production"})
+        lane = self.env["launchplane.lane.registration"].create(
+            {"product_id": self.product.id, "name": "production", "host_id": production.id}
+        )
+        worker = RequestStore(self.env.registry, self.store.gate, host_id=coordinator.ids[0])
+        review = records(self.env, ReleaseReview).browse(self.number)
+        review.write({"decision": "accept", "decided_by_id": self.client.id, "decided_at": review.invited_at})
+        serving = worker.keep_accepted(review, self.proof, self.client.ids[0])
+        serving.write(
+            {
+                "stands": Stands.DONE,
+                "release_verdict": Verdict.COMMITTED,
+                "answer": {"outcome": Outcome.SWITCHED, "build": serving.build, "data_set": "production"},
+            }
+        )
+        director = self._director()
+        key = "odoo-settings-split-host"
+        digest = key_digest(key)
+        if digest is None:
+            raise AssertionError("The fixture idempotency key is invalid.")
+        with cast(TestCase, self).assertRaises(Refused):
+            worker.admit_private_settings(str(self.product.name), serving.ids[0], "next", digest, director.ids[0], key="odoo_bundle")
+        target = Host(production.ids[0], str(production["name"]), str(production["address"]), Path("fixture"))
+        description = ProductDescription.model_validate(serving["accepted_description"])
+        active = self.production_source.model_copy(
+            update={"generation": serving.generation, "build": serving.build, "settings_revision": description.settings_revision}
+        )
+        reading = rollback.ProductionReading(active, True, production.ids[0])
+        env = self.env(user=director.ids[0], su=False)
+        product = str(self.product.name)
+        with (
+            TemporaryDirectory() as directory,
+            patch.object(Host, "prepared", return_value=target) as prepared,
+            patch.object(production_secrets, "odoo_bundle_root", return_value=Path(directory)),
+            patch.object(production_secrets, "read_production", return_value=reading),
+        ):
+            baseline = serving.ids[0]
+            saved = production_secrets.save_from_session(
+                env, {"product": product, "action": "save", "baseline": baseline, "values": {"account": "invented"}}
+            )
+            self.assertEqual(saved.status, 200, saved.body)
+            path = Path(directory) / product / production_secrets.WAITING
+            waiting = production_secrets.Waiting.model_validate_json(path.read_bytes())
+            admitted = production_secrets.save_from_session(
+                env, {"product": product, "action": "apply", "baseline": baseline, "expected": waiting.version}
+            )
+            self.assertEqual(admitted.status, 200, admitted.body)
+            prepared.assert_called_once_with(target.name, target.id)
+            request = records(self.env, MoveRequest).search([("settings_source_id", "=", serving.id)]).ensure_one()
+            self.assertEqual(request["settings_source_id"], serving)
+            self.assertEqual(request["host_id"], coordinator)
+            self.assertEqual(request["lane_id"], lane)
+            self.assertEqual(request["lane_id"]["host_id"], production)
+            production_store = RequestStore(self.env.registry, self.store.gate, host_id=production.ids[0])
+            self.assertIn(request.id, {row.id for row in worker.unfinished()})
+            self.assertNotIn(request.id, {row.id for row in production_store.unfinished()})
+            accepted = worker.accepted_release(str(request.generation))
+            if accepted is None:
+                raise AssertionError("The queued settings request did not resolve as a production release.")
+            self.assertEqual(accepted.baseline_generation, serving.generation)
+            self.assertEqual(accepted.description.odoo_bundle, waiting.version)
+
+            request.write(
+                {
+                    "stands": Stands.FAILED,
+                    "error": "The private check for account did not confirm the production destination.",
+                }
+            )
+            view = production_secrets.save_from_session(env, {"product": product, "action": "view"})
+            self.assertEqual(view.status, 200, view.body)
+            if not isinstance(view.body, dict):
+                raise AssertionError("The settings view did not return a record.")
+            self.assertEqual(view.body["failed_key"], "account")
+            self.assertTrue(view.body["waiting"])
+            self.assertNotIn("invented", str(view.body))
+
+            request.write(
+                {
+                    "release_verdict": Verdict.COMMITTED,
+                    "release_switch_sent": True,
+                    "release_rollback_verified": True,
+                }
+            )
+            pending = production_secrets.save_from_session(env, {"product": product, "action": "pending"})
+            self.assertEqual(pending.body, {"pending": True})
+
+            request.release_rollback_verified = False
+            pending = production_secrets.save_from_session(env, {"product": product, "action": "pending"})
+            self.assertEqual(pending.body, {"pending": False})
+
     def test_production_settings_request_keeps_the_serving_build_and_requires_the_director(self) -> None:
         description = ProductDescription(single_instance=True, health_path="/health")
         self.product["description"] = description.model_dump(mode="json")
@@ -2420,6 +2537,7 @@ class TestReleaseReviews(HttpCase):
         self.assertIsNone(self.store.release_permission(asked.generation))
         failed = records(self.env, MoveRequest).browse(asked.id)
         failed.record_end(Stands.FAILED, {"release_verdict": Verdict.COMMITTED})
+        self.assertEqual(self.store.production_lane_settings(self.env, self.product.ids[0], serving=failed)["bot_settings"], "next")
         repair = self.store.admit_bot_settings(name, asked.id, "corrected", "correct-settings", director.ids[0])
         self.assertEqual(self.store.checked_acceptance(failed), original)
         self.assertIsNone(self.store.release_permission(repair.generation))
@@ -4934,6 +5052,41 @@ class TestReleaseReviews(HttpCase):
             target.connect.reset_mock()
             sweep()
             target.connect.assert_not_called()
+
+    def test_new_acceptance_uses_the_bundle_identified_by_the_production_backup(self) -> None:
+        fixture = self._rollback_fixture()
+        proof = fixture.reading.proof
+        if not isinstance(proof, InvitationBackup) or proof.snapshot is None:
+            raise AssertionError("The fixture needs a production-backed invitation.")
+        description = ProductDescription.model_validate(
+            ODOO_DESCRIPTION | {"odoo": ODOO_DESCRIPTION["odoo"] | {"production_secrets": ["account"]}}
+        )
+        selected = description.model_copy(update={"odoo_bundle": "current"})
+        fixture.original.write(
+            {
+                "accepted_description": selected.model_dump(mode="json"),
+                "stands": Stands.FAILED,
+            }
+        )
+        fixture.original["lane_id"]["settings"] = {"odoo_bundle": "previous"}
+        snapshot = replace(proof.snapshot, facts=proof.snapshot.facts.model_copy(update={"generation": "refresh"}))
+        proof = replace(proof, snapshot=snapshot)
+        backup = records(self.env, Backup).search([("guid", "=", snapshot.guid)], limit=1)
+        backup["facts"] = snapshot.facts.model_dump(mode="json")
+        accepted = self.store.accepted_values(self.env, proof, description, serving=fixture.original)
+        self.assertEqual(ProductDescription.model_validate(accepted["accepted_description"]).odoo_bundle, "current")
+
+        without_fields = ProductDescription.model_validate(ODOO_DESCRIPTION)
+        accepted = self.store.accepted_values(self.env, proof, without_fields, serving=fixture.original)
+        across_app_only = ProductDescription.model_validate(accepted["accepted_description"])
+        self.assertFalse(across_app_only.run.odoo_secret_names)
+        self.assertEqual(self.store.previous_private_settings(across_app_only, description, "odoo_bundle"), "current")
+        fixture.original["accepted_description"] = across_app_only.model_dump(mode="json")
+        accepted = self.store.accepted_values(self.env, proof, description, serving=fixture.original)
+        self.assertEqual(ProductDescription.model_validate(accepted["accepted_description"]).odoo_bundle, "current")
+        active = fixture.active.model_copy(update={"settings_revision": across_app_only.settings_revision})
+        released = RequestStore.released_description(self.env, active, self.product.ids[0])
+        self.assertEqual(released.odoo_bundle, "current")
 
     def _director(self) -> models.BaseModel:
         # noinspection PyUnnecessaryCast

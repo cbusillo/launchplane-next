@@ -46,6 +46,7 @@ from launchplane.instance import (
     WrittenRoute,
     background_service_container_of,
     bot_testing_volume,
+    odoo_private_mount,
     production_bot_volume,
 )
 from launchplane.job_egress import egress_name
@@ -130,6 +131,12 @@ class PretendHost:
         path = target.run.files
         if path == BOT_STATE:
             files = production_bot_volume(target.product) if target.lane == "production" else bot_testing_volume(target.product)
+        mounts = () if files is None or path is None else (Mount(source=files, path=path),)
+        private = (
+            (odoo_private_mount(container),)
+            if target.lane == "production" and target.run.odoo_bundle and target.run.odoo_secret_names
+            else ()
+        )
         self.instances[container] = RunningInstance(
             product=target.product,
             lane=target.lane,
@@ -142,7 +149,7 @@ class PretendHost:
             settings_revision=target.settings_revision,
             size_mark=target.run.size_mark,
             events=target.run.events,
-            mounts=() if files is None or path is None else (Mount(source=files, path=path),),
+            mounts=mounts + private,
         )
 
         if path == BOT_STATE:
@@ -253,11 +260,18 @@ class PretendHost:
             container=container,
             state=InstanceState.STOPPED,
             networks=networks,
-            mounts=mounts,
             running_for_seconds=None,
             instance=instance,
             data_set=None if use is None else use.data_set,
             generation=generation,
+            mounts=mounts
+            + (
+                (odoo_private_mount(container),)
+                if target.lane == "production"
+                and target.run.odoo_bundle
+                and (jobs.settings if jobs else target.run.odoo_secret_names)
+                else ()
+            ),
         )
         with self.command(by, "make", container):
             self.background_services[container] = made
