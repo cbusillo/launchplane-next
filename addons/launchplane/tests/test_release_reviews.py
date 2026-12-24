@@ -978,6 +978,11 @@ class TestReleaseReviews(HttpCase):
         lanes = BedLanes(Mock(), Mock(), self.store)
         proof = Mock(product=product, address="https://adoption.example.invalid")
         target = LaneBuild(product=product, lane="production", build=BUILD)
+        accepted = Mock(switch_recorded=True)
+        production.gate.side_effect = ContainerHostRefused("The proxy could not start.")
+        with cast(TestCase, self).assertRaisesRegex(Waiting, "release gate could not be read"):
+            lanes.adopt_on_host(production, lanes.scratch, target, accepted, proof, witness)
+        production.gate.side_effect = None
         with (
             patch.object(self.store, "release_recovery", return_value=(None, Mock())),
             patch.object(lanes, "private_destination_proof", return_value=({}, None)),
@@ -986,7 +991,7 @@ class TestReleaseReviews(HttpCase):
             patch.object(lanes, "reopen_legacy") as reopen,
         ):
             with cast(TestCase, self).assertRaisesRegex(AdoptionRecoveryWaiting, "source volume.*Try this release again"):
-                lanes.adopt_on_host(production, lanes.scratch, target, Mock(switch_recorded=True), proof, witness)
+                lanes.adopt_on_host(production, lanes.scratch, target, accepted, proof, witness)
             stop.assert_called_once()
             reopen.assert_not_called()
 
@@ -1069,8 +1074,9 @@ class TestReleaseReviews(HttpCase):
             patch.object(release_reviews, "call_operation", self._socket),
             patch.object(release_reviews, "observe", return_value=reading),
         ):
-            rejected = self._post("reject", reason="Leave the old site serving.", number=review.ids[0])
+            rejected = self._post("reject", reason="Leave the old site serving.", number=review.ids[0], accept="text/html")
             self.assertEqual(rejected.status_code, 200, rejected.text)
+            self.assertNotIn("Your site is moving", rejected.text)
             undone = self._post("undo_rejection", number=review.ids[0])
             self.assertEqual(undone.status_code, 200, undone.text)
             reopened = undone.json()["review"]

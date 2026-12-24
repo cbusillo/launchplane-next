@@ -447,7 +447,7 @@ def retry_adoption(env: api.Environment, number: int, *, director_session: bool,
         if adoption_can_retry(row):
             if not try_lane_turn(transaction, str(row.product), str(row.lane)):
                 return error_response("The lane is still finishing its previous check. Try again in a moment.", HTTPStatus.CONFLICT)
-            row.write({"needs_operator": False, "retry_at": False, "waiting_for": False})
+            row.write({"needs_operator": False, "retry_at": False, "waiting_for": False, "error": False, "wait_error_digest": False})
         elif row.stands != Stands.WORKING or row.needs_operator:
             return error_response("The release is no longer waiting for another check.", HTTPStatus.CONFLICT)
     return json_response(

@@ -187,9 +187,7 @@ def offline_guidance(row: MoveRequest, *, handover: bool) -> tuple[str, bool]:
 def adoption_progress(row: MoveRequest) -> str:
     if row.stands not in ACTIVE or not committed_adoption(row):
         return ""
-    if adoption_can_retry(row):
-        return str(row.error)
-    return "Checking the site before reopening it on its new data."
+    return str(row.error or "Checking the site before reopening it on its new data.")
 
 
 def progress(row: MoveRequest, live: MoveRequest, confirmed_at: datetime | None, maintenance: bool) -> str:

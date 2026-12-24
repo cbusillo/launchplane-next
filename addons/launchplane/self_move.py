@@ -601,10 +601,17 @@ class BedLanes(Lanes):
     def move_adoption(self, target: LaneBuild, accepted: AcceptedRelease, proof: Adoption, witness: Witness) -> MoveResult:
         connection = ProductionStorage.for_product(self.store, target.product)
         if connection is None:
+            if accepted.switch_recorded:
+                raise AdoptionRecoveryWaiting("Reconnect the approved production source. The new data is kept.")
             raise Stopped("Connect the production backup source before starting this adoption.")
-        with connection.open(self.scratch) as source:
-            production = Lanes(source, connection.proxy(source), lambda _name: accepted.description)
-            return self.adopt_on_host(production, source, target, accepted, proof, witness)
+        try:
+            with connection.open(self.scratch) as source:
+                production = Lanes(source, connection.proxy(source), lambda _name: accepted.description)
+                return self.adopt_on_host(production, source, target, accepted, proof, witness)
+        except (ContainerHostError, ProxyError) as error:
+            if accepted.switch_recorded:
+                raise Waiting(f"The committed site could not be read. {error}") from error
+            raise
 
     def adopt_on_host(
         self,
@@ -650,8 +657,7 @@ class BedLanes(Lanes):
                 check_final_snapshot()
                 self.place_live_pair(source, accepted.description, proof, data_set, witness)
             elif verdict is Verdict.COMMITTED and self.owns_maintenance(lane.route, witness):
-                self.check_adoption(source, lane, proof, witness)
-                stopped_pair(source_parts(source, proof, paused=True), proof)
+                self.require_release_close(read_permission())
             result = production.move_with_backup(
                 candidate,
                 witness.generation,
@@ -713,7 +719,10 @@ class BedLanes(Lanes):
         raise AdoptionRecoveryWaiting(f"{error} The new data is kept. Once this is fixed, choose Try this release again.") from error
 
     def adoption_verdict(self, production: Lanes, proof: Adoption, accepted: AcceptedRelease, witness: Witness) -> Verdict:
-        verdict = self.release_verdict(production, web_address_of(proof.product, "production"), witness)
+        try:
+            verdict = self.release_verdict(production, web_address_of(proof.product, "production"), witness)
+        except (ContainerHostError, ProxyError) as error:
+            raise Waiting(f"The release gate could not be read. {error}") from error
         if accepted.switch_recorded and verdict is not Verdict.COMMITTED:
             raise AdoptionRecoveryWaiting("The gate could not confirm the new site's switch. The new data is kept.")
         cancelled = witness.cancel_asked()

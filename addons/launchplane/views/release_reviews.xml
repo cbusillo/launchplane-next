@@ -45,8 +45,8 @@
                     <p t-elif="row.id in refresh_checks">
                         The update could not be checked on a copy of production data. The release will check a fresh copy before switching.
                     </p>
-                    <div t-if="row.id in adoption_pauses">
-                        <p>Your site is moving to our new release system. It stays up until the release starts.</p>
+                    <div t-if="row.id in adoption_pauses and row.decision != 'reject'">
+                        <p t-if="not row.decision">Your site is moving to our new release system. It stays up until the release starts.</p>
                         <p t-if="not row.decision">In the rehearsal, loading and checking the copy took <t t-out="adoption_pauses[row.id]"/> seconds.
                             You'll see Back soon for longer during the release. We also stop the old site, take a backup of its stopped data,
                             start the new site and check that its address reaches it.</p>
