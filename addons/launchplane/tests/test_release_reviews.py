@@ -919,7 +919,7 @@ class TestReleaseReviews(HttpCase):
         production = Mock()
         check = Mock(side_effect=RefreshWaiting("The LXC snapshot was refused.", "Storage operator"))
         with self.assertRaisesRegex(Stopped, "snapshot was refused"):
-            BedLanes.check_adoption_snapshot(check, production, "production.fixture.test")
+            BedLanes.check_adoption_snapshot(check, production, Mock())
 
     def test_live_adoption_needs_the_current_clients_decision_and_the_same_rehearsal(self) -> None:
         product = records(self.env, Product).create(

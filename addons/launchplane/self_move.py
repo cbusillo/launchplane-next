@@ -7,7 +7,7 @@ from hmac import compare_digest
 from pathlib import Path
 from typing import NamedTuple, override
 
-from pydantic import TypeAdapter
+from pydantic import AwareDatetime, TypeAdapter
 
 from launchplane.act import (
     ROUTES_ONLY,
@@ -632,23 +632,7 @@ class BedLanes(Lanes):
             stopped_pair(source_parts(source, proof, paused=True), proof)
             return self.store.release_permission(witness.generation)
 
-        def check_legacy_backup(*, paused: bool) -> None:
-            parts = source_parts(source, proof, paused=paused)
-            guest = self.bind_legacy_storage(source, source_layout(parts[proof.database.container], parts[proof.web.container]))
-            guest.snapshot_volumes()
-            self.check_release_backup(
-                source,
-                candidate,
-                lane,
-                None,
-                accepted.invitation,
-                witness,
-                first=True,
-                first_database=True,
-                in_maintenance=paused,
-                snapshot=paused,
-            )
-
+        check_legacy_backup = partial(self.check_legacy_backup, source, candidate, lane, accepted.invitation, proof, witness)
         save_wait = partial(self.store.record_release_backup_wait, witness.attempt)
         check_backup = release_backup_check(partial(check_legacy_backup, paused=False), save_wait)
         check_final_snapshot = partial(self.check_adoption_snapshot, partial(check_legacy_backup, paused=True), production, address)
@@ -697,18 +681,52 @@ class BedLanes(Lanes):
             raise ReturnedToLegacy(f"{result.error} The unchanged legacy site is back in service.")
         return result
 
+    def check_legacy_backup(
+        self,
+        source: ContainerHost,
+        candidate: LaneBuild,
+        lane: LaneReading,
+        invitation: ReleaseInvitation,
+        proof: Adoption,
+        witness: Witness,
+        *,
+        paused: bool,
+    ) -> None:
+        parts = source_parts(source, proof, paused=paused)
+        try:
+            guest = self.bind_legacy_storage(source, source_layout(parts[proof.database.container], parts[proof.web.container]))
+            guest.snapshot_volumes()
+            if not paused and guest.storage_busy():
+                raise RefreshWaiting("The release is waiting for storage jobs. The legacy site still serves.", "Launchplane")
+        except (GuestBackupError, OSError) as error:
+            raise RefreshWaiting(str(error), "Storage operator") from error
+        self.check_release_backup(
+            source,
+            candidate,
+            lane,
+            None,
+            invitation,
+            witness,
+            first=True,
+            first_database=True,
+            in_maintenance=paused,
+            snapshot=paused,
+        )
+
     @staticmethod
-    def check_adoption_snapshot(check: Callable[[], None], production: Lanes, address: str) -> None:
+    def check_adoption_snapshot(check: Callable[[], None], source: ContainerHost, proof: Adoption) -> None:
         try:
             check()
         except RefreshWaiting as error:
-            started = production.read(ROUTES_ONLY).proxy.route_of(address).back_soon_since
-            if (
-                isinstance(error.__cause__, GuestSnapshotPending)
-                and started is not None
-                and datetime.now(UTC) - started <= timedelta(seconds=2 * REQUEST_TIMEOUT)
-            ):
-                raise Waiting(str(error)) from error
+            if isinstance(error.__cause__, GuestSnapshotPending):
+                rows = source_parts(source, proof, paused=True)
+                stopped_pair(rows, proof)
+                stopped = max(
+                    TypeAdapter(AwareDatetime).validate_python(OBJECT.validate_python(row.get("State")).get("FinishedAt"))
+                    for row in rows.values()
+                )
+                if datetime.now(UTC) - stopped <= timedelta(seconds=2 * REQUEST_TIMEOUT):
+                    raise Waiting(str(error)) from error
             raise Stopped(str(error)) from error
         except GuestBackupTaskFailed as error:
             raise Stopped(str(error)) from error
@@ -824,8 +842,10 @@ class BedLanes(Lanes):
             source.start_part(proof.database.container, witness)
             legacy = source_layout(parts[proof.database.container], parts[proof.web.container])
             self.await_legacy_database(source, proof.database.container, legacy.login, legacy.database)
+            witness.hold()
             source.start_part(proof.web.container, witness)
             proxy.await_steady_http(proof.web_name, production.read_product(proof.product).health_path, proof.port)
+            witness.hold()
             if (
                 not reopened
                 and proxy.edit(
@@ -847,7 +867,9 @@ class BedLanes(Lanes):
             if not is_loaded_as_written(restored) or restored.sends_visitors_to != proof.web_name:
                 raise Waiting("Waiting for the unchanged legacy site's route to load.")
             for part in proof.parts:
+                witness.hold()
                 self.legacy_restart_policy(source, part.container, part.restart)
+            witness.hold()
             self.retire_adoption_candidate(production, lane, witness)
         except (ContainerHostError, ProxyError, CheckFailed, ValueError) as error:
             raise NeedsOperator("The unchanged legacy site could not be verified for automatic recovery.") from error
@@ -1022,7 +1044,8 @@ class BedLanes(Lanes):
             release_settings=target.settings_revision,
             capture=capture,
         )
-        site_state = "Production is closed." if first or in_maintenance else "Production still serves."
+        closed = in_maintenance or (first and lane.route.sends_visitors_to is None)
+        site_state = "Production is closed." if closed else "Production still serves."
         try:
             if guest is None:
                 raise RefreshWaiting("The release backup requires the Proxmox connection in the executor.", "Storage operator")
