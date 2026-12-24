@@ -547,11 +547,7 @@ class ContainerHost:
         return replace(on_host, data_sets=data_sets, instances=instances, background_services=jobs)
 
     def read_jobs_egress(self, parts: list[RunningBackgroundService]) -> list[RunningBackgroundService]:
-        names = {
-            part.container: network
-            for part in parts
-            if part.lane == "production" and (network := egress_name(part.container)) in part.networks
-        }
+        names = {part.container for part in parts if part.lane == "production" and egress_name(part.container) in part.networks}
         if not names:
             return parts
         self.require_inventory_time()
@@ -560,7 +556,7 @@ class ContainerHost:
         )
         running = {summary.name for summary in listed if summary.state == "running"}
         return [
-            part.model_copy(update={"egress_running": names[part.container] in running}) if part.container in names else part
+            part.model_copy(update={"egress_running": egress_name(part.container) in running}) if part.container in names else part
             for part in parts
         ]
 

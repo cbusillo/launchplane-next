@@ -533,9 +533,11 @@ def background_service_step(judged: Judgement, start: StartBackgroundService, do
     own = next((part for part in judged.lane.background_services if part.instance == start.instance), None)
     if start.target.run.jobs is not None and start.target.run.jobs.lane == "production":
         name = background_service_container_of(start.instance)
-        refusals = [event.report for event in done if isinstance(event, BackgroundServiceRefused) and event.container == name]
+        refusals: tuple[BackgroundServiceRefused, ...] = tuple(
+            event for event in done if isinstance(event, BackgroundServiceRefused) and event.container == name
+        )
         if len(refusals) > 1:
-            return Stop(f"Production scheduled jobs could not start. {refusals[-1]}")
+            return Stop(f"Production scheduled jobs could not start. {refusals[-1].report}")
         if refusals and own and own.state != InstanceState.RUNNING:
             return Retire(own.container)
     if own is None:

@@ -184,12 +184,13 @@ def release(lanes: ObservedLanes, description: Product, build: str, *, first: bo
 
 def restart_jobs(host: ContainerHost, lanes: ObservedLanes, mark: str) -> None:
     lane = lanes.read(lanes.reading(public=True)).lane(*lanes.lane)
-    assert lane.active is not None and lane.web_address_failure is None
+    active = lane.active
+    assert active is not None and lane.web_address_failure is None
     [jobs] = lane.background_services
     host.stop_part(jobs.container)
     assert lanes.count_jobs() == 0
-    shell(host, lane.active.container, QUEUE.format(marker=mark, key="lp.witness." + mark, mail_host=MAIL_HOST, mail_port=MAIL_PORT))
-    assert read_execution(host, lane.active.container, (mark,)) == {mark: [0, ["outgoing"]]}
+    shell(host, active.container, QUEUE.format(marker=mark, key="lp.witness." + mark, mail_host=MAIL_HOST, mail_port=MAIL_PORT))
+    assert read_execution(host, active.container, (mark,)) == {mark: [0, ["outgoing"]]}
     host.client.containers.get(jobs.container).restart()
 
 

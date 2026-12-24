@@ -1394,21 +1394,22 @@ def test_production_jobs_use_their_pair_and_private_settings_only(tmp_path: Path
 
 
 def test_production_inventory_reports_when_the_jobs_egress_helper_disappears(monkeypatch: pytest.MonkeyPatch) -> None:
-    host = ContainerHost(RecordingDocker().as_client(), "test")
+    docker = RecordingDocker()
+    host = ContainerHost(docker.as_client(), "test")
     name = "shop-production-background-service"
-    network = egress_name(name)
+    egress_network = egress_name(name)
     job = RunningBackgroundService(
         product="shop",
         lane="production",
         build="shop:a",
         container=name,
         state=InstanceState.RUNNING,
-        networks=(DATA_SET_NETWORK, network),
+        networks=(DATA_SET_NETWORK, egress_network),
         running_for_seconds=60,
         instance="shop-production",
     )
-    listing = Mock(return_value=[container(network, "egress", [network])])
-    monkeypatch.setattr(host.client.api, "containers", listing)
+    listing = Mock(return_value=[container(egress_network, "egress", [egress_network])])
+    monkeypatch.setattr(docker.api, "containers", listing)
 
     [healthy] = host.read_jobs_egress([job])
     listing.return_value = []
