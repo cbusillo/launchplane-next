@@ -50,6 +50,7 @@ from launchplane.judge import (
     judge,
     web_addresses_judged,
 )
+from launchplane.odoo import DestinationCheck
 from launchplane.product import Product, ProductError
 from launchplane.proxy import CONTROL_HEALTH_PATH, POLL_SECONDS, CheckFailed, ProxyError, TraefikProxy, kind_check_failure
 from launchplane.record import RELEASE_HELD, Kept, RecordError, Request, Stands
@@ -322,7 +323,19 @@ def fresh_names(target: LaneBuild) -> FreshNames:
 
 
 # A lost reply is no answer: only what the command itself answered says the update failed.
+def private_check_failure(name: str) -> str:
+    return f"The private check for {name} did not confirm the production destination."
+
+
 def run_update(host: InstanceHost, action: steps.Update, by: Witness) -> steps.UpdateRefused | None:
+    if action.private_destination:
+        try:
+            confirmed = host.run_once(action, by).succeeded
+        except ContainerHostRefused:
+            confirmed = False
+        if confirmed:
+            return None
+        return steps.UpdateRefused(action.container, private_check_failure(action.private_destination))
     ran = host.run_once(action, by)
     if ran.succeeded:
         return None
@@ -728,6 +741,9 @@ class Lanes:
         public_address: str | None = None,
         previous_public_host: str | Literal[False] | None = False,
         check_website: bool = True,
+        destination_checks: dict[str, DestinationCheck] | None = None,
+        destination_refusal: str | None = None,
+        settings_only: bool = False,
         requested_rollback: bool = False,
         replacing_unhealthy: bool = False,
         closed_generation: str = "",
@@ -798,6 +814,9 @@ class Lanes:
                 public_address=public_address,
                 previous_public_host=previous_public_host,
                 check_website=check_website,
+                destination_checks=destination_checks or {},
+                destination_refusal=destination_refusal,
+                settings_only=settings_only,
                 requested_rollback=requested_rollback,
                 replacing_unhealthy=replacing_unhealthy or requested_rollback,
                 closed_generation=closed_generation,

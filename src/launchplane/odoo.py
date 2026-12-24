@@ -10,6 +10,7 @@ from launchplane.instance import DataSetUse, LaneBuild, Run
 from launchplane.steps import Update
 from launchplane.test_settings import (
     CREDENTIAL,
+    ModelName,
     SecretName,
     SettingName,
     TestEndpoint,
@@ -799,6 +800,12 @@ check(detail, html.fromstring(get(detail).content))
 """
 
 
+class DestinationCheck(BaseModel, extra="forbid", frozen=True):
+    model: ModelName
+    method: str = Field(pattern=r"^action_(?:verify|check|test)_[a-z][a-z0-9_]*$")
+    endpoint: TestEndpoint | None = None
+
+
 class FirstStart(BaseModel, extra="forbid", frozen=True):
     attachment: Base64Bytes
 
@@ -827,15 +834,26 @@ class Odoo(BaseModel, Publisher, extra="forbid", frozen=True):
     attachment: str
     sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     website_path: str | None = Field(default=None, pattern=r"^/(?:[^/\\\s?#][^\\\s?#]*)?$", exclude_if=lambda path: path is None)
+    production_secrets: tuple[SecretName, ...] = Field(default=(), exclude_if=lambda names: not names)
+    production_destinations: dict[SecretName, DestinationCheck | None] = Field(
+        default_factory=dict, exclude_if=lambda destinations: not destinations
+    )
     earlier_update: list[str] = Field(default_factory=list, validation_alias="update", exclude=True)
     first_start: FirstStart | None = None
     testing: TestingPolicy = TestingPolicy()
     production_jobs: ProductionJobs | None = Field(default=None, exclude_if=lambda jobs: jobs is None)
 
+    @property
+    def production_key_names(self) -> frozenset[str]:
+        jobs = self.production_jobs
+        return frozenset(self.production_secrets) | (frozenset[str](jobs.settings.values()) if jobs else frozenset[str]())
+
     @model_validator(mode="after")
     def check_attachment_digest(self) -> Self:
         if self.first_start and hashlib.sha256(self.first_start.attachment).hexdigest() != self.sha256:
             raise ValueError("The first-start attachment must have the declared SHA-256.")
+        if self.production_destinations.keys() - self.production_key_names:
+            raise ValueError("Every production destination must name a declared private field.")
         return self
 
     def initialize(self, pair: str) -> tuple[str, ...]:
@@ -920,6 +938,19 @@ if any(not paired_file(item.store_fname) for item in attachments.search([("store
         proof = json.dumps((name, service.check_model, service.check_method, service.account, service.required_records))
         script = VERIFY_TEST_SERVICE.format(registry=CHECK_REGISTRY, proof=proof)
         return "sh", "-c", f"exec {self.shell} --logfile=/dev/null <<'ODOO'\n{script}ODOO\n"
+
+    def verify_production_destination(self, check: DestinationCheck) -> tuple[str, ...]:
+        script = f"""\
+env.cr.rollback()
+env.cr.execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")
+env.cr.execute("SET TRANSACTION READ ONLY")
+model = {check.model!r}
+verify = getattr(env[model], {check.method!r}, None) if model in env else None
+if not callable(verify) or verify() is not True:
+    raise SystemExit(1)
+env.cr.rollback()
+"""
+        return "sh", "-c", f"exec {self.shell} --logfile=/dev/null >/dev/null 2>&1 <<'ODOO'\n{script}ODOO\n"
 
     def service_proofs(self, settings: dict[str, object]) -> tuple[tuple[tuple[str, ...], tuple[TestEndpoint, ...]], ...]:
         return tuple(

@@ -371,7 +371,7 @@ def cancel_request(
     if not visible:
         return error_response(f"Launchplane's record holds no request {number}.", HTTPStatus.NOT_FOUND)
     if settings_only and not visible.sudo()["settings_source_id"]:
-        return error_response("Name a production bot settings request.", HTTPStatus.UNPROCESSABLE_CONTENT)
+        return error_response("Name a production settings request.", HTTPStatus.UNPROCESSABLE_CONTENT)
     if rollback_only and not visible["rollback_to_id"]:
         return error_response("Name a rollback request.", HTTPStatus.UNPROCESSABLE_CONTENT)
     if problem := cancellation_permission(env, visible, director_session=director_session):
@@ -476,7 +476,7 @@ def cancellation_permission(env: api.Environment, row: MoveRequest, *, director_
     if row["rollback_to_id"]:
         return "" if director_session and is_director(env) else "Only the signed-in Director can cancel a rollback."
     if row.sudo()["settings_source_id"]:
-        return "" if director_session and is_director(env) else "Only the signed-in Director can cancel production bot settings."
+        return "" if director_session and is_director(env) else "Only the signed-in Director can cancel production settings."
     if row.lane == "production" and row.work == Work.RETIRE:
         return (
             ""
@@ -515,17 +515,29 @@ def give_up_operation(env: api.Environment, number: int) -> http.Response:
 
 
 class Moves(http.Controller):
-    @http.route("/requests/<int:number>/bot-settings/cancel", type="http", auth="user", methods=["POST"], csrf=True)
-    def cancel_bot_settings(self, number: int) -> http.Response:
+    @http.route(
+        ["/requests/<int:number>/bot-settings/cancel", "/requests/<int:number>/odoo-settings/cancel"],
+        type="http",
+        auth="user",
+        methods=["POST"],
+        csrf=True,
+    )
+    def cancel_private_settings(self, number: int) -> http.Response:
         if not has_browser_session() or not is_director(current.env):
-            return error_response("Only the signed-in Director can cancel production bot settings.", HTTPStatus.FORBIDDEN)
+            return error_response("Only the signed-in Director can cancel production settings.", HTTPStatus.FORBIDDEN)
         return cancel_request(current.env, number, forward=True, director_session=True, settings_only=True)
 
-    @http.route("/lanes/<product>/production/bot-settings", type="http", auth="user", methods=["POST"], csrf=True)
+    @http.route(
+        "/lanes/<product>/production/bot-settings",
+        type="http",
+        auth="user",
+        methods=["POST"],
+        csrf=True,
+    )
     def bot_settings(self, product: str, number: str = "", settings: str = "", **other: object) -> http.Response:
         env = current.env
         if not has_browser_session() or not is_director(env):
-            return error_response("Only the signed-in Director can change production bot settings.", HTTPStatus.FORBIDDEN)
+            return error_response("Only the signed-in Director can change production settings.", HTTPStatus.FORBIDDEN)
         key = current.httprequest.headers.get("Idempotency-Key")
         digest = key_digest(key) if key else None
         if (

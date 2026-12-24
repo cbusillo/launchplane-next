@@ -42,11 +42,13 @@ from launchplane.instance import (
     InstanceState,
     LaneBuild,
     Mount,
+    OdooJobs,
     OnHost,
     ProxySeen,
     Reading,
     RunningBackgroundService,
     Unread,
+    odoo_private_mount,
 )
 from launchplane.job_egress import EGRESS_STAMP, egress_name, egress_revision
 from launchplane.judge import Kind, judge
@@ -85,6 +87,62 @@ def test_a_testing_credential_is_scoped_to_its_lane_and_registered_for_redaction
     (private / "other").symlink_to(private.parent / "other" / "credential")
     with pytest.raises(ContainerHostRefused, match="outside"):
         host.read_testing_secrets(TARGET, {"SETTING": "other"})
+
+
+def test_a_bundle_selection_without_files_does_not_mount_a_volume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LAUNCHPLANE_ODOO_SETTINGS_DIR", str(tmp_path))
+    host = ContainerHost(RecordingDocker().as_client(), "test")
+    target = TARGET.model_copy(update={"lane": "production", "run": replace(TARGET.run, odoo_bundle="selected")})
+    options = host.instance_options(target, "production-instance", None, GENERATION, "web")
+
+    with host.with_odoo_private_mount(options, target) as mounted:
+        assert mounted is options
+    with pytest.raises(ContainerHostRefused):
+        host.odoo_private_values(target, validate_empty=True)
+
+
+def test_web_and_production_jobs_read_the_same_selected_private_version(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LAUNCHPLANE_ODOO_SETTINGS_DIR", str(tmp_path / "versions"))
+    monkeypatch.setenv("LAUNCHPLANE_PRODUCTION_SETTINGS_DIR", str(tmp_path / "legacy"))
+    legacy = tmp_path / "legacy" / TARGET.product / "production"
+    legacy.mkdir(parents=True)
+    (legacy / "account").write_text("fixture-before")
+    jobs = OdooJobs(lane="production", settings={"ACCOUNT": "account", "JOB_ONLY": "job-key"})
+    (legacy / "job-key").write_text("fixture-jobs")
+
+    use = DataSetUse(data_set="d1", network="network-d1", database_container="db-d1", files="files-d1")
+    host = ContainerHost(RecordingDocker().as_client(), "test")
+    run = replace(TARGET.run, odoo_secret_names=("account",), jobs=jobs)
+    target = TARGET.model_copy(update={"lane": "production", "run": run})
+    assert host.options_for_odoo_jobs(target, "jobs", use, GENERATION, [], jobs).environment["ACCOUNT"] == "fixture-before"
+
+    legacy.rename(tmp_path / "old-files")
+    monkeypatch.setattr(host.images, "ensure", Mock())
+    for selected, account in (("earlier", "fixture-first"), ("latest", "fixture-next"), ("earlier", "fixture-first")):
+        version = tmp_path / "versions" / TARGET.product / selected
+        version.mkdir(parents=True, exist_ok=True)
+        (version / "account").write_text(account)
+        (version / "job-key").write_text("fixture-kept")
+        target = target.model_copy(update={"run": replace(run, odoo_bundle=selected)})
+        host.prepare_build(target)
+        options = host.options_for_odoo_jobs(target, "jobs", use, GENERATION, [], jobs)
+        assert host.odoo_private_values(target) == {"account": account.encode()}
+        assert options.environment["ACCOUNT"] == account
+        assert options.environment["JOB_ONLY"] == "fixture-kept"
+        assert options.labels[SECRET_VARIABLES_LABEL] == "ACCOUNT,JOB_ONLY"
+        assert account in host.secrets_seen()
+
+
+def test_a_hosts_restart_does_not_expose_logs_from_a_private_odoo_container(monkeypatch: pytest.MonkeyPatch) -> None:
+    host = ContainerHost(RecordingDocker().as_client(), "test")
+    mounted = Mock(labels={container_host.ODOO_PRIVATE_VOLUME: "owned-private-volume"})
+    plain = Mock(labels={})
+    plain.logs.return_value = b"normal diagnostic"
+    monkeypatch.setattr(host, "find_container", {"mounted": mounted, "plain": plain}.get)
+
+    assert host.read_log_tail("mounted") == ""
+    assert host.read_log_tail("plain") == "normal diagnostic"
+    mounted.logs.assert_not_called()
 
 
 @pytest.mark.parametrize("private", [False, True])
@@ -164,6 +222,40 @@ def read(
 ) -> OnHost:
     found = Listed(container_summaries(list(containers)), details_by_name(list(described)))
     return on_host_from(found, list(networks), {"Volumes": list(volumes)}, {"SystemTime": system_time})
+
+
+def test_inventory_keeps_private_mounts_without_counting_them_as_data_set_volumes() -> None:
+    site = "web-d1"
+    private = odoo_private_mount(site)
+    web = container(
+        site,
+        "web",
+        [],
+        mounts=[
+            {
+                "Type": "volume",
+                "Name": private.source,
+                "Source": private.source,
+                "Destination": private.path,
+                "RW": False,
+            }
+        ],
+    )
+    volume = {
+        "Name": private.source,
+        "Driver": "local",
+        "Labels": {"launchplane.product": "shop", container_host.ODOO_PRIVATE_VOLUME: site},
+    }
+    files = {"Name": "files-d1", "Driver": "local", "Labels": DATA_SET_LABELS | {"launchplane.part": "files"}}
+
+    found = read([web], volumes=[volume, files])
+
+    [instance] = found.instances
+    assert private in instance.mounts
+    [data] = found.data_sets
+    assert data.files == ("files-d1",)
+    with pytest.raises(ContainerHostError, match=r"no launchplane\.data-set label"):
+        read([web], volumes=[volume | {"Name": "unowned-private"}])
 
 
 def test_a_stopped_database_is_read_with_how_it_exited_so_a_killed_one_is_told_from_a_clean_stop() -> None:

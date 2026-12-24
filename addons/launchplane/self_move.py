@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
+from hmac import compare_digest
 from pathlib import Path
 from typing import NamedTuple, override
 
@@ -57,6 +58,7 @@ from launchplane.instance import (
 )
 from launchplane.judge import Judgement, Work, serving_data_set
 from launchplane.legacy_import import IMPORT_DIRECTORY, LEGACY_SOURCE, LegacyImportError, legacy_archive, legacy_snapshot
+from launchplane.odoo import DestinationCheck, Odoo
 from launchplane.plan import Step, StepBack, decide_retire, own_part_step, put_back_or_what_is_left
 from launchplane.product import MissingProductRegistration, Product, ProductError
 from launchplane.proxy import ProxyError, TraefikProxy
@@ -485,6 +487,10 @@ class BedLanes(Lanes):
                     "public_host": accepted.addresses.host if accepted.addresses else lane.route.public_host,
                 }
             )
+            odoo_settings = bool(accepted.settings_change and description.odoo)
+            destination_checks, destination_refusal = self.private_destination_proof(
+                source, candidate, description, original, lane.route, verdict, witness, settings_only=odoo_settings
+            )
 
             wait, reopened = self.store.release_backup_wait(witness.generation)
             save_wait = partial(self.store.record_release_backup_wait, witness.attempt)
@@ -520,7 +526,7 @@ class BedLanes(Lanes):
                 )
 
             def verify(action: VerifyReleaseBackup) -> None:
-                self.verify_release_copy(action, proof, check_host_backup)
+                self.verify_release_copy(action, proof, check_host_backup, settings_only=odoo_settings)
                 if reopened and not action.switching:
                     save_wait(None)
 
@@ -555,6 +561,9 @@ class BedLanes(Lanes):
                     ),
                     writes=writes,
                     forward=partial(self.store.release_permission, witness.generation),
+                    destination_checks=destination_checks,
+                    destination_refusal=destination_refusal,
+                    settings_only=odoo_settings,
                 )
             except HostBackupWaiting as error:
                 if error.recovered:
@@ -565,6 +574,63 @@ class BedLanes(Lanes):
                 raise
             back_up_moved_state(source, moved, result, witness)
             return result
+
+    def private_destination_proof(
+        self,
+        host: ContainerHost,
+        target: LaneBuild,
+        description: Product,
+        original: Product | None,
+        route: LaneRoute,
+        verdict: Verdict,
+        witness: Witness,
+        *,
+        settings_only: bool,
+    ) -> tuple[dict[str, DestinationCheck], str | None]:
+        if description.odoo_bundle is None or verdict is not Verdict.NONE or witness.cancel_asked():
+            return {}, None
+        try:
+            declared = self.store.product(target.product).odoo if settings_only else None
+            return self.odoo_destination_checks(host, target, description, original, declared=declared), None
+        except (Stopped, ContainerHostRefused, ProductError) as error:
+            if not self.owns_maintenance(route, witness):
+                raise
+            return {}, str(error)
+
+    @staticmethod
+    def odoo_destination_checks(
+        host: ContainerHost,
+        target: LaneBuild,
+        description: Product,
+        previous: Product | None,
+        *,
+        declared: Odoo | None = None,
+    ) -> dict[str, DestinationCheck]:
+        if description.odoo is None:
+            raise Stopped("The private production bundle requires an Odoo description.")
+        old: dict[str, bytes] = {}
+        if previous is not None and previous.odoo is not None:
+            original = target.model_copy(update={"run": previous.run_for(target.lane)})
+            old = host.odoo_private_values(original, names=previous.odoo.production_key_names)
+            if previous.odoo_bundle is None and (jobs := original.run.jobs) is not None:
+                variables = host.odoo_jobs_inputs(original, jobs)
+                old.update({name: variables[variable].encode() for variable, name in jobs.settings.items()})
+        new = host.odoo_private_values(
+            target.model_copy(update={"run": description.run}),
+            validate_empty=declared is not None,
+            names=description.odoo.production_key_names,
+        )
+        destinations = dict(description.odoo.production_destinations)
+        if declared is not None:
+            destinations.update(declared.production_destinations)
+        checks: dict[str, DestinationCheck] = {}
+        for name, check in destinations.items():
+            if name not in new or compare_digest(old.get(name, b""), new[name]):
+                continue
+            if check is None:
+                raise Stopped(f"Declare a product-side read-only check for the production destination {name}.")
+            checks[name] = check
+        return checks
 
     def release_capture(self, witness: Witness, wait: BackupRefusal | None, *, reopened: bool) -> str | None:
         capture = self.store.release_backup_capture(witness.generation)
@@ -591,7 +657,7 @@ class BedLanes(Lanes):
         try:
             if isinstance(proof, InvitationBackup) and source.address == self.scratch.address:
                 raise RefreshWaiting("Testing and production need separate writable LXC storage.", "Storage operator")
-            if isinstance(proof, InvitationBackup) or (first and not shared_bot_host):
+            if isinstance(proof, InvitationBackup) or (first and not shared_bot_host) or (serving and serving.data_set):
                 self.require_separate_production(source)
             guest = source.open_guest_backup()
             if guest is not None and (first_database or (serving is not None and serving.data_set is not None)):
@@ -726,8 +792,16 @@ class BedLanes(Lanes):
         return serving, writes
 
     def verify_release_copy(
-        self, action: VerifyReleaseBackup, proof: ReleaseInvitation, check_host_backup: Callable[[], None]
+        self,
+        action: VerifyReleaseBackup,
+        proof: ReleaseInvitation,
+        check_host_backup: Callable[[], None],
+        *,
+        settings_only: bool = False,
     ) -> None:
+        if settings_only:
+            check_host_backup()
+            return
         if not isinstance(proof, (InvitationBackup, RollbackProof)):
             raise Stopped("The website release candidate has unexpected testing data.")
         if isinstance(proof, RollbackProof) or proof.snapshot is None:
@@ -754,7 +828,12 @@ class BedLanes(Lanes):
         self, accepted: AcceptedRelease, serving: RunningInstance | None, generation: str, check_host_backup: Callable[[], None]
     ) -> ReleaseInvitation:
         invitation = accepted.invitation
-        if not accepted.rollback and (odoo := accepted.description.odoo) and odoo.website_path and not accepted.public_address:
+        if (
+            not (accepted.rollback or accepted.settings_change)
+            and (odoo := accepted.description.odoo)
+            and odoo.website_path
+            and not accepted.public_address
+        ):
             raise Stopped(PUBLIC_ADDRESS_REQUIRED)
         if not accepted.first_production and (
             serving is None
@@ -763,7 +842,8 @@ class BedLanes(Lanes):
         ):
             raise Stopped("Production changed since the release was reviewed.")
         self.require_release_close(self.store.release_permission(generation))
-        if isinstance(invitation, WebsiteInvitation) or (accepted.rollback and accepted.description.guest_backup_only):
+        stateless = isinstance(invitation, WebsiteInvitation) or (accepted.rollback and accepted.description.guest_backup_only)
+        if stateless and not (accepted.settings_change and accepted.description.odoo):
             if serving is None or serving.data_set is not None:
                 raise Stopped("Production has a data set. Request a new release review.")
         elif accepted.rollback and (serving is None or not serving.data_set or accepted.description.database is None):

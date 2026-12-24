@@ -46,7 +46,7 @@ def given_up(move: Move) -> str | None:
         for each in move.done
         if isinstance(each, GiveUp | steps.CopyRefused | steps.UpdateRefused)
     )
-    return next(whys, None)
+    return move.destination_refusal or next(whys, None)
 
 
 # The copy has a network and a server only from here, where something is to run on it. The update runs once and to its
@@ -72,7 +72,11 @@ def candidate_step(move: Move, copy: DataSet) -> steps.Action | Stop:
     same_build = applying_testing_settings(move) and any(
         part.data_set == source.data_set and part.build == move.target.build for part in lane.instances
     )
-    if not same_build and move.product.odoo is not None and not any(isinstance(each, steps.Update) for each in move.done):
+    if (
+        not (same_build or move.settings_only)
+        and move.product.odoo is not None
+        and not any(isinstance(each, steps.Update) and each.private_destination is None for each in move.done)
+    ):
         scope = update_scope(move, use.database_container)
         if isinstance(scope, steps.ReadOdooUpdate):
             return scope
@@ -80,7 +84,7 @@ def candidate_step(move: Move, copy: DataSet) -> steps.Action | Stop:
             return steps.Update(
                 move.target, f"{move.fresh.container}{MODULE_UPDATE_SUFFIX}", use, Odoo.update_command(scope), move.generation
             )
-    return steps.StartInstance(move.target, move.fresh.container, use, move.generation)
+    return plan.private_destination_step(move, use) or steps.StartInstance(move.target, move.fresh.container, use, move.generation)
 
 
 # What the release started on the copy goes first, through the gate, and the copy's server stops. Then the lane comes
@@ -278,7 +282,7 @@ def merge_step(move: Move, of: Copying, copy: DataSet, cancel: steps.Cancel | No
     refused = any(
         isinstance(event, steps.CheckRefused | steps.StartRefused) and event.container in own_parts(move) for event in move.done
     )
-    if refused or (applying_testing_settings(move) and given_up(move)):
+    if refused or move.destination_refusal or (applying_testing_settings(move) and given_up(move)):
         return back_step(move, of)
     return on_plain_data(move, of, copy, source)
 

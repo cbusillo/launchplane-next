@@ -223,7 +223,7 @@ def keep_rollback(
         if rejection is not None:
             save_hotfix_rejection(store, original, actor, rejection)
         row = records(env, MoveRequest).create(
-            rollback_values(store, product, target)
+            rollback_values(store, product, target, serving=original)
             | {
                 "product": name,
                 "product_id": product.id,
@@ -259,10 +259,12 @@ def retry_hotfix_rollback(
     return store.replace_release(row)
 
 
-def rollback_values(store: RequestStore, product: Product, target: MoveRequest) -> dict[str, object]:
+def rollback_values(
+    store: RequestStore, product: Product, target: MoveRequest, *, serving: MoveRequest | None = None
+) -> dict[str, object]:
     description = product_description(target["accepted_description"])
-    settings = store.production_lane_settings(product.env, product.ids[0])
-    description = store.with_production_bot_settings(description.with_lane_size(settings), settings)
+    settings = store.production_lane_settings(product.env, product.ids[0], serving=serving)
+    description = store.with_production_private_settings(description.with_lane_size(settings), settings)
     return {
         "accepted_build": target.accepted_build,
         "invited_at": target.invited_at,

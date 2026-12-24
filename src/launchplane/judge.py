@@ -30,6 +30,7 @@ from launchplane.instance import (
     Unread,
     WrittenRoute,
     bot_testing_volume,
+    odoo_private_mount,
     production_bot_volume,
     web_address_of,
 )
@@ -220,6 +221,20 @@ class Judged:
         found, path = self.lane.data_set(data_set), None if self.product is None else self.product.run.files
         return () if found is None or path is None else tuple(Mount(source=volume, path=path) for volume in found.files)
 
+    def private_mounts(
+        self, container: str, mounts: tuple[Mount, ...], revision: str | None, *, jobs: bool = False
+    ) -> tuple[Mount, ...]:
+        product = self.product
+        if self.lane.lane != "production" or not (product and product.odoo):
+            return ()
+        expected = odoo_private_mount(container)
+        if revision != product.settings_revision:
+            return (expected,) if expected in mounts else ()
+        declared = product.odoo.production_secrets
+        if jobs and (production_jobs := product.odoo.production_jobs) is not None:
+            declared = tuple(production_jobs.settings.values())
+        return (expected,) if product.odoo_bundle and declared else ()
+
 
 type Part = RunningInstance | RunningBackgroundService | DataSetDatabase
 
@@ -313,7 +328,9 @@ def instance_findings(instance: RunningInstance, of: Judged) -> list[Found]:
             part,
             subject,
             instance.mounts,
-            (bot_mount_of(instance),) if of.product and of.product.single_instance else of.files_mounts(instance.data_set),
+            (bot_mount_of(instance),)
+            if of.product and of.product.single_instance
+            else (of.files_mounts(instance.data_set) + of.private_mounts(subject, instance.mounts, instance.settings_revision)),
         ),
         *([Found(Weight.UNFINISHED, subject, Kind.BESIDE, f"{part} runs beside the active one")] if beside else []),
         *([Found(Weight.FAULT, subject, Kind.NOT_ITS_BUILD, f"{part} runs {other}, which is not its build")] if other else []),
@@ -417,7 +434,9 @@ def connection_findings(running: RunningBackgroundService, beside: RunningInstan
         *([Found(Weight.FAULT, subject, Kind.NOT_RUNNING, f"{part}'s outside connections are stopped")] if egress_down else []),
         *([] if running.data_set == beside.data_set else [Found(Weight.FAULT, subject, Kind.MISPLACED, labelled)]),
         *attachment_findings(part, subject, running.networks, expected, of.lane),
-        *mount_findings(part, subject, running.mounts, mounts),
+        *mount_findings(
+            part, subject, running.mounts, mounts + of.private_mounts(subject, running.mounts, beside.settings_revision, jobs=True)
+        ),
     ]
 
 

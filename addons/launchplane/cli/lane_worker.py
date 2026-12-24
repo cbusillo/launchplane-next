@@ -102,6 +102,7 @@ class LaneWorker(Command):
             from ..executor import running_executor
             from ..home import run_public_checks
             from ..hosts import discover_hosts
+            from ..production_secrets import serve_private_settings
             from ..self_move import BedLanes
             from ..store import RequestStore
         else:
@@ -110,6 +111,7 @@ class LaneWorker(Command):
             from odoo.addons.launchplane.executor import running_executor
             from odoo.addons.launchplane.home import run_public_checks
             from odoo.addons.launchplane.hosts import discover_hosts
+            from odoo.addons.launchplane.production_secrets import serve_private_settings
             from odoo.addons.launchplane.self_move import BedLanes
             from odoo.addons.launchplane.store import RequestStore
 
@@ -130,7 +132,10 @@ class LaneWorker(Command):
             background: tuple[Thread, ...] = processors
             if os.getenv("LAUNCHPLANE_PRIVATE_WORKER_CHECK") != "1":
                 public_checks = Thread(target=run_public_checks, args=(registry, stopped), name="public-checks", daemon=True)
-                background = (*processors, public_checks)
+                private_settings = Thread(
+                    target=serve_private_settings, args=(registry, stopped), name="private-settings", daemon=True
+                )
+                background = (*processors, public_checks, private_settings)
             start_processors(background, stopped, shutdown)
             workers: dict[int | None, list[Thread]] = {}
             credentials: dict[tuple[int | None, Path], tuple[int, int, int, int] | None] = {}

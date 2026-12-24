@@ -76,6 +76,8 @@ services:
       - ./private/guest-access:/run/launchplane/guest-access:ro
       - ./private/legacy-imports:/run/launchplane/legacy-imports:ro
       - ./private/production-settings:/run/launchplane/production-settings:ro
+      - odoo-private-settings:/run/launchplane/odoo-private-settings
+      - operations:/run/launchplane-operations
       - *host_backups
       - ./private/alerts:/run/secrets/launchplane-alerts:ro
       - *reader
@@ -112,6 +114,7 @@ volumes:
   files:
   socket:
   operations:
+  odoo-private-settings:
 secrets:
   postgres_password:
     file: ./private/postgres-password
