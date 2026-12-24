@@ -94,23 +94,29 @@ PostgreSQL images. Give the managed layout its own paths, network, listener and
 database logins. Keep the destination route closed and its outside connections
 off. Keep the existing external health check on the serving site.
 
-At the pause, serve the back-soon response and stop all writers, including the
-old database after its consistent export. Hold every old deploy and restart
-path and read back that no writer remains. Export with `pg_dump -Fc` and take
-the filestore from the same final checked capture. Use the same PostgreSQL
-major, compatible database settings and an image whose PostgreSQL data is inside
-the managed mount. The loader gives objects and filesystem files their managed
-owners. Confirm beforehand that the source has one application owner and needs
-no separate database grants.
+Before the pause, check the source's file-backed attachments and confirm that
+it has one application owner and needs no separate database grants. At the
+pause, serve the back-soon response. Hold every old deploy and restart path,
+stop the application writers and database, and read back that they are stopped.
+Record the time and take and verify a new PBS archive of that stopped pair. The
+archive checked before the pause is the safety backup. Recover PostgreSQL on a
+private copy of the final archive, export with `pg_dump -Fc`, and use the
+filestore from that same archive. Use the same PostgreSQL major, and compare
+database encoding, collation and database-level settings. Use an image that
+keeps PostgreSQL within its managed mount. The loader gives objects and
+filesystem files their managed owners.
 
-Use the stage command above with `--production-pair` and a separate, private
-staging directory on the throwaway guest. The loader checks every file-backed
+Use the stage command above with `--production-pair`, the recorded
+`--writers-stopped-at` time with a UTC offset, and a separate, private staging
+directory on the throwaway guest. The loader checks every file-backed
 attachment against the database. The result is a detached `live-…` directory
 holding `database` and `files`. It has no testing receipt and testing cannot
-open it. An interrupted load can start again from the same stopped capture.
-Check the original and the candidate separately, including rows, sequence
-values, ownership, attachment bytes and the last write. Keep the original data
-and its verified backup until the retention decision.
+open it. Retry an interrupted load from the same stopped capture after checking
+for a completed pair from that attempt and clearing any partial `.legacy-…`
+directory once its loader container has stopped. Compare the candidate with
+the stopped source, including rows, sequence values, ownership, attachment
+bytes and the last write. Keep the original data and its verified backup until
+the retention decision.
 
 Only reopen the old route before the candidate can take writes, after fencing
 the candidate and reading the unchanged source back. After the route opens,

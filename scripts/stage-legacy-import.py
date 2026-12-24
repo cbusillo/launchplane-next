@@ -8,12 +8,12 @@ import subprocess
 import tarfile
 from datetime import UTC, datetime
 from hashlib import file_digest, sha1, sha256
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 from time import monotonic
 from uuid import uuid4
 
-from pydantic import TypeAdapter
+from pydantic import AwareDatetime, TypeAdapter
 
 from launchplane.data_set import DATA_PATH, DATABASE_NAME, PSQL, SET_UP_COMPLETE, SET_UP_SCRIPT
 from launchplane.guest_backup import Archive
@@ -25,6 +25,7 @@ pg_ctl -o "-c listen_addresses=" -w start >/dev/null
 trap "pg_ctl -m fast -w stop >/dev/null" EXIT
 {SET_UP_SCRIPT}
 pg_restore --no-owner --no-acl --role=app --exit-on-error --single-transaction --dbname={DATABASE_NAME}
+printf '%s\\n' "$PGDATA"
 """
 ATTACHMENT_SQL = """\
 SELECT coalesce(json_agg(json_build_array(store_fname, checksum)), '[]')
@@ -81,16 +82,30 @@ def load_database(dump: Path, database: Path, image: str, *, production: bool = 
         if source.read(5) != b"PGDMP":
             raise LegacyImportError("Supply a PostgreSQL custom-format dump of the captured Odoo database.")
         source.seek(0)
-        output = subprocess.PIPE if production else subprocess.DEVNULL
-        result = subprocess.run(command, stdin=source, stdout=output, stderr=subprocess.DEVNULL, check=False)  # noqa: S603
+        result = subprocess.run(  # noqa: S603
+            command, stdin=source, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False
+        )
     if result.returncode:
         raise LegacyImportError("The isolated PostgreSQL load failed. Check the dump, its extensions and the database image.")
+    data_directory, _, rows = result.stdout.partition(b"\n")
+    check_loaded_cluster(database, PurePosixPath(os.fsdecode(data_directory)), production=production)
     if production:
         try:
-            return TypeAdapter(list[tuple[str, str]]).validate_json(result.stdout)
+            return TypeAdapter(list[tuple[str, str]]).validate_json(rows)
         except ValueError as error:
             raise LegacyImportError("Could not read the file-backed attachments from the loaded database.") from error
     return []
+
+
+def check_loaded_cluster(database: Path, data_directory: PurePosixPath, *, production: bool) -> None:
+    mount = PurePosixPath(DATA_PATH)
+    if not data_directory.is_relative_to(mount):
+        raise LegacyImportError("The database image keeps PostgreSQL outside its managed data mount.")
+    cluster = database / data_directory.relative_to(mount)
+    if not cluster.resolve().is_relative_to(database) or not (cluster / "global/pg_control").is_file():
+        raise LegacyImportError("PostgreSQL did not leave a cluster in the managed data mount. Check the database image.")
+    if production and not (cluster / SET_UP_COMPLETE).is_file():
+        raise LegacyImportError("The staged database setup did not complete.")
 
 
 def copy_filestore(source: Path, destination: Path) -> None:
@@ -122,9 +137,9 @@ def verify_attachments(filestore: Path, attachments: list[tuple[str, str]]) -> N
             with path.open("rb") as stream:
                 actual = file_digest(stream, lambda: sha1(usedforsecurity=False)).hexdigest()
         except OSError as error:
-            raise LegacyImportError("A loaded attachment is missing from the paired filestore.") from error
+            raise LegacyImportError(f"Attachment {name} is missing from the paired filestore.") from error
         if actual != checksum:
-            raise LegacyImportError("A loaded attachment does not match the paired filestore.")
+            raise LegacyImportError(f"Attachment {name} does not match the paired filestore.")
 
 
 def stage(arguments: argparse.Namespace) -> str:
@@ -133,6 +148,10 @@ def stage(arguments: argparse.Namespace) -> str:
         raise LegacyImportError("The import destination must be the absolute private staging directory.")
     if arguments.production_pair and arguments.destination.stat().st_mode & 0o077:
         raise LegacyImportError("The production staging directory must be private to its operator.")
+    if arguments.production_pair:
+        fence = arguments.writers_stopped_at
+        if fence is None or not fence.timestamp() < archive.ctime <= datetime.now(UTC).timestamp():
+            raise LegacyImportError("Stage production only from the checked archive taken after the writers stopped.")
     started = monotonic()
     with TemporaryDirectory(prefix=".legacy-", dir=arguments.destination) as pending:
         work = Path(pending)
@@ -146,14 +165,24 @@ def stage(arguments: argparse.Namespace) -> str:
         copy_filestore(arguments.filestore.resolve(strict=True), filestore)
         if arguments.production_pair:
             verify_attachments(filestore, attachments)
-            name = f"live-{uuid4().hex}"
+            capture = sha256(archive.volid.encode()).hexdigest()[:16]
+            name = f"live-{capture}-{uuid4().hex}"
             plain = work / "plain"
             plain.chmod(0o700)
-            plain.rename(arguments.destination / name)
+            publish_pair(plain, arguments.destination / name)
         else:
             name = package_for_testing(work, arguments.destination, arguments.registration, archive)
     print(f"PostgreSQL load took {loaded:.1f}s. Filestore and staging took {monotonic() - started - loaded:.1f}s.")  # noqa: T201
     return name
+
+
+def publish_pair(plain: Path, destination: Path) -> None:
+    try:
+        subprocess.run(["sync", "-f", plain], check=True)  # noqa: S603, S607
+        plain.rename(destination)
+        subprocess.run(["sync", "-f", destination], check=True)  # noqa: S603, S607
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise LegacyImportError("Could not publish the staged data. Check the staging mount before retrying.") from error
 
 
 def package_for_testing(work: Path, destination: Path, registration: int, archive: Archive) -> str:
@@ -196,10 +225,14 @@ def main() -> None:
     parser.add_argument("--filestore", type=Path, required=True)
     parser.add_argument("--destination", type=Path, required=True)
     parser.add_argument("--production-pair", action="store_true", help="Write a detached pair without issuing a testing receipt.")
+    parser.add_argument("--writers-stopped-at", help="Time the source writers stopped, in ISO 8601 with a UTC offset.")
     os.umask(0o022)
     try:
-        print(stage(parser.parse_args()))  # noqa: T201
-    except LegacyImportError as error:
+        arguments = parser.parse_args()
+        if arguments.writers_stopped_at is not None:
+            arguments.writers_stopped_at = TypeAdapter(AwareDatetime).validate_python(arguments.writers_stopped_at)
+        print(stage(arguments))  # noqa: T201
+    except (LegacyImportError, ValueError) as error:
         parser.exit(1, f"{error}\n")
 
 
