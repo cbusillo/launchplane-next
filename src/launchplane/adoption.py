@@ -12,7 +12,7 @@ from launchplane.data_set import variable_value
 from launchplane.docker_answers import ContainerHostRefused, attempting
 from launchplane.instance import LaneReading, WrittenRoute, new_generation
 from launchplane.judge import is_loaded_as_written
-from launchplane.legacy_load import StoppedPair, load_stopped_pair
+from launchplane.legacy_load import StoppedPair, fence_loader, load_stopped_pair
 from launchplane.public_check import lane_public_host
 
 type Digest = Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")]
@@ -294,6 +294,7 @@ def prepare_rehearsal(
         load_stopped_pair(host, copy, image, storage.directory(name) / "incoming")
         seconds = monotonic() - started
     finally:
+        fence_loader(host, storage.directory(name) / "incoming", image)
         storage.overlay("remove", name, "record", owner)
     proof = Adoption(
         product=lane.product,

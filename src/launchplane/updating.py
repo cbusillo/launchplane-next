@@ -384,7 +384,7 @@ def finish_step(move: Move, cancel: steps.Cancel | None) -> Decided:
     step = plan.decide_move(move, cancel)
     if isinstance(step, Done) and isinstance(step.answer, MoveResult) and step.answer.outcome is Outcome.PUBLIC_CHECK_FAILED:
         serving = move.instance(move.gate.candidate)
-        if protected and not (serving and plan.jobs_were_started(move, serving)):
+        if protected and (move.adoption_data or not (serving and plan.jobs_were_started(move, serving))):
             return steps.EditRoute(
                 move.lane.web_address,
                 BACK_SOON,
