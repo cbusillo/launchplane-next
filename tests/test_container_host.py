@@ -45,6 +45,7 @@ from launchplane.instance import (
     OnHost,
     ProxySeen,
     Reading,
+    RunningBackgroundService,
     Unread,
 )
 from launchplane.job_egress import EGRESS_STAMP, egress_name, egress_revision
@@ -1371,11 +1372,15 @@ def test_production_jobs_use_their_pair_and_private_settings_only(tmp_path: Path
     host = ContainerHost(RecordingDocker().as_client(), "test")
     run = Mock()
     monkeypatch.setattr(host, "run_part", run)
-    monkeypatch.setattr(host, "ensure_egress", Mock(return_value="jobs-egress"))
+    egress = Mock(return_value="jobs-egress")
+    monkeypatch.setattr(host, "ensure_egress", egress)
 
     host.start_background_service(target, "shop-web", use, list(JOBS_COMMAND))
 
     options = run.call_args.args[0]
+    jobs = target.run.jobs
+    assert jobs is not None
+    egress.assert_called_once_with(options.container, jobs.endpoints, verify_routes=True)
     assert options.volumes == {use.files: FILES_PATH}
     assert set(options.networks) == {use.network, "jobs-egress"}
     assert options.environment["FIXTURE_TOKEN"] == private_value
@@ -1386,3 +1391,29 @@ def test_production_jobs_use_their_pair_and_private_settings_only(tmp_path: Path
         assert "jobs-egress" not in web.networks
     with pytest.raises(ContainerHostRefused):
         host.start_background_service(target.model_copy(update={"lane": "testing"}), "shop-test", use, list(JOBS_COMMAND))
+
+
+def test_production_inventory_reports_when_the_jobs_egress_helper_disappears(monkeypatch: pytest.MonkeyPatch) -> None:
+    host = ContainerHost(RecordingDocker().as_client(), "test")
+    name = "shop-production-background-service"
+    network = egress_name(name)
+    job = RunningBackgroundService(
+        product="shop",
+        lane="production",
+        build="shop:a",
+        container=name,
+        state=InstanceState.RUNNING,
+        networks=(DATA_SET_NETWORK, network),
+        running_for_seconds=60,
+        instance="shop-production",
+    )
+    listing = Mock(return_value=[container(network, "egress", [network])])
+    monkeypatch.setattr(host.client.api, "containers", listing)
+
+    [healthy] = host.read_jobs_egress([job])
+    listing.return_value = []
+    [disconnected] = host.read_jobs_egress([job])
+
+    assert healthy.egress_running is True
+    assert disconnected.egress_running is False
+    assert disconnected.state == healthy.state

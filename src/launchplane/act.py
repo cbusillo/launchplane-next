@@ -35,6 +35,7 @@ from launchplane.instance import (
     Unread,
     Verdict,
     WrittenRoute,
+    background_service_container_of,
     lane_at_address,
     new_container_name,
     new_data_set_name,
@@ -330,6 +331,16 @@ def run_update(host: InstanceHost, action: steps.Update, by: Witness) -> steps.U
     return steps.UpdateRefused(action.container, plan.failure_report(why, "\n".join(ran.output.splitlines()[-LOG_TAIL_LINES:])))
 
 
+def start_background(host: InstanceHost, _proxy: Proxy, step: steps.StartBackgroundService, by: Witness) -> Event | None:
+    try:
+        host.start_background_service(step.target, step.instance, step.use, list(step.command), step.generation, by)
+    except ContainerHostRefused as error:
+        if step.target.lane == "production" and step.target.run.jobs is not None:
+            return steps.BackgroundServiceRefused(background_service_container_of(step.instance), str(error))
+        raise
+    return None
+
+
 TAKE: Final[dict[type, Callable[[InstanceHost, Proxy, Any, Witness], object]]] = {
     steps.ConnectTestingWebsite: lambda host, _proxy, step, _by: host.connect_testing_website(step.container, step.endpoints),
     steps.StartProxy: lambda _host, proxy, _step, _by: proxy.start(),
@@ -362,9 +373,7 @@ TAKE: Final[dict[type, Callable[[InstanceHost, Proxy, Any, Witness], object]]] =
     steps.StartInstance: lambda host, _proxy, step, by: host.start_instance(
         step.target, step.container, step.use, step.generation, by
     ),
-    steps.StartBackgroundService: lambda host, _proxy, step, by: host.start_background_service(
-        step.target, step.instance, step.use, list(step.command), step.generation, by
-    ),
+    steps.StartBackgroundService: start_background,
     steps.Retire: lambda host, _proxy, step, by: host.retire_instance(step.container, by),
     steps.Abandon: lambda _host, proxy, step, _by: proxy.gate.abandon(step.web_address, step.generation),
     steps.StopPart: lambda host, _proxy, step, by: host.stop_part(step.container, by),
@@ -490,6 +499,7 @@ def settle[Answer](
             witness.hold()
             time.sleep(POLL_SECONDS)
             rereads += 1
+            done.extend(step.remembered())
             continue
         if isinstance(step, Stop):
             raise stopped_at(step, unread)
@@ -1532,6 +1542,7 @@ class Lanes:
             attempt,
             verdict,
             earlier_problems=by.earlier_problems,
+            previous_starts=by.previous_starts,
         )
 
     def refresh(self, request: Request, attempt: int, witness: Witness = NOBODY) -> MoveResult:

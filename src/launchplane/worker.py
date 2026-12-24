@@ -381,6 +381,7 @@ class Worker:
             witness,
             look=self.reading_back(kept, witness.attempt),
             previous_stops=parts_commanded(kept, "stop"),
+            previous_starts=parts_commanded(kept, "start"),
             failed_bot_restarts=failed_bot_restarts(kept),
             outside_ready=outside_ready,
             outside_placed=outside_placed,

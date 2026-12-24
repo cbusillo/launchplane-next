@@ -1302,7 +1302,7 @@ class ContainerHost:
         private = self.read_private_inputs(target.product, jobs.lane, dict(jobs.settings))
         networks: dict[str, list[str]] = {use.network: []}
         if jobs.endpoints:
-            networks[self.ensure_egress(name, jobs.endpoints)] = []
+            networks[self.ensure_egress(name, jobs.endpoints, verify_routes=jobs.lane == "production")] = []
         labels = options.labels | {SECRET_VARIABLES_LABEL: ",".join(sorted(private))}
         return replace(
             options,
@@ -1312,9 +1312,11 @@ class ContainerHost:
             environment=options.environment | private | {"ODOO_MAX_CRON_THREADS": "1"},
         )
 
-    def ensure_egress(self, service: str, approved: tuple[TestEndpoint, ...], *, stopped_bot: bool = False) -> str:
+    def ensure_egress(
+        self, service: str, approved: tuple[TestEndpoint, ...], *, stopped_bot: bool = False, verify_routes: bool = False
+    ) -> str:
         name = egress_name(service)
-        revision = egress_revision(approved)
+        revision = egress_revision(approved, verify_routes=verify_routes)
         found = self.find_container(name)
         stale = found is not None and found.labels.get(EGRESS_STAMP) != revision
         if stale and not (stopped_bot and found and found.labels.get(EGRESS_STAMP)):
@@ -1323,10 +1325,10 @@ class ContainerHost:
             )
         if not stale and found is not None and found.status == "running":
             self.ensure_network(name, quiet=True)
-            self.await_egress(name, approved)
+            self.await_egress(name, approved, verify_routes=verify_routes)
             return name
         try:
-            config = routes_for(approved)
+            config = routes_for(approved, verify_routes=verify_routes)
         except DestinationUnavailable as error:
             raise ContainerHostRefused(str(error)) from error
         self.images.ensure(TRAEFIK_IMAGE)
@@ -1337,16 +1339,18 @@ class ContainerHost:
             found = None
         if found is None:
             networks = {EGRESS_OUTSIDE: [], name: [each.hostname for each in approved]}
-            options = RunOptions(TRAEFIK_IMAGE, name, {EGRESS_STAMP: revision}, networks, command_for(approved))
+            options = RunOptions(
+                TRAEFIK_IMAGE, name, {EGRESS_STAMP: revision}, networks, command_for(approved, verify_routes=verify_routes)
+            )
             found = self.create(options)
         path = PurePosixPath(EGRESS_RULES)
         found.put_archive(str(path.parent), tar_of(path.name, config))  # pyright: ignore[reportUnknownMemberType]
         found.start()
-        self.await_egress(name, approved)
+        self.await_egress(name, approved, verify_routes=verify_routes)
         return name
 
-    def await_egress(self, name: str, approved: tuple[TestEndpoint, ...]) -> None:
-        flags = readiness_flags(approved)
+    def await_egress(self, name: str, approved: tuple[TestEndpoint, ...], *, verify_routes: bool = False) -> None:
+        flags = readiness_flags(approved, verify_routes=verify_routes)
         if not flags:
             return
         deadline = self.clock() + EGRESS_READY_SECONDS
@@ -1725,20 +1729,8 @@ class ContainerHost:
                         self.refuse_shared_lane_identity(product, lane, private)
                         self.refuse_running_identity(private, container)
                         self.bot_egress(product, lane, volume, container)
-                if found.labels.get(LANE_LABEL) == "production" and found.labels.get(PART_LABEL) == "background-service":
-                    self.restart_jobs_egress(found)
                 with sent(by, "start", container, already=found.status == "running"):
                     found.start()
-
-    def restart_jobs_egress(self, part: Container) -> None:
-        name = egress_name(part.name or "")
-        if name not in part.attrs.get("NetworkSettings", {}).get("Networks", {}):
-            return
-        helper = self.find_container(name)
-        if helper is None or not helper.labels.get(EGRESS_STAMP):
-            raise ContainerHostRefused(f"The outside connections for {part.name} are missing. Replace the jobs part.")
-        if helper.status in STOPPED:
-            helper.start()
 
     def stop_part(self, container: str, by: Witness = NOBODY) -> None:
         self.stop(container, RETIRE_GRACE_SECONDS, by)

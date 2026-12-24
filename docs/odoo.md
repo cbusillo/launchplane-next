@@ -323,7 +323,7 @@ with STARTTLS, uses a declared private address and a dedicated port. Only the pr
 
 Under `production_jobs.settings`, map each application environment variable to a file name under the executor's
 production settings directory at `<product>/production`. Use a new file name when changing a value and release
-the updated declaration through the ordinary gate. The executor delivers the values only to this jobs part.
+a new build with the updated declaration. Keep the earlier file available for release recovery. The executor delivers the values only to this jobs part.
 Odoo also reads settings already present in the production database. Keep test approvals under `odoo.testing`.
 
 Odoo owns cron and mail retry state. If SMTP accepts a message just before the jobs process loses its database connection,

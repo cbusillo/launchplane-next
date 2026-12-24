@@ -19,6 +19,9 @@ from launchplane.plan import (
     sentences,
     unread_route,
 )
+from launchplane.plan import (
+    background_service_step as reconcile_background_service,
+)
 from launchplane.product import Product
 from launchplane.steps import (
     Action,
@@ -35,6 +38,7 @@ from launchplane.steps import (
     MaintenanceOutcome,
     MaintenanceResult,
     ReadLog,
+    ReadPageAgain,
     StartBackgroundService,
     StartRefused,
     StartStopped,
@@ -42,7 +46,6 @@ from launchplane.steps import (
     StopDatabase,
     StopPart,
     TooLate,
-    Wait,
 )
 
 STARTED_AGAIN: Final = {Kind.STOPPED, Kind.NOT_RUNNING, Kind.UNSTEADY}
@@ -247,30 +250,19 @@ def bring_back(
 
 def resume_jobs(judged: Judgement, product: Product, done: tuple[Event, ...]) -> Action | Stop | None:
     lane = judged.lane
-    if not product.has_production_jobs(lane.lane):
-        return None
     serving = lane.active
     if serving is None or lane.route.in_maintenance:
-        return Wait("Waiting for the original production route before resuming its scheduled jobs.")
+        return Stop("The original production route is unconfirmed. Its scheduled jobs are stopped.")
     if failure := lane.web_address_failure:
-        return Wait(f"Waiting to resume production scheduled jobs after the public check failed. {failure.why}")
-    containers = {part.container for part in lane.background_services}
-    for event in done:
-        if isinstance(event, BackgroundServiceRefused | StartRefused) and event.container in containers:
-            return Stop(f"Production scheduled jobs could not resume. {event.report}")
-    if not containers:
-        return replace_missing_jobs(judged, product, serving, done)
-    return background_service_step(judged, done)
-
-
-def replace_missing_jobs(judged: Judgement, product: Product, serving: RunningInstance, done: tuple[Event, ...]) -> Action | Stop:
-    lane = judged.lane
+        if not any(isinstance(event, ReadPageAgain) and event.once for event in done):
+            return ReadPageAgain(failure.why, once=True)
+        return Stop(f"The original production route failed its public check. Its scheduled jobs are stopped. {failure.why}")
     if (
         not serving.build
         or not isinstance(serving.generation, str)
         or not product.matches_revision(serving.settings_revision, lane.lane)
     ):
-        return Stop("The scheduled jobs part is missing. The serving build and settings must be confirmed before replacing it.")
+        return Stop("Production must confirm the serving build and settings before it can resume scheduled jobs.")
     use = prepared(judged, serving.data_set, None, product, done)
     if not isinstance(use, DataSetUse):
         return use or Stop("Production scheduled jobs need the serving instance's paired data.")
@@ -281,7 +273,8 @@ def replace_missing_jobs(judged: Judgement, product: Product, serving: RunningIn
         run=product.run_for(lane.lane),
         settings_revision=serving.settings_revision,
     )
-    return StartBackgroundService(target, serving.container, use, product.background_command(lane.lane), serving.generation)
+    start = StartBackgroundService(target, serving.container, use, product.background_command(lane.lane), serving.generation)
+    return reconcile_background_service(judged, start, done)
 
 
 def decide_end(

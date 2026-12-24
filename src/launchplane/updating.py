@@ -8,7 +8,7 @@ from launchplane.backup import BackupFacts
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.copying import Copying
 from launchplane.instance import BACK_SOON, DataSet, DataSetUse, InstanceState, LaneReading, RunningInstance, Verdict, WrittenRoute
-from launchplane.judge import Judgement, Work, bot_mount_of, is_loaded_as_written, judge
+from launchplane.judge import Judgement, Kind, Work, bot_mount_of, is_loaded_as_written, judge
 from launchplane.odoo import Odoo
 from launchplane.plan import Move
 from launchplane.product import Product
@@ -183,9 +183,13 @@ def frozen_step(move: Move, of: Copying, cancel: steps.Cancel | None) -> Decided
 
 
 def on_original(of: Copying, move: Move) -> Copying:
-    if move.original is None:
-        return of
-    return replace(of, product=move.original, judged=judge(move.lane, move.original, Work.MOVE))
+    product = move.original or of.product
+    judged = judge(move.lane, product, Work.MOVE) if move.original is not None else of.judged
+    if product.has_production_jobs(move.lane.lane):
+        health = {Kind.NO_BACKGROUND_SERVICE, Kind.STOPPED, Kind.NOT_RUNNING, Kind.UNSTEADY}
+        replaceable = {finding for finding in judged.about_background_services() if finding.kind in health}
+        judged = replace(judged, findings=tuple(finding for finding in judged.findings if finding not in replaceable))
+    return replace(of, product=product, judged=judged)
 
 
 def backup_facts(move: Move, data_set: str | None) -> BackupFacts | None:
@@ -379,7 +383,8 @@ def finish_step(move: Move, cancel: steps.Cancel | None) -> Decided:
         return finish_release_rollback(move)
     step = plan.decide_move(move, cancel)
     if isinstance(step, Done) and isinstance(step.answer, MoveResult) and step.answer.outcome is Outcome.PUBLIC_CHECK_FAILED:
-        if protected:
+        serving = move.instance(move.gate.candidate)
+        if protected and not (serving and plan.jobs_were_started(move, serving)):
             return steps.EditRoute(
                 move.lane.web_address,
                 BACK_SOON,

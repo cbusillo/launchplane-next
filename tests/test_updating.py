@@ -2622,7 +2622,8 @@ def test_public_failure_cannot_start_candidate_jobs_and_reopens_the_original_job
             checked_candidates.append(container)
             assert all(part.state is STOPPED for part in proxy.host.background_services.values())
             return PageFailure(PageState.DOWN, "fixture public failure")
-        if checked_candidates and proxy.host.background_services[old_jobs].state is STOPPED:
+        jobs = proxy.host.background_services.get(old_jobs)
+        if checked_candidates and jobs is not None and jobs.state is STOPPED:
             assert proxy.loaded_to(address) == old
             if not reopening_probes:
                 reopening_probes.append(container)
@@ -2643,11 +2644,8 @@ def test_public_failure_cannot_start_candidate_jobs_and_reopens_the_original_job
             writes=ReleaseWriteCheck(lambda _position: None, lambda _position: None),
         )
 
-    with pytest.raises(Waiting, match="fixture brief interruption"):
-        release(1)
+    result = release(1)
     assert reopening_probes == [old]
-    assert proxy.host.background_services[old_jobs].state is STOPPED
-    result = release(2)
 
     assert checked_candidates and result.outcome is Outcome.PUBLIC_CHECK_FAILED
     assert proxy.loaded_to(address) == old
@@ -2655,7 +2653,8 @@ def test_public_failure_cannot_start_candidate_jobs_and_reopens_the_original_job
     assert proxy.host.background_services[old_jobs].state is InstanceState.RUNNING
 
 
-def test_public_failure_after_jobs_start_waits_without_rolling_back(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("outage", [False, True])
+def test_public_failure_after_jobs_start_rechecks_and_never_rolls_back(monkeypatch: pytest.MonkeyPatch, outage: bool) -> None:
     facts = TK.model_dump(mode="json")
     facts["odoo"]["production_jobs"] = {}
     product = Product.model_validate(facts)
@@ -2666,9 +2665,14 @@ def test_public_failure_after_jobs_start_waits_without_rolling_back(monkeypatch:
     original = proxy.host.instances[old]
     check = proxy.why_web_address_fails
     flaky: list[str] = []
+    proxy.host.background_services.clear()
 
     def public_check(site: str, container: str, port: int = 80, health_path: str = "/") -> PageFailure | None:
-        if container != old and not flaky and any(job.instance == container for job in proxy.host.background_services.values()):
+        if (
+            container != old
+            and (not flaky or outage)
+            and any(job.instance == container for job in proxy.host.background_services.values())
+        ):
             flaky.append(container)
             return PageFailure(PageState.DOWN, "fixture public failure")
         return check(site, container, port, health_path)
@@ -2687,12 +2691,9 @@ def test_public_failure_after_jobs_start_waits_without_rolling_back(monkeypatch:
             writes=ReleaseWriteCheck(lambda _position: None, lambda _: pytest.fail("The release must keep current data.")),
         )
 
-    with pytest.raises(Waiting, match="fixture public failure"):
-        release(1)
-    assert flaky == [proxy.loaded_to(address)]
+    result = release(1)
+    assert result.outcome is (Outcome.PUBLIC_CHECK_FAILED if outage else Outcome.SWITCHED)
+    assert flaky and set(flaky) == {proxy.loaded_to(address)}
     [jobs] = proxy.host.background_services.values()
     assert jobs.instance == proxy.loaded_to(address)
     assert jobs.state is InstanceState.RUNNING
-
-    assert release(2).outcome is Outcome.SWITCHED
-    assert set(proxy.host.background_services) == {jobs.container}
