@@ -167,22 +167,26 @@ A failure answers `check failed` with what the check read, the candidate is remo
 
 ## A release that updates
 
+Current releases [merge the checked overlay into the base](copying.md) and
+serve from it. The linked copy steps and cleanup rules describe the earlier
+per-volume copier.
+
 A build change with installed local addons is made on a copy taken inside the release's own freeze. Visitors get the back soon page from before the lane is stopped until the release switches or gives up. The first move of a new lane and a move to the build already serving use [the ordinary move](the-move.md) unless a separate protection or settings change requires a copy.
 
 It reads the host and the proxy before every step, asks [the gate](the-move.md#the-gate), and takes the first of these that applies.
 
-1. **Freeze and copy,** as [a copy of a lane's data](copying.md#what-it-does) does it, steps 1 to 5: the copy's two volumes are made, the web address is sent to the back soon page, the background service, the web part and the database server are stopped, and each volume is copied and compared. The lane must have exactly one instance, receiving visitors, with nothing found about it.
+1. **Freeze and copy,** as [a copy of a lane's data][earlier-copy-steps] does it, steps 1 to 5: the copy's two volumes are made, the web address is sent to the back soon page, the background service, the web part and the database server are stopped, and each volume is copied and compared. The lane must have exactly one instance, receiving visitors, with nothing found about it.
 2. **Give the copy a network and a database server.** Verify the mounted clone’s origin, generation and both volume bindings before starting a server on it.
 3. **Update, once, before anything of the new build serves.** The new build is run once, to its end, on the copy: `timeout 600 /odoo/odoo-bin --update <modules> --stop-after-init --no-http`, in a container of its own named `<product>-<lane>-<12 hex digits>-update` and marked `launchplane.part=update`. It runs as an instance of the build does, with the kind's settings, a login of its own to the copy's database server and the copy's files volume, and no scheduled job. It is on the copy's network alone, which has no way out and where the proxy sends nobody, and Docker never starts it again. Neither volume of the data set that was copied is mounted in it or reachable from it. Launchplane waits for it to end, reads its exit code and its last 20 lines, and removes it. It is sent once by a request and never again.
 4. **Start the candidate,** once, and only after the update has ended with code 0: the new build's own start, `/odoo/odoo-bin`, on the copy's database server through a login of its own, the copy's files volume, the copy's network and the lane's. Whatever that start does before it answers, it does on data the build has updated. Until here the host has had no web process of the new build.
 5. **Check the candidate,** with [the check](#the-check) whole: it answers `health_path` for 3 s, every declared module is installed, the declared attachment is there once with its bytes, and Docker has not started it again since it was started. A candidate whose first process ended fails, also when what Docker started in its place passes everything else. This is asked of this candidate alone: the original coming back, and the instance of a first move or of a release that does not update, are checked as on any move, however often Docker has started them again.
-6. **Switch,** by asking the gate, once. Then the instance the release replaced is removed. Its data set is kept, both volumes and its stopped database server, and shows on the page as it is: the server `exited`, the note `Kept: the last release replaced it.`, and the lane `good`. Last, [every older copy of the lane is deleted](copying.md#old-copies-go).
+6. **Switch,** by asking the gate, once. With the earlier per-volume copier, the replaced instance was removed and its data set kept with both volumes and its stopped database server. The page showed the server as `exited`, the note `Kept: the last release replaced it.`, and the lane as `good`. The release then [deleted older copies of the lane][earlier-copy-removal].
 
 **Giving up.** If the copy is given up, the update ends with an error or runs out of time, the check fails, or a cancel wins at the gate, what the release started on the copy is taken through the gate and removed, the copy's database server is stopped, and the lane is brought back as [ending maintenance](maintenance.md#out-of-maintenance) does: the original database server, the original instance, its check, and last the route. Only then does the request end. After an update that did not end with code 0, no candidate was ever started. The copy is kept, with its network and its stopped server, and is never used again. The next release of the lane that switches deletes it.
 
 | `outcome` | Status | Meaning |
 | --- | --- | --- |
-| `switched` | 200 | The web address sends visitors to the new build on the updated copy. `data_set` names the copy. |
+| `switched` | 200 | The web address sends visitors to the new build. `data_set` names the serving data set. |
 | `not updated` | 422 | Nothing was switched, and the lane serves from its own data again. `error` says why: what the update wrote last, why the copy was given up, or that an earlier attempt did not finish. |
 | `check failed` | 422 | The update ran and the candidate failed its check. Nothing was switched, and the lane serves from its own data again. `error` has what the check read. |
 
@@ -203,7 +207,7 @@ The data set of an Odoo lane has a files volume beside the database's: `launchpl
 - **The shared Odoo tools cannot start Odoo on a lane's login.** `run_odoo_startup.py` of `odoo-devkit` connects to the database `postgres`, which a lane's login is refused. It waited there until stopped, with 66 refusals in the server's log. So an instance runs Odoo's server directly, and none of that script's work is done: no install of missing modules, no website settings, no admin password. Its module update will meet the same refusal.
 - **Without `first_start`, the seed above is a person's work.** The update of a release updates modules that are installed, and installs none.
 - **The check knows nothing of a product's records.** It requires the declared modules and the declared attachment's bytes. That a lead became an opportunity on its team is read by `tests/test_bed_tk_update.py`, on the updated copy before the switch and at the web address after it, and by nothing in Launchplane.
-- **A release that switched leaves the data set it replaced,** both volumes, its network and its stopped database server, until the next one switches. A retire cannot delete it while the copy made from it is on the host, which is what the lane serves. One that gave up leaves its copy the same way, and the next release that switches [deletes it](copying.md#old-copies-go).
+- **The earlier per-volume copier kept the data set the release replaced,** including both volumes, its network and its stopped database server. While the lane served from the copy, the original could not be retired. A release that gave up kept its copy. The next release that switched [deleted it][earlier-copy-removal].
 - **The update has 600 s,** chosen with nothing measured at real size, and the back soon page shows for that long. When it runs out the request ends `not updated`. Only the last 20 lines it wrote are kept.
 - **What runs the update is among the lane's `instances` in `GET /running`,** with `is_update`, and has a row `Update` on the card for as long as it is on the host. It is held to its data set's network alone and is no finding while it runs. Its lines in the request are `make`, `start`, `stop` and `remove` of the name that ends `-update`.
 - **A candidate restarted by hand, or replaced under its own name, before its check is not told from the first.** Only Docker's own count of restarts is read. Nothing of Launchplane does either.
@@ -237,7 +241,7 @@ On November 24, on the scratch host, with TK's build `sha256:0e2ad09f…` of com
 | A move of the seeded lane to the build | 17.4 s. Asked again: 1.7 s |
 | A move that fails its check | 30 s on a database never installed in |
 | `tests/test_bed_odoo.py`, 8 tests | 2 min 19 s |
-| A copy of the lane's two volumes, from the first back soon answer at the web address to both copies confirmed | 3.9 to 4.2 s, for a database volume of 3,242 files and 141 MB, the database `app` being 47 MB, and a files volume of 110 files and 4.6 MB. The rest is in [a copy of a lane's data](copying.md#measured) |
+| A copy of the lane's two volumes, from the first back soon answer at the web address to both copies confirmed | 3.9 to 4.2 s, for a database volume of 3,242 files and 141 MB, the database `app` being 47 MB, and a files volume of 110 files and 4.6 MB. The rest is in [a copy of a lane's data][earlier-copy-measurements] |
 
 On November 25, on the scratch host, a release from that build to `sha256:f0b8a27b…` of commit `ec5895d`, updating `tk_website`, left alone:
 
@@ -246,11 +250,11 @@ On November 25, on the scratch host, a release from that build to `sha256:f0b8a2
 | From the first back soon answer at the web address to the first answer of the new instance there | 20.9 s and 20.1 s, two runs. A third took 35.9 s while the scratch host's load average was 18 to 22 from other work, with every step slower: the update 12.6 s and the check 9.6 s. `/web/login` was asked every 0.05 s, from the scratch host itself |
 | What was copied and updated | A database `app` of 49,206,975 bytes, and a files volume of 125 files and 4,588,484 bytes |
 | Of that, by the request's lines in the first run | Stopping Odoo 0.8 s, stopping the database server 1.4 s, copying and comparing the database volume 1.7 s and the files volume 0.9 s, the copy's network and database server 1.2 s, the candidate's login and start 0.9 s, the update 6.5 s, the check 6.5 s, the switch 0.7 s |
-| The same, later that day, with [the copier that shares blocks](copying.md#measured) and three older copies deleted after the switch | 21.8 s, one run. `tests/test_bed_tk_update.py` took 4 min 25 s, twice |
+| The same, later that day, with [the copier that shares blocks][earlier-copy-measurements] and three older copies deleted after the switch | 21.8 s, one run. `tests/test_bed_tk_update.py` took 4 min 25 s, twice |
 | A release whose update fails, from the first back soon answer to the original answering again | Not measured |
 | `tests/test_bed_tk_update.py`, 5 tests | 4 min 7 s and 4 min 11 s, and 7 min 18 s under that load |
 
-Later on November 25, on the scratch host, the same release once more, from the same seed, before and after the update was moved in front of the candidate's start. Both revisions copy with [the copier that shares blocks](copying.md#measured). Each time is from the first back soon answer at the web address to the first answer of the new instance there, with `/web/login` asked every 0.05 s from the scratch host itself. The load average is the scratch host's, from other work and from the watch's own.
+Later on November 25, on the scratch host, the same release once more, from the same seed, before and after the update was moved in front of the candidate's start. Both revisions copy with [the copier that shares blocks][earlier-copy-measurements]. Each time is from the first back soon answer at the web address to the first answer of the new instance there, with `/web/login` asked every 0.05 s from the scratch host itself. The load average is the scratch host's, from other work and from the watch's own.
 
 | | `f891a17`: the candidate started, the update run beside it | `5caec07` and `d0c7dd2`, which differ in no step: the update run to its end, then the candidate started |
 | --- | --- | --- |
@@ -331,3 +335,7 @@ Keep test approvals under `odoo.testing`.
 
 Odoo owns cron and mail retry state. If SMTP accepts a message just before the jobs process loses its database connection,
 read the relay receipt and the Odoo queue before retrying that message. Delivery in that interval can be uncertain.
+
+[earlier-copy-steps]: https://github.com/cbusillo/launchplane-next/blob/f891a17dcd5b850b61f27154722fb75c03807fc8/docs/copying.md#what-it-does
+[earlier-copy-removal]: https://github.com/cbusillo/launchplane-next/blob/f891a17dcd5b850b61f27154722fb75c03807fc8/docs/copying.md#old-copies-go
+[earlier-copy-measurements]: https://github.com/cbusillo/launchplane-next/blob/f891a17dcd5b850b61f27154722fb75c03807fc8/docs/copying.md#measured
