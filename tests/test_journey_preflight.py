@@ -1,8 +1,10 @@
 import json
 from contextlib import nullcontext
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
+import requests
 
 from tests import journey_host
 from tests.journey_host import TAG, TEMPLATE_TAG, BedHost
@@ -72,17 +74,28 @@ def test_booking_retires_the_executor_when_the_scope_probe_fails(monkeypatch: py
     host.preflight = Mock()
     host.verify_executor_scope = Mock(return_value=(104, 117))
     host.verify_executor_access = Mock(side_effect=RuntimeError("scope probe refused"))
-    host.remote = Mock(side_effect=['{"value":"fixture-secret"}', "{}", '[{"tokenid":"executor","expire":1}]'])
+    now = 200
+    expires = now + journey_host.EXECUTOR_BACKSTOP_SECONDS
+    host.remote = Mock(
+        side_effect=[
+            '{"value":"fixture-secret"}',
+            json.dumps([{"tokenid": "executor", "expire": expires}]),
+            "{}",
+            '[{"tokenid":"executor","expire":1}]',
+        ]
+    )
     control = Mock()
     monkeypatch.setattr(journey_host, "on_control", control)
     monkeypatch.setattr(journey_host, "odoo_exec", Mock(return_value="1000"))
     monkeypatch.setattr(journey_host, "book_beds", Mock(return_value=nullcontext(Mock(poll=Mock(return_value=None)))))
+    monkeypatch.setattr(journey_host, "time", lambda: float(now))
 
     with pytest.raises(RuntimeError, match="scope probe refused"), host.booking():
         host.activate_executor()
 
-    rotated, revoked, readback = host.remote.call_args_list
+    rotated, _, revoked, readback = host.remote.call_args_list
     assert "--regenerate" in rotated.args
+    assert rotated.args[8:10] == ("--expire", str(expires))
     assert revoked.args[6:8] == ("--expire", "1")
     assert readback.args[:3] == ("pveum", "user", "token")
     installed = next(call for call in control.call_args_list if call.kwargs.get("given"))
@@ -91,3 +104,29 @@ def test_booking_retires_the_executor_when_the_scope_probe_fails(monkeypatch: py
     assert not host.executor_active
     assert host.lock is None
     host.receipt.record.assert_any_call("bed executor token retired", {"expired": True, "file_removed": True})
+
+
+@pytest.mark.parametrize("negative_response", [403, 200])
+def test_worker_checks_response_status_and_refuses_access_outside_the_pool(
+    negative_response: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = object.__new__(BedHost)
+    host.attachment, host.origin, host.node, host.guest = "test-guest", "https://test.example", "test", 399
+    host.receipt = Mock()
+    execute = Mock()
+    monkeypatch.setattr(journey_host, "odoo_exec", execute)
+    host.verify_executor_access((104, 117))
+    assert execute.call_args.args == ("worker", "/venv/bin/python", "-")
+
+    client = Mock(headers={})
+    client.get.side_effect = [nullcontext(Mock(status_code=status)) for status in (200, negative_response, 403)]
+    monkeypatch.setattr(requests, "Session", lambda: nullcontext(client))
+    monkeypatch.setattr(Path, "read_text", Mock(return_value="fixture-secret"))
+    source = execute.call_args.kwargs["given"]
+    if negative_response != 403:
+        with pytest.raises(SystemExit, match="Expected executor scope HTTP 403, received HTTP 200"):
+            exec(source)  # noqa: S102
+        return
+    exec(source)  # noqa: S102
+    assert client.get.call_count == 3
+    assert all(not call.kwargs["allow_redirects"] for call in client.get.call_args_list)

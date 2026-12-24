@@ -20,7 +20,8 @@ The Journey fixture reissues the retired disposable pool executor token under
 the bed lock. Its private configuration names the existing out-of-pool guest
 IDs in `executor_denied_guests`. It checks a read of its own guest and a 403
 for each listed guest. Retirement expires the token and removes its worker
-file, including after a failed run.
+file, including after a failed run. The token also has a six-hour expiry
+in case cleanup cannot reach the host.
 
 The prior trials measured overlay setup, refusals, merge-back and restores on invented data. See the step issue for the full-size proof on restored OPW data. [Overlay trial](https://github.com/cbusillo/launchplane-next/issues/178) · [Merge-back trial](https://github.com/cbusillo/launchplane-next/issues/179) · [Step 66](https://github.com/cbusillo/launchplane-next/issues/191)
 

@@ -8,7 +8,7 @@ import subprocess
 from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
-from time import monotonic, sleep
+from time import monotonic, sleep, time
 from typing import Any, cast
 from urllib.parse import urlsplit
 
@@ -23,6 +23,7 @@ TAG = "lp-throwaway"
 TEMPLATE_TAG = "lp-template"
 EXECUTOR = "executor"
 EXPIRED = 1
+EXECUTOR_BACKSTOP_SECONDS = 6 * 60 * 60
 
 
 class BedHost:
@@ -49,6 +50,7 @@ class BedHost:
         self.name = ""
         self.binding_prepared = False
         self.executor_active = False
+        self.executor_expiry = EXPIRED
         self.lock: subprocess.Popen[str] | None = None
         if (
             self.cc % 2
@@ -223,7 +225,8 @@ class BedHost:
         if {row["path"] for row in acls if row["ugid"] == token} != {f"/pool/{self.pool}"}:
             raise RuntimeError("The executor's only existing grant must be on the throwaway pool.")
         metadata = self.executor_metadata()
-        if metadata.get("privsep") != 1 or metadata.get("expire") != EXPIRED:
+        expiry = metadata.get("expire")
+        if metadata.get("privsep") != 1 or type(expiry) is not int or not 0 < expiry <= int(time()):
             raise RuntimeError("The privilege-separated throwaway executor must read back retired before rotation.")
         return self.verify_executor_guests()
 
@@ -232,7 +235,12 @@ class BedHost:
         owned = {self.cc, self.scratch, self.guest}
         pool = json.loads(self.remote("pvesh", "get", f"/pools/{self.pool}", "--output-format", "json"))["members"]
         tagged = {vmid for vmid in owned if TAG in nodes.get(vmid, {}).get("tags", "").split(";")}
-        if {row["vmid"] for row in pool if "vmid" in row} != owned or tagged != owned or nodes[self.guest].get("name") != self.name:
+        if (
+            {row["vmid"] for row in pool if "vmid" in row} != owned
+            or any("vmid" not in row and row.get("storage") != self.storage for row in pool)
+            or tagged != owned
+            or nodes[self.guest].get("name") != self.name
+        ):
             raise RuntimeError("Only this run's tagged guests may be in the executor's pool.")
         configured = self.settings.get("executor_denied_guests")
         denied = cast(list[object], configured) if isinstance(configured, list) else []
@@ -248,8 +256,9 @@ class BedHost:
         denied = self.verify_executor_scope()
         uid, gid = (int(odoo_exec("worker", "id", flag)) for flag in ("-u", "-g"))
         root = Path(odoo_directory()) / "private/guest-access" / self.attachment
-        on_control(f"mkdir -m 0700 -- {shlex.quote(str(root))}")
+        self.executor_expiry = int(time()) + EXECUTOR_BACKSTOP_SECONDS
         self.executor_active = True
+        on_control(f"mkdir -m 0700 -- {shlex.quote(str(root))}")
         reply = self.remote(
             "pveum",
             "user",
@@ -260,7 +269,7 @@ class BedHost:
             "--regenerate",
             "1",
             "--expire",
-            "0",
+            str(self.executor_expiry),
             "--output-format",
             "json",
         )
@@ -288,35 +297,47 @@ with Session() as checks:
     for vmid, expected in {[(self.guest, 200), *((guest, 403) for guest in denied)]!r}:
         address = {self.origin.rstrip("/")!r} + f"/api2/json/nodes/{self.node}/lxc/{{vmid}}/config"
         with checks.get(address, timeout=15, allow_redirects=False, stream=True) as response:
-            status = response.status
+            status = response.status_code
         if status != expected:
             raise SystemExit(f"Expected executor scope HTTP {{expected}}, received HTTP {{status}}.")
 """
-        odoo_exec("worker", "python3", "-", given=source)
+        odoo_exec("worker", "/venv/bin/python", "-", given=source)
         self.receipt.record("scoped token verified", {"bed": 200, "outside_pool": [403] * len(denied)})
 
     def revoke_executor(self) -> None:
         if not self.executor_active:
             return
-        self.require_booking()
-        self.remote(
-            "pveum",
-            "user",
-            "token",
-            "modify",
-            self.executor_account(),
-            EXECUTOR,
-            "--expire",
-            str(EXPIRED),
-            "--output-format",
-            "json",
-        )
-        if self.executor_metadata().get("expire") != EXPIRED:
-            raise RuntimeError("The disposable executor token did not read back expired.")
+        if self.lock is not None and self.lock.poll() is None:
+            self.retire_executor()
+        else:
+            with book_beds(str(self.ssh), self.host):
+                self.retire_executor()
+
+    def retire_executor(self) -> None:
         root = shlex.quote(str(Path(odoo_directory()) / "private/guest-access" / self.attachment))
-        on_control(
-            f"test ! -L {root} && rm -f -- {root}/proxmox.token && if test -d {root}; then rmdir -- {root}; fi && test ! -e {root}"
-        )
+        try:
+            expiry = self.executor_metadata().get("expire")
+            if expiry == self.executor_expiry:
+                self.remote(
+                    "pveum",
+                    "user",
+                    "token",
+                    "modify",
+                    self.executor_account(),
+                    EXECUTOR,
+                    "--expire",
+                    str(EXPIRED),
+                    "--output-format",
+                    "json",
+                )
+                expiry = self.executor_metadata().get("expire")
+            if expiry != EXPIRED:
+                raise RuntimeError("The disposable executor did not read back retired. A different activation was kept.")
+        finally:
+            on_control(
+                f"test ! -L {root} && rm -f -- {root}/proxmox.token && "
+                f"if test -d {root}; then rmdir -- {root}; fi && test ! -e {root}"
+            )
         self.executor_active = False
         self.receipt.record("bed executor token retired", {"expired": True, "file_removed": True})
 
@@ -430,7 +451,12 @@ with Session() as checks:
         self.binding_prepared = False
 
     def remove(self) -> None:
-        self.revoke_executor()
+        try:
+            self.revoke_executor()
+        finally:
+            self.remove_guest()
+
+    def remove_guest(self) -> None:
         if not self.owns_guest:
             return
         deadline = monotonic() + 900
