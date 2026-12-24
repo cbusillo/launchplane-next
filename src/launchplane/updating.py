@@ -529,7 +529,7 @@ def reopen_adoption(move: Move) -> Decided:
     if not plan.is_checked(candidate, check, move.done):
         return check
     if problems := plan.problems_switching_to(move.judged, candidate):
-        return steps.OperatorWait(f"The new site could not reopen: {plan.sentences(problems)}.")
+        return steps.OperatorWait(f"The new site could not reopen. {', '.join(problems)}.")
     return steps.EditRoute(
         lane.web_address,
         candidate.container,

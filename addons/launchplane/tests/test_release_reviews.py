@@ -1101,7 +1101,10 @@ class TestReleaseReviews(HttpCase):
             page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
         self.assertEqual(page.status_code, 200)
         document = document_fromstring(page.content)
-        text = document.find(".//section").text_content()
+        review_section = document.find(".//section")
+        if review_section is None:
+            raise AssertionError("The Client page did not render a release review.")
+        text = review_section.text_content()
         self.assertIn(f"took {proof.pause_seconds:.1f} seconds", text)
         self.assertIn("You'll see Back soon for longer during the release.", text)
         with (
