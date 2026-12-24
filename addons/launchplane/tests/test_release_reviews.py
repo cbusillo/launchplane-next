@@ -43,14 +43,16 @@ from launchplane.act import (
     NeedsOperator,
     OutsideWriterWaiting,
     RefreshWaiting,
+    ReturnedToLegacy,
     Stopped,
     Take,
+    Waiting,
 )
 from launchplane.adoption import Adoption, LegacyPart, RestartPolicy
 from launchplane.backup import FRESHNESS, BackupFacts, Snapshot
 from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, DockerVolumeSummary, data_sets_from
-from launchplane.guest_backup import GuestBackup, GuestBackupError, GuestBackupTaskFailed
+from launchplane.guest_backup import GuestBackup, GuestBackupError, GuestBackupTaskFailed, GuestSnapshotPending
 from launchplane.host_backup import BackupRefusal
 from launchplane.instance import (
     DataSet,
@@ -920,6 +922,45 @@ class TestReleaseReviews(HttpCase):
         check = Mock(side_effect=RefreshWaiting("The LXC snapshot was refused.", "Storage operator"))
         with self.assertRaisesRegex(Stopped, "snapshot was refused"):
             BedLanes.check_adoption_snapshot(check, production, Mock())
+
+    def test_pending_adoption_snapshot_retries_then_recovers_on_the_same_stopped_source(self) -> None:
+        source = Mock()
+        production = Mock()
+        production.gate.return_value.verdict.return_value.verdict = Verdict.NONE
+        production.read.return_value.lane.return_value = LaneReading("live-adoption-fixture", "production", LaneRoute(None, None))
+        lanes = BedLanes(source, Mock(), self.store)
+        witness = Witness(generation=instance.new_generation(), attempt=1)
+        accepted = Mock()
+        proof = Mock(address="https://adoption.example.invalid", settings="accepted")
+        target = LaneBuild(product="live-adoption-fixture", lane="production", build=BUILD)
+
+        def backup(*_args: object, paused: bool) -> None:
+            if paused:
+                raise RefreshWaiting("The final snapshot is pending.", "Storage operator") from GuestSnapshotPending("Pending")
+
+        writes = act.ReleaseWriteCheck(lambda _position: None, lambda _position: None)
+        with (
+            patch.object(self.store, "release_recovery", return_value=(None, writes)),
+            patch.object(lanes, "private_destination_proof", return_value=({}, None)),
+            patch.object(lanes, "check_adoption"),
+            patch.object(lanes, "require_release_start"),
+            patch.object(lanes, "owns_maintenance", return_value=True),
+            patch.object(lanes, "pause_legacy"),
+            patch.object(lanes, "check_legacy_backup", side_effect=backup),
+            patch.object(lanes, "reopen_legacy") as reopen,
+            patch.object(self_move, "stopped_pair"),
+            patch.object(self_move, "source_parts") as read_source,
+        ):
+            read_source.return_value = {"db": {"State": {"FinishedAt": datetime.now(UTC).isoformat()}}}
+            with self.assertRaisesRegex(Waiting, "snapshot is pending"):
+                lanes.adopt_on_host(production, source, target, accepted, proof, witness)
+            read_source.assert_called_with(source, proof, paused=True)
+            reopen.assert_not_called()
+
+            read_source.return_value = {"db": {"State": {"FinishedAt": (datetime.now(UTC) - timedelta(minutes=2)).isoformat()}}}
+            with self.assertRaisesRegex(ReturnedToLegacy, "legacy site is back"):
+                lanes.adopt_on_host(production, source, target, accepted, proof, witness)
+            reopen.assert_called_once_with(production, proof, witness)
 
     def test_live_adoption_needs_the_current_clients_decision_and_the_same_rehearsal(self) -> None:
         product = records(self.env, Product).create(

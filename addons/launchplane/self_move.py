@@ -635,7 +635,7 @@ class BedLanes(Lanes):
         check_legacy_backup = partial(self.check_legacy_backup, source, candidate, lane, accepted.invitation, proof, witness)
         save_wait = partial(self.store.record_release_backup_wait, witness.attempt)
         check_backup = release_backup_check(partial(check_legacy_backup, paused=False), save_wait)
-        check_final_snapshot = partial(self.check_adoption_snapshot, partial(check_legacy_backup, paused=True), production, address)
+        check_final_snapshot = partial(self.check_adoption_snapshot, partial(check_legacy_backup, paused=True), source, proof)
 
         try:
             destination_checks, destination_refusal = self.private_destination_proof(
