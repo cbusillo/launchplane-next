@@ -209,7 +209,7 @@ def observe(
 
 
 def adoption_settings(env: api.Environment, product: Product, description: ProductDescription) -> ProductDescription:
-    settings = RequestStore.production_lane_settings(env, product.id)
+    settings = RequestStore.production_lane_settings(env, product.ids[0])
     return RequestStore.with_production_private_settings(description.with_lane_size(settings), settings)
 
 
@@ -553,7 +553,7 @@ def rehearse_if_needed(env: api.Environment, product: Product, build: str) -> No
     image = description.database
     if image is None:
         return
-    registration = product.id
+    registration = product.ids[0]
     address = str(product["public_address"])
     registry = env.registry
     env.cr.rollback()

@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 from functools import partial
 from hmac import compare_digest
 from pathlib import Path
-from typing import NamedTuple, override
+from typing import Any, NamedTuple, override
 
 from pydantic import AwareDatetime, TypeAdapter
 
@@ -775,7 +775,8 @@ class BedLanes(Lanes):
     @staticmethod
     def legacy_restart_policy(source: ContainerHost, container: str, policy: RestartPolicy) -> None:
         with attempting("Setting the accepted legacy restart policy", source.address):
-            source.client.containers.get(container).update(restart_policy={"Name": policy.name, "MaximumRetryCount": policy.retries})
+            restart: Any = {"Name": policy.name, "MaximumRetryCount": policy.retries}
+            source.client.containers.get(container).update(restart_policy=restart)  # pyright: ignore[reportUnknownMemberType]
 
     @staticmethod
     def bind_legacy_storage(source: ContainerHost, legacy: StoppedPair) -> GuestBackup:

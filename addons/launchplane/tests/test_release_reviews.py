@@ -914,13 +914,13 @@ class TestReleaseReviews(HttpCase):
         store = Mock()
         store.turn.return_value = nullcontext(lambda: True)
         prepare = Mock(side_effect=ValueError("invalid profile"))
-        with self.assertRaisesRegex(release_reviews.ReviewNotReady, "rehearsal profile"):
+        with cast(TestCase, self).assertRaisesRegex(release_reviews.ReviewNotReady, "rehearsal profile"):
             release_reviews.rehearse_on_host(store, prepare)
 
     def test_adoption_recovers_from_a_final_snapshot_refusal(self) -> None:
         production = Mock()
         check = Mock(side_effect=RefreshWaiting("The LXC snapshot was refused.", "Storage operator"))
-        with self.assertRaisesRegex(Stopped, "snapshot was refused"):
+        with cast(TestCase, self).assertRaisesRegex(Stopped, "snapshot was refused"):
             BedLanes.check_adoption_snapshot(check, production, Mock())
 
     def test_pending_adoption_snapshot_retries_then_recovers_on_the_same_stopped_source(self) -> None:
@@ -952,13 +952,13 @@ class TestReleaseReviews(HttpCase):
             patch.object(self_move, "source_parts") as read_source,
         ):
             read_source.return_value = {"db": {"State": {"FinishedAt": datetime.now(UTC).isoformat()}}}
-            with self.assertRaisesRegex(Waiting, "snapshot is pending"):
+            with cast(TestCase, self).assertRaisesRegex(Waiting, "snapshot is pending"):
                 lanes.adopt_on_host(production, source, target, accepted, proof, witness)
             read_source.assert_called_with(source, proof, paused=True)
             reopen.assert_not_called()
 
             read_source.return_value = {"db": {"State": {"FinishedAt": (datetime.now(UTC) - timedelta(minutes=2)).isoformat()}}}
-            with self.assertRaisesRegex(ReturnedToLegacy, "legacy site is back"):
+            with cast(TestCase, self).assertRaisesRegex(ReturnedToLegacy, "legacy site is back"):
                 lanes.adopt_on_host(production, source, target, accepted, proof, witness)
             reopen.assert_called_once_with(production, proof, witness)
 
@@ -975,7 +975,7 @@ class TestReleaseReviews(HttpCase):
         testing = records(self.env, MoveRequest).create(
             {
                 "product": product.name,
-                "product_id": product.id,
+                "product_id": product.ids[0],
                 "lane": "testing",
                 "build": BUILD,
                 "work": "moving",
@@ -993,7 +993,7 @@ class TestReleaseReviews(HttpCase):
         product.public_address = address
         proof = Adoption(
             product=str(product.name),
-            registration=product.id,
+            registration=product.ids[0],
             build=BUILD,
             settings=self.store.description(product).settings_revision,
             address=address,
@@ -1007,7 +1007,7 @@ class TestReleaseReviews(HttpCase):
             rehearsed_at=at,
             pause_seconds=10,
         )
-        invitation = AdoptionInvitation(product.id, str(product.name), BUILD, at, proof)
+        invitation = AdoptionInvitation(product.ids[0], str(product.name), BUILD, at, proof)
         reading = ReleaseReading(
             self.store,
             invitation,
@@ -1019,37 +1019,37 @@ class TestReleaseReviews(HttpCase):
         )
         with patch.object(release_reviews, "try_lane_turn", return_value=True):
             review = release_reviews.publish_review(self.env, product, reading, "Take over the live site")
-        current_client = self.client.id
+        current_client = self.client.ids[0]
         self.assertFalse(review["baseline_id"])
         self.assertFalse(review.decision)
         changed = proof.model_copy(update={"pause_seconds": 20})
-        with self.assertRaisesRegex(Refused, "adoption changed"):
+        with cast(TestCase, self).assertRaisesRegex(Refused, "adoption changed"):
             release_reviews.match_review(review, replace(reading, proof=replace(invitation, adoption=changed)))
-        with self.assertRaises(NotFound):
-            release_reviews.review_for(self.env(user=self.other.id, su=False), review.id)
-        reply = release_reviews.save_decision(self.store, current_client, review.id, "accept", "", reading)
+        with cast(TestCase, self).assertRaises(NotFound):
+            release_reviews.review_for(self.env(user=self.other.ids[0], su=False), review.ids[0])
+        reply = release_reviews.save_decision(self.store, current_client, review.ids[0], "accept", "", reading)
         self.assertEqual(reply.status, 202)
-        request = records(self.env, MoveRequest).search([("release_review_id", "=", review.id)]).ensure_one()
+        request = records(self.env, MoveRequest).search([("release_review_id", "=", review.ids[0])]).ensure_one()
         accepted = self.store.resolve_release(request)
         if accepted is None:
             self.fail("The worker could not resolve the accepted adoption.")
         self.assertEqual(accepted.invitation, invitation)
         self.assertFalse(accepted.first_production)
         self._finish_production(request, data_set="adopted-fixture")
-        with self.assertRaisesRegex(Refused, "no earlier verified release"):
+        with cast(TestCase, self).assertRaisesRegex(Refused, "no earlier verified release"):
             self.store.rollback_target(request)
         after = testing.copy({"build": BASELINE, "generation": instance.new_generation()})
         later = replace(
             reading,
-            proof=InvitationBackup(product.id, str(product.name), BASELINE, "testing-fixture", None, at),
+            proof=InvitationBackup(product.ids[0], str(product.name), BASELINE, "testing-fixture", None, at),
             testing=str(after.generation),
             baseline=BUILD,
             original=str(request.generation),
         )
         with patch.object(release_reviews, "try_lane_turn", return_value=True):
             second = release_reviews.publish_review(self.env, product, later, "Next ordinary release")
-        self.assertEqual(release_reviews.save_decision(self.store, current_client, second.id, "accept", "", later).status, 202)
-        next_request = records(self.env, MoveRequest).search([("release_review_id", "=", second.id)]).ensure_one()
+        self.assertEqual(release_reviews.save_decision(self.store, current_client, second.ids[0], "accept", "", later).status, 202)
+        next_request = records(self.env, MoveRequest).search([("release_review_id", "=", second.ids[0])]).ensure_one()
         self._finish_production(next_request, data_set="adopted-fixture")
         self.assertEqual(self.store.rollback_target(next_request), request)
 
