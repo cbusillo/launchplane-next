@@ -53,7 +53,7 @@ def addresses_for(endpoint: TestEndpoint) -> tuple[IPv4Address, ...]:
     addresses = {IPv4Address(answer) for answer in answers}
     if not addresses or not all(address.is_global for address in addresses):
         raise DestinationUnavailable(
-            f"Testing could not resolve {endpoint.hostname} to a public IPv4 address. "
+            f"The outside connection could not resolve {endpoint.hostname} to a public IPv4 address. "
             "Check the service hostname or declare its private source address."
         )
     return tuple(sorted(addresses))

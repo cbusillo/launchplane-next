@@ -754,7 +754,7 @@ class Lanes:
             else partial(self.check_deployment_room, target.product, target.lane, product, build=target.build, protected=True)
         )
         of = (
-            target.model_copy(update={"run": product.run, "settings_revision": product.settings_revision}),
+            target.model_copy(update={"run": product.run_for(target.lane), "settings_revision": product.settings_revision}),
             product,
             generation,
             attempt,
@@ -1601,7 +1601,10 @@ class Lanes:
         web_address = web_address_of(product, lane)
         route = self.read(ROUTES_ONLY).proxy.route_of(web_address)
         witness.look(route, ())
-        if not (route.in_maintenance or isinstance(route.file, Unread) or isinstance(route.loaded, Conflicting)):
+        resumes_jobs = (
+            lane == "production" and bool(witness.generation) and route.installed_by.partition(" ")[0] == witness.generation
+        )
+        if not (resumes_jobs or route.in_maintenance or isinstance(route.file, Unread) or isinstance(route.loaded, Conflicting)):
             if not route.proxy_runs and isinstance(route.file, WrittenRoute):
                 self.gate(witness)
             if (route.proxy_runs or isinstance(route.file, WrittenRoute)) and not is_loaded_as_written(route):
@@ -1651,7 +1654,10 @@ class Lanes:
         pause_witness: Witness | None = None,
         previous: tuple[RunningInstance, Product] | None = None,
     ) -> tuple[Callable[[], LaneReading], Callable[[LaneReading, bool], Judgement]]:
-        scope = Scope(lane=(product, lane), web_addresses=work.switches_route, storage=work is not Work.MOVE)
+        checks_reopen = (
+            work in (Work.END_MAINTENANCE, Work.COPY) and isinstance(description, Product) and description.has_production_jobs(lane)
+        )
+        scope = Scope(lane=(product, lane), web_addresses=work.switches_route or checks_reopen, storage=work is not Work.MOVE)
 
         def read_lane() -> LaneReading:
             receipt = write_barrier.receipt() if write_barrier is not None else None

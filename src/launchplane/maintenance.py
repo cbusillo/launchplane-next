@@ -1,7 +1,7 @@
 from dataclasses import replace
 from typing import Final
 
-from launchplane.instance import BACK_SOON, DataSetUse, InstanceState, LaneReading, RunningInstance
+from launchplane.instance import BACK_SOON, DataSetUse, InstanceState, LaneBuild, LaneReading, RunningInstance
 from launchplane.judge import Judgement, Kind
 from launchplane.plan import (
     Step,
@@ -35,6 +35,8 @@ from launchplane.steps import (
     MaintenanceOutcome,
     MaintenanceResult,
     ReadLog,
+    ReadPageAgain,
+    StartBackgroundService,
     StartRefused,
     StartStopped,
     Stop,
@@ -168,11 +170,16 @@ def background_service_step(judged: Judgement, done: tuple[Event, ...]) -> Actio
 
 # A login nobody holds goes, and what else is found is said, while the back soon page still shows, so the lane never comes
 # back with it unsaid. Like a move, ending maintenance answers for the instance and its data set, not for another data set.
-def rest_step(judged: Judgement, instance: RunningInstance, done: tuple[Event, ...]) -> Action | Stop | None:
+def rest_step(judged: Judgement, instance: RunningInstance, done: tuple[Event, ...], *, deferred_jobs: bool) -> Action | Stop | None:
     if (step := login_step(judged, done)) is not None:
         return step
     # Switching back is what takes visitors off a back soon page that is not running.
-    left = [finding for finding in left_for_a_move(judged, instance) if finding.kind != Kind.BACK_SOON_STOPPED]
+    deferred = judged.about_background_services() if deferred_jobs else []
+    left = [
+        finding
+        for finding in left_for_a_move(judged, instance)
+        if finding.kind != Kind.BACK_SOON_STOPPED and finding not in deferred
+    ]
     if not left:
         return None
     return Stop(
@@ -221,16 +228,57 @@ def bring_back(
             f"the web address still shows the back soon page: {'; '.join(problems)}. {changes_so_far(done)} "
             "Beginning maintenance again stops what was started."
         )
-    step = background_service_step(judged, done) or rest_step(judged, instance, done)
-    return step or EditRoute(
-        answer.web_address,
-        instance.container,
-        lane.route.installed,
-        port=product.port,
-        events=check.events,
-        private=product.single_instance,
-        bridge=product.bridge_sources,
+    deferred_jobs = product.has_production_jobs(lane.lane)
+    background = None if deferred_jobs else background_service_step(judged, done)
+    return (
+        background
+        or rest_step(judged, instance, done, deferred_jobs=deferred_jobs)
+        or EditRoute(
+            answer.web_address,
+            instance.container,
+            lane.route.installed,
+            port=product.port,
+            events=check.events,
+            private=product.single_instance,
+            bridge=product.bridge_sources,
+        )
     )
+
+
+def resume_jobs(judged: Judgement, product: Product, done: tuple[Event, ...]) -> Action | Stop | None:
+    lane = judged.lane
+    if not product.has_production_jobs(lane.lane):
+        return None
+    if lane.active is None or lane.route.in_maintenance:
+        return Stop("Production has no confirmed serving instance. Its scheduled jobs were left stopped.")
+    if failure := lane.web_address_failure:
+        if failure.unconfirmed:
+            return ReadPageAgain(failure.why)
+        return Stop(f"The public check failed. Production scheduled jobs were left stopped. {failure.why}")
+    containers = {part.container for part in lane.background_services}
+    for event in done:
+        if isinstance(event, BackgroundServiceRefused | StartRefused) and event.container in containers:
+            return Stop(f"Production scheduled jobs could not resume. {event.report}")
+    if not containers:
+        return replace_missing_jobs(judged, product, lane.active, done)
+    return background_service_step(judged, done)
+
+
+def replace_missing_jobs(judged: Judgement, product: Product, serving: RunningInstance, done: tuple[Event, ...]) -> Action | Stop:
+    lane = judged.lane
+    if not serving.build or not isinstance(serving.generation, str) or serving.settings_revision != product.settings_revision:
+        return Stop("The scheduled jobs part is missing. The serving build and settings must be confirmed before replacing it.")
+    use = prepared(judged, serving.data_set, None, product, done)
+    if not isinstance(use, DataSetUse):
+        return use or Stop("Production scheduled jobs need the serving instance's paired data.")
+    target = LaneBuild(
+        product=lane.product,
+        lane=lane.lane,
+        build=serving.build,
+        run=product.run_for(lane.lane),
+        settings_revision=serving.settings_revision,
+    )
+    return StartBackgroundService(target, serving.container, use, product.background_command(lane.lane), serving.generation)
 
 
 def decide_end(
@@ -245,7 +293,7 @@ def decide_end(
     answer = answer_for(lane, MaintenanceOutcome.ENDED)
     if lane.route.in_maintenance:
         return bring_back(judged, product, answer, done)
-    return not_as_it_must_be(judged, done) or Done(answer)
+    return resume_jobs(judged, product, done) or not_as_it_must_be(judged, done) or Done(answer)
 
 
 # The first thing beginning maintenance changes is what visitors get, and bringing a lane back is ending maintenance.

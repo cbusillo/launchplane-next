@@ -412,6 +412,8 @@ def finish_release_rollback(move: Move) -> Decided:
         original = lane.active
         if original is None or original.generation == move.generation:
             return Wait("The original instance is not confirmed on the public route.")
+        if step := resume_original_jobs(move):
+            return step
         preserved_data = "" if move.product.guest_backup_only else " No database writes were dropped."
         return Done(
             move.answer(
@@ -490,6 +492,10 @@ def verify_rollback(move: Move) -> Decided:
     own = [part for part in (*lane.background_services, *lane.instances) if part.generation == move.generation]
     if running := next((part for part in own if part.state is not InstanceState.STOPPED), None):
         return steps.StopPart(running.container)
+    if move.product.has_production_jobs(lane.lane) and any(part in own for part in lane.background_services):
+        return steps.OperatorWait(
+            "Production is in maintenance. Its jobs part could have delivered outside effects before the failure."
+        )
     if move.original is None and not move.first_production:
         return steps.OperatorWait("Production is in maintenance. The original instance could not be identified.")
     candidate = move.instance(move.gate.candidate)
@@ -497,6 +503,14 @@ def verify_rollback(move: Move) -> Decided:
     if copy is None or len(copy.databases) != 1:
         return steps.OperatorWait("Production is in maintenance. The candidate database could not be identified.")
     return steps.VerifyRollback(copy.databases[0].container)
+
+
+def resume_original_jobs(move: Move) -> steps.Action | Stop | None:
+    product = move.original or move.product
+    if not product.has_production_jobs(move.lane.lane):
+        return None
+    judged = judge(move.lane, product, Work.END_MAINTENANCE)
+    return maintenance.resume_jobs(judged, product, original_events(move))
 
 
 def not_updated(move: Move, why: str) -> Done[MoveResult]:
@@ -584,6 +598,12 @@ def decide(move: Move, cancel: steps.Cancel | None = None, inspect: Callable[[Da
     of = Copying(move.judged, move.product, move.generation, move.fresh.data_set, move.done, inspect)
     if route.in_maintenance and route.installed_by.split(" ")[0] == move.generation:
         return frozen_step(move, of, cancel)
+    return decide_open(move, of, cancel, protected=protected, settings_move=settings_move)
+
+
+def decide_open(move: Move, of: Copying, cancel: steps.Cancel | None, *, protected: bool, settings_move: bool) -> Decided:
+    if move.lane.route.installed_by.partition(" ")[0] == move.generation and (step := resume_original_jobs(move)):
+        return step
     refused = any(isinstance(each, steps.CheckRefused) for each in move.done)
     if move.gate.verdict is Verdict.ABANDONED or plan.is_turned_back(cancel) or refused:
         return plan.decide_move(move, cancel)

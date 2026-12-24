@@ -59,7 +59,7 @@ def test_one_enabled_service_applies_its_settings_and_opens_only_the_needed_part
     described = TK.model_copy(update={"odoo": TK.odoo.model_copy(update={"testing": policy})})
     active = described.with_testing_settings({"billing": True})
     assert [endpoint.hostname for endpoint in active.run.testing_web_endpoints] == ["sandbox.example"]
-    assert not active.run.testing_endpoints and not active.run.testing_jobs
+    assert active.jobs_for("testing") is None
     assert not described.run.testing_web_endpoints
     assert policy.commands_for(active.testing_settings)["parameters"] == {"billing.mode": "sandbox"}
     assert set(policy.private_references(active.testing_settings).values()) == {"billing-test"}
@@ -315,3 +315,29 @@ def test_an_instance_that_runs_another_image_than_its_builds_digest_is_wrong_and
     moved = lanes_on(proxy, TK).move(BUILD_A, GENERATION, 1)
     assert (moved.outcome, list(proxy.host.instances)) == (Outcome.SWITCHED, [moved.container_receiving_visitors])
     assert moved.container_receiving_visitors != "old"
+
+
+def test_production_jobs_are_separate_from_testing_approvals_and_generic_services() -> None:
+    facts = TK.model_dump(mode="json")
+    facts["odoo"]["production_jobs"] = {
+        "connections": {"mail": {"hostname": "smtp.example", "port": 465}},
+        "settings": {"FEED_TOKEN": "feed-v1"},
+    }
+    facts["odoo"]["testing"]["jobs"] = ["base.autovacuum_job"]
+    product = Product.model_validate(facts)
+    live = product.run_for("production").jobs
+    assert live is not None
+    assert [end.hostname for end in live.endpoints] == ["smtp.example"]
+    assert live.settings == {"FEED_TOKEN": "feed-v1"}
+    assert product.run_for("preview-1").jobs is None
+    assert not product.background_command("preview-1")
+    assert product.run_for("testing").jobs is None
+    approved = product.with_testing_settings({"scheduled_jobs": True})
+    assert approved.background_command("testing") == product.background_command("production")
+    testing = approved.run_for("testing").jobs
+    assert testing is not None
+    assert not testing.settings and not testing.endpoints
+    assert approved.run_for("production").jobs == live
+    facts["background_service"] = {"command": ["runner"]}
+    with pytest.raises(ValueError, match="one production background service"):
+        Product.model_validate(facts)

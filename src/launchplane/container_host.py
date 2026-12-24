@@ -104,6 +104,7 @@ from launchplane.instance import (
     FirstStartState,
     InstanceState,
     LaneBuild,
+    OdooJobs,
     OnHost,
     RunningInstance,
     Unread,
@@ -814,6 +815,8 @@ class ContainerHost:
         if target.run.files == BOT_STATE:
             private = self.bot_inputs(target)
             self.bot_volume(target.product, private, production=target.lane == "production", create=True)
+        if (jobs := target.run.jobs) is not None and jobs.settings:
+            self.read_private_inputs(target.product, target.lane, dict(jobs.settings))
 
     def read_odoo_update(self, action: ReadOdooUpdate) -> ReadOdooUpdate:
         from launchplane.odoo import READ_ADDON_SCOPE, USER
@@ -904,7 +907,7 @@ class ContainerHost:
             raise ContainerHostRefused(f"Confirm the earlier {lane} bot has stopped before starting the next.")
         if lane == "production":
             self.require_bot_files(volume)
-        return self.ensure_testing_egress(container, BOT_ENDPOINTS, stopped_bot=True)
+        return self.ensure_egress(container, BOT_ENDPOINTS, stopped_bot=True)
 
     def is_returned(self, product: str) -> bool:
         name = production_bot_volume(product)
@@ -1092,7 +1095,7 @@ class ContainerHost:
                 raise ContainerHostRefused("A stored secret scan needs an isolated network.")
             try:
                 if update.testing_endpoints:
-                    network = self.ensure_testing_egress(container, update.testing_endpoints)
+                    network = self.ensure_egress(container, update.testing_endpoints)
                     once = replace(once, networks=once.networks | {network: []})
                 prepare = self.install_secret_scanner if update.secret_scan else None
                 ran = self.run_part(once, use, lambda on: self.logins.make(container, on, by), by, prepare=prepare)
@@ -1265,32 +1268,42 @@ class ContainerHost:
         name = background_service_container_of(instance)
         options = part_options(target, name, "background-service", networks, command)
         with attempting(f"Starting the background service of the instance {instance}", self.address):
-            if target.run.testing_jobs:
-                if target.lane != "testing" or use is None:
-                    raise ContainerHostRefused("Odoo scheduled jobs need testing's paired data.")
-                options = self.options_for_testing_jobs(target, name, use, generation, command)
+            if (jobs := target.run.jobs) is not None:
+                if target.lane != jobs.lane or use is None or use.files is None:
+                    raise ContainerHostRefused(f"Odoo scheduled jobs need paired data in their {jobs.lane} lane.")
+                options = self.options_for_odoo_jobs(target, name, use, generation, command, jobs)
             marked = replace(options, labels=options.labels | {INSTANCE_LABEL: instance} | stamp_of(generation))
             self.run_part(marked, use, lambda _on: self.logins.given_to(instance), by)
 
-    def options_for_testing_jobs(
-        self, target: LaneBuild, name: str, use: DataSetUse, generation: str | None, command: list[str]
+    def options_for_odoo_jobs(
+        self, target: LaneBuild, name: str, use: DataSetUse, generation: str | None, command: list[str], jobs: OdooJobs
     ) -> RunOptions:
         options = self.instance_options(target, name, use, generation, "background-service")
+        private = self.read_private_inputs(target.product, jobs.lane, dict(jobs.settings))
         networks: dict[str, list[str]] = {use.network: []}
-        if approved := target.run.testing_endpoints:
-            networks[self.ensure_testing_egress(name, approved)] = []
-        return replace(options, networks=networks, command=command, environment=options.environment | {"ODOO_MAX_CRON_THREADS": "1"})
+        if jobs.endpoints:
+            networks[self.ensure_egress(name, jobs.endpoints)] = []
+        labels = options.labels | {SECRET_VARIABLES_LABEL: ",".join(sorted(private))}
+        return replace(
+            options,
+            labels=labels,
+            networks=networks,
+            command=command,
+            environment=options.environment | private | {"ODOO_MAX_CRON_THREADS": "1"},
+        )
 
-    def ensure_testing_egress(self, service: str, approved: tuple[TestEndpoint, ...], *, stopped_bot: bool = False) -> str:
+    def ensure_egress(self, service: str, approved: tuple[TestEndpoint, ...], *, stopped_bot: bool = False) -> str:
         name = egress_name(service)
         revision = egress_revision(approved)
         found = self.find_container(name)
         stale = found is not None and found.labels.get(EGRESS_STAMP) != revision
         if stale and not (stopped_bot and found and found.labels.get(EGRESS_STAMP)):
-            raise ContainerHostRefused("The testing connection has different approved destinations. Refresh testing to replace it.")
+            raise ContainerHostRefused(
+                "The connection has different approved destinations. Replace the part to use the new destinations."
+            )
         if not stale and found is not None and found.status == "running":
             self.ensure_network(name, quiet=True)
-            self.await_testing_egress(name, approved)
+            self.await_egress(name, approved)
             return name
         try:
             config = routes_for(approved)
@@ -1309,17 +1322,17 @@ class ContainerHost:
         path = PurePosixPath(EGRESS_RULES)
         found.put_archive(str(path.parent), tar_of(path.name, config))  # pyright: ignore[reportUnknownMemberType]
         found.start()
-        self.await_testing_egress(name, approved)
+        self.await_egress(name, approved)
         return name
 
-    def await_testing_egress(self, name: str, approved: tuple[TestEndpoint, ...]) -> None:
+    def await_egress(self, name: str, approved: tuple[TestEndpoint, ...]) -> None:
         flags = readiness_flags(approved)
         if not flags:
             return
         deadline = self.clock() + EGRESS_READY_SECONDS
         while not self.run_in(name, ["traefik", "healthcheck", *flags]).succeeded:
             if self.clock() >= deadline:
-                raise ContainerHostRefused(f"The testing routes in {name} did not load. Check its proxy log and refresh testing.")
+                raise ContainerHostRefused(f"The outside routes in {name} did not load. Check its proxy log before retrying.")
             self.sleep(POLL_SECONDS)
 
     def connect_testing_website(self, container: str, approved: tuple[TestEndpoint, ...], /) -> None:
@@ -1327,7 +1340,7 @@ class ContainerHost:
             part = self.client.containers.get(container)
             if part.labels.get(LANE_LABEL) != "testing":
                 raise ContainerHostRefused("Service connections through this helper belong only to testing. Use a testing lane.")
-            network = self.client.networks.get(self.ensure_testing_egress(container, approved))
+            network = self.client.networks.get(self.ensure_egress(container, approved))
             if network.name not in part.attrs.get("NetworkSettings", {}).get("Networks", {}):
                 network.connect(part)  # pyright: ignore[reportUnknownMemberType]
 

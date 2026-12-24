@@ -2601,3 +2601,44 @@ def test_an_earlier_bot_that_came_back_healthy_can_still_be_reopened_after_a_lat
     result = release(2, next_attempt([], stopped_part=old, started_part=old))
     assert result.outcome == Outcome.PUBLIC_CHECK_FAILED
     assert proxy.host.instances[old].state is InstanceState.RUNNING
+
+
+def test_public_failure_cannot_start_candidate_jobs_and_reopens_the_original_jobs(monkeypatch: pytest.MonkeyPatch) -> None:
+    facts = TK.model_dump(mode="json")
+    facts["odoo"]["production_jobs"] = {}
+    product = Product.model_validate(facts)
+    target = BUILD_A.model_copy(update={"lane": "production"})
+    lanes, proxy, old = serving(target, product=product)
+    mount_release_overlays(monkeypatch, proxy)
+    address = web_address_of(target.product, target.lane)
+    old_web = proxy.host.instances[old]
+    [old_jobs] = proxy.host.background_services
+    original_check = proxy.why_web_address_fails
+    saw_candidate = False
+
+    def public_check(site: str, container: str, port: int = 80, health_path: str = "/") -> PageFailure | None:
+        nonlocal saw_candidate
+        if container != old:
+            saw_candidate = True
+            assert all(part.state is STOPPED for part in proxy.host.background_services.values())
+            return PageFailure(PageState.DOWN, "fixture public failure")
+        if saw_candidate and proxy.host.background_services[old_jobs].state is STOPPED:
+            assert proxy.loaded_to(address) == old
+        return original_check(site, container, port, health_path)
+
+    monkeypatch.setattr(proxy, "why_web_address_fails", public_check)
+    result = lanes.move_with_backup(
+        BUILD_B.model_copy(update={"lane": "production", "settings_revision": product.settings_revision}),
+        GENERATION,
+        1,
+        first(),
+        backup=(1, lambda _step: None),
+        original=product,
+        original_instance=old_web,
+        writes=ReleaseWriteCheck(lambda _position: None, lambda _position: None),
+    )
+
+    assert saw_candidate and result.outcome is Outcome.PUBLIC_CHECK_FAILED
+    assert proxy.loaded_to(address) == old
+    assert list(proxy.host.background_services) == [old_jobs]
+    assert proxy.host.background_services[old_jobs].state is InstanceState.RUNNING

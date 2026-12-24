@@ -405,8 +405,9 @@ def connection_findings(running: RunningBackgroundService, beside: RunningInstan
     expected = of.network_names(beside.data_set) if data is not None else {LANE_NETWORK}
     mounts: tuple[Mount, ...] = ()
     run = of.product.run if of.product else None
-    if run is not None and run.testing_jobs and data is not None:
-        if run.testing_endpoints:
+    jobs = of.product.jobs_for(of.lane.lane) if of.product else None
+    if run is not None and jobs is not None and data is not None:
+        if jobs.endpoints:
             expected.add(egress_name(running.container))
         if run.files is not None and len(data.files) == 1:
             mounts = (Mount(source=data.files[0], path=run.files),)
@@ -475,7 +476,7 @@ def one_background_service_findings(running: RunningBackgroundService, of: Judge
 def background_service_count_findings(containers: list[str], of: Judged) -> list[Found]:
     if of.serving is None or of.product is None:
         return []
-    if of.product.background_service is None:
+    if not of.product.background_command(of.lane.lane):
         sentences = [(container, f"The background service {container} runs; the product has none") for container in containers]
         return [Found(Weight.WRONG, container, Kind.UNWANTED, sentence) for container, sentence in sentences]
     if len(containers) == 1:

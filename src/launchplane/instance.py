@@ -5,7 +5,7 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
-from typing import Final, Protocol
+from typing import Final, Literal, Protocol
 
 from pydantic import BaseModel, Field
 
@@ -204,6 +204,13 @@ class DataSet(BaseModel, frozen=True):
         return self.copy_of is not None and self.storage_ready
 
 
+@dataclass(frozen=True)
+class OdooJobs:
+    lane: Literal["testing", "production"]
+    endpoints: tuple[TestEndpoint, ...] = ()
+    settings: Mapping[str, str] = field(default_factory=dict[str, str])
+
+
 # How a kind starts its web part, where the build does not say. The files of its data set are mounted at `files`.
 @dataclass(frozen=True)
 class Run:
@@ -211,8 +218,7 @@ class Run:
     environment: Mapping[str, str] = field(default_factory=dict[str, str])
     user: str | None = None
     files: str | None = None
-    testing_jobs: bool = False
-    testing_endpoints: tuple[TestEndpoint, ...] = ()
+    jobs: OdooJobs | None = None
     testing_web_endpoints: tuple[TestEndpoint, ...] = ()
     limit: Limit | None = None
     size_mark: str | None = None

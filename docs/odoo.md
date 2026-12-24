@@ -306,3 +306,20 @@ Staff testing follows the product's recorded sandbox qualifications. [Testing ac
 | CM QuickBooks | A sandbox company was verified. Its key was unavailable to the trial bed. |
 | CM TimeXpress | No sandbox is recorded. The trial confirmed network reachability; the production login still needs verification. |
 | Staff sign-in | The bed uses the shared Authentik test application for staff testing. |
+
+## Production jobs
+
+Declare `odoo.production_jobs` to run Odoo's active scheduled actions, including its mail queue, on the production lane.
+An empty declaration runs jobs with the lane's database and filestore and keeps outside connections closed.
+The jobs part starts after the public route passes its check. Maintenance stops the jobs part before stopping the web
+part and database. Reopening checks the public route before resuming the jobs part. Lane status reports a missing or stopped part.
+
+Under `production_jobs.connections`, give each destination a name and a hostname. Set the port for services that
+use a port other than 443. Public TLS destinations use the configured hostname for routing. A private TCP relay, including
+SMTP with STARTTLS, uses an explicit private address and port. Each private TCP destination needs its own port.
+Only the production jobs part can use these routes.
+
+Under `production_jobs.settings`, map each application environment variable to a file name under the executor's
+production settings directory at `<product>/production`. Use a new file name when changing a value and release
+the updated declaration through the ordinary gate. The executor delivers the values only to this jobs part.
+Odoo also reads settings already present in the production database. Keep test approvals under `odoo.testing`.

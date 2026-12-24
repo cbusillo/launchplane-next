@@ -528,13 +528,11 @@ def in_service(move: Move) -> Action | Stop | None:
 # The background service of the instance that serves: started where the product has one, watched while it comes up,
 # and replaced when it is anything else that is wrong.
 def background_service_step(move: Move, serving: RunningInstance, use: DataSetUse | None) -> Action | None:
-    described = move.product.background_service
-    start = StartBackgroundService(
-        move.target, serving.container, use, () if described is None else tuple(described.command), move.generation
-    )
+    command = move.product.background_command(move.target.lane)
+    start = StartBackgroundService(move.target, serving.container, use, command, move.generation)
     own = next((running for running in move.lane.background_services if running.instance == serving.container), None)
     if own is None:
-        return None if described is None else start
+        return start if command else None
     kinds = {finding.kind for finding in move.judged.about({own.container})}
     if not kinds:
         return None

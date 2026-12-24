@@ -1034,7 +1034,7 @@ class BedLanes(Lanes):
             product=product,
             lane=lane,
             build=(active.build if active else None) or "",
-            run=description.run,
+            run=description.run_for(lane),
             published=True,
             settings_revision=description.settings_revision,
             public_host=None if description.single_instance else self.store.configured_testing_host(product),

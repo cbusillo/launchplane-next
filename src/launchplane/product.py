@@ -6,8 +6,8 @@ from typing import Self
 
 from pydantic import BaseModel, Field, model_validator
 
-from launchplane.instance import BOT_SETTINGS_NAME, BOT_STATE, DEFAULT_HTTP_PORT, Run, events_port_for
-from launchplane.odoo import Odoo
+from launchplane.instance import BOT_SETTINGS_NAME, BOT_STATE, DEFAULT_HTTP_PORT, OdooJobs, Run, events_port_for
+from launchplane.odoo import JOBS_COMMAND, Odoo
 from launchplane.sizing import MIB, ODOO_BASE_MIB, ODOO_WORKER_MIB, SIZE_SETTING, Limit, OdooSize, Size
 from launchplane.steps import Check, Stop
 from launchplane.test_settings import SCHEDULED_JOBS
@@ -61,12 +61,31 @@ class Product(BaseModel, extra="forbid", frozen=True):
         if self.odoo is None:
             raise ProductError("The product declares no testing settings.")
         self.odoo.testing.check(settings)
-        background = self.background_service
-        if self.odoo.testing.approved_jobs(settings):
-            if background is not None:
-                raise ProductError("The product already has a background service.")
-            background = BackgroundService(command=["/odoo/odoo-bin", "--no-http", "--max-cron-threads=1"])
-        return self.model_copy(update={"testing_settings": settings, "background_service": background})
+        if self.background_service is not None and self.odoo.testing.approved_jobs(settings):
+            raise ProductError("The product already has a background service.")
+        return self.model_copy(update={"testing_settings": settings})
+
+    def has_production_jobs(self, lane: str) -> bool:
+        return lane == "production" and self.odoo is not None and self.odoo.production_jobs is not None
+
+    def jobs_for(self, lane: str) -> OdooJobs | None:
+        if self.odoo is None:
+            return None
+        if lane == "production" and (jobs := self.odoo.production_jobs) is not None:
+            return OdooJobs("production", tuple(jobs.connections.values()), jobs.settings)
+        policy, settings = self.odoo.testing, self.testing_settings
+        if lane == "testing" and policy.approved_jobs(settings):
+            endpoints = policy.endpoints if settings.get(SCHEDULED_JOBS) else ()
+            return OdooJobs("testing", (*endpoints, *policy.service_endpoints(settings, "jobs")))
+        return None
+
+    def background_command(self, lane: str) -> tuple[str, ...]:
+        if self.jobs_for(lane) is not None:
+            return JOBS_COMMAND
+        return () if self.background_service is None else tuple(self.background_service.command)
+
+    def run_for(self, lane: str) -> Run:
+        return replace(self.run, jobs=self.jobs_for(lane))
 
     def lane_settings(self) -> dict[str, object]:
         return self.testing_settings | ({SIZE_SETTING: self.sizing.model_dump()} if self.sizing else {})
@@ -77,6 +96,8 @@ class Product(BaseModel, extra="forbid", frozen=True):
 
     def revision(self, *, exclude_unset: bool) -> str:
         facts = self.model_dump(mode="json", exclude={"publisher", "bridge", SIZE_SETTING}, exclude_unset=exclude_unset)
+        if self.jobs_for("testing") is not None:
+            facts["background_service"] = {"command": list(JOBS_COMMAND)}
         if self.odoo is not None and (not exclude_unset or "earlier_update" in self.odoo.model_fields_set):
             facts["odoo"]["update"] = self.odoo.earlier_update
         return sha256(json.dumps([facts, self.testing_settings], sort_keys=True).encode()).hexdigest()
@@ -89,8 +110,11 @@ class Product(BaseModel, extra="forbid", frozen=True):
             raise ValueError("Only a single-instance product has a bridge port; remove bridge or declare single_instance.")
         if self.publisher is not None and self.odoo is not None:
             raise ValueError("Declare the Odoo publisher once, in odoo.")
-        if self.odoo is not None and self.database is None:
-            raise ValueError("Declare the database image for the Odoo product.")
+        if self.odoo is not None:
+            if self.database is None:
+                raise ValueError("Declare the database image for the Odoo product.")
+            if self.odoo.production_jobs is not None and self.background_service is not None:
+                raise ValueError("Declare one production background service. Use production_jobs for Odoo.")
         return self.check_size()
 
     def check_size(self) -> Self:
@@ -138,7 +162,6 @@ class Product(BaseModel, extra="forbid", frozen=True):
             return Run(limit=app, size_mark=mark)
         run = self.odoo.run
         policy, settings = self.odoo.testing, self.testing_settings
-        cron = bool(policy.approved_jobs(settings))
         database = self.database_limit
         arguments = OdooSize.within(app, database).arguments() if app is not None and database is not None else ("--workers=1",)
         arguments += (f"--gevent-port={events_port_for(self.port)}",)
@@ -147,12 +170,6 @@ class Product(BaseModel, extra="forbid", frozen=True):
             command=run.command + arguments,
             events=True,
             environment={**run.environment, "ODOO_HTTP_PORT": str(self.port)},
-            testing_jobs=cron,
-            testing_endpoints=(
-                (*(policy.endpoints if settings.get(SCHEDULED_JOBS) else ()), *policy.service_endpoints(settings, "jobs"))
-                if cron
-                else ()
-            ),
             testing_web_endpoints=(*policy.sign_in_endpoints(settings), *policy.service_endpoints(settings, "website")),
             limit=app,
             size_mark=mark,
