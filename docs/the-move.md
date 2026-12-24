@@ -129,70 +129,42 @@ that expects single-host routes, clear the extra addresses through lane moves.
 
 ### Put the lane proxy in front of a serving Compose site
 
-Rehearse on a disposable host before the Director's Live window. Use a dedicated
-lane host whose current ingress and Compose web container already share an
-attachable overlay. The web service needs a stable Docker name. The ingress
-operator needs an existing way to add and remove a router without restarting
-it. Check which ingress receives requests from both visitors and the Launchplane
-worker. Record the old routing rule, Docker host, writer IDs and start times.
+Rehearse on a disposable host. A Live cut needs the Director's window. The
+host operator runs the preparation with the current Docker ID, the registered
+production address and the names read from the host. The ingress and Compose
+web container must already share an attachable overlay. Give the rule names
+shown by the ingress's existing Traefik API, including its events rule if
+present. If the old path rules have different TLS settings or middleware, the
+existing ingress operator must preserve those in the override.
 
-1. The host operator starts a fresh `launchplane-proxy` using the helper from
-   `TraefikProxy.on_control(host, origin_port)` with an unused loopback port for
-   private checks. Before passing the helper to `host.ensure_helper`, add the
-   ingress container's observed overlay source IP to
-   `--entrypoints.web.forwardedheaders.trustedips`, alongside the loopback
-   publisher's Docker gateway. Set
-   `--entrypoints.web.forwardedheaders.notappendxforwardedfor=true` so an
-   application such as Odoo still reads the same final address in
-   `X-Forwarded-For`. Verify the binding and forwarding settings against
-   Docker's current readings. An existing proxy with different settings must
-   be resolved before staging. The ingress accepts forwarded addresses only
-   from trusted sources and preserves `Host` and the scheme.
-2. Attach the proxy with
-   `docker network connect --gw-priority=-1 OVERLAY launchplane-proxy`.
-   Keep the normal lane network for Back soon and managed instances. Confirm
-   that the proxy resolves the intended Compose web container on the overlay.
-3. Confirm that the registered Public production address matches the visitor
-   hostname and the lane has no managed instance, background service, data set,
-   or existing route. Use `TraefikProxy.edit` on `production.<product>.test`
-   with a fresh generation, attempt 1 and the empty installed text. Set the
-   target to the Compose web container's name and HTTP port, set `public_host`
-   to the visitor hostname, and use `events=True` for the Odoo events listener.
-   Wait for the enabled route to load as written before trying the page.
-4. Check the HTTPS hop from the ingress network to the staged Launchplane
-   upstream. Use the ingress's existing private listener, or a tunnel to the
-   loopback port for application checks. Use the visitor hostname for TLS at
-   the front and for HTTP Host. Compare the page, certificate, visitor address
-   recorded by the app, redirects, sign-in, uploads and WebSocket traffic with
-   the old path. A failed check leaves the public route on the legacy site.
-   Recheck writer identities and the ingress's trusted source before the cut.
-5. The operator of the existing ingress on the lane host installs one
-   higher-priority rule for that hostname. It sends all paths over the overlay
-   to `https://launchplane-proxy:443`, retaining the original Host, the
-   ingress entry point, TLS settings and applicable middleware. Set the
-   transport's certificate policy for that upstream only, as for other
-   Launchplane private origins. With Traefik's watched file provider, install
-   the override by atomically renaming one file into the watched directory.
-   A separate public edge keeps sending to that ingress. Before takeover starts,
-   remove the override file to restore the legacy rule.
-   Time each change from an outside client, identify the serving container, and
-   repeat the application checks. Restore the legacy rule if they differ after
-   the cut. Verify that the old writer IDs and start times stayed the same.
+```json
+{
+  "product": "example",
+  "docker_id": "ID from docker info --format '{{.ID}}'",
+  "address": "https://site.example.invalid",
+  "web": "example-web",
+  "ingress": "legacy-traefik",
+  "routers": ["example@file", "example-events@file"],
+  "overlay": "legacy-ingress"
+}
+```
 
-Before handoff, repeat the checks through the worker's exact HTTPS origin on
-port 443, with the origin's TLS name and the visitor's HTTP Host. Require
-`X-Launchplane-Instance` to name the legacy web container at both that origin
-and the outside address. Recheck the ingress source against the trust list at
-handoff and after an ingress or host restart. Before takeover, if the source
-changes, restore the legacy rule and recreate just the Launchplane proxy with
-the current address. Keep its routes and gate volume and reattach the overlay.
-Repeat the private checks, the cut, and the two origin checks before handoff.
-
-Once takeover starts, keep the override in place and use Launchplane's recovery
-path. The ordinary gate serves Back soon and switches to the managed instance.
-If a legacy writer changes or restarts, the takeover refuses the earlier
-rehearsal. Check the current route and source identities and repeat the
-rehearsal before proceeding.
+1. Run `uv run scripts/prepare-serving-route.py stage site.json > launchplane-example.yml`
+   on the assigned host, with the output outside the watched ingress directory.
+   The script stages and privately checks the ordinary route. A second run
+   verifies the same staging. If it refuses, keep serving the old route.
+2. In the approved window the ingress operator atomically moves that file into
+   the watched directory. Check sign-in, uploads, WebSockets and the address
+   recorded by the application from the outside while the old site serves.
+3. Run `uv run scripts/prepare-serving-route.py check site.json --worker-origin https://ASSIGNED-HOST`
+   before handing off. Use the worker's actual HTTPS origin on port 443. The
+   check requires the Launchplane instance header there and at the visitor
+   address. Recheck the ingress source if it restarts.
+4. Before takeover, remove the same override file to undo the cut and check
+   the legacy path from outside. If the ingress address changed, recreate
+   only the Launchplane proxy, keeping its routes and gate volume. Rerun
+   preparation, the cut and both checks. Once takeover starts, leave the
+   override in place and use Launchplane's release recovery.
 
 ## Known and not fixed
 
