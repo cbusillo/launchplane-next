@@ -18,12 +18,13 @@ from typing import Any, Final, Literal
 from uuid import NAMESPACE_OID, uuid5
 
 import docker
-from docker.errors import APIError, ImageNotFound, NotFound
+from docker.errors import APIError, DockerException, ImageNotFound, NotFound
 from docker.models.containers import Container
 from docker.tls import TLSConfig
 from docker.types import EndpointConfig
 from docker.types import Mount as DockerMount
 from pydantic import TypeAdapter, ValidationError
+from requests.exceptions import RequestException
 
 from launchplane.backup import BackupFacts
 from launchplane.data_set import (
@@ -58,6 +59,7 @@ from launchplane.docker_answers import (
     GENERATION_LABEL,
     INSTANCE_LABEL,
     LANE_LABEL,
+    ODOO_PRIVATE_VOLUME,
     PART_LABEL,
     PRODUCT_LABEL,
     QUIET_GATEWAY_MODE,
@@ -82,6 +84,7 @@ from launchplane.docker_answers import (
     inventory_time_left,
     is_quiet,
     observing,
+    odoo_private_owner,
     on_host_from,
     read_whole,
     running_for,
@@ -98,6 +101,7 @@ from launchplane.instance import (
     BOT_STATE,
     INITIAL_BOT_SETTINGS,
     LANE_NETWORK,
+    ODOO_PRIVATE_FILES,
     DataSet,
     DataSetDatabase,
     DataSetUse,
@@ -114,6 +118,7 @@ from launchplane.instance import (
     data_network_name,
     data_volume_name,
     new_password,
+    odoo_private_mount,
     production_bot_volume,
 )
 from launchplane.job_egress import (
@@ -235,6 +240,7 @@ class RunOptions:
     user: str | None = None
     limit: Limit | None = None
     entrypoint: list[str] | None = None
+    private_volume: str | None = None
 
 
 def endpoints(networks: dict[str, list[str]]) -> dict[str, EndpointConfig]:
@@ -359,6 +365,16 @@ def private_files(lane: str) -> Path:
         else ("LAUNCHPLANE_TEST_SETTINGS_DIR", "/run/launchplane/tls/testing-settings")
     )
     return Path(os.getenv(setting, default)).resolve()
+
+
+def odoo_bundle_root() -> Path:
+    return Path(os.getenv("LAUNCHPLANE_ODOO_SETTINGS_DIR", "/run/launchplane/odoo-private-settings")).resolve()
+
+
+def visible_log_tail(container: Container, *, lines: int = LOG_TAIL_LINES) -> str:
+    if container.labels.get(ODOO_PRIVATE_VOLUME):
+        return ""
+    return container.logs(tail=lines).decode(errors="replace")
 
 
 class ContainerHost:
@@ -766,11 +782,14 @@ class ContainerHost:
         restart: Any = {"Name": options.restart}
         limit = options.limit
         # The bot image has a build cache and symlinks under HOME. Only runtime files belong in the volume.
-        mounts = (
+        bot_mounts = (
             [DockerMount(path, volume, type="volume", no_copy=True) for volume, path in options.volumes.items()]
             if TESTING_STATE in options.labels
             else []
         )
+        mounts = bot_mounts.copy()
+        if options.private_volume:
+            mounts.append(DockerMount(ODOO_PRIVATE_FILES, options.private_volume, type="volume", read_only=True, no_copy=True))
         return self.client.containers.create(
             options.image,
             options.command,
@@ -779,7 +798,7 @@ class ContainerHost:
             network=next(iter(options.networks)),
             networking_config=endpoints(options.networks),
             environment=options.environment,
-            volumes={} if mounts else {volume: {"bind": path, "mode": "rw"} for volume, path in options.volumes.items()},
+            volumes={} if bot_mounts else {volume: {"bind": path, "mode": "rw"} for volume, path in options.volumes.items()},
             mounts=mounts,
             ports={f"{inside}/tcp": outside for inside, outside in options.ports.items()},
             restart_policy=restart,
@@ -798,18 +817,87 @@ class ContainerHost:
         by: Witness,
         *,
         prepare: Callable[[Container], None] | None = None,
+        target: LaneBuild | None = None,
     ) -> Container:
         if LANE_NETWORK in options.networks:
             self.ensure_network(LANE_NETWORK, quiet=True)
         ready = options if use is None else on_data_set(options, use, login_on(use))
         self.client.images.get(ready.image)
-        with sent(by, "make", ready.container):
-            made = self.create(ready)
+        with self.with_odoo_private_mount(ready, target) as mounted, sent(by, "make", ready.container):
+            made = self.create(mounted)
         if prepare is not None:
             prepare(made)
         with sent(by, "start", ready.container):
             made.start()
         return made
+
+    def odoo_private_values(
+        self, target: LaneBuild, *, validate_empty: bool = False, names: Collection[str] | None = None
+    ) -> dict[str, bytes]:
+        bundle = target.run.odoo_bundle
+        names = target.run.odoo_secret_names if names is None else names
+        if target.lane != "production" or bundle is None or not (names or validate_empty):
+            return {}
+        if not re.fullmatch(BOT_SETTINGS_NAME, bundle) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,30}", target.product):
+            raise ContainerHostRefused("Invalid production Odoo bundle name.")
+        folder = odoo_bundle_root() / target.product / bundle
+        if folder.resolve() != folder or not folder.is_dir():
+            raise ContainerHostRefused("Choose an existing private production bundle for this Odoo product.")
+        values: dict[str, bytes] = {}
+        redactions: list[str] = []
+        for name in names:
+            path = folder / name
+            if path.parent != folder or path.resolve() != path or not path.is_file():
+                raise ContainerHostRefused(f"The production bundle does not contain the private file {name}.")
+            try:
+                value = path.read_bytes()
+                redactions.append(value.decode())
+            except OSError, UnicodeError:
+                raise ContainerHostRefused(f"The production bundle's private file {name} could not be read.") from None
+            if not value:
+                raise ContainerHostRefused(f"The production bundle's private file {name} is empty.")
+            values[name] = value
+        self.secrets.note(redactions)
+        return values
+
+    @contextmanager
+    def with_odoo_private_mount(self, options: RunOptions, target: LaneBuild | None) -> Generator[RunOptions]:
+        values = self.odoo_private_values(target) if target is not None else {}
+        if target is None or not values:
+            yield options
+            return
+        self.images.ensure(TRAEFIK_IMAGE)
+        self.remove_old_private_volumes(target.product)
+        name = odoo_private_mount(options.container).source
+        if self.find_container(options.container) is not None:
+            raise ContainerHostRefused("The Odoo container already exists. Its private files were left alone.")
+        labels = {ODOO_PRIVATE_VOLUME: options.container, PRODUCT_LABEL: target.product}
+        volume = self.client.volumes.create(name=name, labels=labels)
+        if volume.attrs.get("Driver") != "local" or volume.attrs.get("Options") or volume.attrs.get("Labels") != labels:
+            raise ContainerHostRefused("The Odoo private volume belongs to another operation.")
+        try:
+            with self.volume_files(volume.name, ODOO_PRIVATE_FILES, writing=True) as writer:
+                for name, value in values.items():
+                    payload = tar_of(name, value, mode=0o444)
+                    if not writer.put_archive(ODOO_PRIVATE_FILES, payload):  # pyright: ignore[reportUnknownMemberType]
+                        raise ContainerHostRefused("Docker did not confirm the private Odoo files.")
+            yield replace(
+                options,
+                private_volume=volume.name,
+                labels=options.labels | {ODOO_PRIVATE_VOLUME: volume.name},
+            )
+        except ContainerHostError, DockerException, RequestException, OSError:
+            if self.find_container(options.container) is None:
+                volume.remove()
+            raise
+
+    def remove_old_private_volumes(self, product: str) -> None:
+        filters = {"dangling": True, "label": [ODOO_PRIVATE_VOLUME, f"{PRODUCT_LABEL}={product}"]}
+        for volume in self.client.volumes.list(filters=filters):
+            known = checked(TypeAdapter(DockerVolumeSummary), volume.attrs, "unused Odoo private volume")
+            if odoo_private_owner(known) and known.labels.get(PRODUCT_LABEL) == product:
+                with suppress(NotFound):
+                    volume.remove()
 
     @staticmethod
     def instance_options(
@@ -832,7 +920,7 @@ class ContainerHost:
             private = self.bot_inputs(target)
             self.bot_volume(target.product, private, production=target.lane == "production", create=True)
         if (jobs := target.run.jobs) is not None and jobs.settings:
-            self.read_private_inputs(target.product, target.lane, dict(jobs.settings))
+            self.odoo_jobs_inputs(target, jobs)
 
     def read_odoo_update(self, action: ReadOdooUpdate) -> ReadOdooUpdate:
         from launchplane.odoo import READ_ADDON_SCOPE, USER
@@ -1023,11 +1111,16 @@ class ContainerHost:
 
     @contextmanager
     def bot_files(self, volume: str, *, writing: bool = False) -> Generator[Container]:
+        with self.volume_files(volume, BOT_STATE, writing=writing) as reader:
+            yield reader
+
+    @contextmanager
+    def volume_files(self, volume: str, path: str, *, writing: bool) -> Generator[Container]:
         reader = self.client.containers.create(
             TRAEFIK_IMAGE,
             network_mode="none",
             read_only=True,
-            mounts=[DockerMount(BOT_STATE, volume, type="volume", read_only=not writing, no_copy=True)],
+            mounts=[DockerMount(path, volume, type="volume", read_only=not writing, no_copy=True)],
         )
         try:
             yield reader
@@ -1089,7 +1182,7 @@ class ContainerHost:
             ready = self.instance_options(target, container, use, generation)
             if bot:
                 ready = self.bot_options(target, ready)
-            self.run_part(ready, use, lambda on: self.logins.make(container, on, by), by)
+            self.run_part(ready, use, lambda on: self.logins.make(container, on, by), by, target=target)
 
     # The build, run once to its end as an instance of it runs on the data set: its settings, its files and a login. It is
     # on the data set's network alone, where no visitor is sent. Once it has ended and answered, it is removed.
@@ -1105,7 +1198,7 @@ class ContainerHost:
                     labels=as_instance.labels | {SECRET_VARIABLES_LABEL: ",".join(sorted(private))},
                 )
             once = replace(as_instance, networks={use.network: []}, command=[*update.command], restart=RUNS_ONCE)
-            if update.testing_endpoints and target.lane != "testing":
+            if update.testing_endpoints and target.lane != "testing" and not update.private_destination:
                 raise ContainerHostRefused("A testing connection check needs a testing lane.")
             if update.secret_scan and update.testing_endpoints:
                 raise ContainerHostRefused("A stored secret scan needs an isolated network.")
@@ -1114,9 +1207,9 @@ class ContainerHost:
                     network = self.ensure_egress(container, update.testing_endpoints)
                     once = replace(once, networks=once.networks | {network: []})
                 prepare = self.install_secret_scanner if update.secret_scan else None
-                ran = self.run_part(once, use, lambda on: self.logins.make(container, on, by), by, prepare=prepare)
+                ran = self.run_part(once, use, lambda on: self.logins.make(container, on, by), by, prepare=prepare, target=target)
                 exit_code = ran.wait(timeout=RUN_ONCE_DEADLINE_SECONDS)["StatusCode"]
-                output = ran.logs(tail=LOG_TAIL_LINES).decode(errors="replace").strip()
+                output = "" if update.private_destination else visible_log_tail(ran).strip()
             finally:
                 self.retire_instance(container, by)
         return CommandResult(exit_code=exit_code, output=output)
@@ -1288,14 +1381,15 @@ class ContainerHost:
                 if target.lane != jobs.lane or use is None or use.files is None:
                     raise ContainerHostRefused(f"Odoo scheduled jobs need paired data in their {jobs.lane} lane.")
                 options = self.options_for_odoo_jobs(target, name, use, generation, command, jobs)
+                target = target.model_copy(update={"run": replace(target.run, odoo_secret_names=tuple(jobs.settings.values()))})
             marked = replace(options, labels=options.labels | {INSTANCE_LABEL: instance} | stamp_of(generation))
-            self.run_part(marked, use, lambda _on: self.logins.given_to(instance), by)
+            self.run_part(marked, use, lambda _on: self.logins.given_to(instance), by, target=target)
 
     def options_for_odoo_jobs(
         self, target: LaneBuild, name: str, use: DataSetUse, generation: str | None, command: list[str], jobs: OdooJobs
     ) -> RunOptions:
         options = self.instance_options(target, name, use, generation, "background-service")
-        private = self.read_private_inputs(target.product, jobs.lane, dict(jobs.settings))
+        private = self.odoo_jobs_inputs(target, jobs)
         networks: dict[str, list[str]] = {use.network: []}
         if jobs.endpoints:
             networks[self.ensure_egress(name, jobs.endpoints, verify_routes=jobs.lane == "production")] = []
@@ -1307,6 +1401,12 @@ class ContainerHost:
             command=command,
             environment=options.environment | private | {"ODOO_MAX_CRON_THREADS": "1"},
         )
+
+    def odoo_jobs_inputs(self, target: LaneBuild, jobs: OdooJobs) -> dict[str, str]:
+        if jobs.lane == "production" and target.run.odoo_bundle is not None:
+            values = self.odoo_private_values(target, names=jobs.settings.values())
+            return {variable: values[name].decode() for variable, name in jobs.settings.items()}
+        return self.read_private_inputs(target.product, jobs.lane, dict(jobs.settings))
 
     def ensure_egress(
         self, service: str, approved: tuple[TestEndpoint, ...], *, stopped_bot: bool = False, verify_routes: bool = False
@@ -1778,8 +1878,15 @@ class ContainerHost:
             return
         with sent(by, "stop", container, already=found.status in STOPPED):
             found.stop(timeout=BOT_GRACE_SECONDS if TESTING_STATE in found.labels else RETIRE_GRACE_SECONDS)
+        private = found.labels.get(ODOO_PRIVATE_VOLUME)
         with sent(by, "remove", container):
             found.remove()
+        if private:
+            with suppress(NotFound):
+                volume = self.client.volumes.get(private)
+                known = checked(TypeAdapter(DockerVolumeSummary), volume.attrs, "retired Odoo private volume")
+                if odoo_private_owner(known) == container:
+                    volume.remove()
 
     def retire_instance(self, container: str, by: Witness = NOBODY) -> None:
         with attempting(f"Stopping and removing {container}", self.address):
@@ -1811,9 +1918,7 @@ class ContainerHost:
     def read_log_tail(self, container: str, *, lines: int = LOG_TAIL_LINES) -> str:
         with attempting(f"Reading the log of {container}", self.address):
             found = self.find_container(container)
-            if found is None:
-                return ""
-            return found.logs(tail=lines).decode(errors="replace")
+            return visible_log_tail(found, lines=lines) if found is not None else ""
 
     def ensure_helper(self, helper: HelperContainer) -> None:
         with attempting(f"Starting Launchplane's own container {helper.container}", self.address):

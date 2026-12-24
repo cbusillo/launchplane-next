@@ -11,6 +11,12 @@
                 <field name="testing_address" groups="base.group_system" placeholder="https://testing.example.com"/>
                 <field name="backup_binding" groups="base.group_system"/>
                 <field name="host_id" groups="base.group_system" options="{'no_create': True}"/>
+                <field name="has_production_secrets" groups="base.group_system" invisible="1"/>
+                <button name="action_production_secrets" type="object" string="Production secrets"
+                        groups="base.group_system" invisible="not has_production_secrets"/>
+                <field name="production_secrets_waiting" groups="base.group_system" invisible="1"/>
+                <button name="action_production_secrets" type="object" string="A saved secret change is waiting."
+                        class="btn-link" groups="base.group_system" invisible="not production_secrets_waiting"/>
             </group><group string="Testing and preview placement" groups="base.group_system" invisible="not id">
                 <widget name="launchplane_lane_placement" colspan="2"/>
             </group><group string="Lane sizing" groups="base.group_system" invisible="not sizing_lines">
@@ -61,5 +67,192 @@
                 · <span t-field="reported.lane"/><span t-if="reported.build"> · <span t-field="reported.build"/></span>
             </p>
         </xpath>
+    </template>
+    <template id="secret_request_fields" name="Production secrets request fields">
+        <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
+        <input type="hidden" name="expected" t-att-value="state['waiting']"/>
+        <input type="hidden" name="baseline" t-att-value="state['baseline']"/>
+    </template>
+
+    <template id="secret_end_date" name="Production secret end date">
+        <small t-if="end_details['end_date']" class="d-block text-body-secondary">
+            <strong t-if="end_details['expired']">Expired</strong>
+            <t t-else="">Ends</t> <time t-att-datetime="end_details['end_date']" t-out="end_details['end_label']"/>
+        </small>
+    </template>
+
+    <template id="production_secrets" name="Production secrets">
+        <t t-call="web.frontend_layout" no_header="True" no_footer="True">
+            <section class="lp_production_secrets container py-4" aria-labelledby="lp-secret-heading">
+                <a t-att-href="back" class="lp-secret-link small">Back to product</a>
+                <h1 id="lp-secret-heading" class="mt-3 mb-2">Production secrets</h1>
+                <p class="text-body-secondary" t-out="product"/>
+                <div t-if="notice" role="alert" class="alert alert-warning" t-out="notice"/>
+                <t t-if="state">
+                    <div t-if="state['failed_key']" class="alert alert-danger" role="alert">
+                        <strong><t t-out="state['failed_key']"/> didn’t pass its check</strong>
+                        <p class="mb-2">
+                            <t t-if="state['failed_key'] not in state['missing']">The live site still uses the old key.</t>
+                            <t t-else="">The live settings are unchanged.</t>
+                            Check the replacement with your provider, then replace it and apply again.
+                        </p>
+                        <a class="lp-secret-link" t-attf-href="/odoo/launchplane-requests/#{state['request']}">View failed request</a>
+                    </div>
+                    <div t-if="state['busy']" class="alert alert-info" role="status">
+                        Launchplane is checking the requested change.
+                        <a class="lp-secret-link" t-attf-href="/odoo/launchplane-requests/#{state['request']}">View request</a>
+                    </div>
+                    <div t-if="state['stale']" class="alert alert-warning" role="status">
+                        Production changed after this save. Discard it, then replace the affected keys again.
+                    </div>
+                    <div t-if="state['missing']" class="alert alert-warning" role="status">
+                        Required secrets are missing from the live configuration.
+                    </div>
+                    <p t-if="not state['applicable']" class="text-body-secondary">
+                        You can replace secrets here after the first production release.
+                    </p>
+                    <t t-set="changes" t-value="{row['name']: row for row in state['changes']}"/>
+                    <form t-if="state['waiting'] and not state['busy']" id="lp-secret-discard" t-att-action="path" method="post">
+                        <t t-call="launchplane.secret_request_fields"/>
+                    </form>
+                    <t t-if="state['applicable'] and not state['busy'] and not state['stale']">
+                        <t t-foreach="state['rows']" t-as="row">
+                            <t t-set="effective" t-value="changes.get(row['name'], row)"/>
+                            <form t-if="effective['dated']" t-attf-id="lp-end-date-#{row['name']}" t-att-action="path" method="post">
+                                <t t-call="launchplane.secret_request_fields"/>
+                            </form>
+                        </t>
+                    </t>
+                    <form id="lp-secret-save" t-att-action="path" method="post">
+                        <t t-call="launchplane.secret_request_fields"/>
+                        <div class="o_list_view border rounded">
+                            <div class="lp-secret-columns lp-secret-heading px-3 py-2" aria-hidden="true">
+                                <span>Secret</span><span>Live status</span>
+                            </div>
+                            <ul class="list-unstyled mb-0" aria-label="Declared production secrets">
+                                <li t-foreach="state['rows']" t-as="row" t-attf-id="lp-key-#{row['name']}"
+                                    class="lp-secret-columns border-top px-3 py-3">
+                                    <t t-set="name" t-value="row['name']"/>
+                                    <strong class="text-break" t-out="name"/>
+                                    <span>
+                                        <strong t-att-class="'lp-secret-set' if row['set'] else 'lp-secret-missing'"
+                                                t-out="'Set' if row['set'] else 'Not set'"/><t t-if="row['date']">, changed <t t-out="row['date']"/>
+                                            <t t-if="row['actor']"> by <t t-out="row['actor']"/></t>
+                                        </t>
+                                        <t t-set="end_details" t-value="row"/>
+                                        <t t-call="launchplane.secret_end_date"/>
+                                    </span>
+                                    <t t-if="state['applicable'] and not state['busy'] and not state['stale']">
+                                        <t t-set="verb" t-value="'Replace' if row['set'] else 'Add'"/>
+                                        <button type="button" class="btn btn-outline-secondary btn-sm lp-secret-replace"
+                                                aria-expanded="false" t-attf-aria-controls="lp-secret-inputs-#{name}"
+                                                t-att-aria-label="verb + ' ' + name"
+                                                t-att-data-closed-label="verb + ' ' + name"
+                                                t-att-data-open-label="'Cancel ' + name">
+                                            <span class="lp-secret-show-inputs" t-out="verb"/>
+                                            <span class="lp-secret-cancel-inputs">Cancel</span>
+                                        </button>
+                                        <div class="lp-secret-inputs mt-2" t-attf-id="lp-secret-inputs-#{name}" hidden="hidden">
+                                            <label class="form-label" t-attf-for="lp-secret-#{name}">New value</label>
+                                            <input class="form-control" type="password" autocomplete="new-password"
+                                                   spellcheck="false" t-attf-id="lp-secret-#{name}"
+                                                   t-attf-name="value_#{name}" t-att-maxlength="limit"/>
+                                            <label class="form-label mt-2" t-attf-for="lp-new-end-#{name}">End date (optional)</label>
+                                            <input class="form-control" type="date" t-attf-id="lp-new-end-#{name}"
+                                                   t-attf-name="end_#{name}"/>
+                                        </div>
+                                    </t>
+                                    <div t-if="name in changes" class="lp-secret-waiting p-2 rounded">
+                                        <span>New value saved <t t-out="changes[name]['date']"/><t t-if="changes[name]['actor']">
+                                            by <t t-out="changes[name]['actor']"/></t>, not live yet.
+                                            <t t-set="end_details" t-value="changes[name]"/>
+                                            <t t-call="launchplane.secret_end_date"/>
+                                        </span>
+                                        <div t-if="not state['busy'] and name == state['changes'][0]['name']" class="d-flex gap-2">
+                                            <button t-if="state['can_apply']" type="button" data-lp-secret-dialog="lp-secret-apply"
+                                                    class="btn lp-secret-primary">Apply</button>
+                                            <button form="lp-secret-discard" type="submit" name="action" value="discard"
+                                                    class="btn btn-outline-secondary">Discard</button>
+                                        </div>
+                                    </div>
+                                    <t t-set="effective" t-value="changes.get(name, row)"/>
+                                    <details t-if="effective['dated'] and state['applicable'] and not state['busy'] and not state['stale']"
+                                             class="lp-secret-date">
+                                        <summary class="small">
+                                            <t t-if="effective['end_date']">Change end date</t>
+                                            <t t-else="">Set end date</t>
+                                        </summary>
+                                        <div class="mt-2">
+                                            <label class="form-label" t-attf-for="lp-end-value-#{name}">End date</label>
+                                            <input type="date" class="form-control" t-attf-form="lp-end-date-#{name}"
+                                                   t-attf-id="lp-end-value-#{name}" t-attf-name="end_#{name}"
+                                                   t-att-value="effective['end_date']"/>
+                                            <div class="form-text">Leave it blank to clear the date.</div>
+                                            <button type="submit" t-attf-form="lp-end-date-#{name}" name="action"
+                                                    value="end_date" class="btn btn-outline-secondary mt-2">Save end date</button>
+                                        </div>
+                                    </details>
+                                </li>
+                            </ul>
+                        </div>
+                        <button t-if="state['applicable'] and not state['busy'] and not state['stale']" type="submit" name="action" value="save"
+                                class="btn lp-secret-primary lp-secret-save-action mt-3">Save replacements</button>
+                    </form>
+                    <p t-if="changes and state['can_apply'] and not state['busy']" class="mt-3 mb-0">
+                        The live site still uses its current settings. Apply the saved change to use the new values.
+                    </p>
+                    <button t-if="state['waiting'] and not changes and not state['busy']"
+                            form="lp-secret-discard" type="submit" name="action" value="discard"
+                            class="btn btn-outline-secondary mt-3">Discard saved change</button>
+                    <div t-if="state['previous'] and not state['busy']"
+                         class="d-flex gap-2 flex-wrap align-items-center justify-content-between border-top mt-4 pt-3">
+                        <span t-if="state['last_used']">Previous values were last in use <t t-out="state['last_used']"/>.</span>
+                        <button type="button" data-lp-secret-dialog="lp-secret-previous" class="btn btn-outline-secondary">
+                            Use previous values
+                        </button>
+                    </div>
+                    <dialog t-if="state['can_apply']" id="lp-secret-apply" aria-labelledby="lp-secret-apply-title">
+                        <div class="modal-header"><h2 id="lp-secret-apply-title" class="modal-title h5">Apply saved change?</h2></div>
+                        <div class="modal-body">
+                            <ul class="list-unstyled fw-bold">
+                                <li t-foreach="state['changes']" t-as="row" t-out="row['name']"/>
+                            </ul>
+                            <p>Launchplane takes a backup first. Visitors may see the “Back soon” page for a minute or more.</p>
+                            <p class="mb-0">If the check fails, the live site keeps the old values.</p>
+                        </div>
+                        <div class="modal-footer gap-2">
+                            <form method="dialog"><button class="btn btn-outline-secondary">Not yet</button></form>
+                            <form t-att-action="path" method="post">
+                                <t t-call="launchplane.secret_request_fields"/>
+                                <button type="submit" name="action" value="apply" class="btn lp-secret-primary">Apply now</button>
+                            </form>
+                        </div>
+                    </dialog>
+                    <dialog t-if="state['previous']" id="lp-secret-previous" aria-labelledby="lp-secret-previous-title">
+                        <div class="modal-header"><h2 id="lp-secret-previous-title" class="modal-title h5">Use previous values?</h2></div>
+                        <div class="modal-body">
+                            <p>This restores the whole set. Later changes to these keys will be replaced.</p>
+                            <table class="table table-sm">
+                                <thead><tr><th scope="col">Secret</th><th scope="col">Restore value from</th></tr></thead>
+                                <tbody>
+                                    <tr t-foreach="state['previous']" t-as="row">
+                                        <th scope="row" class="text-break" t-out="row['name']"/>
+                                        <td t-out="row['date'] or 'Date not recorded'"/>
+                                    </tr>
+                                </tbody>
+                            </table>
+                            <p class="mb-0">Launchplane takes a backup first. Visitors may see the “Back soon” page for a minute or more.</p>
+                        </div>
+                        <div class="modal-footer gap-2">
+                            <form method="dialog"><button class="btn btn-outline-secondary">Not yet</button></form>
+                            <form t-att-action="path" method="post">
+                                <t t-call="launchplane.secret_request_fields"/>
+                                <button type="submit" name="action" value="previous" class="btn lp-secret-primary">Use previous values</button>
+                            </form>
+                        </div>
+                    </dialog>
+                </t>
+            </section>
+        </t>
     </template>
 </odoo>
