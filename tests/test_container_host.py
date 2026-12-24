@@ -115,12 +115,15 @@ def test_web_and_production_jobs_read_the_same_selected_private_version(tmp_path
     target = TARGET.model_copy(update={"lane": "production", "run": run})
     assert host.options_for_odoo_jobs(target, "jobs", use, GENERATION, [], jobs).environment["ACCOUNT"] == "fixture-before"
 
+    legacy.rename(tmp_path / "old-files")
+    monkeypatch.setattr(host.images, "ensure", Mock())
     for selected, account in (("earlier", "fixture-first"), ("latest", "fixture-next"), ("earlier", "fixture-first")):
         version = tmp_path / "versions" / TARGET.product / selected
         version.mkdir(parents=True, exist_ok=True)
         (version / "account").write_text(account)
         (version / "job-key").write_text("fixture-kept")
         target = target.model_copy(update={"run": replace(run, odoo_bundle=selected)})
+        host.prepare_build(target)
         options = host.options_for_odoo_jobs(target, "jobs", use, GENERATION, [], jobs)
         assert host.odoo_private_values(target) == {"account": account.encode()}
         assert options.environment["ACCOUNT"] == account

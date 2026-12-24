@@ -12,10 +12,20 @@ body:has(.lp_preview_entry, .lp_production_secrets) {
     :is(.lp_preview_entry, .lp_production_secrets) h1 { color: var(--lp-strong); }
     :is(.lp_preview_entry, .lp_production_secrets) a { color: var(--lp-link); }
 
-    :is(.lp_preview_entry, .lp_production_secrets) .btn-primary {
+    .lp_preview_entry .btn-primary {
         @include lp-action;
         @include lp-primary-action;
     }
+}
+
+body .lp_production_secrets .btn.btn-primary {
+    @include lp-action;
+    @include lp-primary-action;
+    color: var(--lp-link);
+    border-color: var(--lp-link);
+    background-color: transparent;
+
+    &:hover, &:focus-visible { background-color: var(--lp-nav-on); }
 }
 
 .lp_production_secrets {
@@ -31,17 +41,6 @@ body:has(.lp_preview_entry, .lp_production_secrets) {
 
         &:focus { border-color: var(--lp-link); }
     }
-    .btn.btn-primary {
-        --bs-btn-color: var(--lp-link);
-        --bs-btn-bg: transparent;
-        --bs-btn-border-color: var(--lp-link);
-        --bs-btn-hover-color: var(--lp-link);
-        --bs-btn-hover-bg: var(--lp-nav-on);
-        --bs-btn-hover-border-color: var(--lp-link);
-        color: var(--lp-link);
-        border-color: var(--lp-link);
-    }
-
     .btn-outline-secondary { @include lp-action; }
 
     .lp-secret-heading { font-weight: 600; }
@@ -70,7 +69,7 @@ body:has(.lp_preview_entry, .lp_production_secrets) {
         padding: 0;
         width: calc(100vw - 2rem);
         max-width: 32rem;
-        &::backdrop { background: rgb(0 0 0 / 60%); }
+        &::backdrop { background: rgba(0, 0, 0, .6); }
     }
 
     @media (max-width: 575.98px) {

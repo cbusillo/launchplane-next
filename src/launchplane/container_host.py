@@ -920,7 +920,7 @@ class ContainerHost:
             private = self.bot_inputs(target)
             self.bot_volume(target.product, private, production=target.lane == "production", create=True)
         if (jobs := target.run.jobs) is not None and jobs.settings:
-            self.read_private_inputs(target.product, target.lane, dict(jobs.settings))
+            self.odoo_jobs_inputs(target, jobs)
 
     def read_odoo_update(self, action: ReadOdooUpdate) -> ReadOdooUpdate:
         from launchplane.odoo import READ_ADDON_SCOPE, USER
@@ -1389,11 +1389,7 @@ class ContainerHost:
         self, target: LaneBuild, name: str, use: DataSetUse, generation: str | None, command: list[str], jobs: OdooJobs
     ) -> RunOptions:
         options = self.instance_options(target, name, use, generation, "background-service")
-        if jobs.lane == "production" and target.run.odoo_bundle is not None:
-            values = self.odoo_private_values(target, names=jobs.settings.values())
-            private = {variable: values[name].decode() for variable, name in jobs.settings.items()}
-        else:
-            private = self.read_private_inputs(target.product, jobs.lane, dict(jobs.settings))
+        private = self.odoo_jobs_inputs(target, jobs)
         networks: dict[str, list[str]] = {use.network: []}
         if jobs.endpoints:
             networks[self.ensure_egress(name, jobs.endpoints, verify_routes=jobs.lane == "production")] = []
@@ -1405,6 +1401,12 @@ class ContainerHost:
             command=command,
             environment=options.environment | private | {"ODOO_MAX_CRON_THREADS": "1"},
         )
+
+    def odoo_jobs_inputs(self, target: LaneBuild, jobs: OdooJobs) -> dict[str, str]:
+        if jobs.lane == "production" and target.run.odoo_bundle is not None:
+            values = self.odoo_private_values(target, names=jobs.settings.values())
+            return {variable: values[name].decode() for variable, name in jobs.settings.items()}
+        return self.read_private_inputs(target.product, jobs.lane, dict(jobs.settings))
 
     def ensure_egress(
         self, service: str, approved: tuple[TestEndpoint, ...], *, stopped_bot: bool = False, verify_routes: bool = False

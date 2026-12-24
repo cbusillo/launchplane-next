@@ -123,6 +123,7 @@ class Product(models.Model):
         claims.create([{"product_id": self.id, "hostname": host} for host in sorted(missing)])
 
     @api.depends("description")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
+    @api.depends_context("uid")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
     def _compute_production_secrets(self) -> None:
         from odoo.http import request
 
