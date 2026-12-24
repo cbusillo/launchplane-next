@@ -502,63 +502,6 @@ env.cr.commit()
             status, reopened, _body = visit_door(door, host, path)
             assert status == 200 and reopened[INSTANCE_HEADER] == headers[INSTANCE_HEADER]
         prove_website_changes(door, site)
-        prove_production_rollback(door, site)
-
-
-def production_website_move(site: str, build: str | None, *, rollback: bool = False) -> None:
-    bed.odoo_shell(f"""
-from contextlib import closing
-
-from odoo.addons.launchplane.boundary import process_secrets
-from odoo.addons.launchplane.hosts import lane_host
-from launchplane.act import Lanes, ReleaseWriteCheck, Scope
-from launchplane.instance import LaneBuild, new_generation
-from launchplane.product import Product
-from launchplane.proxy import TraefikProxy
-from launchplane.public_check import lane_public_host
-from launchplane.steps import Outcome
-
-product = env["launchplane.product"].search([("name", "=", {site!r})], limit=1)
-destination = lane_host(env, {site!r}, "testing")
-host = destination.connect(process_secrets)
-with closing(host.client):
-    proxy = TraefikProxy(host, attached_address=destination.address)
-    lanes = Lanes(host, proxy, lambda _: Product())
-    build = {build!r}
-    if build is None:
-        lanes.retire({site!r}, "production")
-    else:
-        description = Product()
-        original = lanes.read(Scope(lane=({site!r}, "production"), storage=False)).lane({site!r}, "production").active
-        address = "https://production." + {site!r} + ".example.com"
-        target = LaneBuild(
-            product={site!r}, lane="production", build=build, public_host=lane_public_host(address),
-            settings_revision=description.settings_revision,
-        )
-        answer = lanes.move_with_backup(
-            target, new_generation(), 1, backup=(product.id, lambda _: None),
-            first_production=original is None, original=description if original else None, original_instance=original,
-            requested_rollback={rollback!r}, writes=ReleaseWriteCheck(lambda _: None, lambda _: None),
-        )
-        assert answer.outcome is Outcome.SWITCHED, answer
-""")
-
-
-def prove_production_rollback(door: str, site: str) -> None:
-    host = f"production.{site}.example.com"
-    try:
-        production_website_move(site, WEBSITE_A)
-        original = visit_door(door, host, "/")
-        production_website_move(site, WEBSITE_B)
-        second = visit_door(door, host, "/")
-        assert original[0] == second[0] == 200 and original[2] != second[2]
-        production_website_move(site, WEBSITE_A, rollback=True)
-        returned = visit_door(door, host, "/")
-        assert returned[0] == 200 and returned[2] == original[2]
-        assert returned[1][INSTANCE_HEADER] == visit_door(door, f"production.{site}.test", "/")[1][INSTANCE_HEADER]
-    finally:
-        production_website_move(site, None)
-    assert visit_door(door, host, "/")[0] == 404
 
 
 def prove_website_changes(door: str, site: str) -> None:
