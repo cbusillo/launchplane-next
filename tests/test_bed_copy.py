@@ -1,19 +1,23 @@
 import hashlib
 import json
 import shlex
-from collections.abc import Iterator
-from contextlib import ExitStack
+from collections.abc import Generator, Iterator
+from contextlib import ExitStack, contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
 import pytest
 
 from tests.bed import (
+    CHECKPOINT_READ_ERRORS,
     CheckpointTimeout,
     ask,
     ask_and_wait,
+    checkpoint_failure,
     crash_odoo_service,
     describe_bed_product,
+    event_timeline,
     needs_test_bed,
     odoo_directory,
     odoo_shell,
@@ -21,7 +25,6 @@ from tests.bed import (
     on_scratch,
     read_product_running,
     request_ended,
-    request_timeline,
     wait_for,
     wait_for_checkpoint,
 )
@@ -250,7 +253,10 @@ def assert_waiting_for_inventory(number: int) -> None:
     reached("lose-inventory", request=number)
     detail = f"/requests/{number}"
     wait_for_checkpoint(
-        "reread-inventory", lambda: point_reached("reread-inventory") or ask(detail)[1]["stands"] != "working", 120, request=number
+        "reread-inventory or request no longer working",
+        lambda: point_reached("reread-inventory") or ask(detail)[1]["stands"] != "working",
+        120,
+        request=number,
     )
     pending = ask(detail)[1]
     assert pending["stands"] == "working", (pending["stands"], pending["answer"])
@@ -274,6 +280,22 @@ def test_losing_the_final_inventory_reply_rechecks_the_existing_clone() -> None:
     assert (ended["stands"], ended["answer"]["outcome"], ended["answer"]["copied_to"]) == ("done", "copied", clone["data_set"])
 
 
+@contextmanager
+def follow_timed_out_move(number: int, started: datetime) -> Generator[None]:
+    try:
+        yield
+    except CheckpointTimeout as error:
+        try:
+            request_ended(number, seconds=150)
+        except AssertionError:
+            error.add_note("The request did not finish in the observation window after the test holds were released.")
+        except CHECKPOINT_READ_ERRORS as unavailable:
+            error.add_note(f"Could not observe the request after releasing the test holds: {type(unavailable).__name__}")
+        error.add_note("After releasing the test holds:")
+        checkpoint_failure(error, number, started)
+        raise
+
+
 @pytest.mark.usefixtures("lane")
 def test_updating_move_rereads_the_clone_after_its_network_exists_and_before_its_database_starts() -> None:
     serving = read_lane(PRODUCT, LANE)
@@ -294,15 +316,18 @@ def test_updating_move_rereads_the_clone_after_its_network_exists_and_before_its
     fixture_run = 1
     on_control(f"mkdir -p {folder} && cat > {folder}/builds.json", given=json.dumps({fixture_run: candidate}))
     serve_recorded_git_host()
+    started = datetime.now(UTC)
     try:
         with (
-            ExitStack() as after_update,
             armed_for_address("trace-steps", WEB_ADDRESS),
+            ExitStack() as observation,
+            ExitStack() as after_update,
             armed_for_address("after-Update", WEB_ADDRESS),
         ):
             with ExitStack() as before_database, armed_for_address("after-CreateDataSetNetwork", WEB_ADDRESS):
                 status, asked = ask(f"/lanes/{PRODUCT}/{LANE}/move", {"run": fixture_run})
                 assert status == 202 and asked["build"] == candidate
+                observation.enter_context(follow_timed_out_move(asked["id"], started))
                 reached("after-CreateDataSetNetwork", request=asked["id"])
                 [clone] = [pair for pair in copies_of(PRODUCT, LANE) if pair["generation"] == asked["generation"]]
                 assert len(clone["networks"]) == 1 and clone["databases"] == [] and clone["storage_ready"]
@@ -316,18 +341,11 @@ def test_updating_move_rereads_the_clone_after_its_network_exists_and_before_its
             lose_next_inventory(after_update, clone["data_set"])
             on_control(f"rm -f {shlex.quote(odoo_directory() + '/holds/after-Update.reached')}")
             assert_waiting_for_inventory(asked["id"])
-    except CheckpointTimeout as error:
-        try:
-            request_ended(asked["id"], seconds=150)
-        except AssertionError:
-            error.add_note("The request did not finish in the observation window after the test holds were released.")
-        error.add_note("After releasing the test holds:\n" + request_timeline(asked["id"]))
-        raise
     finally:
         stop_recorded_git_host()
         on_control(f"rm -f {folder}/builds.json")
     ended = request_ended(asked["id"], seconds=240)
-    print(request_timeline(asked["id"]))  # noqa: T201
+    print(event_timeline(ended))  # noqa: T201
     assert ended["stands"] == "done", ended
     assert (ended["answer"]["outcome"], ended["answer"]["data_set"]) == ("switched", clone["copy_of"])
     starts = [event["command"] for event in ended["events"] if event["command"] and event["command"]["verb"] == "start"]

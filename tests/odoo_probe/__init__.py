@@ -111,7 +111,7 @@ def hold_step(take: Callable[..., Any]) -> Callable[..., Any]:
             result = take(lanes, action, *args, **kwargs)
         finally:
             if tracing:
-                _logger.info("%s returned from %s after %.2fs", address, step, monotonic() - started)
+                _logger.info("%s left %s after %.2fs", address, step, monotonic() - started)
         if address:
             point = "after-resume" if isinstance(action, EditRoute) and action.to and action.to != BACK_SOON else f"after-{step}"
             pause(point, address)

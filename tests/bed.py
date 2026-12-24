@@ -227,20 +227,28 @@ def request_timeline(number: int | None) -> str:
     if status != 200:
         return f"Request history returned HTTP {status}."
     if number is None:
-        pending = body.get("unfinished", [])
+        pending: list[dict[str, Any]] = body.get("unfinished", [])
         if len(pending) == 1:
             return request_timeline(int(pending[0]["id"]))
-        return f"Unfinished requests: {json.dumps(pending)}"
+        states = [(row["id"], row["stands"]) for row in pending]
+        return f"Unfinished requests: {states}"
+    return event_timeline(body)
+
+
+def event_timeline(body: dict[str, Any]) -> str:
+    answer: dict[str, Any] = body.get("answer") or {}
     lines = [
-        f"Request {number} is {body['stands']}, asked at {body.get('asked_at')}, "
-        f"ended at {body.get('ended_at')}, outcome {(body.get('answer') or {}).get('outcome')}.",
+        f"Request {body['id']} is {body['stands']}, asked at {body.get('asked_at')}, "
+        f"ended at {body.get('ended_at')}, outcome {answer.get('outcome')}.",
         f"Wait: {body.get('wait_reason')}. Error: {body.get('error')}.",
         f"Attempts: {json.dumps(body.get('attempts', []))}",
     ]
     asked = datetime.fromisoformat(body["asked_at"])
-    for event in body.get("events", []):
+    events: list[dict[str, Any]] = body.get("events", [])
+    for event in events:
         at = datetime.fromisoformat(event["at"])
-        reply = (event.get("outcome") or {}).get("at")
+        outcome: dict[str, Any] = event.get("outcome") or {}
+        reply = outcome.get("at")
         answered = f"; reply +{(datetime.fromisoformat(reply) - asked).total_seconds():.2f}s" if reply else ""
         error = f"; {event['error']}" if event.get("error") else ""
         lines.append(f"+{(at - asked).total_seconds():.2f}s attempt {event['attempt']}: {event['did']}{answered}{error}")
@@ -250,17 +258,23 @@ def request_timeline(number: int | None) -> str:
 def checkpoint_failure(error: AssertionError, number: int | None, since: datetime) -> None:
     try:
         error.add_note(request_timeline(number))
-    except (OSError, ValueError, KeyError, http.client.HTTPException, UnexpectedAnswer) as unavailable:
+    except CHECKPOINT_READ_ERRORS as unavailable:
         error.add_note(f"Could not read the request timeline: {type(unavailable).__name__}")
+    logs = ""
     try:
         worker = shlex.quote(executor_container(timeout=5))
         stamp = shlex.quote(since.isoformat())
         logs = on_control(f"timeout 8 docker logs --timestamps --since {stamp} --tail 160 {worker} 2>&1", timeout=10)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as unavailable:
+        partial = unavailable.stdout or ""
+        logs = partial.decode(errors="replace") if isinstance(partial, bytes) else partial
+        error.add_note(f"Partial worker log: {type(unavailable).__name__}")
+    except (OSError, ValueError) as unavailable:
+        error.add_note(f"Could not read the worker log: {type(unavailable).__name__}")
+    if logs:
         if bearer := os.getenv("LAUNCHPLANE_TEST_BEARER"):
             logs = logs.replace(bearer, "[test bearer removed]")
         error.add_note(f"Worker log since {since.isoformat()}:\n{logs}")
-    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as unavailable:
-        error.add_note(f"Could not read the worker log: {type(unavailable).__name__}")
 
 
 def wait_for_checkpoint(point: str, reached: Callable[[], bool], seconds: float, *, request: int | None = None) -> None:
@@ -444,6 +458,9 @@ def kill_once(call: Callable[[], object], seen: Callable[[], bool], kill: Callab
 
 class UnexpectedAnswer(Exception):
     pass
+
+
+CHECKPOINT_READ_ERRORS = (OSError, ValueError, KeyError, http.client.HTTPException, UnexpectedAnswer)
 
 
 def report_unread_inventory(body: dict[str, Any], seconds: float) -> str | None:
