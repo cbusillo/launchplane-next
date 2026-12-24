@@ -142,11 +142,17 @@
                                         <t t-set="end_details" t-value="row"/>
                                         <t t-call="launchplane.secret_end_date"/>
                                     </span>
-                                    <details t-if="state['applicable'] and not state['busy'] and not state['stale']" class="lp-secret-replace">
+                                    <t t-if="state['applicable'] and not state['busy'] and not state['stale']">
                                         <t t-set="verb" t-value="'Replace' if row['set'] else 'Add'"/>
-                                        <summary class="btn btn-outline-secondary btn-sm"
-                                                 t-att-aria-label="verb + ' ' + name" t-out="verb"/>
-                                        <div class="mt-2">
+                                        <button type="button" class="btn btn-outline-secondary btn-sm lp-secret-replace"
+                                                aria-expanded="false" t-attf-aria-controls="lp-secret-inputs-#{name}"
+                                                t-att-aria-label="verb + ' ' + name"
+                                                t-att-data-closed-label="verb + ' ' + name"
+                                                t-att-data-open-label="'Cancel ' + name">
+                                            <span class="lp-secret-show-inputs" t-out="verb"/>
+                                            <span class="lp-secret-cancel-inputs">Cancel</span>
+                                        </button>
+                                        <div class="lp-secret-inputs mt-2" t-attf-id="lp-secret-inputs-#{name}" hidden="hidden">
                                             <label class="form-label" t-attf-for="lp-secret-#{name}">New value</label>
                                             <input class="form-control" type="password" autocomplete="new-password"
                                                    spellcheck="false" t-attf-id="lp-secret-#{name}"
@@ -155,7 +161,7 @@
                                             <input class="form-control" type="date" t-attf-id="lp-new-end-#{name}"
                                                    t-attf-name="end_#{name}"/>
                                         </div>
-                                    </details>
+                                    </t>
                                     <div t-if="name in changes" class="lp-secret-waiting p-2 rounded">
                                         <span>New value saved <t t-out="changes[name]['date']"/><t t-if="changes[name]['actor']">
                                             by <t t-out="changes[name]['actor']"/></t>, not live yet.
@@ -172,7 +178,10 @@
                                     <t t-set="effective" t-value="changes.get(name, row)"/>
                                     <details t-if="effective['dated'] and state['applicable'] and not state['busy'] and not state['stale']"
                                              class="lp-secret-date">
-                                        <summary class="small">Change end date</summary>
+                                        <summary class="small">
+                                            <t t-if="effective['end_date']">Change end date</t>
+                                            <t t-else="">Set end date</t>
+                                        </summary>
                                         <div class="mt-2">
                                             <label class="form-label" t-attf-for="lp-end-value-#{name}">End date</label>
                                             <input type="date" class="form-control" t-attf-form="lp-end-date-#{name}"

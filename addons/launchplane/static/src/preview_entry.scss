@@ -60,16 +60,17 @@ body:has(.lp_preview_entry, .lp_production_secrets) {
     .o_list_view, dialog { background: var(--lp-card); }
     .lp-secret-set { color: var(--lp-green); }
     .lp-secret-missing { color: var(--lp-red); }
-    .lp-secret-replace summary {
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        list-style: none;
+    .lp-secret-replace {
+        display: inline-grid;
+        place-items: center;
+        justify-self: end;
     }
-    .lp-secret-replace summary::-webkit-details-marker { display: none; }
-    .lp-secret-replace[open] { grid-column: 1 / -1; }
-    .lp-secret-date { grid-column: 1 / -1; }
-    #lp-secret-save:not(:has(.lp-secret-replace[open])) .lp-secret-save-action { display: none; }
+    .lp-secret-replace span { grid-area: 1 / 1; }
+    .lp-secret-replace[aria-expanded="true"] .lp-secret-show-inputs,
+    .lp-secret-replace[aria-expanded="false"] .lp-secret-cancel-inputs { visibility: hidden; }
+    .lp-secret-inputs, .lp-secret-date { grid-column: 1 / -1; }
+    .lp-secret-columns:has(.lp-secret-replace[aria-expanded="true"]) > .lp-secret-date,
+    #lp-secret-save:not(:has(.lp-secret-replace[aria-expanded="true"])) .lp-secret-save-action { display: none; }
     [id^="lp-key-"]:target { box-shadow: inset 3px 0 var(--lp-link); }
     .lp-secret-waiting {
         display: flex;
