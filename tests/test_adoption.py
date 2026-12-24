@@ -1,9 +1,19 @@
 from datetime import UTC, datetime
+from pathlib import PurePosixPath
 from unittest.mock import Mock
 
 import pytest
 
-from launchplane.adoption import Adoption, check_destination, digest, local_source_mount, observed_part, source_parts, stopped_pair
+from launchplane.adoption import (
+    Adoption,
+    backing_path,
+    check_destination,
+    digest,
+    local_source_mount,
+    observed_part,
+    source_parts,
+    stopped_pair,
+)
 from launchplane.docker_answers import ContainerHostRefused
 
 DATABASE, WEB, IMAGE = "a" * 64, "b" * 64, "sha256:" + "c" * 64
@@ -113,3 +123,9 @@ def test_a_stopped_bind_volume_uses_its_backing_directory() -> None:
     mapped = local_source_mount(host, observed)
     assert mapped["Source"] == "/srv/legacy/database"
     assert observed["Source"] == "/var/lib/docker/volumes/db/_data"
+
+
+def test_a_noncanonical_legacy_mount_is_refused_during_preflight() -> None:
+    part: dict[str, object] = {"Mounts": [{"Type": "bind", "Source": "/srv/example/../outside", "Destination": "/data"}]}
+    with pytest.raises(ContainerHostRefused, match="absolute, local data mount"):
+        backing_path(part, PurePosixPath("/data/cluster"))

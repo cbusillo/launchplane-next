@@ -189,7 +189,10 @@ def backing_path(row: dict[str, object], path: PurePosixPath) -> PurePosixPath:
             found.append((inside, PurePosixPath(source) / path.relative_to(inside)))
     if not found or len({part for part, _ in found}) != len(found):
         raise ContainerHostRefused("Docker did not identify the accepted legacy data mount.")
-    return max(found, key=lambda binding: len(binding[0].parts))[1]
+    chosen = max(found, key=lambda binding: len(binding[0].parts))[1]
+    if not chosen.is_absolute() or chosen == PurePosixPath("/") or ".." in chosen.parts:
+        raise ContainerHostRefused("The legacy source requires an absolute, local data mount path without parent traversal.")
+    return chosen
 
 
 def stopped_pair(parts: dict[str, dict[str, object]], proof: Adoption) -> StoppedPair:
