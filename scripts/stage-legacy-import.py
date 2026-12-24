@@ -7,14 +7,15 @@ import shutil
 import subprocess
 import tarfile
 from datetime import UTC, datetime
-from hashlib import file_digest, sha256
+from hashlib import file_digest, sha1, sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
+from uuid import uuid4
 
 from pydantic import TypeAdapter
 
-from launchplane.data_set import DATA_PATH, DATABASE_NAME, SET_UP_SCRIPT
+from launchplane.data_set import DATA_PATH, DATABASE_NAME, PSQL, SET_UP_COMPLETE, SET_UP_SCRIPT
 from launchplane.guest_backup import Archive
 from launchplane.legacy_import import CheckedCapture, LegacyImportError
 
@@ -25,7 +26,21 @@ trap "pg_ctl -m fast -w stop >/dev/null" EXIT
 {SET_UP_SCRIPT}
 pg_restore --no-owner --no-acl --role=app --exit-on-error --single-transaction --dbname={DATABASE_NAME}
 """
-LOAD = 'install -d -m 0700 -o postgres -g postgres "$PGDATA" && exec gosu postgres bash -ec ' + shlex.quote(LOAD_POSTGRES)
+ATTACHMENT_SQL = """\
+SELECT coalesce(json_agg(json_build_array(store_fname, checksum)), '[]')
+FROM (SELECT DISTINCT store_fname, checksum FROM ir_attachment WHERE store_fname <> '') AS files;
+"""
+READ_ATTACHMENTS = f"""\
+{PSQL} --dbname={DATABASE_NAME} <<'SQL'
+{ATTACHMENT_SQL}
+SQL
+touch "$PGDATA/{SET_UP_COMPLETE}"
+"""
+
+
+def load_command(*, production: bool) -> str:
+    script = LOAD_POSTGRES + (READ_ATTACHMENTS if production else "")
+    return 'install -d -m 0700 -o postgres -g postgres "$PGDATA" && exec gosu postgres bash -ec ' + shlex.quote(script)
 
 
 def newest_checked(catalog: Path, volume: str, guest: int) -> Archive:
@@ -47,7 +62,7 @@ def newest_checked(catalog: Path, volume: str, guest: int) -> Archive:
     return chosen
 
 
-def load_database(dump: Path, database: Path, image: str) -> None:
+def load_database(dump: Path, database: Path, image: str, *, production: bool = False) -> list[tuple[str, str]]:
     command = [
         "docker",
         "run",
@@ -60,19 +75,22 @@ def load_database(dump: Path, database: Path, image: str) -> None:
         f"type=bind,source={database},target={DATA_PATH}",
         image,
         "-ec",
-        LOAD,
+        load_command(production=production),
     ]
     with dump.open("rb", buffering=0) as source:
         if source.read(5) != b"PGDMP":
             raise LegacyImportError("Supply a PostgreSQL custom-format dump of the captured Odoo database.")
         source.seek(0)
-        result = subprocess.run(  # noqa: S603
-            command, stdin=source, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False
-        )
+        output = subprocess.PIPE if production else subprocess.DEVNULL
+        result = subprocess.run(command, stdin=source, stdout=output, stderr=subprocess.DEVNULL, check=False)  # noqa: S603
     if result.returncode:
-        raise LegacyImportError(
-            "The isolated PostgreSQL load failed. Check the dump, its extensions and the testing database image."
-        )
+        raise LegacyImportError("The isolated PostgreSQL load failed. Check the dump, its extensions and the database image.")
+    if production:
+        try:
+            return TypeAdapter(list[tuple[str, str]]).validate_json(result.stdout)
+        except ValueError as error:
+            raise LegacyImportError("Could not read the file-backed attachments from the loaded database.") from error
+    return []
 
 
 def copy_filestore(source: Path, destination: Path) -> None:
@@ -95,49 +113,80 @@ def copy_filestore(source: Path, destination: Path) -> None:
             os.chown(copied, 1000, 1000)
 
 
+def verify_attachments(filestore: Path, attachments: list[tuple[str, str]]) -> None:
+    for name, checksum in attachments:
+        if not re.fullmatch(r"[0-9a-f]{2}/[0-9a-f]{40}", name):
+            raise LegacyImportError("A loaded attachment has an invalid filestore path.")
+        path = filestore / name
+        try:
+            with path.open("rb") as stream:
+                actual = file_digest(stream, lambda: sha1(usedforsecurity=False)).hexdigest()
+        except OSError as error:
+            raise LegacyImportError("A loaded attachment is missing from the paired filestore.") from error
+        if actual != checksum:
+            raise LegacyImportError("A loaded attachment does not match the paired filestore.")
+
+
 def stage(arguments: argparse.Namespace) -> str:
     archive = newest_checked(arguments.catalog, arguments.volume, arguments.guest)
     if arguments.destination.resolve() != arguments.destination or not arguments.destination.is_dir():
         raise LegacyImportError("The import destination must be the absolute private staging directory.")
+    if arguments.production_pair and arguments.destination.stat().st_mode & 0o077:
+        raise LegacyImportError("The production staging directory must be private to its operator.")
     started = monotonic()
     with TemporaryDirectory(prefix=".legacy-", dir=arguments.destination) as pending:
         work = Path(pending)
-        package = work / "bundle"
         database = work / "plain/database"
         database.mkdir(parents=True)
-        load_database(arguments.dump.resolve(strict=True), database, arguments.image)
-        loaded = monotonic() - started
-        copy_filestore(arguments.filestore.resolve(strict=True), work / "plain/files/filestore" / DATABASE_NAME)
-        package.mkdir()
-        with tarfile.open(package / "plain.tar", "w") as stream:
-            stream.add(work / "plain", arcname="plain")
-        with (package / "plain.tar").open("rb") as stream:
-            digest = file_digest(stream, "sha256").hexdigest()
-        receipt = (
-            CheckedCapture(
-                registration=arguments.registration,
-                guest=arguments.guest,
-                volume=archive.volid,
-                capture=datetime.fromtimestamp(archive.ctime, UTC),
-                archive_sha256=digest,
-            )
-            .model_dump_json()
-            .encode()
+        attachments = load_database(
+            arguments.dump.resolve(strict=True), database, arguments.image, production=arguments.production_pair
         )
-        (package / "checked.json").write_bytes(receipt)
-        for private_file in package.iterdir():
-            private_file.chmod(0o600)
-            os.chown(private_file, 1000, 1000)
-        package.chmod(0o700)
-        os.chown(package, 1000, 1000)
-        name = sha256(receipt).hexdigest()
-        package.rename(arguments.destination / name)
-    print(f"PostgreSQL load took {loaded:.1f}s. Filestore and packaging took {monotonic() - started - loaded:.1f}s.")  # noqa: T201
+        loaded = monotonic() - started
+        filestore = work / "plain/files/filestore" / DATABASE_NAME
+        copy_filestore(arguments.filestore.resolve(strict=True), filestore)
+        if arguments.production_pair:
+            verify_attachments(filestore, attachments)
+            name = f"live-{uuid4().hex}"
+            plain = work / "plain"
+            plain.chmod(0o700)
+            plain.rename(arguments.destination / name)
+        else:
+            name = package_for_testing(work, arguments.destination, arguments.registration, archive)
+    print(f"PostgreSQL load took {loaded:.1f}s. Filestore and staging took {monotonic() - started - loaded:.1f}s.")  # noqa: T201
+    return name
+
+
+def package_for_testing(work: Path, destination: Path, registration: int, archive: Archive) -> str:
+    package = work / "bundle"
+    package.mkdir()
+    with tarfile.open(package / "plain.tar", "w") as stream:
+        stream.add(work / "plain", arcname="plain")
+    with (package / "plain.tar").open("rb") as stream:
+        digest = file_digest(stream, "sha256").hexdigest()
+    receipt = (
+        CheckedCapture(
+            registration=registration,
+            guest=archive.vmid,
+            volume=archive.volid,
+            capture=datetime.fromtimestamp(archive.ctime, UTC),
+            archive_sha256=digest,
+        )
+        .model_dump_json()
+        .encode()
+    )
+    (package / "checked.json").write_bytes(receipt)
+    for private_file in package.iterdir():
+        private_file.chmod(0o600)
+        os.chown(private_file, 1000, 1000)
+    package.chmod(0o700)
+    os.chown(package, 1000, 1000)
+    name = sha256(receipt).hexdigest()
+    package.rename(destination / name)
     return name
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Stage a checked legacy Odoo backup on an isolated testing host.")
+    parser = argparse.ArgumentParser(description="Stage a checked legacy Odoo database and filestore on an isolated host.")
     parser.add_argument("--catalog", type=Path, required=True)
     parser.add_argument("--volume", required=True)
     parser.add_argument("--guest", type=int, required=True)
@@ -146,6 +195,7 @@ def main() -> None:
     parser.add_argument("--dump", type=Path, required=True)
     parser.add_argument("--filestore", type=Path, required=True)
     parser.add_argument("--destination", type=Path, required=True)
+    parser.add_argument("--production-pair", action="store_true", help="Write a detached pair without issuing a testing receipt.")
     os.umask(0o022)
     try:
         print(stage(parser.parse_args()))  # noqa: T201

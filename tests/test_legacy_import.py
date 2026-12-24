@@ -1,8 +1,9 @@
 import subprocess
 import sys
+from argparse import Namespace
 from contextlib import nullcontext
 from datetime import UTC, datetime
-from hashlib import sha256
+from hashlib import sha1, sha256
 from io import BytesIO
 from os import read
 from pathlib import Path
@@ -10,6 +11,7 @@ from runpy import run_path
 from tarfile import TarInfo
 from tarfile import open as tar_open
 from typing import BinaryIO
+from unittest.mock import Mock
 
 import pytest
 from requests import Response, Session
@@ -76,6 +78,57 @@ def test_logical_loader_passes_the_dump_header_to_docker(tmp_path: Path, monkeyp
 
     monkeypatch.setattr(subprocess, "run", docker)
     load(dump, tmp_path / "database", "postgres:18")
+
+
+def test_production_pair_stays_private_until_the_attachment_matches(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    stage = run_path(str(Path(__file__).parents[1] / "scripts/stage-legacy-import.py"))["stage"]
+    dump = tmp_path / "database.dump"
+    dump.write_bytes(b"PGDMP")
+    filestore = tmp_path / "filestore"
+    data = b"Invented attachment on a lead"
+    checksum = sha1(data, usedforsecurity=False).hexdigest()
+    stored = f"{checksum[:2]}/{checksum}"
+    attachment = filestore / stored
+    attachment.parent.mkdir(parents=True)
+    attachment.write_bytes(b"Another capture")
+    destination = tmp_path / "staging"
+    destination.mkdir(mode=0o700)
+    catalog = tmp_path / "catalog.json"
+    volume = "fixture:backup/ct/301/capture"
+    catalog.write_text(f'[{{"volid":"{volume}","ctime":42,"size":100,"verification":{{"state":"ok"}}}}]')
+    arguments = Namespace(
+        catalog=catalog,
+        volume=volume,
+        guest=301,
+        registration=42,
+        production_pair=True,
+        dump=dump,
+        filestore=filestore,
+        destination=destination,
+        image="postgres:18",
+    )
+
+    def load(_dump: Path, database: Path, _image: str, *, production: bool) -> list[tuple[str, str]]:
+        assert production
+        (database / "marker").write_text("Latest committed lead")
+        return [(stored, checksum)]
+
+    monkeypatch.setitem(stage.__globals__, "load_database", load)
+    monkeypatch.setattr("os.chown", Mock())
+    with pytest.raises(LegacyImportError, match="does not match the paired filestore"):
+        stage(arguments)
+    assert list(destination.iterdir()) == []
+    assert attachment.read_bytes() == b"Another capture"
+    attachment.write_bytes(data)
+
+    name = stage(arguments)
+    pair = destination / name
+    assert (pair / "database/marker").read_text() == "Latest committed lead"
+    assert (pair / "files/filestore/app" / stored).read_bytes() == data
+    assert {path.name for path in pair.iterdir()} == {"database", "files"}
+    with pytest.raises(LegacyImportError):
+        legacy_snapshot(destination, name, "example", 42, "request")
+    assert attachment.read_bytes() == data
 
 
 @pytest.mark.parametrize("missing", [False, True])

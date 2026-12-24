@@ -80,3 +80,46 @@ qualifies as the managed production backup for a release.
 `odoo.testing.public_photos` maps a controller photo model to its binary `field`
 and listing `parent`. The parent supplies `_display_enabled` and `_visitor_domain(website)`.
 For a website import, set `odoo.testing.image_detail` to a local detail path or a slash-terminated index path with detail links.
+
+## Stage a live Odoo pair on a throwaway guest
+
+Use invented data. The staging step prepares the database and filestore while
+the destination has no application listener. It cannot open a lane or create
+an accepted release.
+
+Before the pause, check the guest and the backed-up data mount, the latest
+checked archive, free space for both pairs, and the inverse for the visitor
+route. Keep the source serving while you preload the compatible Odoo and
+PostgreSQL images. Give the managed layout its own paths, network, listener and
+database logins. Keep the destination route closed and its outside connections
+off. Keep the existing external health check on the serving site.
+
+At the pause, serve the back-soon response and stop all writers, including the
+old database after its consistent export. Hold every old deploy and restart
+path and read back that no writer remains. Export with `pg_dump -Fc` and take
+the filestore from the same final checked capture. Use the same PostgreSQL
+major, compatible database settings and an image whose PostgreSQL data is inside
+the managed mount. The loader gives objects and filesystem files their managed
+owners. Confirm beforehand that the source has one application owner and needs
+no separate database grants.
+
+Use the stage command above with `--production-pair` and a separate, private
+staging directory on the throwaway guest. The loader checks every file-backed
+attachment against the database. The result is a detached `live-…` directory
+holding `database` and `files`. It has no testing receipt and testing cannot
+open it. An interrupted load can start again from the same stopped capture.
+Check the original and the candidate separately, including rows, sequence
+values, ownership, attachment bytes and the last write. Keep the original data
+and its verified backup until the retention decision.
+
+Only reopen the old route before the candidate can take writes, after fencing
+the candidate and reading the unchanged source back. After the route opens,
+check for candidate writes and effects before contemplating that return. An
+uncertain result or any new write keeps the old writer fenced. Preserve the
+current pair. Restore a whole guest stopped and isolated, with Docker, other
+legacy launch paths and network access fenced before its first boot.
+
+A later release-review step must bind the accepted build and settings to the
+observed source, the verified final pair, the backed-up destination mount, the
+writer fence and the route inverse. It must re-read those facts before opening
+the route and record when and how a return is still safe.
