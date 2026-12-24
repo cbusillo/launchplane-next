@@ -577,7 +577,7 @@ class RequestStore:
         with self.transaction() as env:
             return self.description(self.registration(env, name))
 
-    def testing_host(self, name: str) -> str | None:
+    def configured_testing_host(self, name: str) -> str | None:
         with self.transaction() as env:
             return lane_public_host(self.registration(env, name)["testing_address"] or None)
 

@@ -874,8 +874,9 @@ class TraefikProxy:
         bridge: tuple[str, ...] = (),
         public_host: str | Literal[False] | None = False,
     ) -> str:
+        host = public_host if isinstance(public_host, str) else None
         if public_host is False:
-            public_host = public_host_in(read, web_address)
+            host = public_host_in(read, web_address)
         if container == BACK_SOON:
             self.host.ensure_helper(BACK_SOON_PAGE)
         text = (
@@ -891,12 +892,10 @@ class TraefikProxy:
                 private=private,
                 prelaunch=self.prelaunch or self.first_live_release,
                 bridge=bridge,
-                public_host=public_host,
+                public_host=host,
             )
         )
-        return self.gate.edit(
-            web_address, generation, attempt, read, text, route_file_of(web_address), public_host if text else None
-        )
+        return self.gate.edit(web_address, generation, attempt, read, text, route_file_of(web_address), host if text else None)
 
     def request_instance(
         self, container: str, health_path: str, port: int = DEFAULT_HTTP_PORT, *, seconds: int = CHECK_REQUEST_SECONDS

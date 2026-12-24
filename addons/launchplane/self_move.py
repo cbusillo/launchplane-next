@@ -852,7 +852,7 @@ class BedLanes(Lanes):
             return self.moved_backup_only(target, accepted, witness) or self.accepted_move(target, accepted, witness)
         original = self.store.settings_before_testing_move(generation) if target.lane == "testing" else None
         if target.lane == "testing":
-            target = target.model_copy(update={"public_host": self.store.testing_host(target.product)})
+            target = target.model_copy(update={"public_host": self.store.configured_testing_host(target.product)})
         return self.move_with_backup(
             target, generation, attempt, witness, original=original, testing_settings_change=original is not None
         )
@@ -1037,7 +1037,7 @@ class BedLanes(Lanes):
             run=description.run,
             published=True,
             settings_revision=description.settings_revision,
-            public_host=None if description.single_instance else self.store.testing_host(product),
+            public_host=None if description.single_instance else self.store.configured_testing_host(product),
         )
         return self.restore_testing_candidate(request, attempt, witness, target, description, replica)
 

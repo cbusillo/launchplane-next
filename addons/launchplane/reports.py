@@ -84,7 +84,8 @@ class Product(models.Model):
     def _lane_hosts(self) -> set[str]:
         hosts: set[str] = set()
         for field in ("public_address", "testing_address"):
-            if host := lane_public_host(self[field] or None):
+            host = lane_public_host(self[field] or None)
+            if host is not None:
                 hosts.add(host)
         return hosts
 

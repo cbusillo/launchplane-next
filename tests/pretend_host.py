@@ -650,7 +650,7 @@ class PretendProxy:
         if attempt <= self.gate.of(generation).fenced or installed != read:
             return LOST
         self.set_private(web_address, private, bridge)
-        if public_host is not False:
+        if public_host is None or isinstance(public_host, str):
             self.public_hosts[web_address] = public_host
         if container is None:
             self.public_hosts.pop(web_address, None)
