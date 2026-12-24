@@ -1,5 +1,0 @@
-<odoo>
-    <record id="group_agent" model="res.groups">
-        <field name="name">Launchplane Seat</field>
-    </record>
-</odoo>
