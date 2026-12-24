@@ -9,18 +9,20 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 from time import monotonic, sleep
-from typing import Any
+from typing import Any, cast
 from urllib.parse import urlsplit
 
 from launchplane.guest_backup import HEAVY_TASKS, Archive
 from tests.backup_fixture import Bed
-from tests.bed import CONTROL_SHELL, LAUNCHPLANE_URL, SCRATCH_SHELL, odoo_directory, on_control
+from tests.bed import CONTROL_SHELL, LAUNCHPLANE_URL, SCRATCH_SHELL, odoo_directory, odoo_exec, on_control
 from tests.bed_booking import book_beds
 from tests.journey_api import Receipt
 
 RANGE = range(300, 400)
 TAG = "lp-throwaway"
 TEMPLATE_TAG = "lp-template"
+EXECUTOR = "executor"
+EXPIRED = 1
 
 
 class BedHost:
@@ -46,6 +48,7 @@ class BedHost:
         self.owns_guest = False
         self.name = ""
         self.binding_prepared = False
+        self.executor_active = False
         self.lock: subprocess.Popen[str] | None = None
         if (
             self.cc % 2
@@ -137,9 +140,9 @@ class BedHost:
         install = shlex.quote(odoo_directory())
         host = self.attachment
         on_control(
-            f"cd {install} && test -s private/guest-access/{host}/proxmox.token"
+            f"cd {install} && test ! -e private/guest-access/{host} && test ! -L private/guest-access/{host}"
             f" && test ! -e tls/hosts/{host} && test ! -e executor-tls/{host} || "
-            f"{{ echo 'Check the staged Journey guest token and clear any prior attachment for {host}.' >&2; exit 1; }}"
+            f"{{ echo 'Clear the retired attachment for {host} before making the fixture.' >&2; exit 1; }}"
         )
 
     @contextmanager
@@ -148,8 +151,11 @@ class BedHost:
             with book_beds(str(self.ssh), self.host) as lock:
                 self.lock = lock
                 self.receipt.record("bed lock held", {"control": self.cc, "scratch": self.scratch})
-                self.preflight()
-                yield
+                try:
+                    self.preflight()
+                    yield
+                finally:
+                    self.revoke_executor()
         finally:
             if self.lock is not None:
                 self.lock = None
@@ -194,10 +200,125 @@ class BedHost:
             timeout=180,
         )
         self.stage_binding()
+        self.activate_executor()
         on_control(
             f"cd {shlex.quote(odoo_directory())} && ./upgrade-offline --guard python3 host_access.py attach {self.attachment}"
         )
         self.receipt.record("throwaway production attachment", {"vmid": self.guest, "hostname": self.name, "host": self.attachment})
+
+    def executor_account(self) -> str:
+        return f"{self.pool}@pve"
+
+    def executor_metadata(self) -> dict[str, Any]:
+        rows = json.loads(self.remote("pveum", "user", "token", "list", self.executor_account(), "--output-format", "json"))
+        matches = [row for row in rows if row.get("tokenid") == EXECUTOR]
+        if len(matches) != 1:
+            raise RuntimeError("The throwaway pool must already have one executor token.")
+        return matches[0]
+
+    def verify_executor_scope(self) -> tuple[int, ...]:
+        self.require_booking()
+        token = f"{self.executor_account()}!{EXECUTOR}"
+        acls = json.loads(self.remote("pveum", "acl", "list", "--output-format", "json"))
+        if {row["path"] for row in acls if row["ugid"] == token} != {f"/pool/{self.pool}"}:
+            raise RuntimeError("The executor's only existing grant must be on the throwaway pool.")
+        metadata = self.executor_metadata()
+        if metadata.get("privsep") != 1 or metadata.get("expire") != EXPIRED:
+            raise RuntimeError("The privilege-separated throwaway executor must read back retired before rotation.")
+        return self.verify_executor_guests()
+
+    def verify_executor_guests(self) -> tuple[int, ...]:
+        nodes = {row["vmid"]: row for row in self.inventory() if row.get("node") == self.node}
+        owned = {self.cc, self.scratch, self.guest}
+        pool = json.loads(self.remote("pvesh", "get", f"/pools/{self.pool}", "--output-format", "json"))["members"]
+        tagged = {vmid for vmid in owned if TAG in nodes.get(vmid, {}).get("tags", "").split(";")}
+        if {row["vmid"] for row in pool if "vmid" in row} != owned or tagged != owned or nodes[self.guest].get("name") != self.name:
+            raise RuntimeError("Only this run's tagged guests may be in the executor's pool.")
+        configured = self.settings.get("executor_denied_guests")
+        denied = cast(list[object], configured) if isinstance(configured, list) else []
+        if (
+            len(denied) < 2
+            or any(type(vmid) is not int or vmid in RANGE or vmid not in nodes for vmid in denied)
+            or len(set(denied)) != len(denied)
+        ):
+            raise RuntimeError("Name the existing out-of-pool negative-control guests in the private bed settings.")
+        return tuple(cast(list[int], denied))
+
+    def activate_executor(self) -> None:
+        denied = self.verify_executor_scope()
+        uid, gid = (int(odoo_exec("worker", "id", flag)) for flag in ("-u", "-g"))
+        root = Path(odoo_directory()) / "private/guest-access" / self.attachment
+        on_control(f"mkdir -m 0700 -- {shlex.quote(str(root))}")
+        self.executor_active = True
+        reply = self.remote(
+            "pveum",
+            "user",
+            "token",
+            "modify",
+            self.executor_account(),
+            EXECUTOR,
+            "--regenerate",
+            "1",
+            "--expire",
+            "0",
+            "--output-format",
+            "json",
+        )
+        secret = json.loads(reply).get("value")
+        if not isinstance(secret, str) or not secret or any(char.isspace() for char in secret):
+            raise RuntimeError("The native rotation did not return the replacement secret.")
+        file = shlex.quote(str(root / "proxmox.token"))
+        on_control(
+            f"umask 077 && cat > {file} && chown {uid}:{gid} {file} && chown {uid}:{gid} {shlex.quote(str(root))}",
+            given=f"{self.executor_account()}!{EXECUTOR}={secret}\n",
+        )
+        self.verify_executor_access(denied)
+
+    def verify_executor_access(self, denied: tuple[int, ...]) -> None:
+        source = f"""
+from pathlib import Path
+from requests import Session
+
+attachment = {self.attachment!r}
+token = Path(f"/run/launchplane/guest-access/{{attachment}}/proxmox.token").read_text().strip()
+with Session() as checks:
+    checks.trust_env = False
+    checks.verify = f"/run/launchplane/tls/hosts/{{attachment}}/proxmox-ca.pem"
+    checks.headers["Authorization"] = "PVEAPIToken=" + token
+    for vmid, expected in {[(self.guest, 200), *((guest, 403) for guest in denied)]!r}:
+        address = {self.origin.rstrip("/")!r} + f"/api2/json/nodes/{self.node}/lxc/{{vmid}}/config"
+        with checks.get(address, timeout=15, allow_redirects=False, stream=True) as response:
+            status = response.status
+        if status != expected:
+            raise SystemExit(f"Expected executor scope HTTP {{expected}}, received HTTP {{status}}.")
+"""
+        odoo_exec("worker", "python3", "-", given=source)
+        self.receipt.record("scoped token verified", {"bed": 200, "outside_pool": [403] * len(denied)})
+
+    def revoke_executor(self) -> None:
+        if not self.executor_active:
+            return
+        self.require_booking()
+        self.remote(
+            "pveum",
+            "user",
+            "token",
+            "modify",
+            self.executor_account(),
+            EXECUTOR,
+            "--expire",
+            str(EXPIRED),
+            "--output-format",
+            "json",
+        )
+        if self.executor_metadata().get("expire") != EXPIRED:
+            raise RuntimeError("The disposable executor token did not read back expired.")
+        root = shlex.quote(str(Path(odoo_directory()) / "private/guest-access" / self.attachment))
+        on_control(
+            f"test ! -L {root} && rm -f -- {root}/proxmox.token && if test -d {root}; then rmdir -- {root}; fi && test ! -e {root}"
+        )
+        self.executor_active = False
+        self.receipt.record("bed executor token retired", {"expired": True, "file_removed": True})
 
     def await_address(self, address: str) -> None:
         deadline = monotonic() + 120
@@ -309,6 +430,7 @@ class BedHost:
         self.binding_prepared = False
 
     def remove(self) -> None:
+        self.revoke_executor()
         if not self.owns_guest:
             return
         deadline = monotonic() + 900
