@@ -676,6 +676,8 @@ class BedLanes(Lanes):
         except Cancelled:
             self.reopen_legacy(production, proof, witness)
             raise
+        except CouldNotPutBack:
+            self.end_legacy_recovery(production, proof, witness, cancelled=witness.cancel_asked())
         except (Stopped, ContainerHostError, GuestBackupError, ProxyError) as error:
             self.adoption_refused(production, proof, witness, verdict, error)
         if result.outcome in (Outcome.CHECK_FAILED, Outcome.NOT_UPDATED):
@@ -780,7 +782,7 @@ class BedLanes(Lanes):
         except GuestBackupTaskFailed as error:
             raise Stopped(str(error)) from error
 
-    def end_legacy_recovery(self, production: Lanes, proof: Adoption, witness: Witness, *, cancelled: bool) -> None:
+    def end_legacy_recovery(self, production: Lanes, proof: Adoption, witness: Witness, *, cancelled: bool) -> Never:
         self.reopen_legacy(production, proof, witness)
         if cancelled:
             raise Cancelled(PutBack())

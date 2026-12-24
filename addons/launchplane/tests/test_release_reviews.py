@@ -79,7 +79,7 @@ from launchplane.odoo import (
 )
 from launchplane.product import Database
 from launchplane.product import Product as ProductDescription
-from launchplane.proxy import route_text
+from launchplane.proxy import TraefikProxy, route_text
 from launchplane.record import (
     RELEASE_HELD,
     RELEASE_HOLD_CHANGED,
@@ -995,6 +995,40 @@ class TestReleaseReviews(HttpCase):
             stop.assert_called_once()
             reopen.assert_not_called()
 
+    def test_cancelled_adoption_reopens_legacy_when_candidate_removal_is_refused(self) -> None:
+        product = "live-adoption-fixture"
+        production = Mock()
+        production.gate.return_value.verdict.return_value.verdict = Verdict.NONE
+        production.read.return_value.lane.return_value = LaneReading(product, "production", LaneRoute(None, None))
+        lanes = BedLanes(Mock(), Mock(), self.store)
+        proof = Mock(product=product, address="https://adoption.example.invalid")
+        target = LaneBuild(product=product, lane="production", build=BUILD)
+        witness = Witness(generation=instance.new_generation(), attempt=1, cancel_asked=Mock(side_effect=(False, True)))
+        with (
+            patch.object(self.store, "release_recovery", return_value=(None, Mock())),
+            patch.object(lanes, "private_destination_proof", return_value=({}, None)),
+            patch.object(lanes, "check_adoption"),
+            patch.object(lanes, "require_release_start"),
+            patch.object(lanes, "pause_legacy"),
+            patch.object(lanes, "check_adoption_snapshot"),
+            patch.object(lanes, "place_live_pair"),
+            patch.object(lanes, "reopen_legacy") as reopen,
+        ):
+            production.move_with_backup.side_effect = act.CouldNotPutBack("Docker refused to remove the stopped candidate.")
+            with cast(TestCase, self).assertRaises(act.Cancelled):
+                lanes.adopt_on_host(production, lanes.scratch, target, Mock(switch_recorded=False), proof, witness)
+            reopen.assert_called_once_with(production, proof, witness)
+
+    def test_adoption_keeps_legacy_stopped_when_the_gate_cannot_abandon(self) -> None:
+        lanes = BedLanes(Mock(), Mock(), self.store)
+        production = Mock(host=Mock(spec=ContainerHost), proxy=Mock(spec=TraefikProxy))
+        production.gate.return_value.abandon.side_effect = ContainerHostRefused("The proxy refused the gate command.")
+        witness = Witness(generation=instance.new_generation(), attempt=2)
+        with cast(TestCase, self).assertRaisesRegex(Waiting, "gate could not confirm legacy recovery"):
+            lanes.reopen_legacy(production, Mock(product="live-adoption-fixture"), witness)
+        production.host.start_part.assert_not_called()
+        production.proxy.edit.assert_not_called()
+
     def test_live_adoption_needs_the_current_clients_decision_and_the_same_rehearsal(self) -> None:
         product = records(self.env, Product).create(
             {
@@ -1077,7 +1111,7 @@ class TestReleaseReviews(HttpCase):
             rejected = self._post("reject", reason="Leave the old site serving.", number=review.ids[0])
             self.assertEqual(rejected.status_code, 200, rejected.text)
             page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
-            self.assertNotIn("Your site is moving", page.text)
+            self.assertNotIn("Going back a version is available", page.text)
             undone = self._post("undo_rejection", number=review.ids[0])
             self.assertEqual(undone.status_code, 200, undone.text)
             reopened = undone.json()["review"]
