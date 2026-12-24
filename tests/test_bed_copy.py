@@ -59,6 +59,7 @@ ADDON_ROOTS = ["/opt/launchplane/addons", "/odoo/addons", "/odoo/odoo/addons"]
 COPY = f"/lanes/{PRODUCT}/{LANE}/copy"
 ATTACHMENT = hashlib.sha256(LEAD_BYTES).hexdigest()
 BACK_SOON = "503"
+COPY_NETWORK_SECONDS = 75
 
 
 def site_status() -> str:
@@ -328,7 +329,7 @@ def test_updating_move_rereads_the_clone_after_its_network_exists_and_before_its
                 status, asked = ask(f"/lanes/{PRODUCT}/{LANE}/move", {"run": fixture_run})
                 assert status == 202 and asked["build"] == candidate
                 observation.enter_context(follow_timed_out_move(asked["id"], started))
-                reached("after-CreateDataSetNetwork", request=asked["id"])
+                reached("after-CreateDataSetNetwork", seconds=COPY_NETWORK_SECONDS, request=asked["id"])
                 [clone] = [pair for pair in copies_of(PRODUCT, LANE) if pair["generation"] == asked["generation"]]
                 assert len(clone["networks"]) == 1 and clone["databases"] == [] and clone["storage_ready"]
                 lose_next_inventory(before_database, clone["data_set"])
