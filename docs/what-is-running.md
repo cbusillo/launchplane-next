@@ -37,7 +37,7 @@ Data set networks and volumes carry the product, lane and data set labels too.
 | `background_services` | `product`, `lane`, `build`, `container`, `state`, `networks`, `mounts`, `data_set`, `instance`, and `running_for_seconds` by Docker's clock, `null` unless it is running and not restarting or paused. |
 | `data_sets` | `product`, `lane`, `data_set`, `networks` (each `name` and `is_quiet`), `volumes` (names, of the database), `files` (names, of [the files volume](odoo.md#the-data-set)) and `databases` (each `container`, `state`, `networks`, `mounts`, `accepts_connections`, `exit_code`, `image`, `unheld_logins`). An empty list is a missing part and two are two. For [a copy](copying.md#standalone-copies) also `copy_of`, `generation` and `copies`. |
 | `networks` | every network on the host, with `name` and `is_quiet`. |
-| `web_addresses` | `web_address`, `product`, `lane`, `sends_to_container`, `answers`, `shows_back_soon_page`, `error`, `says` and `standing`. |
+| `web_addresses` | `web_address` (the internal name), `public_host` (the loaded visitor hostname, if configured), `product`, `lane`, `sends_to_container`, `answers`, `shows_back_soon_page`, `error`, `says` and `standing`. |
 | `lanes` | the judgement on each lane: see [the judgement on a lane](data-sets.md#the-judgement-on-a-lane). |
 | `requests` | every [request](requests.md) that has not ended, as `GET /requests` gives it. |
 | `cancels` | every request that ended in the last 10 minutes and had a cancel asked of it, however it ended, or was replaced by a newer request. |

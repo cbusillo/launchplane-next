@@ -5,14 +5,14 @@ from dataclasses import astuple, dataclass, field, replace
 from datetime import UTC, datetime
 from functools import cache, partial
 from time import monotonic
-from typing import Any, Final, Protocol
+from typing import Any, Final, Literal, Protocol
 
 from launchplane import copying, maintenance, plan, steps, updating
 from launchplane.container_host import ContainerHost, PartStopped
 from launchplane.control_barrier import BarrierBusy, BarrierReceipt, BarrierUnproven, ControlDoor, ControlWriteBarrier, DoorNotOpen
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.docker_answers import CommandResult, ContainerHostError, ContainerHostRefused, observing
-from launchplane.gate import ALREADY, LOST
+from launchplane.gate import ALREADY, LOST, GateAddressTaken
 from launchplane.gate import Answer as GateAnswer
 from launchplane.guest_backup import GuestBackupUnavailable
 from launchplane.host_backup import BackupRefusal
@@ -170,6 +170,7 @@ class Proxy(Protocol):
         port: int = DEFAULT_HTTP_PORT,
         events: bool = False,
         private: bool = False,
+        public_host: str | None = None,
     ) -> None: ...
     def edit(
         self,
@@ -183,6 +184,7 @@ class Proxy(Protocol):
         events: bool = False,
         private: bool = False,
         bridge: tuple[str, ...] = (),
+        public_host: str | Literal[False] | None = False,
     ) -> str: ...
     def switch(
         self,
@@ -195,6 +197,7 @@ class Proxy(Protocol):
         events: bool = False,
         private: bool = False,
         bridge: tuple[str, ...] = (),
+        public_host: str | None = None,
     ) -> GateAnswer: ...
     @property
     def gate(self) -> AskedGate: ...
@@ -331,7 +334,13 @@ TAKE: Final[dict[type, Callable[[InstanceHost, Proxy, Any, Witness], object]]] =
     steps.ConnectTestingWebsite: lambda host, _proxy, step, _by: host.connect_testing_website(step.container, step.endpoints),
     steps.StartProxy: lambda _host, proxy, _step, _by: proxy.start(),
     steps.AwaitRoute: lambda _host, proxy, step, _by: proxy.await_route(
-        step.web_address, step.container, enabled=step.enabled, port=step.port, events=step.events, private=step.private
+        step.web_address,
+        step.container,
+        enabled=step.enabled,
+        port=step.port,
+        events=step.events,
+        private=step.private,
+        public_host=step.public_host,
     ),
     steps.CreateDataSetNetwork: lambda host, _proxy, step, _by: host.create_data_set_network(*astuple(step)),
     steps.CreateDataSetVolume: lambda host, _proxy, step, _by: host.create_data_set_volume(*astuple(step)),
@@ -620,9 +629,11 @@ class Lanes:
     ) -> dict[str, PageFailure | None]:
         if not (proxy.runs and probes):
             return {}
+        hosts = {address: route.public_host or address for address, route in proxy.enabled_routes() if address in probes}
         if only is not None:
-            return {only: self.proxy.why_web_address_fails(only, *probes[only])}
-        return self.proxy.check_web_addresses(probes, deadline)
+            return {only: self.proxy.why_web_address_fails(hosts[only], *probes[only])}
+        answers = self.proxy.check_web_addresses({host: probes[address] for address, host in hosts.items()}, deadline)
+        return {address: answers[host] for address, host in hosts.items() if host in answers}
 
     def check_heartbeat(self, container: str, path: str, port: int, deadline: float) -> PageFailure | None:
         if monotonic() >= deadline:
@@ -705,6 +716,7 @@ class Lanes:
         writes: ReleaseWriteCheck | None = None,
         forward: Callable[[], str | None] | None = None,
         public_address: str | None = None,
+        previous_public_host: str | Literal[False] | None = False,
         check_website: bool = True,
         requested_rollback: bool = False,
         replacing_unhealthy: bool = False,
@@ -733,6 +745,7 @@ class Lanes:
             product,
             witness,
             build=None if first_live_release else target.build,
+            public_host=target.public_host,
             protected=copy_required,
         )
         check_copy_room = (
@@ -754,6 +767,7 @@ class Lanes:
         def next_step(judged: Judgement, done: tuple[Event, ...], cancel: Cancel | None) -> updating.Decided:
             nonlocal reserved
             move = self.release(judged, (*recovery, *done), *of, fresh=reserved)
+            self.check_public_host(move, cancel)
             open_database, rollback_verified = self.control_release_state(write_barrier, move, writes, original_instance)
             if open_database is not None:
                 return open_database
@@ -770,6 +784,7 @@ class Lanes:
                 original_instance=original_instance,
                 rollback_verified=rollback_verified,
                 public_address=public_address,
+                previous_public_host=previous_public_host,
                 check_website=check_website,
                 requested_rollback=requested_rollback,
                 replacing_unhealthy=replacing_unhealthy or requested_rollback,
@@ -1024,6 +1039,17 @@ class Lanes:
         for part in self.host.read_for_move((target.product, target.lane)).background_services:
             if part.generation in writers and part.state is not InstanceState.STOPPED:
                 self.take(steps.StopPart(part.container), witness)
+
+    def check_public_host(self, move: plan.Move, cancel: Cancel | None) -> None:
+        host = move.public_host
+        if not host or move.done or cancel or move.gate.verdict is not Verdict.NONE or move.lane.route.in_maintenance:
+            return
+        seen = self.proxy.read()
+        for address in sorted((seen.written.keys() | seen.loaded.keys()) - {move.lane.web_address}):
+            route = seen.route_of(address)
+            loaded = route.loaded.seen if isinstance(route.loaded, Conflicting) else (route.loaded,)
+            if route.public_host == host or any(isinstance(each, LoadedRoute) and each.public_host == host for each in loaded):
+                raise Stopped(f"{address} still routes {host}. Move or retire that lane first.")
 
     # The bridge port carries one bot's web part, so a second declaration on a host would let callers reach either.
     # A stopped proxy is started first, as the move would, so its listener and every loaded bridge can be read.
@@ -1298,7 +1324,15 @@ class Lanes:
             raise HostBackupWaiting(deferred.refusal, recovered=True)
 
     def check_deployment_room(
-        self, product: str, lane: str, description: Product, by: Witness, *, build: str | None = None, protected: bool = False
+        self,
+        product: str,
+        lane: str,
+        description: Product,
+        by: Witness,
+        *,
+        build: str | None = None,
+        protected: bool = False,
+        public_host: str | None = None,
     ) -> None:
         size = description.sizing
         if size is None or by.cancel_asked():
@@ -1314,7 +1348,7 @@ class Lanes:
         active = found.active
         app, database = size.parts(database=description.database is not None)
         if active and build is not None:
-            same_build = active.build == build
+            same_build = active.build == build and found.route.public_host == public_host
             if same_build and active.settings_revision == description.settings_revision and active.size_mark == size.mark:
                 return
             if active.data_set and not protected:
@@ -1577,6 +1611,7 @@ class Lanes:
                     port=route.file.port if isinstance(route.file, WrittenRoute) else DEFAULT_HTTP_PORT,
                     events=route.events,
                     private=route.private,
+                    public_host=route.public_host,
                 )
             return maintenance.answer_for(LaneReading(product, lane, route), MaintenanceOutcome.NOT_IN_MAINTENANCE)
         description = self.operation_product(product, witness.generation)
@@ -1692,17 +1727,7 @@ class Lanes:
                 return steps.StartRefused(action.container, str(error))
             return action
         if isinstance(action, steps.Switch):
-            answer = self.proxy.switch(
-                action.web_address,
-                action.generation,
-                action.attempt,
-                action.container,
-                action.port,
-                events=action.events,
-                private=action.private,
-                bridge=action.bridge,
-            )
-            return steps.Switched(action.container, answer == GateAnswer(Verdict.COMMITTED, action.container))
+            return self.switch_route(action)
         if isinstance(action, steps.Discard):
             return self.discard(action, witness)
         result = TAKE[type(action)](self.host, self.proxy, action, witness)
@@ -1728,6 +1753,23 @@ class Lanes:
                 raise
             raise Waiting(f"{error} The site is in maintenance. Launchplane will try again.") from error
 
+    def switch_route(self, action: steps.Switch) -> Event:
+        try:
+            answer = self.proxy.switch(
+                action.web_address,
+                action.generation,
+                action.attempt,
+                action.container,
+                action.port,
+                events=action.events,
+                private=action.private,
+                bridge=action.bridge,
+                public_host=action.public_host,
+            )
+        except GateAddressTaken as error:
+            return steps.CheckRefused(action.container, str(error))
+        return steps.Switched(action.container, answer == GateAnswer(Verdict.COMMITTED, action.container))
+
     def edit_route(self, action: steps.EditRoute, witness: Witness) -> Event:
         edit = self.proxy.edit(
             action.web_address,
@@ -1739,6 +1781,7 @@ class Lanes:
             events=action.events,
             private=action.private,
             bridge=action.bridge,
+            public_host=action.public_host,
         )
         if edit == LOST:
             return steps.Refused(action.web_address, "The gate left the route: it was not the one read.")

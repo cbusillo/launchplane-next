@@ -528,11 +528,12 @@ def is_loaded_as_written(route: LaneRoute) -> bool:
     if not route.proxy_runs or isinstance(route.file, Unread):
         return False
     if isinstance(route.loaded, LoadedRoute) and isinstance(route.file, WrittenRoute):
-        return (route.loaded.container, route.loaded.port, route.loaded.events, route.loaded.private) == (
+        return (route.loaded.container, route.loaded.port, route.loaded.events, route.loaded.private, route.loaded.public_host) == (
             route.file.container,
             route.file.port,
             route.file.events,
             route.file.private,
+            route.file.public_host,
         )
     return (route.loaded.container if isinstance(route.loaded, LoadedRoute) else route.loaded) == route.written
 
@@ -739,6 +740,7 @@ class WebAddressJudged(BaseModel):
     says: str
     standing: Standing
     maintenance_generation: str | None = None
+    public_host: str | None = None
 
 
 ANSWERING, BACK_SOON_SHOWN, UNASKED = "answering", "shows the maintenance page", "was not asked"
@@ -773,6 +775,7 @@ def web_address_judged(web_address: str, owner: tuple[str, str | None] | None, r
     maintenance = says == BACK_SOON_SHOWN and is_loaded_as_written(route)
     return WebAddressJudged(
         web_address=web_address,
+        public_host=route.loaded.public_host if sends_to and isinstance(route.loaded, LoadedRoute) else None,
         maintenance_generation=(route.installed_by.partition(" ")[0] or None) if maintenance else None,
         product=None if owner is None else owner[0],
         lane=None if owner is None else owner[1],

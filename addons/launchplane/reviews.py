@@ -29,6 +29,7 @@ class ReleaseReview(models.Model):
     build = fields.Char(required=True)
     source = fields.Char()
     baseline = fields.Char()
+    addresses = fields.Json(readonly=True, copy=False)
     changes = fields.Text(required=True)
     invited_at = fields.Datetime(required=True)
     decision = fields.Selection([("accept", "Accepted"), ("reject", "Rejected")])  # pyright: ignore[reportArgumentType]

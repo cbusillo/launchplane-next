@@ -131,6 +131,7 @@ class AwaitRoute:
     port: int = DEFAULT_HTTP_PORT
     events: bool = False
     private: bool = False
+    public_host: str | None = None
 
 
 @dataclass(frozen=True)
@@ -326,6 +327,7 @@ class EditRoute:
     events: bool = False
     private: bool = False
     bridge: tuple[str, ...] = ()
+    public_host: str | Literal[False] | None = False
 
 
 # The rename of a release, asked of the gate for the candidate of one attempt. `Switched` is what it is once taken:
@@ -343,6 +345,7 @@ class Switch:
     empty_data: bool = False
     private: bool = False
     bridge: tuple[str, ...] = ()
+    public_host: str | None = None
 
 
 @dataclass(frozen=True)

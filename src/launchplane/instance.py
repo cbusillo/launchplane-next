@@ -14,6 +14,7 @@ from launchplane.test_settings import TestEndpoint
 
 LANE_NETWORK: Final = "launchplane-lanes"
 LANE_DOMAIN: Final = "test"
+DNS_NAME: Final = re.compile(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+", re.ASCII | re.IGNORECASE)
 BACK_SOON: Final = "launchplane-back-soon"
 DEFAULT_HTTP_PORT: Final = 80
 DEFAULT_EVENTS_PORT: Final = 8072
@@ -226,6 +227,7 @@ class LaneBuild(BaseModel, frozen=True):
     build: str
     run: Run = Run()
     published: bool = False
+    public_host: str | None = Field(default=None, exclude=True)
     settings_revision: str | None = Field(default=None, exclude=True)
 
 
@@ -263,6 +265,7 @@ class LoadedRoute:
     private: bool = False
     # The status of the lane's bridge router on its own port, where one is loaded.
     bridge: RouteStatus | None = field(default=None, compare=False)
+    public_host: str | None = None
 
     def __str__(self) -> str:
         return f"the router {self.router} to {self.container}, {self.status}"
@@ -280,6 +283,7 @@ class WrittenRoute:
     events: bool = False
     private: bool = False
     bridge: tuple[str, ...] = ()
+    public_host: str | None = None
 
 
 # What the proxy has loaded and what the routes file says are two observations. A file ahead of the proxy is a wait.
@@ -305,6 +309,10 @@ class LaneRoute:
     @property
     def bridge(self) -> tuple[str, ...]:
         return self.file.bridge if isinstance(self.file, WrittenRoute) else ()
+
+    @property
+    def public_host(self) -> str | None:
+        return self.file.public_host if isinstance(self.file, WrittenRoute) else None
 
     @property
     def installed(self) -> str:

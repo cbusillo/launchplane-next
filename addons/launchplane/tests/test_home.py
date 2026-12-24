@@ -650,9 +650,9 @@ class TestHome(TransactionCase):
             "Failed reference fixture": "Internet check unavailable",
         }
         products: list[Product] = []
-        for name in failures:
+        for number, name in enumerate(failures):
             product = self._product(name)
-            product.public_address = "https://example.com"
+            product.public_address = f"https://fixture-{number}.example.com"
             products.append(product)
         releasing = self._product("Releasing fixture")
         records(self.env, LaneRegistration).create({"product_id": releasing.id, "name": "production"})
@@ -1020,6 +1020,17 @@ class TestHome(TransactionCase):
         product = self._product("external")
         with cast(TestCase, self).assertRaises(ValidationError), self.env.cr.savepoint():
             product.public_address = "https://user:password@example.com"
+
+    def test_lane_hostnames_are_unique_across_products_and_lanes(self) -> None:
+        first, second = self._product("first-site"), self._product("second-site")
+        first.public_address = "https://Shop.example.com:443/home"
+        for record in (first, second):
+            with cast(TestCase, self).assertRaises(ValidationError), self.env.cr.savepoint():
+                record.testing_address = "https://shop.example.com/"
+        first.public_address = False
+        second.testing_address = "https://shop.example.com/"
+        with cast(TestCase, self).assertRaises(ValidationError), self.env.cr.savepoint():
+            first.public_address = "https://shop.example.com"
 
     def _director(self) -> models.BaseModel:
         admin = self.env.ref("base.user_admin")

@@ -478,7 +478,13 @@ class BedLanes(Lanes):
                 if original and serving and serving.build == target.build
                 else description
             )
-            candidate = target.model_copy(update={"published": True, "settings_revision": description.settings_revision})
+            candidate = target.model_copy(
+                update={
+                    "published": True,
+                    "settings_revision": description.settings_revision,
+                    "public_host": accepted.addresses.host if accepted.addresses else lane.route.public_host,
+                }
+            )
 
             wait, reopened = self.store.release_backup_wait(witness.generation)
             save_wait = partial(self.store.record_release_backup_wait, witness.attempt)
@@ -507,6 +513,8 @@ class BedLanes(Lanes):
 
             recovering = (wait if not reopened else None) or self.interrupted_backup_wait(route, verdict, witness, check_host_backup)
             if recovering is None and self.release_can_start(route, verdict, witness):
+                if accepted.addresses and accepted.addresses.previous_host != route.public_host:
+                    raise Stopped("The serving production address changed. Request a new release review.")
                 proof = self.require_release_start(
                     accepted, serving, witness.generation, partial(check_host_backup, before_close=True)
                 )
@@ -525,6 +533,7 @@ class BedLanes(Lanes):
                     backup=(proof.registration, verify),
                     first_production=first,
                     public_address=accepted.public_address,
+                    previous_public_host=accepted.addresses.previous_host if accepted.addresses else False,
                     check_website=not accepted.rollback,
                     requested_rollback=accepted.rollback,
                     closed_generation=closed_generation,
@@ -842,6 +851,8 @@ class BedLanes(Lanes):
                 raise Stopped("Production needs a recorded Client decision bound to its verified backup.")
             return self.moved_backup_only(target, accepted, witness) or self.accepted_move(target, accepted, witness)
         original = self.store.settings_before_testing_move(generation) if target.lane == "testing" else None
+        if target.lane == "testing":
+            target = target.model_copy(update={"public_host": self.store.configured_testing_host(target.product)})
         return self.move_with_backup(
             target, generation, attempt, witness, original=original, testing_settings_change=original is not None
         )
@@ -948,6 +959,7 @@ class BedLanes(Lanes):
 
         def decide(judged: Judgement, done: tuple[HostEvent, ...], cancel: Cancel | None) -> Decision:
             move = self.release(judged, done, target, product, generation, attempt, witness, fresh=fresh)
+            self.check_public_host(move, cancel)
             return decide_refresh(move, cancel, source)
 
         return settle(*self.judging(target.product, target.lane, product, Work.REFRESH), decide, take, witness)
@@ -1025,6 +1037,7 @@ class BedLanes(Lanes):
             run=description.run,
             published=True,
             settings_revision=description.settings_revision,
+            public_host=None if description.single_instance else self.store.configured_testing_host(product),
         )
         return self.restore_testing_candidate(request, attempt, witness, target, description, replica)
 

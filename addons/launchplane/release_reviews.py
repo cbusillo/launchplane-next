@@ -39,7 +39,7 @@ from launchplane.worker import SECONDS_BEFORE_TAKING_UP_AGAIN
 
 from . import store as request_store
 from .backup_work import ProductionStorage, closed_release, current_production
-from .backups import Backup, FirstProductionInvitation, InvitationBackup, ReleaseInvitation, WebsiteInvitation
+from .backups import Backup, FirstProductionInvitation, InvitationBackup, ReleaseAddresses, ReleaseInvitation, WebsiteInvitation
 from .boundary import process_secrets
 from .client import is_client
 from .controllers import browser_problem, current, has_browser_session, json_response
@@ -96,6 +96,7 @@ class ReleaseReading:
     hosts: tuple[int, int]
     observed_after: int = 0
     closed_generation: str = ""
+    addresses: ReleaseAddresses | None = None
 
 
 def assignments(env: api.Environment, product: Product) -> tuple[int, int]:
@@ -120,6 +121,7 @@ def observe(
     name = str(product.name)
     description = RequestStore.description(product)
     stateless = description.guest_backup_only
+    address = None if description.single_instance else product.sudo()["public_address"] or None
     if not stateless and description.database is None:
         raise ReviewNotReady("A website with stored files needs testing restore support before release.", "Release requester")
     if not SLUG.fullmatch(name) or not DIGEST.fullmatch(build.rsplit("@", 1)[-1]):
@@ -151,15 +153,16 @@ def observe(
             lane = production.lane(name, "production")
             host.read_secrets()
             source.read_secrets()
+        addresses = ReleaseAddresses(url=address, previous_host=lane.route.public_host)
         if first_production and lane.is_unopened():
             check_prelaunch_testing(lanes, description.odoo, serving)
             proof = FirstProductionInvitation(registration, name, build, datetime.now(UTC))
-            return ReleaseReading(store, proof, str(active.generation), "", "", hosts)
+            return ReleaseReading(store, proof, str(active.generation), "", "", hosts, addresses=addresses)
         original, closed_generation = release_origin(product, lane, build, hotfix=hotfix)
         if not original.settings_revision:
             raise ReviewNotReady("Confirm the settings serving production before release.", "Production operator")
         original_build = str(original.build)
-        if original_build == build and use != FIRST_LIVE_RELEASE:
+        if original_build == build and use != FIRST_LIVE_RELEASE and not addresses.changed:
             raise ReviewNotReady("Production already serves this build.", "Release requester")
         proof = invitation_evidence(
             lanes,
@@ -173,7 +176,15 @@ def observe(
             without_backup=without_backup,
         )
         return ReleaseReading(
-            store, proof, str(active.generation), original_build, str(original.generation), hosts, observed_after, closed_generation
+            store,
+            proof,
+            str(active.generation),
+            original_build,
+            str(original.generation),
+            hosts,
+            observed_after,
+            closed_generation,
+            addresses,
         )
 
 
@@ -281,6 +292,7 @@ def publish_review(
     hotfix_actor: int | None = None,
 ) -> ReleaseReview:
     proof = reading.proof
+    addresses = reading.addresses.model_dump(mode="json") if reading.addresses else False
     if (hotfix_actor is not None and product["production_use"] != LIVE) or (
         product["production_use"] == PRELAUNCH and intent is None
     ):
@@ -323,7 +335,12 @@ def publish_review(
             ],
             limit=1,
         )
-        if decided and reusable_decision(decided, pending, baseline, intent) and not decided._superseded():  # pyright: ignore[reportPrivateUsage]
+        if (
+            decided
+            and decided["addresses"] == addresses
+            and reusable_decision(decided, pending, baseline, intent)
+            and not decided._superseded()  # pyright: ignore[reportPrivateUsage]
+        ):
             return decided
     if (
         pending
@@ -332,6 +349,7 @@ def publish_review(
         and not pending.decision
         and not review_expired(pending)
         and pending.build == proof.build
+        and pending["addresses"] == addresses
         and (pending.baseline or "") == reading.baseline
         and pending["client_id"] == product["client_id"]
         and pending["testing_id"] == testing
@@ -356,6 +374,7 @@ def publish_review(
             "build": proof.build,
             "source": source.repository if source else proof.build.partition("@")[0],
             "baseline": reading.baseline,
+            "addresses": addresses,
             "changes": changes,
             "invited_at": values["invited_at"],
         }
@@ -984,6 +1003,8 @@ def match_review(review: ReleaseReview, reading: ReleaseReading) -> ReleaseInvit
         raise ReviewNotReady("Production changed. Request a new release review.", "Release requester")
     if proof.registration != product.id or proof.build != review.build or assignments(review.env, product) != reading.hosts:
         raise ReviewNotReady("The build or tested backup changed. A new release review is needed.", "Testing operator")
+    if review["addresses"] and (not reading.addresses or review["addresses"] != reading.addresses.model_dump(mode="json")):
+        raise ReviewNotReady("The production address changed. Request a new release review.", "Release requester")
     invited = invitation_time(review)
     if isinstance(proof, InvitationBackup) and proof.snapshot and proof.snapshot.needs_refresh_at(invited):
         raise ReviewNotReady("The tested backup is too old. Refresh testing before a new review.", "Testing operator")
@@ -1385,12 +1406,19 @@ class ReleaseNote:
 
 def release_note(row: ReleaseReview) -> ReleaseNote:
     summary = str(row.changes or "").strip()
-    if row.temporary_hotfix:
-        return ReleaseNote("", summary)
-    saved_title = note_title(summary)
-    title = linked_release_title(row) or saved_title
-    if title == saved_title:
-        summary = summary.partition("\n")[2].strip()
+    title = ""
+    if not row.temporary_hotfix:
+        saved_title = note_title(summary)
+        title = linked_release_title(row) or saved_title
+        if title == saved_title:
+            summary = summary.partition("\n")[2].strip()
+    if row["addresses"] and (addresses := ReleaseAddresses.model_validate(row["addresses"])).changed:
+        note = (
+            f"Production will answer at {addresses.url}."
+            if addresses.host
+            else "This release removes the public production address."
+        )
+        summary = f"{summary}\n\n{note}".strip()
     return ReleaseNote(title, summary)
 
 

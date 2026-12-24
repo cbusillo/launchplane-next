@@ -126,6 +126,7 @@ from ..backups import (
     AcceptedRelease,
     FirstProductionInvitation,
     InvitationBackup,
+    ReleaseAddresses,
     ReleaseInvitation,
     RollbackProof,
     WebsiteInvitation,
@@ -4761,6 +4762,22 @@ class TestReleaseReviews(HttpCase):
             }
         )
         return RollbackFixture(original, target, replace(reading, baseline=BASELINE, original=str(original.generation)), active)
+
+    def test_address_only_release_retains_the_earlier_accepted_build_for_rollback(self) -> None:
+        fixture = self._rollback_fixture()
+        address = "https://new-shop.example.com"
+        self.product.public_address = address
+        proof = self._rollback_proof(fixture.active, BASELINE, "new-hostname")
+        reading = replace(fixture.reading, proof=proof, addresses=ReleaseAddresses(url=address, previous_host=None))
+        review = release_reviews.publish_review(self.env, self.product, reading, "Change the production address")
+        release = self._checked_release(review, proof, "changed-data")
+        self.assertEqual(self.store.rollback_target(release), fixture.target)
+        accepted = self.store.accepted_release(str(release.generation))
+        self.assertEqual(accepted and accepted.public_address, address)
+        self.product.public_address = "https://later-shop.example.com"
+        accepted = self.store.accepted_release(str(release.generation))
+        self.assertEqual(accepted and accepted.public_address, address)
+        self.assertIn("address changed", self.store.release_permission(str(release.generation)) or "")
 
     def test_failed_switch_cannot_unpin_the_accepted_snapshot_or_prune_during_rollback(self) -> None:
         fixture = self._rollback_fixture()

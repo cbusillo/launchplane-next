@@ -38,6 +38,7 @@ from launchplane.instance import (
 )
 from launchplane.judge import Work
 from launchplane.product import MissingProductRegistration, Product, ProductError
+from launchplane.public_check import lane_public_host
 from launchplane.record import (
     ENDED,
     GIVEN_UP,
@@ -74,6 +75,7 @@ from .backups import (
     Backup,
     FirstProductionInvitation,
     InvitationBackup,
+    ReleaseAddresses,
     ReleaseInvitation,
     RollbackProof,
     VerifiedBackup,
@@ -575,6 +577,10 @@ class RequestStore:
         with self.transaction() as env:
             return self.description(self.registration(env, name))
 
+    def configured_testing_host(self, name: str) -> str | None:
+        with self.transaction() as env:
+            return lane_public_host(self.registration(env, name)["testing_address"] or None)
+
     def product_registration(self, name: str) -> int:
         with self.transaction() as env:
             return self.registration(env, name)["id"]
@@ -728,7 +734,7 @@ class RequestStore:
         if (
             not previous
             or previous["product_id"] != row["product_id"]
-            or previous.build == row.build
+            or (previous.build == row.build and not RequestStore.address_only(review))
             or previous.build != review.baseline
             or previous.ids[0] >= row.ids[0]
         ):
@@ -738,9 +744,23 @@ class RequestStore:
     @classmethod
     def rollback_target(cls, original: MoveRequest) -> MoveRequest:
         cls.check_source(original)
-        original = cls.settings_origin(original)
+        original = cls.build_origin(original)
         review = cls.review_binding(original)
         return cls.checked_acceptance(cls.release_baseline(original, review))
+
+    @staticmethod
+    def address_only(review: ReleaseReview) -> bool:
+        return bool(review["addresses"] and ReleaseAddresses.model_validate(review["addresses"]).changed)
+
+    @classmethod
+    def build_origin(cls, row: MoveRequest) -> MoveRequest:
+        while True:
+            row = cls.settings_origin(row)
+            review: ReleaseReview = row["release_review_id"]
+            if not review or review.baseline != row.build or not cls.address_only(review):
+                return row
+            cls.check_source(row)
+            row = cls.release_baseline(row, review)
 
     @classmethod
     def settings_origin(cls, row: MoveRequest) -> MoveRequest:
@@ -890,6 +910,7 @@ class RequestStore:
         description = product_description(row["accepted_description"])
         invited = invited.replace(tzinfo=UTC)
         proof = cls.release_proof(row, review, description, invited)
+        addresses = ReleaseAddresses.model_validate(review["addresses"]) if not original and review["addresses"] else None
         return AcceptedRelease(
             proof,
             description,
@@ -901,7 +922,8 @@ class RequestStore:
             else None,
             prelaunch=review.production_use == PRELAUNCH,
             first_live_release=review.production_use == FIRST_LIVE_RELEASE and not original,
-            public_address=product["public_address"] or None,
+            public_address=addresses.url if addresses else product["public_address"] or None,
+            addresses=addresses,
             temporary_hotfix=not original and bool(review.temporary_hotfix),
         )
 
@@ -999,7 +1021,17 @@ class RequestStore:
         if row.stands == Stands.REPLACED:
             return "A newer accepted release replaced this request."
         hold_revision = row["hotfix_hold_revision"] if not original and review.temporary_hotfix else ""
-        return self.release_refusal(product, review, hold_revision=hold_revision)
+        return self.address_refusal(release, product) or self.release_refusal(product, review, hold_revision=hold_revision)
+
+    @staticmethod
+    def address_refusal(release: AcceptedRelease, product: ProductRecord) -> str | None:
+        if (
+            release.addresses
+            and not release.description.single_instance
+            and release.addresses.url != (product["public_address"] or None)
+        ):
+            return "The production address changed after review. Request a new release."
+        return None
 
     def check_bot_settings_request(self, row: MoveRequest, product: ProductRecord) -> str | None:
         if not row["asked_by_id"] or not is_director(row.env(user=row["asked_by_id"].ids[0], su=False)):

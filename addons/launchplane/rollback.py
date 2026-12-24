@@ -136,7 +136,7 @@ def rollback_original(env: api.Environment, product: Product, number: int) -> Mo
     original = records(env, MoveRequest).search([("id", "=", number), ("product_id", "=", product.id)], limit=1)
     if not original:
         raise Refused("No production release has that number for this product.")
-    if RequestStore.settings_origin(original)["rollback_to_id"]:
+    if RequestStore.build_origin(original)["rollback_to_id"]:
         raise Refused("This release is already a rollback. Read its current production status.")
     return original
 
