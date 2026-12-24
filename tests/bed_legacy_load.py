@@ -45,6 +45,7 @@ def inside(host: ContainerHost, image: str, command: list[str], mounts: list[Mou
 
 
 def exercise(host: ContainerHost, image: str) -> None:
+    host.images.ensure(image)
     storage = host.lane_storage()
     generation = new_generation()
     legacy = f"legacy-{uuid4().hex}"
