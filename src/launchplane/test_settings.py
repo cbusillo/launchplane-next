@@ -41,6 +41,15 @@ class TestEndpoint(BaseModel, extra="forbid", frozen=True):
         return self
 
 
+def check_endpoint_conflicts(endpoints: tuple[TestEndpoint, ...], existing: tuple[TestEndpoint, ...] = ()) -> None:
+    for number, endpoint in enumerate(endpoints):
+        conflicts = [other for other in (*existing, *endpoints[number + 1 :]) if other.port == endpoint.port]
+        if any(other.hostname.lower() == endpoint.hostname.lower() or endpoint.private or other.private for other in conflicts):
+            raise ValueError(
+                f"Destination {endpoint.hostname} conflicts on port {endpoint.port}. Use separate ports for these services."
+            )
+
+
 class TestService(BaseModel, extra="forbid", frozen=True):
     destination: TestEndpoint
     parts: tuple[TestingPart, ...] = Field(min_length=1)
@@ -168,12 +177,7 @@ class TestingPolicy(BaseModel, extra="forbid", frozen=True):
     def service_endpoints(self, decisions: dict[str, object], part: TestingPart) -> tuple[TestEndpoint, ...]:
         ends = tuple(service.destination for service in self.enabled_services(decisions).values() if part in service.parts)
         legacy = self.sign_in_endpoints(decisions) if part == "website" else self.endpoints if decisions.get(SCHEDULED_JOBS) else ()
-        for number, each in enumerate(ends):
-            conflicts = [other for other in (*legacy, *ends[number + 1 :]) if other.port == each.port]
-            if any(other.hostname.lower() == each.hostname.lower() or each.private or other.private for other in conflicts):
-                raise ValueError(
-                    f"Testing destination {each.hostname} conflicts on port {each.port}. Enable one of those services for this part."
-                )
+        check_endpoint_conflicts(ends, legacy)
         return ends
 
     def approved_jobs(self, decisions: dict[str, object]) -> tuple[str, ...]:

@@ -237,13 +237,23 @@ class PretendHost:
         by: Witness = NOBODY,
     ) -> None:
         container = background_service_container_of(instance)
+        mounts = ()
+        networks = (LANE_NETWORK,) if use is None else (use.network,)
+        if (jobs := target.run.jobs) is not None and use is not None:
+            if use.files and target.run.files:
+                mounts = (Mount(source=use.files, path=target.run.files),)
+            if jobs.endpoints:
+                network = egress_name(container)
+                self.networks[network] = True
+                networks += (network,)
         made = RunningBackgroundService(
             product=target.product,
             lane=target.lane,
             build=target.build,
             container=container,
             state=InstanceState.STOPPED,
-            networks=(LANE_NETWORK,) if use is None else (use.network,),
+            networks=networks,
+            mounts=mounts,
             running_for_seconds=None,
             instance=instance,
             data_set=None if use is None else use.data_set,

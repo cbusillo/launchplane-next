@@ -306,3 +306,25 @@ Staff testing follows the product's recorded sandbox qualifications. [Testing ac
 | CM QuickBooks | A sandbox company was verified. Its key was unavailable to the trial bed. |
 | CM TimeXpress | No sandbox is recorded. The trial confirmed network reachability; the production login still needs verification. |
 | Staff sign-in | The bed uses the shared Authentik test application for staff testing. |
+
+## Production jobs
+
+Declare `odoo.production_jobs` to run Odoo's active scheduled actions, including its mail queue, on the production lane.
+An empty declaration runs jobs with the lane's database and filestore and keeps outside connections closed.
+A release stops the original jobs part before it freezes the web part and database. After the public route passes its check,
+the release starts the jobs part for the serving build. If the original build returns, its jobs wait for the public check too.
+Docker can restart the previously checked serving jobs part. A part stopped by a release stays stopped.
+Lane status reports a missing or stopped jobs part or its stopped outside connections.
+
+Under `production_jobs.connections`, give each destination a name and a hostname. Set the port for services that
+use a port other than 443. Give public TLS destinations a fixed public IPv4 address and a TLS hostname.
+For a service with changing addresses, use an approved relay with a stable address. A private TCP relay, including SMTP
+with STARTTLS, uses a declared private address and a dedicated port. Only the production jobs part can use these routes.
+
+Under `production_jobs.settings`, map each application environment variable to a file name under the executor's
+production settings directory at `<product>/production`. Use a new file name when changing a value and release
+a new build with the updated declaration. Keep the earlier file available for release recovery. The executor delivers the values only to this jobs part.
+Odoo also reads settings already present in the production database. Keep test approvals under `odoo.testing`.
+
+Odoo owns cron and mail retry state. If SMTP accepts a message just before the jobs process loses its database connection,
+read the relay receipt and the Odoo queue before retrying that message. Delivery in that interval can be uncertain.

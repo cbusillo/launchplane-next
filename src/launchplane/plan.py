@@ -18,6 +18,7 @@ from launchplane.instance import (
     Unread,
     Verdict,
     WrittenRoute,
+    background_service_container_of,
 )
 from launchplane.job_egress import egress_name
 from launchplane.judge import LOGIN_KINDS, Finding, Judgement, Kind, is_loaded_as_written, subjects_of
@@ -359,6 +360,7 @@ class Move:
     replacing_unhealthy: bool = False
     closed_generation: str = ""
     earlier_problems: dict[str, str | None] = field(default_factory=dict[str, str | None])
+    previous_starts: tuple[str, ...] = ()
 
     @property
     def lane(self) -> LaneReading:
@@ -527,28 +529,48 @@ def in_service(move: Move) -> Action | Stop | None:
 
 # The background service of the instance that serves: started where the product has one, watched while it comes up,
 # and replaced when it is anything else that is wrong.
-def background_service_step(move: Move, serving: RunningInstance, use: DataSetUse | None) -> Action | None:
-    described = move.product.background_service
-    start = StartBackgroundService(
-        move.target, serving.container, use, () if described is None else tuple(described.command), move.generation
-    )
-    own = next((running for running in move.lane.background_services if running.instance == serving.container), None)
+def background_service_step(judged: Judgement, start: StartBackgroundService, done: tuple[Event, ...]) -> Action | Stop | None:
+    own = next((part for part in judged.lane.background_services if part.instance == start.instance), None)
+    if start.target.run.jobs is not None and start.target.run.jobs.lane == "production":
+        name = background_service_container_of(start.instance)
+        refusals: tuple[BackgroundServiceRefused, ...] = tuple(
+            event for event in done if isinstance(event, BackgroundServiceRefused) and event.container == name
+        )
+        if len(refusals) > 1:
+            return Stop(f"Production scheduled jobs could not start. {refusals[-1].report}")
+        if refusals and own and own.state != InstanceState.RUNNING:
+            return Retire(own.container)
     if own is None:
-        return None if described is None else start
-    kinds = {finding.kind for finding in move.judged.about({own.container})}
+        return start if start.command else None
+    kinds = {finding.kind for finding in judged.about({own.container})}
     if not kinds:
         return None
-    watched = kinds == {Kind.UNSTEADY} or (kinds <= WATCHED and start in move.done)
+    watched = kinds == {Kind.UNSTEADY} or (kinds <= WATCHED and start in done)
     return AwaitBackgroundService(own.container) if watched else Retire(own.container)
+
+
+def jobs_were_started(move: Move, serving: RunningInstance) -> bool:
+    if not move.product.has_production_jobs(move.lane.lane):
+        return False
+    return (
+        background_service_container_of(serving.container) in move.previous_starts
+        or any(part.instance == serving.container for part in move.lane.background_services)
+        or any(isinstance(event, StartBackgroundService) and event.instance == serving.container for event in move.done)
+    )
 
 
 def public_failure(move: Move, serving: RunningInstance) -> Step[MoveResult] | None:
     if failure := move.lane.web_address_failure:
-        if failure.unconfirmed:
+        jobs_started = jobs_were_started(move, serving)
+        if jobs_started and not any(isinstance(event, ReadPageAgain) and event.once for event in move.done):
+            return ReadPageAgain(failure.why, once=True)
+        if failure.unconfirmed and not jobs_started:
             return ReadPageAgain(failure.why)
         if move.gate.verdict is Verdict.COMMITTED:
             why = f"The route switched to {serving.container}, but the public page failed verification: {failure.why}"
-            receiving = move.instance(failure.responding_container)
+            if jobs_started:
+                why += " The serving build stays in place because scheduled jobs may have run."
+            receiving = serving if jobs_started else move.instance(failure.responding_container)
             return Done(
                 move.answer(
                     outcome=Outcome.PUBLIC_CHECK_FAILED,
@@ -583,12 +605,19 @@ def finish(move: Move, serving: RunningInstance) -> Step[MoveResult] | CannotPut
     use = prepared(judged, serving.data_set, None, move.product, done)
     if not (use is None or isinstance(use, DataSetUse)):
         return use
-    refused = next((event for event in done if isinstance(event, BackgroundServiceRefused)), None)
+    refused = (
+        None
+        if move.product.has_production_jobs(move.lane.lane)
+        else next((event for event in done if isinstance(event, BackgroundServiceRefused)), None)
+    )
     if refused is not None and move.gate.verdict is Verdict.COMMITTED:
         return Stop(f"The background service did not stay up: {refused.report}")
     if refused is not None:
         return Done(move.answer(outcome=Outcome.BACKGROUND_SERVICE_FAILED, error=refused.report))
-    step = background_service_step(move, serving, use) or old_part_step(move, serving.container)
+    start = StartBackgroundService(
+        move.target, serving.container, use, move.product.background_command(move.target.lane), move.generation
+    )
+    step = background_service_step(judged, start, done) or old_part_step(move, serving.container)
     if step is not None:
         return step
     left = left_for_a_move(judged, serving)
