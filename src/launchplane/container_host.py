@@ -555,8 +555,10 @@ class ContainerHost:
         if not names:
             return parts
         self.require_inventory_time()
-        listed: object = self.client.api.containers(filters={"label": EGRESS_STAMP})  # pyright: ignore[reportUnknownMemberType]
-        running = {summary.name for summary in container_summaries(listed) if summary.state == "running"}
+        listed = container_summaries(
+            self.client.api.containers(filters={"label": EGRESS_STAMP})  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]
+        )
+        running = {summary.name for summary in listed if summary.state == "running"}
         return [
             part.model_copy(update={"egress_running": names[part.container] in running}) if part.container in names else part
             for part in parts
