@@ -301,8 +301,11 @@ def replacements(entry: Entry, saved: Version, live: Version) -> dict[str, bytes
     supplied = {key: value_bytes(value) for key, value in entry.values.items()}
     changed = {key: value for key, value in supplied.items() if value != saved.values.get(key)}
     for key in entry.end_dates:
-        if key not in changed or changed[key] == live.values.get(key):
+        if key in changed and changed[key] != live.values.get(key):
+            continue
+        if key in saved.edits and key not in changed:
             raise Refused(f"Use Change end date to edit the date on the saved {key} key.")
+        raise Refused(f"Enter a new value to set an end date for {key}.")
     if not changed:
         raise Refused("The entered values already match the saved values.")
     return changed

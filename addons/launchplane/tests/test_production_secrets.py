@@ -245,7 +245,7 @@ class TestProductionSecrets(TransactionCase):
                     "end_dates": {"account": "2027-01-09"},
                 }
             )
-            with cast(TestCase, self).assertRaises(Refused):
+            with cast(TestCase, self).assertRaisesRegex(Refused, "Enter a new value"):
                 settings.save(entry, self.env.uid)
             self.assertFalse((root / WAITING).exists())
 
