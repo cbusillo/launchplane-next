@@ -1,3 +1,4 @@
+import logging
 import os
 import sys
 from collections.abc import Callable, Generator
@@ -5,6 +6,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import partial, wraps
 from importlib import import_module
+from time import monotonic
 from typing import Any
 
 from githubkit import GitHub
@@ -21,6 +23,8 @@ from launchplane.steps import Action, EditRoute
 from .holds import HOLDS, Holds, consume, pause
 
 lifecycle = Holds(HOLDS / "lifecycle")
+steps_trace = Holds(HOLDS)
+_logger = logging.getLogger(__name__)
 admitting = ContextVar("admitting", default="")
 working = ContextVar("working", default="")
 delayed = ContextVar("delayed", default=False)
@@ -96,15 +100,20 @@ def hold_step(take: Callable[..., Any]) -> Callable[..., Any]:
     @wraps(take)
     def held(lanes: Any, action: Action, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
         address = working.get()
+        step = type(action).__name__
         if address:
-            pause(f"before-{type(action).__name__}", address)
-        result = take(lanes, action, *args, **kwargs)
+            pause(f"before-{step}", address)
+        tracing = address and steps_trace.matches("trace-steps", address)
+        started = monotonic()
+        if tracing:
+            _logger.info("%s starts %s", address, step)
+        try:
+            result = take(lanes, action, *args, **kwargs)
+        finally:
+            if tracing:
+                _logger.info("%s returned from %s after %.2fs", address, step, monotonic() - started)
         if address:
-            point = (
-                "after-resume"
-                if isinstance(action, EditRoute) and action.to and action.to != BACK_SOON
-                else f"after-{type(action).__name__}"
-            )
+            point = "after-resume" if isinstance(action, EditRoute) and action.to and action.to != BACK_SOON else f"after-{step}"
             pause(point, address)
         return result
 

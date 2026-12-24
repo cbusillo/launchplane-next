@@ -218,6 +218,63 @@ def wait_for(condition: Callable[[], bool], seconds: float) -> None:
         time.sleep(0.1)
 
 
+class CheckpointTimeout(AssertionError):
+    pass
+
+
+def request_timeline(number: int | None) -> str:
+    status, body = ask(f"/requests/{number}" if number is not None else "/requests", timeout=5)
+    if status != 200:
+        return f"Request history returned HTTP {status}."
+    if number is None:
+        pending = body.get("unfinished", [])
+        if len(pending) == 1:
+            return request_timeline(int(pending[0]["id"]))
+        return f"Unfinished requests: {json.dumps(pending)}"
+    lines = [
+        f"Request {number} is {body['stands']}, asked at {body.get('asked_at')}, "
+        f"ended at {body.get('ended_at')}, outcome {(body.get('answer') or {}).get('outcome')}.",
+        f"Wait: {body.get('wait_reason')}. Error: {body.get('error')}.",
+        f"Attempts: {json.dumps(body.get('attempts', []))}",
+    ]
+    asked = datetime.fromisoformat(body["asked_at"])
+    for event in body.get("events", []):
+        at = datetime.fromisoformat(event["at"])
+        reply = (event.get("outcome") or {}).get("at")
+        answered = f"; reply +{(datetime.fromisoformat(reply) - asked).total_seconds():.2f}s" if reply else ""
+        error = f"; {event['error']}" if event.get("error") else ""
+        lines.append(f"+{(at - asked).total_seconds():.2f}s attempt {event['attempt']}: {event['did']}{answered}{error}")
+    return "\n".join(lines)
+
+
+def checkpoint_failure(error: AssertionError, number: int | None, since: datetime) -> None:
+    try:
+        error.add_note(request_timeline(number))
+    except (OSError, ValueError, KeyError, http.client.HTTPException, UnexpectedAnswer) as unavailable:
+        error.add_note(f"Could not read the request timeline: {type(unavailable).__name__}")
+    try:
+        worker = shlex.quote(executor_container(timeout=5))
+        stamp = shlex.quote(since.isoformat())
+        logs = on_control(f"timeout 8 docker logs --timestamps --since {stamp} --tail 160 {worker} 2>&1", timeout=10)
+        if bearer := os.getenv("LAUNCHPLANE_TEST_BEARER"):
+            logs = logs.replace(bearer, "[test bearer removed]")
+        error.add_note(f"Worker log since {since.isoformat()}:\n{logs}")
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as unavailable:
+        error.add_note(f"Could not read the worker log: {type(unavailable).__name__}")
+
+
+def wait_for_checkpoint(point: str, reached: Callable[[], bool], seconds: float, *, request: int | None = None) -> None:
+    since = datetime.now(UTC)
+    start = time.monotonic()
+    try:
+        wait_for(reached, seconds)
+    except AssertionError as timeout:
+        error = CheckpointTimeout(f"{point} not reached after {time.monotonic() - start:.2f}s (limit {seconds}s).")
+        checkpoint_failure(error, request, since)
+        raise error from timeout
+    print(f"Checkpoint {point} reached after {time.monotonic() - start:.2f}s.")  # noqa: T201
+
+
 def odoo_directory() -> str:
     return os.environ.get("LAUNCHPLANE_ODOO_DEPLOY", "/opt/launchplane-odoo/deploy/odoo")
 
@@ -612,11 +669,11 @@ def let_go(point: str = "") -> None:
     holds("DELETE", point)
 
 
-def wait_until_stopped_at(point: str, seconds: float = 60) -> None:
+def wait_until_stopped_at(point: str, seconds: float = 60, *, request: int | None = None) -> None:
     def launchplane_is_stopped_at_the_hold() -> bool:
         return point.split("?")[0] in holds()["stopped_at"]
 
-    wait_for(launchplane_is_stopped_at_the_hold, seconds)
+    wait_for_checkpoint(point, launchplane_is_stopped_at_the_hold, seconds, request=request)
 
 
 def kill_held_launchplane() -> None:
