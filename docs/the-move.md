@@ -180,13 +180,13 @@ worker. Record the old routing rule, Docker host, writer IDs and start times.
    the cut. Verify that the old writer IDs and start times stayed the same.
 
 Before handoff, repeat the checks through the worker's exact HTTPS origin on
-port 443, with the origin's TLS name and the visitor's HTTP Host. Both that
-origin and the outside route must identify the same legacy container. Recheck
-the ingress source against the trust list at handoff and after an ingress or
-host restart. Before takeover, if the source changes, restore the legacy rule
-and recreate just the Launchplane proxy with the current address. Keep its
-routes and gate volume, reattach the overlay, and repeat the private checks
-on the staged route.
+port 443, with the origin's TLS name and the visitor's HTTP Host. Require
+`X-Launchplane-Instance` to name the legacy web container at both that origin
+and the outside address. Recheck the ingress source against the trust list at
+handoff and after an ingress or host restart. Before takeover, if the source
+changes, restore the legacy rule and recreate just the Launchplane proxy with
+the current address. Keep its routes and gate volume and reattach the overlay.
+Repeat the private checks, the cut, and the two origin checks before handoff.
 
 Once takeover starts, keep the override in place and use Launchplane's recovery
 path. The ordinary gate serves Back soon and switches to the managed instance.
