@@ -10,10 +10,12 @@ document.addEventListener("toggle", (event) => {
     if (!disclosure.matches(".lp-secret-replace")) {
         return;
     }
-    const field = disclosure.querySelector("input");
+    const field = disclosure.querySelector("input[type=password]");
     if (disclosure.open) {
         field.focus();
     } else {
-        field.value = "";
+        for (const input of disclosure.querySelectorAll("input")) {
+            input.value = "";
+        }
     }
 }, true);

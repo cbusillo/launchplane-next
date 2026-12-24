@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<templates>
+    <t t-name="launchplane.KeyReminders">
+        <section t-if="state.reminders.length or state.unavailable"
+                 class="px-3 py-2 border-bottom" aria-labelledby="lp-key-reminders">
+            <h2 id="lp-key-reminders" class="h6 mb-2">Production key reminders</h2>
+            <ul t-if="state.reminders.length" class="list-unstyled mb-0">
+                <li t-foreach="state.reminders" t-as="reminder" t-key="reminder.url" class="py-1">
+                    <a class="lp-key-reminder-link" t-att-href="reminder.url">
+                        <t t-esc="reminder.product"/> · <t t-esc="reminder.key"/>
+                    </a>
+                    <span class="text-muted ms-2">
+                        <t t-if="reminder.expired">Expired</t><t t-else="">Ends</t>
+                        <t t-esc="reminder.end"/>
+                    </span>
+                </li>
+            </ul>
+            <p t-if="state.unavailable" class="text-muted mb-0">Some production key reminders are unavailable.</p>
+        </section>
+    </t>
+
+    <t t-name="launchplane.QuestionList" t-inherit="web.ListView" t-inherit-mode="primary">
+        <xpath expr="//t[@t-component='this.props.Renderer']" position="before">
+            <KeyReminders t-if="this.props.context.launchplane_key_reminders"/>
+        </xpath>
+    </t>
+    <t t-name="launchplane.QuestionKanban" t-inherit="web.KanbanView" t-inherit-mode="primary">
+        <xpath expr="//t[@t-component='this.props.Renderer']" position="before">
+            <KeyReminders t-if="this.props.context.launchplane_key_reminders"/>
+        </xpath>
+    </t>
+</templates>

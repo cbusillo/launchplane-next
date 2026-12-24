@@ -7,7 +7,7 @@ import re
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from fcntl import LOCK_EX, flock
 from http import HTTPStatus
 from pathlib import Path
@@ -18,7 +18,7 @@ from uuid import uuid4
 
 from aiohttp import web
 from docker.errors import DockerException
-from odoo import api, http
+from odoo import api, fields, http
 from odoo.orm.registry import Registry
 from odoo.tools.misc import format_date
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, TypeAdapter, ValidationError
@@ -51,21 +51,26 @@ PRIVATE_NAME: Final = TypeAdapter(SecretName)
 EDITS: Final = ".edits.json"
 WAITING: Final = ".waiting.json"
 IN_PROGRESS: Final = (Stands.WAITING, Stands.WORKING)
+REMINDER_LEAD: Final = timedelta(days=30)
+UNREAD_SETTINGS: Final = (RecordError, Stopped, ContainerHostError, DockerException, ProxyError, OSError)
 
 
 class Entry(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     product: str
-    action: Literal["view", "pending", "save", "apply", "discard", "previous"]
+    action: Literal["view", "pending", "save", "apply", "discard", "previous", "end_date"]
     expected: str = ""
     baseline: int = 0
     values: dict[SecretName, SecretStr] = Field(default_factory=dict, repr=False)
+    end_dates: dict[SecretName, date | None] = Field(default_factory=dict)
 
 
 class Edit(BaseModel):
     saved: datetime
     actor: int
+    end_date: date | None = Field(default=None, exclude_if=lambda value: value is None)
+    origin: str = Field(default="", exclude_if=lambda value: not value)
 
 
 class Waiting(BaseModel):
@@ -134,9 +139,28 @@ def read_version(root: Path, version: str) -> Version:
         if not path.is_file() or path.is_symlink():
             raise Refused("The worker could not confirm the saved private files.")
         values[name] = path.read_bytes()
-    metadata = folder / EDITS
-    edits = EDIT_MAP.validate_json(metadata.read_bytes()) if metadata.exists() else {}
-    return Version(values, edits)
+    return Version(values, version_edits(root, version))
+
+
+def stored_edits(folder: Path) -> dict[str, Edit]:
+    path = folder / EDITS
+    if path.is_symlink():
+        raise Refused("The worker could not confirm the saved key details.")
+    return EDIT_MAP.validate_json(path.read_bytes()) if path.exists() else {}
+
+
+def version_edits(root: Path, version: str) -> dict[str, Edit]:
+    editions = {version: stored_edits(version_folder(root, version))}
+    edits: dict[str, Edit] = {}
+    for key, saved in editions[version].items():
+        origin = saved.origin or version
+        if origin not in editions:
+            editions[origin] = stored_edits(version_folder(root, origin))
+        detail = editions[origin].get(key)
+        if detail is None or detail.origin:
+            raise Refused("The worker could not confirm the saved key details.")
+        edits[key] = detail.model_copy(update={"origin": origin})
+    return edits
 
 
 def write_version(root: Path, name: str, version: Version) -> None:
@@ -144,7 +168,13 @@ def write_version(root: Path, name: str, version: Version) -> None:
         raise Refused("The saved private files exceed the maximum size.")
     with TemporaryDirectory(dir=root, prefix=".") as staging:
         stage = Path(staging)
-        for key, content in [*version.values.items(), (EDITS, EDIT_MAP.dump_json(version.edits))]:
+        editions = {
+            key: edit.model_copy(update={"end_date": None})
+            if edit.origin and edit.origin != name
+            else edit.model_copy(update={"origin": ""})
+            for key, edit in version.edits.items()
+        }
+        for key, content in [*version.values.items(), (EDITS, EDIT_MAP.dump_json(editions))]:
             fd = os.open(stage / key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "wb") as stream:
                 stream.write(content)
@@ -160,12 +190,22 @@ def set_waiting(root: Path, waiting: Waiting | None) -> None:
     if waiting is None:
         selection.unlink(missing_ok=True)
     else:
-        with NamedTemporaryFile(dir=root, prefix=".", delete_on_close=False) as stage:
-            stage.write(waiting.model_dump_json().encode())
-            stage.flush()
-            os.fsync(stage.fileno())
-            Path(stage.name).replace(selection)
+        replace_metadata(selection, waiting.model_dump_json().encode())
     sync_directory(root)
+
+
+def replace_metadata(path: Path, content: bytes, *, staging: Path | None = None) -> None:
+    with NamedTemporaryFile(dir=staging or path.parent, prefix=".", delete_on_close=False) as stage:
+        stage.write(content)
+        stage.flush()
+        os.fsync(stage.fileno())
+        Path(stage.name).replace(path)
+    sync_directory(path.parent)
+
+
+def read_waiting(root: Path) -> Waiting | None:
+    path = root / WAITING
+    return Waiting.model_validate_json(path.read_bytes()) if path.exists() else None
 
 
 def release_rows(product: Product) -> list[tuple[MoveRequest, str | None]]:
@@ -209,6 +249,7 @@ def jobs_baseline(product: Product, names: frozenset[str]) -> Version:
 
 def dates(product: Product, version: Version, names: frozenset[str]) -> list[JsonValue]:
     result: list[JsonValue] = []
+    today = fields.Date.context_today(product)
     for name in sorted(names):
         edit = version.edits.get(name)
         actor = product.env["res.users"].sudo().browse(edit.actor).exists() if edit else None
@@ -218,6 +259,10 @@ def dates(product: Product, version: Version, names: frozenset[str]) -> list[Jso
                 "set": name in version.values,
                 "date": format_date(product.env, edit.saved, date_format="MMM d, yyyy") if edit else None,
                 "actor": actor["name"] if actor else None,
+                "end_date": edit.end_date.isoformat() if edit and edit.end_date else None,
+                "end_label": format_date(product.env, edit.end_date, date_format="MMM d, yyyy") if edit and edit.end_date else None,
+                "expired": bool(edit and edit.end_date and edit.end_date < today),
+                "dated": edit is not None,
             }
         )
     return result
@@ -274,6 +319,13 @@ class Settings:
     def pending_version(self) -> Version:
         return read_version(self.root, self.waiting.version) if self.waiting else Version()
 
+    def saved_edits(self) -> dict[str, Edit]:
+        if not self.waiting or not self.source or self.waiting.baseline != self.source.id:
+            return self.live.edits
+        selected = self.pending_version()
+        changed = different(self.live, selected, self.names)
+        return self.live.edits | {key: saved for key, saved in selected.edits.items() if key in changed}
+
     def previous_version(self) -> Version:
         return read_version(self.root, self.prior) if self.prior else Version()
 
@@ -311,6 +363,8 @@ class Settings:
         return bool(self.source and self.names <= version.values.keys())
 
     def save(self, entry: Entry, actor: int) -> None:
+        if entry.end_dates.keys() - entry.values.keys():
+            raise Refused("Enter a replacement value for each end date.")
         if not entry.values or entry.values.keys() - self.names:
             raise Refused("Enter one or more values for the secrets declared by this product.")
         if self.waiting and self.waiting.baseline != (self.source.id or 0):
@@ -320,8 +374,22 @@ class Settings:
         changed = {name: value for name, value in supplied.items() if value != source.values.get(name)}
         if not changed:
             raise Refused("The entered values already match the saved values.")
-        now = Edit(saved=datetime.now(UTC), actor=actor)
+        now = datetime.now(UTC)
         name = uuid4().hex[:30]
+        edits = source.edits | {key: Edit(saved=now, actor=actor, end_date=entry.end_dates.get(key)) for key in changed}
+        for key, value in changed.items():
+            if value == self.live.values.get(key):
+                edits.pop(key)
+                if key in self.live.edits:
+                    edits[key] = self.live.edits[key]
+        replacement = Version(self.baseline_files() | source.values | changed, edits)
+        if different(self.live, replacement, self.names):
+            write_version(self.root, name, replacement)
+            set_waiting(self.root, Waiting(baseline=self.source.ids[0] if self.source else 0, version=name))
+        else:
+            set_waiting(self.root, None)
+
+    def baseline_files(self) -> dict[str, bytes]:
         historical = self.live.values
         if self.source and not product_description(self.source["accepted_description"]).odoo_bundle:
             names = frozenset(name for row, version in release_rows(self.product) if version is None for name in jobs_files(row))
@@ -329,18 +397,7 @@ class Settings:
             baseline = legacy_version(self.source)
             if historical and not version_folder(self.root, baseline).exists():
                 write_version(self.root, baseline, Version(historical))
-        edits = source.edits | dict.fromkeys(changed, now)
-        for key, value in changed.items():
-            if value == self.live.values.get(key):
-                edits.pop(key)
-                if key in self.live.edits:
-                    edits[key] = self.live.edits[key]
-        replacement = Version(historical | source.values | changed, edits)
-        if different(self.live, replacement, self.names):
-            write_version(self.root, name, replacement)
-            set_waiting(self.root, Waiting(baseline=self.source.ids[0] if self.source else 0, version=name))
-        else:
-            set_waiting(self.root, None)
+        return historical
 
     def change(self, entry: Entry, actor: int) -> None:
         if self.recent and self.recent.stands in IN_PROGRESS:
@@ -351,10 +408,32 @@ class Settings:
             if not self.source:
                 raise Refused("The first production release must finish before you can replace its secrets here.")
             self.save(entry, actor)
+        elif entry.action == "end_date":
+            self.change_end_date(entry.end_dates)
         elif entry.action == "discard":
             set_waiting(self.root, None)
         else:
             self.apply(entry.action == "previous", actor)
+
+    def change_end_date(self, end_dates: dict[str, date | None]) -> None:
+        if len(end_dates) != 1 or end_dates.keys() - self.names:
+            raise Refused("Choose one saved secret to change its end date.")
+        if self.waiting and self.waiting.baseline != (self.source.id or 0):
+            raise Refused("Discard the earlier save before changing an end date.")
+        ((key, end_date),) = end_dates.items()
+        saved = self.saved_edits().get(key)
+        if saved is None or not saved.origin:
+            raise Refused("Save this key before changing its end date.")
+        if self.waiting and self.waiting.version != saved.origin:
+            pending = version_folder(self.root, self.waiting.version)
+            aliases = stored_edits(pending)
+            if key in aliases and key not in different(self.live, self.pending_version(), self.names):
+                aliases[key] = saved.model_copy(update={"end_date": None})
+                replace_metadata(pending / EDITS, EDIT_MAP.dump_json(aliases), staging=self.root)
+        folder = version_folder(self.root, saved.origin)
+        edits = stored_edits(folder)
+        edits[key] = saved.model_copy(update={"end_date": end_date, "origin": ""})
+        replace_metadata(folder / EDITS, EDIT_MAP.dump_json(edits), staging=self.root)
 
     def apply(self, previous: bool, actor: int) -> None:
         selected = self.prior if previous else self.waiting.version if self.waiting else None
@@ -401,10 +480,59 @@ def previous_release(
     return None, None
 
 
+def reminder_end(edit: Edit, today: date) -> date | None:
+    if edit.end_date is not None and edit.end_date <= today + REMINDER_LEAD:
+        return edit.end_date
+    return None
+
+
+def product_reminders(product: Product, root: Path) -> list[JsonValue]:
+    today = fields.Date.context_today(product)
+    if not any(
+        reminder_end(edit, today)
+        for path in root.iterdir()
+        if path.is_dir() and re.fullmatch(BOT_SETTINGS_NAME, path.name)
+        for edit in stored_edits(version_folder(root, path.name)).values()
+    ):
+        return []
+    names = declared_names(product)
+    settings = Settings.read(product, root, names, read_waiting(root))
+    result: list[JsonValue] = []
+    for key, edit in sorted(settings.saved_edits().items()):
+        if key in names and (end_date := reminder_end(edit, today)) is not None:
+            result.append(
+                {
+                    "key": key,
+                    "product": product.display_name,
+                    "end": format_date(product.env, end_date, date_format="MMM d, yyyy"),
+                    "expired": end_date < today,
+                    "url": f"/products/{product.ids[0]}/production-secrets#lp-key-{key}",
+                }
+            )
+    return result
+
+
+def key_reminders(env: api.Environment) -> dict[str, JsonValue]:
+    base = odoo_bundle_root()
+    names = [folder.name for folder in base.iterdir() if folder.is_dir() and SLUG.fullmatch(folder.name)] if base.is_dir() else []
+    products = records(env, Product).search([("name", "in", names)])
+    reminders: list[JsonValue] = []
+    unavailable = False
+    for product in products:
+        try:
+            with product_directory(str(product.name)) as root:
+                reminders.extend(product_reminders(product, root))
+        except (*UNREAD_SETTINGS, Refused, ProductError, ValidationError, UnicodeError):
+            unavailable = True
+    return {"reminders": reminders, "unavailable": unavailable}
+
+
 def save_from_session(env: api.Environment, arguments: dict[str, JsonValue]) -> Reply:
     if not is_director(env):
         return Reply(status=403, body={"error": "A signed-in Director session is required."})
     try:
+        if arguments == {"action": "reminders"}:
+            return Reply(status=200, body=key_reminders(env(su=True)))
         entry = Entry.model_validate(arguments)
         if not SLUG.fullmatch(entry.product):
             raise Refused("Choose a registered Odoo product.")
@@ -413,8 +541,7 @@ def save_from_session(env: api.Environment, arguments: dict[str, JsonValue]) -> 
         if not names:
             raise Refused("This product has no declared production secrets.")
         with product_directory(entry.product) as root:
-            path = root / WAITING
-            waiting = Waiting.model_validate_json(path.read_bytes()) if path.exists() else None
+            waiting = read_waiting(root)
             if entry.action == "pending":
                 return Reply(
                     status=200,
@@ -502,13 +629,28 @@ class ProductionSecrets(http.Controller):
     @staticmethod
     def change(product: str, action: str, expected: str, baseline: str, fields: dict[str, str]) -> Reply:
         if (
-            action not in {"save", "apply", "discard", "previous"}
+            action not in {"save", "apply", "discard", "previous", "end_date"}
             or not re.fullmatch(r"[0-9]{1,10}", baseline)
-            or any(not key.startswith("value_") for key in fields)
+            or any(not key.startswith(("value_", "end_")) for key in fields)
         ):
             return Reply(status=422, body={"error": "Review the declared keys and try again."})
-        values = dict[str, JsonValue]((key.removeprefix("value_"), value) for key, value in fields.items() if value)
-        return worker_settings(current.env, product, action, expected=expected, baseline=int(baseline), values=values)
+        values = dict[str, JsonValue](
+            (key.removeprefix("value_"), value) for key, value in fields.items() if key.startswith("value_") and value
+        )
+        end_dates = dict[str, JsonValue](
+            (key.removeprefix("end_"), value or None)
+            for key, value in fields.items()
+            if key.startswith("end_") and (value or action == "end_date")
+        )
+        return worker_settings(
+            current.env,
+            product,
+            action,
+            expected=expected,
+            baseline=int(baseline),
+            values=values,
+            end_dates=end_dates,
+        )
 
 
 def secret_error(answer: Reply) -> JsonValue:

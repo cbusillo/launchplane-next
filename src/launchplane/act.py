@@ -322,11 +322,11 @@ def fresh_names(target: LaneBuild) -> FreshNames:
     return FreshNames(container=new_container_name(target), data_set=new_data_set_name())
 
 
-# A lost reply is no answer: only what the command itself answered says the update failed.
 def private_check_failure(name: str) -> str:
     return f"The private check for {name} did not confirm the production destination."
 
 
+# A lost reply is no answer: only what the command itself answered says the update failed.
 def run_update(host: InstanceHost, action: steps.Update, by: Witness) -> steps.UpdateRefused | None:
     if action.private_destination:
         try:
