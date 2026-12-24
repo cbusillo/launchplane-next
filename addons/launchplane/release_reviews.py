@@ -339,8 +339,8 @@ def publish_review(
             decided
             and decided["addresses"] == addresses
             and reusable_decision(decided, pending, baseline, intent)
-            and not decided._superseded()
-        ):  # pyright: ignore[reportPrivateUsage]
+            and not decided._superseded()  # pyright: ignore[reportPrivateUsage]
+        ):
             return decided
     if (
         pending
