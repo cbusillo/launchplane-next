@@ -998,6 +998,7 @@ class TestReleaseReviews(HttpCase):
             settings=self.store.description(product).settings_revision,
             address=address,
             docker_host="host",
+            destination="d" * 64,
             project="old-site",
             database=old,
             web=old.model_copy(update={"container": "3" * 64}),

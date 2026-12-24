@@ -41,6 +41,7 @@ def proof(legacy: dict[str, dict[str, object]]) -> Adoption:
         settings="configured",
         address="https://site.example.invalid",
         docker_host="old-host",
+        destination="d" * 64,
         project=PROJECT,
         database=observed_part(legacy[DATABASE], DATABASE, PROJECT),
         web=observed_part(legacy[WEB], WEB, PROJECT),

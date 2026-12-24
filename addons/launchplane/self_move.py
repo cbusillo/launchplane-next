@@ -741,6 +741,8 @@ class BedLanes(Lanes):
         storage = source.lane_storage()
         if storage.overlay("adoption-receipt", proof.stage, "record") != proof.model_dump_json():
             raise Stopped("The live rehearsal changed. Request a new release review.")
+        if digest(storage.filesystem()) != proof.destination:
+            raise Stopped("The destination storage changed after the rehearsal. Nothing was switched.")
         if any(part.generation != witness.generation for part in (*lane.instances, *lane.background_services, *lane.data_sets)):
             raise Stopped("Production has another managed instance or data set. Nothing was switched.")
         paused = self.owns_maintenance(lane.route, witness)

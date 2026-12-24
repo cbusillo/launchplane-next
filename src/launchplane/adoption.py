@@ -60,6 +60,7 @@ class Adoption(BaseModel, extra="forbid", frozen=True):
     settings: str
     address: str
     docker_host: str = Field(min_length=1)
+    destination: Digest
     project: Slug
     database: LegacyPart
     web: LegacyPart
@@ -318,6 +319,7 @@ def prepare_rehearsal(
         settings=settings,
         address=address,
         docker_host=worker_id,
+        destination=digest(storage.filesystem()),
         project=group.project,
         database=observed_part(parts[group.database], group.database, group.project),
         web=observed_part(web, group.web, group.project),
