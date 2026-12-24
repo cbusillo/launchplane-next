@@ -48,6 +48,7 @@ from launchplane.instance import (
     Reading,
     RunningBackgroundService,
     Unread,
+    odoo_private_mount,
 )
 from launchplane.job_egress import EGRESS_STAMP, egress_name, egress_revision
 from launchplane.judge import Kind, judge
@@ -221,6 +222,40 @@ def read(
 ) -> OnHost:
     found = Listed(container_summaries(list(containers)), details_by_name(list(described)))
     return on_host_from(found, list(networks), {"Volumes": list(volumes)}, {"SystemTime": system_time})
+
+
+def test_inventory_keeps_private_mounts_without_counting_them_as_data_set_volumes() -> None:
+    site = "web-d1"
+    private = odoo_private_mount(site)
+    web = container(
+        site,
+        "web",
+        [],
+        mounts=[
+            {
+                "Type": "volume",
+                "Name": private.source,
+                "Source": private.source,
+                "Destination": private.path,
+                "RW": False,
+            }
+        ],
+    )
+    volume = {
+        "Name": private.source,
+        "Driver": "local",
+        "Labels": {"launchplane.product": "shop", container_host.ODOO_PRIVATE_VOLUME: site},
+    }
+    files = {"Name": "files-d1", "Driver": "local", "Labels": DATA_SET_LABELS | {"launchplane.part": "files"}}
+
+    found = read([web], volumes=[volume, files])
+
+    [instance] = found.instances
+    assert private in instance.mounts
+    [data] = found.data_sets
+    assert data.files == ("files-d1",)
+    with pytest.raises(ContainerHostError, match=r"no launchplane\.data-set label"):
+        read([web], volumes=[volume | {"Name": "unowned-private"}])
 
 
 def test_a_stopped_database_is_read_with_how_it_exited_so_a_killed_one_is_told_from_a_clean_stop() -> None:

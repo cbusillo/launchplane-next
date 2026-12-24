@@ -25,6 +25,7 @@ from launchplane.instance import (
     Stamp,
     Unread,
     is_generation,
+    odoo_private_mount,
 )
 from launchplane.sizing import SIZE_LABEL
 from launchplane.steps import Verb
@@ -37,6 +38,7 @@ SETTINGS_LABEL: Final = "launchplane.settings-revision"
 EVENTS_LABEL: Final = "launchplane.events"
 PART_LABEL: Final = "launchplane.part"
 DATA_SET_LABEL: Final = "launchplane.data-set"
+ODOO_PRIVATE_VOLUME: Final = "launchplane.odoo-private-volume"
 INSTANCE_LABEL: Final = "launchplane.instance"
 GENERATION_LABEL: Final = "launchplane.generation"
 COPY_OF_LABEL: Final = "launchplane.copy-of"
@@ -385,6 +387,20 @@ def network_from(network: DockerNetworkSummary) -> HostNetwork:
     return HostNetwork(name=network.name, is_quiet=is_quiet(network))
 
 
+def odoo_private_owner(volume: DockerVolumeSummary) -> str | None:
+    owner = volume.labels.get(ODOO_PRIVATE_VOLUME)
+    if (
+        owner
+        and PRODUCT_LABEL in volume.labels
+        and DATA_SET_LABEL not in volume.labels
+        and volume.driver == "local"
+        and not volume.options
+        and volume.name == odoo_private_mount(owner).source
+    ):
+        return owner
+    return None
+
+
 def data_sets_from(
     databases: Iterable[tuple[DataSetKey, DataSetDatabase]],
     networks: Iterable[DockerNetworkSummary],
@@ -394,7 +410,11 @@ def data_sets_from(
     marked = [(data_set_key(network.labels or {}, f"the network {network.name}"), network) for network in networks]
     by_network = grouped((key, network_from(network)) for key, network in marked)
     made_by = {key: generation_in(network.labels or {}, f"the network {network.name}") for key, network in marked}
-    keyed = [(data_set_key(volume.labels, f"the volume {volume.name}"), volume) for volume in volumes]
+    keyed = [
+        (data_set_key(volume.labels, f"the volume {volume.name}"), volume)
+        for volume in volumes
+        if odoo_private_owner(volume) is None
+    ]
     stamped = [(key, volume) for key, volume in keyed if GENERATION_LABEL in volume.labels]
     made_by = {key: generation_in(volume.labels, f"the volume {volume.name}") for key, volume in stamped} | made_by
     unstamped: dict[DataSetKey, dict[str, datetime | None]] = {}

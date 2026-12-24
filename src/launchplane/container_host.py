@@ -59,6 +59,7 @@ from launchplane.docker_answers import (
     GENERATION_LABEL,
     INSTANCE_LABEL,
     LANE_LABEL,
+    ODOO_PRIVATE_VOLUME,
     PART_LABEL,
     PRODUCT_LABEL,
     QUIET_GATEWAY_MODE,
@@ -83,6 +84,7 @@ from launchplane.docker_answers import (
     inventory_time_left,
     is_quiet,
     observing,
+    odoo_private_owner,
     on_host_from,
     read_whole,
     running_for,
@@ -168,7 +170,6 @@ BOT_INPUTS: Final = (
 )
 BOT_OPTIONAL_INPUTS: Final = ("DISCORD_BLUE_AGENT_CHANNEL_ID", "DISCORD_BLUE_OPERATOR_ROLE_NAME")
 BOT_IDENTITY: Final = {"DISCORD_TOKEN": "Discord identity", "AGENT_SESSION_TOKEN": "agent-session bridge token"}
-ODOO_PRIVATE_VOLUME: Final = "launchplane.odoo-private-volume"
 DATABASE_STOP_GRACE_SECONDS: Final = 60
 LOG_TAIL_LINES: Final = 20
 DATABASE_DEADLINE_SECONDS: Final = 60
@@ -894,8 +895,7 @@ class ContainerHost:
         filters = {"dangling": True, "label": [ODOO_PRIVATE_VOLUME, f"{PRODUCT_LABEL}={product}"]}
         for volume in self.client.volumes.list(filters=filters):
             known = checked(TypeAdapter(DockerVolumeSummary), volume.attrs, "unused Odoo private volume")
-            owner = known.labels.get(ODOO_PRIVATE_VOLUME)
-            if owner and known.name == odoo_private_mount(owner).source and known.labels.get(PRODUCT_LABEL) == product:
+            if odoo_private_owner(known) and known.labels.get(PRODUCT_LABEL) == product:
                 with suppress(NotFound):
                     volume.remove()
 
@@ -1885,7 +1885,7 @@ class ContainerHost:
             with suppress(NotFound):
                 volume = self.client.volumes.get(private)
                 known = checked(TypeAdapter(DockerVolumeSummary), volume.attrs, "retired Odoo private volume")
-                if known.labels.get(ODOO_PRIVATE_VOLUME) == container and known.name == odoo_private_mount(container).source:
+                if odoo_private_owner(known) == container:
                     volume.remove()
 
     def retire_instance(self, container: str, by: Witness = NOBODY) -> None:
