@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from importlib.resources import files
@@ -187,7 +188,9 @@ def fence_loader(host: ContainerHost, work: PurePosixPath, image: str) -> None:
                 container.remove(force=True, v=True)
 
 
-def load_stopped_pair(host: ContainerHost, source: StoppedPair, image: str, work: PurePosixPath) -> None:
+def load_stopped_pair(
+    host: ContainerHost, source: StoppedPair, image: str, work: PurePosixPath, *, hold: Callable[[], None] = lambda: None
+) -> None:
     root = PurePosixPath(host.lane_storage().root)
     if work == root or not work.is_relative_to(root) or ".." in work.parts:
         raise ContainerHostError("The private load folder is outside the backed-up production storage.")
@@ -195,12 +198,14 @@ def load_stopped_pair(host: ContainerHost, source: StoppedPair, image: str, work
         raise ContainerHostRefused("The legacy source and managed destination must use separate storage.")
     host.images.ensure(image)
     host.images.ensure(OVERLAY_IMAGE)
+    hold()
     fence_loader(host, work, image)
     database = work / "plain" / "database"
     work_mount = Mount("/work", str(work), type="bind")
     mounts = [work_mount, legacy_mount(source.database_path, "/old"), Mount(DATA_PATH, str(database), type="bind")]
     command = ["bash", "-ec", PREPARE_COPY, "prepare", DIRECT_LOAD, source.login, source.database]
     run_loader(host, image, command, mounts, work)
+    hold()
     run_loader(
         host,
         OVERLAY_IMAGE,

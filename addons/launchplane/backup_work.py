@@ -123,6 +123,19 @@ def rollback_can_retry(row: MoveRequest) -> bool:
     return not row.cancel_asked_at and row.error in RESTART_FAILURES
 
 
+def committed_adoption(row: MoveRequest) -> bool:
+    return bool(
+        row.lane == "production"
+        and row.release_switch_sent
+        and row.release_verdict == Verdict.COMMITTED
+        and row["release_review_id"].sudo()["adoption"]
+    )
+
+
+def adoption_can_retry(row: MoveRequest) -> bool:
+    return row.stands == Stands.WORKING and row.needs_operator and row.waiting_for == "Director" and committed_adoption(row)
+
+
 def closed_release(product: Product, lane: LaneReading) -> tuple[MoveRequest, RunningInstance]:
     from .store import RequestStore
 

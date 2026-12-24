@@ -93,6 +93,7 @@ PROXY: Final = HelperContainer(
     outside_network=PROXY_UPLINK,
 )
 RETRY_AFTER_SECONDS: Final = 60
+BACK_SOON_BODY: Final = files("launchplane").joinpath("back_soon.html").read_text()
 BACK_SOON_PAGE: Final = HelperContainer(
     container=BACK_SOON,
     image="caddy:2.11.9-alpine",
@@ -104,7 +105,7 @@ BACK_SOON_PAGE: Final = HelperContainer(
         f"--header=Retry-After: {RETRY_AFTER_SECONDS}",
         "--header=Cache-Control: no-store",
         "--header=Content-Type: text/html; charset=utf-8",
-        f"--body={files('launchplane').joinpath('back_soon.html').read_text()}",
+        f"--body={BACK_SOON_BODY}",
     ],
     quiet_networks=[LANE_NETWORK],
 )
@@ -661,6 +662,28 @@ def public_lane_url(web_address: str) -> str:
     return urlunsplit(("https", web_address, "/", "", ""))
 
 
+def public_ingress(attached_address: str | None, direct_origin: str | None) -> str | None:
+    origin = direct_origin or (None if attached_address else os.environ.get("LAUNCHPLANE_PUBLIC_ORIGIN"))
+    scratch = urlsplit(attached_address or os.environ.get("LAUNCHPLANE_CONTAINER_HOST", "")).hostname
+    return origin or (urlunsplit(("https", scratch, "", "", "")) if scratch else None)
+
+
+async def back_soon_failure(address: str, ingress: str | None) -> PageFailure | None:
+    headers = {"Host": address, "Cache-Control": "no-cache", PROBE_HEADER: "1"}
+    try:
+        async with (
+            ClientSession(
+                timeout=ClientTimeout(total=CHECK_REQUEST_SECONDS), connector=TCPConnector(ssl=ingress is None)
+            ) as visitor,
+            visitor.get(ingress or public_lane_url(address), headers=headers, allow_redirects=False) as reply,
+        ):
+            if reply.status == 503 and await page_text(reply) == BACK_SOON_BODY.strip():
+                return None
+    except ClientError, OSError, TimeoutError:
+        return PageFailure(PageState.UNREAD, "The public address did not answer for the Back soon check.")
+    return PageFailure(PageState.WRONG, "The public address did not confirm the Back soon page.")
+
+
 async def public_page_failure(
     web_address: str,
     container: str,
@@ -671,10 +694,8 @@ async def public_page_failure(
     attached_address: str | None = None,
     direct_origin: str | None = None,
 ) -> PageFailure | None:
-    origin = direct_origin or (None if attached_address else os.environ.get("LAUNCHPLANE_PUBLIC_ORIGIN"))
-    scratch = urlsplit(attached_address or os.environ.get("LAUNCHPLANE_CONTAINER_HOST", "")).hostname
     public = public_lane_url(web_address)
-    ingress = origin or (urlunsplit(("https", scratch, "", "", "")) if scratch else None)
+    ingress = public_ingress(attached_address, direct_origin)
     local_origin = ingress is not None
     headers = {"Host": web_address, "Cache-Control": "no-cache", PROBE_HEADER: "1"}
     identified = True
@@ -845,6 +866,7 @@ class TraefikProxy:
         private: bool = False,
         bridge: tuple[str, ...] = (),
         public_host: str | None = None,
+        expected_route: str = "",
     ) -> Answer:
         text = route_text(
             web_address,
@@ -858,7 +880,19 @@ class TraefikProxy:
             bridge=bridge,
             public_host=public_host,
         )
-        return self.gate.switch(web_address, generation, attempt, candidate, text, route_file_of(web_address), public_host)
+        switch = self.gate.switch
+        if expected_route:
+            return switch(
+                web_address,
+                generation,
+                attempt,
+                candidate,
+                text,
+                route_file_of(web_address),
+                public_host,
+                expected_route=expected_route,
+            )
+        return switch(web_address, generation, attempt, candidate, text, route_file_of(web_address), public_host)
 
     def edit(
         self,
@@ -957,6 +991,9 @@ wget -q -O - -T "$1" "$2" | awk '
         return asyncio.run(self.visit(web_address, container, port, health_path, run))
 
     async def visit(self, address: str, container: str, port: int, path: str, run: RunCheck) -> PageFailure | None:
+        if container == BACK_SOON:
+            return await back_soon_failure(address, public_ingress(self.attached_address, self.direct_origin))
+
         async def root_status() -> str:
             command = root_status_command(instance_url(container, port) + "/", ["--header", f"Host: {address}"])
             result = await run(command)

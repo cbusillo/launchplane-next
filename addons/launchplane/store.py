@@ -17,6 +17,7 @@ from psycopg2.extensions import make_dsn  # pyright: ignore[reportMissingModuleS
 
 import launchplane.git_host as git_host
 from launchplane.act import DATA_UPDATE_EXIT, NeedsOperator, ReleaseWriteCheck, Stopped
+from launchplane.adoption import Adoption
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.control_release import is_control
@@ -69,9 +70,10 @@ from launchplane.updating import MODULE_UPDATE_SUFFIX, NOT_FINISHED
 from launchplane.worker import SECONDS_BEFORE_TAKING_UP_AGAIN
 from launchplane.workflow import Publisher
 
-from .backup_work import failed_to_reopen, production_backup_host
+from .backup_work import adoption_can_retry, failed_to_reopen, production_backup_host
 from .backups import (
     AcceptedRelease,
+    AdoptionInvitation,
     Backup,
     FirstProductionInvitation,
     InvitationBackup,
@@ -630,6 +632,10 @@ class RequestStore:
             backup_id = row.id
         settings = self.production_lane_settings(env, proof.registration, serving=serving)
         description = self.with_production_private_settings(description.with_lane_size(settings), settings)
+        if isinstance(proof, AdoptionInvitation) and (
+            not description.odoo or not description.database or proof.adoption.settings != description.settings_revision
+        ):
+            raise Refused("The Odoo production settings changed after the adoption rehearsal.")
         return {
             "accepted_backup_id": backup_id,
             "accepted_build": proof.build,
@@ -960,6 +966,7 @@ class RequestStore:
             public_address=addresses.url if addresses else product["public_address"] or None,
             addresses=addresses,
             temporary_hotfix=not original and bool(review.temporary_hotfix),
+            switch_recorded=row.release_verdict == Verdict.COMMITTED,
         )
 
     @classmethod
@@ -969,6 +976,22 @@ class RequestStore:
         backup: Backup = row["accepted_backup_id"]
         if row["rollback_of_id"]:
             return RollbackProof(registration, product, build, invited)
+        if raw_adoption := review.sudo()["adoption"]:
+            proof = Adoption.model_validate(raw_adoption)
+            if (
+                review["baseline_id"]
+                or review.baseline
+                or backup
+                or row.accepted_testing_data_set
+                or review.temporary_hotfix
+                or review.production_use != LIVE
+                or description.odoo is None
+                or description.database is None
+                or (proof.registration, proof.product, proof.build, proof.settings)
+                != (registration, product, build, description.settings_revision)
+            ):
+                raise Refused("The accepted adoption does not match this live Odoo release.")
+            return AdoptionInvitation(registration, product, build, invited, proof)
         if not review["baseline_id"]:
             if (
                 review.baseline
@@ -1647,7 +1670,7 @@ class RequestStore:
 
     @staticmethod
     def ready_for_turn(row: MoveRequest, now: datetime) -> bool:
-        if row.needs_operator and row.error == PREVIOUS_RESTART_EXHAUSTED:
+        if row.needs_operator and (row.error == PREVIOUS_RESTART_EXHAUSTED or adoption_can_retry(row)):
             return False
         if row.needs_operator and failed_to_reopen(row):
             return bool(row.cancel_asked_at and not row.retry_at and row.waiting_for != "Director")
@@ -1821,7 +1844,9 @@ class RequestStore:
                 raise Interrupted(f"Attempt {attempt} has ended. Its worker must stop.")
             yield row
 
-    def leave_open(self, attempt: int, why: str, *, needs_operator: bool = False, waiting_for: str | None = None) -> None:
+    def leave_open(
+        self, attempt: int, why: str, *, needs_operator: bool = False, waiting_for: str | None = None, park_committed: bool = False
+    ) -> None:
         with self.open_attempt(attempt) as row:
             row.write({"ended": "unfinished", "ended_at": datetime.now(UTC).replace(tzinfo=None)})
             request = row["request_id"]
@@ -1831,7 +1856,9 @@ class RequestStore:
             if waiting_for and request.work == Work.REFRESH:
                 self.wait_for_refresh(request, now)
             retry: datetime | Literal[False] = now + timedelta(seconds=SECONDS_BEFORE_TAKING_UP_AGAIN)
-            if needs_operator and error == PREVIOUS_RESTART_EXHAUSTED:
+            if park_committed:
+                request.release_verdict = Verdict.COMMITTED
+            if park_committed or (needs_operator and error == PREVIOUS_RESTART_EXHAUSTED):
                 retry, waiting_for = False, "Director"
             elif needs_operator and isinstance(error, str) and failed_to_reopen(request, reason=error):
                 after_start = isinstance(request.cancel_asked_at, datetime) and request.cancel_asked_at > row["create_date"]

@@ -535,7 +535,40 @@ def restore_preview(source: Path, folder: Path, owner: str, receipt: str) -> Non
     run("cp", "-a", "--reflink=auto", "--", str(saved / "plain"), str(folder / "incoming" / "plain"))
 
 
+def start_adoption(folder: Path, owner: str, generation: str, receipt: str) -> str:
+    overlay_path(folder)
+    if (folder / "plain").exists():
+        require_owner(folder, owner)
+        if restore_marker(folder / "adoption-origin") != receipt:
+            raise CopyError("The loaded pair belongs to another adoption.")
+        return "ready"
+    if folder.exists():
+        require_owner(folder, owner)
+        if restore_marker(folder / "restore-generation") != generation:
+            raise CopyError("The load folder belongs to another adoption.")
+    return "pending"
+
+
+def finish_adoption(folder: Path, owner: str, receipt: str) -> None:
+    require_owner(folder, owner)
+    plain = folder / "incoming" / "plain"
+    if (
+        (folder / "plain").exists()
+        or plain.is_symlink()
+        or {entry.name for entry in plain.iterdir()} != {"database", "files"}
+        or any(part.is_symlink() or not part.is_dir() for part in plain.iterdir())
+    ):
+        raise CopyError("The isolated loader did not leave one database and filestore pair.")
+    (folder / "adoption-origin").write_text(receipt)
+    run("sync", "-f", str(folder))
+    plain.rename(folder / "plain")
+    run("sync", "-f", str(folder))
+
+
 FOLDER_COMMANDS: Final = frozenset({"prepare", "owner", "remove", "keep", "kept"})
+ADOPTION_COMMANDS: Final = frozenset(
+    {"adoption-profile", "adoption-receipt", "adoption-begin", "adoption-reset", "adoption-finish", "adoption-stage"}
+)
 RESTORE_COMMANDS: Final = frozenset(
     {
         "restored",
@@ -589,6 +622,30 @@ def read_inventory_folder(directory: Path, source: str, destination: str | None)
         return FolderRead("", None, "", str(error))
 
 
+def operate_adoption(command: str, folder: Path, details: list[str]) -> None:
+    match command, details:
+        case "adoption-profile" | "adoption-receipt", []:
+            overlay_path(folder)
+            name = "source.json" if command == "adoption-profile" else "checked.json"
+            print(restore_marker(folder / name))  # noqa: T201
+        case "adoption-begin", [owner, generation, receipt]:
+            print(start_adoption(folder, owner, generation, receipt))  # noqa: T201
+        case "adoption-reset", [owner, generation]:
+            prepare_restore(folder, owner, generation)
+            (folder / "incoming" / "plain" / "database").mkdir(parents=True)
+        case "adoption-finish", [owner, receipt]:
+            finish_adoption(folder, owner, receipt)
+        case "adoption-stage", [receipt]:
+            overlay_path(folder)
+            marker = folder / "checked.tmp"
+            marker.write_text(receipt)
+            run("sync", "-f", str(marker))
+            marker.rename(folder / "checked.json")
+            run("sync", "-f", str(folder))
+        case _:
+            raise CopyError("The adoption storage command or its arguments are invalid.")
+
+
 def operate_folder(command: str, directory: Path, source: str, destination: str, details: list[str]) -> None:
     folder = directory / source
     match command, details:
@@ -636,6 +693,9 @@ def main(arguments: list[str]) -> None:
     if command == "inventory" and len(details) == 1:
         locations: list[tuple[str, str | None]] = json.loads(details[0])
         print(json.dumps([asdict(read_inventory_folder(directory, base, copy)) for base, copy in locations]))  # noqa: T201
+        return
+    if command in ADOPTION_COMMANDS:
+        operate_adoption(command, directory / source, details)
         return
     if command in FOLDER_COMMANDS:
         operate_folder(command, directory, source, destination, details)

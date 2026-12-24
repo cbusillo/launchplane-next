@@ -27,6 +27,7 @@ EDITS = DONE, ALREADY, LOST = "done", "already", "lost"
 UNREADABLE: Final = 9
 NOT_A_FILE: Final = 8
 ADDRESS_TAKEN: Final = 7
+ROUTE_CHANGED: Final = 6
 SCRIPT: Final = f"""
 set -eu
 folder=$1 base=$1/$2.$3 operation=$4 route=${{8-}}
@@ -103,6 +104,11 @@ switch)
     attempt=$5 candidate=$6 text=$7
     armed
     if [ "$now" = none ] && may_arm && ! has "$base.$candidate.revoked" && ! fenced "$attempt"; then
+        if [ -n "${{10-}}" ]; then
+            has "$route" || exit {ROUTE_CHANGED}
+            current=$(cat "$route") || exit {UNREADABLE}
+            [ "$current" = "${{10}}" ] || exit {ROUTE_CHANGED}
+        fi
         check_public_host "${{9-}}"
         [ -z "$armed_candidate" ] || [ "$armed_candidate" = "$candidate" ] || revoke "$armed_candidate"
         keep "$base.$candidate.next" "$text"
@@ -150,6 +156,10 @@ class GateError(ContainerHostError):
     pass
 
 
+class GateRouteChanged(GateError):
+    pass
+
+
 class GateAddressTaken(GateError):
     pass
 
@@ -185,12 +195,21 @@ class Gate:
         return self.root / GATE_FOLDER_NAME
 
     # A command that does not come back with an answer has given none: it is never taken as none.
-    def ask[T](self, told: Callable[[str], T | None], web_address: str, generation: str, *asked: str | int | PurePosixPath) -> T:
+    def ask[T](
+        self,
+        told: Callable[[str], T | None],
+        web_address: str,
+        generation: str,
+        *asked: str | int | PurePosixPath,
+        public_host: str | None = None,
+    ) -> T:
         passed = [str(self.folder), web_address, generation, *map(str, asked)]
         with self.reading:
             result = self.host.run_in(self.container, ["flock", str(self.root), "sh", "-c", SCRIPT, "sh", *passed])
+        if result.exit_code == ROUTE_CHANGED:
+            raise GateRouteChanged("The staged maintenance route changed before the switch.")
         if result.exit_code == ADDRESS_TAKEN:
-            raise GateAddressTaken(f"Another route on this host still serves {asked[-1]}. Move or retire that lane first.")
+            raise GateAddressTaken(f"Another route on this host still serves {public_host}. Move or retire that lane first.")
         answer = told(result.output) if result.succeeded else None
         if answer is None:
             raise GateError(
@@ -215,8 +234,22 @@ class Gate:
         text: str,
         route: PurePosixPath,
         public_host: str | None = None,
+        *,
+        expected_route: str = "",
     ) -> Answer:
-        return self.ask(answer_from, web_address, generation, "switch", attempt, candidate, text, route, public_host or "")
+        return self.ask(
+            answer_from,
+            web_address,
+            generation,
+            "switch",
+            attempt,
+            candidate,
+            text,
+            route,
+            public_host or "",
+            expected_route,
+            public_host=public_host,
+        )
 
     def abandon(self, web_address: str, generation: str) -> Answer:
         return self.ask(answer_from, web_address, generation, "abandon")
@@ -252,4 +285,5 @@ class Gate:
             text,
             route,
             public_host or "",
+            public_host=public_host,
         )

@@ -127,7 +127,46 @@ uncertain result or any new write keeps the old writer fenced. Preserve the
 current pair. Restore a whole guest stopped and isolated, with Docker, other
 legacy launch paths and network access fenced before its first boot.
 
-A later release-review step must bind the accepted build and settings to the
-observed source, the verified final pair, the backed-up destination mount, the
-writer fence and the route inverse. It must re-read those facts before opening
-the route and record when and how a return is still safe.
+### Rehearse and request adoption
+
+On an attached throwaway guest, register the canonical address and the exact
+image that the legacy site is serving. Keep the legacy deploy paths held while
+its application continues to serve. Put the adoption profile in the worker's
+private delegated data directory as `adopt-PRODUCT/source.json`. It names two
+independent Compose groups under `serving` and `rehearsal`. Each group names
+its `project`, the Docker IDs of its `database` and `web`, and the IDs of any
+containers in `jobs`. Give the rehearsal group a consistent, stopped copy of
+the same kind of database and filestore on that guest. Use invented data for
+the throwaway proof. The profile holds no credential values.
+
+Deploy the exact verified build in Testing and request its ordinary release
+review. The worker loads the rehearsal copy in isolation, checks its paired
+data, and measures the load while the original site keeps serving. The review
+shows the measured time and explains why the actual pause includes more work. It binds
+the exact image, settings, visitor route, destination and rehearsal. New leads
+can arrive on the old site after acceptance.
+
+At the accepted release time, Launchplane checks the guest backup, verifies
+the bound facts, installs the back-soon page, and stops the old writers. It
+disables their restart policies, reads back the fence and checks the guest
+snapshot of the stopped source.
+The worker copies the final stopped PostgreSQL cluster locally and runs only
+that copy in isolation for the dump. It restores into the managed PostgreSQL
+cluster and copies the matching filestore locally. It checks the database
+settings, sequence values, ownership and attachment bytes before opening the
+lane. The checked backup and snapshot remain available for recovery.
+
+If the public check fails after the switch, the worker puts up Back soon and
+keeps the new data. Once the public address works again, the Director opens
+production recovery and chooses **Try this release again**. The worker checks
+the original writer fence, starts and checks the same new site on its own
+data, and verifies the public address before and after reopening it. If a
+check still fails, Back soon stays in place and the action becomes available
+again.
+
+If the release fails before the switch, Launchplane can reopen the unchanged
+legacy site after the gate fences the candidate and its writers stop. Once
+the gate commits a switch, Launchplane preserves the new data if the public
+check fails. The old writer stays fenced. A successful public check establishes
+the first managed release. After the next accepted and verified release,
+ordinary rollback runs the adopted build on current data.

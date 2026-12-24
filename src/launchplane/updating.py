@@ -385,6 +385,18 @@ def finish_step(move: Move, cancel: steps.Cancel | None) -> Decided:
             return steps.AwaitRoute(move.lane.web_address, None)
     if protected and route.installed_by.partition(" ")[0] == move.generation and route.written != move.gate.candidate:
         return finish_release_rollback(move)
+    if (
+        move.adoption_data
+        and route.installed_by.partition(" ")[0] == move.generation
+        and route.written == move.gate.candidate
+        and (failure := move.lane.web_address_failure)
+    ):
+        rereads = sum(isinstance(event, steps.ReadPageAgain) for event in move.done)
+        if rereads < (4 if failure.unconfirmed else 1):
+            return steps.ReadPageAgain(failure.why, once=True)
+        return steps.EditRoute(
+            move.lane.web_address, BACK_SOON, route.installed, was=move.gate.candidate, public_host=move.public_host
+        )
     step = plan.decide_move(move, cancel)
     if isinstance(step, Done) and isinstance(step.answer, MoveResult) and step.answer.outcome is Outcome.PUBLIC_CHECK_FAILED:
         serving = move.instance(move.gate.candidate)
@@ -430,6 +442,13 @@ def finish_release_rollback(move: Move) -> Decided:
                 error=f"The public check failed.{preserved_data} The original instance is back in service.",
             )
         )
+    if move.adoption_data:
+        refused = any(
+            isinstance(event, steps.CheckRefused | steps.StartRefused)
+            or (isinstance(event, steps.EditRoute) and event.to == BACK_SOON)
+            for event in move.done
+        )
+        return hold_adoption(move) if refused else reopen_adoption(move)
     if move.first_production:
         return undo_first_release(move)
     if not move.product.guest_backup_only and not move.rollback_verified:
@@ -482,6 +501,60 @@ def reopen_original(move: Move) -> Decided:
     return bring_back_for_release(
         frozen, require_director_after_failure=move.replacing_unhealthy or move.target.product == CONTROL_PRODUCT
     )
+
+
+def reopen_adoption(move: Move) -> Decided:
+    lane = move.lane
+    candidate = move.instance(move.gate.candidate)
+    data = lane.data_set(move.adoption_data)
+    if (
+        candidate is None
+        or (candidate.generation, candidate.build, candidate.data_set, candidate.settings_revision)
+        != (move.generation, move.target.build, move.adoption_data, move.target.settings_revision)
+        or candidate.other_image
+        or data is None
+        or len(data.databases) != 1
+        or len(lane.instances) != 1
+        or len(lane.data_sets) != 1
+        or lane.route.public_host != move.public_host
+    ):
+        return steps.OperatorWait("The new site and its data could not be verified. The route stays closed.")
+    use = plan.prepared(move.judged, data.data_set, None, move.product, move.done)
+    if not isinstance(use, DataSetUse):
+        return use or steps.OperatorWait("The new site's database could not be prepared. The route stays closed.")
+    start = steps.StartStopped(candidate.container)
+    if candidate.state == InstanceState.STOPPED and start not in move.done:
+        return start
+    check = plan.move_check(move, candidate)
+    if not plan.is_checked(candidate, check, move.done):
+        return check
+    if problems := plan.problems_switching_to(move.judged, candidate):
+        return steps.OperatorWait(f"The new site could not reopen. {', '.join(problems)}.")
+    return steps.EditRoute(
+        lane.web_address,
+        candidate.container,
+        lane.route.installed,
+        was=BACK_SOON,
+        port=move.product.port,
+        events=candidate.events,
+        public_host=move.public_host,
+    )
+
+
+def hold_adoption(move: Move) -> Decided:
+    lane = move.lane
+    own = [part for part in (*lane.background_services, *lane.instances) if part.generation == move.generation]
+    if running := next((part for part in own if part.state is not InstanceState.STOPPED), None):
+        return steps.StopPart(running.container)
+    data = lane.data_set(move.adoption_data)
+    if data and (database := next((part for part in data.databases if part.state is not InstanceState.STOPPED), None)):
+        return steps.StopDatabase(database.container)
+    for event in reversed(move.done):
+        if isinstance(event, steps.CheckRefused | steps.StartRefused):
+            return steps.OperatorWait(event.report)
+        if isinstance(event, steps.ReadPageAgain):
+            return steps.OperatorWait(event.reason)
+    return steps.OperatorWait("The new site did not pass its public check.")
 
 
 def undo_first_release(move: Move) -> Decided:
