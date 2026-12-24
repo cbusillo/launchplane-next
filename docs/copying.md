@@ -109,7 +109,9 @@ filesystem files their managed owners.
 Use the stage command above with `--production-pair`, the recorded
 `--writers-stopped-at` time with a UTC offset, and a separate, private staging
 directory on the throwaway guest. The loader checks every file-backed
-attachment against the database. The result is a detached `live-…` directory
+attachment against the database. It copies the committed filestore buckets
+and leaves Odoo's temporary uploads and garbage-collection checklist behind.
+The result is a detached `live-…` directory
 holding `database` and `files`. It has no testing receipt and testing cannot
 open it. Retry an interrupted load from the same stopped capture after checking
 for a completed pair from that attempt and clearing any partial `.legacy-…`

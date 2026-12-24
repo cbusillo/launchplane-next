@@ -102,6 +102,9 @@ def test_production_pair_stays_private_until_the_attachment_matches(tmp_path: Pa
     attachment = filestore / stored
     attachment.parent.mkdir(parents=True)
     attachment.write_bytes(b"Another capture")
+    upload = filestore / "upload"
+    upload.mkdir()
+    (upload / "unfinished").write_bytes(b"An invented upload that never committed")
     destination = tmp_path / "staging"
     destination.mkdir(mode=0o700)
     catalog = tmp_path / "catalog.json"
@@ -140,6 +143,7 @@ def test_production_pair_stays_private_until_the_attachment_matches(tmp_path: Pa
     pair = destination / name
     assert (pair / "database/marker").read_text() == "Latest committed lead"
     assert (pair / "files/filestore/app" / stored).read_bytes() == data
+    assert not (pair / "files/filestore/app/upload").exists()
     assert {path.name for path in pair.iterdir()} == {"database", "files"}
     with pytest.raises(LegacyImportError):
         legacy_snapshot(destination, name, "example", 42, "request")

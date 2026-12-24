@@ -113,7 +113,7 @@ def copy_filestore(source: Path, destination: Path) -> None:
     for folder in (destination, destination.parent, destination.parent.parent):
         os.chown(folder, 1000, 1000)
     for path in source.iterdir():
-        if path.name == "checklist":
+        if path.name in {"checklist", "upload"} and path.is_dir() and not path.is_symlink():
             continue
         if not re.fullmatch(r"[0-9a-f]{2}", path.name) or path.is_symlink() or not path.is_dir():
             raise LegacyImportError("The captured filestore contains an unexpected path.")
