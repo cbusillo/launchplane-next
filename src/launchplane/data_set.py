@@ -39,16 +39,21 @@ def as_read(rule: AccessRule) -> RuleRead:
 RULES_AS_READ: Final = [as_read(rule) for rule in ACCESS_RULES]
 RULES_FILE: Final = "\n".join(" ".join(part for part in rule if part is not None) for rule in ACCESS_RULES)
 
-SET_UP_SCRIPT: Final = f"""\
+
+def set_up_app(create_database: str) -> str:
+    return f"""\
 {PSQL} --dbname=postgres <<'SQL'
 CREATE ROLE app NOLOGIN;
-CREATE DATABASE app OWNER app;
+{create_database}
 ALTER ROLE postgres PASSWORD NULL;
 SQL
 cat > "$PGDATA/pg_hba.conf" <<'RULES'
 {RULES_FILE}
 RULES
 """
+
+
+SET_UP_SCRIPT: Final = set_up_app("CREATE DATABASE app OWNER app;")
 SET_UP_COMPLETE: Final = ".launchplane-set-up"
 FIRST_SET_UP_SCRIPT: Final = f'{SET_UP_SCRIPT}touch "$PGDATA/{SET_UP_COMPLETE}"\nsync -f "$PGDATA"\n'
 
