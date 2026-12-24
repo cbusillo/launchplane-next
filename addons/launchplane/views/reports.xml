@@ -98,6 +98,9 @@
                     <div t-if="state['missing']" class="alert alert-warning" role="status">
                         Required secrets are missing from the live configuration.
                     </div>
+                    <p t-if="not state['applicable']" class="text-body-secondary">
+                        You can replace secrets here after the first production release.
+                    </p>
                     <t t-set="changes" t-value="{row['name']: row for row in state['changes']}"/>
                     <form id="lp-secret-save" t-att-action="path" method="post">
                         <t t-call="launchplane.secret_request_fields"/>
@@ -116,7 +119,7 @@
                                             <t t-if="row['actor']"> by <t t-out="row['actor']"/></t>
                                         </t>
                                     </span>
-                                    <details t-if="not state['busy'] and not state['stale']" class="lp-secret-replace">
+                                    <details t-if="state['applicable'] and not state['busy'] and not state['stale']" class="lp-secret-replace">
                                         <summary class="btn btn-outline-secondary btn-sm"
                                                  t-att-aria-label="'Replace ' + name">Replace</summary>
                                         <div class="mt-2">
@@ -134,7 +137,7 @@
                                 </li>
                             </ul>
                         </div>
-                        <button t-if="not state['busy'] and not state['stale']" type="submit" name="action" value="save"
+                        <button t-if="state['applicable'] and not state['busy'] and not state['stale']" type="submit" name="action" value="save"
                                 class="btn btn-primary mt-3">Save replacements</button>
                     </form>
                     <div t-if="state['waiting'] and not state['busy']" class="lp-secret-actions mt-3">

@@ -170,20 +170,29 @@ def set_waiting(root: Path, waiting: Waiting | None) -> None:
 
 def release_rows(product: Product) -> list[tuple[MoveRequest, str | None]]:
     rows = records(product.env, MoveRequest).search(
-        [("product_id", "=", product.id), ("lane", "=", "production"), ("release_verdict", "=", Verdict.COMMITTED)],
+        [
+            ("product_id", "=", product.id),
+            ("lane", "=", "production"),
+            ("release_verdict", "=", Verdict.COMMITTED),
+            ("stands", "=", Stands.DONE),
+        ],
         order="id desc",
     )
     return [(row, row["accepted_description"].get("odoo_bundle") if row["accepted_description"] else None) for row in rows]
 
 
-def jobs_baseline(product: Product, row: MoveRequest) -> Version:
-    description = product_description(row["accepted_description"]) if row and row["accepted_description"] else None
-    jobs = description.odoo.production_jobs if description and description.odoo else None
-    if not jobs:
-        return Version()
+def jobs_files(row: MoveRequest) -> frozenset[str]:
+    if not row or not row["accepted_description"]:
+        return frozenset()
+    description = product_description(row["accepted_description"])
+    jobs = description.odoo.production_jobs if description.odoo else None
+    return frozenset[str](jobs.settings.values()) if jobs else frozenset[str]()
+
+
+def jobs_baseline(product: Product, names: frozenset[str]) -> Version:
     folder = private_files("production") / str(product.name) / "production"
     files: dict[str, bytes] = {}
-    for name in jobs.settings.values():
+    for name in names:
         path = folder / name
         if path.parent != folder or path.resolve() != path:
             raise Refused("The worker could not confirm the existing production settings files.")
@@ -239,13 +248,17 @@ class Settings:
         if waiting and any(name == waiting.version for _, name in history):
             set_waiting(root, None)
             waiting = None
-        recent = model.search([("settings_source_id", "=", source.id)], order="id desc", limit=1)
+        recent = model.search(
+            [("product_id", "=", product.id), ("settings_source_id", "!=", False), ("stands", "in", IN_PROGRESS)],
+            order="id desc",
+            limit=1,
+        ) or model.search([("settings_source_id", "=", source.id)], order="id desc", limit=1)
         return cls(
             product,
             root,
             names,
             source,
-            read_version(root, live) if live else jobs_baseline(product, source),
+            read_version(root, live) if live else jobs_baseline(product, jobs_files(source)),
             waiting,
             recent,
             prior,
@@ -281,7 +294,9 @@ class Settings:
         }
 
     def failed_key(self) -> str | None:
-        if self.recent.stands != Stands.FAILED or not self.recent.release_rollback_verified:
+        if self.recent.stands != Stands.FAILED:
+            return None
+        if self.recent.release_switch_sent and not self.recent.release_rollback_verified:
             return None
         error = str(self.recent["saved_error"] or "")
         return next((name for name in self.names if private_check_failure(name) in error), None)
@@ -301,11 +316,20 @@ class Settings:
             raise Refused("The entered values already match the saved values.")
         now = Edit(saved=datetime.now(UTC), actor=actor)
         name = uuid4().hex[:30]
-        if self.source and self.live.values and not product_description(self.source["accepted_description"]).odoo_bundle:
+        historical = self.live.values
+        if self.source and not product_description(self.source["accepted_description"]).odoo_bundle:
+            names = frozenset(name for row, version in release_rows(self.product) if version is None for name in jobs_files(row))
+            historical = jobs_baseline(self.product, names).values | historical
             baseline = legacy_version(self.source)
-            if not version_folder(self.root, baseline).exists():
-                write_version(self.root, baseline, self.live)
-        replacement = Version(source.values | changed, source.edits | dict.fromkeys(changed, now))
+            if historical and not version_folder(self.root, baseline).exists():
+                write_version(self.root, baseline, Version(historical))
+        edits = source.edits | dict.fromkeys(changed, now)
+        for key, value in changed.items():
+            if value == self.live.values.get(key):
+                edits.pop(key)
+                if key in self.live.edits:
+                    edits[key] = self.live.edits[key]
+        replacement = Version(historical | source.values | changed, edits)
         if different(self.live, replacement, self.names):
             write_version(self.root, name, replacement)
             set_waiting(self.root, Waiting(baseline=self.source.ids[0] if self.source else 0, version=name))
@@ -318,6 +342,8 @@ class Settings:
         if entry.expected != (self.waiting.version if self.waiting else "") or entry.baseline != (self.source.id or 0):
             raise Refused("Production secrets changed while this page was open. Review the current values and try again.")
         if entry.action == "save":
+            if not self.source:
+                raise Refused("The first production release must finish before you can replace its secrets here.")
             self.save(entry, actor)
         elif entry.action == "discard":
             set_waiting(self.root, None)
@@ -336,7 +362,6 @@ class Settings:
         if host is None:
             raise Refused("Production has no attached host.")
         store = RequestStore(self.product.env.registry, Gate(process_secrets), host_id=host.id, default=host.is_default)
-        self.product.env.cr.rollback()
         store.admit_private_settings(
             name,
             self.source.ids[0],

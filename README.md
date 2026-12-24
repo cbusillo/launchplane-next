@@ -236,13 +236,18 @@ On an allocated throwaway bed, `setup-bed-tests` uses the scratch guest's data f
 
 ## Move production Odoo settings
 
-Declare the private file names under `odoo.production_secrets` in the product description. A signed-in Director can open **Production secrets** on the product and save a named bundle of single-line values. To replace some files, name the earlier bundle and leave the other fields blank. The worker carries those files forward for rollback and keeps the earlier bundle in its private Docker volume. An Odoo container receives only the files its build declares. The form confirms the save without displaying values.
+Declare the web part's private file names under `odoo.production_secrets` and the jobs part's under `odoo.production_jobs.settings`.
+On a serving product, the signed-in Director opens **Production secrets** to see which keys are present and when each replacement was saved.
+Open **Replace** for the keys to change, then save. The saved change waits in the worker. It also appears on the product page until applied or discarded.
 
-To apply a bundle, post the serving production request `number` and bundle name as `settings` to `/lanes/<product>/production/odoo-settings` from a signed-in Director session with a CSRF token and an `Idempotency-Key`. The move keeps the serving build, checks its PBS backup and guest snapshot, and gives the Odoo container read-only files at `/run/launchplane-secrets/<name>`. To put an earlier bundle back, post its name with the production request now serving. Cancel a pending change with a signed-in, CSRF-protected POST to `/requests/<number>/odoo-settings/cancel`.
+**Apply** keeps the serving build and takes the production backup before the site briefly goes to the Back soon page.
+Launchplane checks the candidate before switching. The web and jobs parts receive their declared files from the same saved version.
+**Use previous values** returns to the preceding complete set through the same backup and check. The confirmation names the affected keys.
+The form never displays a value. The worker keeps previous versions and supplies private read-only files at `/run/launchplane-secrets/<name>`.
 
 List destination fields under `odoo.production_destinations`. Each entry names the product's read-only `model` and `method`, with an `endpoint` if the check needs an outbound connection. The method uses the mounted files and returns `True` only when it has confirmed the intended destination. Launchplane runs it on the private candidate data before switching. A changed destination with a missing or failed check leaves the earlier release serving.
 
-When adding a field to a product that already uses a bundle, declare the field and save a new bundle containing both the existing files and the new one. Select that bundle on the serving build before releasing the new build. The serving build receives only the files declared by its own release. A serving Odoo build with no declared private files keeps the selection and receives no private mount. The new build receives the added file, and Launchplane verifies any newly used destination before opening it.
+When adding a key to a running product, declare it first. On **Production secrets**, replace the missing key, then save and apply the change before releasing the new build. Each build receives only the files it declares. Launchplane checks any newly used destination before opening the new build.
 
 ## Request a release
 

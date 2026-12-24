@@ -235,7 +235,7 @@ def connect_database(registry: Registry, call: Call) -> tuple[ExitStack, api.Env
         try:
             with ExitStack() as connection:
                 cursor = connection.enter_context(registry.cursor())
-                if call.operation == "placement":
+                if call.operation in ("placement", "store_odoo_secrets"):
                     cursor.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")  # pyright: ignore[reportUnknownMemberType]
                 env = api.Environment(cursor, call.user, call.context)
                 return connection.pop_all(), env

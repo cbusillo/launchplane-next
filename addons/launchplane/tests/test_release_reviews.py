@@ -112,6 +112,7 @@ from .. import (
     hotfix,
     moves,
     preview_idle,
+    production_secrets,
     recovery,
     release_reviews,
     requests,
@@ -2322,32 +2323,69 @@ class TestReleaseReviews(HttpCase):
             raise AssertionError("The fixture idempotency key is invalid.")
         with cast(TestCase, self).assertRaises(Refused):
             worker.admit_private_settings(str(self.product.name), serving.ids[0], "next", digest, director.ids[0], key="odoo_bundle")
-        self._sign_in(director)
         target = Host(production.ids[0], str(production["name"]), str(production["address"]), Path("fixture"))
+        description = ProductDescription.model_validate(serving["accepted_description"])
+        active = self.production_source.model_copy(
+            update={"generation": serving.generation, "build": serving.build, "settings_revision": description.settings_revision}
+        )
+        reading = rollback.ProductionReading(active, True, production.ids[0])
+        env = self.env(user=director.ids[0], su=False)
+        product = str(self.product.name)
         with (
+            TemporaryDirectory() as directory,
             patch.object(Host, "prepared", return_value=target) as prepared,
-            patch.object(moves, "read_admission_gate", return_value=self.store.gate),
+            patch.object(production_secrets, "odoo_bundle_root", return_value=Path(directory)),
+            patch.object(production_secrets, "read_production", return_value=reading),
         ):
-            admitted = self.url_open(  # pyright: ignore[reportUnknownMemberType]
-                f"/lanes/{self.product.name}/production/odoo-settings",
-                data={"number": str(serving.id), "settings": "next", "csrf_token": self.csrf_token()},
-                headers={"Idempotency-Key": key},
+            baseline = serving.ids[0]
+            saved = production_secrets.save_from_session(
+                env, {"product": product, "action": "save", "baseline": baseline, "values": {"account": "invented"}}
             )
-        prepared.assert_called_once_with(target.name, target.id)
-        self.assertEqual(admitted.status_code, 202, admitted.text)
-        request = records(self.env, MoveRequest).browse(admitted.json()["id"])
-        self.assertEqual(request["settings_source_id"], serving)
-        self.assertEqual(request["host_id"], coordinator)
-        self.assertEqual(request["lane_id"], lane)
-        self.assertEqual(request["lane_id"]["host_id"], production)
-        production_store = RequestStore(self.env.registry, self.store.gate, host_id=production.ids[0])
-        self.assertIn(request.id, {row.id for row in worker.unfinished()})
-        self.assertNotIn(request.id, {row.id for row in production_store.unfinished()})
-        accepted = worker.accepted_release(str(request.generation))
-        if accepted is None:
-            raise AssertionError("The queued settings request did not resolve as a production release.")
-        self.assertEqual(accepted.baseline_generation, serving.generation)
-        self.assertEqual(accepted.description.odoo_bundle, "next")
+            self.assertEqual(saved.status, 200, saved.body)
+            path = Path(directory) / product / production_secrets.WAITING
+            waiting = production_secrets.Waiting.model_validate_json(path.read_bytes())
+            admitted = production_secrets.save_from_session(
+                env, {"product": product, "action": "apply", "baseline": baseline, "expected": waiting.version}
+            )
+            self.assertEqual(admitted.status, 200, admitted.body)
+            prepared.assert_called_once_with(target.name, target.id)
+            request = records(self.env, MoveRequest).search([("settings_source_id", "=", serving.id)]).ensure_one()
+            self.assertEqual(request["settings_source_id"], serving)
+            self.assertEqual(request["host_id"], coordinator)
+            self.assertEqual(request["lane_id"], lane)
+            self.assertEqual(request["lane_id"]["host_id"], production)
+            production_store = RequestStore(self.env.registry, self.store.gate, host_id=production.ids[0])
+            self.assertIn(request.id, {row.id for row in worker.unfinished()})
+            self.assertNotIn(request.id, {row.id for row in production_store.unfinished()})
+            accepted = worker.accepted_release(str(request.generation))
+            if accepted is None:
+                raise AssertionError("The queued settings request did not resolve as a production release.")
+            self.assertEqual(accepted.baseline_generation, serving.generation)
+            self.assertEqual(accepted.description.odoo_bundle, waiting.version)
+
+            request.write(
+                {
+                    "stands": Stands.FAILED,
+                    "error": "The private check for account did not confirm the production destination.",
+                }
+            )
+            view = production_secrets.save_from_session(env, {"product": product, "action": "view"})
+            self.assertEqual(view.status, 200, view.body)
+            if not isinstance(view.body, dict):
+                raise AssertionError("The settings view did not return a record.")
+            self.assertEqual(view.body["failed_key"], "account")
+            self.assertTrue(view.body["waiting"])
+            self.assertNotIn("invented", str(view.body))
+
+            request.write(
+                {
+                    "release_verdict": Verdict.COMMITTED,
+                    "release_switch_sent": True,
+                    "release_rollback_verified": True,
+                }
+            )
+            pending = production_secrets.save_from_session(env, {"product": product, "action": "pending"})
+            self.assertEqual(pending.body, {"pending": True})
 
     def test_production_settings_request_keeps_the_serving_build_and_requires_the_director(self) -> None:
         description = ProductDescription(single_instance=True, health_path="/health")

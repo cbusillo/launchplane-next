@@ -31,6 +31,17 @@ body:has(.lp_preview_entry, .lp_production_secrets) {
 
         &:focus { border-color: var(--lp-link); }
     }
+    .btn.btn-primary {
+        --bs-btn-color: var(--lp-link);
+        --bs-btn-bg: transparent;
+        --bs-btn-border-color: var(--lp-link);
+        --bs-btn-hover-color: var(--lp-link);
+        --bs-btn-hover-bg: var(--lp-nav-on);
+        --bs-btn-hover-border-color: var(--lp-link);
+        color: var(--lp-link);
+        border-color: var(--lp-link);
+    }
+
     .btn-outline-secondary { @include lp-action; }
 
     .lp-secret-heading { font-weight: 600; }
