@@ -22,17 +22,18 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import ContainerHostError
 from launchplane.gate import LOST
-from launchplane.instance import RouteStatus, WrittenRoute, events_port_for, new_generation, web_address_of
+from launchplane.instance import LaneRoute, RouteStatus, WrittenRoute, events_port_for, new_generation, web_address_of
 from launchplane.judge import is_loaded_as_written
 from launchplane.proxy import (
     INSTANCE_HEADER,
     LOADED_ROUTES_URL,
     PROXY_NAME,
     PROXY_UPLINK,
+    CheckFailed,
+    LoadedBalancer,
     LoadedRouter,
     ProxyError,
     TraefikProxy,
-    TraefikService,
     health_status_ok,
     health_url,
 )
@@ -80,10 +81,22 @@ class Router(LoadedRouter):
     middlewares: list[str] = Field(default_factory=list)
     tls: dict[str, object] | None = None
 
+    @property
+    def precedence(self) -> int:
+        return self.priority or len(self.rule.encode())
+
+
+class LegacyBalancer(LoadedBalancer):
+    model_config = ConfigDict(extra="allow", frozen=True)
+
+
+class LegacyService(BaseModel):
+    load_balancer: LegacyBalancer = Field(alias="loadBalancer")
+
 
 class Ingress(BaseModel):
     routers: dict[str, Router]
-    services: dict[str, TraefikService | dict[str, object]]
+    services: dict[str, LegacyService | dict[str, object]]
 
 
 def qualify(value: str, name: str) -> str:
@@ -134,6 +147,8 @@ def ingress_rule(host: ContainerHost, site: Site, web_ip: IPv4Address, *, cut: b
     web_router = next((row for row in selected.values() if row.rule in (match, f"{match} && PathPrefix(`/`)")), None)
     if web_router is None or len(selected) != len(site.routers):
         refuse("Select the existing full-host ingress router and its events router if present.")
+    if len(selected) != 1 + site.events:
+        refuse("Select one dedicated legacy events router when events are enabled, or disable the separate events listener.")
     installed = ingress.routers.get(f"{site.rule_name}@file")
     if cut != (installed is not None) or (installed and (installed.rule != match or installed.status != RouteStatus.ENABLED)):
         refuse("The ingress override is missing, inactive, or already installed. Use stage before and check after the cut.")
@@ -144,22 +159,18 @@ def ingress_rule(host: ContainerHost, site: Site, web_ip: IPv4Address, *, cut: b
     }
     if expected != selected.keys():
         refuse("Select all legacy routers for this hostname on its HTTPS entry point.")
-    middleware = router_policy(site, ingress, selected, web_router, web_ip)
-    priorities = [
-        row.priority or len(row.rule.encode())
-        for name, row in ingress.routers.items()
-        if not name.endswith("@internal") and set(row.listeners).intersection(web_router.listeners)
-    ]
+    check_competing(site, ingress, selected, web_router)
+    middleware, tls = router_policy(site, ingress, selected, web_router, web_ip)
     router: dict[str, object] = {
         "rule": match,
         "entryPoints": web_router.listeners,
         "service": site.rule_name,
-        "priority": max(priorities) + 1,
+        "priority": max(row.precedence for row in selected.values()) + 1,
     }
     if middleware:
         router["middlewares"] = middleware
-    if web_router.tls is not None:
-        router["tls"] = web_router.tls
+    if tls is not None:
+        router["tls"] = tls
     return {
         "http": {
             "routers": {site.rule_name: router},
@@ -176,19 +187,43 @@ def ingress_rule(host: ContainerHost, site: Site, web_ip: IPv4Address, *, cut: b
     }
 
 
+def check_competing(site: Site, ingress: Ingress, selected: dict[str, Router], web_router: Router) -> None:
+    for name, other in ingress.routers.items():
+        if (
+            name not in selected
+            and name != f"{site.rule_name}@file"
+            and other.precedence >= web_router.precedence
+            and set(other.listeners).intersection(web_router.listeners)
+        ):
+            literal = re.match(r"^Host\(`([a-zA-Z0-9.-]+)`\)(?:$| && )", other.rule)
+            if literal is None or literal[1].lower() == site.hostname or "||" in other.rule:
+                refuse(f"The ingress operator must account for overlapping router {name}.")
+
+
 def router_policy(
     site: Site,
     ingress: Ingress,
     selected: dict[str, Router],
     web_router: Router,
     web_ip: IPv4Address,
-) -> list[str]:
+) -> tuple[list[str], dict[str, object] | None]:
     primary = next(name for name, row in selected.items() if row is web_router)
     middleware = [qualify(each, primary) for each in web_router.middlewares]
+    defaults: dict[str, object] = {
+        "passHostHeader": True,
+        "serversTransport": "",
+        "strategy": "wrr",
+        "responseForwarding": {"flushInterval": "100ms"},
+    }
     for name, router in selected.items():
         service = ingress.services.get(qualify(router.service, name))
-        if not isinstance(service, TraefikService):
+        if not isinstance(service, LegacyService):
             refuse(f"{name} needs one direct legacy service.")
+        if any(
+            value is not None and value != defaults.get(key) and (key, value) != ("serversTransport", "default@internal")
+            for key, value in (service.load_balancer.model_extra or {}).items()
+        ):
+            refuse(f"The ingress operator must preserve the custom load balancer options for {name}.")
         target = urlsplit(service.load_balancer.servers[0].url)
         port = site.web_port if router is web_router else events_port_for(site.web_port)
         if (
@@ -196,6 +231,10 @@ def router_policy(
             or target.scheme != "http"
             or target.hostname not in (site.web, str(web_ip))
             or (target.port or 80) != port
+            or target.path not in ("", "/")
+            or target.query
+            or target.fragment
+            or target.username is not None
         ):
             refuse(f"{name} does not serve the intended Compose listener.")
         if (
@@ -209,7 +248,10 @@ def router_policy(
             )
         ):
             refuse("The ingress operator must preserve this site's differing path, TLS or middleware policy.")
-    return middleware
+    tls = web_router.tls
+    if tls and isinstance(options := tls.get("options"), str) and options not in ("", "default"):
+        tls = tls | {"options": qualify(options, primary)}
+    return middleware, tls
 
 
 def open_proxy(
@@ -239,29 +281,39 @@ def open_proxy(
     bindings = existing.attrs["HostConfig"]["PortBindings"]
     mounts = {mount["Name"]: mount["Destination"] for mount in existing.attrs["Mounts"] if mount["Type"] == "volume"}
     if (
-        existing.status != "running"
-        or config.get("Image") != helper.image
+        config.get("Image") != helper.image
         or config.get("Cmd") != helper.command
         or bindings != {"443/tcp": [{"HostIp": "127.0.0.1", "HostPort": str(site.origin_port)}]}
         or not set(helper.networks) <= members.keys() <= {*helper.networks, overlay.name}
         or mounts != helper.volumes
     ):
-        refuse("The Launchplane proxy has different settings or is stopped. It was left in place.")
+        refuse("The Launchplane proxy has different settings. It was left in place.")
+    if existing.status != "running":
+        if cut:
+            refuse("The prepared Launchplane proxy is stopped.")
+        host.ensure_helper(helper)
+        proxy.start()
+        existing.reload()
     if overlay.name not in members:
         if cut:
             refuse("The prepared proxy has lost its overlay attachment.")
+        read_route(proxy, web_address_of(site.product, "production"))
         invoke(["docker", "--host", f"unix://{host.address}", "network", "connect", "--gw-priority=-1", site.overlay, PROXY_NAME])
         existing.reload()
     overlay_ip(existing, overlay)
     return proxy
 
 
-def stage_route(proxy: TraefikProxy, site: Site, started: datetime, *, cut: bool) -> None:
-    lane = web_address_of(site.product, "production")
+def read_route(proxy: TraefikProxy, lane: str) -> LaneRoute:
     seen = proxy.read()
     if (seen.written.keys() | seen.loaded.keys()) - {lane}:
         refuse("Launchplane already has another route on this host.")
-    route = seen.route_of(lane)
+    return seen.route_of(lane)
+
+
+def stage_route(proxy: TraefikProxy, site: Site, started: datetime, *, cut: bool) -> None:
+    lane = web_address_of(site.product, "production")
+    route = read_route(proxy, lane)
     file = route.file
     missing = file is None and route.loaded is None
     if not (missing and not cut) and (
@@ -354,6 +406,8 @@ def prepare(host: ContainerHost, site: Site, worker: str | None) -> None:
     proxy = open_proxy(host, site, overlay, ingress_at, cut=cut)
     stage_route(proxy, site, datetime.fromisoformat(web_at), cut=cut)
     check_page(proxy, site, "Private origin")
+    if site.events:
+        proxy.check_websocket(site.web, site.web_port)
     check_overlay(host, site)
     if worker is not None:
         check_page(TraefikProxy(host, direct_origin=worker), site, "Worker origin")
@@ -406,6 +460,7 @@ def main() -> None:
         DockerException,
         ContainerHostError,
         ProxyError,
+        CheckFailed,
         subprocess.TimeoutExpired,
         ValueError,
         OSError,
