@@ -106,7 +106,7 @@ def available_targets(live: MoveRequest, tested: HotfixTarget | None) -> tuple[M
         return rollback, None
     hotfix = None
     with suppress(Refused):
-        if not live["product_id"].releases_held and not RequestStore.settings_origin(live)["rollback_to_id"]:
+        if not live["product_id"].releases_held and not RequestStore.build_origin(live)["rollback_to_id"]:
             rollback = RequestStore.rollback_target(live)
     if tested and tested.build != live.build and live["product_id"].production_use == LIVE:
         with suppress(Refused):

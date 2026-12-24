@@ -1,3 +1,5 @@
+from typing import Literal
+
 from launchplane import steps
 from launchplane.instance import BACK_SOON
 from launchplane.steps import MaintenanceOutcome
@@ -25,6 +27,7 @@ def test_a_change_the_gate_did_not_make_is_told_as_refused_and_the_lane_is_read_
         events: bool = False,
         private: bool = False,
         bridge: tuple[str, ...] = (),
+        public_host: str | Literal[False] | None = False,
     ) -> str:
         proxy.edit = edit
         return edit(
@@ -37,6 +40,7 @@ def test_a_change_the_gate_did_not_make_is_told_as_refused_and_the_lane_is_read_
             events=events,
             private=private,
             bridge=bridge,
+            public_host=public_host,
         )
 
     proxy.edit = not_the_route_read_once

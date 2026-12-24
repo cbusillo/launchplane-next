@@ -95,9 +95,11 @@ class Product(models.Model):
 
     def _reserve_lane_hosts(self) -> None:
         try:
-            hosts = self._lane_hosts()
-            if len(hosts) != sum(bool(self[field]) for field in ("public_address", "testing_address")):
+            production = lane_public_host(self.public_address or None)
+            testing = lane_public_host(self.testing_address or None)
+            if self.testing_address and (not testing or testing == production):
                 raise ValueError
+            hosts = {host for host in (production, testing) if host is not None}
         except ValueError:
             # noinspection PyProtectedMember
             raise ValidationError(

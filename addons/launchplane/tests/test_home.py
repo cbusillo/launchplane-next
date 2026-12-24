@@ -650,9 +650,9 @@ class TestHome(TransactionCase):
             "Failed reference fixture": "Internet check unavailable",
         }
         products: list[Product] = []
-        for name in failures:
+        for number, name in enumerate(failures):
             product = self._product(name)
-            product.public_address = "https://example.com"
+            product.public_address = f"https://fixture-{number}.example.com"
             products.append(product)
         releasing = self._product("Releasing fixture")
         records(self.env, LaneRegistration).create({"product_id": releasing.id, "name": "production"})

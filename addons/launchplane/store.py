@@ -734,7 +734,7 @@ class RequestStore:
         if (
             not previous
             or previous["product_id"] != row["product_id"]
-            or previous.build == row.build
+            or (previous.build == row.build and not RequestStore.address_only(review))
             or previous.build != review.baseline
             or previous.ids[0] >= row.ids[0]
         ):
@@ -744,9 +744,23 @@ class RequestStore:
     @classmethod
     def rollback_target(cls, original: MoveRequest) -> MoveRequest:
         cls.check_source(original)
-        original = cls.settings_origin(original)
+        original = cls.build_origin(original)
         review = cls.review_binding(original)
         return cls.checked_acceptance(cls.release_baseline(original, review))
+
+    @staticmethod
+    def address_only(review: ReleaseReview) -> bool:
+        return bool(review["addresses"] and ReleaseAddresses.model_validate(review["addresses"]).changed)
+
+    @classmethod
+    def build_origin(cls, row: MoveRequest) -> MoveRequest:
+        while True:
+            row = cls.settings_origin(row)
+            review: ReleaseReview = row["release_review_id"]
+            if not review or review.baseline != row.build or not cls.address_only(review):
+                return row
+            cls.check_source(row)
+            row = cls.release_baseline(row, review)
 
     @classmethod
     def settings_origin(cls, row: MoveRequest) -> MoveRequest:

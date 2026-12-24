@@ -745,6 +745,7 @@ class Lanes:
             product,
             witness,
             build=None if first_live_release else target.build,
+            public_host=target.public_host,
             protected=copy_required,
         )
         check_copy_room = (
@@ -1323,7 +1324,15 @@ class Lanes:
             raise HostBackupWaiting(deferred.refusal, recovered=True)
 
     def check_deployment_room(
-        self, product: str, lane: str, description: Product, by: Witness, *, build: str | None = None, protected: bool = False
+        self,
+        product: str,
+        lane: str,
+        description: Product,
+        by: Witness,
+        *,
+        build: str | None = None,
+        protected: bool = False,
+        public_host: str | None = None,
     ) -> None:
         size = description.sizing
         if size is None or by.cancel_asked():
@@ -1339,7 +1348,7 @@ class Lanes:
         active = found.active
         app, database = size.parts(database=description.database is not None)
         if active and build is not None:
-            same_build = active.build == build
+            same_build = active.build == build and found.route.public_host == public_host
             if same_build and active.settings_revision == description.settings_revision and active.size_mark == size.mark:
                 return
             if active.data_set and not protected:

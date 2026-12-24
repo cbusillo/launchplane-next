@@ -527,14 +527,13 @@ with closing(host.client):
     build = {build!r}
     if build is None:
         lanes.retire({site!r}, "production")
-        product.public_address = False
-        env.cr.commit()
     else:
         description = Product()
         original = lanes.read(Scope(lane=({site!r}, "production"), storage=False)).lane({site!r}, "production").active
-        product.public_address = "https://production." + {site!r} + ".example.com"
+        address = "https://production." + {site!r} + ".example.com"
         target = LaneBuild(
-            product={site!r}, lane="production", build=build, public_host=lane_public_host(product.public_address),
+            product={site!r}, lane="production", build=build, public_host=lane_public_host(address),
+            settings_revision=description.settings_revision,
         )
         answer = lanes.move_with_backup(
             target, new_generation(), 1, backup=(product.id, lambda _: None),
@@ -542,7 +541,6 @@ with closing(host.client):
             requested_rollback={rollback!r}, writes=ReleaseWriteCheck(lambda _: None, lambda _: None),
         )
         assert answer.outcome is Outcome.SWITCHED, answer
-        env.cr.commit()
 """)
 
 

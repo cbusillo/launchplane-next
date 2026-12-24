@@ -1413,7 +1413,11 @@ def release_note(row: ReleaseReview) -> ReleaseNote:
         if title == saved_title:
             summary = summary.partition("\n")[2].strip()
     if row["addresses"] and (addresses := ReleaseAddresses.model_validate(row["addresses"])).changed:
-        note = f"Production address: {addresses.url}" if addresses.host else "This release removes the public production address."
+        note = (
+            f"Production will answer at {addresses.url}."
+            if addresses.host
+            else "This release removes the public production address."
+        )
         summary = f"{summary}\n\n{note}".strip()
     return ReleaseNote(title, summary)
 
