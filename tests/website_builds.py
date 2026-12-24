@@ -1,4 +1,5 @@
 import shlex
+from subprocess import CalledProcessError
 
 from tests.bed import on_scratch
 
@@ -12,4 +13,9 @@ def prepare_websites() -> None:
         version = image.partition(":")[2]
         page = f"Launchplane website {image}"
         dockerfile = f"FROM nginx:{version}-alpine\nRUN echo {shlex.quote(page)} > /usr/share/nginx/html/index.html\n"
-        on_scratch(f"docker image inspect {image} >/dev/null 2>&1 || docker build -q -t {image} -", given=dockerfile)
+        try:
+            on_scratch(f"docker image inspect {image} >/dev/null 2>&1 || docker build -q -t {image} -", given=dockerfile)
+        except CalledProcessError as error:
+            if error.stderr:
+                error.add_note(error.stderr)
+            raise
