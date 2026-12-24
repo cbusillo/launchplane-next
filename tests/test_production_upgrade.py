@@ -7,7 +7,9 @@ from pathlib import Path
 import pytest
 
 from deploy.odoo.production.host_files import replace
+from tests import bed
 from tests.test_production_release_branch import commit, executable, git
+from tests.watch import control_data_command
 
 UPGRADE = Path(__file__).resolve().parents[1] / "deploy/odoo/upgrade-offline"
 
@@ -98,6 +100,17 @@ esac
 
 def upgrade(*args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run([UPGRADE, *args], capture_output=True, text=True, check=False)  # noqa: S603
+
+
+def test_guarded_test_read_waits_for_the_control_data_lock(installed_control: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    shutil.copy2(UPGRADE, installed_control / "upgrade-offline")
+    monkeypatch.setattr(bed, "CONTROL_SHELL", ["bash", "-c"])
+    monkeypatch.setenv("LAUNCHPLANE_UPGRADE_LOCK_WAIT", "0")
+    renewing = installed_control / "renewing"
+    renewing.touch()
+    command = control_data_command(str(installed_control), "cat")
+    assert bed.on_control(command, given="control read\n") == "control read\n"
+    assert not renewing.exists()
 
 
 @pytest.fixture

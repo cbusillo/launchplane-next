@@ -24,6 +24,7 @@ import pytest
 
 from launchplane.judge import Shown, Standing
 from launchplane.proxy import PRODUCT_HTTPS_PORT
+from launchplane.secret_boundary import cleaned
 from tests.backup_fixture import Bed
 from tests.watch import control_data_command
 
@@ -56,9 +57,16 @@ def on_scratch(command: str, given: str | None = None) -> str:
 
 
 def on_control(command: str, given: str | None = None, *, timeout: float | None = None) -> str:
-    return subprocess.run(  # noqa: S603
-        [*CONTROL_SHELL, command], input=given, capture_output=True, text=True, check=True, timeout=timeout
-    ).stdout
+    try:
+        return subprocess.run(  # noqa: S603
+            [*CONTROL_SHELL, command], input=given, capture_output=True, text=True, check=True, timeout=timeout
+        ).stdout
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+        if stderr := error.stderr:
+            diagnostic = stderr.decode(errors="replace") if isinstance(stderr, bytes) else stderr
+            secrets = (os.getenv("LAUNCHPLANE_TEST_BEARER", ""), os.getenv("LAUNCHPLANE_REGISTRY_PASSWORD", ""))
+            error.add_note(cleaned(diagnostic.rstrip(), secrets))
+        raise
 
 
 def on_scratch_with_bytes(command: str, given: bytes) -> str:

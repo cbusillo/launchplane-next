@@ -19,6 +19,28 @@ from tests import backup_fixture, bed, bed_setup, conftest
 from tests.backup_fixture import BED_ALLOCATION, BED_BEARER_FILE, MANAGED_BED
 
 
+@pytest.mark.parametrize(
+    "failure",
+    [
+        subprocess.CalledProcessError(1, "control read", stderr="guard is busy\n"),
+        subprocess.TimeoutExpired("control read", 1, stderr=b"guard is busy with disposable-test-bearer\n"),
+    ],
+)
+def test_control_failure_reports_stderr_without_the_test_bearer(
+    monkeypatch: pytest.MonkeyPatch, failure: subprocess.CalledProcessError | subprocess.TimeoutExpired
+) -> None:
+    monkeypatch.setenv("LAUNCHPLANE_TEST_BEARER", "disposable-test-bearer")
+    monkeypatch.setattr(subprocess, "run", Mock(side_effect=failure))
+
+    with pytest.raises(type(failure)) as failed:
+        bed.on_control("control read")
+
+    assert failed.value is failure
+    notes = "\n".join(failed.value.__notes__)
+    assert "guard is busy" in notes
+    assert "disposable-test-bearer" not in notes
+
+
 def test_bed_clients_keep_host_headers_when_name_lookups_fail(monkeypatch: pytest.MonkeyPatch) -> None:
     class EchoHost(BaseHTTPRequestHandler):
         # noinspection PyPep8Naming
