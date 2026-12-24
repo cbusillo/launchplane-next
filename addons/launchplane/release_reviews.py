@@ -1,7 +1,9 @@
 import logging
+from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from http import HTTPStatus
 from threading import Event
 
@@ -19,7 +21,7 @@ from launchplane.act import Lanes, RefreshWaiting, Scope, Stopped
 from launchplane.adoption import Adoption, prepare_rehearsal, read_adoption
 from launchplane.container_host import ContainerHost
 from launchplane.control_release import DIGEST
-from launchplane.docker_answers import ContainerHostError
+from launchplane.docker_answers import ContainerHostError, ContainerHostRefused
 from launchplane.git_host import GitHostError, linked_change_body
 from launchplane.instance import LaneReading, RunningInstance, Verdict, WrittenRoute
 from launchplane.judge import Work, serving_data_set
@@ -551,22 +553,54 @@ def rehearse_if_needed(env: api.Environment, product: Product, build: str) -> No
     image = description.database
     if image is None:
         return
+    registration = product.id
+    address = str(product["public_address"])
+    registry = env.registry
+    env.cr.rollback()
     with closing(storage.attached.connect(process_secrets)) as host:
         lane = (
             Lanes(host, storage.proxy(host), lambda _product: description)
             .read(Scope(lane=(name, "production"), storage=False))
             .lane(name, "production")
         )
-        if isinstance(lane.route.file, WrittenRoute) and not lane.route.in_maintenance and not lane.instances:
-            prepare_rehearsal(
+        if not isinstance(lane.route.file, WrittenRoute) or lane.route.in_maintenance or lane.instances:
+            return
+        if not host.lane_storage().overlay("adoption-profile", f"adopt-{name}", "record"):
+            return
+        store = RequestStore(registry, Gate(host), host_id=storage.attached.id)
+        rehearse_on_host(
+            store,
+            partial(
+                prepare_rehearsal,
                 host,
                 lane,
-                registration=product.id,
+                registration=registration,
                 build=build,
-                address=str(product["public_address"]),
+                address=address,
                 settings=description.settings_revision,
                 image=image.image,
-            )
+            ),
+        )
+
+
+def rehearse_on_host(
+    store: RequestStore,
+    prepare: Callable[..., None],
+) -> None:
+    with store.turn("launchplane", "adoption-rehearsal") as held:
+        if not held:
+            raise RefreshWaiting("Another rehearsal is using the worker. Launchplane will try again.", "Launchplane")
+
+        def hold() -> None:
+            if not held():
+                raise ContainerHostError("The worker lost the adoption rehearsal turn.")
+
+        try:
+            prepare(hold=hold)
+        except ContainerHostRefused as error:
+            raise ReviewNotReady(str(error), "Production operator") from error
+        except ValueError as error:
+            raise ReviewNotReady("The legacy rehearsal profile or its host readback is invalid.", "Production operator") from error
 
 
 def keep_latest_opening(row: MoveRequest, *, due_by: datetime | None = None) -> bool:

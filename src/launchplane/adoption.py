@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from datetime import UTC, datetime
 from hashlib import sha256
 from json import dumps
@@ -96,10 +97,11 @@ def observed_part(row: dict[str, object], container: str, project: str) -> Legac
         or "launchplane.product" in labels
     ):
         raise ContainerHostRefused("Docker no longer identifies the accepted legacy container.")
+    mounts = sorted(ROWS.validate_python(row.get("Mounts") or []), key=lambda each: str(each.get("Destination", "")))
     return LegacyPart.model_validate(
         {
             "container": container,
-            "fingerprint": digest([config, host, row.get("Mounts"), row.get("Image")]),
+            "fingerprint": digest([config, host, mounts, row.get("Image")]),
             "started": state.get("StartedAt"),
             "restart": {"name": restart.get("Name") or "no", "retries": restart.get("MaximumRetryCount", 0)},
         }
@@ -237,7 +239,15 @@ def rehearsal_group(host: ContainerHost, group: LegacyGroup, docker_host: str) -
 
 
 def prepare_rehearsal(
-    host: ContainerHost, lane: LaneReading, *, registration: int, build: str, address: str, settings: str, image: str
+    host: ContainerHost,
+    lane: LaneReading,
+    *,
+    registration: int,
+    build: str,
+    address: str,
+    settings: str,
+    image: str,
+    hold: Callable[[], None],
 ) -> None:
     storage = host.lane_storage()
     stage = f"adopt-{lane.product}"
@@ -286,15 +296,20 @@ def prepare_rehearsal(
     ):
         raise ContainerHostRefused("The rehearsal copy shares storage with the serving site.")
     generation = new_generation()
-    name = f"rehearsal-{generation}"
+    name = f"rehearsal-{lane.product}"
     owner = f"{lane.product}/production"
+    work = storage.directory(name) / "incoming"
+    hold()
+    fence_loader(host, work, image)
+    storage.overlay("remove", name, "record", owner)
     started = monotonic()
     storage.overlay("adoption-reset", name, "record", owner, generation)
     try:
-        load_stopped_pair(host, copy, image, storage.directory(name) / "incoming")
+        load_stopped_pair(host, copy, image, work, hold=hold)
         seconds = monotonic() - started
     finally:
-        fence_loader(host, storage.directory(name) / "incoming", image)
+        hold()
+        fence_loader(host, work, image)
         storage.overlay("remove", name, "record", owner)
     proof = Adoption(
         product=lane.product,
@@ -315,4 +330,5 @@ def prepare_rehearsal(
         pause_seconds=seconds,
     )
     source_parts(host, proof)
+    hold()
     storage.overlay("adoption-stage", stage, "record", proof.model_dump_json())

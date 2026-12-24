@@ -908,6 +908,19 @@ class TestReleaseReviews(HttpCase):
         self._finish_testing(refresh, AssertionError("A routine testing refresh must not request production."))
         self.assertFalse(refresh["saved_answer"].get("release_review"))
 
+    def test_an_invalid_rehearsal_profile_refuses_the_review_without_stopping_the_worker(self) -> None:
+        store = Mock()
+        store.turn.return_value = nullcontext(lambda: True)
+        prepare = Mock(side_effect=ValueError("invalid profile"))
+        with self.assertRaisesRegex(release_reviews.ReviewNotReady, "rehearsal profile"):
+            release_reviews.rehearse_on_host(store, prepare)
+
+    def test_adoption_recovers_from_a_final_snapshot_refusal(self) -> None:
+        production = Mock()
+        check = Mock(side_effect=RefreshWaiting("The LXC snapshot was refused.", "Storage operator"))
+        with self.assertRaisesRegex(Stopped, "snapshot was refused"):
+            BedLanes.check_adoption_snapshot(check, production, "production.fixture.test")
+
     def test_live_adoption_needs_the_current_clients_decision_and_the_same_rehearsal(self) -> None:
         product = records(self.env, Product).create(
             {

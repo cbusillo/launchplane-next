@@ -81,3 +81,12 @@ def test_the_database_cannot_be_loaded_before_every_legacy_writer_is_fenced(
     legacy[WEB]["State"] = {"Status": "running", "StartedAt": "2025-12-31T00:00:00Z"}
     with pytest.raises(ContainerHostRefused, match="writer could still run"):
         stopped_pair(legacy, proof)
+
+
+def test_docker_mount_order_does_not_change_the_source_identity(legacy: dict[str, dict[str, object]]) -> None:
+    row = legacy[WEB]
+    mounts = [{"Destination": "/data", "Source": "/var/legacy/data"}, {"Destination": "/config", "Source": "/var/legacy/config"}]
+    row["Mounts"] = mounts
+    observed = observed_part(row, WEB, PROJECT)
+    row["Mounts"] = list(reversed(mounts))
+    assert observed_part(row, WEB, PROJECT) == observed
