@@ -42,7 +42,10 @@ jobs:
             *) printf 'Unknown bed suite: %s\n' "$BED_SUITE" >&2; exit 2 ;;
           esac
           if [[ -n "$BED_GROUP" ]]; then
-            groups=$(jq -ce --arg group "$BED_GROUP" 'select(index($group)) | [$group]' <<< "$groups")
+            if ! groups=$(jq -ce --arg group "$BED_GROUP" 'select(index($group)) | [$group]' <<< "$groups"); then
+              printf 'Bed group %s is outside the %s suite.\n' "$BED_GROUP" "$BED_SUITE" >&2
+              exit 2
+            fi
           fi
           printf 'groups=%s\n' "$groups" >> "$GITHUB_OUTPUT"
 

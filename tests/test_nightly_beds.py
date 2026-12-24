@@ -1,7 +1,6 @@
 import json
 import sys
 from collections import Counter
-from contextlib import nullcontext
 from http.client import IncompleteRead
 from io import StringIO
 from pathlib import Path
@@ -11,7 +10,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from tests import backup_fixture, bed_host, nightly_beds, test_bed_copy
+from tests import backup_fixture, bed, bed_host, nightly_beds
 from tests.backup_fixture import Bed
 from tests.bed_booking import run_while_booked
 from tests.bed_host import Guest
@@ -49,31 +48,45 @@ def test_group_plan_rejects_replacing_a_collected_case_with_a_duplicate(tmp_path
 @pytest.mark.parametrize(
     ("request_read", "worker_read", "expected"),
     [
-        ((200, {"events": [{"did": "sent the route change"}]}), "worker line", '"did": "sent the route change"'),
+        (
+            (
+                200,
+                {
+                    "id": 41,
+                    "stands": "working",
+                    "asked_at": "2026-01-01T00:00:00Z",
+                    "events": [{"at": "2026-01-01T00:00:02Z", "attempt": 1, "did": "sent the route change"}],
+                },
+            ),
+            "worker line",
+            "+2.00s attempt 1: sent the route change",
+        ),
         (TimeoutError(), "worker line", "TimeoutError"),
-        (IncompleteRead(b""), TimeoutExpired("read worker logs", 10, output=b"worker line"), "IncompleteRead"),
+        (
+            IncompleteRead(b""),
+            TimeoutExpired("read worker logs", 10, output=b"worker line disposable-test-bearer"),
+            "IncompleteRead",
+        ),
     ],
 )
-def test_copy_resume_timeout_preserves_worker_and_request_evidence(
+def test_checkpoint_timeout_preserves_worker_and_request_evidence(
     monkeypatch: pytest.MonkeyPatch, request_read: object, worker_read: str | TimeoutExpired, expected: str
 ) -> None:
-    ask = Mock(side_effect=[(202, {"id": 41}), request_read])
-    timeout = AssertionError("the bed did not reach the hold")
+    ask = Mock(side_effect=[request_read])
     worker = Mock(side_effect=[worker_read])
-    monkeypatch.setattr(test_bed_copy, "ask", ask)
-    monkeypatch.setattr(test_bed_copy, "armed_for_address", Mock(return_value=nullcontext()))
-    monkeypatch.setattr(test_bed_copy, "reached", Mock(side_effect=timeout))
-    monkeypatch.setattr(test_bed_copy, "executor_container", Mock(return_value="test-worker"))
-    monkeypatch.setattr(test_bed_copy, "on_control", worker)
+    monkeypatch.setenv("LAUNCHPLANE_TEST_BEARER", "disposable-test-bearer")
+    monkeypatch.setattr(bed, "ask", ask)
+    monkeypatch.setattr(bed, "executor_container", Mock(return_value="test-worker"))
+    monkeypatch.setattr(bed, "on_control", worker)
 
-    with pytest.raises(AssertionError) as failed:
-        test_bed_copy.test_losing_the_final_inventory_reply_rechecks_the_existing_clone()
+    with pytest.raises(bed.CheckpointTimeout, match="after-resume not reached") as failed:
+        bed.wait_for_checkpoint("after-resume", lambda: False, 0.001, request=41)
 
-    assert failed.value is timeout
     assert ask.call_args.args == ("/requests/41",)
     assert worker.call_args.kwargs["timeout"] > 0
     notes = "\n".join(failed.value.__notes__)
     assert "worker line" in notes
+    assert "disposable-test-bearer" not in notes
     assert expected in notes
 
 

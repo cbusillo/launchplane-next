@@ -287,8 +287,8 @@ def follow_timed_out_move(number: int, started: datetime) -> Generator[None]:
     except CheckpointTimeout as error:
         try:
             request_ended(number, seconds=150)
-        except AssertionError:
-            error.add_note("The request did not finish in the observation window after the test holds were released.")
+        except AssertionError as unavailable:
+            error.add_note(f"Could not observe completion after releasing the test holds: {unavailable}")
         except CHECKPOINT_READ_ERRORS as unavailable:
             error.add_note(f"Could not observe the request after releasing the test holds: {type(unavailable).__name__}")
         error.add_note("After releasing the test holds:")
