@@ -149,14 +149,14 @@ existing ingress operator must preserve those in the override.
 }
 ```
 
-1. Run `uv run scripts/prepare-serving-route.py stage site.json > launchplane-example.yml`
+1. Run `uv run python -m launchplane.prepare_serving_route stage site.json > launchplane-example.yml`
    on the assigned host, with the output outside the watched ingress directory.
    The script stages and privately checks the ordinary route. A second run
    verifies the same staging. If it refuses, keep serving the old route.
 2. In the approved window the ingress operator atomically moves that file into
    the watched directory. Check sign-in, uploads, WebSockets and the address
    recorded by the application from the outside while the old site serves.
-3. Run `uv run scripts/prepare-serving-route.py check site.json --worker-origin https://ASSIGNED-HOST`
+3. Run `uv run python -m launchplane.prepare_serving_route check site.json --worker-origin https://ASSIGNED-HOST`
    before handing off. Use the worker's actual HTTPS origin on port 443. The
    check requires the Launchplane instance header there and at the visitor
    address. Recheck the ingress source if it restarts.
