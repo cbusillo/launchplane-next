@@ -1009,6 +1009,7 @@ class TestReleaseReviews(HttpCase):
             pause_seconds=10,
         )
         invitation = AdoptionInvitation(product.ids[0], str(product.name), BUILD, at, proof)
+        addresses = ReleaseAddresses(url=address, previous_host="adoption.example.invalid")
         reading = ReleaseReading(
             self.store,
             invitation,
@@ -1016,7 +1017,7 @@ class TestReleaseReviews(HttpCase):
             "",
             "",
             (0, 0),
-            addresses=ReleaseAddresses(url=address, previous_host="adoption.example.invalid"),
+            addresses=addresses,
         )
         with patch.object(release_reviews, "try_lane_turn", return_value=True):
             review = release_reviews.publish_review(self.env, product, reading, "Take over the live site")
@@ -1035,8 +1036,19 @@ class TestReleaseReviews(HttpCase):
         document = document_fromstring(page.content)
         self.assertIn(f"in {proof.pause_seconds:.1f} seconds", document.text_content())
         self.assertIn("The actual pause can differ.", document.text_content())
-        reply = release_reviews.save_decision(self.store, current_client, review.ids[0], "accept", "", reading)
-        self.assertEqual(reply.status, 202)
+        with (
+            patch.object(release_reviews, "call_operation", self._socket),
+            patch.object(release_reviews, "observe", return_value=reading),
+        ):
+            rejected = self._post("reject", reason="Leave the old site serving.", number=review.ids[0])
+            self.assertEqual(rejected.status_code, 200, rejected.text)
+            undone = self._post("undo_rejection", number=review.ids[0])
+            self.assertEqual(undone.status_code, 200, undone.text)
+            reopened = undone.json()["review"]
+            reply = self._post("accept", number=reopened)
+            self.assertEqual(reply.status_code, 202, reply.text)
+        review = records(self.env, ReleaseReview).browse(reopened)
+        self.assertEqual(review["addresses"], addresses.model_dump(mode="json"))
         request = records(self.env, MoveRequest).search([("release_review_id", "=", review.ids[0])]).ensure_one()
         accepted = self.store.resolve_release(request)
         if accepted is None:
@@ -4651,6 +4663,31 @@ class TestReleaseReviews(HttpCase):
             reply = self._post("undo_rejection")
         self.assertEqual(reply.status_code, 409, reply.text)
         self.assertFalse(review["reopened_review_id"])
+
+    def test_a_confirmed_abandoned_switch_no_longer_blocks_rejection(self) -> None:
+        review = records(self.env, ReleaseReview).browse(self.number)
+        attempt = records(self.env, MoveRequest).create(
+            {
+                "product": self.product.name,
+                "product_id": self.product.id,
+                "lane": "production",
+                "build": BUILD,
+                "stands": Stands.WORKING,
+                "work": "moving",
+                "release_review_id": review.id,
+                "release_switch_sent": True,
+            }
+        )
+        self._sign_in(self.client)
+        with (
+            patch.object(release_reviews, "call_operation", self._socket),
+            patch.object(release_reviews, "observe", return_value=self.reading),
+        ):
+            busy = self._post("reject", reason="Keep the current build.")
+            self.assertEqual(busy.status_code, 409, busy.text)
+            attempt.write({"stands": Stands.FAILED, "release_verdict": Verdict.ABANDONED})
+            rejected = self._post("reject", reason="Keep the current build.")
+            self.assertEqual(rejected.status_code, 200, rejected.text)
 
     def test_a_backup_already_stale_at_invitation_refuses_acceptance(self) -> None:
         stale = replace(self.snapshot, created=self.proof.invited_at - FRESHNESS - timedelta(seconds=1))

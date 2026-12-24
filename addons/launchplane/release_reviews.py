@@ -1057,6 +1057,8 @@ def undo_rejection(env: api.Environment, number: int) -> Reply:
                 "decided_at": False,
                 "release_now": False,
                 "source_link": review.source_link,
+                "addresses": review["addresses"],
+                "adoption": review["adoption"],
             }
         )
         review["reopened_review_id"] = reopened.id
