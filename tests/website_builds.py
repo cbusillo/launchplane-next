@@ -19,3 +19,10 @@ def prepare_websites() -> None:
             if error.stderr:
                 error.add_note(error.stderr)
             raise
+
+
+def website_without_listener() -> str:
+    image = "launchplane-test-website:no-listener"
+    recipe = f'FROM {WEBSITE_A}\nENTRYPOINT ["/bin/sleep", "300"]\nCMD []\n'
+    on_scratch(f"docker image inspect {image} >/dev/null 2>&1 || docker build -q --network none -t {image} -", given=recipe)
+    return image
