@@ -127,6 +127,54 @@ that expects single-host routes, clear the extra addresses through lane moves.
 - Traefik's API listens on `127.0.0.1:8080` inside its container only. Launchplane asks it by running `wget` inside the proxy container. No new port is opened.
 - Its restart policy is `always`.
 
+### Put the lane proxy in front of a serving Compose site
+
+The host and front-proxy operators can rehearse this on a disposable host. A
+Live cutover needs the Director's window. Keep the existing front's HTTPS
+certificate, visitor address, and legacy upstream and leave the Compose project
+running. Record the forwarding rule, Docker host, writer IDs, and start times
+before preparation. Use a dedicated lane host, with the legacy web container
+already on an attachable overlay and a stable Docker name on that network.
+
+1. The host operator prestarts the standard `launchplane-proxy` on an unused
+   private port. For a front on the same host, use
+   `TraefikProxy.on_control(host, origin_port).start()` from the deployed
+   Launchplane version. It publishes only on loopback, keeps the gate and
+   Back soon support, and trusts forwarded headers from the local Docker
+   gateway. Check the resulting port binding. The front must set
+   `X-Forwarded-For` from a trusted source and preserve `Host` and the HTTPS
+   scheme. Keep the origin restricted to the front and the private check.
+2. Attach the proxy to the existing overlay with
+   `docker network connect --gw-priority=-1 OVERLAY launchplane-proxy`.
+   Keep the normal lane network for Back soon and managed instances. Confirm
+   that the proxy resolves the exact Compose web container on the overlay.
+3. Stage the ordinary production route through `TraefikProxy.edit` using the
+   lane's internal address, the installed route text that was read, the
+   legacy web container's name and HTTP port, and the public hostname in
+   `public_host`. Use `events=True` if the app uses the Odoo events listener.
+   Confirm that the enabled route loaded as written before trying the page.
+   Stop if the lane already has a managed instance, data set, or another route.
+4. Use a private listener on the front, with the same Host and TLS server name,
+   to check the real page through the staged upstream. Compare the certificate,
+   visitor address, redirects, a signed-in session, uploads and WebSockets with
+   the old path. If any check fails, leave the public upstream on the legacy
+   proxy. Save the route and source identity for the takeover's rehearsal.
+5. In the approved window the front-proxy operator changes that hostname's
+   upstream destination from the legacy proxy to the Launchplane origin. The
+   public listener and certificate stay in place. Check the response and the
+   responding container from outside the host. If the check fails within the
+   window, restore the saved upstream destination and verify the old path from
+   outside. The Compose site's container IDs and start times stay the same
+   across both changes.
+
+The takeover uses the ordinary gate to serve Back soon and later opens the same
+route on the managed instance. Its production checks must reach the switched
+front with the site's hostname, including at the HTTPS endpoint on the assigned
+host. Keep the legacy proxy ready to take traffic back until adoption begins.
+Recheck the old writers before handing off. The adoption check refuses a changed
+route, replacement container, or restarted writer after rehearsal. Recheck the
+page and the current identities and repeat the rehearsal before proceeding.
+
 ## Known and not fixed
 
 - **A slow reader can lose the end of a large download when the old instance stops.** Measured: a 24 MiB download read at 1.8 MB/s across a move lost its last 2.4 to 2.9 MB in 4 of 4 runs. Comes back if a real product kind shows it.
