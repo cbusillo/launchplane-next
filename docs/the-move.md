@@ -127,6 +127,46 @@ that expects single-host routes, clear the extra addresses through lane moves.
 - Traefik's API listens on `127.0.0.1:8080` inside its container only. Launchplane asks it by running `wget` inside the proxy container. No new port is opened.
 - Its restart policy is `always`.
 
+### Put the lane proxy in front of a serving Compose site
+
+Rehearse on a disposable host. A Live cut needs the Director's window. The
+host operator runs the preparation with the current Docker ID, the registered
+production address and the names read from the host. The ingress and Compose
+web container must already share an attachable overlay. Give the rule names
+shown by the ingress's existing Traefik API, including its events rule if
+it has a separate WebSocket listener. Set `"events": false` if the web listener
+handles all paths. If the old rules have different TLS settings, middleware
+or path policies, the ingress operator must preserve those in the override.
+
+```json
+{
+  "product": "example",
+  "docker_id": "ID from docker info --format '{{.ID}}'",
+  "address": "https://site.example.invalid",
+  "web": "example-web",
+  "ingress": "legacy-traefik",
+  "routers": ["example@file", "example-events@file"],
+  "overlay": "legacy-ingress"
+}
+```
+
+1. Run `uv run python -m launchplane.prepare_serving_route stage site.json > launchplane-example.yml`
+   on the assigned host, with the output outside the watched ingress directory.
+   The script stages and privately checks the ordinary route. A second run
+   verifies the same staging. If it refuses, keep serving the old route.
+2. In the approved window the ingress operator atomically moves that file into
+   the watched directory. Check sign-in, uploads, WebSockets and the address
+   recorded by the application from the outside while the old site serves.
+3. Run `uv run python -m launchplane.prepare_serving_route check site.json --worker-origin https://ASSIGNED-HOST`
+   before handing off. Use the worker's actual HTTPS origin on port 443. The
+   check requires the Launchplane instance header there and at the visitor
+   address. Recheck the ingress source if it restarts.
+4. Before takeover, remove the same override file to undo the cut and check
+   the legacy path from outside. If the ingress address changed, recreate
+   only the Launchplane proxy, keeping its routes and gate volume. Rerun
+   preparation, the cut and both checks. Once takeover starts, leave the
+   override in place and use Launchplane's release recovery.
+
 ## Known and not fixed
 
 - **A slow reader can lose the end of a large download when the old instance stops.** Measured: a 24 MiB download read at 1.8 MB/s across a move lost its last 2.4 to 2.9 MB in 4 of 4 runs. Comes back if a real product kind shows it.
