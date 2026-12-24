@@ -11,9 +11,10 @@ from launchplane.legacy_load import StoppedPair, load_stopped_pair
 from launchplane.storage import OVERLAY_IMAGE
 
 SEED = f"""
+as_postgres=$(command -v gosu || command -v su-exec)
 install -d -m 0700 -o postgres -g postgres "$PGDATA"
-gosu postgres initdb -A trust >/dev/null
-gosu postgres pg_ctl -o "-c listen_addresses=" -w start >/dev/null
+"$as_postgres" postgres initdb -A trust >/dev/null
+"$as_postgres" postgres pg_ctl -o "-c listen_addresses=" -w start >/dev/null
 {PSQL} --dbname=postgres <<'SQL'
 CREATE DATABASE legacy;
 SQL
@@ -24,12 +25,13 @@ INSERT INTO crm_lead(name) VALUES ('Lead before pause');
 SELECT setval('crm_lead_id_seq', 42);
 INSERT INTO ir_attachment VALUES ('aa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'a94a8fe5ccb19ba61c4c0873d391e987982fbbd3');
 SQL
-gosu postgres pg_ctl -m fast -w stop >/dev/null
-realpath --relative-to={DATA_PATH} "$PGDATA"
+"$as_postgres" postgres pg_ctl -m fast -w stop >/dev/null
+printf '%s\n' "${{PGDATA#{DATA_PATH}/}}"
 """  # noqa: S608 fixed SQL for this fixture
 CHECK = f"""
-gosu postgres pg_ctl -o "-c listen_addresses=" -w start >/dev/null
-trap 'gosu postgres pg_ctl -m fast -w stop >/dev/null' EXIT
+as_postgres=$(command -v gosu || command -v su-exec)
+"$as_postgres" postgres pg_ctl -o "-c listen_addresses=" -w start >/dev/null
+trap '"$as_postgres" postgres pg_ctl -m fast -w stop >/dev/null' EXIT
 {PSQL} --dbname=app <<'SQL'
 SELECT name FROM crm_lead;
 SELECT last_value FROM crm_lead_id_seq;

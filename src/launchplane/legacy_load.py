@@ -73,7 +73,7 @@ pg_ctl -m fast -w stop >/dev/null
 """
 PREPARE_COPY: Final = f"""
 case "$PGDATA" in {DATA_PATH}/*) ;; *) exit 19 ;; esac
-test "$(realpath -m "$PGDATA")" = "$PGDATA"
+case "$PGDATA" in */../*|*/./*|*/..|*/.) exit 19 ;; esac
 test -f /old/global/pg_control
 test ! -e /old/postmaster.pid
 test ! -e /old/standby.signal
@@ -81,9 +81,10 @@ test ! -e /old/recovery.signal
 test -z "$(find /old -type l -print -quit)"
 install -d -m 0700 -o postgres -g postgres "$PGDATA" /work/source
 chown postgres /work
-cp -a --no-preserve=ownership --reflink=auto /old/. /work/source/
+cp -a /old/. /work/source/
 chown -R postgres:postgres /work/source
-exec gosu postgres bash -ec "$1" load "$2" "$3"
+as_postgres=$(command -v gosu || command -v su-exec)
+exec "$as_postgres" postgres bash -ec "$1" load "$2" "$3"
 """
 FILE_CHECK: Final = """
 import json
