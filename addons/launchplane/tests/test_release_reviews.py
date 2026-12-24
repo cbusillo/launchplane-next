@@ -36,6 +36,7 @@ import launchplane.act as act
 import launchplane.git_host as git_host
 import launchplane.instance as instance
 from launchplane.act import (
+    AdoptionRecoveryWaiting,
     Cancelled,
     CouldNotPutBack,
     HostBackupWaiting,
@@ -107,7 +108,7 @@ from launchplane.steps import (
     Switch,
     Switched,
 )
-from launchplane.telling import ADOPTION_CHECK_FAILED, NOBODY, PREVIOUS_RESTART_EXHAUSTED, Witness
+from launchplane.telling import NOBODY, PREVIOUS_RESTART_EXHAUSTED, Witness
 from launchplane.updating import FAILED_TO_REOPEN
 from launchplane.worker import Worker, of_every_attempt
 
@@ -962,6 +963,33 @@ class TestReleaseReviews(HttpCase):
                 lanes.adopt_on_host(production, source, target, accepted, proof, witness)
             reopen.assert_called_once_with(production, proof, witness)
 
+    def test_committed_adoption_keeps_recovery_available_after_a_storage_refusal(self) -> None:
+        product = "live-adoption-fixture"
+        witness = Witness(generation=instance.new_generation(), attempt=2)
+        route = LaneRoute(
+            LoadedRoute(instance.BACK_SOON, RouteStatus.ENABLED),
+            WrittenRoute(instance.BACK_SOON, datetime.now(UTC), by=f"{witness.generation} 1"),
+            back_soon_runs=True,
+        )
+        production = Mock()
+        production.read.return_value.proxy.route_of.return_value = route
+        production.read.return_value.lane.return_value = LaneReading(product, "production", route)
+        production.gate.return_value.verdict.return_value.verdict = Verdict.COMMITTED
+        lanes = BedLanes(Mock(), Mock(), self.store)
+        proof = Mock(product=product, address="https://adoption.example.invalid")
+        target = LaneBuild(product=product, lane="production", build=BUILD)
+        with (
+            patch.object(self.store, "release_recovery", return_value=(None, Mock())),
+            patch.object(lanes, "private_destination_proof", return_value=({}, None)),
+            patch.object(lanes, "check_adoption", side_effect=ContainerHostRefused("The source volume could not be read.")),
+            patch.object(lanes, "stop_adoption_candidate") as stop,
+            patch.object(lanes, "reopen_legacy") as reopen,
+        ):
+            with cast(TestCase, self).assertRaisesRegex(AdoptionRecoveryWaiting, "source volume.*Try this release again"):
+                lanes.adopt_on_host(production, lanes.scratch, target, Mock(switch_recorded=True), proof, witness)
+            stop.assert_called_once()
+            reopen.assert_not_called()
+
     def test_live_adoption_needs_the_current_clients_decision_and_the_same_rehearsal(self) -> None:
         product = records(self.env, Product).create(
             {
@@ -1080,7 +1108,7 @@ class TestReleaseReviews(HttpCase):
         if taken is None:
             raise AssertionError("The accepted takeover did not start.")
         request.release_switch_sent = True
-        self.store.leave_open(taken.attempt, ADOPTION_CHECK_FAILED, needs_operator=True)
+        self.store.leave_open(taken.attempt, "The proxy returned a different page.", needs_operator=True, park_committed=True)
         self.assertEqual(request.release_verdict, Verdict.COMMITTED)
         self.assertIsNone(self.store.take_up(request.ids[0]))
 
@@ -1094,7 +1122,9 @@ class TestReleaseReviews(HttpCase):
         self._sign_in(self._director())
         with patch.object(moves, "forward_operation", side_effect=forward):
             reopened = self.url_open(url, data={"csrf_token": self.csrf_token()})  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+            repeated = self.url_open(url, data={"csrf_token": self.csrf_token()})  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
         self.assertEqual(reopened.status_code, 202, reopened.text)
+        self.assertEqual(repeated.json(), reopened.json())
         self.assertFalse(request.cancel_asked_at)
         self.assertIsNotNone(self.store.take_up(request.ids[0]))
 

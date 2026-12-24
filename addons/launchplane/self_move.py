@@ -5,12 +5,13 @@ from datetime import UTC, datetime, timedelta
 from functools import partial
 from hmac import compare_digest
 from pathlib import Path
-from typing import Any, NamedTuple, override
+from typing import Any, NamedTuple, Never, override
 
 from pydantic import AwareDatetime, TypeAdapter
 
 from launchplane.act import (
     ROUTES_ONLY,
+    AdoptionRecoveryWaiting,
     Cancelled,
     CouldNotPutBack,
     HostBackupWaiting,
@@ -105,7 +106,7 @@ from launchplane.steps import (
     VerifyReleaseBackup,
 )
 from launchplane.steps import Event as HostEvent
-from launchplane.telling import ADOPTION_CHECK_FAILED, NOBODY, REFRESH_CHECK_FAILED, REFRESH_CHECK_PASSED, TO_PUT_BACK, Witness
+from launchplane.telling import NOBODY, REFRESH_CHECK_FAILED, REFRESH_CHECK_PASSED, TO_PUT_BACK, Witness
 
 from .backup_work import ProductionStorage, clear_unpublished_copy, closed_release, current_production
 from .backups import (
@@ -614,7 +615,6 @@ class BedLanes(Lanes):
         proof: Adoption,
         witness: Witness,
     ) -> MoveResult:
-        address = web_address_of(target.product, "production")
         verdict = self.adoption_verdict(production, proof, accepted, witness)
         scope = Scope(lane=(target.product, "production"), storage=False)
         lane = production.read(scope).lane(target.product, "production")
@@ -670,23 +670,52 @@ class BedLanes(Lanes):
         except Cancelled:
             self.reopen_legacy(production, proof, witness)
             raise
-        except (Stopped, ContainerHostRefused, GuestBackupError) as error:
-            route = production.read(ROUTES_ONLY).proxy.route_of(address)
-            retry = isinstance(error, Waiting) and not isinstance(error, RefreshWaiting)
-            if verdict is not Verdict.NONE or retry or not self.owns_maintenance(route, witness):
-                raise
-            self.reopen_legacy(production, proof, witness)
-            raise ReturnedToLegacy(f"{error} The unchanged legacy site is back in service.") from error
+        except (Stopped, ContainerHostError, GuestBackupError, ProxyError) as error:
+            self.adoption_refused(production, proof, witness, verdict, error)
         if result.outcome in (Outcome.CHECK_FAILED, Outcome.NOT_UPDATED):
             self.reopen_legacy(production, proof, witness)
             raise ReturnedToLegacy(f"{result.error} The unchanged legacy site is back in service.")
         return result
 
+    def adoption_refused(self, production: Lanes, proof: Adoption, witness: Witness, verdict: Verdict, error: Exception) -> Never:
+        retry = isinstance(error, Waiting) and not isinstance(error, (NeedsOperator, RefreshWaiting))
+        if retry:
+            raise error
+        address = web_address_of(proof.product, "production")
+        try:
+            route = production.read(ROUTES_ONLY).proxy.route_of(address)
+            committed = verdict is Verdict.COMMITTED or self.release_verdict(production, address, witness) is Verdict.COMMITTED
+        except (ContainerHostError, ProxyError) as unread:
+            raise Waiting(f"The recovery cannot yet read the production route. {unread}") from error
+        if committed:
+            self.hold_committed_adoption(production, route, proof.product, witness, error)
+        if verdict is not Verdict.NONE or not self.owns_maintenance(route, witness):
+            raise error
+        self.reopen_legacy(production, proof, witness)
+        raise ReturnedToLegacy(f"{error} The unchanged legacy site is back in service.") from error
+
+    def hold_committed_adoption(
+        self, production: Lanes, route: LaneRoute, product: str, witness: Witness, error: Exception
+    ) -> Never:
+        if isinstance(error, RefreshWaiting):
+            raise error
+        if not self.owns_maintenance(route, witness):
+            raise Waiting(f"The committed site will be checked again. {error}") from error
+        if not is_loaded_as_written(route):
+            raise Waiting("Waiting for Back soon to load before stopping the new site.") from error
+        try:
+            scope = Scope(lane=(product, "production"), storage=False)
+            lane = production.read(scope).lane(product, "production")
+            if lane.route.installed == route.installed and is_loaded_as_written(lane.route):
+                self.stop_adoption_candidate(production, lane, witness)
+        except (ContainerHostError, ProxyError) as stop:
+            witness.tell("Stop the new site behind Back soon", str(stop))
+        raise AdoptionRecoveryWaiting(f"{error} The new data is kept. Once this is fixed, choose Try this release again.") from error
+
     def adoption_verdict(self, production: Lanes, proof: Adoption, accepted: AcceptedRelease, witness: Witness) -> Verdict:
         verdict = self.release_verdict(production, web_address_of(proof.product, "production"), witness)
         if accepted.switch_recorded and verdict is not Verdict.COMMITTED:
-            witness.tell("Confirm the new site's committed switch before any writer starts", None)
-            raise NeedsOperator(ADOPTION_CHECK_FAILED)
+            raise AdoptionRecoveryWaiting("The gate could not confirm the new site's switch. The new data is kept.")
         cancelled = witness.cancel_asked()
         if verdict is Verdict.ABANDONED or (cancelled and verdict is Verdict.NONE):
             self.end_legacy_recovery(production, proof, witness, cancelled=cancelled)
@@ -892,9 +921,11 @@ class BedLanes(Lanes):
         if any(part.generation != witness.generation for part in (*lane.instances, *lane.background_services, *lane.data_sets)):
             raise ContainerHostRefused("An unexpected managed instance or data set prevents recovery.")
         for part in (*lane.background_services, *lane.instances):
-            production.host.stop_part(part.container, witness)
+            if part.state != InstanceState.STOPPED:
+                production.host.stop_part(part.container, witness)
         for database in lane.databases:
-            production.host.stop_database(database.container)
+            if database.state != InstanceState.STOPPED:
+                production.host.stop_database(database.container)
         observed = production.read(Scope(lane=(lane.product, lane.lane), storage=False)).lane(lane.product, lane.lane)
         parts = (*observed.instances, *observed.background_services, *observed.databases)
         if any(part.state != InstanceState.STOPPED for part in parts):

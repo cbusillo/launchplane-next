@@ -13,7 +13,7 @@ from launchplane.odoo import Odoo
 from launchplane.plan import Move
 from launchplane.product import Product
 from launchplane.steps import Done, GiveUp, MoveResult, Outcome, Stop, Wait
-from launchplane.telling import ADOPTION_CHECK_FAILED, PREVIOUS_RESTART_FAILED
+from launchplane.telling import PREVIOUS_RESTART_FAILED
 
 KEPT: Final = (
     "Nothing was switched, and the lane serves from its own data again. What was copied is kept offline, and asking "
@@ -391,7 +391,8 @@ def finish_step(move: Move, cancel: steps.Cancel | None) -> Decided:
         and route.written == move.gate.candidate
         and (failure := move.lane.web_address_failure)
     ):
-        if not any(isinstance(event, steps.ReadPageAgain) for event in move.done):
+        rereads = sum(isinstance(event, steps.ReadPageAgain) for event in move.done)
+        if rereads < (4 if failure.unconfirmed else 1):
             return steps.ReadPageAgain(failure.why, once=True)
         return steps.EditRoute(
             move.lane.web_address, BACK_SOON, route.installed, was=move.gate.candidate, public_host=move.public_host
@@ -548,7 +549,12 @@ def hold_adoption(move: Move) -> Decided:
     data = lane.data_set(move.adoption_data)
     if data and (database := next((part for part in data.databases if part.state is not InstanceState.STOPPED), None)):
         return steps.StopDatabase(database.container)
-    return steps.OperatorWait(ADOPTION_CHECK_FAILED)
+    for event in reversed(move.done):
+        if isinstance(event, steps.CheckRefused | steps.StartRefused):
+            return steps.OperatorWait(event.report)
+        if isinstance(event, steps.ReadPageAgain):
+            return steps.OperatorWait(event.reason)
+    return steps.OperatorWait("The new site did not pass its public check.")
 
 
 def undo_first_release(move: Move) -> Decided:

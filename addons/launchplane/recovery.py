@@ -15,7 +15,7 @@ from launchplane.steps import Outcome
 from launchplane.telling import PREVIOUS_RESTART_EXHAUSTED
 
 from . import inventory
-from .backup_work import adoption_can_retry, can_hand_over_closed_release, failed_to_reopen, rollback_can_retry
+from .backup_work import adoption_can_retry, can_hand_over_closed_release, committed_adoption, failed_to_reopen, rollback_can_retry
 from .controllers import current
 from .description import product_description
 from .home import (
@@ -173,6 +173,8 @@ def offline_guidance(row: MoveRequest, *, handover: bool) -> tuple[str, bool]:
         return "No tested fix is ready. Put a fix on Testing and let it pass its checks.", True
     if not row:
         return "Open Requests to check why production is in maintenance.", False
+    if committed_adoption(row) and row.stands in ACTIVE and not row.needs_operator:
+        return "", False
     if not is_recovery_request(row):
         return "Open View details to check the production request.", False
     if recovery_failed(row) or row.needs_operator:
@@ -180,6 +182,14 @@ def offline_guidance(row: MoveRequest, *, handover: bool) -> tuple[str, bool]:
     if row.error or row.waiting_for or row.overdue:
         return "Open View details to see what the request is waiting for.", False
     return "", False
+
+
+def adoption_progress(row: MoveRequest) -> str:
+    if row.stands not in ACTIVE or not committed_adoption(row):
+        return ""
+    if adoption_can_retry(row):
+        return str(row.error)
+    return "Checking the site before reopening it on its new data."
 
 
 def progress(row: MoveRequest, live: MoveRequest, confirmed_at: datetime | None, maintenance: bool) -> str:
@@ -384,7 +394,9 @@ class LaneRecovery(models.Model):
                     health = SITE_OFFLINE
                 elif reading.down:
                     health = "Down. The site is not answering."
-                line = progress(latest, live, reading.confirmed, reading.maintenance) if latest else ""
+                line = (
+                    (adoption_progress(latest) or progress(latest, live, reading.confirmed, reading.maintenance)) if latest else ""
+                )
                 if reading.maintenance_next_step:
                     line = f"{line} {reading.maintenance_next_step}".strip()
                 values.update(

@@ -250,6 +250,10 @@ class NeedsOperator(Waiting):
     pass
 
 
+class AdoptionRecoveryWaiting(NeedsOperator):
+    pass
+
+
 class RefreshWaiting(Waiting):
     def __init__(self, why: str, actor: str) -> None:
         super().__init__(why)

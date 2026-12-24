@@ -16,7 +16,7 @@ from launchplane.judge import is_loaded_as_written
 from launchplane.proxy import TraefikProxy
 from launchplane.record import Stands
 from launchplane.steps import Stop
-from launchplane.telling import ADOPTION_CHECK_FAILED, PREVIOUS_RESTART_EXHAUSTED, PREVIOUS_RESTART_FAILED
+from launchplane.telling import PREVIOUS_RESTART_EXHAUSTED, PREVIOUS_RESTART_FAILED
 from launchplane.updating import FAILED_TO_REOPEN
 
 from .description import product_description
@@ -123,16 +123,17 @@ def rollback_can_retry(row: MoveRequest) -> bool:
     return not row.cancel_asked_at and row.error in RESTART_FAILURES
 
 
-def adoption_can_retry(row: MoveRequest) -> bool:
+def committed_adoption(row: MoveRequest) -> bool:
     return bool(
         row.lane == "production"
-        and row.stands == Stands.WORKING
-        and row.needs_operator
-        and row.error == ADOPTION_CHECK_FAILED
         and row.release_switch_sent
         and row.release_verdict == Verdict.COMMITTED
         and row["release_review_id"].sudo()["adoption"]
     )
+
+
+def adoption_can_retry(row: MoveRequest) -> bool:
+    return row.stands == Stands.WORKING and row.needs_operator and row.waiting_for == "Director" and committed_adoption(row)
 
 
 def closed_release(product: Product, lane: LaneReading) -> tuple[MoveRequest, RunningInstance]:

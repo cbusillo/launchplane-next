@@ -49,9 +49,10 @@
                         <p>Your site is moving to our new release system. It stays up until the release starts.</p>
                         <p t-if="not row.decision">In the rehearsal, loading and checking the copy took <t t-out="adoption_pauses[row.id]"/> seconds.
                             You'll see Back soon for longer during the release. We also stop the old site, take a backup of its stopped data,
-                            start the new site and check that visitors can reach it.</p>
+                            start the new site and check that its address reaches it.</p>
                         <p>If a check fails before the new site opens, we bring the old site back.
-                            After the new site opens, we keep your new data and fix the problem on the new site.</p>
+                            After the new site opens, we keep your new data and fix the problem on the new site.
+                            Your visitors may see Back soon while we do that.</p>
                         <p>Going back a version is available from your next release on.</p>
                     </div>
                     <details class="mb-3">

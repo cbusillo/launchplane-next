@@ -65,19 +65,12 @@ from launchplane.record import (
 from launchplane.secret_boundary import JsonValue
 from launchplane.sizing import SIZE_SETTING, Size
 from launchplane.steps import Command, Initialize, Outcome, PutBack, Sent, Stop
-from launchplane.telling import (
-    ADOPTION_CHECK_FAILED,
-    PREVIOUS_RESTART_EXHAUSTED,
-    REFRESH_CHECK_FAILED,
-    REFRESH_CHECK_PASSED,
-    UPDATE_DATA_LINE,
-    named,
-)
+from launchplane.telling import PREVIOUS_RESTART_EXHAUSTED, REFRESH_CHECK_FAILED, REFRESH_CHECK_PASSED, UPDATE_DATA_LINE, named
 from launchplane.updating import MODULE_UPDATE_SUFFIX, NOT_FINISHED
 from launchplane.worker import SECONDS_BEFORE_TAKING_UP_AGAIN
 from launchplane.workflow import Publisher
 
-from .backup_work import failed_to_reopen, production_backup_host
+from .backup_work import adoption_can_retry, failed_to_reopen, production_backup_host
 from .backups import (
     AcceptedRelease,
     AdoptionInvitation,
@@ -1677,7 +1670,7 @@ class RequestStore:
 
     @staticmethod
     def ready_for_turn(row: MoveRequest, now: datetime) -> bool:
-        if row.needs_operator and row.error in (PREVIOUS_RESTART_EXHAUSTED, ADOPTION_CHECK_FAILED):
+        if row.needs_operator and (row.error == PREVIOUS_RESTART_EXHAUSTED or adoption_can_retry(row)):
             return False
         if row.needs_operator and failed_to_reopen(row):
             return bool(row.cancel_asked_at and not row.retry_at and row.waiting_for != "Director")
@@ -1851,7 +1844,9 @@ class RequestStore:
                 raise Interrupted(f"Attempt {attempt} has ended. Its worker must stop.")
             yield row
 
-    def leave_open(self, attempt: int, why: str, *, needs_operator: bool = False, waiting_for: str | None = None) -> None:
+    def leave_open(
+        self, attempt: int, why: str, *, needs_operator: bool = False, waiting_for: str | None = None, park_committed: bool = False
+    ) -> None:
         with self.open_attempt(attempt) as row:
             row.write({"ended": "unfinished", "ended_at": datetime.now(UTC).replace(tzinfo=None)})
             request = row["request_id"]
@@ -1861,9 +1856,9 @@ class RequestStore:
             if waiting_for and request.work == Work.REFRESH:
                 self.wait_for_refresh(request, now)
             retry: datetime | Literal[False] = now + timedelta(seconds=SECONDS_BEFORE_TAKING_UP_AGAIN)
-            if needs_operator and error == ADOPTION_CHECK_FAILED:
+            if park_committed:
                 request.release_verdict = Verdict.COMMITTED
-            if needs_operator and error in (PREVIOUS_RESTART_EXHAUSTED, ADOPTION_CHECK_FAILED):
+            if park_committed or (needs_operator and error == PREVIOUS_RESTART_EXHAUSTED):
                 retry, waiting_for = False, "Director"
             elif needs_operator and isinstance(error, str) and failed_to_reopen(request, reason=error):
                 after_start = isinstance(request.cancel_asked_at, datetime) and request.cancel_asked_at > row["create_date"]

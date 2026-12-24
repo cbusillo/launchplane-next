@@ -2775,14 +2775,14 @@ def test_adoption_public_refusal_stops_candidate_on_its_current_pair(monkeypatch
             ),
         )
 
-    with pytest.raises(NeedsOperator, match="Try this release again"):
+    with pytest.raises(NeedsOperator, match="fixture public failure"):
         attempt(1)
     assert len(positions) == 1
     assert proxy.loaded_to(address) == BACK_SOON
     assert all(candidate.state == STOPPED for candidate in proxy.host.instances.values())
     assert all(database.state == STOPPED for database in proxy.host.data_sets[pair].databases)
 
-    with pytest.raises(NeedsOperator, match="Try this release again"):
+    with pytest.raises(NeedsOperator, match="fixture public failure"):
         attempt(2)
     assert proxy.loaded_to(address) == BACK_SOON
     assert all(candidate.state == STOPPED for candidate in proxy.host.instances.values())

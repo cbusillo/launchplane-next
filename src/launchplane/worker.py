@@ -11,7 +11,16 @@ from typing import Final, Protocol
 from pydantic import BaseModel
 
 from launchplane import steps
-from launchplane.act import Cancelled, CouldNotPutBack, NeedsOperator, RefreshWaiting, ReturnedToLegacy, Stopped, Waiting
+from launchplane.act import (
+    AdoptionRecoveryWaiting,
+    Cancelled,
+    CouldNotPutBack,
+    NeedsOperator,
+    RefreshWaiting,
+    ReturnedToLegacy,
+    Stopped,
+    Waiting,
+)
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, LoginRemovalRefused, RollbackAddonsMissing
 from launchplane.gate import Answer as GateAnswer
 from launchplane.instance import BACK_SOON, LaneBuild, LaneRoute, Verdict
@@ -432,6 +441,7 @@ class Worker:
                 came_to.error or "",
                 needs_operator=isinstance(wait, NeedsOperator),
                 waiting_for=wait.actor if isinstance(wait, RefreshWaiting) else None,
+                park_committed=isinstance(wait, AdoptionRecoveryWaiting),
             )
             return True
         kept = self.record.read(request.id) if (came_to.stands, came_to.answer) == (Stands.FAILED, None) else None
