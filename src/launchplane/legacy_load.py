@@ -1,0 +1,158 @@
+from contextlib import suppress
+from dataclasses import dataclass
+from importlib.resources import files
+from pathlib import PurePosixPath
+from typing import Final
+
+import requests
+from docker.errors import NotFound
+from docker.types import Mount
+
+from launchplane.container_host import ContainerHost
+from launchplane.data_set import DATA_PATH, DATABASE_NAME, PSQL, SET_UP_COMPLETE, SET_UP_SCRIPT
+from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, attempting
+from launchplane.storage import OVERLAY_IMAGE, STORAGE_PATHS
+
+ATTACHMENT_SQL: Final = """
+SELECT coalesce(json_agg(json_build_array(store_fname, checksum)), '[]')
+FROM (SELECT DISTINCT store_fname, checksum FROM ir_attachment WHERE store_fname <> '') AS files;
+"""
+SEQUENCES: Final = "SELECT schemaname, sequencename, last_value FROM pg_sequences ORDER BY 1, 2;"
+DATABASE_SETTINGS: Final = """
+SELECT jsonb_build_array(encoding, datcollate, datctype, to_jsonb(d)->'datlocprovider',
+  coalesce(to_jsonb(d)->'datlocale', to_jsonb(d)->'daticulocale'), to_jsonb(d)->'daticurules')
+FROM pg_database d WHERE datname=current_database();
+"""
+APP_OWNS_RELATIONS: Final = """
+SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+WHERE n.nspname='public' AND c.relkind IN ('r','p','S','v','m','f') AND c.relowner <> 'app'::regrole
+  AND NOT EXISTS (SELECT FROM pg_depend d WHERE d.classid='pg_class'::regclass AND d.objid=c.oid AND d.deptype='e');
+"""
+DIRECT_LOAD: Final = f"""
+mkdir /tmp/old-socket /tmp/new-socket
+chmod 700 /tmp/old-socket /tmp/new-socket
+major=$(postgres --version | awk '{{split($3, parts, "."); print parts[1]}}')
+test "$(cat /work/source/PG_VERSION)" = "$major"
+test "$(pg_controldata /work/source | awk -F ': +' '$1=="Database cluster state" {{print $2}}')" = 'shut down'
+printf '%s\\n' 'local all all trust' > /tmp/old-hba
+stop_servers() {{
+    pg_ctl -D "$PGDATA" -m fast -w stop >/dev/null 2>&1 || true
+    pg_ctl -D /work/source -m fast -w stop >/dev/null 2>&1 || true
+}}
+trap stop_servers EXIT
+source_options="-c listen_addresses= -c unix_socket_directories=/tmp/old-socket -c hba_file=/tmp/old-hba -c archive_mode=off"
+pg_ctl -D /work/source -o "$source_options" -w start >/dev/null
+export PGHOST=/tmp/old-socket PGUSER="$1" PGDATABASE="$2"
+pg_dump --format=custom --no-acl --no-owner --no-password > /tmp/pair.dump
+psql -XAt -v ON_ERROR_STOP=1 <<'SQL' > /tmp/settings
+{DATABASE_SETTINGS}
+SQL
+psql -XAt -v ON_ERROR_STOP=1 -c '{SEQUENCES}' > /tmp/sequences
+export PGHOST=/tmp/new-socket PGUSER=postgres
+unset PGDATABASE
+initdb -A trust >/dev/null
+pg_ctl -o "-c listen_addresses= -c unix_socket_directories=/tmp/new-socket" -w start >/dev/null
+{SET_UP_SCRIPT}
+pg_restore --no-owner --no-acl --role=app --exit-on-error --single-transaction --dbname={DATABASE_NAME} /tmp/pair.dump
+{PSQL} --dbname={DATABASE_NAME} <<'SQL' > /tmp/loaded-settings
+{DATABASE_SETTINGS}
+SQL
+cmp /tmp/settings /tmp/loaded-settings || {{ echo 'The database encoding or collation changed.' >&2; exit 1; }}
+{PSQL} --dbname={DATABASE_NAME} -c '{SEQUENCES}' > /tmp/loaded-sequences
+cmp /tmp/sequences /tmp/loaded-sequences || {{ echo 'The sequence values changed during the load.' >&2; exit 1; }}
+{PSQL} --dbname={DATABASE_NAME} <<'SQL' > /tmp/other-owners
+{APP_OWNS_RELATIONS}
+SQL
+test "$(cat /tmp/other-owners)" = 0
+{PSQL} --dbname={DATABASE_NAME} <<'SQL' > /work/attachments.json
+{ATTACHMENT_SQL}
+SQL
+test -f "$PGDATA/global/pg_control"
+touch "$PGDATA/{SET_UP_COMPLETE}"
+pg_ctl -m fast -w stop >/dev/null
+"""
+PREPARE_COPY: Final = f"""
+case "$PGDATA" in {DATA_PATH}/*) ;; *) exit 19 ;; esac
+test "$(realpath -m "$PGDATA")" = "$PGDATA"
+test -f /old/global/pg_control
+test ! -e /old/postmaster.pid
+test ! -e /old/standby.signal
+test ! -e /old/recovery.signal
+test -z "$(find /old -type l -print -quit)"
+install -d -m 0700 -o postgres -g postgres "$PGDATA" /work/source
+chown postgres /work
+cp -a --no-preserve=ownership --reflink=auto /old/. /work/source/
+chown -R postgres:postgres /work/source
+exec gosu postgres bash -ec "$1" load "$2" "$3"
+"""
+FILE_CHECK: Final = """
+import json
+import sys
+from pathlib import Path
+
+exec(compile(sys.argv[1], "pair_files.py", "exec"))
+work = Path("/work")
+plain = work / "plain"
+files = plain / "files" / "filestore" / "app"
+copy_filestore(Path("/old"), files)
+verify_attachments(files, json.loads((work / "attachments.json").read_text()))
+(work / "attachments.json").unlink()
+shutil.rmtree(work / "source")
+"""
+
+
+@dataclass(frozen=True)
+class StoppedPair:
+    database_path: PurePosixPath
+    filestore_path: PurePosixPath
+    login: str
+    database: str
+
+
+def legacy_mount(path: PurePosixPath, destination: str) -> Mount:
+    if not path.is_absolute() or path == PurePosixPath("/") or ".." in path.parts:
+        raise ContainerHostRefused("The stopped legacy pair needs specific, absolute local mount paths.")
+    return Mount(destination, str(path), type="bind", read_only=True)
+
+
+def run_loader(host: ContainerHost, image: str, command: list[str], mounts: list[Mount], work: PurePosixPath) -> None:
+    with attempting("Loading the fenced Odoo pair", host.address):
+        container = host.client.containers.create(
+            image,
+            command,
+            network_mode="none",
+            mounts=mounts,
+            labels={STORAGE_PATHS: str(work)},
+        )
+        try:
+            container.start()
+            while True:
+                try:
+                    status = container.wait(timeout=120)["StatusCode"]
+                    break
+                except requests.Timeout:
+                    container.reload()
+            if status:
+                raise ContainerHostRefused(
+                    "The isolated copy could not load or verify the legacy Odoo pair. Check its database and files."
+                )
+        finally:
+            with suppress(NotFound):
+                container.remove(force=True)
+
+
+def load_stopped_pair(host: ContainerHost, source: StoppedPair, image: str, work: PurePosixPath) -> None:
+    if not work.is_relative_to(PurePosixPath(host.lane_storage().root)):
+        raise ContainerHostError("The private load folder is outside the backed-up production storage.")
+    database = work / "plain" / "database"
+    work_mount = Mount("/work", str(work), type="bind")
+    mounts = [work_mount, legacy_mount(source.database_path, "/old"), Mount(DATA_PATH, str(database), type="bind")]
+    command = ["bash", "-ec", PREPARE_COPY, "prepare", DIRECT_LOAD, source.login, source.database]
+    run_loader(host, image, command, mounts, work)
+    run_loader(
+        host,
+        OVERLAY_IMAGE,
+        ["python3", "-c", FILE_CHECK, files("launchplane").joinpath("pair_files.py").read_text()],
+        [work_mount, legacy_mount(source.filestore_path, "/old")],
+        work,
+    )

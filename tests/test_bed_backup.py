@@ -19,6 +19,15 @@ def test_release_overlay_and_pbs_restore_use_the_deployed_storage() -> None:
         pytest.fail(error.stderr or error.stdout, pytrace=False)
 
 
+def test_worker_loads_the_stopped_legacy_pair_on_the_same_host() -> None:
+    probe = Path(__file__).with_name("bed_legacy_load.py").read_text()
+    assert TK.database is not None
+    try:
+        odoo_exec("worker", "/venv/bin/python", "-", TK.database.image, given=probe)
+    except CalledProcessError as error:
+        pytest.fail(error.stderr or error.stdout, pytrace=False)
+
+
 EGRESS_PROOF = """
 from contextlib import closing, suppress
 from ipaddress import IPv4Address

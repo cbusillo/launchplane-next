@@ -1,0 +1,97 @@
+from contextlib import closing
+from time import monotonic
+from uuid import uuid4
+
+from docker.types import Mount
+
+from launchplane.container_host import ContainerHost
+from launchplane.data_set import DATA_PATH, PSQL
+from launchplane.instance import new_generation
+from launchplane.legacy_load import StoppedPair, load_stopped_pair
+from launchplane.storage import OVERLAY_IMAGE
+
+SEED = f"""
+install -d -m 0700 -o postgres -g postgres "$PGDATA"
+gosu postgres initdb -A trust >/dev/null
+gosu postgres pg_ctl -o "-c listen_addresses=" -w start >/dev/null
+{PSQL} --dbname=postgres <<'SQL'
+CREATE DATABASE legacy;
+SQL
+{PSQL} --dbname=legacy <<'SQL'
+CREATE TABLE crm_lead (id serial PRIMARY KEY, name text);
+CREATE TABLE ir_attachment (store_fname text, checksum text);
+INSERT INTO crm_lead(name) VALUES ('Lead before pause');
+SELECT setval('crm_lead_id_seq', 42);
+INSERT INTO ir_attachment VALUES ('aa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'a94a8fe5ccb19ba61c4c0873d391e987982fbbd3');
+SQL
+gosu postgres pg_ctl -m fast -w stop >/dev/null
+realpath --relative-to={DATA_PATH} "$PGDATA"
+"""  # noqa: S608 fixed SQL for this fixture
+CHECK = f"""
+gosu postgres pg_ctl -o "-c listen_addresses=" -w start >/dev/null
+trap 'gosu postgres pg_ctl -m fast -w stop >/dev/null' EXIT
+{PSQL} --dbname=app <<'SQL'
+SELECT name FROM crm_lead;
+SELECT last_value FROM crm_lead_id_seq;
+SELECT tableowner FROM pg_tables WHERE tablename='crm_lead';
+SQL
+"""  # noqa: S608 fixed SQL for this fixture
+
+
+def inside(host: ContainerHost, image: str, command: list[str], mounts: list[Mount]) -> bytes:
+    return host.client.containers.run(image, command, mounts=mounts, network_mode="none", remove=True)
+
+
+def exercise(host: ContainerHost, image: str) -> None:
+    storage = host.lane_storage()
+    generation = new_generation()
+    legacy = f"legacy-{uuid4().hex}"
+    target = f"adopted-{generation}"
+    owner = "local-rehearsal/production"
+    source_folder, target_folder = storage.directory(legacy), storage.directory(target)
+    for part in ("database", "files"):
+        storage.overlay("prepare", legacy, part, owner)
+    try:
+        database = source_folder / "plain" / "database"
+        cluster = inside(host, image, ["bash", "-ec", SEED], [Mount(DATA_PATH, str(database), type="bind")])
+        filestore = source_folder / "plain" / "files"
+        inside(
+            host,
+            OVERLAY_IMAGE,
+            ["sh", "-ec", "mkdir -p /old/aa; printf test > /old/aa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+            [Mount("/old", str(filestore), type="bind")],
+        )
+        storage.overlay("prepare", target, "database", owner)
+        storage.overlay("prepare", target, "files", owner)
+        started = monotonic()
+        source = StoppedPair(database / cluster.decode().strip().splitlines()[-1], filestore, "postgres", "legacy")
+        load_stopped_pair(host, source, image, target_folder)
+        observed = inside(
+            host, image, ["bash", "-ec", CHECK], [Mount(DATA_PATH, str(target_folder / "plain" / "database"), type="bind")]
+        )
+        assert observed.splitlines() == [b"Lead before pause", b"42", b"app"], observed
+        saved = inside(
+            host,
+            OVERLAY_IMAGE,
+            ["cat", "/files/filestore/app/aa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+            [Mount("/files", str(target_folder / "plain" / "files"), type="bind", read_only=True)],
+        )
+        assert saved == b"test"
+        print(f"Stopped-source copy, load and readback took {monotonic() - started:.2f}s.")  # noqa: T201
+    finally:
+        for name in (target, legacy):
+            storage.overlay("remove", name, "record", owner)
+        for name in (target, legacy):
+            assert storage.owner(name) == ""
+
+
+def main(image: str) -> None:
+    host = ContainerHost.from_environment()
+    with closing(host.client):
+        exercise(host, image)
+
+
+if __name__ == "__main__":
+    import sys
+
+    main(sys.argv[1])

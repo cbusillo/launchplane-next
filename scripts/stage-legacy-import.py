@@ -1,30 +1,23 @@
 import argparse
 import json
 import os
-import re
 import shlex
-import shutil
 import subprocess
 import tarfile
-from contextlib import closing
 from datetime import UTC, datetime
-from hashlib import file_digest, sha1, sha256
+from hashlib import file_digest, sha256
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 from time import monotonic
 from uuid import uuid4
 
-import docker
 from pydantic import AwareDatetime, TypeAdapter
 
-from launchplane.adoption import AdoptionSource, record_adoption
-from launchplane.container_host import ContainerHost
 from launchplane.data_set import DATA_PATH, DATABASE_NAME, PSQL, SET_UP_COMPLETE, SET_UP_SCRIPT
-from launchplane.docker_answers import ContainerHostError
 from launchplane.guest_backup import Archive
 from launchplane.legacy_import import CheckedCapture, LegacyImportError
-from launchplane.overlay_copy import pair_digest
-from launchplane.storage import DATA
+from launchplane.legacy_load import ATTACHMENT_SQL
+from launchplane.pair_files import PairError, copy_filestore, verify_attachments
 
 LOAD_POSTGRES = f"""\
 initdb -A trust >/dev/null
@@ -33,10 +26,6 @@ trap "pg_ctl -m fast -w stop >/dev/null" EXIT
 {SET_UP_SCRIPT}
 pg_restore --no-owner --no-acl --role=app --exit-on-error --single-transaction --dbname={DATABASE_NAME}
 printf '%s\\n' "$PGDATA"
-"""
-ATTACHMENT_SQL = """\
-SELECT coalesce(json_agg(json_build_array(store_fname, checksum)), '[]')
-FROM (SELECT DISTINCT store_fname, checksum FROM ir_attachment WHERE store_fname <> '') AS files;
 """
 READ_ATTACHMENTS = f"""\
 {PSQL} --dbname={DATABASE_NAME} <<'SQL'
@@ -115,40 +104,6 @@ def check_loaded_cluster(database: Path, data_directory: PurePosixPath, *, produ
         raise LegacyImportError("The staged database setup did not complete.")
 
 
-def copy_filestore(source: Path, destination: Path) -> None:
-    destination.mkdir(parents=True)
-    for folder in (destination, destination.parent, destination.parent.parent):
-        os.chown(folder, 1000, 1000)
-    for path in source.iterdir():
-        if path.name in {"checklist", "upload"} and path.is_dir() and not path.is_symlink():
-            continue
-        if not re.fullmatch(r"[0-9a-f]{2}", path.name) or path.is_symlink() or not path.is_dir():
-            raise LegacyImportError("The captured filestore contains an unexpected path.")
-        bucket = destination / path.name
-        bucket.mkdir()
-        os.chown(bucket, 1000, 1000)
-        for item in path.iterdir():
-            if not re.fullmatch(path.name + r"[0-9a-f]{38}", item.name) or item.is_symlink() or not item.is_file():
-                raise LegacyImportError("The captured filestore contains an unexpected file.")
-            copied = bucket / item.name
-            shutil.copyfile(item, copied)
-            os.chown(copied, 1000, 1000)
-
-
-def verify_attachments(filestore: Path, attachments: list[tuple[str, str]]) -> None:
-    for name, checksum in attachments:
-        if not re.fullmatch(r"[0-9a-f]{2}/[0-9a-f]{40}", name):
-            raise LegacyImportError("A loaded attachment has an invalid filestore path.")
-        path = filestore / name
-        try:
-            with path.open("rb") as stream:
-                actual = file_digest(stream, lambda: sha1(usedforsecurity=False)).hexdigest()
-        except OSError as error:
-            raise LegacyImportError(f"Attachment {name} is missing from the paired filestore.") from error
-        if actual != checksum:
-            raise LegacyImportError(f"Attachment {name} does not match the paired filestore.")
-
-
 def stage(arguments: argparse.Namespace) -> str:
     archive = newest_checked(arguments.catalog, arguments.volume, arguments.guest)
     if arguments.destination.resolve() != arguments.destination or not arguments.destination.is_dir():
@@ -169,40 +124,22 @@ def stage(arguments: argparse.Namespace) -> str:
         )
         loaded = monotonic() - started
         filestore = work / "plain/files/filestore" / DATABASE_NAME
-        copy_filestore(arguments.filestore.resolve(strict=True), filestore)
+        try:
+            copy_filestore(arguments.filestore.resolve(strict=True), filestore)
+            if arguments.production_pair:
+                verify_attachments(filestore, attachments)
+        except PairError as error:
+            raise LegacyImportError(str(error)) from error
         if arguments.production_pair:
-            verify_attachments(filestore, attachments)
             capture = sha256(archive.volid.encode()).hexdigest()[:16]
             name = f"live-{capture}-{uuid4().hex}"
             plain = work / "plain"
             plain.chmod(0o700)
-            adoption = getattr(arguments, "adoption", None)
-            if adoption:
-                name = publish_adoption(work, adoption, archive, arguments.registration, arguments.destination)
-            else:
-                publish_pair(plain, arguments.destination / name)
+            publish_pair(plain, arguments.destination / name)
         else:
             name = package_for_testing(work, arguments.destination, arguments.registration, archive)
     print(f"PostgreSQL load took {loaded:.1f}s. Filestore and staging took {monotonic() - started - loaded:.1f}s.")  # noqa: T201
     return name
-
-
-def publish_adoption(work: Path, configuration: Path, archive: Archive, registration: int, destination: Path) -> str:
-    if destination != Path(DATA):
-        raise LegacyImportError("An adoption pair must be staged on the delegated production data mount.")
-    source = AdoptionSource.model_validate_json(configuration.read_bytes())
-    capture = CheckedCapture(
-        registration=registration,
-        guest=archive.vmid,
-        volume=archive.volid,
-        capture=datetime.fromtimestamp(archive.ctime, UTC),
-        archive_sha256=pair_digest(work / "plain"),
-    )
-    with closing(docker.from_env()) as client:
-        proof = record_adoption(ContainerHost(client, "local"), source, capture)
-    (work / "checked.json").write_text(proof.model_dump_json())
-    publish_pair(work, destination / proof.stage)
-    return proof.stage
 
 
 def publish_pair(plain: Path, destination: Path) -> None:
@@ -255,16 +192,13 @@ def main() -> None:
     parser.add_argument("--destination", type=Path, required=True)
     parser.add_argument("--production-pair", action="store_true", help="Write a detached pair without issuing a testing receipt.")
     parser.add_argument("--writers-stopped-at", help="Time the source writers stopped, in ISO 8601 with a UTC offset.")
-    parser.add_argument("--adoption", type=Path, help="Bind the production pair to the stopped site and its saved route.")
     arguments = parser.parse_args()
-    if arguments.adoption and not arguments.production_pair:
-        parser.error("--adoption requires --production-pair")
     os.umask(0o022)
     try:
         if arguments.writers_stopped_at is not None:
             arguments.writers_stopped_at = TypeAdapter(AwareDatetime).validate_python(arguments.writers_stopped_at)
         print(stage(arguments))  # noqa: T201
-    except (ContainerHostError, ValueError) as error:
+    except ValueError as error:
         parser.exit(1, f"{error}\n")
 
 
