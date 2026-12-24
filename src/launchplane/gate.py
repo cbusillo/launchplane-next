@@ -195,14 +195,21 @@ class Gate:
         return self.root / GATE_FOLDER_NAME
 
     # A command that does not come back with an answer has given none: it is never taken as none.
-    def ask[T](self, told: Callable[[str], T | None], web_address: str, generation: str, *asked: str | int | PurePosixPath) -> T:
+    def ask[T](
+        self,
+        told: Callable[[str], T | None],
+        web_address: str,
+        generation: str,
+        *asked: str | int | PurePosixPath,
+        public_host: str | None = None,
+    ) -> T:
         passed = [str(self.folder), web_address, generation, *map(str, asked)]
         with self.reading:
             result = self.host.run_in(self.container, ["flock", str(self.root), "sh", "-c", SCRIPT, "sh", *passed])
         if result.exit_code == ROUTE_CHANGED:
             raise GateRouteChanged("The staged maintenance route changed before the switch.")
         if result.exit_code == ADDRESS_TAKEN:
-            raise GateAddressTaken(f"Another route on this host still serves {asked[-1]}. Move or retire that lane first.")
+            raise GateAddressTaken(f"Another route on this host still serves {public_host}. Move or retire that lane first.")
         answer = told(result.output) if result.succeeded else None
         if answer is None:
             raise GateError(
@@ -231,7 +238,17 @@ class Gate:
         expected_route: str = "",
     ) -> Answer:
         return self.ask(
-            answer_from, web_address, generation, "switch", attempt, candidate, text, route, public_host or "", expected_route
+            answer_from,
+            web_address,
+            generation,
+            "switch",
+            attempt,
+            candidate,
+            text,
+            route,
+            public_host or "",
+            expected_route,
+            public_host=public_host,
         )
 
     def abandon(self, web_address: str, generation: str) -> Answer:
@@ -268,4 +285,5 @@ class Gate:
             text,
             route,
             public_host or "",
+            public_host=public_host,
         )
