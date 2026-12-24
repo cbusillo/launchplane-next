@@ -1028,6 +1028,13 @@ class TestReleaseReviews(HttpCase):
             release_reviews.match_review(review, replace(reading, proof=replace(invitation, adoption=changed)))
         with cast(TestCase, self).assertRaises(NotFound):
             release_reviews.review_for(self.env(user=self.other.ids[0], su=False), review.ids[0])
+        self._sign_in(self.client)
+        with patch.object(release_reviews, "shown_status", return_value={}):
+            page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+        self.assertEqual(page.status_code, 200)
+        document = document_fromstring(page.content)
+        self.assertIn(f"in {proof.pause_seconds:.1f} seconds", document.text_content())
+        self.assertIn("The actual pause can differ.", document.text_content())
         reply = release_reviews.save_decision(self.store, current_client, review.ids[0], "accept", "", reading)
         self.assertEqual(reply.status, 202)
         request = records(self.env, MoveRequest).search([("release_review_id", "=", review.ids[0])]).ensure_one()

@@ -94,7 +94,7 @@ class ReleaseReview(models.Model):
         if not accepting and records(self.env, MoveRequest).search_count(
             [
                 ("product_id", "=", self["product_id"].id),
-                ("id", ">", self["baseline_id"].id),
+                ("id", ">", self["baseline_id"].id or 0),
                 ("build", "=", self.build),
                 "|",
                 ("release_review_id.production_use", "in", [FIRST_LIVE_RELEASE, LIVE]),
