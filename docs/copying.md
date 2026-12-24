@@ -80,3 +80,54 @@ qualifies as the managed production backup for a release.
 `odoo.testing.public_photos` maps a controller photo model to its binary `field`
 and listing `parent`. The parent supplies `_display_enabled` and `_visitor_domain(website)`.
 For a website import, set `odoo.testing.image_detail` to a local detail path or a slash-terminated index path with detail links.
+
+## Stage a live Odoo pair on a throwaway guest
+
+Use invented data. The staging step prepares the database and filestore while
+the destination has no application listener. It cannot open a lane or create
+an accepted release.
+
+Before the pause, check the guest and the backed-up data mount, the latest
+checked archive, free space for both pairs, and the inverse for the visitor
+route. Keep the source serving while you preload the compatible Odoo and
+PostgreSQL images. Give the managed layout its own paths, network, listener and
+database logins. Keep the destination route closed and its outside connections
+off. Keep the existing external health check on the serving site.
+
+Before the pause, check the source's file-backed attachments and confirm that
+it has one application owner and needs no separate database grants. At the
+pause, serve the back-soon response. Hold every old deploy and restart path,
+stop the application writers and database, and read back that they are stopped.
+Record the time and take and verify a new PBS archive of that stopped pair. The
+archive checked before the pause is the safety backup. Recover PostgreSQL on a
+private copy of the final archive, export with `pg_dump -Fc`, and use the
+filestore from that same archive. Use the same PostgreSQL major, and compare
+database encoding, collation and database-level settings. Use an image that
+keeps PostgreSQL within its managed mount. The loader gives objects and
+filesystem files their managed owners.
+
+Use the stage command above with `--production-pair`, the recorded
+`--writers-stopped-at` time with a UTC offset, and a separate, private staging
+directory on the throwaway guest. The loader checks every file-backed
+attachment against the database. It copies the committed filestore buckets
+and leaves Odoo's temporary uploads and garbage-collection checklist behind.
+The result is a detached `live-…` directory
+holding `database` and `files`. It has no testing receipt and testing cannot
+open it. Retry an interrupted load from the same stopped capture after checking
+for a completed pair from that attempt and clearing any partial `.legacy-…`
+directory once its loader container has stopped. Compare the candidate with
+the stopped source, including rows, sequence values, ownership, attachment
+bytes and the last write. Keep the original data and its verified backup until
+the retention decision.
+
+Only reopen the old route before the candidate can take writes, after fencing
+the candidate and reading the unchanged source back. After the route opens,
+check for candidate writes and effects before contemplating that return. An
+uncertain result or any new write keeps the old writer fenced. Preserve the
+current pair. Restore a whole guest stopped and isolated, with Docker, other
+legacy launch paths and network access fenced before its first boot.
+
+A later release-review step must bind the accepted build and settings to the
+observed source, the verified final pair, the backed-up destination mount, the
+writer fence and the route inverse. It must re-read those facts before opening
+the route and record when and how a return is still safe.
