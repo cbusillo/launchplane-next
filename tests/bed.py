@@ -1,3 +1,4 @@
+import errno
 import http.client
 import json
 import logging
@@ -24,6 +25,7 @@ import pytest
 
 from launchplane.judge import Shown, Standing
 from launchplane.proxy import PRODUCT_HTTPS_PORT
+from launchplane.record import ENDED, Stands
 from launchplane.secret_boundary import cleaned
 from tests.backup_fixture import Bed
 from tests.watch import control_data_command
@@ -40,6 +42,8 @@ CONTROL_ADDRESS, CONTROL_PORT = CONTROL.hostname or "", CONTROL.port or 80
 
 PAUSE_THAT_KEEPS_CLIENT_PORTS_FREE = 0.02
 SCRATCH_DOCKER_PORT = int(os.getenv("LAUNCHPLANE_TEST_DOCKER_PORT", "2396"))
+REQUEST_WAIT_SECONDS = 240
+ADMISSION_WAIT_SECONDS = 120
 
 needs_test_bed = pytest.mark.skipif(
     not LAUNCHPLANE_URL, reason="needs the test bed: set LAUNCHPLANE_URL, e.g. http://launchplane.shiny:8701"
@@ -196,12 +200,12 @@ def ask_for_admission(
 
 # A call that changes a lane is kept as a request. The tests wait for it to end, and so read the answer it ended with.
 def ask_and_wait(
-    path: str, body: dict[str, Any], timeout: float = 120, headers: dict[str, str] | None = None
+    path: str, body: dict[str, Any], timeout: float | None = None, headers: dict[str, str] | None = None
 ) -> tuple[int, dict[str, Any]]:
-    status, admitted = ask_for_admission(path, body, timeout=timeout, headers=headers)
+    status, admitted = ask_for_admission(path, body, timeout=ADMISSION_WAIT_SECONDS if timeout is None else timeout, headers=headers)
     if status != 202:
         return status, admitted
-    result = request_ended(admitted["id"], seconds=timeout)
+    result = request_ended(admitted["id"], seconds=REQUEST_WAIT_SECONDS if timeout is None else timeout)
     if result["stands"] == "done":
         return 200, result["answer"]
     return (422, result["answer"]) if result["answer"] is not None else (503, {"error": result["error"]})
@@ -425,21 +429,44 @@ def unfinished_requests() -> list[dict[str, Any]]:
     return body["unfinished"]
 
 
-def request_ended(request: int, *, seconds: float = 120, with_answer: bool = False) -> dict[str, Any]:
-    result: dict[str, Any] = {}
+def lost_progress_connection(error: OSError) -> bool:
+    if isinstance(error, urllib.error.HTTPError):
+        return False
+    reason: object = error.reason if isinstance(error, urllib.error.URLError) else error
+    return (
+        isinstance(reason, (ConnectionError, TimeoutError))
+        or (isinstance(reason, socket.gaierror) and reason.errno == socket.EAI_AGAIN)
+        or (
+            isinstance(reason, OSError)
+            and reason.errno in (errno.ENETDOWN, errno.ENETRESET, errno.ENETUNREACH, errno.EHOSTDOWN, errno.EHOSTUNREACH)
+        )
+    )
 
-    def has_ended() -> bool:
-        nonlocal result
-        status, result = ask(f"/requests/{request}")
-        if status == 503:
-            return False
-        assert status == 200, result
-        if result["stands"] == "done":
-            return not with_answer or isinstance(result["answer"], dict)
-        return result["stands"] in ("failed", "cancelled", "replaced")
 
-    wait_for(has_ended, seconds=seconds)
-    return result
+def request_ended(request: int, *, seconds: float = REQUEST_WAIT_SECONDS, with_answer: bool = False) -> dict[str, Any]:
+    deadline = time.monotonic() + seconds
+    disconnected: OSError | None = None
+    stands: Stands | None = None
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            status, result = ask(f"/requests/{request}", timeout=min(60, remaining))
+        except OSError as error:
+            if not lost_progress_connection(error):
+                raise
+            disconnected = error
+        else:
+            assert status == 200, (status, result)
+            stands = Stands(result["stands"])
+            disconnected = None
+            if stands in ENDED:
+                if stands is not Stands.DONE or not with_answer or isinstance(result["answer"], dict):
+                    return result
+                assert result["answer"] is None, result
+        time.sleep(min(0.1, max(0, deadline - time.monotonic())))
+    if disconnected is not None:
+        disconnected.add_note(f"Could not read request {request} at the end of its {seconds:g} s wait.")
+        raise disconnected
+    raise AssertionError(f"Waited {seconds:g} s for request {request} to end. Last standing: {stands}.")
 
 
 def kill_once(call: Callable[[], object], seen: Callable[[], bool], kill: Callable[[], None] = kill_launchplane) -> None:

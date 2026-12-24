@@ -1,3 +1,4 @@
+import errno
 import json
 import os
 import socket
@@ -10,6 +11,7 @@ from pathlib import Path
 from threading import Thread
 from types import SimpleNamespace
 from unittest.mock import Mock
+from urllib.error import URLError
 from urllib.parse import urlunsplit
 
 import pytest
@@ -39,6 +41,69 @@ def test_control_failure_reports_stderr_without_the_test_bearer(
     notes = "\n".join(failed.value.__notes__)
     assert "guard is busy" in notes
     assert "disposable-test-bearer" not in notes
+
+
+@pytest.mark.parametrize(
+    "failure", [OSError(errno.EHOSTUNREACH, "No route to host"), URLError(OSError(errno.EHOSTUNREACH, "No route to host"))]
+)
+def test_request_progress_recovers_after_a_dropped_connection(monkeypatch: pytest.MonkeyPatch, failure: OSError) -> None:
+    done = {"stands": "done", "answer": {"outcome": "switched"}}
+    read = Mock(side_effect=[failure, (200, done)])
+    monkeypatch.setattr(bed, "ask", read)
+
+    assert bed.request_ended(41, seconds=1) == done
+    assert [called.args for called in read.call_args_list] == [("/requests/41",)] * 2
+
+
+def test_request_progress_deadline_reports_the_connection_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = 0.0
+
+    def sleep(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+
+    failure = URLError(OSError(errno.EHOSTUNREACH, "No route to host"))
+    read = Mock(side_effect=failure)
+    monkeypatch.setattr(bed, "time", SimpleNamespace(monotonic=lambda: now, sleep=sleep))
+    monkeypatch.setattr(bed, "ask", read)
+
+    with pytest.raises(URLError, match="No route to host") as expired:
+        bed.request_ended(41, seconds=0.2)
+
+    assert expired.value is failure
+    assert "request 41" in " ".join(expired.value.__notes__)
+    assert [called.kwargs["timeout"] for called in read.call_args_list] == pytest.approx([0.2, 0.1])
+
+
+@pytest.mark.parametrize("status", [404, 503])
+def test_request_progress_reports_http_errors_without_retrying(monkeypatch: pytest.MonkeyPatch, status: int) -> None:
+    read = Mock(return_value=(status, {"error": "request endpoint unavailable"}))
+    monkeypatch.setattr(bed, "ask", read)
+
+    with pytest.raises(AssertionError, match=str(status)):
+        bed.request_ended(41, seconds=1)
+
+    read.assert_called_once()
+
+
+def test_request_progress_reports_an_unknown_standing(monkeypatch: pytest.MonkeyPatch) -> None:
+    read = Mock(return_value=(200, {"stands": "unexpected"}))
+    monkeypatch.setattr(bed, "ask", read)
+
+    with pytest.raises(ValueError, match="unexpected"):
+        bed.request_ended(41, seconds=1)
+
+    read.assert_called_once()
+
+
+def test_lane_change_is_not_resent_after_a_connection_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    send = Mock(side_effect=URLError(OSError(errno.EHOSTUNREACH, "No route to host")))
+    monkeypatch.setattr(bed, "ask", send)
+
+    with pytest.raises(URLError, match="No route to host"):
+        bed.ask_and_wait("/lanes/example/testing/move", {"run": 1})
+
+    send.assert_called_once()
 
 
 def test_bed_clients_keep_host_headers_when_name_lookups_fail(monkeypatch: pytest.MonkeyPatch) -> None:
