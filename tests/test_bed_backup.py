@@ -1,10 +1,12 @@
+import json
 from pathlib import Path
 from subprocess import CalledProcessError
 
 import pytest
 
 from tests.bed import needs_test_bed, odoo_exec, odoo_shell
-from tests.odoo_product import TK
+from tests.odoo_product import TK, first_start_product
+from tests.recorded_git_host import LATER_RUN, RUN, build_of
 
 pytestmark = needs_test_bed
 
@@ -54,7 +56,7 @@ with closing(host.client):
         fixture.reload()
         address = fixture.attrs["NetworkSettings"]["Networks"][EGRESS_OUTSIDE]["IPAddress"]
         endpoint = TestEndpoint(hostname="allowed.fixture", address=IPv4Address(address), port=9443)
-        network = host.ensure_testing_egress(name, (endpoint,))
+        network = host.ensure_egress(name, (endpoint,))
         probe = '''
 import socket
 import ssl
@@ -132,7 +134,7 @@ with closing(host.client):
         source.reload()
         address = source.attrs["NetworkSettings"]["Networks"][EGRESS_OUTSIDE]["IPAddress"]
         endpoint = TestEndpoint(hostname="private.fixture", port=5432, address=address, private=True)
-        network = host.ensure_testing_egress(name, (endpoint,))
+        network = host.ensure_egress(name, (endpoint,))
         command = [
             "psql", "--no-password", "-d", "postgres", "-At", "-c",
             "SELECT current_user, value, has_table_privilege(current_user, 'witness', 'INSERT') FROM witness",
@@ -160,3 +162,14 @@ def test_the_private_fixture_answers_through_its_route_and_its_direct_address_st
     proof = PRIVATE_SOURCE_PROOF.replace("image = IMAGE", f"image = {TK.database.image!r}")
     result = odoo_shell(proof, executor=True)
     assert "The private read-only source answered through its declaration, and the direct address was unreachable." in result
+
+
+@pytest.mark.isolated_bed
+def test_production_jobs_and_mail_run_once_through_release_restart_and_rollback() -> None:
+    probe = Path(__file__).with_name("bed_production_jobs.py").read_text()
+    description = first_start_product(modules=("mail",)).model_dump(mode="json")
+    fixture = json.dumps([description, build_of(RUN), build_of(LATER_RUN)])
+    try:
+        odoo_exec("worker", "/venv/bin/python", "-", fixture, given=probe)
+    except CalledProcessError as error:
+        pytest.fail(error.stderr or error.stdout, pytrace=False)

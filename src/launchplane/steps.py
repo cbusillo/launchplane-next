@@ -522,8 +522,12 @@ class Wait(Stop):
     pass
 
 
+@dataclass(frozen=True)
 class ReadPageAgain(Wait):
-    pass
+    once: bool = False
+
+    def remembered(self) -> tuple[ReadPageAgain, ...]:
+        return (self,) if self.once else ()
 
 
 class OperatorWait(Wait):
@@ -592,7 +596,7 @@ type Action = (
     | StartStopped
     | ReadLog
 )
-type Event = Action | Refused | LogRead | Switched | Discarded | Command
+type Event = Action | Refused | LogRead | Switched | Discarded | Command | ReadPageAgain
 
 
 def completed_updates(events: tuple[Event, ...]) -> tuple[Update, ...]:
