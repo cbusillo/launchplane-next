@@ -20,7 +20,7 @@ from tests.bed import (
     server_answering,
     wait_for,
 )
-from tests.website_builds import WEBSITE_A, WEBSITE_B
+from tests.website_builds import WEBSITE_A, WEBSITE_B, website_without_listener
 
 pytestmark = [needs_test_bed, pytest.mark.usefixtures("website_builds")]
 
@@ -29,7 +29,6 @@ LANE = "testing"
 NAME = f"{LANE}.{PRODUCT}.test"
 BUILD_A = WEBSITE_A
 BUILD_B = WEBSITE_B
-BUILD_C = "hashicorp/http-echo:1.0"
 ANSWER_A = "nginx/1.30.6"
 ANSWER_B = "nginx/1.31.8"
 VISIT = partial(server_answering, NAME)
@@ -112,9 +111,10 @@ def test_a_serving_copy_stopped_by_hand_shows_stopped_and_its_name_answers_nothi
 
 @pytest.mark.usefixtures("lane_serving_a")
 def test_a_build_that_fails_its_check_switches_nothing_and_leaves_no_copy() -> None:
+    candidate = website_without_listener()
     with request_loop(VISIT) as loop:
-        status, body = move(BUILD_C)
-    assert (status, body["outcome"]) == (422, "check failed"), body
+        status, body = move(candidate)
+    assert (status, body.get("outcome")) == (422, "check failed"), body
     assert "Connection refused" in body["error"]
     assert loop.failures == []
     assert loop.answers_in_order() == [ANSWER_A]

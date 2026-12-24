@@ -14,6 +14,9 @@ on:
           - hosted
           - public-odoo
           - production-release
+      group:
+        description: Run one group from the committed hosted plan
+        type: string
 
 permissions:
   contents: read
@@ -30,6 +33,7 @@ jobs:
       - id: plan
         env:
           BED_SUITE: ${{ inputs.suite || 'hosted' }}
+          BED_GROUP: ${{ inputs.group }}
         run: |
           case "$BED_SUITE" in
             hosted) groups=$(jq -c 'keys' tests/answers/hosted-bed-groups.json) ;;
@@ -37,6 +41,12 @@ jobs:
             production-release) groups=$(jq -c 'keys | map(select(startswith("production-release-")))' tests/answers/hosted-bed-groups.json) ;;
             *) printf 'Unknown bed suite: %s\n' "$BED_SUITE" >&2; exit 2 ;;
           esac
+          if [[ -n "$BED_GROUP" ]]; then
+            if ! groups=$(jq -ce --arg group "$BED_GROUP" 'select(index($group)) | [$group]' <<< "$groups"); then
+              printf 'Bed group %s is outside the %s suite.\n' "$BED_GROUP" "$BED_SUITE" >&2
+              exit 2
+            fi
+          fi
           printf 'groups=%s\n' "$groups" >> "$GITHUB_OUTPUT"
 
   hosted-bed-trial:

@@ -38,6 +38,7 @@ from tests.bed import (
     request_loop,
     server_answering,
     wait_for,
+    wait_for_checkpoint,
     wait_until_stopped_at,
 )
 from tests.bed_odoo import publisher_directory, serve_recorded_git_host, stop_recorded_git_host
@@ -118,8 +119,8 @@ def point_reached(point: str) -> bool:
     return on_control(f"test -f {path} && echo reached || true").strip() == "reached"
 
 
-def reached(point: str) -> None:
-    wait_for(lambda: point_reached(point), seconds=60)
+def reached(point: str, seconds: float = 60, *, request: int | None = None) -> None:
+    wait_for_checkpoint(point, lambda: point_reached(point), seconds, request=request)
 
 
 @contextmanager

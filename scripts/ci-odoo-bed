@@ -14,12 +14,15 @@ fi
 scratch_dir=$(mktemp -d)
 control=lp-tb300
 scratch=lp-tb300-host
+mirror=launchplane-hosted-image-mirror
 started=$SECONDS
 cleanup() {
     for guest in "$control" "$scratch"; do
         { sudo lxc exec "$guest" -- sh -c 'systemctl --failed --no-pager; docker ps -a'; } > "$out/$guest-status.log" 2>&1 || true
     done
     sudo lxc delete --force "$control" "$scratch" >/dev/null 2>&1 || true
+    sudo docker logs "$mirror" > "$out/image-mirror.log" 2>&1 || true
+    sudo docker rm --force "$mirror" >/dev/null 2>&1 || true
     printf 'Total seconds: %d\n' "$((SECONDS - started))" >> "$out/timing.txt"
     rm -rf "$scratch_dir"
 }
@@ -29,6 +32,10 @@ if ! snap list lxd >/dev/null 2>&1; then sudo snap install lxd --channel=5.21/st
 sudo lxd waitready --timeout=120
 sudo lxd init --auto --storage-backend dir
 sudo lxc remote add ci-images https://images.lxd.canonical.com --protocol=simplestreams
+mirror_address=$(sudo lxc network get lxdbr0 ipv4.address)
+mirror_address=${mirror_address%%/*}
+sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted bash scripts/hosted-image-mirror \
+    start "$mirror_address" tests/answers/hosted-image-pins.txt
 if sudo iptables -S DOCKER-USER >/dev/null 2>&1; then
     sudo iptables -I DOCKER-USER -i lxdbr0 -j ACCEPT
     sudo iptables -I DOCKER-USER -o lxdbr0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
@@ -65,6 +72,8 @@ prepare() {
         docker compose config --help | grep -F -- --environment >/dev/null
         install -d -m 0700 /root/.ssh
     '
+    sudo lxc exec "$guest" -- env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted \
+        bash -s -- configure "$mirror_address" < scripts/hosted-image-mirror
     sudo lxc file push --uid=0 --gid=0 --mode=0600 "$scratch_dir/key.pub" "$guest/root/.ssh/authorized_keys"
     printf '%s\n' "$allocation" | sudo lxc exec "$guest" -- sh -ec 'umask 077; cat > /etc/launchplane-bed-allocation'
 }

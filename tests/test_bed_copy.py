@@ -1,22 +1,23 @@
 import hashlib
 import json
 import shlex
-import subprocess
-from collections.abc import Iterator
-from contextlib import ExitStack
-from http.client import HTTPException
+from collections.abc import Generator, Iterator
+from contextlib import ExitStack, contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
 import pytest
 
 from tests.bed import (
-    UnexpectedAnswer,
+    CHECKPOINT_READ_ERRORS,
+    CheckpointTimeout,
     ask,
     ask_and_wait,
+    checkpoint_failure,
     crash_odoo_service,
     describe_bed_product,
-    executor_container,
+    event_timeline,
     needs_test_bed,
     odoo_directory,
     odoo_shell,
@@ -25,6 +26,7 @@ from tests.bed import (
     read_product_running,
     request_ended,
     wait_for,
+    wait_for_checkpoint,
 )
 from tests.bed_data import remove_fixture_lane
 from tests.bed_odoo import (
@@ -57,6 +59,7 @@ ADDON_ROOTS = ["/opt/launchplane/addons", "/odoo/addons", "/odoo/odoo/addons"]
 COPY = f"/lanes/{PRODUCT}/{LANE}/copy"
 ATTACHMENT = hashlib.sha256(LEAD_BYTES).hexdigest()
 BACK_SOON = "503"
+FULL_COPY_CHECKPOINT_SECONDS = 75
 
 
 def site_status() -> str:
@@ -191,7 +194,7 @@ def test_a_lost_clone_reply_reuses_the_whole_copy_and_never_freezes_the_original
         key = {"Idempotency-Key": str(uuid4())}
         status, kept = ask(COPY, {}, headers=key)
         assert status == 202, kept
-        reached("after-CloneDataSet")
+        reached("after-CloneDataSet", seconds=FULL_COPY_CHECKPOINT_SECONDS, request=kept["id"])
         duplicate_status, duplicate = ask(COPY, {}, headers={"Idempotency-Key": str(uuid4())})
         assert (duplicate_status, duplicate["id"]) == (202, kept["id"])
         [clone] = [each for each in copies_of(PRODUCT, LANE) if each["generation"] == kept["generation"]]
@@ -203,7 +206,7 @@ def test_a_lost_clone_reply_reuses_the_whole_copy_and_never_freezes_the_original
         assert on_scratch(f"docker inspect -f '{{{{.State.Status}}}} {{{{.State.ExitCode}}}}' {source}").strip() == "exited 0"
         assert on_scratch(f"docker inspect -f '{{{{.State.Status}}}}' {serving['instance']}").strip() == "exited"
         crash_odoo_service("worker")
-        reach_copy_resume(kept["id"])
+        reached("after-resume", request=kept["id"])
         wait_for(lambda: site_status() == "200", seconds=30)
         assert read_lane(PRODUCT, LANE) == serving
         SignedIn(PRODUCT, LANE).write("after the kill")
@@ -248,52 +251,53 @@ def lose_next_inventory(holds: ExitStack, data_set: str) -> None:
 
 
 def assert_waiting_for_inventory(number: int) -> None:
-    reached("lose-inventory")
+    reached("lose-inventory", request=number)
     detail = f"/requests/{number}"
-    wait_for(lambda: point_reached("reread-inventory") or ask(detail)[1]["stands"] != "working", seconds=120)
+    wait_for_checkpoint(
+        "reread-inventory or request no longer working",
+        lambda: point_reached("reread-inventory") or ask(detail)[1]["stands"] != "working",
+        120,
+        request=number,
+    )
     pending = ask(detail)[1]
     assert pending["stands"] == "working", (pending["stands"], pending["answer"])
     assert point_reached("reread-inventory")
 
 
-def reach_copy_resume(number: int) -> None:
-    try:
-        reached("after-resume")
-    except AssertionError as error:
-        try:
-            status, request = ask(f"/requests/{number}", timeout=5)
-            error.add_note(f"Copy request {number} at after-resume timeout (HTTP {status}): {json.dumps(request)}")
-        except (OSError, ValueError, AssertionError, HTTPException, UnexpectedAnswer) as unavailable:
-            error.add_note(f"Could not read copy request {number} at after-resume timeout: {type(unavailable).__name__}")
-        try:
-            worker = shlex.quote(executor_container(timeout=10))
-            logs = on_control(f"timeout 8 docker logs --timestamps --tail 100 {worker} 2>&1", timeout=10)
-            error.add_note(f"Worker log at after-resume timeout:\n{logs}")
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as unavailable:
-            partial = unavailable.stdout or ""
-            if isinstance(partial, bytes):
-                partial = partial.decode(errors="replace")
-            error.add_note(f"Worker log read at after-resume timeout failed: {unavailable}\n{partial}")
-        except (OSError, ValueError) as unavailable:
-            error.add_note(f"Could not read worker log at after-resume timeout: {type(unavailable).__name__}")
-        raise
-
-
 @pytest.mark.usefixtures("lane")
 def test_losing_the_final_inventory_reply_rechecks_the_existing_clone() -> None:
-    with ExitStack() as holds:
+    started = datetime.now(UTC)
+    with armed_for_address("trace-steps", WEB_ADDRESS), ExitStack() as observation, ExitStack() as holds:
         with armed_for_address("after-resume", WEB_ADDRESS):
             status, asked = ask(COPY, {})
             assert status == 202, asked
-            reach_copy_resume(asked["id"])
+            observation.enter_context(follow_timed_out_request(asked["id"], started))
+            reached("after-resume", seconds=FULL_COPY_CHECKPOINT_SECONDS, request=asked["id"])
             wait_for(lambda: site_status() == "200", seconds=30)
             [mounted] = [copy for copy in copies_of(PRODUCT, LANE) if copy["generation"] == asked["generation"]]
             assert mounted["storage_ready"]
             lose_next_inventory(holds, mounted["data_set"])
         assert_waiting_for_inventory(asked["id"])
     ended = request_ended(asked["id"])
+    print(event_timeline(ended))  # noqa: T201
     [clone] = [copy for copy in copies_of(PRODUCT, LANE) if copy["generation"] == asked["generation"]]
     assert (ended["stands"], ended["answer"]["outcome"], ended["answer"]["copied_to"]) == ("done", "copied", clone["data_set"])
+
+
+@contextmanager
+def follow_timed_out_request(number: int, started: datetime) -> Generator[None]:
+    try:
+        yield
+    except CheckpointTimeout as error:
+        try:
+            request_ended(number, seconds=150)
+        except AssertionError as unavailable:
+            error.add_note(f"Could not observe completion after releasing the test holds: {unavailable}")
+        except CHECKPOINT_READ_ERRORS as unavailable:
+            error.add_note(f"Could not observe the request after releasing the test holds: {type(unavailable).__name__}")
+        error.add_note("After releasing the test holds:")
+        checkpoint_failure(error, number, started)
+        raise
 
 
 @pytest.mark.usefixtures("lane")
@@ -316,12 +320,19 @@ def test_updating_move_rereads_the_clone_after_its_network_exists_and_before_its
     fixture_run = 1
     on_control(f"mkdir -p {folder} && cat > {folder}/builds.json", given=json.dumps({fixture_run: candidate}))
     serve_recorded_git_host()
+    started = datetime.now(UTC)
     try:
-        with ExitStack() as after_update, armed_for_address("after-Update", WEB_ADDRESS):
+        with (
+            armed_for_address("trace-steps", WEB_ADDRESS),
+            ExitStack() as observation,
+            ExitStack() as after_update,
+            armed_for_address("after-Update", WEB_ADDRESS),
+        ):
             with ExitStack() as before_database, armed_for_address("after-CreateDataSetNetwork", WEB_ADDRESS):
                 status, asked = ask(f"/lanes/{PRODUCT}/{LANE}/move", {"run": fixture_run})
                 assert status == 202 and asked["build"] == candidate
-                reached("after-CreateDataSetNetwork")
+                observation.enter_context(follow_timed_out_request(asked["id"], started))
+                reached("after-CreateDataSetNetwork", seconds=FULL_COPY_CHECKPOINT_SECONDS, request=asked["id"])
                 [clone] = [pair for pair in copies_of(PRODUCT, LANE) if pair["generation"] == asked["generation"]]
                 assert len(clone["networks"]) == 1 and clone["databases"] == [] and clone["storage_ready"]
                 lose_next_inventory(before_database, clone["data_set"])
@@ -330,7 +341,7 @@ def test_updating_move_rereads_the_clone_after_its_network_exists_and_before_its
                 assert site_status() == BACK_SOON
                 [waiting] = [pair for pair in copies_of(PRODUCT, LANE) if pair["generation"] == asked["generation"]]
                 assert (waiting["data_set"], waiting["databases"]) == (clone["data_set"], [])
-            wait_for(lambda: point_reached("after-Update"), seconds=180)
+            reached("after-Update", seconds=180, request=asked["id"])
             lose_next_inventory(after_update, clone["data_set"])
             on_control(f"rm -f {shlex.quote(odoo_directory() + '/holds/after-Update.reached')}")
             assert_waiting_for_inventory(asked["id"])
@@ -338,6 +349,7 @@ def test_updating_move_rereads_the_clone_after_its_network_exists_and_before_its
         stop_recorded_git_host()
         on_control(f"rm -f {folder}/builds.json")
     ended = request_ended(asked["id"], seconds=240)
+    print(event_timeline(ended))  # noqa: T201
     assert ended["stands"] == "done", ended
     assert (ended["answer"]["outcome"], ended["answer"]["data_set"]) == ("switched", clone["copy_of"])
     starts = [event["command"] for event in ended["events"] if event["command"] and event["command"]["verb"] == "start"]
