@@ -120,6 +120,7 @@ def lane_state(request: int | None = None, lane: str = LANE) -> dict[str, Any]:
     return {
         "condition": observed["condition"],
         "maintenance": observed["in_maintenance"],
+        "maintenance_page": route["shows_back_soon_page"],
         "route": route["says"],
         "instances": [(part["state"], part["receives_visitors_for"] == address) for part in parts if not part["is_update"]],
         "updates": [part["state"] for part in parts if part["is_update"]],
@@ -239,7 +240,7 @@ def test_2_and_3_an_update_that_fails_on_the_copy_leaves_no_switch_and_the_origi
             state=frozen,
             the_copy=in_the_copy,
         )
-        assert (frozen["condition"], frozen["route"]) == ("work under way", "shows the back soon page")
+        assert frozen["condition"] == "work under way" and frozen["maintenance_page"]
         assert frozen["maintenance"] and not frozen["updates"]
         assert (copy["storage_ready"], copy["networks"], copy["databases"]) == (True, [], [])
         assert (in_the_copy["lead"], in_the_copy["attachment"]) == ("lead", SHA256)
@@ -614,7 +615,7 @@ def test_9_the_update_is_committed_before_the_first_web_process_of_the_new_build
             route=written["route"],
         )
         assert (len(lines_of(ask(f"/requests/{asked['id']}")[1], "switch ")), site_status("/")) == (1, "503")
-        assert written["route"] == "shows the back soon page"
+        assert written["maintenance_page"]
         let_go()
         ended = request_ended(asked["id"])
     after, observed_lane = read_fixture_lane(), lane_state(ended["id"])

@@ -45,6 +45,7 @@ from launchplane.instance import (
     OnHost,
     ProxySeen,
     Reading,
+    RunningBackgroundService,
     Unread,
 )
 from launchplane.job_egress import EGRESS_STAMP, egress_name, egress_revision
@@ -135,7 +136,7 @@ def test_new_testing_routes_are_loaded_before_the_network_is_returned(private: b
 
     monkeypatch.setattr(proxy, "exec_run", probe)
 
-    assert host.ensure_testing_egress(service, endpoints) == name
+    assert host.ensure_egress(service, endpoints) == name
     assert sleeps
     assert not proxy.answers
 
@@ -1056,7 +1057,7 @@ def test_one_state_volume_cannot_switch_bot_or_server_on_restart(tmp_path: Path,
     assert all(value not in str(volumes.get.return_value.attrs) for value in inputs.values())
     host.prepare_build(target)
     monkeypatch.setattr(host, "run_on_bot_state", Mock(return_value=0))
-    monkeypatch.setattr(host, "ensure_testing_egress", Mock(return_value="test-egress"))
+    monkeypatch.setattr(host, "ensure_egress", Mock(return_value="test-egress"))
     options = host.bot_options(target, host.instance_options(target, "earlier", None, None))
     assert options.volumes == {volumes.get.return_value.attrs["Name"]: target.run.files}
     assert options.environment["DISCORD_BLUE_STATE_DIR"] == target.run.files
@@ -1142,7 +1143,7 @@ def test_a_production_bot_needs_a_file_besides_its_saved_session(tmp_path: Path)
 def test_a_bot_starts_through_its_images_own_command_after_the_fresh_start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     host, target = bot_host(tmp_path, monkeypatch)
     monkeypatch.setattr(host, "bot_volume", Mock(return_value="private"))
-    monkeypatch.setattr(host, "ensure_testing_egress", Mock(return_value="egress"))
+    monkeypatch.setattr(host, "ensure_egress", Mock(return_value="egress"))
     options = host.bot_options(target, host.instance_options(target, "fresh", None, None))
     assert (options.entrypoint, options.command) == (
         list(container_host.FRESH_BOT_START),
@@ -1161,7 +1162,7 @@ def test_a_stopped_bots_outdated_connection_is_replaced_but_never_a_running_ones
     fresh = Mock(return_value=0)
     monkeypatch.setattr(host, "run_on_bot_state", fresh)
     monkeypatch.setattr(container_host, "routes_for", Mock(return_value=b"{}"))
-    monkeypatch.setattr(host, "await_testing_egress", Mock())
+    monkeypatch.setattr(host, "await_egress", Mock())
     with pytest.raises(ContainerHostRefused):
         host.bot_egress("shop", "testing", "private", bot.name)
     assert not helper.removed and not fresh.called
@@ -1365,7 +1366,7 @@ def test_a_production_bot_never_connects_on_an_emptied_state_volume(tmp_path: Pa
     production = testing.model_copy(update={"lane": "production"})
     monkeypatch.setattr(host, "bot_volume", Mock(return_value="private"))
     connect = Mock(return_value="egress")
-    monkeypatch.setattr(host, "ensure_testing_egress", connect)
+    monkeypatch.setattr(host, "ensure_egress", connect)
     monkeypatch.setattr(host, "run_on_bot_state", Mock(return_value=1))
     with pytest.raises(ContainerHostRefused, match="no bot files"):
         host.bot_options(production, host.instance_options(production, "candidate", None, None))
@@ -1373,3 +1374,71 @@ def test_a_production_bot_never_connects_on_an_emptied_state_volume(tmp_path: Pa
     monkeypatch.setattr(host, "run_on_bot_state", Mock(return_value=0))
     host.bot_options(production, host.instance_options(production, "candidate", None, None))
     assert connect.call_args.args[1] == container_host.BOT_ENDPOINTS
+
+
+def test_production_jobs_use_their_pair_and_private_settings_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from launchplane.odoo import FILES_PATH, JOBS_COMMAND
+    from tests.odoo_product import TK
+
+    folder = tmp_path / "shop" / "production"
+    folder.mkdir(parents=True)
+    private_value = "invented-production-token"
+    (folder / "feed-v1").write_text(private_value)
+    monkeypatch.setenv("LAUNCHPLANE_PRODUCTION_SETTINGS_DIR", str(tmp_path))
+    product = TK.model_dump(mode="json")
+    product["odoo"]["production_jobs"] = {
+        "connections": {"mail": {"hostname": "relay.example", "address": "10.0.0.2", "private": True, "port": 2525}},
+        "settings": {"FIXTURE_TOKEN": "feed-v1"},
+    }
+    description = Product.model_validate(product)
+    target = TARGET.model_copy(update={"lane": "production", "run": description.run_for("production")})
+    use = replace(LINK, files="d1-files")
+    host = ContainerHost(RecordingDocker().as_client(), "test")
+    run = Mock()
+    monkeypatch.setattr(host, "run_part", run)
+    egress = Mock(return_value="jobs-egress")
+    monkeypatch.setattr(host, "ensure_egress", egress)
+
+    host.start_background_service(target, "shop-web", use, list(JOBS_COMMAND))
+
+    options = run.call_args.args[0]
+    jobs = target.run.jobs
+    assert jobs is not None
+    egress.assert_called_once_with(options.container, jobs.endpoints, verify_routes=True)
+    assert options.volumes == {use.files: FILES_PATH}
+    assert set(options.networks) == {use.network, "jobs-egress"}
+    assert options.environment["FIXTURE_TOKEN"] == private_value
+    assert "FIXTURE_TOKEN" in options.labels[SECRET_VARIABLES_LABEL]
+    for lane in ("production", "testing", "preview-1"):
+        web = host.instance_options(target.model_copy(update={"lane": lane, "run": description.run_for(lane)}), "web", use, None)
+        assert "FIXTURE_TOKEN" not in web.environment
+        assert "jobs-egress" not in web.networks
+    with pytest.raises(ContainerHostRefused):
+        host.start_background_service(target.model_copy(update={"lane": "testing"}), "shop-test", use, list(JOBS_COMMAND))
+
+
+def test_production_inventory_reports_when_the_jobs_egress_helper_disappears(monkeypatch: pytest.MonkeyPatch) -> None:
+    docker = RecordingDocker()
+    host = ContainerHost(docker.as_client(), "test")
+    name = "shop-production-background-service"
+    egress_network = egress_name(name)
+    job = RunningBackgroundService(
+        product="shop",
+        lane="production",
+        build="shop:a",
+        container=name,
+        state=InstanceState.RUNNING,
+        networks=(DATA_SET_NETWORK, egress_network),
+        running_for_seconds=60,
+        instance="shop-production",
+    )
+    listing = Mock(return_value=[container(egress_network, "egress", [egress_network])])
+    monkeypatch.setattr(docker.api, "containers", listing)
+
+    [healthy] = host.read_jobs_egress([job])
+    listing.return_value = []
+    [disconnected] = host.read_jobs_egress([job])
+
+    assert healthy.egress_running is True
+    assert disconnected.egress_running is False
+    assert disconnected.state == healthy.state

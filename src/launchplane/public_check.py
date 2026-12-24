@@ -11,6 +11,7 @@ from aiohttp import ClientError, ClientSession, ClientTimeout, DummyCookieJar, T
 from aiohttp.abc import ResolveResult
 
 from launchplane.down_alert import Outcome as Outcome
+from launchplane.instance import DNS_NAME, LANE_DOMAIN
 from launchplane.proxy import (
     access_refused,
     health_status_ok,
@@ -27,7 +28,6 @@ CHECK_SECONDS: Final = 5
 SWEEP_SECONDS: Final = 20
 PARALLEL_CHECKS: Final = 8
 MAX_REDIRECTS: Final = 5
-DNS_NAME: Final = re.compile(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+", re.ASCII | re.IGNORECASE)
 SIGN_IN_PATHS: Final = frozenset(
     {"/authentik/login", "/web/login", "/login", "/signin", "/sign-in", "/accounts/login", "/users/sign_in"}
 )
@@ -64,6 +64,13 @@ def public_url(address: str, *, allow_query: bool = False) -> SplitResult:
     if re.fullmatch(r"[0-9.]+", host):
         raise PublicAddressError("Enter the site's DNS name.")
     return url
+
+
+def lane_public_host(address: str | None) -> str | None:
+    if not address:
+        return None
+    host = public_url(address).hostname
+    return host if host and not host.endswith(f".{LANE_DOMAIN}") else None
 
 
 def globally_routed(host: str) -> bool:

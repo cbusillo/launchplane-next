@@ -1,18 +1,30 @@
 import hashlib
 import json
 import shlex
-from typing import Final, Self
+from typing import Annotated, Final, Self
 
 from pydantic import Base64Bytes, BaseModel, Field, model_validator
 
 from launchplane.data_set import DATABASE_NAME
 from launchplane.instance import DataSetUse, LaneBuild, Run
 from launchplane.steps import Update
-from launchplane.test_settings import CREDENTIAL, ModelName, SecretName, TestEndpoint, TestingPolicy, TestService, setting_rules
+from launchplane.test_settings import (
+    CREDENTIAL,
+    ModelName,
+    SecretName,
+    SettingName,
+    TestEndpoint,
+    TestingPolicy,
+    TestService,
+    check_endpoint_conflicts,
+    setting_rules,
+)
 from launchplane.workflow import Publisher
 
 # What every build of the kind is, as its shared base makes it: the server, who runs it and where it keeps its files.
 SERVER, USER, FILES_PATH = "/odoo/odoo-bin", "ubuntu", "/volumes/data"
+JOBS_COMMAND: Final = (SERVER, "--no-http", "--max-cron-threads=1")
+JobsVariable = Annotated[str, Field(pattern=r"^[A-Z][A-Z0-9_]{0,127}$")]
 SCRUB_FILES: Final = """\
 import shutil
 import sys
@@ -43,6 +55,34 @@ SETTINGS: Final = {
 }
 # How long an update may take. Its lane shows the back soon page for that long.
 UPDATE_DEADLINE_SECONDS: Final = 600
+READ_ADDON_SCOPE: Final = r"""import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, '/odoo')
+from odoo.modules.module import Manifest, initialize_sys_path
+from odoo.tools import config
+
+config.parse_config(['-c', '/dev/null', '--addons-path', sys.argv[1]], setup_logging=False)
+initialize_sys_path()
+core = {Path(path).resolve() for path in (config.addons_base_dir, config.addons_community_dir, '/opt/enterprise')}
+local = {Path(path).resolve() for path in config['addons_path']} - core
+updates, missing = [], []
+for name in json.loads(sys.argv[2]):
+    manifest = Manifest.for_addon(name, display_warning=False)
+    if manifest is None or not manifest['installable']:
+        missing.append(name)
+    else:
+        directory = Path(manifest.path)
+        parent = directory.parent.resolve()
+        if parent in core or directory.resolve().parent in core:
+            continue
+        if parent in local:
+            updates.append(name)
+        else:
+            missing.append(name)
+print(json.dumps({'updates': updates, 'missing': missing}))
+"""
 # Run by Odoo's own shell in the instance, so with the registry Odoo loads for its database: each declared module's
 # state, and the declared attachment read through Odoo from its file.
 CHECK: Final = """\
@@ -770,6 +810,23 @@ class FirstStart(BaseModel, extra="forbid", frozen=True):
     attachment: Base64Bytes
 
 
+class ProductionJobs(BaseModel, extra="forbid", frozen=True):
+    connections: dict[SettingName, TestEndpoint] = {}
+    settings: dict[JobsVariable, SecretName] = {}
+
+    @model_validator(mode="after")
+    def check_inputs(self) -> Self:
+        check_endpoint_conflicts(tuple(self.connections.values()))
+        if any(key.startswith(("PG", "ODOO_", "LD_", "PYTHON")) or key == "PATH" for key in self.settings):
+            raise ValueError("Production jobs settings cannot replace database, Odoo or process configuration.")
+        if any(
+            endpoint.address is None or (not endpoint.private and not endpoint.address.is_global)
+            for endpoint in self.connections.values()
+        ):
+            raise ValueError("Production jobs need a fixed public address or a declared private relay address.")
+        return self
+
+
 # What a product of the kind declares for itself. Its builds are runs of `workflow` in `repository`, published to `image`.
 class Odoo(BaseModel, Publisher, extra="forbid", frozen=True):
     addons_path: list[str] = Field(min_length=1)
@@ -781,10 +838,10 @@ class Odoo(BaseModel, Publisher, extra="forbid", frozen=True):
     production_destinations: dict[SecretName, DestinationCheck | None] = Field(
         default_factory=dict, exclude_if=lambda destinations: not destinations
     )
-    # The modules a release to another build updates, on a copy of the lane's data. With none, a release copies nothing.
-    update: list[str] = []
+    earlier_update: list[str] = Field(default_factory=list, validation_alias="update", exclude=True)
     first_start: FirstStart | None = None
     testing: TestingPolicy = TestingPolicy()
+    production_jobs: ProductionJobs | None = Field(default=None, exclude_if=lambda jobs: jobs is None)
 
     @model_validator(mode="after")
     def check_attachment_digest(self) -> Self:
@@ -826,19 +883,19 @@ ODOO
         return shlex.join((SERVER, "shell", f"--addons-path={self.addon_paths}", "--no-http", "--log-level=error"))
 
     # Run by the build before its server is started: with a login, the files and no way out, and no scheduled job is run.
-    @property
-    def update_command(self) -> tuple[str, ...]:
-        modules = ",".join(self.update)
-        return "timeout", str(UPDATE_DEADLINE_SECONDS), SERVER, "--update", modules, "--stop-after-init", "--no-http"
+    @staticmethod
+    def update_command(modules: tuple[str, ...]) -> tuple[str, ...]:
+        return "timeout", str(UPDATE_DEADLINE_SECONDS), SERVER, "--update", ",".join(modules), "--stop-after-init", "--no-http"
 
     @property
     def check(self) -> tuple[str, ...]:
         return self.check_data(self.modules, schema=True)
 
-    def check_data(self, modules: list[str], *, schema: bool = False) -> tuple[str, ...]:
+    def check_data(self, modules: list[str], *, schema: bool = False, stable: bool = False) -> tuple[str, ...]:
         expected = {"modules": modules, "attachment": self.attachment, "sha256": self.sha256}
         script = (CURRENT_SCHEMA if schema else "") + CHECK.format(want=json.dumps(expected))
-        return "sh", "-c", f"exec {self.shell} <<'CHECK'\n{script}CHECK\n"
+        logging = " --logfile=/dev/null" if stable else ""
+        return "sh", "-c", f"exec {self.shell}{logging} <<'CHECK'\n{script}CHECK\n"
 
     def without_anonymization(self) -> Self:
         return self.model_copy(update={"testing": self.testing.model_copy(update={"anonymize": {}})})

@@ -92,6 +92,5 @@ def remove_builds() -> None:
 
 # The website route is what its check asks, and a release updates the module that adds the field.
 FIXTURE = Product.model_validate(
-    TK.model_dump()
-    | {"health_path": "/", "odoo": TK.model_dump()["odoo"] | {"image": IMAGE, "modules": ["website", MODULE], "update": [MODULE]}}
+    TK.model_dump() | {"health_path": "/", "odoo": TK.model_dump()["odoo"] | {"image": IMAGE, "modules": ["website", MODULE]}}
 )

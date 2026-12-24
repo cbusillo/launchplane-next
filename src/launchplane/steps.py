@@ -22,6 +22,7 @@ class Outcome(StrEnum):
     SERVING = "serving"
     CHECK_FAILED = "check failed"
     NOT_UPDATED = "not updated"
+    REFRESH_UNAVAILABLE = "refresh unavailable"
     BACKGROUND_SERVICE_FAILED = "background service failed"
 
 
@@ -42,6 +43,7 @@ class MoveResult(Result):
     # Each command for a part that may have been sent and had no answer, so `did` cannot say whether it was done.
     not_answered: list[str] = []
     error: str | None = None
+    reopened_with_previous_problem: bool = Field(default=False, exclude_if=lambda present: not present)
 
 
 class RetireOutcome(StrEnum):
@@ -95,6 +97,9 @@ class CopyResult(Result):
 
 
 # The answer of a request that a cancel ended: what was done to put its lane back as it was.
+PREVIOUS_CHECK_PROBLEM: Final = "The earlier version reopened with its previous check problem: "
+
+
 class PutBack(Result):
     not_answered: list[str] = Field(default_factory=list, exclude_if=lambda lines: not lines)
     put_back: list[str] = []
@@ -102,6 +107,7 @@ class PutBack(Result):
     data_sets_kept: list[str] = []
     # What was found on the lane when the cancel ended, whoever left it.
     findings: list[str] = []
+    earlier_problem: str | None = Field(default=None, exclude_if=lambda problem: problem is None)
 
 
 @dataclass(frozen=True)
@@ -125,6 +131,7 @@ class AwaitRoute:
     port: int = DEFAULT_HTTP_PORT
     events: bool = False
     private: bool = False
+    public_host: str | None = None
 
 
 @dataclass(frozen=True)
@@ -252,6 +259,14 @@ class PrepareBuild:
 
 
 @dataclass(frozen=True)
+class ReadOdooUpdate:
+    target: LaneBuild
+    database: str
+    modules: tuple[str, ...] | None = field(default=None, compare=False)
+    rollback: Literal["live", "copy"] | None = None
+
+
+@dataclass(frozen=True)
 class StartInstance:
     target: LaneBuild
     container: str
@@ -272,6 +287,9 @@ class Check:
     events: bool = False
     website_url: str | None = None
     match_origin: bool = False
+    source_attachment: bool = False
+    earlier: tuple[str, Literal["before maintenance", "reopening"]] | None = None
+    earlier_problem: str | None = field(default=None, compare=False)
 
 
 # The update of the product's kind, run once to its end by the build in `container`, on a copy of the lane's data and
@@ -310,6 +328,7 @@ class EditRoute:
     events: bool = False
     private: bool = False
     bridge: tuple[str, ...] = ()
+    public_host: str | Literal[False] | None = False
 
 
 # The rename of a release, asked of the gate for the candidate of one attempt. `Switched` is what it is once taken:
@@ -327,6 +346,7 @@ class Switch:
     empty_data: bool = False
     private: bool = False
     bridge: tuple[str, ...] = ()
+    public_host: str | None = None
 
 
 @dataclass(frozen=True)
@@ -503,8 +523,12 @@ class Wait(Stop):
     pass
 
 
+@dataclass(frozen=True)
 class ReadPageAgain(Wait):
-    pass
+    once: bool = False
+
+    def remembered(self) -> tuple[ReadPageAgain, ...]:
+        return (self,) if self.once else ()
 
 
 class OperatorWait(Wait):
@@ -558,6 +582,7 @@ type Action = (
     | AwaitDatabase
     | DeleteDataSet
     | PrepareBuild
+    | ReadOdooUpdate
     | StartInstance
     | StartBackgroundService
     | Retire
@@ -572,7 +597,7 @@ type Action = (
     | StartStopped
     | ReadLog
 )
-type Event = Action | Refused | LogRead | Switched | Discarded | Command
+type Event = Action | Refused | LogRead | Switched | Discarded | Command | ReadPageAgain
 
 
 def completed_updates(events: tuple[Event, ...]) -> tuple[Update, ...]:

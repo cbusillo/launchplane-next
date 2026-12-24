@@ -5,7 +5,7 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
-from typing import Final, Protocol
+from typing import Final, Literal, Protocol
 
 from pydantic import BaseModel, Field
 
@@ -14,6 +14,7 @@ from launchplane.test_settings import TestEndpoint
 
 LANE_NETWORK: Final = "launchplane-lanes"
 LANE_DOMAIN: Final = "test"
+DNS_NAME: Final = re.compile(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+", re.ASCII | re.IGNORECASE)
 BACK_SOON: Final = "launchplane-back-soon"
 DEFAULT_HTTP_PORT: Final = 80
 DEFAULT_EVENTS_PORT: Final = 8072
@@ -97,6 +98,10 @@ class RunningInstance(BaseModel, frozen=True):
     size_mark: str | None = Field(default=None, exclude=True)
     events: bool = Field(default=False, exclude=True)
 
+    @property
+    def recovery_key(self) -> str:
+        return f"{self.container} {self.generation} {self.data_set} {self.build} {self.settings_revision}"
+
 
 class RunningBackgroundService(BaseModel, frozen=True):
     product: str
@@ -110,6 +115,7 @@ class RunningBackgroundService(BaseModel, frozen=True):
     mounts: tuple[Mount, ...] = ()
     data_set: str | None = None
     generation: Stamp | None = None
+    egress_running: bool | None = Field(default=None, exclude_if=lambda running: running is None)
 
 
 class HostNetwork(BaseModel, frozen=True):
@@ -205,6 +211,13 @@ class DataSet(BaseModel, frozen=True):
         return self.copy_of is not None and self.storage_ready
 
 
+@dataclass(frozen=True)
+class OdooJobs:
+    lane: Literal["testing", "production"]
+    endpoints: tuple[TestEndpoint, ...] = ()
+    settings: Mapping[str, str] = field(default_factory=dict[str, str])
+
+
 # How a kind starts its web part, where the build does not say. The files of its data set are mounted at `files`.
 @dataclass(frozen=True)
 class Run:
@@ -212,8 +225,7 @@ class Run:
     environment: Mapping[str, str] = field(default_factory=dict[str, str])
     user: str | None = None
     files: str | None = None
-    testing_jobs: bool = False
-    testing_endpoints: tuple[TestEndpoint, ...] = ()
+    jobs: OdooJobs | None = None
     testing_web_endpoints: tuple[TestEndpoint, ...] = ()
     limit: Limit | None = None
     size_mark: str | None = None
@@ -230,6 +242,7 @@ class LaneBuild(BaseModel, frozen=True):
     build: str
     run: Run = Run()
     published: bool = False
+    public_host: str | None = Field(default=None, exclude=True)
     settings_revision: str | None = Field(default=None, exclude=True)
 
 
@@ -267,6 +280,7 @@ class LoadedRoute:
     private: bool = False
     # The status of the lane's bridge router on its own port, where one is loaded.
     bridge: RouteStatus | None = field(default=None, compare=False)
+    public_host: str | None = None
 
     def __str__(self) -> str:
         return f"the router {self.router} to {self.container}, {self.status}"
@@ -284,6 +298,7 @@ class WrittenRoute:
     events: bool = False
     private: bool = False
     bridge: tuple[str, ...] = ()
+    public_host: str | None = None
 
 
 # What the proxy has loaded and what the routes file says are two observations. A file ahead of the proxy is a wait.
@@ -309,6 +324,10 @@ class LaneRoute:
     @property
     def bridge(self) -> tuple[str, ...]:
         return self.file.bridge if isinstance(self.file, WrittenRoute) else ()
+
+    @property
+    def public_host(self) -> str | None:
+        return self.file.public_host if isinstance(self.file, WrittenRoute) else None
 
     @property
     def installed(self) -> str:

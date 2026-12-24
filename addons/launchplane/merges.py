@@ -602,6 +602,14 @@ def wait_for_preview(env: api.Environment, product: Product, number: int, *, pau
     return waiting(PREVIEW_NOT_READY, "Client")
 
 
+def approval_wait(env: api.Environment, review: MergeReceipt) -> Result | None:
+    product = review["product_id"].with_env(env)
+    observed = read_preview(env, product, review.change)
+    if not observed.build:
+        return wait_for_preview(env, product, review.change, paused=observed.paused)
+    return waiting(CHANGED_PREVIEW) if observed.build != review.preview_build else None
+
+
 def decide_review(env: api.Environment, number: int, head: str, build: str, *, approve: bool) -> Result:
     review = client_review(env, number)
     if not review:
@@ -614,12 +622,8 @@ def decide_review(env: api.Environment, number: int, head: str, build: str, *, a
             return waiting(CHANGED_REPOSITORY)
         if review.finished:
             return waiting(REVIEW_ENDED, "Client")
-        product = review["product_id"].with_env(env)
-        observed = read_preview(env, product, review.change)
-        if not observed.build:
-            return wait_for_preview(env, product, review.change, paused=observed.paused)
-        if observed.build != build:
-            return waiting(CHANGED_PREVIEW)
+        if approve and (wait := approval_wait(env, review)):
+            return wait
         with env.registry.cursor() as cursor:
             return record_decision(env(cr=cursor), number, approve=approve)
     except (MergeRefused, ProductError, Refused) as error:

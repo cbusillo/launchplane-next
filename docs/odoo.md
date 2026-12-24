@@ -2,7 +2,7 @@
 
 A product whose description has an `odoo` part is of the Odoo kind. Its lane runs a build Launchplane has verified, on a data set of its own: a database server and a files volume. The first product of the kind is TK, `cbusillo/odoo-tenant-tk`, on Odoo 20.
 
-A release to another build of a product that declares `update` is made on [a copy of the lane's data, updated before the switch](#a-release-that-updates). [A lane's data is also copied](copying.md) by a call of its own. The background service that runs Odoo's scheduled jobs, previews, backups, acceptance, going back after a switch and deleting the data set a release replaced are not built.
+A release that updates installed addons is made on [a copy of the lane's data, updated before the switch](#a-release-that-updates). [A lane's data is also copied](copying.md) by a call of its own. The background service that runs Odoo's scheduled jobs, previews, backups, acceptance, going back after a switch and deleting the data set a release replaced are not built.
 
 ## The description
 
@@ -23,8 +23,7 @@ The product page shows which running parts are capped. A reused database and an 
     "addons_path": ["/opt/project/addons", "/opt/project/addons/shared", "/opt/launchplane/addons", "/odoo/addons", "/odoo/odoo/addons"],
     "modules": ["launchplane_settings", "disable_odoo_online", "crm", "contacts", "website_crm", "website_livechat", "crm_livechat", "base_automation", "auth_passkey", "tk_website", "tk_listings"],
     "attachment": "launchplane-check",
-    "sha256": "5b8e2378c01c9392fc415eb0d02888d76f0a04ea8dec78a3860b07181260ffb4",
-    "update": ["tk_website"]
+    "sha256": "5b8e2378c01c9392fc415eb0d02888d76f0a04ea8dec78a3860b07181260ffb4"
   }
 }
 ```
@@ -36,11 +35,16 @@ The product page shows which running parts are capped. A reused database and an 
 | `modules` | The modules the check requires installed. TK's are those its build manifest lists as `odoo_install_modules`. |
 | `attachment`, `sha256` | The name of one attachment in the lane's data, and the SHA-256 of its bytes. The check reads it. |
 | `first_start.attachment` | Optional. Supply the initial attachment bytes in base64 to have an ordinary first move install the modules and lock the factory login. The bytes must match `sha256`. |
-| `update` | The modules a release to another build updates. It may be left out: such a product's releases run on the data the lane has, and nothing is copied or updated. |
+
+On a build change, Launchplane reads installed addon names from the database and resolves their manifests in the candidate image with Odoo's own resolver. It updates every installed addon from the build's configured addon folders outside Odoo's core folders. The recorded build and addon version strings do not exclude an addon, so a later build catches up an installed shared addon that an earlier move skipped. A normal move refuses a missing installed addon. Restore its code, or uninstall it in a release that still contains the code.
+
+Before pausing for a production rollback, Launchplane compares the installed addons in the serving database with the earlier image. If an addon is missing, the current build keeps serving. The failed request names the addons and points the Director to a hotfix that keeps their code. This also applies when a Client rejects a temporary hotfix. Launchplane records the rejection before the worker checks the rollback. If the serving addon list is unreadable, the usual backup and candidate checks still apply. The candidate must load the installed addons on its copy before it can switch.
+
+Testing deploys and existing previews reuse their data if the selection is empty and no testing settings need a copy. Refreshes and new previews apply the selection to their restored pair when the source build differs. Production releases retain their checked backup and private copy protections. An empty selection skips the update command.
 
 `database` is as for [any lane with a database](data-sets.md) and must be there. On the addon, create or edit a `launchplane.product` record with the product slug in `name` and the JSON object in `description`. Odoo validates the description. An empty description registers a website that accepts a literal build.
 
-For an Odoo product that serves a public website, set `odoo.website_path` to one public page path, such as `/` or `/shop`. Alongside the homepage check, Deploy and Promote fetch the declared page directly from the updated candidate. The page must answer HTTP 200 and include one canonical link. Testing may keep the production canonical URL. In production the canonical link must use the origin of the product's **Public production address**. App-only products omit `website_path` and use their existing health and Odoo checks. The production rollback and recovery steps use the existing homepage, health and Odoo checks on the current data. Deploying an earlier build to testing before rollback still checks the declared page. If that build predates the page, select a page it serves before testing it and restore the intended declaration for the next release.
+For an Odoo product that serves a public website, set `odoo.website_path` to one public page path, such as `/` or `/shop`. Alongside the homepage check, Deploy and Promote fetch the declared page directly from the updated candidate. The page must answer HTTP 200 and include one canonical link. Testing may keep the production canonical URL. In production the canonical link must use the origin of the product's **Public production address**. App-only products omit `website_path` and use their existing health and Odoo checks. The production rollback and recovery steps use the existing homepage, health and Odoo checks on the current data.
 
 ## First start
 
@@ -92,7 +96,7 @@ A Seat can assign an empty lane for a held product. Its destinations are hosts a
 its held products or unused hosts. An administrator can perform placements outside that selection.
 
 An operator using the Launchplane bearer can send `POST /lanes/example-shop/testing/host` with
-`{"host":"testing-worker"}`. Repeating the same placement is safe. Retire any remaining instance, service
+`{"host":"testing-worker"}`. Repeating an explicit placement keeps the deployed lane intact. Retire any remaining instance, service
 or route, clear the lane's data, and finish its requests before changing hosts. An agent cannot choose
 a host that serves Live production. A single-instance product keeps testing on its production host and
 has no previews. Placing a preview alone does not reserve an automatic preview slot.
@@ -123,7 +127,7 @@ When a release request names a pull request in its `release_source`, link direct
 
 The Client opens **Changes to look at**. When the preview has a web page, **Open the preview** also wakes it after an idle pause.
 
-Approving records the change number, reviewed head and serving build. A stale tab cannot approve a different build. Approval has no deadline. A decline leaves the change without approval. An administrator can prepare the current preview again.
+Approving records the change number, reviewed head and serving build. A stale tab cannot approve a different build. Approval has no deadline. Declining the reviewed change needs no running preview. Approval still requires the reviewed build to serve. An administrator can prepare the current preview again.
 
 An administrator refreshes the change and selects **Merge change**. If the branch is behind, the author brings it up to date and CI checks the new head. Launchplane compares each version against its own merge base. It checks Git file identities and modes. When the default branch also edits a text file in the change, Launchplane checks whether the same edits still apply to the corresponding lines. A difference, including whitespace or binary content, or an unverified comparison requires a fresh review. Retrying a merge uses the same approval and checks the current test merge. Production still requires acceptance of one exact build and follows the Client’s calendar.
 
@@ -163,7 +167,7 @@ A failure answers `check failed` with what the check read, the candidate is remo
 
 ## A release that updates
 
-A move of a lane that serves one build to another build, for a product that declares `update`, is made on a copy taken inside the release's own freeze. Nothing written to the lane after the copy can be lost, because nothing can be written: visitors get the back soon page from before the lane is stopped until the release switches or gives up. The first move of a new lane, and a move to the build already serving, copy and update nothing and are [the ordinary move](the-move.md).
+A build change with installed local addons is made on a copy taken inside the release's own freeze. Visitors get the back soon page from before the lane is stopped until the release switches or gives up. The first move of a new lane and a move to the build already serving use [the ordinary move](the-move.md) unless a separate protection or settings change requires a copy.
 
 It reads the host and the proxy before every step, asks [the gate](the-move.md#the-gate), and takes the first of these that applies.
 
@@ -198,7 +202,6 @@ The data set of an Odoo lane has a files volume beside the database's: `launchpl
 
 - **The shared Odoo tools cannot start Odoo on a lane's login.** `run_odoo_startup.py` of `odoo-devkit` connects to the database `postgres`, which a lane's login is refused. It waited there until stopped, with 66 refusals in the server's log. So an instance runs Odoo's server directly, and none of that script's work is done: no install of missing modules, no website settings, no admin password. Its module update will meet the same refusal.
 - **Without `first_start`, the seed above is a person's work.** The update of a release updates modules that are installed, and installs none.
-- **A build that needs its modules updated fails its check where the product declares no `update`.** TK's run 45359350705, four commits after the first, answered `500` at `/web/login` on data seeded from the first build. The lane kept serving.
 - **The check knows nothing of a product's records.** It requires the declared modules and the declared attachment's bytes. That a lead became an opportunity on its team is read by `tests/test_bed_tk_update.py`, on the updated copy before the switch and at the web address after it, and by nothing in Launchplane.
 - **A release that switched leaves the data set it replaced,** both volumes, its network and its stopped database server, until the next one switches. A retire cannot delete it while the copy made from it is on the host, which is what the lane serves. One that gave up leaves its copy the same way, and the next release that switches [deletes it](copying.md#old-copies-go).
 - **The update has 600 s,** chosen with nothing measured at real size, and the back soon page shows for that long. When it runs out the request ends `not updated`. Only the last 20 lines it wrote are kept.
@@ -273,7 +276,7 @@ On an isolated bed, place the test webhook signing secret in `deploy/odoo/privat
 
 The preview comment uses the same App's existing Pull requests write permission on the product repository. That token is scoped to the repository and the comment operation uses the pull request's conversation.
 
-Automatic testing moves wait while staff hold testing. Automatic moves leave existing human and release-bound requests in place. A product has at most five reserved automatic preview slots, counting pending moves, existing previews and settings-only registrations. A cancelled or failed first move that never switched frees its slot. A cancelled update keeps the existing preview’s slot. A source wake skips the cancelled run and build until a different publication arrives. An explicit move can retry immediately. Fork builds cannot deploy. Failed moves retain the normal request result and retry path; an event never starts a production or control release. A missed delivery is reconciled on the next relevant wake, not by a separate sweep. Real App subscription and signing-secret transfer are not part of the bed step.
+If the preview list cannot be read, Launchplane still checks Testing and retries the previews. Automatic testing moves wait while staff hold testing. Automatic moves leave existing human and release-bound requests in place. A product has at most five reserved automatic preview slots, counting pending moves, existing previews and settings-only registrations. A cancelled or failed first move that never switched frees its slot. A cancelled update keeps the existing preview’s slot. A source wake skips the cancelled run and build until a different publication arrives. An explicit move can retry immediately. Fork builds cannot deploy. Failed moves retain the normal request result and retry path; an event never starts a production or control release. A missed delivery is reconciled on the next relevant wake, not by a separate sweep. Real App subscription and signing-secret transfer are not part of the bed step.
 ## Automated provider stand-ins
 
 CI checks the HTTP fixtures on local sockets with invented credentials. The bed test runs the product client source from named Git revisions and verifies the returned account or records. Its test-access declarations supply the private fixture destinations and credential references used by those probes. The Authentik probe uses a declared sign-in provider and the shared verifier. The fixture containers share an internal Docker network. Setup pulls the pinned SQL Server test image before running the clients.
@@ -303,3 +306,25 @@ Staff testing follows the product's recorded sandbox qualifications. [Testing ac
 | CM QuickBooks | A sandbox company was verified. Its key was unavailable to the trial bed. |
 | CM TimeXpress | No sandbox is recorded. The trial confirmed network reachability; the production login still needs verification. |
 | Staff sign-in | The bed uses the shared Authentik test application for staff testing. |
+
+## Production jobs
+
+Declare `odoo.production_jobs` to run Odoo's active scheduled actions, including its mail queue, on the production lane.
+An empty declaration runs jobs with the lane's database and filestore and keeps outside connections closed.
+A release stops the original jobs part before it freezes the web part and database. After the public route passes its check,
+the release starts the jobs part for the serving build. If the original build returns, its jobs wait for the public check too.
+Docker can restart the previously checked serving jobs part. A part stopped by a release stays stopped.
+Lane status reports a missing or stopped jobs part or its stopped outside connections.
+
+Under `production_jobs.connections`, give each destination a name and a hostname. Set the port for services that
+use a port other than 443. Give public TLS destinations a fixed public IPv4 address and a TLS hostname.
+For a service with changing addresses, use an approved relay with a stable address. A private TCP relay, including SMTP
+with STARTTLS, uses a declared private address and a dedicated port. Only the production jobs part can use these routes.
+
+Under `production_jobs.settings`, map each application environment variable to a file name under the executor's
+production settings directory at `<product>/production`. Use a new file name when changing a value and release
+a new build with the updated declaration. Keep the earlier file available for release recovery. The executor delivers the values only to this jobs part.
+Odoo also reads settings already present in the production database. Keep test approvals under `odoo.testing`.
+
+Odoo owns cron and mail retry state. If SMTP accepts a message just before the jobs process loses its database connection,
+read the relay receipt and the Odoo queue before retrying that message. Delivery in that interval can be uncertain.

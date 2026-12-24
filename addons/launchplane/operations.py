@@ -174,7 +174,7 @@ def director_operation(env: api.Environment, call: Call) -> Reply:
 
 
 def gate_operation(env: api.Environment, call: Call) -> Reply:
-    from .moves import cancel_request, give_up_operation
+    from .moves import cancel_request, give_up_operation, retry_rollback
 
     if call.operation == "release_decision":
         from .release_reviews import decide_from_session
@@ -195,11 +195,13 @@ def gate_operation(env: api.Environment, call: Call) -> Reply:
         if call.bearer:
             return Reply(status=403, body={"error": "A signed-in Client session is required."})
         return review_status(env, number)
-    response = (
-        cancel_request(env, number, director_session=bool(call.session_id and not call.bearer))
-        if call.operation == "cancel"
-        else give_up_operation(env, number)
-    )
+    director_session = bool(call.session_id and not call.bearer)
+    if call.operation != "cancel":
+        response = give_up_operation(env, number)
+    elif call.arguments.get("retry_rollback") is True:
+        response = retry_rollback(env, number, director_session=director_session)
+    else:
+        response = cancel_request(env, number, director_session=director_session)
     return Reply(
         status=response.status_code,  # pyright: ignore[reportUnknownMemberType]
         body=json.loads(response.get_data()),  # pyright: ignore[reportUnknownMemberType]

@@ -22,7 +22,7 @@ from docker import DockerClient
 from launchplane import container_host
 from launchplane.container_host import DOCKER_API_VERSION, AddressCheck, ContainerHost, FileRead, HelperContainer, RunCheck
 from launchplane.docker_answers import CommandResult, ContainerHostError
-from launchplane.gate import DONE, GATE_FOLDER_NAME, Answer, GateError
+from launchplane.gate import DONE, GATE_FOLDER_NAME, Answer, GateAddressTaken, GateError
 from launchplane.instance import BACK_SOON, Conflicting, LaneRoute, LoadedRoute, RouteStatus, Unread, Verdict, WrittenRoute
 from launchplane.judge import is_loaded_as_written
 from launchplane.proxy import (
@@ -45,7 +45,7 @@ from launchplane.proxy import (
     route_file_of,
     route_text,
 )
-from tests.pretend_host import GENERATION
+from tests.pretend_host import EARLIER, GENERATION
 from tests.recording_docker import ExecResult, RecordingContainer, RecordingDocker
 
 WEB_ADDRESS = "testing.site.test"
@@ -269,6 +269,24 @@ def test_a_switch_asks_the_gate_to_rename_the_lanes_routes_file_to_the_route_of_
         "b",
         "b",
     )
+
+
+def test_real_host_follows_the_lanes_routes_and_can_only_be_served_by_one_lane() -> None:
+    host = ProxyHost({WEB_ADDRESS: "first"})
+    proxy = TraefikProxy(host)
+    real = "shop.example.com"
+    assert proxy.switch(WEB_ADDRESS, GENERATION, 1, "second", events=True, public_host=real).verdict is Verdict.COMMITTED
+    route = proxy.read().route_of(WEB_ADDRESS)
+    assert route.public_host == real
+    assert route.loaded == LoadedRoute("second", RouteStatus.ENABLED, events=True, public_host=real)
+    with pytest.raises(GateAddressTaken, match=r"still serves shop\.example\.com"):
+        proxy.switch(OTHER, GENERATION, 1, "elsewhere", public_host=real)
+    assert proxy.gate.verdict(OTHER, GENERATION).verdict is Verdict.NONE
+    assert edit(proxy, WEB_ADDRESS, BACK_SOON) == DONE
+    assert proxy.read().route_of(WEB_ADDRESS).public_host == real
+    assert proxy.switch(WEB_ADDRESS, EARLIER, 1, "first").verdict is Verdict.COMMITTED
+    assert proxy.read().route_of(WEB_ADDRESS).public_host is None
+    assert proxy.switch(OTHER, GENERATION, 1, "elsewhere", public_host=real).verdict is Verdict.COMMITTED
 
 
 def test_removing_a_lanes_route_leaves_what_the_gate_keeps_of_its_releases() -> None:

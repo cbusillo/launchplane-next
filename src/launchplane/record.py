@@ -61,6 +61,8 @@ class Gate:
         return cleaned_value(value, self.secrets.secrets_seen())
 
 
+RELEASE_HOLD_CHANGED: Final = "The release hold changed. Review the hotfix again."
+RELEASES_ON_HOLD: Final = "Releases are on hold for this product."
 RELEASE_HELD: Final = "Releases are paused. Waiting for the administrator."
 
 
@@ -74,6 +76,7 @@ class Stands(StrEnum):
 
 
 ENDED: Final = (Stands.DONE, Stands.FAILED, Stands.CANCELLED, Stands.REPLACED)
+COMMAND_HISTORY_PREFIX: Final = " Of its commands for the lane's parts, "
 
 ATTEMPTED: Final = {
     Work.MOVE: "The move of {lane} of {product} to {build}",
@@ -222,7 +225,7 @@ class Kept(Request, frozen=True):
     # What a request that failed with no answer says of its commands for parts, beside why it failed.
     def commands_said(self) -> str:
         told = [*(f"{each.line} was done" for each in self.own_commands()), *self.commands_not_answered()]
-        return f" Of its commands for the lane's parts, {'; '.join(told)}." if told else ""
+        return f"{COMMAND_HISTORY_PREFIX}{'; '.join(told)}." if told else ""
 
     # The lines with no answer that a later reading can show to be the request's own. Of the makes of one container or
     # of one login only the last can be, and none where a make of it was answered: what is read shows one make, and not

@@ -738,7 +738,7 @@ def test_a_second_failed_heartbeat_stops_recovery_on_current_state() -> None:
     _, proxy = lanes_serving(BUILD_A, "a")
     lanes = lanes_on(proxy, Product(single_instance=True, health_path="/health"))
     proxy.while_checking = proxy.failing.add
-    with pytest.raises(Stopped, match="earlier build"):
+    with pytest.raises(Stopped, match="Connection refused"):
         lanes.move(BUILD_B, GENERATION, 1)
     assert all(part.state is InstanceState.STOPPED for part in proxy.host.instances.values())
 

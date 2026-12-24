@@ -36,7 +36,7 @@ from tests.bed import (
 from tests.test_bed_data_set import DESCRIPTION, build_pretend_product
 from tests.test_bed_gate import ScratchHost, hold_proxy_lock
 from tests.test_bed_odoo_executor import route_monitor
-from tests.website_builds import WEBSITE_A, WEBSITE_B
+from tests.website_builds import WEBSITE_A, WEBSITE_B, website_without_listener
 
 CANCEL, KILL = "a cancel", "a kill"
 KILL_THEN_CANCEL, CANCEL_THEN_KILL = "a kill, then a cancel", "a cancel, then a kill"
@@ -517,7 +517,6 @@ def test_a_move_to_the_build_already_active_cancelled_before_its_result_is_saved
 
 GATE_HELD = "/tmp/launchplane-gate-held"  # noqa: S108 a file inside the proxy's container
 A, B, C = SITE.builds
-FAILS_ITS_CHECK = "hashicorp/http-echo:1.0"
 
 
 def in_proxy(command: str, flags: str = "") -> str:
@@ -746,8 +745,9 @@ def test_case_5_a_cancel_that_won_while_the_host_cannot_be_read_stays_working_an
 
 
 def test_case_6_a_cancel_that_wins_while_failed_is_about_to_be_saved_ends_the_move_as_cancelled_with_no_rename(case: Case) -> None:
+    candidate = website_without_listener()
     hold("before.record.end")
-    asked = asked_to_move(FAILS_ITS_CHECK)
+    asked = asked_to_move(candidate)
     wait_until_stopped_at("before.record.end", seconds=120)
     assert cancel(asked["id"])[0] == 202
     let_go()

@@ -135,7 +135,7 @@ def serving_bundle(env: api.Environment, product: Product) -> str | None:
     ):
         return None
     try:
-        instance, _ = read_production(env, product)
+        instance = read_production(env, product).active
         released = RequestStore.released_description(env, instance, product.ids[0])
         settings = RequestStore.production_lane_settings(env, product.ids[0])
         selected = RequestStore.serving_private_settings(released, settings).get("odoo_bundle")

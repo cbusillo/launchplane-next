@@ -1,6 +1,7 @@
 from dataclasses import replace
+from typing import Final
 
-from launchplane import plan, steps
+from launchplane import plan, steps, updating
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.instance import DataSet, DataSetUse, InstanceState, Verdict
 from launchplane.legacy_import import LEGACY_SOURCE
@@ -9,40 +10,139 @@ from launchplane.steps import Action, Stop, Update
 
 type Decision = plan.Step[steps.MoveResult] | plan.StepBack | steps.CannotPutBack
 
+PRIVATE_IMPORT: Final = r"""import os
+import re
+import subprocess
+import sys
+from pathlib import Path
 
-def steps_on_copy(move: plan.Move, snapshot: Snapshot, use: DataSetUse, odoo: Odoo) -> tuple[Update, ...]:
+frame = re.compile(rb'  File "(/[A-Za-z0-9_/.-]+\.py)", line ([1-9][0-9]{0,8})(?:, in [^\r\n]+)?')
+
+def addon_roots():
+    found = set()
+    for path in os.environ.get('ODOO_ADDONS_PATH', '').split(','):
+        if not path:
+            continue
+        try:
+            root = Path(path).resolve(strict=True)
+        except (OSError, RuntimeError):
+            continue
+        if root.is_dir() and root not in (Path('/odoo/addons'), Path('/odoo/odoo/addons'), Path('/opt/enterprise')):
+            found.add(root)
+    return sorted(found, key=lambda root: len(root.parts), reverse=True)
+
+roots = addon_roots()
+
+def addon_location(line):
+    match = frame.fullmatch(line.rstrip(b'\r\n'))
+    if match is None:
+        return None
+    try:
+        path = Path(match[1].decode('ascii')).resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    if not path.is_file():
+        return None
+    for root in roots:
+        if not path.is_relative_to(root):
+            continue
+        relative = path.relative_to(root)
+        if len(relative.parts) < 2 or not re.fullmatch(r'[A-Za-z0-9_./-]+', relative.as_posix()):
+            continue
+        module = relative.parts[0]
+        if module.isidentifier() and (root / module / '__manifest__.py').is_file():
+            number = int(match[2])
+            try:
+                with path.open('rb') as source:
+                    if any(index == number for index, _ in enumerate(source, 1)):
+                        return f'First traceback: addon {module}, file {relative}, line {number}.'
+            except OSError:
+                return None
+    return None
+
+allowed = {
+    b"AssertionError",
+    b"AttributeError",
+    b"ImportError",
+    b"KeyError",
+    b"ModuleNotFoundError",
+    b"TypeError",
+    b"ValueError",
+    b"odoo.exceptions.AccessError",
+    b"odoo.exceptions.UserError",
+    b"odoo.exceptions.ValidationError",
+    b"odoo.tools.convert.ParseError",
+    b"psycopg2.OperationalError",
+    b"psycopg2.errors.CheckViolation",
+    b"psycopg2.errors.ForeignKeyViolation",
+    b"psycopg2.errors.InsufficientPrivilege",
+    b"psycopg2.errors.NotNullViolation",
+    b"psycopg2.errors.UndefinedColumn",
+    b"psycopg2.errors.UndefinedTable",
+    b"psycopg2.errors.UniqueViolation",
+}
+observed = set()
+line_start = True
+tracing = None
+location = None
+try:
+    with subprocess.Popen(sys.argv[2:], stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as process:
+        while line := process.stdout.readline(4096):
+            name = line.partition(b":")[0].rstrip(b"\r\n")
+            if line_start and name in allowed:
+                observed.add(name)
+            if line_start and tracing is None and line.rstrip(b'\r\n') == b'Traceback (most recent call last):':
+                tracing = True
+            elif line_start and tracing:
+                if line.startswith(b' '):
+                    location = addon_location(line) or location
+                else:
+                    tracing = False
+            line_start = line.endswith(b"\n")
+        status = process.wait()
+except OSError:
+    status = 127
+
+if status:
+    print(f"The isolated import step failed ({sys.argv[1]}).")
+    if observed:
+        print("Observed exception types: " + ", ".join(name.decode("ascii") for name in sorted(observed)))
+    if location:
+        print(location)
+    raise SystemExit(status if status > 0 else 128 - status)
+"""
+
+
+def steps_on_copy(move: plan.Move, snapshot: Snapshot, use: DataSetUse, odoo: Odoo) -> tuple[Update | steps.ReadOdooUpdate, ...]:
     legacy = snapshot.facts.lane == LEGACY_SOURCE
     testing = odoo.without_anonymization() if legacy else odoo
-    commands = [("scrub", testing.scrub)]
+
+    def update(name: str, command: tuple[str, ...]) -> Update:
+        call = private_import_command(name, command) if legacy else command
+        return Update(move.target, f"{move.fresh.container}-{name}", use, call, move.generation)
+
+    before = [update("scrub", testing.scrub)]
     if legacy:
-        commands.append(("remove-private-records", odoo.legacy_records(check_pair=True)))
-    commands.append(("restore-check", odoo.check_data([])))
-    if move.product.update and snapshot.facts.build != move.target.build:
-        commands.append(("update", move.product.update))
-        if legacy:
-            commands.append(("remove-updated-private-records", odoo.legacy_records()))
+        before.append(update("remove-private-records", odoo.legacy_records(check_pair=True)))
+    before.append(update("restore-check", odoo.check_data([])))
+    if snapshot.facts.build != move.target.build:
+        scope = updating.update_scope(move, use.database_container)
+        if isinstance(scope, steps.ReadOdooUpdate):
+            return (*before, scope)
+        if scope:
+            before.append(update("update", odoo.update_command(scope)))
+            if legacy:
+                before.append(update("remove-updated-private-records", odoo.legacy_records()))
     if legacy:
-        commands.append(("verify-private-records", odoo.legacy_records(check=True)))
-    before = tuple(
-        Update(move.target, f"{move.fresh.container}-{name}", use, command, move.generation) for name, command in commands
-    )
-    checks = before + testing.prepare_testing(
-        move.target, f"{move.fresh.container}-preview-source", use, move.generation, {}, restored=True
-    )
+        before.append(update("verify-private-records", odoo.legacy_records(check=True)))
+    checks = testing.prepare_testing(move.target, f"{move.fresh.container}-preview-source", use, move.generation, {}, restored=True)
     if legacy:
-        return tuple(replace(step, command=private_import_command(step.command)) for step in checks)
-    return checks
+        checks = tuple(replace(step, command=private_import_command("testing-check", step.command)) for step in checks)
+    return (*before, *checks)
 
 
-def private_import_command(command: tuple[str, ...]) -> tuple[str, ...]:
-    return (
-        "sh",
-        "-c",
-        'if ! "$@" >/dev/null 2>&1; then '
-        'echo "The isolated import step failed. Check its staged input and testing build."; exit 1; fi',
-        "legacy-import",
-        *command,
-    )
+def private_import_command(stage: str, command: tuple[str, ...]) -> tuple[str, ...]:
+    return "python3", "-c", PRIVATE_IMPORT, stage, *command
 
 
 def prepare_copy(move: plan.Move, snapshot: Snapshot) -> Action | Stop:

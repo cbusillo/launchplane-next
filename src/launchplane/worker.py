@@ -12,7 +12,7 @@ from pydantic import BaseModel
 
 from launchplane import steps
 from launchplane.act import Cancelled, CouldNotPutBack, NeedsOperator, RefreshWaiting, Stopped, Waiting
-from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, LoginRemovalRefused
+from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, LoginRemovalRefused, RollbackAddonsMissing
 from launchplane.gate import Answer as GateAnswer
 from launchplane.instance import BACK_SOON, LaneBuild, LaneRoute, Verdict
 from launchplane.judge import Work
@@ -34,6 +34,8 @@ from launchplane.steps import (
 from launchplane.telling import (
     BOT_RESTART_REFUSED,
     CAPACITY_CHECK,
+    EARLIER_CHECK,
+    EARLIER_PROBLEM,
     LOOKS,
     MOVED_BACKUP,
     NOBODY,
@@ -90,6 +92,7 @@ class Ending:
     unexpected: bool = False
     # A database server refused to remove a login. The request ends on that, and the removal is not sent again.
     write_refused: bool = False
+    skip_cleanup: bool = False
 
 
 def carried_out(lanes: Carries, request: Request, attempt: int, witness: Witness) -> Answer:
@@ -199,6 +202,13 @@ def parts_commanded(kept: Kept | None, verb: Verb) -> tuple[str, ...]:
 
 def failed_bot_restarts(kept: Kept | None) -> frozenset[str]:
     events = kept.events if kept else []
+    cancelled = kept.cancel_asked_at if kept and kept.rollback_to_id else None
+    if cancelled is not None:
+        return frozenset(
+            event.command.container
+            for event in events
+            if event.at >= cancelled and event.command is not None and event.command.verb == "start"
+        )
     return frozenset(
         event.did.removeprefix(BOT_RESTART_REFUSED)
         for event in events
@@ -371,10 +381,19 @@ class Worker:
             witness,
             look=self.reading_back(kept, witness.attempt),
             previous_stops=parts_commanded(kept, "stop"),
+            previous_starts=parts_commanded(kept, "start"),
             failed_bot_restarts=failed_bot_restarts(kept),
             outside_ready=outside_ready,
             outside_placed=outside_placed,
             moved_backup_task=moved_backup_task(kept),
+            earlier_checks={
+                event.did.removeprefix(EARLIER_CHECK): event.error for event in kept.events if event.did.startswith(EARLIER_CHECK)
+            },
+            earlier_problems={
+                event.did.removeprefix(EARLIER_PROBLEM): event.error
+                for event in kept.events
+                if event.did.startswith(EARLIER_PROBLEM)
+            },
             capacity_checks=frozenset(
                 event.did for event in kept.events if not event.error and event.did.startswith(CAPACITY_CHECK)
             ),
@@ -386,7 +405,7 @@ class Worker:
         lane = (request.product, request.lane, request.generation, attempt)
         try:
             verdict = self.lanes.fence(*lane).verdict
-            if verdict is Verdict.NONE and ending.stands is Stands.FAILED:
+            if verdict is Verdict.NONE and ending.stands is Stands.FAILED and not ending.skip_cleanup:
                 return self.cleaned_up(request.id, ending, lane, witness)
         except STOPPED as error:
             why = f"{ending.error or 'It was done.'} It is not ended yet: {error}"
@@ -468,14 +487,19 @@ class Worker:
             told = [] if kept is None else put_back_told(kept)
             unanswered = [] if kept is None else kept.commands_not_answered()
             answer = cancelled.put_back.model_copy(update={"put_back": told, "not_answered": unanswered})
-            return Ending(Stands.CANCELLED, answer, verdict=Verdict.ABANDONED)
+            return Ending(Stands.CANCELLED, answer, error=answer.earlier_problem, verdict=Verdict.ABANDONED)
         except CouldNotPutBack as error:
             return Ending(Stands.FAILED, error=str(error), verdict=Verdict.ABANDONED)
         except STOPPED as error:
             if isinstance(error, (Waiting, *HOST_UNREAD)) and not isinstance(error, ContainerHostRefused):
                 return Ending(Stands.FAILED, error=str(error), wait=error)
             why = f"{request.attempted()} stopped: {error}"
-            return Ending(Stands.FAILED, error=why, write_refused=isinstance(error, LoginRemovalRefused))
+            return Ending(
+                Stands.FAILED,
+                error=why,
+                write_refused=isinstance(error, LoginRemovalRefused),
+                skip_cleanup=isinstance(error, RollbackAddonsMissing),
+            )
         # Neither is the request's own failure: it stays working, and is taken up again as interrupted.
         except Interrupted, RecordError:
             raise

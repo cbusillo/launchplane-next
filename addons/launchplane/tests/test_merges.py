@@ -260,7 +260,7 @@ class TestMerges(TransactionCase):
         self.assertEqual(len(pending_wakes(self.env.registry)), 1)
         self.assertFalse(merges.in_flight(self.receipts, FIXTURE))
 
-    def test_either_answer_wakes_the_sleeping_preview_without_recording_a_decision(self) -> None:
+    def test_only_approval_needs_to_wake_a_sleeping_preview(self) -> None:
         client = self._assign_client()
         review = self._open_review()
         lane = f"preview-{review.change}"
@@ -303,17 +303,17 @@ class TestMerges(TransactionCase):
         ):
             self._decide(client, review)
             read.side_effect = inventory.InventoryUnavailable("Fixture unavailable")
-            self._decide(client, review, approve=False)
+            self._decide(client, review)
             self.assertFalse(moves.search_count(wakes))
             read.side_effect = None
             read.return_value = snapshot
-            answers = [self._decide(client, review, approve=approve) for approve in (True, False)]
-        self.assertEqual([result.status for result in answers], [HTTPStatus.CONFLICT, HTTPStatus.CONFLICT])
-        self.assertEqual([result.next_actor for result in answers], ["Preview worker", "Preview worker"])
-        self.assertFalse(review["approved_by_id"] or review["declined_by_id"] or review.finished)
-        self.assertEqual(moves.search_count(wakes), 1)
-        with patch.object(merges, "read_preview", return_value=PreviewReading(BUILD)):
+            approval = self._decide(client, review)
+            self.assertEqual(approval.status, HTTPStatus.CONFLICT)
+            self.assertFalse(review["approved_by_id"] or review["declined_by_id"] or review.finished)
             self.assertEqual(self._decide(client, review, approve=False).outcome, "declined")
+        self.assertEqual(moves.search_count(wakes), 1)
+        self.assertFalse(review["approved_by_id"])
+        self.assertEqual(review["declined_by_id"].id, client)
 
     def test_an_odoo_clients_review_uses_the_products_declared_publisher(self) -> None:
         self._assign_client()

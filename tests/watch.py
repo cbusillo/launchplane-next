@@ -22,10 +22,12 @@ PEOPLE_TESTS = [
     "tests/test_bed_what_is_running.py",
     "tests/test_bed_people.py",
 ]
+CONTROL_READ_LOCK_SECONDS = 30
 
 
 def control_data_command(directory: str, *args: str) -> str:
-    return f"cd {shlex.quote(directory)} && {shlex.join(['./upgrade-offline', '--guard', *args])}"
+    guard = shlex.join(["./upgrade-offline", "--guard", *args])
+    return f"cd {shlex.quote(directory)} && LAUNCHPLANE_UPGRADE_LOCK_WAIT={CONTROL_READ_LOCK_SECONDS:d} {guard}"
 
 
 def odoo_shell(control: list[str], directory: str, container: str, code: str) -> str:

@@ -26,6 +26,7 @@ GATE_FOLDER_NAME: Final = "gate"
 EDITS = DONE, ALREADY, LOST = "done", "already", "lost"
 UNREADABLE: Final = 9
 NOT_A_FILE: Final = 8
+ADDRESS_TAKEN: Final = 7
 SCRIPT: Final = f"""
 set -eu
 folder=$1 base=$1/$2.$3 operation=$4 route=${{8-}}
@@ -82,6 +83,18 @@ may_arm() {{
     [ -z "$armed_candidate" ] || [ "$armed_candidate" = "$candidate" ] || [ "$attempt" -gt "$armed_attempt" ]
 }}
 
+check_public_host() {{
+    [ -n "$1" ] || return 0
+    rule='Host(`'"$1"'`)'
+    for other in "${{route%/*}}"/*.yml; do
+        [ -e "$other" ] && [ "$other" != "$route" ] || continue
+        found=0
+        grep -Fq -- "$rule" "$other" || found=$?
+        [ "$found" -ne 0 ] || exit {ADDRESS_TAKEN}
+        [ "$found" -eq 1 ] || exit {UNREADABLE}
+    done
+}}
+
 now=$(verdict)
 # A rename onto anything but a file would put the staged file somewhere else and replace no route.
 [ ! -e "$route" ] || [ -f "$route" ] || {{ echo "$route is not a file" >&2; exit {NOT_A_FILE}; }}
@@ -90,6 +103,7 @@ switch)
     attempt=$5 candidate=$6 text=$7
     armed
     if [ "$now" = none ] && may_arm && ! has "$base.$candidate.revoked" && ! fenced "$attempt"; then
+        check_public_host "${{9-}}"
         [ -z "$armed_candidate" ] || [ "$armed_candidate" = "$candidate" ] || revoke "$armed_candidate"
         keep "$base.$candidate.next" "$text"
         keep "$base.armed" "$attempt $candidate"
@@ -116,7 +130,7 @@ edit)
     if [ "$installed" = "$text" ]; then echo {ALREADY}
     elif fenced "$attempt" || [ "$installed" != "$read" ]; then echo {LOST}
     elif [ -z "$text" ]; then rm "$route"; sync "${{route%/*}}"; echo {DONE}
-    else keep "$base.edit" "$text"; mv "$base.edit" "$route"; sync "$route"; echo {DONE}
+    else check_public_host "${{9-}}"; keep "$base.edit" "$text"; mv "$base.edit" "$route"; sync "$route"; echo {DONE}
     fi
     exit ;;
 fence)
@@ -133,6 +147,10 @@ verdict
 
 # No answer from the gate. It is a failure to read the host, and never a verdict.
 class GateError(ContainerHostError):
+    pass
+
+
+class GateAddressTaken(GateError):
     pass
 
 
@@ -171,6 +189,8 @@ class Gate:
         passed = [str(self.folder), web_address, generation, *map(str, asked)]
         with self.reading:
             result = self.host.run_in(self.container, ["flock", str(self.root), "sh", "-c", SCRIPT, "sh", *passed])
+        if result.exit_code == ADDRESS_TAKEN:
+            raise GateAddressTaken(f"Another route on this host still serves {asked[-1]}. Move or retire that lane first.")
         answer = told(result.output) if result.succeeded else None
         if answer is None:
             raise GateError(
@@ -186,8 +206,17 @@ class Gate:
 
     # Renames the routes file to the candidate's, once for a generation and only for a candidate no later attempt, no
     # discard, no fence and no cancel has taken the permission from. Asked again, it stages nothing.
-    def switch(self, web_address: str, generation: str, attempt: int, candidate: str, text: str, route: PurePosixPath) -> Answer:
-        return self.ask(answer_from, web_address, generation, "switch", attempt, candidate, text, route)
+    def switch(
+        self,
+        web_address: str,
+        generation: str,
+        attempt: int,
+        candidate: str,
+        text: str,
+        route: PurePosixPath,
+        public_host: str | None = None,
+    ) -> Answer:
+        return self.ask(answer_from, web_address, generation, "switch", attempt, candidate, text, route, public_host or "")
 
     def abandon(self, web_address: str, generation: str) -> Answer:
         return self.ask(answer_from, web_address, generation, "abandon")
@@ -203,5 +232,24 @@ class Gate:
         return self.ask(answer_from, web_address, generation, "fence", attempt)
 
     # Makes `text` the routes file, or with none removes it, only for an attempt not fenced and from the file exactly as `read`.
-    def edit(self, web_address: str, generation: str, attempt: int, read: str, text: str, route: PurePosixPath) -> str:
-        return self.ask(lambda said: said if said in EDITS else None, web_address, generation, "edit", attempt, read, text, route)
+    def edit(
+        self,
+        web_address: str,
+        generation: str,
+        attempt: int,
+        read: str,
+        text: str,
+        route: PurePosixPath,
+        public_host: str | None = None,
+    ) -> str:
+        return self.ask(
+            lambda said: said if said in EDITS else None,
+            web_address,
+            generation,
+            "edit",
+            attempt,
+            read,
+            text,
+            route,
+            public_host or "",
+        )

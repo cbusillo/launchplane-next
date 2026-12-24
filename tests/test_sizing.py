@@ -47,7 +47,7 @@ def test_odoo_master_http_and_gevent_workers_fit_inside_the_applied_memory_limit
     assert ODOO_BASE_MIB * MIB + (configured.workers + 1) * configured.hard <= app.memory
     assert configured.connections * (configured.workers + 2) < db.connections
     assert app.memory + db.memory == size.memory_mib * MIB
-    assert not product.run.testing_jobs
+    assert product.jobs_for("testing") is None
 
 
 def test_an_incomplete_or_too_small_odoo_budget_is_rejected() -> None:

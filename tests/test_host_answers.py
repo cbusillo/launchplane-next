@@ -61,9 +61,11 @@ def test_under_two_routers_for_its_web_address_this_call_changes_nothing_and_doe
 LOOKING = (
     steps.VerifyRollback("database"),
     steps.PrepareBuild(BUILD_A),
+    steps.ReadOdooUpdate(BUILD_A, "database"),
     steps.AwaitRoute(WEB_ADDRESS, "a"),
     steps.AwaitDatabase("database"),
     steps.Check("a"),
+    steps.Check("a", source_attachment=True),
     steps.AwaitBackgroundService("a"),
     steps.ReadLog("a"),
     steps.Abandon(WEB_ADDRESS, GENERATION),

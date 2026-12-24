@@ -4,7 +4,7 @@ import logging
 import re
 from ast import literal_eval
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from os import environ
@@ -17,6 +17,7 @@ from urllib.parse import urljoin
 from odoo import api, fields, models
 from odoo.exceptions import AccessError, MissingError, ValidationError
 from odoo.http import request
+from odoo.http.retrying import retrying
 from odoo.orm.registry import Registry
 from odoo.orm.utils import SUPERUSER_ID
 from psycopg2 import ProgrammingError
@@ -31,10 +32,14 @@ from launchplane.instance import InstanceState, web_address_of
 from launchplane.judge import Condition, Kind, Standing, Work
 from launchplane.proxy import public_lane_url
 from launchplane.public_check import SITE_UNREACHABLE, Outcome, Result, Target, check_products
-from launchplane.record import Stands
+from launchplane.record import ATTEMPTED, COMMAND_HISTORY_PREFIX, Stands
 from launchplane.running import InstanceAnswer, LaneAnswer, RunningAnswer, WebAddressJudged
+from launchplane.steps import PREVIOUS_CHECK_PROBLEM
+from launchplane.steps import Outcome as MoveOutcome
+from launchplane.updating import FAILED_TO_REOPEN
 
 from . import inventory
+from .backup_work import REOPEN_FAILURES, RESTART_FAILURES
 from .controllers import current as current_request
 from .controllers import product_form_path
 from .decisions import Question, is_director_session
@@ -54,7 +59,9 @@ from .signin import HOME
 type LaneKey = tuple[int, str]
 PUBLIC_CHECK_INTERVAL = 30
 CHECK_FRESHNESS = timedelta(seconds=2 * PUBLIC_CHECK_INTERVAL)
+CHECK_GAP_GRACE = timedelta(seconds=10 * PUBLIC_CHECK_INTERVAL)
 UNREAD_NOTICE_AFTER = timedelta(minutes=2)
+PAUSED_CHECK = "Production is intentionally paused."
 HOST_UNREAD = "Launchplane could not read the production host."
 LANE_UNVERIFIED = "The host answered, but Launchplane could not verify the production lane."
 RELEASE_IDENTIFIER = re.compile(
@@ -90,15 +97,19 @@ def latest_public_checks(env: api.Environment, products: list[int]) -> dict[int,
     return {row["product_id"].id: row for row in rows}
 
 
+def public_target(product: Product, registered: Collection[str]) -> Target | None:
+    managed = "production" in registered if product.production_use == LIVE else bool(registered or product["host_id"])
+    if managed or not (address := product.public_address):
+        return None
+    return Target(address, product_description(product["description"]).health_path)
+
+
 def public_targets(env: api.Environment) -> dict[int, Target]:
-    products = records(env, Product).search([("public_address", "!=", False), ("host_id", "=", False)])
-    registrations = records(env, LaneRegistration).search([("product_id", "in", products.ids)])
-    managed = set(registrations["product_id"].ids)
-    return {
-        row.ids[0]: Target(row["public_address"], product_description(row["description"]).health_path)
-        for row in products
-        if row.ids[0] not in managed
-    }
+    products = records(env, Product).search([("public_address", "!=", False)])
+    registered: dict[int, set[str]] = defaultdict(set)
+    for lane in records(env, LaneRegistration).search([("product_id", "in", products.ids)]):
+        registered[lane["product_id"].id].add(str(lane.name))
+    return {row.ids[0]: target for row in products if (target := public_target(row, registered[row.ids[0]]))}
 
 
 @dataclass(frozen=True)
@@ -128,6 +139,14 @@ def same_target(row: PublicCheck | None, target: Target) -> bool:
     return bool(row and row.address == target.address and row.health_path == target.health_path)
 
 
+def fresh_observation(at: datetime, now: datetime) -> bool:
+    return now - (at if at.tzinfo else at.replace(tzinfo=UTC)) < CHECK_FRESHNESS
+
+
+def check_unread(reason: str | bool | None) -> bool:
+    return bool(reason and reason != PAUSED_CHECK)
+
+
 def alert_values(row: PublicCheck | None, result: Result, gap: bool, at: datetime) -> dict[str, Any]:
     sample = result.outcome
     confirmed = Outcome(row.confirmed_outcome or Outcome.HEALTHY) if row else Outcome.HEALTHY
@@ -139,7 +158,10 @@ def alert_values(row: PublicCheck | None, result: Result, gap: bool, at: datetim
         "notified_outcome": row.notified_outcome if row else False,
     }
     continuous = (
-        row and row.outcome == sample and not gap and (sample is not Outcome.STUCK or bool(row.reason) == bool(result.reason))
+        row
+        and row.outcome == sample
+        and not gap
+        and (sample is not Outcome.STUCK or check_unread(row.reason) == check_unread(result.reason))
     )
     values["previous_observed"] = (row.previous_observed or row.observed) if row and continuous else at
     return values
@@ -212,6 +234,73 @@ def read_alert_webhook() -> str:
         return ""
 
 
+def production_is_still_paused(product: Product) -> bool:
+    number = product.ids[0]
+    lane = records(product.env, LaneRegistration).search([("product_id", "=", number), ("name", "=", "production")], limit=1)
+    if not lane:
+        return False
+    host: HostRecord = lane["host_id"] or default_host_record(product.env)
+    return bool(host and read_managed_checks(product.env, host.ids[0], {number})[number].reason == PAUSED_CHECK)
+
+
+def check_gap_notice(product: Product, check: PublicCheck | None, started: datetime, now: datetime) -> tuple[Outcome, str] | None:
+    paused = bool(check and check.reason == PAUSED_CHECK)
+    verdict = check.checked.replace(tzinfo=UTC) if check and check.checked else None
+    last = verdict
+    notified = product.check_gap_notified
+    if check and check.outcome == Outcome.STUCK:
+        if not check_unread(check.reason):
+            last = check.observed.replace(tzinfo=UTC) if check.observed else None
+        elif check.observed and fresh_observation(check.observed, now) and Outcome.STUCK in notified_outcomes(check):
+            return None
+    elif verdict is not None and fresh_observation(verdict, now):
+        return (Outcome.HEALTHY, f"Launchplane is checking {product.display_name} again.") if notified else None
+
+    changed = product["write_date"]
+    since = max(started, changed.replace(tzinfo=UTC) if isinstance(changed, datetime) else started, last or started)
+    if notified or now - since < CHECK_GAP_GRACE or (paused and production_is_still_paused(product)):
+        return None
+    return Outcome.STUCK, f"Launchplane cannot tell whether {product.display_name} is up. No recent check reached a verdict."
+
+
+def record_check_gap_notice(registry: Registry, number: int, notified: bool) -> None:
+    with registry.cursor() as cursor:
+        env = api.Environment(cursor, SUPERUSER_ID, {})
+
+        def record_delivery() -> None:
+            live = records(env, Product).search([("id", "=", number), ("production_use", "=", LIVE)], limit=1)
+            if live:
+                live.check_gap_notified = notified
+
+        retrying(record_delivery, env, close_on_commit=False)
+
+
+def report_check_gaps(registry: Registry, stopped: Event, started: datetime, now: datetime) -> None:
+    if stopped.is_set() or environ.get("LAUNCHPLANE_PRIVATE_WORKER_CHECK") == "1" or not (webhook := read_alert_webhook()):
+        return
+    origin = environ.get("LAUNCHPLANE_NOTICE_ORIGIN", "")
+    with registry.cursor() as lock:
+        lock.execute("SELECT pg_try_advisory_xact_lock(3, 2)")  # pyright: ignore[reportUnknownMemberType]
+        if lock.fetchone() != (True,):
+            return
+        with registry.cursor() as cursor:
+            env = api.Environment(cursor, SUPERUSER_ID, {})
+            live = records(env, Product).search([("production_use", "=", LIVE), ("name", "!=", CONTROL_PRODUCT)])
+            latest = latest_public_checks(env, live.ids)
+            for product in live:
+                if stopped.is_set():
+                    return
+                notice = check_gap_notice(product, latest.get(product.ids[0]), started, now)
+                if notice is None:
+                    continue
+                outcome, message = notice
+                link = urljoin(origin, f"{HOME}?product={product.id}") if origin else ""
+                if post_notice(webhook, product.display_name or str(product.name), outcome, link=link, message=message):
+                    record_check_gap_notice(registry, product.ids[0], outcome is Outcome.STUCK)
+                else:
+                    _logger.warning("Could not deliver the check-gap notice for product %s. Housekeeping will retry.", product.id)
+
+
 def notice_due(row: PublicCheck, result: Result, notified: set[str]) -> bool:
     outcome = result.outcome
     if outcome in notified:
@@ -220,7 +309,7 @@ def notice_due(row: PublicCheck, result: Result, notified: set[str]) -> bool:
         since = row.previous_observed
         return (
             isinstance(result, ManagedCheck)
-            and bool(result.reason)
+            and check_unread(result.reason)
             and isinstance(since, datetime)
             and result.at.replace(tzinfo=None) - since >= UNREAD_NOTICE_AFTER
         )
@@ -239,8 +328,10 @@ def live_release_title(env: api.Environment, number: int, generation: str | None
     move = records(env, MoveRequest).search(
         [("product_id", "=", number), ("lane", "=", "production"), ("generation", "=", generation)], limit=1
     )
-    if not move:
-        return ""
+    return release_title(move) if move else ""
+
+
+def release_title(move: MoveRequest) -> str:
     review = move["release_review_id"]
     for note in (review["changes"] if review and not review["temporary_hotfix"] else "", move["saved_release_changes"]):
         title = note_title(str(note or ""))
@@ -426,10 +517,12 @@ def observe(snapshot: inventory.Snapshot | None) -> Observed:
 
 
 def managed_check(snapshot: inventory.Snapshot, check: LaneCheck | None, number: int, now: datetime) -> ManagedCheck:
-    if check is None or now - check.at >= CHECK_FRESHNESS:
+    if check is None or not fresh_observation(check.at, now):
         return ManagedCheck(Outcome.STUCK, LANE_UNVERIFIED, at=now)
     lane, address, active = check.lane, check.address, check.active
-    if lane.a_move_is_at_work or lane.in_maintenance or check.paused or (address and address.shows_back_soon_page):
+    if not lane.a_move_is_at_work and (check.paused or lane.in_maintenance):
+        return ManagedCheck(Outcome.STUCK, PAUSED_CHECK, check.at)
+    if lane.a_move_is_at_work or (address and address.shows_back_soon_page):
         return ManagedCheck(Outcome.STUCK, at=check.at)
     owner = snapshot.owners.get((lane.product, lane.lane, str(active.generation))) if active else None
     generation = active.generation if active and owner == number and isinstance(active.generation, str) else None
@@ -442,7 +535,7 @@ def managed_check(snapshot: inventory.Snapshot, check: LaneCheck | None, number:
     return ManagedCheck(Outcome.STUCK, LANE_UNVERIFIED, check.at, generation)
 
 
-def read_managed_checks(env: api.Environment, host_id: int, lanes: Mapping[int, Target]) -> dict[int, ManagedCheck]:
+def read_managed_checks(env: api.Environment, host_id: int, lanes: Collection[int]) -> dict[int, ManagedCheck]:
     host = records(env, HostRecord).browse(host_id).exists()
     snapshot = None
     observed = Observed()
@@ -462,16 +555,89 @@ def read_managed_checks(env: api.Environment, host_id: int, lanes: Mapping[int, 
     return {number: managed_check(snapshot, observed.checks.get((number, "production")), number, now) for number in lanes}
 
 
+def cancelled_with_earlier_problem(move: MoveRequest) -> bool:
+    return move.stands == Stands.CANCELLED and str(move.sudo()["saved_error"] or "").startswith(PREVIOUS_CHECK_PROBLEM)
+
+
 def failed_over_previous(check: LaneCheck | None, last: MoveRequest, serving: MoveRequest) -> bool:
-    if not check or not check.serving or not check.active or not last or last.stands != Stands.FAILED:
+    if not check or not check.serving or not check.active or not last:
+        return False
+    if last.stands != Stands.FAILED and not cancelled_with_earlier_problem(last):
         return False
     if last.release_original:
         return check.active.container == last.release_original
     return bool(serving and serving.ids[0] < last.ids[0] and serving.stands == Stands.DONE and serving.lane == last.lane)
 
 
-def request_problem(label: str, move: MoveRequest) -> Surface:
-    reason = move.wait_reason or move.error or "Reason unavailable."
+def recovery_failed(move: MoveRequest) -> bool:
+    return move.stands == Stands.FAILED or (
+        move.needs_operator and (move.error in REOPEN_FAILURES or move.error in RESTART_FAILURES)
+    )
+
+
+def missing_installed_addon(move: MoveRequest, error: str) -> bool:
+    if not move["rollback_to_id"]:
+        return False
+    reason, _, _ = error.partition(COMMAND_HISTORY_PREFIX)
+    attempted = ATTEMPTED[Work.MOVE].format(lane=move.lane, product=move.product, build=move.build)
+    prefix = f"{attempted} stopped: The earlier build is missing installed addons: "
+    names, separator, next_step = reason.removeprefix(prefix).partition(". Production was left as it was. ")
+    return (
+        reason.startswith(prefix)
+        and bool(separator)
+        and next_step == "Test and release a hotfix that keeps those addons' code."
+        and all(name.isidentifier() for name in names.split(", "))
+    )
+
+
+def recovery_failure_reason(move: MoveRequest, target: str, previous: str) -> str:
+    error = str(move.error or "")
+    if error in REOPEN_FAILURES:
+        return f"{previous} couldn't run on today's data." if previous else FAILED_TO_REOPEN
+    if error in RESTART_FAILURES:
+        return f"{previous or 'The previous version'} couldn't restart."
+    answer: dict[str, Any] = move["answer"] or {}
+    if answer.get("reopened_with_previous_problem") is True:
+        attempted = target or "The requested version"
+        failed = (
+            f"{attempted} didn't pass its checks."
+            if answer.get("outcome") == MoveOutcome.CHECK_FAILED
+            else f"The update to {attempted} did not finish."
+        )
+        return f"{failed} {previous or 'The previous version'} still has a check problem from before maintenance."
+    match answer.get("outcome"):
+        case MoveOutcome.PUBLIC_CHECK_FAILED:
+            return f"{target or 'The requested version'} didn't pass the public check."
+        case MoveOutcome.CHECK_FAILED:
+            return (
+                f"{target or 'The requested version'} didn't pass its checks."
+                if move["rollback_to_id"]
+                else "It didn't pass its checks."
+            )
+        case MoveOutcome.BACKGROUND_SERVICE_FAILED:
+            return (
+                f"A background service for {target} didn't start correctly."
+                if target
+                else "A background service didn't start correctly."
+            )
+        case _:
+            if missing_installed_addon(move, error):
+                return f"{target or 'The earlier version'} is missing an installed add-on."
+            return "Launchplane couldn't tell why."
+
+
+def request_problem(
+    label: str, move: MoveRequest, *, failure_summary: bool = False, target: str = "", previous: str = ""
+) -> Surface:
+    if cancelled_with_earlier_problem(move):
+        who = "Director" if move.lane == "production" else "Testing operator"
+        return Surface(label, "The serving version still has a check problem from before maintenance.", move.ids[0], who)
+    recovery = move.lane == "production" and (move["rollback_to_id"] or move["release_review_id"].temporary_hotfix)
+    reason = (
+        recovery_failure_reason(move, target, previous)
+        if failure_summary or (recovery and (recovery_failed(move) or move.needs_operator))
+        else move.wait_reason or move.error or "Reason unavailable."
+    )
     return Surface(label, reason, move.ids[0], move.next_actor or "Control administrator")
 
 
@@ -510,7 +676,10 @@ def lane_surface(check: LaneCheck | None, unread: bool, move: MoveRequest, data:
     if unread:
         return Surface("Stuck", "Host check unavailable")
     if failed:
-        return request_problem("Release failed" if failed.lane == "production" else "Stuck", failed)
+        label = (
+            "Check problem" if failed.stands == Stands.CANCELLED else "Release failed" if failed.lane == "production" else "Stuck"
+        )
+        return request_problem(label, failed)
     if data.status:
         return Surface(data.status)
     if check and (not check.serving or check.lane.condition != Condition.GOOD):
@@ -523,10 +692,14 @@ def lane_surface(check: LaneCheck | None, unread: bool, move: MoveRequest, data:
 def lane_card(
     product: Product, name: str, check: LaneCheck | None, surface: Surface, serving: MoveRequest, repository: str, *, private: bool
 ) -> dict[str, Any]:
+    if check and surface.label == "Healthy" and not fresh_observation(check.at, datetime.now(UTC)):
+        surface = Surface("Stuck", "Last check is stale.")
     address = check.address if check else None
     match = PREVIEW.fullmatch(name)
     server = check.active if check and check.serving else None
-    url = public_lane_url(address.web_address) if not private and address and address.sends_to_container else ""
+    url = (
+        public_lane_url(address.public_host or address.web_address) if not private and address and address.sends_to_container else ""
+    )
     if match and not private:
         paused = check and check.lane.in_maintenance and is_idle_pause(latest_preview_move(product.env, product.ids[0], name))
         if paused and surface.request_id is None and surface.label != "Down":
@@ -550,11 +723,13 @@ def lane_card(
 def public_card(card: dict[str, Any], target: Target, check: PublicCheck | None) -> dict[str, Any]:
     if not check or not same_target(check, target):
         return card | {"url": target.address}
+    at = check.observed.replace(tzinfo=UTC) if check.observed else None
+    fresh = at is not None and fresh_observation(at, datetime.now(UTC))
     return card | {
-        "label": check.outcome,
-        "reason": check.reason or "",
+        "label": check.outcome if fresh else Outcome.STUCK,
+        "reason": (check.reason or "") if fresh else "Last check is stale.",
         "checked": check.checked.replace(tzinfo=UTC).isoformat() if check.checked else None,
-        "observed": check.observed.replace(tzinfo=UTC).isoformat() if check.observed else None,
+        "observed": at.isoformat() if at else None,
         "url": target.address,
     }
 
@@ -620,8 +795,12 @@ def product_row(
     testing, production = cards.pop("testing"), cards.pop("production")
     details = product.sudo() if is_watch_viewer(product.env) else product
     host = details["host_id"]
-    if not description.single_instance and not host and not registered and not checks and (address := details["public_address"]):
-        production = public_card(production, Target(address, description.health_path), public)
+    if (
+        not description.single_instance
+        and (details.production_use == LIVE or not checks)
+        and (target := public_target(details, registered))
+    ):
+        production = public_card(production, target, public)
     previews_unread = not cards and host and (observed.unavailable or host.name in observed.failed_hosts)
     backup = (
         describe_backup(

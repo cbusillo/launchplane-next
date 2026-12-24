@@ -2,7 +2,8 @@ import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any, Literal, cast
+from unittest.mock import Mock
 
 import pytest
 from docker.errors import ImageNotFound
@@ -10,13 +11,13 @@ from requests import ConnectionError
 
 from launchplane.container_host import RUN_ONCE_DEADLINE_SECONDS, ContainerHost
 from launchplane.data_set import RULES_AS_READ
-from launchplane.docker_answers import EVENTS_LABEL, CommandResult, ContainerHostError, ContainerHostRefused
+from launchplane.docker_answers import EVENTS_LABEL, CommandResult, ContainerHostError, ContainerHostRefused, RollbackAddonsMissing
 from launchplane.instance import DataSet, DataSetUse, LaneBuild
-from launchplane.odoo import FILES_PATH, UPDATE_DEADLINE_SECONDS
+from launchplane.odoo import FILES_PATH, UPDATE_DEADLINE_SECONDS, Odoo
 from launchplane.proxy import CheckFailed
-from launchplane.steps import Update
+from launchplane.steps import ReadOdooUpdate, Update
 from launchplane.storage import DATA, Storage
-from tests.odoo_product import TK, TK_UPDATING
+from tests.odoo_product import TK
 from tests.pretend_host import GENERATION
 from tests.recording_docker import ExecResult, RecordingContainer, RecordingDocker, as_docker_client
 from tests.test_container_host import (
@@ -131,7 +132,7 @@ def test_a_build_that_starts_by_itself_is_given_no_command_user_or_volume_also_o
     assert set(cast("dict[str, str]", options["environment"])) == {"PGHOST", "PGPORT", "PGDATABASE", "PGUSER", "PGPASSWORD"}
 
 
-UPDATE = [*TK_UPDATING.update]
+UPDATE = list(Odoo.update_command(("tk_website",)))
 UPDATER = f"{WEB}-update"
 
 
@@ -190,6 +191,42 @@ def test_how_often_docker_started_a_container_again_is_read_from_docker() -> Non
 def test_an_update_ends_itself_before_the_host_stops_waiting_for_what_is_run_once() -> None:
     assert UPDATE[:2] == ["timeout", str(UPDATE_DEADLINE_SECONDS)]
     assert UPDATE_DEADLINE_SECONDS < RUN_ONCE_DEADLINE_SECONDS
+
+
+@pytest.mark.parametrize(
+    ("lane", "rollback"),
+    [("production", "live"), ("production", "copy"), ("production", None), ("testing", None), ("testing", "copy")],
+)
+def test_missing_installed_addons_are_refused_before_the_pause(lane: str, rollback: Literal["live", "copy"] | None) -> None:
+    docker = RecordingDocker()
+    host = database_made(docker)
+    docker.containers.by_name[DATABASE].answers = [ExecResult(0, b'["retained_addon", "later_addon"]')]
+    reader = Mock()
+    reader.wait.return_value = {"StatusCode": 0}
+    reader.logs.return_value = b'{"updates": ["retained_addon"], "missing": ["later_addon"]}'
+    docker.containers.create = Mock(return_value=reader)
+    target = TARGET.model_copy(update={"lane": lane, "run": TK.run})
+    action = ReadOdooUpdate(target, DATABASE, rollback=rollback)
+
+    if (lane, rollback) == ("production", "copy"):
+        assert host.read_odoo_update(action).modules == ("retained_addon",)
+    elif rollback == "live":
+        with pytest.raises(RollbackAddonsMissing, match=r"later_addon.*hotfix that keeps"):
+            host.read_odoo_update(action)
+    else:
+        with pytest.raises(ContainerHostRefused, match=r"later_addon.*Put them back.*uninstall them in a release"):
+            host.read_odoo_update(action)
+    reader.remove.assert_called_once_with(force=True)
+
+
+def test_an_unreadable_live_addon_list_does_not_suppress_the_rollback_copy_check() -> None:
+    docker = RecordingDocker()
+    host = database_made(docker)
+    docker.containers.by_name[DATABASE].answers = [ExecResult(1), ExecResult(1)]
+    target = TARGET.model_copy(update={"lane": "production", "run": TK.run})
+    assert host.read_odoo_update(ReadOdooUpdate(target, DATABASE, rollback="live")).modules is None
+    with pytest.raises(ContainerHostError, match="Reading installed addons"):
+        host.read_odoo_update(ReadOdooUpdate(target, DATABASE, rollback="copy"))
 
 
 @dataclass

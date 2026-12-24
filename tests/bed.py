@@ -1,3 +1,4 @@
+import errno
 import http.client
 import json
 import logging
@@ -6,6 +7,7 @@ import shlex
 import socket
 import ssl
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -23,6 +25,8 @@ import pytest
 
 from launchplane.judge import Shown, Standing
 from launchplane.proxy import PRODUCT_HTTPS_PORT
+from launchplane.record import ENDED, Stands
+from launchplane.secret_boundary import cleaned
 from tests.backup_fixture import Bed
 from tests.watch import control_data_command
 
@@ -38,6 +42,8 @@ CONTROL_ADDRESS, CONTROL_PORT = CONTROL.hostname or "", CONTROL.port or 80
 
 PAUSE_THAT_KEEPS_CLIENT_PORTS_FREE = 0.02
 SCRATCH_DOCKER_PORT = int(os.getenv("LAUNCHPLANE_TEST_DOCKER_PORT", "2396"))
+REQUEST_WAIT_SECONDS = 240
+ADMISSION_WAIT_SECONDS = 120
 
 needs_test_bed = pytest.mark.skipif(
     not LAUNCHPLANE_URL, reason="needs the test bed: set LAUNCHPLANE_URL, e.g. http://launchplane.shiny:8701"
@@ -55,13 +61,24 @@ def on_scratch(command: str, given: str | None = None) -> str:
 
 
 def on_control(command: str, given: str | None = None, *, timeout: float | None = None) -> str:
-    return subprocess.run(  # noqa: S603
-        [*CONTROL_SHELL, command], input=given, capture_output=True, text=True, check=True, timeout=timeout
-    ).stdout
+    try:
+        return subprocess.run(  # noqa: S603
+            [*CONTROL_SHELL, command], input=given, capture_output=True, text=True, check=True, timeout=timeout
+        ).stdout
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+        if stderr := error.stderr:
+            diagnostic = stderr.decode(errors="replace") if isinstance(stderr, bytes) else stderr
+            secrets = (os.getenv("LAUNCHPLANE_TEST_BEARER", ""), os.getenv("LAUNCHPLANE_REGISTRY_PASSWORD", ""))
+            error.add_note(cleaned(diagnostic.rstrip(), secrets))
+        raise
 
 
 def on_scratch_with_bytes(command: str, given: bytes) -> str:
-    return subprocess.run([*SCRATCH_SHELL, command], input=given, capture_output=True, check=True).stdout.decode()  # noqa: S603
+    result = subprocess.run([*SCRATCH_SHELL, command], input=given, capture_output=True, check=False)  # noqa: S603
+    if result.returncode:
+        sys.stderr.write(result.stderr.decode(errors="replace"))
+        result.check_returncode()
+    return result.stdout.decode()
 
 
 @cache
@@ -160,7 +177,11 @@ def ask(
             return response.status, answer
     except urllib.error.HTTPError as error:
         with error:
-            _, answer = read_bed_json(request, error)
+            try:
+                _, answer = read_bed_json(request, error)
+            except OSError as interrupted:
+                error.add_note(f"Connection lost reading the HTTP error body: {interrupted}")
+                raise error from interrupted
             return error.code, answer
 
 
@@ -183,12 +204,12 @@ def ask_for_admission(
 
 # A call that changes a lane is kept as a request. The tests wait for it to end, and so read the answer it ended with.
 def ask_and_wait(
-    path: str, body: dict[str, Any], timeout: float = 120, headers: dict[str, str] | None = None
+    path: str, body: dict[str, Any], timeout: float | None = None, headers: dict[str, str] | None = None
 ) -> tuple[int, dict[str, Any]]:
-    status, admitted = ask_for_admission(path, body, timeout=timeout, headers=headers)
+    status, admitted = ask_for_admission(path, body, timeout=ADMISSION_WAIT_SECONDS if timeout is None else timeout, headers=headers)
     if status != 202:
         return status, admitted
-    result = request_ended(admitted["id"], seconds=timeout)
+    result = request_ended(admitted["id"], seconds=REQUEST_WAIT_SECONDS if timeout is None else timeout)
     if result["stands"] == "done":
         return 200, result["answer"]
     return (422, result["answer"]) if result["answer"] is not None else (503, {"error": result["error"]})
@@ -211,6 +232,77 @@ def wait_for(condition: Callable[[], bool], seconds: float) -> None:
     while not condition():
         assert time.monotonic() < deadline, f"waited {seconds} s for {condition.__name__}"
         time.sleep(0.1)
+
+
+class CheckpointTimeout(AssertionError):
+    pass
+
+
+def request_timeline(number: int | None) -> str:
+    status, body = ask(f"/requests/{number}" if number is not None else "/requests", timeout=5)
+    if status != 200:
+        return f"Request history returned HTTP {status}."
+    if number is None:
+        pending: list[dict[str, Any]] = body.get("unfinished", [])
+        if len(pending) == 1:
+            return request_timeline(int(pending[0]["id"]))
+        states = [(row["id"], row["stands"]) for row in pending]
+        return f"Unfinished requests: {states}"
+    return event_timeline(body)
+
+
+def event_timeline(body: dict[str, Any]) -> str:
+    answer: dict[str, Any] = body.get("answer") or {}
+    lines = [
+        f"Request {body['id']} is {body['stands']}, asked at {body.get('asked_at')}, "
+        f"ended at {body.get('ended_at')}, outcome {answer.get('outcome')}.",
+        f"Wait: {body.get('wait_reason')}. Error: {body.get('error')}.",
+        f"Attempts: {json.dumps(body.get('attempts', []))}",
+    ]
+    asked = datetime.fromisoformat(body["asked_at"])
+    events: list[dict[str, Any]] = body.get("events", [])
+    for event in events:
+        at = datetime.fromisoformat(event["at"])
+        outcome: dict[str, Any] = event.get("outcome") or {}
+        reply = outcome.get("at")
+        answered = f"; reply +{(datetime.fromisoformat(reply) - asked).total_seconds():.2f}s" if reply else ""
+        error = f"; {event['error']}" if event.get("error") else ""
+        lines.append(f"+{(at - asked).total_seconds():.2f}s attempt {event['attempt']}: {event['did']}{answered}{error}")
+    return "\n".join(lines)
+
+
+def checkpoint_failure(error: AssertionError, number: int | None, since: datetime) -> None:
+    try:
+        error.add_note(request_timeline(number))
+    except CHECKPOINT_READ_ERRORS as unavailable:
+        error.add_note(f"Could not read the request timeline: {type(unavailable).__name__}")
+    logs = ""
+    try:
+        worker = shlex.quote(executor_container(timeout=5))
+        stamp = shlex.quote(since.isoformat())
+        logs = on_control(f"timeout 8 docker logs --timestamps --since {stamp} --tail 160 {worker} 2>&1", timeout=10)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as unavailable:
+        partial = unavailable.stdout or ""
+        logs = partial.decode(errors="replace") if isinstance(partial, bytes) else partial
+        error.add_note(f"Partial worker log: {type(unavailable).__name__}")
+    except (OSError, ValueError) as unavailable:
+        error.add_note(f"Could not read the worker log: {type(unavailable).__name__}")
+    if logs:
+        if bearer := os.getenv("LAUNCHPLANE_TEST_BEARER"):
+            logs = logs.replace(bearer, "[test bearer removed]")
+        error.add_note(f"Worker log since {since.isoformat()}:\n{logs}")
+
+
+def wait_for_checkpoint(point: str, reached: Callable[[], bool], seconds: float, *, request: int | None = None) -> None:
+    since = datetime.now(UTC)
+    start = time.monotonic()
+    try:
+        wait_for(reached, seconds)
+    except AssertionError as timeout:
+        error = CheckpointTimeout(f"{point} not reached after {time.monotonic() - start:.2f}s (limit {seconds}s).")
+        checkpoint_failure(error, request, since)
+        raise error from timeout
+    print(f"Checkpoint {point} reached after {time.monotonic() - start:.2f}s.")  # noqa: T201
 
 
 def odoo_directory() -> str:
@@ -341,21 +433,44 @@ def unfinished_requests() -> list[dict[str, Any]]:
     return body["unfinished"]
 
 
-def request_ended(request: int, *, seconds: float = 120, with_answer: bool = False) -> dict[str, Any]:
-    result: dict[str, Any] = {}
+def lost_progress_connection(error: OSError) -> bool:
+    if isinstance(error, urllib.error.HTTPError):
+        return False
+    reason: object = error.reason if isinstance(error, urllib.error.URLError) else error
+    return (
+        isinstance(reason, (ConnectionError, TimeoutError))
+        or (isinstance(reason, socket.gaierror) and reason.errno == socket.EAI_AGAIN)
+        or (
+            isinstance(reason, OSError)
+            and reason.errno in (errno.ENETDOWN, errno.ENETRESET, errno.ENETUNREACH, errno.EHOSTDOWN, errno.EHOSTUNREACH)
+        )
+    )
 
-    def has_ended() -> bool:
-        nonlocal result
-        status, result = ask(f"/requests/{request}")
-        if status == 503:
-            return False
-        assert status == 200, result
-        if result["stands"] == "done":
-            return not with_answer or isinstance(result["answer"], dict)
-        return result["stands"] in ("failed", "cancelled", "replaced")
 
-    wait_for(has_ended, seconds=seconds)
-    return result
+def request_ended(request: int, *, seconds: float = REQUEST_WAIT_SECONDS, with_answer: bool = False) -> dict[str, Any]:
+    deadline = time.monotonic() + seconds
+    disconnected: OSError | None = None
+    stands: Stands | None = None
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            status, result = ask(f"/requests/{request}", timeout=min(60, remaining))
+        except OSError as error:
+            if not lost_progress_connection(error):
+                raise
+            disconnected = error
+        else:
+            assert status == 200, (status, result)
+            stands = Stands(result["stands"])
+            disconnected = None
+            if stands in ENDED:
+                if stands is not Stands.DONE or not with_answer or isinstance(result["answer"], dict):
+                    return result
+                assert result["answer"] is None, result
+        time.sleep(min(0.1, max(0, deadline - time.monotonic())))
+    if disconnected is not None:
+        disconnected.add_note(f"Could not read request {request} at the end of its {seconds:g} s wait. Last standing: {stands}.")
+        raise disconnected
+    raise AssertionError(f"Waited {seconds:g} s for request {request} to end. Last standing: {stands}.")
 
 
 def kill_once(call: Callable[[], object], seen: Callable[[], bool], kill: Callable[[], None] = kill_launchplane) -> None:
@@ -382,6 +497,9 @@ def kill_once(call: Callable[[], object], seen: Callable[[], bool], kill: Callab
 
 class UnexpectedAnswer(Exception):
     pass
+
+
+CHECKPOINT_READ_ERRORS = (OSError, ValueError, KeyError, http.client.HTTPException, UnexpectedAnswer)
 
 
 def report_unread_inventory(body: dict[str, Any], seconds: float) -> str | None:
@@ -607,11 +725,11 @@ def let_go(point: str = "") -> None:
     holds("DELETE", point)
 
 
-def wait_until_stopped_at(point: str, seconds: float = 60) -> None:
+def wait_until_stopped_at(point: str, seconds: float = 60, *, request: int | None = None) -> None:
     def launchplane_is_stopped_at_the_hold() -> bool:
         return point.split("?")[0] in holds()["stopped_at"]
 
-    wait_for(launchplane_is_stopped_at_the_hold, seconds)
+    wait_for_checkpoint(point, launchplane_is_stopped_at_the_hold, seconds, request=request)
 
 
 def kill_held_launchplane() -> None:

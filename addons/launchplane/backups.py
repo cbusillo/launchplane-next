@@ -12,6 +12,7 @@ from launchplane.backup import BackupFacts, Snapshot
 from launchplane.docker_answers import ContainerHostError
 from launchplane.instance import Unread
 from launchplane.product import Product
+from launchplane.public_check import lane_public_host
 from launchplane.secret_boundary import JsonValue
 
 if TYPE_CHECKING:
@@ -24,7 +25,7 @@ class InvitationBackup:
     product: str
     build: str
     data_set: str
-    snapshot: Snapshot
+    snapshot: Snapshot | None
     invited_at: datetime
 
 
@@ -44,7 +45,28 @@ class FirstProductionInvitation:
     invited_at: datetime
 
 
-type ReleaseInvitation = InvitationBackup | WebsiteInvitation | FirstProductionInvitation
+@dataclass(frozen=True)
+class RollbackProof:
+    registration: int
+    product: str
+    build: str
+    invited_at: datetime
+
+
+type ReleaseInvitation = InvitationBackup | WebsiteInvitation | FirstProductionInvitation | RollbackProof
+
+
+class ReleaseAddresses(BaseModel, frozen=True):
+    url: str | None
+    previous_host: str | None
+
+    @property
+    def host(self) -> str | None:
+        return lane_public_host(self.url)
+
+    @property
+    def changed(self) -> bool:
+        return self.host != self.previous_host
 
 
 @dataclass(frozen=True)
@@ -55,12 +77,16 @@ class AcceptedRelease:
     retry: bool
     review_id: int = 0
     baseline_generation: str | None = None
-    retest: bool = False
     first_live_release: bool = False
     prelaunch: bool = False
     settings_change: bool = False
     public_address: str | None = None
-    rollback: bool = False
+    temporary_hotfix: bool = False
+    addresses: ReleaseAddresses | None = None
+
+    @property
+    def rollback(self) -> bool:
+        return isinstance(self.invitation, RollbackProof)
 
     @property
     def first_production(self) -> bool:
