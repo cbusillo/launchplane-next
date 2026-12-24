@@ -14,7 +14,14 @@ The copy uses the production host's scoped Proxmox token for the LXC snapshot an
 
 ## Attach a disposable bed
 
-Use `scripts/prepare-bed-host` on the assigned bed with an existing Proxmox-managed LXC. The data under `/srv/launchplane/data` belongs on its managed root device or a managed mount included in backups. For the attached host named `NAME`, put the Proxmox CA as `proxmox-ca.pem` and the binding with `origin`, `node`, `storage`, `vmid` and `hostname` as `guest.json` in `tls/hosts/NAME/`. Before upgrading a control instance with bound products, put each attached host's approved guest token in `private/guest-access/NAME/proxmox.token`, readable only by the worker. Use the token format `USER@REALM!TOKEN=SECRET`. Rotate it by replacing the file atomically. The worker reopens connections when the file changes. For the Journey fixture, `NAME` is `lp-journey-guest-VMID` for its configured production guest. Use the Journey's approved disposable pool credential for this fixture. It stays available across both runs when the fixture detaches its Docker certificates. The offline control self-backup still uses its own control credential. The worker checks which volume holds the data before using the binding.
+Use `scripts/prepare-bed-host` on the assigned bed with an existing Proxmox-managed LXC. The data under `/srv/launchplane/data` belongs on its managed root device or a managed mount included in backups. For the attached host named `NAME`, put the Proxmox CA as `proxmox-ca.pem` and the binding with `origin`, `node`, `storage`, `vmid` and `hostname` as `guest.json` in `tls/hosts/NAME/`. Before upgrading a control instance with bound products, put each attached host's approved guest token in `private/guest-access/NAME/proxmox.token`, readable only by the worker. Use the token format `USER@REALM!TOKEN=SECRET`. Rotate it by replacing the file atomically. The worker reopens connections when the file changes. The offline control self-backup still uses its own control credential. The worker checks which volume holds the data before using the binding.
+
+The Journey fixture reissues the retired disposable pool executor token under
+the bed lock. Its private configuration names the existing out-of-pool guest
+IDs in `executor_denied_guests`. It checks a read of its own guest and a 403
+for each listed guest. Retirement expires the token and removes its worker
+file, including after a failed run. The token also has a six-hour expiry
+in case cleanup cannot reach the host.
 
 The prior trials measured overlay setup, refusals, merge-back and restores on invented data. See the step issue for the full-size proof on restored OPW data. [Overlay trial](https://github.com/cbusillo/launchplane-next/issues/178) · [Merge-back trial](https://github.com/cbusillo/launchplane-next/issues/179) · [Step 66](https://github.com/cbusillo/launchplane-next/issues/191)
 

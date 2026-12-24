@@ -29,6 +29,7 @@ def test_retirement_retries_an_incomplete_inventory_before_selecting_data(monkey
 def test_cleanup_refuses_other_guest_with_the_reused_number(monkeypatch: pytest.MonkeyPatch) -> None:
     host = object.__new__(BedHost)
     host.owns_guest = True
+    host.executor_active = False
     host.guest = 305
     host.name = "lp-tb304-lp-journey-expected-host"
     host.pool = "fixture-pool"
@@ -48,6 +49,7 @@ def test_cleanup_refuses_other_guest_with_the_reused_number(monkeypatch: pytest.
 def test_teardown_waits_for_the_fixture_verifier_before_deleting_the_archive(monkeypatch: pytest.MonkeyPatch) -> None:
     host = object.__new__(BedHost)
     host.owns_guest = True
+    host.executor_active = False
     host.guest = 319
     host.name = "fixture"
     host.pool = "fixture-pool"
