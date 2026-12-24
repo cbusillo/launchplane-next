@@ -3,7 +3,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from launchplane.adoption import Adoption, observed_part, source_parts, stopped_pair
+from launchplane.adoption import Adoption, check_destination, digest, observed_part, source_parts, stopped_pair
 from launchplane.docker_answers import ContainerHostRefused
 
 DATABASE, WEB, IMAGE = "a" * 64, "b" * 64, "sha256:" + "c" * 64
@@ -91,3 +91,13 @@ def test_docker_mount_order_does_not_change_the_source_identity(legacy: dict[str
     observed = observed_part(row, WEB, PROJECT)
     row["Mounts"] = list(reversed(mounts))
     assert observed_part(row, WEB, PROJECT) == observed
+
+
+def test_a_changed_destination_invalidates_the_rehearsal(proof: Adoption) -> None:
+    host = Mock()
+    proof = proof.model_copy(update={"destination": digest("original-device")})
+    host.lane_storage.return_value.filesystem.return_value = "original-device"
+    check_destination(host, proof)
+    host.lane_storage.return_value.filesystem.return_value = "new-device"
+    with pytest.raises(ContainerHostRefused, match="destination storage changed"):
+        check_destination(host, proof)

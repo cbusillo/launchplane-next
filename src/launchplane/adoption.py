@@ -199,6 +199,11 @@ def check_serving_route(lane: LaneReading, proof: Adoption) -> None:
         raise ContainerHostRefused("The serving legacy route changed since the site was rehearsed.")
 
 
+def check_destination(host: ContainerHost, proof: Adoption) -> None:
+    if digest(host.lane_storage().filesystem()) != proof.destination:
+        raise ContainerHostRefused("The destination storage changed after the rehearsal. Request a new review.")
+
+
 def read_adoption(
     host: ContainerHost, lane: LaneReading, *, registration: int, build: str, address: str | None, settings: str
 ) -> Adoption | None:
@@ -255,8 +260,10 @@ def prepare_rehearsal(
     raw = storage.overlay("adoption-profile", stage, "record")
     if not raw:
         return
+    destination = digest(storage.filesystem())
     try:
-        if read_adoption(host, lane, registration=registration, build=build, address=address, settings=settings):
+        previous = read_adoption(host, lane, registration=registration, build=build, address=address, settings=settings)
+        if previous is not None and previous.destination == destination:
             return
     except ContainerHostRefused:
         if lane.route.in_maintenance or lane.instances or lane.data_sets:
@@ -319,7 +326,7 @@ def prepare_rehearsal(
         settings=settings,
         address=address,
         docker_host=worker_id,
-        destination=digest(storage.filesystem()),
+        destination=destination,
         project=group.project,
         database=observed_part(parts[group.database], group.database, group.project),
         web=observed_part(web, group.web, group.project),
@@ -332,5 +339,6 @@ def prepare_rehearsal(
         pause_seconds=seconds,
     )
     source_parts(host, proof)
+    check_destination(host, proof)
     hold()
     storage.overlay("adoption-stage", stage, "record", proof.model_dump_json())
