@@ -1,18 +1,29 @@
 import hashlib
 import json
 import shlex
-from typing import Final, Self
+from typing import Annotated, Final, Self
 
 from pydantic import Base64Bytes, BaseModel, Field, model_validator
 
 from launchplane.data_set import DATABASE_NAME
 from launchplane.instance import DataSetUse, LaneBuild, Run
 from launchplane.steps import Update
-from launchplane.test_settings import CREDENTIAL, TestEndpoint, TestingPolicy, TestService, setting_rules
+from launchplane.test_settings import (
+    CREDENTIAL,
+    SecretName,
+    SettingName,
+    TestEndpoint,
+    TestingPolicy,
+    TestService,
+    check_endpoint_conflicts,
+    setting_rules,
+)
 from launchplane.workflow import Publisher
 
 # What every build of the kind is, as its shared base makes it: the server, who runs it and where it keeps its files.
 SERVER, USER, FILES_PATH = "/odoo/odoo-bin", "ubuntu", "/volumes/data"
+JOBS_COMMAND: Final = (SERVER, "--no-http", "--max-cron-threads=1")
+JobsVariable = Annotated[str, Field(pattern=r"^[A-Z][A-Z0-9_]{0,127}$")]
 SCRUB_FILES: Final = """\
 import shutil
 import sys
@@ -792,6 +803,23 @@ class FirstStart(BaseModel, extra="forbid", frozen=True):
     attachment: Base64Bytes
 
 
+class ProductionJobs(BaseModel, extra="forbid", frozen=True):
+    connections: dict[SettingName, TestEndpoint] = {}
+    settings: dict[JobsVariable, SecretName] = {}
+
+    @model_validator(mode="after")
+    def check_inputs(self) -> Self:
+        check_endpoint_conflicts(tuple(self.connections.values()))
+        if any(key.startswith(("PG", "ODOO_", "LD_", "PYTHON")) or key == "PATH" for key in self.settings):
+            raise ValueError("Production jobs settings cannot replace database, Odoo or process configuration.")
+        if any(
+            endpoint.address is None or (not endpoint.private and not endpoint.address.is_global)
+            for endpoint in self.connections.values()
+        ):
+            raise ValueError("Production jobs need a fixed public address or a declared private relay address.")
+        return self
+
+
 # What a product of the kind declares for itself. Its builds are runs of `workflow` in `repository`, published to `image`.
 class Odoo(BaseModel, Publisher, extra="forbid", frozen=True):
     addons_path: list[str] = Field(min_length=1)
@@ -802,6 +830,7 @@ class Odoo(BaseModel, Publisher, extra="forbid", frozen=True):
     earlier_update: list[str] = Field(default_factory=list, validation_alias="update", exclude=True)
     first_start: FirstStart | None = None
     testing: TestingPolicy = TestingPolicy()
+    production_jobs: ProductionJobs | None = Field(default=None, exclude_if=lambda jobs: jobs is None)
 
     @model_validator(mode="after")
     def check_attachment_digest(self) -> Self:

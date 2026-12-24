@@ -595,9 +595,7 @@ class RequestStore:
                 raise NeedsOperator("The running production release does not belong to this registration. Its data was left alone.")
             saved = row["accepted_description"]
             description = product_description(saved) if saved else self.description(product)
-            if instance.settings_revision != description.settings_revision and (
-                not saved or instance.settings_revision != description.revision(exclude_unset=True)
-            ):
+            if not description.matches_revision(instance.settings_revision, "production", allow_earlier=bool(saved)):
                 raise NeedsOperator("The original instance's released description could not be verified.")
             try:
                 return description.model_copy(update={"sizing": Size.from_mark(instance.size_mark)})
