@@ -105,7 +105,7 @@ from launchplane.steps import (
     VerifyReleaseBackup,
 )
 from launchplane.steps import Event as HostEvent
-from launchplane.telling import NOBODY, REFRESH_CHECK_FAILED, REFRESH_CHECK_PASSED, TO_PUT_BACK, Witness
+from launchplane.telling import ADOPTION_CHECK_FAILED, NOBODY, REFRESH_CHECK_FAILED, REFRESH_CHECK_PASSED, TO_PUT_BACK, Witness
 
 from .backup_work import ProductionStorage, clear_unpublished_copy, closed_release, current_production
 from .backups import (
@@ -615,10 +615,7 @@ class BedLanes(Lanes):
         witness: Witness,
     ) -> MoveResult:
         address = web_address_of(target.product, "production")
-        verdict = production.gate(witness).verdict(address, witness.generation).verdict
-        cancelled = witness.cancel_asked()
-        if verdict is Verdict.ABANDONED or (cancelled and verdict is Verdict.NONE):
-            self.end_legacy_recovery(production, proof, witness, cancelled=cancelled)
+        verdict = self.adoption_verdict(production, proof, accepted, witness)
         scope = Scope(lane=(target.product, "production"), storage=False)
         lane = production.read(scope).lane(target.product, "production")
         data_set = f"adopted-{witness.generation}"
@@ -652,6 +649,9 @@ class BedLanes(Lanes):
                 self.pause_legacy(production, current, proof, witness)
                 check_final_snapshot()
                 self.place_live_pair(source, accepted.description, proof, data_set, witness)
+            elif verdict is Verdict.COMMITTED and self.owns_maintenance(lane.route, witness):
+                self.check_adoption(source, lane, proof, witness)
+                stopped_pair(source_parts(source, proof, paused=True), proof)
             result = production.move_with_backup(
                 candidate,
                 witness.generation,
@@ -681,6 +681,16 @@ class BedLanes(Lanes):
             self.reopen_legacy(production, proof, witness)
             raise ReturnedToLegacy(f"{result.error} The unchanged legacy site is back in service.")
         return result
+
+    def adoption_verdict(self, production: Lanes, proof: Adoption, accepted: AcceptedRelease, witness: Witness) -> Verdict:
+        verdict = self.release_verdict(production, web_address_of(proof.product, "production"), witness)
+        if accepted.switch_recorded and verdict is not Verdict.COMMITTED:
+            witness.tell("Confirm the new site's committed switch before any writer starts", None)
+            raise NeedsOperator(ADOPTION_CHECK_FAILED)
+        cancelled = witness.cancel_asked()
+        if verdict is Verdict.ABANDONED or (cancelled and verdict is Verdict.NONE):
+            self.end_legacy_recovery(production, proof, witness, cancelled=cancelled)
+        return verdict
 
     def check_legacy_backup(
         self,

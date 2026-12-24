@@ -38,7 +38,7 @@ from launchplane.sizing import SIZE_SETTING
 from launchplane.telling import Witness
 from launchplane.worker import carried_out, failed_bot_restarts
 
-from .backup_work import failed_to_reopen, rollback_can_retry
+from .backup_work import adoption_can_retry, failed_to_reopen, rollback_can_retry
 from .backups import ReleaseInvitation
 from .boundary import history_for_request, process_secrets, read_admission_gate
 from .controllers import bearer_get, bearer_post, current, has_browser_session, json_response
@@ -422,6 +422,29 @@ def retry_rollback(env: api.Environment, number: int, *, director_session: bool,
             "request": number,
             "message": f"Launchplane will check {label} again and bring it back if it passes.",
         },
+        HTTPStatus.ACCEPTED,
+    )
+
+
+def retry_adoption(env: api.Environment, number: int, *, director_session: bool, forward: bool = False) -> http.Response:
+    if not director_session or not is_director(env):
+        return error_response("Only the signed-in Director can try this release again.", HTTPStatus.FORBIDDEN)
+    visible = operator_request(env, number)
+    if not visible:
+        return error_response("Launchplane could not find the release.", HTTPStatus.NOT_FOUND)
+    if not adoption_can_retry(visible.sudo()):
+        return error_response("The release is no longer waiting for another check.", HTTPStatus.CONFLICT)
+    if forward:
+        return forward_operation(env, "cancel", {"number": number, "retry_adoption": True})
+    store = RequestStore(env.registry, Gate(process_secrets))
+    with store.transaction() as transaction:
+        row = records(transaction, MoveRequest).browse(number)
+        lock_requests(row)
+        if not adoption_can_retry(row) or not try_lane_turn(transaction, str(row.product), str(row.lane)):
+            return error_response("The release is no longer waiting for another check.", HTTPStatus.CONFLICT)
+        row.write({"needs_operator": False, "retry_at": False, "waiting_for": False})
+    return json_response(
+        {"request": number, "message": "We'll check the public address again and open the site on its new data if it passes."},
         HTTPStatus.ACCEPTED,
     )
 

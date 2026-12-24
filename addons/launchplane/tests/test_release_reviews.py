@@ -107,7 +107,7 @@ from launchplane.steps import (
     Switch,
     Switched,
 )
-from launchplane.telling import NOBODY, PREVIOUS_RESTART_EXHAUSTED, Witness
+from launchplane.telling import ADOPTION_CHECK_FAILED, NOBODY, PREVIOUS_RESTART_EXHAUSTED, Witness
 from launchplane.updating import FAILED_TO_REOPEN
 from launchplane.worker import Worker, of_every_attempt
 
@@ -930,8 +930,8 @@ class TestReleaseReviews(HttpCase):
         production.read.return_value.lane.return_value = LaneReading("live-adoption-fixture", "production", LaneRoute(None, None))
         lanes = BedLanes(source, Mock(), self.store)
         witness = Witness(generation=instance.new_generation(), attempt=1)
-        accepted = Mock()
-        proof = Mock(address="https://adoption.example.invalid", settings="accepted")
+        accepted = Mock(switch_recorded=False)
+        proof = Mock(product="live-adoption-fixture", address="https://adoption.example.invalid", settings="accepted")
         target = LaneBuild(product="live-adoption-fixture", lane="production", build=BUILD)
 
         def backup(*_args: object, paused: bool) -> None:
@@ -1034,8 +1034,9 @@ class TestReleaseReviews(HttpCase):
             page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
         self.assertEqual(page.status_code, 200)
         document = document_fromstring(page.content)
-        self.assertIn(f"in {proof.pause_seconds:.1f} seconds", document.text_content())
-        self.assertIn("The actual pause can differ.", document.text_content())
+        text = document.find(".//section").text_content()
+        self.assertIn(f"took {proof.pause_seconds:.1f} seconds", text)
+        self.assertIn("You'll see Back soon for longer during the release.", text)
         with (
             patch.object(release_reviews, "call_operation", self._socket),
             patch.object(release_reviews, "observe", return_value=reading),
@@ -1055,6 +1056,7 @@ class TestReleaseReviews(HttpCase):
             self.fail("The worker could not resolve the accepted adoption.")
         self.assertEqual(accepted.invitation, invitation)
         self.assertFalse(accepted.first_production)
+        self._try_closed_adoption_again(request)
         self._finish_production(request, data_set="adopted-fixture")
         with cast(TestCase, self).assertRaisesRegex(Refused, "no earlier verified release"):
             self.store.rollback_target(request)
@@ -1072,6 +1074,29 @@ class TestReleaseReviews(HttpCase):
         next_request = records(self.env, MoveRequest).search([("release_review_id", "=", second.ids[0])]).ensure_one()
         self._finish_production(next_request, data_set="adopted-fixture")
         self.assertEqual(self.store.rollback_target(next_request), request)
+
+    def _try_closed_adoption_again(self, request: MoveRequest) -> None:
+        taken = self.store.take_up(request.ids[0])
+        if taken is None:
+            raise AssertionError("The accepted takeover did not start.")
+        request.release_switch_sent = True
+        self.store.leave_open(taken.attempt, ADOPTION_CHECK_FAILED, needs_operator=True)
+        self.assertEqual(request.release_verdict, Verdict.COMMITTED)
+        self.assertIsNone(self.store.take_up(request.ids[0]))
+
+        def forward(env: api.Environment, operation: Operation, arguments: dict[str, JsonValue]) -> http.Response:
+            reply = self._socket(env, operation, arguments, seconds=45)
+            return moves.json_response(reply.body, HTTPStatus(reply.status))
+
+        url = f"/requests/{request.ids[0]}/release/retry"
+        refused = self.url_open(url, data={"csrf_token": self.csrf_token()})  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+        self.assertEqual(refused.status_code, 403)
+        self._sign_in(self._director())
+        with patch.object(moves, "forward_operation", side_effect=forward):
+            reopened = self.url_open(url, data={"csrf_token": self.csrf_token()})  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+        self.assertEqual(reopened.status_code, 202, reopened.text)
+        self.assertFalse(request.cancel_asked_at)
+        self.assertIsNotNone(self.store.take_up(request.ids[0]))
 
     def test_empty_production_queues_only_an_explicit_prelaunch_release_of_the_tested_build(self) -> None:
         director = self._director()

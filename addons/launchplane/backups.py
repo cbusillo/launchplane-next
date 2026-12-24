@@ -93,6 +93,7 @@ class AcceptedRelease:
     public_address: str | None = None
     temporary_hotfix: bool = False
     addresses: ReleaseAddresses | None = None
+    switch_recorded: bool = False
 
     @property
     def rollback(self) -> bool:

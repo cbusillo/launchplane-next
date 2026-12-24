@@ -142,7 +142,7 @@ the throwaway proof. The profile holds no credential values.
 Deploy the exact verified build in Testing and request its ordinary release
 review. The worker loads the rehearsal copy in isolation, checks its paired
 data, and measures the load while the original site keeps serving. The review
-shows the measured time and warns that the actual pause can differ. It binds
+shows the measured time and explains why the actual pause includes more work. It binds
 the exact image, settings, visitor route, destination and rehearsal. New leads
 can arrive on the old site after acceptance.
 
@@ -155,6 +155,14 @@ that copy in isolation for the dump. It restores into the managed PostgreSQL
 cluster and copies the matching filestore locally. It checks the database
 settings, sequence values, ownership and attachment bytes before opening the
 lane. The checked backup and snapshot remain available for recovery.
+
+If the public check fails after the switch, the worker puts up Back soon and
+keeps the new data. Once the public address works again, the Director opens
+production recovery and chooses **Try this release again**. The worker checks
+the original writer fence, starts and checks the same new site on its own
+data, and verifies the public address before and after reopening it. If a
+check still fails, Back soon stays in place and the action becomes available
+again.
 
 If the release fails before the switch, Launchplane can reopen the unchanged
 legacy site after the gate fences the candidate and its writers stop. Once

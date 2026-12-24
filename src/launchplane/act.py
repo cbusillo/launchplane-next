@@ -270,11 +270,11 @@ class HostBackupWaiting(RefreshWaiting):
         self.recovered = recovered
 
 
-# A cancel won at the gate, and Docker refused to remove a part of its release, which is still there.
 class ReturnedToLegacy(Stopped):
     pass
 
 
+# A cancel won at the gate, and Docker refused to remove a part of its release, which is still there.
 class CouldNotPutBack(Exception):
     pass
 
@@ -1434,8 +1434,19 @@ class Lanes:
         if isinstance(action, steps.Switch) and verify_backup is not None:
             return self.take_release_switch(action, witness, writes, write_barrier, forward, check_host_backup, first_production)
         if adoption:
-            return self.take(action, witness, behind_back_soon=True)
+            return self.take_adoption(action, witness, forward)
         return self.take_behind_back_soon(web_address_of(target.product, target.lane), action, witness, with_logs=True)
+
+    def take_adoption(self, action: Action, witness: Witness, forward: Callable[[], str | None] | None) -> Event:
+        if isinstance(action, steps.EditRoute) and action.was == BACK_SOON and action.to not in (None, BACK_SOON):
+            if self.gate(witness).verdict(action.web_address, witness.generation) != GateAnswer(Verdict.COMMITTED, action.to):
+                raise NeedsOperator("The release gate could not confirm the checked new site. The route stays closed.")
+            if forward is not None:
+                self.require_release_close(forward())
+            host = action.public_host or action.web_address
+            if failure := self.proxy.why_web_address_fails(host, BACK_SOON):
+                return steps.CheckRefused(action.to, failure.why)
+        return self.take(action, witness, behind_back_soon=True)
 
     def verify_release_writes(
         self,

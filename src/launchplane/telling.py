@@ -16,6 +16,9 @@ REFRESH_CHECK_PASSED: Final = "testing copy passed its update and check for "
 BOT_RESTART_REFUSED: Final = "check the restarted bot "
 PREVIOUS_RESTART_FAILED: Final = "The previous version couldn't restart. You can try it again."
 PREVIOUS_RESTART_EXHAUSTED: Final = "The previous version couldn't restart after a retry."
+ADOPTION_CHECK_FAILED: Final = (
+    "Your new data is kept. Visitors see Back soon. Once the public address is fixed, choose Try this release again."
+)
 
 
 OUTSIDE_READY: Final = "wait for the outside writer to stop: the release backup is checked"
