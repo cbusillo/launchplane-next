@@ -134,7 +134,7 @@ host operator runs the preparation with the current Docker ID, the registered
 production address and the names read from the host. The ingress and Compose
 web container must already share an attachable overlay. Give the rule names
 shown by the ingress's existing Traefik API, including its events rule if
-it has a separate events listener. Set `"events": false` if the web listener
+it has a separate WebSocket listener. Set `"events": false` if the web listener
 handles all paths. If the old rules have different TLS settings, middleware
 or path policies, the ingress operator must preserve those in the override.
 

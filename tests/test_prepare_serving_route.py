@@ -1,6 +1,7 @@
 import json
 from ipaddress import IPv4Address
 from unittest.mock import Mock
+from urllib.parse import urlunsplit
 
 import pytest
 
@@ -36,7 +37,7 @@ def proposed_rule(
     services = {
         f"{name}@file": {
             "loadBalancer": {
-                "servers": [{"url": f"http://{site.web}:{port}"}],
+                "servers": [{"url": urlunsplit(("http", f"{site.web}:{port}", "", "", ""))}],
                 **(options or {}),
             }
         }

@@ -250,7 +250,7 @@ def router_policy(
             refuse("The ingress operator must preserve this site's differing path, TLS or middleware policy.")
     tls = web_router.tls
     if tls and isinstance(options := tls.get("options"), str) and options not in ("", "default"):
-        tls = tls | {"options": qualify(options, primary)}
+        tls = {**tls, "options": qualify(options, primary)}
     return middleware, tls
 
 
