@@ -184,7 +184,9 @@ port 443, with the origin's TLS name and the visitor's HTTP Host. Both that
 origin and the outside route must identify the same legacy container. Recheck
 the ingress source against the trust list at handoff and after an ingress or
 host restart. Before takeover, if the source changes, restore the legacy rule
-and reprepare the Launchplane proxy privately with the current address.
+and recreate just the Launchplane proxy with the current address. Keep its
+routes and gate volume, reattach the overlay, and repeat the private checks
+on the staged route.
 
 Once takeover starts, keep the override in place and use Launchplane's recovery
 path. The ordinary gate serves Back soon and switches to the managed instance.
