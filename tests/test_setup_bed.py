@@ -6,12 +6,13 @@ import subprocess
 import sys
 from collections.abc import Sequence
 from contextlib import ExitStack
+from email.message import Message
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from threading import Thread
 from types import SimpleNamespace
 from unittest.mock import Mock
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlunsplit
 
 import pytest
@@ -84,6 +85,21 @@ def test_request_progress_reports_http_errors_without_retrying(monkeypatch: pyte
         bed.request_ended(41, seconds=1)
 
     read.assert_called_once()
+
+
+def test_request_progress_does_not_retry_an_http_error_with_an_unreadable_body(monkeypatch: pytest.MonkeyPatch) -> None:
+    body = Mock(closed=False)
+    body.read.side_effect = ConnectionResetError("Connection reset")
+    error = HTTPError("http://bed.example/requests/41", 503, "Unavailable", Message(), body)
+    open_request = Mock(side_effect=error)
+    monkeypatch.setattr(bed, "LAUNCHPLANE_URL", "http://bed.example")
+    monkeypatch.setattr(bed.urllib.request, "urlopen", open_request)
+
+    with pytest.raises(HTTPError) as failed:
+        bed.request_ended(41, seconds=1)
+
+    assert failed.value is error
+    open_request.assert_called_once()
 
 
 def test_request_progress_reports_an_unknown_standing(monkeypatch: pytest.MonkeyPatch) -> None:

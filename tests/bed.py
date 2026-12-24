@@ -177,7 +177,11 @@ def ask(
             return response.status, answer
     except urllib.error.HTTPError as error:
         with error:
-            _, answer = read_bed_json(request, error)
+            try:
+                _, answer = read_bed_json(request, error)
+            except OSError as interrupted:
+                error.add_note(f"Connection lost reading the HTTP error body: {interrupted}")
+                raise error from interrupted
             return error.code, answer
 
 
@@ -464,7 +468,7 @@ def request_ended(request: int, *, seconds: float = REQUEST_WAIT_SECONDS, with_a
                 assert result["answer"] is None, result
         time.sleep(min(0.1, max(0, deadline - time.monotonic())))
     if disconnected is not None:
-        disconnected.add_note(f"Could not read request {request} at the end of its {seconds:g} s wait.")
+        disconnected.add_note(f"Could not read request {request} at the end of its {seconds:g} s wait. Last standing: {stands}.")
         raise disconnected
     raise AssertionError(f"Waited {seconds:g} s for request {request} to end. Last standing: {stands}.")
 
