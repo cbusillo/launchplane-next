@@ -272,6 +272,15 @@ class LaneRecovery(models.Model):
     recovery_open_testing = fields.Boolean(compute="_compute_recovery")
     recovery_open_requests = fields.Boolean(compute="_compute_recovery")
     recovery_held = fields.Boolean(compute="_compute_recovery")
+    recovery_secrets_waiting = fields.Boolean(compute="_compute_secrets_waiting", groups="base.group_system")
+
+    def _compute_secrets_waiting(self) -> None:
+        for lane in self:
+            lane.recovery_secrets_waiting = bool(lane["lane"] == "production" and lane["product_id"]["production_secrets_waiting"])
+
+    def action_recovery_production_secrets(self) -> dict[str, object]:
+        self.ensure_one()
+        return self["product_id"].action_production_secrets()
 
     def _recovery(self) -> Recovery:
         product = self["product_id"].sudo()

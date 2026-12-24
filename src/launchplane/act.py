@@ -323,6 +323,10 @@ def fresh_names(target: LaneBuild) -> FreshNames:
 
 
 # A lost reply is no answer: only what the command itself answered says the update failed.
+def private_check_failure(name: str) -> str:
+    return f"The private check for {name} did not confirm the production destination."
+
+
 def run_update(host: InstanceHost, action: steps.Update, by: Witness) -> steps.UpdateRefused | None:
     if action.private_destination:
         try:
@@ -331,9 +335,7 @@ def run_update(host: InstanceHost, action: steps.Update, by: Witness) -> steps.U
             confirmed = False
         if confirmed:
             return None
-        return steps.UpdateRefused(
-            action.container, f"The private check for {action.private_destination} did not confirm the production destination."
-        )
+        return steps.UpdateRefused(action.container, private_check_failure(action.private_destination))
     ran = host.run_once(action, by)
     if ran.succeeded:
         return None

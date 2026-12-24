@@ -267,7 +267,9 @@ class PretendHost:
             mounts=mounts
             + (
                 (odoo_private_mount(container),)
-                if target.lane == "production" and target.run.odoo_bundle and target.run.odoo_secret_names
+                if target.lane == "production"
+                and target.run.odoo_bundle
+                and (jobs.settings if jobs else target.run.odoo_secret_names)
                 else ()
             ),
         )

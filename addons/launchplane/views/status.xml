@@ -43,6 +43,12 @@
                     <p class="mb-2" invisible="not recovery_live or recovery_closed">
                         <strong><field name="recovery_live"/></strong>
                     </p>
+                    <field name="recovery_secrets_waiting" groups="base.group_system" invisible="1"/>
+                    <p role="status" class="mb-2" groups="base.group_system" invisible="not recovery_secrets_waiting">
+                        A saved secret change is waiting.
+                        <button name="action_recovery_production_secrets" type="object"
+                                class="btn-link p-0 ms-1" string="Production secrets"/>
+                    </p>
                     <p role="status" class="mb-2" invisible="not recovery_progress"><field name="recovery_progress"/></p>
                     <div class="o_statusbar_buttons d-flex align-items-center flex-wrap gap-2 mb-2"
                          invisible="not recovery_can_rollback and not recovery_can_hotfix and not recovery_can_stop and not recovery_retry_label">

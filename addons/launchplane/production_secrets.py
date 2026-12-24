@@ -1,29 +1,41 @@
+from __future__ import annotations
+
 import asyncio
 import logging
 import os
 import re
+from collections.abc import Generator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from fcntl import LOCK_EX, flock
 from http import HTTPStatus
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from threading import Event
-from typing import Final
+from typing import Final, Literal
+from uuid import uuid4
 
 from aiohttp import web
 from docker.errors import DockerException
 from odoo import api, http
 from odoo.orm.registry import Registry
+from odoo.tools.misc import format_date
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, TypeAdapter, ValidationError
 
-from launchplane.act import Stopped
-from launchplane.container_host import ContainerHostError, odoo_bundle_root
+from launchplane.act import Stopped, private_check_failure
+from launchplane.container_host import ContainerHostError, odoo_bundle_root, private_files
 from launchplane.instance import BOT_SETTINGS_NAME, Verdict
 from launchplane.product import ProductError
 from launchplane.proxy import ProxyError
-from launchplane.record import Refused
+from launchplane.record import Gate, RecordError, Refused, Stands, key_digest
 from launchplane.secret_boundary import JsonValue
 from launchplane.test_settings import SecretName
 
+from .boundary import process_secrets
 from .controllers import browser_problem, current, product_form_path
+from .description import product_description
+from .hosts import lane_host
 from .moves import SLUG
 from .operations import PRIVATE_SETTINGS_SOCKET, OperationsUnavailable, Reply, call_operation, operation_app
 from .people import is_director
@@ -34,45 +46,62 @@ from .store import RequestStore
 
 log = logging.getLogger(__name__)
 MAX_VALUE: Final = 4096
-MAX_BUNDLE: Final = 64 * 1024
+MAX_VERSION: Final = 64 * 1024
 PRIVATE_NAME: Final = TypeAdapter(SecretName)
+EDITS: Final = ".edits.json"
+WAITING: Final = ".waiting.json"
+IN_PROGRESS: Final = (Stands.WAITING, Stands.WORKING)
 
 
 class Entry(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     product: str
-    bundle: str = Field(pattern=f"^{BOT_SETTINGS_NAME}$")
-    previous: str | None = Field(default=None, pattern=f"^{BOT_SETTINGS_NAME}$")
-    values: dict[str, SecretStr] = Field(repr=False)
+    action: Literal["view", "pending", "save", "apply", "discard", "previous"]
+    expected: str = ""
+    baseline: int = 0
+    values: dict[SecretName, SecretStr] = Field(default_factory=dict, repr=False)
+
+
+class Edit(BaseModel):
+    saved: datetime
+    actor: int
+
+
+class Waiting(BaseModel):
+    baseline: int
+    version: str
+
+
+EDIT_MAP: Final = TypeAdapter(dict[SecretName, Edit])
+
+
+@dataclass(frozen=True)
+class Version:
+    values: dict[str, bytes] = field(default_factory=dict[str, bytes], repr=False)
+    edits: dict[str, Edit] = field(default_factory=dict[str, Edit])
 
 
 def declared_names(product: Product) -> frozenset[str]:
     odoo = RequestStore.description(product).odoo
-    return frozenset(odoo.production_secrets) if odoo else frozenset()
+    return odoo.production_key_names if odoo else frozenset()
 
 
-def bundle_folder(root: Path, bundle: str) -> Path:
-    folder = root / bundle
-    if not re.fullmatch(BOT_SETTINGS_NAME, bundle) or folder.resolve() != folder:
-        raise Refused("Choose a plain private bundle name.")
+def version_folder(root: Path, version: str) -> Path:
+    folder = root / version
+    if not re.fullmatch(BOT_SETTINGS_NAME, version) or folder.resolve() != folder:
+        raise Refused("The worker could not confirm the private settings version.")
     return folder
 
 
-def bundle_value(previous: Path | None, name: str, supplied: SecretStr | None) -> bytes:
-    if supplied is not None:
-        raw = supplied.get_secret_value()
-        if "\r" in raw or "\n" in raw:
-            raise Refused("Enter each private value on one line.")
-        value = raw.encode()
-    elif previous is not None and (source := previous / name).is_file() and not source.is_symlink():
-        with source.open("rb") as stream:
-            value = stream.read(MAX_VALUE + 1)
-    else:
-        raise Refused("Enter every declared value or name the previous bundle for the blank fields.")
-    if not value or len(value) > MAX_VALUE or b"\x00" in value:
-        raise Refused(f"Each private value must contain between 1 and {MAX_VALUE} bytes of text.")
-    return value
+def value_bytes(value: SecretStr) -> bytes:
+    raw = value.get_secret_value()
+    if "\r" in raw or "\n" in raw or "\x00" in raw:
+        raise Refused("Enter each new value as one line of text.")
+    data = raw.encode()
+    if not 0 < len(data) <= MAX_VALUE:
+        raise Refused(f"Each new value must contain between 1 and {MAX_VALUE} bytes of text.")
+    return data
 
 
 def sync_directory(path: Path) -> None:
@@ -83,65 +112,262 @@ def sync_directory(path: Path) -> None:
         os.close(descriptor)
 
 
-def replacement_values(root: Path, entry: Entry, names: frozenset[str], serving: str | None) -> dict[str, bytes]:
-    previous = bundle_folder(root, entry.previous) if entry.previous else None
-    if previous is not None and not previous.is_dir():
-        raise Refused("Choose an existing private bundle for the previous values.")
-    values = {name: bundle_value(previous, name, entry.values.get(name)) for name in names}
-    selected = bundle_folder(root, serving) if serving else None
-    for historical in dict.fromkeys(path for path in (previous, selected) if path is not None):
-        try:
-            for file in historical.iterdir():
-                name = PRIVATE_NAME.validate_python(file.name)
-                if name not in values:
-                    values[name] = bundle_value(historical, name, None)
-        except ValidationError:
-            raise Refused("A previous bundle includes an invalid private file name.") from None
-    return values
-
-
-def store_bundle(root: Path, entry: Entry, names: frozenset[str], *, serving: str | None = None) -> None:
-    if not names or entry.values.keys() - names:
-        raise Refused("Enter only the values declared for this product.")
-    if not entry.values:
-        raise Refused("Enter at least one new private value.")
-    if root.resolve() != root:
-        raise Refused("The worker could not confirm the product's private directory.")
+@contextmanager
+def product_directory(product: str) -> Generator[Path]:
+    root = odoo_bundle_root() / product
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    destination = bundle_folder(root, entry.bundle)
-    values = replacement_values(root, entry, names, serving)
-    if sum(map(len, values.values())) > MAX_BUNDLE:
-        raise Refused("The private bundle is too large.")
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        flock(fd, LOCK_EX)
+        yield root
+    finally:
+        os.close(fd)
+
+
+def read_version(root: Path, version: str) -> Version:
+    folder = version_folder(root, version)
+    values: dict[str, bytes] = {}
+    for path in folder.iterdir():
+        if path.name == EDITS:
+            continue
+        name = PRIVATE_NAME.validate_python(path.name)
+        if not path.is_file() or path.is_symlink():
+            raise Refused("The worker could not confirm the saved private files.")
+        values[name] = path.read_bytes()
+    metadata = folder / EDITS
+    edits = EDIT_MAP.validate_json(metadata.read_bytes()) if metadata.exists() else {}
+    return Version(values, edits)
+
+
+def write_version(root: Path, name: str, version: Version) -> None:
+    if sum(map(len, version.values.values())) > MAX_VERSION:
+        raise Refused("The saved private files exceed the maximum size.")
     with TemporaryDirectory(dir=root, prefix=".") as staging:
-        for name, value in values.items():
-            descriptor = os.open(Path(staging) / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(descriptor, "wb") as stream:
-                stream.write(value)
+        stage = Path(staging)
+        for key, content in [*version.values.items(), (EDITS, EDIT_MAP.dump_json(version.edits))]:
+            fd = os.open(stage / key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(content)
                 stream.flush()
                 os.fsync(stream.fileno())
-        sync_directory(Path(staging))
-        try:
-            Path(staging).rename(destination)
-        except OSError:
-            if not destination.is_dir():
-                raise
-            raise Refused("That bundle name already exists. Choose a new name to keep the earlier values.") from None
+        sync_directory(stage)
+        stage.rename(version_folder(root, name))
         sync_directory(root)
 
 
-def serving_bundle(env: api.Environment, product: Product) -> str | None:
-    if not records(env, MoveRequest).search_count(
-        [("product_id", "=", product.id), ("lane", "=", "production"), ("release_verdict", "=", Verdict.COMMITTED)], limit=1
-    ):
-        return None
-    try:
-        instance = read_production(env, product).active
-        released = RequestStore.released_description(env, instance, product.ids[0])
-        settings = RequestStore.production_lane_settings(env, product.ids[0])
-        selected = RequestStore.serving_private_settings(released, settings).get("odoo_bundle")
-        return selected if isinstance(selected, str) else None
-    except Refused, Stopped, ContainerHostError, DockerException, ProxyError, OSError:
-        raise Refused("Name the previous bundle to keep its private values while production cannot be confirmed.") from None
+def set_waiting(root: Path, waiting: Waiting | None) -> None:
+    selection = root / WAITING
+    if waiting is None:
+        selection.unlink(missing_ok=True)
+    else:
+        with NamedTemporaryFile(dir=root, prefix=".", delete_on_close=False) as stage:
+            stage.write(waiting.model_dump_json().encode())
+            stage.flush()
+            os.fsync(stage.fileno())
+            Path(stage.name).replace(selection)
+    sync_directory(root)
+
+
+def release_rows(product: Product) -> list[tuple[MoveRequest, str | None]]:
+    rows = records(product.env, MoveRequest).search(
+        [("product_id", "=", product.id), ("lane", "=", "production"), ("release_verdict", "=", Verdict.COMMITTED)],
+        order="id desc",
+    )
+    return [(row, row["accepted_description"].get("odoo_bundle") if row["accepted_description"] else None) for row in rows]
+
+
+def jobs_baseline(product: Product, row: MoveRequest) -> Version:
+    description = product_description(row["accepted_description"]) if row and row["accepted_description"] else None
+    jobs = description.odoo.production_jobs if description and description.odoo else None
+    if not jobs:
+        return Version()
+    folder = private_files("production") / str(product.name) / "production"
+    files: dict[str, bytes] = {}
+    for name in jobs.settings.values():
+        path = folder / name
+        if path.parent != folder or path.resolve() != path:
+            raise Refused("The worker could not confirm the existing production settings files.")
+        if path.is_file() and (data := path.read_bytes().rstrip(b"\r\n")):
+            files[name] = data
+    return Version(files)
+
+
+def dates(product: Product, version: Version, names: frozenset[str]) -> list[JsonValue]:
+    result: list[JsonValue] = []
+    for name in sorted(names):
+        edit = version.edits.get(name)
+        actor = product.env["res.users"].sudo().browse(edit.actor).exists() if edit else None
+        result.append(
+            {
+                "name": name,
+                "set": name in version.values,
+                "date": format_date(product.env, edit.saved, date_format="MMM d, yyyy") if edit else None,
+                "actor": actor["name"] if actor else None,
+            }
+        )
+    return result
+
+
+def different(live: Version, selected: Version, names: frozenset[str]) -> frozenset[str]:
+    return frozenset(name for name in names if live.values.get(name) != selected.values.get(name))
+
+
+@dataclass(frozen=True)
+class Settings:
+    product: Product
+    root: Path
+    names: frozenset[str]
+    source: MoveRequest
+    live: Version
+    waiting: Waiting | None
+    recent: MoveRequest
+    prior: str | None
+    last_used: datetime | None
+
+    @classmethod
+    def read(cls, product: Product, root: Path, names: frozenset[str], waiting: Waiting | None) -> Settings:
+        history = release_rows(product)
+        model = records(product.env, MoveRequest)
+        if not history:
+            return cls(product, root, names, model.browse(), Version(), waiting, model.browse(), None, None)
+        reading = read_production(product.env, product)
+        description = RequestStore.released_description(product.env, reading.active, product.ids[0])
+        source = model.search([("generation", "=", reading.active.generation)], limit=1)
+        live = description.odoo_bundle
+        earlier = [(row, name) for row, name in history if row.ids[0] < source.ids[0]]
+        prior, last_used = previous_release(root, source, live, earlier)
+        if waiting and any(name == waiting.version for _, name in history):
+            set_waiting(root, None)
+            waiting = None
+        recent = model.search([("settings_source_id", "=", source.id)], order="id desc", limit=1)
+        return cls(
+            product,
+            root,
+            names,
+            source,
+            read_version(root, live) if live else jobs_baseline(product, source),
+            waiting,
+            recent,
+            prior,
+            last_used,
+        )
+
+    def pending_version(self) -> Version:
+        return read_version(self.root, self.waiting.version) if self.waiting else Version()
+
+    def previous_version(self) -> Version:
+        return read_version(self.root, self.prior) if self.prior else Version()
+
+    def view(self) -> dict[str, JsonValue]:
+        selected = self.pending_version()
+        changed = different(self.live, selected, self.names) if self.waiting else frozenset[str]()
+        earlier = self.previous_version()
+        older = different(self.live, earlier, self.names) if self.can_use(earlier) else frozenset[str]()
+        busy = bool(self.recent and self.recent.stands in IN_PROGRESS)
+        return {
+            "rows": dates(self.product, self.live, self.names),
+            "changes": dates(self.product, selected, changed),
+            "previous": dates(self.product, earlier, older),
+            "can_apply": bool(changed and self.can_use(selected) and self.waiting and self.waiting.baseline == self.source.id),
+            "applicable": bool(self.source),
+            "busy": busy,
+            "stale": bool(self.waiting and self.waiting.baseline != self.source.id),
+            "last_used": format_date(self.product.env, self.last_used, date_format="MMM d, yyyy") if self.last_used else None,
+            "missing": list[JsonValue](sorted(self.names - self.live.values.keys())),
+            "waiting": self.waiting.version if self.waiting else "",
+            "baseline": self.source.ids[0] if self.source else 0,
+            "failed_key": self.failed_key(),
+            "request": self.recent.ids[0] if self.recent else None,
+        }
+
+    def failed_key(self) -> str | None:
+        if self.recent.stands != Stands.FAILED or not self.recent.release_rollback_verified:
+            return None
+        error = str(self.recent["saved_error"] or "")
+        return next((name for name in self.names if private_check_failure(name) in error), None)
+
+    def can_use(self, version: Version) -> bool:
+        return bool(self.source and self.names <= version.values.keys())
+
+    def save(self, entry: Entry, actor: int) -> None:
+        if not entry.values or entry.values.keys() - self.names:
+            raise Refused("Enter one or more values for the secrets declared by this product.")
+        if self.waiting and self.waiting.baseline != (self.source.id or 0):
+            raise Refused("Discard the earlier save before replacing values for this production release.")
+        source = self.pending_version() if self.waiting else self.live
+        supplied = {name: value_bytes(value) for name, value in entry.values.items()}
+        changed = {name: value for name, value in supplied.items() if value != source.values.get(name)}
+        if not changed:
+            raise Refused("The entered values already match the saved values.")
+        now = Edit(saved=datetime.now(UTC), actor=actor)
+        name = uuid4().hex[:30]
+        if self.source and self.live.values and not product_description(self.source["accepted_description"]).odoo_bundle:
+            baseline = legacy_version(self.source)
+            if not version_folder(self.root, baseline).exists():
+                write_version(self.root, baseline, self.live)
+        replacement = Version(source.values | changed, source.edits | dict.fromkeys(changed, now))
+        if different(self.live, replacement, self.names):
+            write_version(self.root, name, replacement)
+            set_waiting(self.root, Waiting(baseline=self.source.ids[0] if self.source else 0, version=name))
+        else:
+            set_waiting(self.root, None)
+
+    def change(self, entry: Entry, actor: int) -> None:
+        if self.recent and self.recent.stands in IN_PROGRESS:
+            raise Refused("Production has a settings request in progress. Wait for it to finish.")
+        if entry.expected != (self.waiting.version if self.waiting else "") or entry.baseline != (self.source.id or 0):
+            raise Refused("Production secrets changed while this page was open. Review the current values and try again.")
+        if entry.action == "save":
+            self.save(entry, actor)
+        elif entry.action == "discard":
+            set_waiting(self.root, None)
+        else:
+            self.apply(entry.action == "previous", actor)
+
+    def apply(self, previous: bool, actor: int) -> None:
+        selected = self.prior if previous else self.waiting.version if self.waiting else None
+        version = self.previous_version() if previous else self.pending_version()
+        if not self.source or not selected or not self.can_use(version):
+            raise Refused("Set all the required secrets before asking Launchplane to apply the change.")
+        if not previous and self.waiting and self.waiting.baseline != self.source.id:
+            raise Refused("Production changed after this save. Replace the affected values again for the current release.")
+        name = str(self.product.name)
+        host = lane_host(self.product.env, name, "production")
+        if host is None:
+            raise Refused("Production has no attached host.")
+        store = RequestStore(self.product.env.registry, Gate(process_secrets), host_id=host.id, default=host.is_default)
+        self.product.env.cr.rollback()
+        store.admit_private_settings(
+            name,
+            self.source.ids[0],
+            selected,
+            key_digest(uuid4().hex) or "",
+            actor,
+            key="odoo_bundle",
+        )
+
+
+def legacy_version(row: MoveRequest) -> str:
+    return f"original-{row.ids[0]}"
+
+
+def previous_release(
+    root: Path,
+    source: MoveRequest,
+    live: str | None,
+    earlier: list[tuple[MoveRequest, str | None]],
+) -> tuple[str | None, datetime | None]:
+    if live is None:
+        return None, None
+    last = source
+    for row, name in earlier:
+        if name != live:
+            selected = name or legacy_version(row)
+            if version_folder(root, selected).is_dir():
+                return selected, last.ended_at if isinstance(last.ended_at, datetime) else None
+            break
+        last = row
+    return None, None
 
 
 def save_from_session(env: api.Environment, arguments: dict[str, JsonValue]) -> Reply:
@@ -151,22 +377,38 @@ def save_from_session(env: api.Environment, arguments: dict[str, JsonValue]) -> 
         entry = Entry.model_validate(arguments)
         if not SLUG.fullmatch(entry.product):
             raise Refused("Choose a registered Odoo product.")
-        product = RequestStore.registration(env, entry.product)
-        store_bundle(
-            odoo_bundle_root() / entry.product,
-            entry,
-            declared_names(product),
-            serving=serving_bundle(env, product) if entry.previous is None else None,
-        )
-    except ValidationError:
-        return Reply(status=422, body={"error": "Enter a bundle name and the product's declared private values."})
+        product = RequestStore.registration(env(su=True), entry.product)
+        names = declared_names(product)
+        if not names:
+            raise Refused("This product has no declared production secrets.")
+        with product_directory(entry.product) as root:
+            path = root / WAITING
+            waiting = Waiting.model_validate_json(path.read_bytes()) if path.exists() else None
+            if entry.action == "pending":
+                return Reply(
+                    status=200,
+                    body={"pending": bool(waiting and all(name != waiting.version for _, name in release_rows(product)))},
+                )
+            settings = Settings.read(product, root, names, waiting)
+            if entry.action == "view":
+                return Reply(status=200, body=settings.view())
+            settings.change(entry, env.uid)
+            return Reply(status=200, body={})
+    except ValidationError, UnicodeError:
+        return Reply(status=422, body={"error": "The worker could not read the private settings. Review the declared keys."})
     except (Refused, ProductError) as error:
         return Reply(status=409, body={"error": str(error)})
-    except OSError:
+    except RecordError, Stopped, ContainerHostError, DockerException, ProxyError, OSError:
         return Reply(
-            status=503, body={"error": "The worker could not confirm the private bundle. A retry preserves any saved copy."}
+            status=503, body={"error": "The worker could not confirm the production secrets. Check again before continuing."}
         )
-    return Reply(status=201, body={"bundle": entry.bundle})
+
+
+def worker_settings(env: api.Environment, product: str, action: str, **arguments: JsonValue) -> Reply:
+    try:
+        return call_operation(env, "store_odoo_secrets", {"product": product, "action": action, **arguments}, seconds=20)
+    except OperationsUnavailable:
+        return Reply(status=503, body={"error": "The worker did not answer. Check again before continuing."})
 
 
 async def private_server(registry: Registry, stopped: Event) -> None:
@@ -193,50 +435,50 @@ def serve_private_settings(registry: Registry, stopped: Event) -> None:
 
 class ProductionSecrets(http.Controller):
     @http.route("/products/<int:number>/production-secrets", type="http", auth="user", methods=["GET", "POST"], csrf=True)
-    def form(self, number: int, bundle: str = "", previous: str = "", **fields: str) -> http.Response:
+    def form(self, number: int, action: str = "", expected: str = "", baseline: str = "0", **fields: str) -> http.Response:
         env = current.env
         if not signed_in_director():
-            return browser_problem("Production secrets", "Only the signed-in Director can enter values.", HTTPStatus.FORBIDDEN)
+            return browser_problem("Production secrets", "Only the signed-in Director can open this page.", HTTPStatus.FORBIDDEN)
         product = records(env, Product).browse(number).exists()
         try:
             names = declared_names(product) if product else frozenset[str]()
         except ProductError as error:
             return browser_problem("Production secrets", str(error), HTTPStatus.CONFLICT)
         if not names:
-            return browser_problem("Production secrets", "This product has no declared Odoo secrets.", HTTPStatus.NOT_FOUND)
-        path = product_form_path(env, number)
+            return browser_problem("Production secrets", "This product has no declared production secrets.", HTTPStatus.NOT_FOUND)
+        path = f"/products/{number}/production-secrets"
+        notice = None
+        status = 200
+        if current.httprequest.method == "POST":
+            answer = self.change(str(product.name), action, expected, baseline, fields)
+            if answer.status == 200:
+                return http.Response(status=303, headers={"Location": path, "Cache-Control": "no-store"})
+            status, notice = answer.status, secret_error(answer)
+        view = worker_settings(env, str(product.name), "view")
+        state = view.body if view.status == 200 and isinstance(view.body, dict) else {}
         context: dict[str, object] = {
             "product": product.display_name,
-            "names": sorted(names),
-            "back": path,
-            "action": f"/products/{number}/production-secrets",
+            "back": product_form_path(env, number),
+            "path": path,
             "limit": MAX_VALUE,
-            "notice": "",
-            "saved": False,
+            "notice": notice or (secret_error(view) if not state else None),
+            "state": state,
         }
-        status = HTTPStatus.OK
-        if current.httprequest.method == "POST":
-            status, notice, saved = self.save(str(product.name), bundle, previous, fields)
-            context.update(notice=notice, saved=saved)
-        response = http.request.render("launchplane.production_secrets", context, status=status.value)  # pyright: ignore[reportUnknownMemberType]
+        response = http.request.render("launchplane.production_secrets", context, status=max(status, view.status))  # pyright: ignore[reportUnknownMemberType]
         response.headers["Cache-Control"] = "no-store"
         return response
 
     @staticmethod
-    def save(product: str, bundle: str, previous: str, fields: dict[str, str]) -> tuple[HTTPStatus, str, bool]:
-        if any(not key.startswith("value_") for key in fields):
-            return HTTPStatus.UNPROCESSABLE_CONTENT, "Enter the product's declared private values.", False
+    def change(product: str, action: str, expected: str, baseline: str, fields: dict[str, str]) -> Reply:
+        if (
+            action not in {"save", "apply", "discard", "previous"}
+            or not re.fullmatch(r"[0-9]{1,10}", baseline)
+            or any(not key.startswith("value_") for key in fields)
+        ):
+            return Reply(status=422, body={"error": "Review the declared keys and try again."})
         values = dict[str, JsonValue]((key.removeprefix("value_"), value) for key, value in fields.items() if value)
-        try:
-            answer = call_operation(
-                current.env,
-                "store_odoo_secrets",
-                {"product": product, "bundle": bundle, "previous": previous or None, "values": values},
-                seconds=15,
-            )
-        except OperationsUnavailable:
-            return HTTPStatus.SERVICE_UNAVAILABLE, "The worker did not confirm the save. Check it before continuing.", False
-        if answer.status == HTTPStatus.CREATED:
-            return HTTPStatus.OK, "Private bundle saved.", True
-        error = answer.body.get("error") if isinstance(answer.body, dict) else None
-        return HTTPStatus(answer.status), str(error or "The worker could not save the bundle."), False
+        return worker_settings(current.env, product, action, expected=expected, baseline=int(baseline), values=values)
+
+
+def secret_error(answer: Reply) -> JsonValue:
+    return answer.body.get("error") if isinstance(answer.body, dict) else "The worker could not confirm the production secrets."

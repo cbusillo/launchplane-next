@@ -857,7 +857,7 @@ class RequestStore:
         if (
             not description.odoo
             or not declared.odoo
-            or not (description.odoo.production_secrets or declared.odoo.production_secrets)
+            or not (description.odoo.production_key_names or declared.odoo.production_key_names)
         ):
             raise Refused("Declare the Odoo product's private fields before selecting a bundle.")
         return description.odoo_bundle

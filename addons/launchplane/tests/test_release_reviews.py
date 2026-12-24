@@ -112,7 +112,6 @@ from .. import (
     hotfix,
     moves,
     preview_idle,
-    production_secrets,
     recovery,
     release_reviews,
     requests,
@@ -4950,8 +4949,8 @@ class TestReleaseReviews(HttpCase):
         accepted = self.store.accepted_values(self.env, proof, description, serving=fixture.original)
         self.assertEqual(ProductDescription.model_validate(accepted["accepted_description"]).odoo_bundle, "current")
         active = fixture.active.model_copy(update={"settings_revision": across_app_only.settings_revision})
-        with patch.object(production_secrets, "read_production", return_value=rollback.ProductionReading(active, False)):
-            self.assertEqual(production_secrets.serving_bundle(self.env, self.product), "current")
+        released = RequestStore.released_description(self.env, active, self.product.ids[0])
+        self.assertEqual(released.odoo_bundle, "current")
 
     def _director(self) -> models.BaseModel:
         # noinspection PyUnnecessaryCast

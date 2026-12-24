@@ -731,8 +731,9 @@ def private_destination_step(move: Move, use: DataSetUse) -> Update | None:
     completed = {event.private_destination for event in completed_updates(move.done) if event.use == use}
     for number, (name, check) in enumerate(move.destination_checks.items()):
         if name not in completed:
+            run = replace(move.target.run, odoo_secret_names=tuple(sorted(odoo.production_key_names)))
             return Update(
-                move.target,
+                move.target.model_copy(update={"run": run}),
                 f"{move.fresh.container}-destination-{number}",
                 use,
                 odoo.verify_production_destination(check),

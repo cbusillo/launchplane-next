@@ -221,14 +221,19 @@ class Judged:
         found, path = self.lane.data_set(data_set), None if self.product is None else self.product.run.files
         return () if found is None or path is None else tuple(Mount(source=volume, path=path) for volume in found.files)
 
-    def private_mounts(self, container: str, mounts: tuple[Mount, ...], revision: str | None) -> tuple[Mount, ...]:
+    def private_mounts(
+        self, container: str, mounts: tuple[Mount, ...], revision: str | None, *, jobs: bool = False
+    ) -> tuple[Mount, ...]:
         product = self.product
         if self.lane.lane != "production" or not (product and product.odoo):
             return ()
         expected = odoo_private_mount(container)
         if revision != product.settings_revision:
             return (expected,) if expected in mounts else ()
-        return (expected,) if product.odoo_bundle and product.odoo.production_secrets else ()
+        declared = product.odoo.production_secrets
+        if jobs and (production_jobs := product.odoo.production_jobs) is not None:
+            declared = tuple(production_jobs.settings.values())
+        return (expected,) if product.odoo_bundle and declared else ()
 
 
 type Part = RunningInstance | RunningBackgroundService | DataSetDatabase
@@ -430,7 +435,7 @@ def connection_findings(running: RunningBackgroundService, beside: RunningInstan
         *([] if running.data_set == beside.data_set else [Found(Weight.FAULT, subject, Kind.MISPLACED, labelled)]),
         *attachment_findings(part, subject, running.networks, expected, of.lane),
         *mount_findings(
-            part, subject, running.mounts, mounts + of.private_mounts(subject, running.mounts, beside.settings_revision)
+            part, subject, running.mounts, mounts + of.private_mounts(subject, running.mounts, beside.settings_revision, jobs=True)
         ),
     ]
 

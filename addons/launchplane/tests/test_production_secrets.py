@@ -20,7 +20,9 @@ from launchplane.record import Refused
 from launchplane.telling import Witness
 
 from .. import operations
-from ..production_secrets import Entry, store_bundle
+from ..production_secrets import WAITING, Entry, Settings, Version, Waiting, read_version, write_version
+from ..reports import Product as Registration
+from ..requests import MoveRequest, records
 from ..self_move import BedLanes
 from ..store import RequestStore
 
@@ -104,12 +106,9 @@ class TestProductionSecrets(TransactionCase):
         target = LaneBuild(product="fixture", lane="production", build="fixture:unchanged")
         with TemporaryDirectory() as folder, patch.dict(os.environ, {"LAUNCHPLANE_ODOO_SETTINGS_DIR": folder}):
             root = Path(folder).resolve() / "fixture"
-            old = Entry.model_validate({"product": "fixture", "bundle": "prior", "values": {"legacy": "same", "read-key": "read"}})
-            new = Entry.model_validate(
-                {"product": "fixture", "bundle": "next", "previous": "prior", "values": {"account": "invented"}}
-            )
-            store_bundle(root, old, frozenset(previous_odoo.production_secrets))
-            store_bundle(root, new, frozenset(odoo.production_secrets))
+            root.mkdir()
+            write_version(root, "prior", Version({"legacy": b"same", "read-key": b"read"}))
+            write_version(root, "next", Version({"account": b"invented", "legacy": b"same", "read-key": b"read"}))
             host = ContainerHost(Mock(), "fixture")
             self.assertEqual(BedLanes.odoo_destination_checks(host, target, staged, previous), {})
             self.assertEqual(
@@ -117,58 +116,50 @@ class TestProductionSecrets(TransactionCase):
                 {"account": odoo.production_destinations["account"]},
             )
 
-    def test_replacing_one_value_keeps_the_previous_bundle_and_copies_unchanged_values(self) -> None:
-        names = frozenset({"payment-token", "payment-key"})
+    def settings(self, root: Path, live: Version, waiting: Waiting | None = None) -> Settings:
+        product = records(self.env, Registration)
+        request = records(self.env, MoveRequest)
+        return Settings(product, root, frozenset({"account", "shipping", "unset"}), request, live, waiting, request, None, None)
+
+    def test_save_preserves_unchanged_values_and_reads_only_status_for_the_page(self) -> None:
+        live = Version({"account": b"fixture-old", "shipping": b"fixture-existing", "historical": b"fixture-retained"})
         with TemporaryDirectory() as folder:
             root = Path(folder)
-            first = Entry.model_validate(
-                {"product": "fixture", "bundle": "first", "values": {"payment-token": "fixture-1", "payment-key": "fixture-key"}}
-            )
-            changed = Entry.model_validate(
-                {"product": "fixture", "bundle": "changed", "previous": "first", "values": {"payment-token": "fixture-2"}}
-            )
-            store_bundle(root, first, names)
-            store_bundle(root, changed, names)
-            self.assertEqual((root / "first/payment-token").read_bytes(), b"fixture-1")
-            self.assertEqual((root / "changed/payment-token").read_bytes(), b"fixture-2")
-            self.assertEqual((root / "changed/payment-key").read_bytes(), b"fixture-key")
-            self.assertEqual((root / "changed/payment-key").stat().st_mode & 0o777, 0o600)
+            settings = self.settings(root, live)
+            first = Entry.model_validate({"product": "fixture", "action": "save", "values": {"account": "fixture-first"}})
+            settings.save(first, self.env.uid)
+            waiting = Waiting.model_validate_json((root / WAITING).read_bytes())
+            pending = self.settings(root, live, waiting)
+            second = Entry.model_validate({"product": "fixture", "action": "save", "values": {"shipping": "fixture-second"}})
+            pending.save(second, self.env.uid)
+            selection = Waiting.model_validate_json((root / WAITING).read_bytes())
+            selected = read_version(root, selection.version)
+            self.assertEqual(selected.values, live.values | {"account": b"fixture-first", "shipping": b"fixture-second"})
+            self.assertEqual(set(selected.edits), {"account", "shipping"})
+            self.assertEqual((root / selection.version / "account").stat().st_mode & 0o777, 0o600)
+            view = self.settings(root, live, selection).view()
+            for value in set(live.values.values()) | set(selected.values.values()):
+                self.assertNotIn(value.decode(), str(view))
+            self.assertEqual(view["missing"], ["unset"])
+            self.assertFalse(view["can_apply"])
+            self.assertFalse(view["previous"])
 
-            with cast(TestCase, self).assertRaises(Refused):
-                store_bundle(root, changed.model_copy(update={"bundle": "first"}), names)
-            self.assertEqual((root / "first/payment-token").read_bytes(), b"fixture-1")
+            discard = Entry(product="fixture", action="discard", expected=selection.version)
+            self.settings(root, live, selection).change(discard, self.env.uid)
+            self.assertFalse((root / WAITING).exists())
+            self.assertEqual(read_version(root, waiting.version).values["account"], b"fixture-first")
 
-    def test_an_incomplete_or_undeclared_bundle_never_appears_to_the_worker(self) -> None:
-        names = frozenset({"payment-token", "payment-key"})
+    def test_undeclared_values_and_multiline_replacements_do_not_make_a_waiting_selection(self) -> None:
         with TemporaryDirectory() as folder:
             root = Path(folder)
-            for supplied in ({"payment-token": "fixture"}, {"other": "fixture"}):
-                row = Entry.model_validate({"product": "fixture", "bundle": "changed", "values": supplied})
+            settings = self.settings(root, Version())
+            for supplied in ({"other": "fixture"}, {"account": "first\nsecond"}):
+                entry = Entry.model_validate({"product": "fixture", "action": "save", "values": supplied})
                 with cast(TestCase, self).assertRaises(Refused):
-                    store_bundle(root, row, names)
-                self.assertFalse((root / "changed").exists())
+                    settings.save(entry, self.env.uid)
+                self.assertEqual(list(root.iterdir()), [])
 
-    def test_a_fresh_bundle_keeps_files_for_rollback_when_the_current_build_no_longer_declares_them(self) -> None:
-        with TemporaryDirectory() as folder:
-            root = Path(folder).resolve() / "fixture"
-            first = Entry.model_validate({"product": "fixture", "bundle": "first", "values": {"account": "A", "legacy": "L"}})
-            fresh = Entry.model_validate({"product": "fixture", "bundle": "next", "values": {"account": "B"}})
-            store_bundle(root, first, frozenset({"account", "legacy"}))
-            store_bundle(root, fresh, frozenset({"account"}), serving="first")
-            self.assertEqual((root / "next/legacy").read_bytes(), (root / "first/legacy").read_bytes())
-            host = ContainerHost(Mock(), "fixture")
-            product = self.production_product().model_copy(update={"odoo_bundle": "next"})
-            odoo = cast(Odoo, product.odoo).model_copy(update={"production_secrets": ("account",)})
-            target = LaneBuild(product="fixture", lane="production", build="fixture:unchanged")
-            with patch.dict(os.environ, {"LAUNCHPLANE_ODOO_SETTINGS_DIR": folder}):
-                current = product.model_copy(update={"odoo": odoo})
-                self.assertEqual(host.odoo_private_values(target.model_copy(update={"run": current.run})), {"account": b"B"})
-
-    def test_a_write_failure_leaves_no_partial_bundle(self) -> None:
-        names = frozenset({"payment-token", "payment-key"})
-        entry = Entry.model_validate(
-            {"product": "fixture", "bundle": "new", "values": {"payment-token": "fixture", "payment-key": "fixture"}}
-        )
+    def test_a_write_failure_leaves_no_partial_version(self) -> None:
         with TemporaryDirectory() as folder:
             root = Path(folder)
             real_open = os.open
@@ -187,7 +178,7 @@ class TestProductionSecrets(TransactionCase):
                 patch("odoo.addons.launchplane.production_secrets.os.open", side_effect=open_value),
                 cast(TestCase, self).assertRaises(OSError),
             ):
-                store_bundle(root, entry, names)
+                write_version(root, "new", Version({"account": b"fixture", "shipping": b"fixture"}))
             self.assertEqual(list(root.iterdir()), [])
 
     def test_reader_socket_and_a_non_director_session_refuse_secret_entry(self) -> None:

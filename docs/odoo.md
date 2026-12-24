@@ -322,9 +322,12 @@ For a service with changing addresses, use an approved relay with a stable addre
 with STARTTLS, uses a declared private address and a dedicated port. Only the production jobs part can use these routes.
 
 Under `production_jobs.settings`, map each application environment variable to a file name under the executor's
-production settings directory at `<product>/production`. Use a new file name when changing a value and release
-a new build with the updated declaration. Keep the earlier file available for release recovery. The executor delivers the values only to this jobs part.
-Odoo also reads settings already present in the production database. Keep test approvals under `odoo.testing`.
+production settings directory at `<product>/production` before the first managed key change. The Director can replace
+declared values on **Production secrets**. Saving keeps the live values in use. **Apply** takes the production backup
+and checks the candidate before switching web and jobs to the same saved version. **Use previous values** returns both
+parts to the preceding complete set through the same checked request. A file used by both parts must also be named
+in `odoo.production_secrets`. Odoo also reads settings already present in the production database.
+Keep test approvals under `odoo.testing`.
 
 Odoo owns cron and mail retry state. If SMTP accepts a message just before the jobs process loses its database connection,
 read the relay receipt and the Odoo queue before retrying that message. Delivery in that interval can be uncertain.

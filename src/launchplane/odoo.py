@@ -843,11 +843,16 @@ class Odoo(BaseModel, Publisher, extra="forbid", frozen=True):
     testing: TestingPolicy = TestingPolicy()
     production_jobs: ProductionJobs | None = Field(default=None, exclude_if=lambda jobs: jobs is None)
 
+    @property
+    def production_key_names(self) -> frozenset[str]:
+        jobs = self.production_jobs
+        return frozenset(self.production_secrets) | (frozenset[str](jobs.settings.values()) if jobs else frozenset[str]())
+
     @model_validator(mode="after")
     def check_attachment_digest(self) -> Self:
         if self.first_start and hashlib.sha256(self.first_start.attachment).hexdigest() != self.sha256:
             raise ValueError("The first-start attachment must have the declared SHA-256.")
-        if self.production_destinations.keys() - set(self.production_secrets):
+        if self.production_destinations.keys() - self.production_key_names:
             raise ValueError("Every production destination must name a declared private field.")
         return self
 

@@ -42,6 +42,7 @@ from launchplane.instance import (
     InstanceState,
     LaneBuild,
     Mount,
+    OdooJobs,
     OnHost,
     ProxySeen,
     Reading,
@@ -97,6 +98,35 @@ def test_a_bundle_selection_without_files_does_not_mount_a_volume(tmp_path: Path
         assert mounted is options
     with pytest.raises(ContainerHostRefused):
         host.odoo_private_values(target, validate_empty=True)
+
+
+def test_web_and_production_jobs_read_the_same_selected_private_version(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LAUNCHPLANE_ODOO_SETTINGS_DIR", str(tmp_path / "versions"))
+    monkeypatch.setenv("LAUNCHPLANE_PRODUCTION_SETTINGS_DIR", str(tmp_path / "legacy"))
+    legacy = tmp_path / "legacy" / TARGET.product / "production"
+    legacy.mkdir(parents=True)
+    (legacy / "account").write_text("fixture-before")
+    jobs = OdooJobs(lane="production", settings={"ACCOUNT": "account", "JOB_ONLY": "job-key"})
+    (legacy / "job-key").write_text("fixture-jobs")
+
+    use = DataSetUse(data_set="d1", network="network-d1", database_container="db-d1", files="files-d1")
+    host = ContainerHost(RecordingDocker().as_client(), "test")
+    run = replace(TARGET.run, odoo_secret_names=("account",), jobs=jobs)
+    target = TARGET.model_copy(update={"lane": "production", "run": run})
+    assert host.options_for_odoo_jobs(target, "jobs", use, GENERATION, [], jobs).environment["ACCOUNT"] == "fixture-before"
+
+    for selected, account in (("earlier", "fixture-first"), ("latest", "fixture-next"), ("earlier", "fixture-first")):
+        version = tmp_path / "versions" / TARGET.product / selected
+        version.mkdir(parents=True, exist_ok=True)
+        (version / "account").write_text(account)
+        (version / "job-key").write_text("fixture-kept")
+        target = target.model_copy(update={"run": replace(run, odoo_bundle=selected)})
+        options = host.options_for_odoo_jobs(target, "jobs", use, GENERATION, [], jobs)
+        assert host.odoo_private_values(target) == {"account": account.encode()}
+        assert options.environment["ACCOUNT"] == account
+        assert options.environment["JOB_ONLY"] == "fixture-kept"
+        assert options.labels[SECRET_VARIABLES_LABEL] == "ACCOUNT,JOB_ONLY"
+        assert account in host.secrets_seen()
 
 
 def test_a_hosts_restart_does_not_expose_logs_from_a_private_odoo_container(monkeypatch: pytest.MonkeyPatch) -> None:

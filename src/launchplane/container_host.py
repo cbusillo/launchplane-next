@@ -830,9 +830,12 @@ class ContainerHost:
             made.start()
         return made
 
-    def odoo_private_values(self, target: LaneBuild, *, validate_empty: bool = False) -> dict[str, bytes]:
+    def odoo_private_values(
+        self, target: LaneBuild, *, validate_empty: bool = False, names: Collection[str] | None = None
+    ) -> dict[str, bytes]:
         bundle = target.run.odoo_bundle
-        if target.lane != "production" or bundle is None or not (target.run.odoo_secret_names or validate_empty):
+        names = target.run.odoo_secret_names if names is None else names
+        if target.lane != "production" or bundle is None or not (names or validate_empty):
             return {}
         if not re.fullmatch(BOT_SETTINGS_NAME, bundle) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,30}", target.product):
             raise ContainerHostRefused("Invalid production Odoo bundle name.")
@@ -841,7 +844,7 @@ class ContainerHost:
             raise ContainerHostRefused("Choose an existing private production bundle for this Odoo product.")
         values: dict[str, bytes] = {}
         redactions: list[str] = []
-        for name in target.run.odoo_secret_names:
+        for name in names:
             path = folder / name
             if path.parent != folder or path.resolve() != path or not path.is_file():
                 raise ContainerHostRefused(f"The production bundle does not contain the private file {name}.")
@@ -1378,6 +1381,7 @@ class ContainerHost:
                 if target.lane != jobs.lane or use is None or use.files is None:
                     raise ContainerHostRefused(f"Odoo scheduled jobs need paired data in their {jobs.lane} lane.")
                 options = self.options_for_odoo_jobs(target, name, use, generation, command, jobs)
+                target = target.model_copy(update={"run": replace(target.run, odoo_secret_names=tuple(jobs.settings.values()))})
             marked = replace(options, labels=options.labels | {INSTANCE_LABEL: instance} | stamp_of(generation))
             self.run_part(marked, use, lambda _on: self.logins.given_to(instance), by, target=target)
 
@@ -1385,7 +1389,11 @@ class ContainerHost:
         self, target: LaneBuild, name: str, use: DataSetUse, generation: str | None, command: list[str], jobs: OdooJobs
     ) -> RunOptions:
         options = self.instance_options(target, name, use, generation, "background-service")
-        private = self.read_private_inputs(target.product, jobs.lane, dict(jobs.settings))
+        if jobs.lane == "production" and target.run.odoo_bundle is not None:
+            values = self.odoo_private_values(target, names=jobs.settings.values())
+            private = {variable: values[name].decode() for variable, name in jobs.settings.items()}
+        else:
+            private = self.read_private_inputs(target.product, jobs.lane, dict(jobs.settings))
         networks: dict[str, list[str]] = {use.network: []}
         if jobs.endpoints:
             networks[self.ensure_egress(name, jobs.endpoints, verify_routes=jobs.lane == "production")] = []
