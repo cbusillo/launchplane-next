@@ -174,7 +174,13 @@ def release_rows(product: Product) -> list[tuple[MoveRequest, str | None]]:
             ("product_id", "=", product.id),
             ("lane", "=", "production"),
             ("release_verdict", "=", Verdict.COMMITTED),
+            "|",
             ("stands", "=", Stands.DONE),
+            "&",
+            "&",
+            ("stands", "=", Stands.FAILED),
+            ("release_switch_sent", "=", True),
+            ("release_rollback_verified", "=", False),
         ],
         order="id desc",
     )
@@ -245,7 +251,7 @@ class Settings:
         live = description.odoo_bundle
         earlier = [(row, name) for row, name in history if row.ids[0] < source.ids[0]]
         prior, last_used = previous_release(root, source, live, earlier)
-        if waiting and any(name == waiting.version for _, name in history):
+        if waiting and (live == waiting.version or any(name == waiting.version for _, name in history)):
             set_waiting(root, None)
             waiting = None
         recent = model.search(

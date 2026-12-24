@@ -63,6 +63,38 @@ class TestProductionSecrets(TransactionCase):
         with cast(TestCase, self).assertRaises(Stopped):
             BedLanes.odoo_destination_checks(host, target, product, previous)
 
+    def test_first_managed_change_checks_only_changed_legacy_jobs_destinations(self) -> None:
+        product = self.production_product()
+        odoo = cast(Odoo, product.odoo)
+        active = Odoo.model_validate(
+            odoo.model_dump(mode="json") | {"production_jobs": {"settings": {"ACCOUNT": "account", "LEGACY": "legacy"}}}
+        )
+        selected = product.model_copy(update={"odoo": active})
+        prior = selected.model_copy(update={"odoo_bundle": None})
+        target = LaneBuild(product="fixture", lane="production", build="fixture:unchanged")
+        with (
+            TemporaryDirectory() as folder,
+            patch.dict(
+                os.environ,
+                {
+                    "LAUNCHPLANE_ODOO_SETTINGS_DIR": f"{folder}/versions",
+                    "LAUNCHPLANE_PRODUCTION_SETTINGS_DIR": f"{folder}/older",
+                },
+            ),
+        ):
+            legacy = Path(folder) / "older/fixture/production"
+            legacy.mkdir(parents=True)
+            (legacy / "account").write_bytes(b"start\n")
+            (legacy / "legacy").write_bytes(b"same\n")
+            versions = Path(folder) / "versions/fixture"
+            versions.mkdir(parents=True)
+            write_version(versions, "next", Version({"account": b"next", "legacy": b"same", "read-key": b"added"}))
+            host = ContainerHost(Mock(), "fixture")
+            self.assertEqual(
+                BedLanes.odoo_destination_checks(host, target, selected, prior),
+                {"account": odoo.production_destinations["account"]},
+            )
+
     def test_an_unreadable_destination_enters_recovery_only_in_the_requests_maintenance(self) -> None:
         product = self.production_product()
         host = Mock(spec=ContainerHost)

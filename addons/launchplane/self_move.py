@@ -608,11 +608,13 @@ class BedLanes(Lanes):
     ) -> dict[str, DestinationCheck]:
         if description.odoo is None:
             raise Stopped("The private production bundle requires an Odoo description.")
-        old = (
-            host.odoo_private_values(target.model_copy(update={"run": previous.run}), names=previous.odoo.production_key_names)
-            if previous is not None and previous.odoo is not None
-            else {}
-        )
+        old: dict[str, bytes] = {}
+        if previous is not None and previous.odoo is not None:
+            original = target.model_copy(update={"run": previous.run})
+            old = host.odoo_private_values(original, names=previous.odoo.production_key_names)
+            if previous.odoo_bundle is None and (jobs := original.run.jobs) is not None:
+                variables = host.odoo_jobs_inputs(original, jobs)
+                old.update({name: variables[variable].encode() for variable, name in jobs.settings.items()})
         new = host.odoo_private_values(
             target.model_copy(update={"run": description.run}),
             validate_empty=declared is not None,

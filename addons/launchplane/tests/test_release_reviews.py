@@ -2387,6 +2387,10 @@ class TestReleaseReviews(HttpCase):
             pending = production_secrets.save_from_session(env, {"product": product, "action": "pending"})
             self.assertEqual(pending.body, {"pending": True})
 
+            request.release_rollback_verified = False
+            pending = production_secrets.save_from_session(env, {"product": product, "action": "pending"})
+            self.assertEqual(pending.body, {"pending": False})
+
     def test_production_settings_request_keeps_the_serving_build_and_requires_the_director(self) -> None:
         description = ProductDescription(single_instance=True, health_path="/health")
         self.product["description"] = description.model_dump(mode="json")
