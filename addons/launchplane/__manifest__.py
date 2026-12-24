@@ -23,6 +23,7 @@
         "web.assets_backend": [
             "launchplane/static/src/home/*",
             "launchplane/static/src/answer_box/*",
+            "launchplane/static/src/key_reminders/*",
             "launchplane/static/src/lane_placement/*",
             "launchplane/static/src/recovery/*",
         ],

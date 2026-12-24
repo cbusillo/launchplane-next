@@ -1,6 +1,6 @@
 import asyncio
 import os
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import cast
@@ -20,7 +20,7 @@ from launchplane.record import Refused
 from launchplane.telling import Witness
 
 from .. import operations
-from ..production_secrets import WAITING, Entry, Settings, Version, Waiting, read_version, write_version
+from ..production_secrets import WAITING, Edit, Entry, Settings, Version, Waiting, read_version, reminder_end, write_version
 from ..reports import Product as Registration
 from ..requests import MoveRequest, records
 from ..self_move import BedLanes
@@ -181,6 +181,74 @@ class TestProductionSecrets(TransactionCase):
             self.assertFalse((root / WAITING).exists())
             self.assertEqual(read_version(root, waiting.version).values["account"], b"fixture-first")
 
+    def test_editing_an_end_date_preserves_the_saved_key_and_updates_copies(self) -> None:
+        now = datetime.now(UTC)
+        end_date = now.date() + timedelta(days=30)
+        initial = Edit(saved=now, actor=self.env.uid, end_date=end_date)
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            write_version(root, "first", Version({"account": b"fixture"}, {"account": initial}))
+            legacy = Version({"account": b"fixture"}, {"account": initial})
+            write_version(root, "second", legacy)
+            live = read_version(root, "second")
+            write_version(root, "third", read_version(root, "first"))
+            setup = self.settings(root, live)
+            setup.change_end_date({"account": end_date + timedelta(days=1)})
+            saved = read_version(root, "second").edits["account"]
+            inherited = read_version(root, "first").edits["account"]
+            self.assertEqual(read_version(root, "third").edits["account"], saved)
+            self.assertEqual(saved, inherited)
+            self.assertEqual(saved.saved, now)
+            self.assertEqual(saved.actor, self.env.uid)
+            self.assertEqual(read_version(root, "first").values, live.values)
+            self.assertFalse(reminder_end(inherited, now.date()))
+            setup.change_end_date({"account": None})
+            self.assertIsNone(read_version(root, "second").edits["account"].end_date)
+
+    def test_replacement_uses_its_own_optional_date_and_old_reminders_do_not_follow_it(self) -> None:
+        now = datetime.now(UTC)
+        today = now.date()
+        reminder = Edit(saved=now, actor=self.env.uid, end_date=today + timedelta(days=30))
+        self.assertFalse(reminder_end(reminder, today - timedelta(days=1)))
+        self.assertTrue(reminder_end(reminder, today))
+        self.assertTrue(reminder_end(reminder, today + timedelta(days=31)))
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            write_version(root, "active", Version({"account": b"fixture"}, {"account": reminder}))
+            live = read_version(root, "active")
+            setup = self.settings(root, live)
+            replacement = Entry.model_validate(
+                {
+                    "product": "fixture",
+                    "action": "save",
+                    "values": {"account": "changed", "shipping": "next"},
+                    "end_dates": {"shipping": today.isoformat()},
+                }
+            )
+            setup.save(replacement, self.env.uid)
+            waiting = Waiting.model_validate_json((root / WAITING).read_bytes())
+            pending = read_version(root, waiting.version)
+            self.assertFalse(reminder_end(pending.edits["account"], today))
+            self.assertEqual(pending.edits["shipping"].end_date, today)
+            self.assertTrue(reminder_end(pending.edits["shipping"], today))
+            self.assertTrue(reminder_end(read_version(root, "active").edits["account"], today))
+
+    def test_a_save_cannot_silently_ignore_the_date_for_an_unchanged_key(self) -> None:
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            settings = self.settings(root, Version({"account": b"original"}))
+            entry = Entry.model_validate(
+                {
+                    "product": "fixture",
+                    "action": "save",
+                    "values": {"account": "original", "shipping": "next"},
+                    "end_dates": {"account": "2027-01-09"},
+                }
+            )
+            with cast(TestCase, self).assertRaisesRegex(Refused, "Enter a new value"):
+                settings.save(entry, self.env.uid)
+            self.assertFalse((root / WAITING).exists())
+
     def test_undeclared_values_and_multiline_replacements_do_not_make_a_waiting_selection(self) -> None:
         with TemporaryDirectory() as folder:
             root = Path(folder)
@@ -224,3 +292,5 @@ class TestProductionSecrets(TransactionCase):
         self.assertEqual(asyncio.run(reader_refuses()), 403)
         with patch.object(operations, "authenticated", return_value=True):
             self.assertEqual(operations.perform_for_actor(self.env, call).status, 403)
+            reminder = call.model_copy(update={"arguments": {"action": "reminders"}})
+            self.assertEqual(operations.perform_for_actor(self.env, reminder).status, 403)

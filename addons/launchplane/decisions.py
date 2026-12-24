@@ -235,6 +235,21 @@ class Question(models.Model):
     brief = fields.Html(compute="_compute_brief", sanitize=False)
     source = fields.Char(compute="_compute_source")
 
+    @api.model
+    def production_secret_reminders(self) -> dict[str, object]:
+        from .operations import OperationsUnavailable, call_operation
+        from .rollback import signed_in_director
+
+        if not http.request or not signed_in_director():
+            return {"reminders": [], "unavailable": False}
+        try:
+            answer = call_operation(self.env, "store_odoo_secrets", {"action": "reminders"}, seconds=20)
+        except OperationsUnavailable:
+            return {"reminders": [], "unavailable": True}
+        if answer.status == HTTPStatus.OK and isinstance(answer.body, dict):
+            return dict(answer.body)
+        return {"reminders": [], "unavailable": True}
+
     _scope = models.Constraint(
         "CHECK ((product_id IS NOT NULL) <> (step IS NOT NULL AND btrim(step) <> ''))",
         "Link the question to one product or one step.",
