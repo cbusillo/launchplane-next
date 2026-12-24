@@ -246,7 +246,7 @@ Launchplane checks the candidate before switching. The web and jobs parts receiv
 The form never displays a value. The worker keeps previous versions and supplies private read-only files at `/run/launchplane-secrets/<name>`.
 
 A replacement can have an optional end date. The page shows it beside the saved key, including when it has expired.
-Starting 30 days before the date, **Needs you** shows one reminder linking to that key. **Change end date** updates the saved date without changing the key.
+Starting 30 days before the date, **Needs you** shows one reminder linking to that key. **Set end date** and **Change end date** update the date without changing the key.
 Clear the date or replace the key to remove the old reminder.
 
 List destination fields under `odoo.production_destinations`. Each entry names the product's read-only `model` and `method`, with an `endpoint` if the check needs an outbound connection. The method uses the mounted files and returns `True` only when it has confirmed the intended destination. Launchplane runs it on the private candidate data before switching. A changed destination with a missing or failed check leaves the earlier release serving.
