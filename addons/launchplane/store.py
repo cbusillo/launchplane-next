@@ -75,6 +75,7 @@ from .backups import (
     Backup,
     FirstProductionInvitation,
     InvitationBackup,
+    ReleaseAddresses,
     ReleaseInvitation,
     RollbackProof,
     VerifiedBackup,
@@ -895,6 +896,7 @@ class RequestStore:
         description = product_description(row["accepted_description"])
         invited = invited.replace(tzinfo=UTC)
         proof = cls.release_proof(row, review, description, invited)
+        addresses = ReleaseAddresses.model_validate(review["addresses"]) if not original and review["addresses"] else None
         return AcceptedRelease(
             proof,
             description,
@@ -906,7 +908,8 @@ class RequestStore:
             else None,
             prelaunch=review.production_use == PRELAUNCH,
             first_live_release=review.production_use == FIRST_LIVE_RELEASE and not original,
-            public_address=product["public_address"] or None,
+            public_address=addresses.url if addresses else product["public_address"] or None,
+            addresses=addresses,
             temporary_hotfix=not original and bool(review.temporary_hotfix),
         )
 
@@ -1004,7 +1007,17 @@ class RequestStore:
         if row.stands == Stands.REPLACED:
             return "A newer accepted release replaced this request."
         hold_revision = row["hotfix_hold_revision"] if not original and review.temporary_hotfix else ""
-        return self.release_refusal(product, review, hold_revision=hold_revision)
+        return self.address_refusal(release, product) or self.release_refusal(product, review, hold_revision=hold_revision)
+
+    @staticmethod
+    def address_refusal(release: AcceptedRelease, product: ProductRecord) -> str | None:
+        if (
+            release.addresses
+            and not release.description.single_instance
+            and release.addresses.url != (product["public_address"] or None)
+        ):
+            return "The production address changed after review. Request a new release."
+        return None
 
     def check_bot_settings_request(self, row: MoveRequest, product: ProductRecord) -> str | None:
         if not row["asked_by_id"] or not is_director(row.env(user=row["asked_by_id"].ids[0], su=False)):

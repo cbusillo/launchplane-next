@@ -387,6 +387,7 @@ def finish_step(move: Move, cancel: steps.Cancel | None) -> Decided:
                 was=route.written,
                 private=move.product.single_instance,
                 bridge=move.product.bridge_sources,
+                public_host=move.previous_public_host,
             )
         return step
     return (old_copy_step(move) or step) if isinstance(step, Done) else step

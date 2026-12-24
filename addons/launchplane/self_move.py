@@ -60,7 +60,6 @@ from launchplane.legacy_import import IMPORT_DIRECTORY, LEGACY_SOURCE, LegacyImp
 from launchplane.plan import Step, StepBack, decide_retire, own_part_step, put_back_or_what_is_left
 from launchplane.product import MissingProductRegistration, Product, ProductError
 from launchplane.proxy import ProxyError, TraefikProxy
-from launchplane.public_check import lane_public_host
 from launchplane.record import Asked, Interrupted, Refused, Request, Stands
 from launchplane.refreshing import Decision
 from launchplane.refreshing import decide as decide_refresh
@@ -483,7 +482,7 @@ class BedLanes(Lanes):
                 update={
                     "published": True,
                     "settings_revision": description.settings_revision,
-                    "public_host": None if description.single_instance else lane_public_host(accepted.public_address),
+                    "public_host": accepted.addresses.host if accepted.addresses else lane.route.public_host,
                 }
             )
 
@@ -514,6 +513,8 @@ class BedLanes(Lanes):
 
             recovering = (wait if not reopened else None) or self.interrupted_backup_wait(route, verdict, witness, check_host_backup)
             if recovering is None and self.release_can_start(route, verdict, witness):
+                if accepted.addresses and accepted.addresses.previous_host != route.public_host:
+                    raise Stopped("The serving production address changed. Request a new release review.")
                 proof = self.require_release_start(
                     accepted, serving, witness.generation, partial(check_host_backup, before_close=True)
                 )
@@ -532,6 +533,7 @@ class BedLanes(Lanes):
                     backup=(proof.registration, verify),
                     first_production=first,
                     public_address=accepted.public_address,
+                    previous_public_host=accepted.addresses.previous_host if accepted.addresses else False,
                     check_website=not accepted.rollback,
                     requested_rollback=accepted.rollback,
                     closed_generation=closed_generation,
@@ -957,6 +959,7 @@ class BedLanes(Lanes):
 
         def decide(judged: Judgement, done: tuple[HostEvent, ...], cancel: Cancel | None) -> Decision:
             move = self.release(judged, done, target, product, generation, attempt, witness, fresh=fresh)
+            self.check_public_host(move, cancel)
             return decide_refresh(move, cancel, source)
 
         return settle(*self.judging(target.product, target.lane, product, Work.REFRESH), decide, take, witness)

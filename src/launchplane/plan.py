@@ -1,6 +1,6 @@
 from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Any, Final
+from typing import Any, Final, Literal
 from urllib.parse import urlsplit
 
 from launchplane.gate import Answer as GateAnswer
@@ -353,6 +353,7 @@ class Move:
     rollback_verified: bool = False
     original_instance: RunningInstance | None = None
     public_address: str | None = None
+    previous_public_host: str | Literal[False] | None = False
     check_website: bool = True
     requested_rollback: bool = False
     replacing_unhealthy: bool = False

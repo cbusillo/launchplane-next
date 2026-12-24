@@ -82,7 +82,11 @@ class Product(models.Model):
             raise UserError(problem if isinstance(problem, str) else "Could not assign the lane host.")
 
     def _lane_hosts(self) -> set[str]:
-        return {host for field in ("public_address", "testing_address") if (host := lane_public_host(self[field] or None))}
+        hosts: set[str] = set()
+        for field in ("public_address", "testing_address"):
+            if host := lane_public_host(self[field] or None):
+                hosts.add(host)
+        return hosts
 
     @api.constrains("public_address", "testing_address")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
     def _check_public_addresses(self) -> None:
@@ -108,8 +112,9 @@ class Product(models.Model):
                 raise ValidationError(self.env._("Another lane already uses this hostname."))  # pyright: ignore[reportUnknownMemberType]
         claims = self.env["launchplane.lane.address"].sudo()
         existing = claims.search([("product_id", "=", self.id)])
+        missing = hosts - set(existing.mapped("hostname"))
         existing.filtered(lambda claim: claim["hostname"] not in hosts).unlink()
-        claims.create([{"product_id": self.id, "hostname": host} for host in sorted(hosts - set(existing.mapped("hostname")))])
+        claims.create([{"product_id": self.id, "hostname": host} for host in sorted(missing)])
 
     @api.depends("team_id.name")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
     def _compute_name(self) -> None:
@@ -158,7 +163,7 @@ class Product(models.Model):
         if "team_id" in vals and self.filtered_domain([("team_id", "!=", vals["team_id"])]):
             # noinspection PyProtectedMember
             raise ValidationError(self.env._("Edit the name or owner on this product to update its team."))  # pyright: ignore[reportUnknownMemberType]
-        if {"releases_held", "production_use"} & vals.keys():
+        if {"releases_held", "production_use", "public_address"} & vals.keys():
             self["team_id"]._lock_release()  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType]
         if "production_use" in vals:
             self._check_production_use_change(vals["production_use"])

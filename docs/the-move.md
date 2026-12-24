@@ -112,12 +112,14 @@ An administrator can set the Testing address or Public production address on a
 product. Use an HTTPS DNS name unique to that lane. The next move installs it
 beside the internal name. A testing refresh that switches an instance also
 applies the setting. Clear the field and move the lane to remove the address.
-Production changes travel through the gated release path. Point DNS and the
+Production address changes appear in the release review and travel through the
+gated release path. A build rollback keeps the serving address. Point DNS and the
 outside proxy to the lane separately. Configure the outside proxy to pass the
 original Host through to the lane proxy, including on WebSocket requests.
 Launchplane verifies the responding page through the lane proxy with that Host
 and links to the address once the route is loaded. Preview addresses continue
-to use their existing entry point.
+to use their existing entry point. Before downgrading Launchplane to a version
+that expects single-host routes, clear the extra addresses through lane moves.
 
 - Routes are one file per lane, such as `testing.test-bed-site.test.yml`, in the folder `routes` of the volume `launchplane-proxy-routes`. Retiring a lane deletes its file.
 - The gate's folder `gate` is beside `routes` in the same volume, so the gate's rename stays inside one file system. Reading where visitors go fetches the folder `routes` and nothing else, also while the proxy is stopped.

@@ -5,14 +5,14 @@ from dataclasses import astuple, dataclass, field, replace
 from datetime import UTC, datetime
 from functools import cache, partial
 from time import monotonic
-from typing import Any, Final, Protocol
+from typing import Any, Final, Literal, Protocol
 
 from launchplane import copying, maintenance, plan, steps, updating
 from launchplane.container_host import ContainerHost, PartStopped
 from launchplane.control_barrier import BarrierBusy, BarrierReceipt, BarrierUnproven, ControlDoor, ControlWriteBarrier, DoorNotOpen
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.docker_answers import CommandResult, ContainerHostError, ContainerHostRefused, observing
-from launchplane.gate import ALREADY, LOST
+from launchplane.gate import ALREADY, LOST, GateAddressTaken
 from launchplane.gate import Answer as GateAnswer
 from launchplane.guest_backup import GuestBackupUnavailable
 from launchplane.host_backup import BackupRefusal
@@ -184,6 +184,7 @@ class Proxy(Protocol):
         events: bool = False,
         private: bool = False,
         bridge: tuple[str, ...] = (),
+        public_host: str | Literal[False] | None = False,
     ) -> str: ...
     def switch(
         self,
@@ -715,6 +716,7 @@ class Lanes:
         writes: ReleaseWriteCheck | None = None,
         forward: Callable[[], str | None] | None = None,
         public_address: str | None = None,
+        previous_public_host: str | Literal[False] | None = False,
         check_website: bool = True,
         requested_rollback: bool = False,
         replacing_unhealthy: bool = False,
@@ -764,6 +766,7 @@ class Lanes:
         def next_step(judged: Judgement, done: tuple[Event, ...], cancel: Cancel | None) -> updating.Decided:
             nonlocal reserved
             move = self.release(judged, (*recovery, *done), *of, fresh=reserved)
+            self.check_public_host(move, cancel)
             open_database, rollback_verified = self.control_release_state(write_barrier, move, writes, original_instance)
             if open_database is not None:
                 return open_database
@@ -780,6 +783,7 @@ class Lanes:
                 original_instance=original_instance,
                 rollback_verified=rollback_verified,
                 public_address=public_address,
+                previous_public_host=previous_public_host,
                 check_website=check_website,
                 requested_rollback=requested_rollback,
                 replacing_unhealthy=replacing_unhealthy or requested_rollback,
@@ -1034,6 +1038,17 @@ class Lanes:
         for part in self.host.read_for_move((target.product, target.lane)).background_services:
             if part.generation in writers and part.state is not InstanceState.STOPPED:
                 self.take(steps.StopPart(part.container), witness)
+
+    def check_public_host(self, move: plan.Move, cancel: Cancel | None) -> None:
+        host = move.public_host
+        if not host or move.done or cancel or move.gate.verdict is not Verdict.NONE or move.lane.route.in_maintenance:
+            return
+        seen = self.proxy.read()
+        for address in sorted((seen.written.keys() | seen.loaded.keys()) - {move.lane.web_address}):
+            route = seen.route_of(address)
+            loaded = route.loaded.seen if isinstance(route.loaded, Conflicting) else (route.loaded,)
+            if route.public_host == host or any(isinstance(each, LoadedRoute) and each.public_host == host for each in loaded):
+                raise Stopped(f"{address} still routes {host}. Move or retire that lane first.")
 
     # The bridge port carries one bot's web part, so a second declaration on a host would let callers reach either.
     # A stopped proxy is started first, as the move would, so its listener and every loaded bridge can be read.
@@ -1703,18 +1718,7 @@ class Lanes:
                 return steps.StartRefused(action.container, str(error))
             return action
         if isinstance(action, steps.Switch):
-            answer = self.proxy.switch(
-                action.web_address,
-                action.generation,
-                action.attempt,
-                action.container,
-                action.port,
-                events=action.events,
-                private=action.private,
-                bridge=action.bridge,
-                public_host=action.public_host,
-            )
-            return steps.Switched(action.container, answer == GateAnswer(Verdict.COMMITTED, action.container))
+            return self.switch_route(action)
         if isinstance(action, steps.Discard):
             return self.discard(action, witness)
         result = TAKE[type(action)](self.host, self.proxy, action, witness)
@@ -1740,6 +1744,23 @@ class Lanes:
                 raise
             raise Waiting(f"{error} The site is in maintenance. Launchplane will try again.") from error
 
+    def switch_route(self, action: steps.Switch) -> Event:
+        try:
+            answer = self.proxy.switch(
+                action.web_address,
+                action.generation,
+                action.attempt,
+                action.container,
+                action.port,
+                events=action.events,
+                private=action.private,
+                bridge=action.bridge,
+                public_host=action.public_host,
+            )
+        except GateAddressTaken as error:
+            return steps.CheckRefused(action.container, str(error))
+        return steps.Switched(action.container, answer == GateAnswer(Verdict.COMMITTED, action.container))
+
     def edit_route(self, action: steps.EditRoute, witness: Witness) -> Event:
         edit = self.proxy.edit(
             action.web_address,
@@ -1751,6 +1772,7 @@ class Lanes:
             events=action.events,
             private=action.private,
             bridge=action.bridge,
+            public_host=action.public_host,
         )
         if edit == LOST:
             return steps.Refused(action.web_address, "The gate left the route: it was not the one read.")

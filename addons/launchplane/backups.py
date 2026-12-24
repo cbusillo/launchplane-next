@@ -12,6 +12,7 @@ from launchplane.backup import BackupFacts, Snapshot
 from launchplane.docker_answers import ContainerHostError
 from launchplane.instance import Unread
 from launchplane.product import Product
+from launchplane.public_check import lane_public_host
 from launchplane.secret_boundary import JsonValue
 
 if TYPE_CHECKING:
@@ -55,6 +56,19 @@ class RollbackProof:
 type ReleaseInvitation = InvitationBackup | WebsiteInvitation | FirstProductionInvitation | RollbackProof
 
 
+class ReleaseAddresses(BaseModel, frozen=True):
+    url: str | None
+    previous_host: str | None
+
+    @property
+    def host(self) -> str | None:
+        return lane_public_host(self.url)
+
+    @property
+    def changed(self) -> bool:
+        return self.host != self.previous_host
+
+
 @dataclass(frozen=True)
 class AcceptedRelease:
     invitation: ReleaseInvitation
@@ -68,6 +82,7 @@ class AcceptedRelease:
     settings_change: bool = False
     public_address: str | None = None
     temporary_hotfix: bool = False
+    addresses: ReleaseAddresses | None = None
 
     @property
     def rollback(self) -> bool:

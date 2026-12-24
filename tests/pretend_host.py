@@ -2,6 +2,7 @@ from collections.abc import Callable, Generator, Iterable, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from typing import Literal
 
 from docker.errors import APIError
 
@@ -520,6 +521,7 @@ class PretendProxy:
         self.events_for: set[str] = set()
         self.private: set[str] = set()
         self.bridges: dict[str, tuple[str, ...]] = {}
+        self.public_hosts: dict[str, str | None] = {}
         self.bridge_listener = True
         self.gate = PretendGate(self)
         self.unread: dict[str, Unread] = {}
@@ -556,6 +558,7 @@ class PretendProxy:
                     events=to in self.events_for,
                     private=web_address in self.private,
                     bridge=self.bridges.get(web_address, ()),
+                    public_host=self.public_hosts.get(web_address),
                 )
                 for web_address, to in self.written.items()
             }
@@ -573,9 +576,10 @@ class PretendProxy:
         assert isinstance(route, LoadedRoute), route
         return route.container
 
-    def route(self, web_address: str, container: str) -> None:
+    def route(self, web_address: str, container: str, public_host: str | None = None) -> None:
+        self.public_hosts[web_address] = public_host
         self.written[web_address] = container
-        self.loaded[web_address] = LoadedRoute(container, RouteStatus.ENABLED)
+        self.loaded[web_address] = LoadedRoute(container, RouteStatus.ENABLED, public_host=public_host)
 
     def await_route(
         self,
@@ -588,7 +592,7 @@ class PretendProxy:
         private: bool = False,
         public_host: str | None = None,
     ) -> None:
-        assert public_host is None
+        assert public_host == self.public_hosts.get(web_address)
         assert enabled in (True, False)
         written = self.written.get(web_address)
         assert container is None or self.ports.get(container, 80) == port
@@ -606,6 +610,7 @@ class PretendProxy:
                 events=to in self.events_for,
                 private=each in self.private,
                 bridge=self.bridge_status(each),
+                public_host=self.public_hosts.get(each),
             )
             for each, to in self.written.items()
         } | twice
@@ -630,6 +635,7 @@ class PretendProxy:
         events: bool = False,
         private: bool = False,
         bridge: tuple[str, ...] = (),
+        public_host: str | Literal[False] | None = False,
     ) -> str:
         if container == BACK_SOON and self.host.refuses_helpers:
             raise ContainerHostRefused(f"Starting Launchplane's own container {BACK_SOON} was refused: pull access denied")
@@ -644,7 +650,10 @@ class PretendProxy:
         if attempt <= self.gate.of(generation).fenced or installed != read:
             return LOST
         self.set_private(web_address, private, bridge)
+        if public_host is not False:
+            self.public_hosts[web_address] = public_host
         if container is None:
+            self.public_hosts.pop(web_address, None)
             del self.written[web_address]
         else:
             self.written[web_address], self.edited[web_address] = container, (container, text)
@@ -665,12 +674,12 @@ class PretendProxy:
         bridge: tuple[str, ...] = (),
         public_host: str | None = None,
     ) -> GateAnswer:
-        assert public_host is None
         self.ports[candidate] = port
         if events:
             self.events_for.add(candidate)
         result = self.gate.switch(web_address, generation, attempt, candidate)
         if self.written.get(web_address) == candidate:
+            self.public_hosts[web_address] = public_host
             self.set_private(web_address, private, bridge)
         return result
 
@@ -724,7 +733,9 @@ class PretendProxy:
 
     def why_web_address_fails(self, web_address: str, container: str, port: int = 80, health_path: str = "/") -> PageFailure | None:
         self.asked.append((web_address, health_path))
-        route = self.loaded.get(web_address)
+        route = self.loaded.get(web_address) or next(
+            (entry for entry in self.loaded.values() if isinstance(entry, LoadedRoute) and entry.public_host == web_address), None
+        )
         if not isinstance(route, LoadedRoute) or (route.container, route.status, route.port) != (
             container,
             RouteStatus.ENABLED,

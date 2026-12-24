@@ -872,8 +872,10 @@ class TraefikProxy:
         events: bool = False,
         private: bool = False,
         bridge: tuple[str, ...] = (),
+        public_host: str | Literal[False] | None = False,
     ) -> str:
-        public_host = public_host_in(read, web_address)
+        if public_host is False:
+            public_host = public_host_in(read, web_address)
         if container == BACK_SOON:
             self.host.ensure_helper(BACK_SOON_PAGE)
         text = (

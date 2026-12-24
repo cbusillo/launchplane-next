@@ -803,12 +803,15 @@ def test_failed_release_check_reopens_only_the_checked_previous_instance(fallbac
     proxy = PretendProxy(PretendHost())
     original = Product(health_path="/earlier", single_instance=fallback == "bot")
     lanes = lanes_on(proxy, original)
+    original_host = "store.example.com" if fallback == "interrupted" else None
+    candidate_host = "new-store.example.com" if original_host else None
     target = BUILD_A.model_copy(
         update={
             "lane": "production",
             "build": "website:one",
             "run": original.run,
             "published": False,
+            "public_host": original_host,
             "settings_revision": original.settings_revision,
         }
     )
@@ -821,7 +824,10 @@ def test_failed_release_check_reopens_only_the_checked_previous_instance(fallbac
         return candidate
 
     lanes.read_product = description
-    target = target.model_copy(update={"build": "website:two", "settings_revision": candidate.settings_revision})
+    target = target.model_copy(
+        update={"build": "website:two", "settings_revision": candidate.settings_revision, "public_host": candidate_host}
+    )
+    failed_host = candidate_host or initial.web_address
     checked: list[str] = []
     interrupted = False
 
@@ -833,9 +839,9 @@ def test_failed_release_check_reopens_only_the_checked_previous_instance(fallbac
             if fallback == "interrupted" and not interrupted:
                 interrupted = True
                 raise LaunchplaneKilled
-            del proxy.not_answering[initial.web_address]
+            del proxy.not_answering[failed_host]
         else:
-            proxy.not_answering[initial.web_address] = "The candidate's public check failed."
+            proxy.not_answering[failed_host] = "The candidate's public check failed."
             if fallback == "storage":
                 proxy.host.data_sets["unknown"] = DataSet(
                     product=target.product, lane=target.lane, data_set="unknown", networks=(), volumes=(), databases=()
@@ -853,6 +859,7 @@ def test_failed_release_check_reopens_only_the_checked_previous_instance(fallbac
             backup=(11, lambda _: pytest.fail("A stateless website has no database snapshot.")),
             original=original,
             original_instance=bound,
+            previous_public_host=original_host,
         )
 
     if fallback in {"unbound", "storage"}:
@@ -879,11 +886,13 @@ def test_failed_release_check_reopens_only_the_checked_previous_instance(fallbac
             release()
         assert proxy.loaded_to(initial.web_address) == BACK_SOON
         assert proxy.host.instances.keys() == {old}
+        assert proxy.read().route_of(initial.web_address).public_host == original_host
 
     result = release(2 if interrupted else 1)
     assert result.outcome == Outcome.PUBLIC_CHECK_FAILED
     assert checked[-1] == old
     assert proxy.loaded_to(initial.web_address) == old
+    assert proxy.read().route_of(initial.web_address).public_host == original_host
     assert proxy.host.instances.keys() == {old}
 
 
@@ -1897,7 +1906,9 @@ def test_rollback_stops_before_a_pause_only_when_the_live_addon_check_finds_a_mi
     lanes, proxy, old = serving(current)
     original = proxy.host.instances[old]
     address = web_address_of(current.product, current.lane)
-    target = BUILD_A.model_copy(update={"lane": "production", "settings_revision": TK.settings_revision})
+    host = "live-shop.example.com"
+    proxy.route(address, old, public_host=host)
+    target = BUILD_A.model_copy(update={"lane": "production", "settings_revision": TK.settings_revision, "public_host": host})
     phases: list[str | None] = []
 
     def read_addons(action: steps.ReadOdooUpdate) -> steps.ReadOdooUpdate:
@@ -1908,6 +1919,7 @@ def test_rollback_stops_before_a_pause_only_when_the_live_addon_check_finds_a_mi
                 raise RollbackAddonsMissing("Installed addon later_addon is missing.")
             return action
         assert proxy.loaded_to(address) == BACK_SOON
+        assert proxy.read().route_of(address).public_host == host
         return replace(action, modules=("retained_addon",))
 
     monkeypatch.setattr(proxy.host, "read_odoo_update", read_addons)
@@ -1955,6 +1967,8 @@ def test_rollback_stops_before_a_pause_only_when_the_live_addon_check_finds_a_mi
         assert phases == ["live", "copy"]
         backup.assert_called()
         assert proxy.loaded_to(address) == result.container_receiving_visitors != old
+        assert proxy.read().route_of(address).public_host == host
+        assert (host, TK.health_path) in proxy.asked
         assert any("addon list could not be read" in str(event.args[0]) for event in tell.call_args_list)
 
 
