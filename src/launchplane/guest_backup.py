@@ -428,9 +428,13 @@ class GuestBackup:
     def check_snapshot(self, name: str, facts: BackupFacts, task_id: str | None = None) -> None:
         if task_id:
             self.wait_for_snapshot_task(task_id, "vzsnapshot", "Launchplane is waiting for the release snapshot to finish.")
-        config = TypeAdapter(dict[str, object])
-        current = config.validate_python(self.ask("GET", f"{self.guest}/config"))
+        volumes = self.snapshot_volumes()
         captured = self.snapshot_config(name, facts.model_dump_json())
+        if any(captured.get(key) != value for key, value in volumes.items()):
+            raise GuestBackupError("The snapshot's volumes do not match the container's current volumes.")
+
+    def snapshot_volumes(self) -> dict[str, object]:
+        current = TypeAdapter(dict[str, object]).validate_python(self.ask("GET", f"{self.guest}/config"))
         if not current.get("rootfs"):
             raise GuestBackupError("Proxmox did not report the container's current root filesystem.")
         volumes = {key: value for key, value in current.items() if key == "rootfs" or key.startswith("mp")}
@@ -438,8 +442,7 @@ class GuestBackup:
             not isinstance(value, str) or ":" not in value.partition(",")[0] or value.startswith("/") for value in volumes.values()
         ):
             raise GuestBackupError("The container has a mount outside its managed snapshot storage.")
-        if any(captured.get(key) != value for key, value in volumes.items()):
-            raise GuestBackupError("The snapshot's volumes do not match the container's current volumes.")
+        return volumes
 
     def snapshot_config(self, name: str, expected: str) -> dict[str, object]:
         path = f"{self.guest}/snapshot/{quote(name, safe='')}/config"

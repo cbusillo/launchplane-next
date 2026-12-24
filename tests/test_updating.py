@@ -2731,6 +2731,71 @@ def test_an_earlier_bot_that_came_back_healthy_can_still_be_reopened_after_a_lat
     assert proxy.host.instances[old].state is InstanceState.RUNNING
 
 
+def test_adoption_public_refusal_stops_candidate_on_its_current_pair(monkeypatch: pytest.MonkeyPatch) -> None:
+    target = BUILD_A.model_copy(update={"lane": "production", "settings_revision": TK.settings_revision})
+    proxy = PretendProxy(PretendHost())
+    lanes = lanes_on(proxy, TK)
+    address = web_address_of(target.product, target.lane)
+    proxy.route(address, BACK_SOON)
+    pair = "adopted-fixture"
+    proxy.host.create_data_set_network(target.product, target.lane, pair, GENERATION)
+    for files in (False, True):
+        proxy.host.create_data_set_volume(target.product, target.lane, pair, files, generation=GENERATION)
+    prepared = proxy.host.start_instance
+    lead_rows: list[str] = ["last legacy lead"]
+    repaired = False
+
+    def load(site: str, container: str, port: int = 80, health_path: str = "/") -> PageFailure | None:
+        if container == BACK_SOON:
+            return None if repaired else PageFailure(PageState.DOWN, "fixture public failure")
+        assert proxy.loaded_to(site) == container
+        if len(lead_rows) == 1:
+            lead_rows.append("lead written just before public failure")
+        return None if repaired else PageFailure(PageState.DOWN, "fixture public failure")
+
+    def start(chosen: LaneBuild, name: str, data: DataSetUse | None, generation: str | None, by: Witness) -> None:
+        prepared(chosen, name, data, generation, by)
+        assert proxy.loaded_to(address) == BACK_SOON
+
+    monkeypatch.setattr(proxy, "why_web_address_fails", load)
+    monkeypatch.setattr(proxy.host, "start_instance", start)
+    positions: list[str] = []
+
+    def attempt(number: int) -> steps.MoveResult:
+        return lanes.move_with_backup(
+            target,
+            GENERATION,
+            number,
+            first(number),
+            backup=(1, lambda _: None),
+            first_production=True,
+            adoption_data=pair,
+            writes=ReleaseWriteCheck(
+                lambda position: positions.append(position), lambda _: pytest.fail("The old site cannot resume.")
+            ),
+        )
+
+    with pytest.raises(NeedsOperator, match="fixture public failure"):
+        attempt(1)
+    assert len(positions) == 1
+    assert proxy.loaded_to(address) == BACK_SOON
+    assert all(candidate.state == STOPPED for candidate in proxy.host.instances.values())
+    assert all(database.state == STOPPED for database in proxy.host.data_sets[pair].databases)
+
+    with pytest.raises(NeedsOperator, match="fixture public failure"):
+        attempt(2)
+    assert proxy.loaded_to(address) == BACK_SOON
+    assert all(candidate.state == STOPPED for candidate in proxy.host.instances.values())
+
+    repaired = True
+    result = attempt(3)
+    assert result.outcome == Outcome.SWITCHED
+    assert result.data_set == pair
+    assert proxy.loaded_to(address) == result.container_receiving_visitors
+    assert len(positions) == 1
+    assert lead_rows == ["last legacy lead", "lead written just before public failure"]
+
+
 def test_public_failure_cannot_start_candidate_jobs_and_reopens_the_original_jobs(monkeypatch: pytest.MonkeyPatch) -> None:
     facts = TK.model_dump(mode="json")
     facts["odoo"]["production_jobs"] = {}

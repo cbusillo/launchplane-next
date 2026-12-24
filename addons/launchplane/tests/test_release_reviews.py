@@ -30,11 +30,13 @@ from odoo.tests.common import new_test_user  # pyright: ignore[reportUnknownVari
 from odoo.tools import SQL
 from pydantic import ValidationError as PayloadError
 from requests import Response
+from werkzeug.exceptions import NotFound
 
 import launchplane.act as act
 import launchplane.git_host as git_host
 import launchplane.instance as instance
 from launchplane.act import (
+    AdoptionRecoveryWaiting,
     Cancelled,
     CouldNotPutBack,
     HostBackupWaiting,
@@ -42,13 +44,16 @@ from launchplane.act import (
     NeedsOperator,
     OutsideWriterWaiting,
     RefreshWaiting,
+    ReturnedToLegacy,
     Stopped,
     Take,
+    Waiting,
 )
+from launchplane.adoption import Adoption, LegacyPart, RestartPolicy
 from launchplane.backup import FRESHNESS, BackupFacts, Snapshot
 from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, DockerVolumeSummary, data_sets_from
-from launchplane.guest_backup import GuestBackup, GuestBackupError, GuestBackupTaskFailed
+from launchplane.guest_backup import GuestBackup, GuestBackupError, GuestBackupTaskFailed, GuestSnapshotPending
 from launchplane.host_backup import BackupRefusal
 from launchplane.instance import (
     DataSet,
@@ -74,7 +79,7 @@ from launchplane.odoo import (
 )
 from launchplane.product import Database
 from launchplane.product import Product as ProductDescription
-from launchplane.proxy import route_text
+from launchplane.proxy import TraefikProxy, route_text
 from launchplane.record import (
     RELEASE_HELD,
     RELEASE_HOLD_CHANGED,
@@ -125,6 +130,7 @@ from .. import models as lane_models
 from ..backup_work import ProductionStorage
 from ..backups import (
     AcceptedRelease,
+    AdoptionInvitation,
     Backup,
     FirstProductionInvitation,
     InvitationBackup,
@@ -904,6 +910,267 @@ class TestReleaseReviews(HttpCase):
         refresh = self._testing_request(BUILD, refresh=True)
         self._finish_testing(refresh, AssertionError("A routine testing refresh must not request production."))
         self.assertFalse(refresh["saved_answer"].get("release_review"))
+
+    def test_an_invalid_rehearsal_profile_refuses_the_review_without_stopping_the_worker(self) -> None:
+        store = Mock()
+        store.turn.return_value = nullcontext(lambda: True)
+        prepare = Mock(side_effect=ValueError("invalid profile"))
+        with cast(TestCase, self).assertRaisesRegex(release_reviews.ReviewNotReady, "rehearsal profile"):
+            release_reviews.rehearse_on_host(store, prepare)
+
+    def test_adoption_recovers_from_a_final_snapshot_refusal(self) -> None:
+        production = Mock()
+        check = Mock(side_effect=RefreshWaiting("The LXC snapshot was refused.", "Storage operator"))
+        with cast(TestCase, self).assertRaisesRegex(Stopped, "snapshot was refused"):
+            BedLanes.check_adoption_snapshot(check, production, Mock())
+
+    def test_pending_adoption_snapshot_retries_then_recovers_on_the_same_stopped_source(self) -> None:
+        source = Mock()
+        production = Mock()
+        production.gate.return_value.verdict.return_value.verdict = Verdict.NONE
+        production.read.return_value.lane.return_value = LaneReading("live-adoption-fixture", "production", LaneRoute(None, None))
+        lanes = BedLanes(source, Mock(), self.store)
+        witness = Witness(generation=instance.new_generation(), attempt=1)
+        accepted = Mock(switch_recorded=False)
+        proof = Mock(product="live-adoption-fixture", address="https://adoption.example.invalid", settings="accepted")
+        target = LaneBuild(product="live-adoption-fixture", lane="production", build=BUILD)
+
+        def backup(*_args: object, paused: bool) -> None:
+            if paused:
+                raise RefreshWaiting("The final snapshot is pending.", "Storage operator") from GuestSnapshotPending("Pending")
+
+        writes = act.ReleaseWriteCheck(lambda _position: None, lambda _position: None)
+        with (
+            patch.object(self.store, "release_recovery", return_value=(None, writes)),
+            patch.object(lanes, "private_destination_proof", return_value=({}, None)),
+            patch.object(lanes, "check_adoption"),
+            patch.object(lanes, "require_release_start"),
+            patch.object(lanes, "owns_maintenance", return_value=True),
+            patch.object(lanes, "pause_legacy"),
+            patch.object(lanes, "check_legacy_backup", side_effect=backup),
+            patch.object(lanes, "reopen_legacy") as reopen,
+            patch.object(self_move, "stopped_pair"),
+            patch.object(self_move, "source_parts") as read_source,
+        ):
+            read_source.return_value = {"db": {"State": {"FinishedAt": datetime.now(UTC).isoformat()}}}
+            with cast(TestCase, self).assertRaisesRegex(Waiting, "snapshot is pending"):
+                lanes.adopt_on_host(production, source, target, accepted, proof, witness)
+            read_source.assert_called_with(source, proof, paused=True)
+            reopen.assert_not_called()
+
+            read_source.return_value = {"db": {"State": {"FinishedAt": (datetime.now(UTC) - timedelta(minutes=2)).isoformat()}}}
+            with cast(TestCase, self).assertRaisesRegex(ReturnedToLegacy, "legacy site is back"):
+                lanes.adopt_on_host(production, source, target, accepted, proof, witness)
+            reopen.assert_called_once_with(production, proof, witness)
+
+    def test_committed_adoption_keeps_recovery_available_after_a_storage_refusal(self) -> None:
+        product = "live-adoption-fixture"
+        witness = Witness(generation=instance.new_generation(), attempt=2)
+        route = LaneRoute(
+            LoadedRoute(instance.BACK_SOON, RouteStatus.ENABLED),
+            WrittenRoute(instance.BACK_SOON, datetime.now(UTC), by=f"{witness.generation} 1"),
+            back_soon_runs=True,
+        )
+        production = Mock()
+        production.read.return_value.proxy.route_of.return_value = route
+        production.read.return_value.lane.return_value = LaneReading(product, "production", route)
+        production.gate.return_value.verdict.return_value.verdict = Verdict.COMMITTED
+        lanes = BedLanes(Mock(), Mock(), self.store)
+        proof = Mock(product=product, address="https://adoption.example.invalid")
+        target = LaneBuild(product=product, lane="production", build=BUILD)
+        accepted = Mock(switch_recorded=True)
+        production.gate.side_effect = ContainerHostRefused("The proxy could not start.")
+        with cast(TestCase, self).assertRaisesRegex(Waiting, "release gate could not be read"):
+            lanes.adopt_on_host(production, lanes.scratch, target, accepted, proof, witness)
+        production.gate.side_effect = None
+        with (
+            patch.object(self.store, "release_recovery", return_value=(None, Mock())),
+            patch.object(lanes, "private_destination_proof", return_value=({}, None)),
+            patch.object(lanes, "check_adoption", side_effect=ContainerHostRefused("The source volume could not be read.")),
+            patch.object(lanes, "stop_adoption_candidate") as stop,
+            patch.object(lanes, "reopen_legacy") as reopen,
+        ):
+            with cast(TestCase, self).assertRaisesRegex(AdoptionRecoveryWaiting, "source volume.*Try this release again"):
+                lanes.adopt_on_host(production, lanes.scratch, target, accepted, proof, witness)
+            stop.assert_called_once()
+            reopen.assert_not_called()
+
+    def test_cancelled_adoption_reopens_legacy_when_candidate_removal_is_refused(self) -> None:
+        product = "live-adoption-fixture"
+        production = Mock()
+        production.gate.return_value.verdict.return_value.verdict = Verdict.NONE
+        production.read.return_value.lane.return_value = LaneReading(product, "production", LaneRoute(None, None))
+        lanes = BedLanes(Mock(), Mock(), self.store)
+        proof = Mock(product=product, address="https://adoption.example.invalid")
+        target = LaneBuild(product=product, lane="production", build=BUILD)
+        witness = Witness(generation=instance.new_generation(), attempt=1, cancel_asked=Mock(side_effect=(False, True)))
+        with (
+            patch.object(self.store, "release_recovery", return_value=(None, Mock())),
+            patch.object(lanes, "private_destination_proof", return_value=({}, None)),
+            patch.object(lanes, "check_adoption"),
+            patch.object(lanes, "require_release_start"),
+            patch.object(lanes, "pause_legacy"),
+            patch.object(lanes, "check_adoption_snapshot"),
+            patch.object(lanes, "place_live_pair"),
+            patch.object(lanes, "reopen_legacy") as reopen,
+        ):
+            production.move_with_backup.side_effect = act.CouldNotPutBack("Docker refused to remove the stopped candidate.")
+            with cast(TestCase, self).assertRaises(act.Cancelled):
+                lanes.adopt_on_host(production, lanes.scratch, target, Mock(switch_recorded=False), proof, witness)
+            reopen.assert_called_once_with(production, proof, witness)
+
+    def test_adoption_keeps_legacy_stopped_when_the_gate_cannot_abandon(self) -> None:
+        lanes = BedLanes(Mock(), Mock(), self.store)
+        production = Mock(host=Mock(spec=ContainerHost), proxy=Mock(spec=TraefikProxy))
+        production.gate.return_value.abandon.side_effect = ContainerHostRefused("The proxy refused the gate command.")
+        witness = Witness(generation=instance.new_generation(), attempt=2)
+        with cast(TestCase, self).assertRaisesRegex(Waiting, "gate could not confirm legacy recovery"):
+            lanes.reopen_legacy(production, Mock(product="live-adoption-fixture"), witness)
+        production.host.start_part.assert_not_called()
+        production.proxy.edit.assert_not_called()
+
+    def test_live_adoption_needs_the_current_clients_decision_and_the_same_rehearsal(self) -> None:
+        product = records(self.env, Product).create(
+            {
+                "name": "live-adoption-fixture",
+                "client_id": self.client["partner_id"].id,
+                "responsible_id": self.env.uid,
+                "description": ODOO_DESCRIPTION,
+                "production_use": LIVE,
+            }
+        )
+        testing = records(self.env, MoveRequest).create(
+            {
+                "product": product.name,
+                "product_id": product.ids[0],
+                "lane": "testing",
+                "build": BUILD,
+                "work": "moving",
+                "stands": "done",
+            }
+        )
+        at = datetime.now(UTC).replace(microsecond=0)
+        old = LegacyPart(
+            container="1" * 64,
+            fingerprint="2" * 64,
+            started=at - timedelta(days=1),
+            restart=RestartPolicy(name="on-failure", retries=2),
+        )
+        address = "https://adoption.example.invalid"
+        product.public_address = address
+        proof = Adoption(
+            product=str(product.name),
+            registration=product.ids[0],
+            build=BUILD,
+            settings=self.store.description(product).settings_revision,
+            address=address,
+            docker_host="host",
+            destination="d" * 64,
+            project="old-site",
+            database=old,
+            web=old.model_copy(update={"container": "3" * 64}),
+            web_name="legacy-web",
+            port=8069,
+            route="4" * 64,
+            rehearsed_at=at,
+            pause_seconds=10,
+        )
+        invitation = AdoptionInvitation(product.ids[0], str(product.name), BUILD, at, proof)
+        addresses = ReleaseAddresses(url=address, previous_host="adoption.example.invalid")
+        reading = ReleaseReading(
+            self.store,
+            invitation,
+            str(testing.generation),
+            "",
+            "",
+            (0, 0),
+            addresses=addresses,
+        )
+        with patch.object(release_reviews, "try_lane_turn", return_value=True):
+            review = release_reviews.publish_review(self.env, product, reading, "Take over the live site")
+        current_client = self.client.ids[0]
+        self.assertFalse(review["baseline_id"])
+        self.assertFalse(review.decision)
+        changed = proof.model_copy(update={"pause_seconds": 20})
+        with cast(TestCase, self).assertRaisesRegex(Refused, "adoption changed"):
+            release_reviews.match_review(review, replace(reading, proof=replace(invitation, adoption=changed)))
+        with cast(TestCase, self).assertRaises(NotFound):
+            release_reviews.review_for(self.env(user=self.other.ids[0], su=False), review.ids[0])
+        self._sign_in(self.client)
+        with patch.object(release_reviews, "shown_status", return_value={}):
+            page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+        self.assertEqual(page.status_code, 200)
+        document = document_fromstring(page.content)
+        review_section = document.find(".//section")
+        if review_section is None:
+            raise AssertionError("The Client page did not render a release review.")
+        text = review_section.text_content()
+        self.assertIn(f"took {proof.pause_seconds:.1f} seconds", text)
+        self.assertIn("You'll see Back soon for longer during the release.", text)
+        with (
+            patch.object(release_reviews, "call_operation", self._socket),
+            patch.object(release_reviews, "observe", return_value=reading),
+        ):
+            rejected = self._post("reject", reason="Leave the old site serving.", number=review.ids[0])
+            self.assertEqual(rejected.status_code, 200, rejected.text)
+            page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+            self.assertNotIn("Going back a version is available", page.text)
+            undone = self._post("undo_rejection", number=review.ids[0])
+            self.assertEqual(undone.status_code, 200, undone.text)
+            reopened = undone.json()["review"]
+            reply = self._post("accept", number=reopened)
+            self.assertEqual(reply.status_code, 202, reply.text)
+        review = records(self.env, ReleaseReview).browse(reopened)
+        self.assertEqual(review["addresses"], addresses.model_dump(mode="json"))
+        request = records(self.env, MoveRequest).search([("release_review_id", "=", review.ids[0])]).ensure_one()
+        accepted = self.store.resolve_release(request)
+        if accepted is None:
+            self.fail("The worker could not resolve the accepted adoption.")
+        self.assertEqual(accepted.invitation, invitation)
+        self.assertFalse(accepted.first_production)
+        self._try_closed_adoption_again(request)
+        self._finish_production(request, data_set="adopted-fixture")
+        with cast(TestCase, self).assertRaisesRegex(Refused, "no earlier verified release"):
+            self.store.rollback_target(request)
+        after = testing.copy({"build": BASELINE, "generation": instance.new_generation()})
+        later = replace(
+            reading,
+            proof=InvitationBackup(product.ids[0], str(product.name), BASELINE, "testing-fixture", None, at),
+            testing=str(after.generation),
+            baseline=BUILD,
+            original=str(request.generation),
+        )
+        with patch.object(release_reviews, "try_lane_turn", return_value=True):
+            second = release_reviews.publish_review(self.env, product, later, "Next ordinary release")
+        self.assertEqual(release_reviews.save_decision(self.store, current_client, second.ids[0], "accept", "", later).status, 202)
+        next_request = records(self.env, MoveRequest).search([("release_review_id", "=", second.ids[0])]).ensure_one()
+        self._finish_production(next_request, data_set="adopted-fixture")
+        self.assertEqual(self.store.rollback_target(next_request), request)
+
+    def _try_closed_adoption_again(self, request: MoveRequest) -> None:
+        taken = self.store.take_up(request.ids[0])
+        if taken is None:
+            raise AssertionError("The accepted takeover did not start.")
+        request.release_switch_sent = True
+        self.store.leave_open(taken.attempt, "The proxy returned a different page.", needs_operator=True, park_committed=True)
+        self.assertEqual(request.release_verdict, Verdict.COMMITTED)
+        self.assertIsNone(self.store.take_up(request.ids[0]))
+
+        def forward(env: api.Environment, operation: Operation, arguments: dict[str, JsonValue]) -> http.Response:
+            reply = self._socket(env, operation, arguments, seconds=45)
+            return moves.json_response(reply.body, HTTPStatus(reply.status))
+
+        url = f"/requests/{request.ids[0]}/release/retry"
+        refused = self.url_open(url, data={"csrf_token": self.csrf_token()})  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+        self.assertEqual(refused.status_code, 403)
+        self._sign_in(self._director())
+        with patch.object(moves, "forward_operation", side_effect=forward):
+            reopened = self.url_open(url, data={"csrf_token": self.csrf_token()})  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+            repeated = self.url_open(url, data={"csrf_token": self.csrf_token()})  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+        self.assertEqual(reopened.status_code, 202, reopened.text)
+        self.assertEqual(repeated.json(), reopened.json())
+        self.assertFalse(request.cancel_asked_at)
+        self.assertIsNotNone(self.store.take_up(request.ids[0]))
 
     def test_empty_production_queues_only_an_explicit_prelaunch_release_of_the_tested_build(self) -> None:
         director = self._director()
@@ -4495,6 +4762,31 @@ class TestReleaseReviews(HttpCase):
             reply = self._post("undo_rejection")
         self.assertEqual(reply.status_code, 409, reply.text)
         self.assertFalse(review["reopened_review_id"])
+
+    def test_a_confirmed_abandoned_switch_no_longer_blocks_rejection(self) -> None:
+        review = records(self.env, ReleaseReview).browse(self.number)
+        attempt = records(self.env, MoveRequest).create(
+            {
+                "product": self.product.name,
+                "product_id": self.product.id,
+                "lane": "production",
+                "build": BUILD,
+                "stands": Stands.WORKING,
+                "work": "moving",
+                "release_review_id": review.id,
+                "release_switch_sent": True,
+            }
+        )
+        self._sign_in(self.client)
+        with (
+            patch.object(release_reviews, "call_operation", self._socket),
+            patch.object(release_reviews, "observe", return_value=self.reading),
+        ):
+            busy = self._post("reject", reason="Keep the current build.")
+            self.assertEqual(busy.status_code, 409, busy.text)
+            attempt.write({"stands": Stands.FAILED, "release_verdict": Verdict.ABANDONED})
+            rejected = self._post("reject", reason="Keep the current build.")
+            self.assertEqual(rejected.status_code, 200, rejected.text)
 
     def test_a_backup_already_stale_at_invitation_refuses_acceptance(self) -> None:
         stale = replace(self.snapshot, created=self.proof.invited_at - FRESHNESS - timedelta(seconds=1))

@@ -4,7 +4,7 @@ from zoneinfo import ZoneInfo
 from odoo import api, fields, models
 from odoo.exceptions import AccessError
 
-from launchplane.record import RELEASE_HELD, Refused, Stands
+from launchplane.record import RELEASE_HELD, Refused, Stands, Verdict
 
 from .people import has_group, is_director_client
 from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, PRODUCTION_USES
@@ -30,6 +30,7 @@ class ReleaseReview(models.Model):
     source = fields.Char()
     baseline = fields.Char()
     addresses = fields.Json(readonly=True, copy=False)
+    adoption = fields.Json(readonly=True, copy=False, groups="base.group_system")
     changes = fields.Text(required=True)
     invited_at = fields.Datetime(required=True)
     decision = fields.Selection([("accept", "Accepted"), ("reject", "Rejected")])  # pyright: ignore[reportArgumentType]
@@ -93,11 +94,12 @@ class ReleaseReview(models.Model):
         if not accepting and records(self.env, MoveRequest).search_count(
             [
                 ("product_id", "=", self["product_id"].id),
-                ("id", ">", self["baseline_id"].id),
+                ("id", ">", self["baseline_id"].id or 0),
                 ("build", "=", self.build),
                 "|",
                 ("release_review_id.production_use", "in", [FIRST_LIVE_RELEASE, LIVE]),
                 ("rollback_to_id", "!=", False),
+                ("release_verdict", "!=", Verdict.ABANDONED),
                 "|",
                 ("release_switch_sent", "=", True),
                 ("release_verdict", "=", "committed"),

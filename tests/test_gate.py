@@ -5,7 +5,7 @@ from pathlib import Path, PurePosixPath
 import pytest
 
 from launchplane.docker_answers import CommandResult
-from launchplane.gate import ALREADY, DONE, GATE_FOLDER_NAME, LOST, Answer, Gate, GateError
+from launchplane.gate import ALREADY, DONE, GATE_FOLDER_NAME, LOST, Answer, Gate, GateError, GateRouteChanged
 from launchplane.instance import BACK_SOON, Verdict
 from launchplane.proxy import route_text
 from tests.pretend_host import EARLIER, GENERATION
@@ -320,3 +320,27 @@ def test_an_edit_of_a_route_that_is_a_folder_is_refused_and_nothing_is_put_in_pl
     with pytest.raises(GateError, match="is not a file"):
         lane.edit(BACK_SOON, NEXT, read="")
     assert lane.route.is_dir()
+
+
+def test_a_changed_maintenance_route_cannot_be_switched_by_the_adoption(lane: Lane) -> None:
+    lane.edit(BACK_SOON, EARLIER)
+    maintenance = lane.installed()
+    lane.edit("another-writer", EARLIER)
+    with pytest.raises(GateRouteChanged):
+        lane.gate.switch(WEB, GENERATION, 1, "adopted", "to adopted", PurePosixPath(lane.route), expected_route=maintenance)
+    assert "another-writer" in lane.installed()
+    assert lane.gate.verdict(WEB, GENERATION) == NONE
+    assert lane.staged() == []
+
+
+def test_an_adoption_whose_switch_reply_was_lost_keeps_its_committed_route(lane: Lane) -> None:
+    lane.edit(BACK_SOON, EARLIER)
+    maintenance = lane.installed()
+    lane.host.loses_replies = 1
+    with pytest.raises(ConnectionError):
+        lane.gate.switch(WEB, GENERATION, 1, "adopted", "to adopted", PurePosixPath(lane.route), expected_route=maintenance)
+    assert lane.gate.abandon(WEB, GENERATION) == committed("adopted")
+    assert lane.gate.switch(
+        WEB, GENERATION, 1, "adopted", "to adopted", PurePosixPath(lane.route), expected_route=maintenance
+    ) == committed("adopted")
+    assert lane.installed() == "to adopted"

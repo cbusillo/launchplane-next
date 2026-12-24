@@ -10,7 +10,8 @@
     <template id="release_review_page" name="Release review">
         <t t-call="portal.frontend_layout">
             <div class="container py-4">
-                <h1>Ready to go live?</h1>
+                <h1 t-if="adoption_pauses">Review your releases</h1>
+                <h1 t-else="">Ready to go live?</h1>
                 <div t-if="error" role="alert" class="alert alert-warning">
                     <p class="mb-2" t-out="error"/>
                     <div class="d-flex flex-column align-items-start gap-2">
@@ -44,6 +45,16 @@
                     <p t-elif="row.id in refresh_checks">
                         The update could not be checked on a copy of production data. The release will check a fresh copy before switching.
                     </p>
+                    <div t-if="row.id in adoption_pauses and row.decision != 'reject'">
+                        <p t-if="not row.decision">Your site is moving to our new release system. It stays up until the release starts.</p>
+                        <p t-if="not row.decision">In the rehearsal, loading and checking the copy took <t t-out="adoption_pauses[row.id]"/> seconds.
+                            You'll see Back soon for longer during the release. We also stop the old site, take a backup of its stopped data,
+                            start the new site and check that its address reaches it.</p>
+                        <p>If a check fails before the new site opens, we bring the old site back.
+                            After the new site opens, we keep your new data and fix the problem on the new site.
+                            Your visitors may see Back soon while we do that.</p>
+                        <p>Going back a version is available from your next release on.</p>
+                    </div>
                     <details class="mb-3">
                         <summary>Technical details</summary>
                         <p class="text-break">Release <t t-out="row.id"/><br/>Exact version <code t-out="row.build"/><br/>
@@ -113,6 +124,7 @@
                                     t-att-disabled="not ready or (no_window and not row.temporary_hotfix)">
                                 <t t-if="row.temporary_hotfix">Keep this fix</t>
                                 <t t-elif="scheduled or no_window">Accept, release after hours</t>
+                                <t t-elif="row.id in adoption_pauses">Accept and move the site now</t>
                                 <t t-else="">Accept and go live now</t>
                             </button>
                         </form>
@@ -121,7 +133,10 @@
                                 <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
                                 <label t-attf-for="release-now-#{row.id}">Why does it need to go out now?</label>
                                 <textarea class="form-control mb-2" name="reason" t-attf-id="release-now-#{row.id}" required="required"/>
-                                <button class="btn btn-secondary" name="decision" value="release_now">Accept and go live now</button>
+                                <button class="btn btn-secondary" name="decision" value="release_now">
+                                    <t t-if="row.id in adoption_pauses">Accept and move the site now</t>
+                                    <t t-else="">Accept and go live now</t>
+                                </button>
                             </form>
                         </details>
                         <p t-if="reject_refusals.get(row.id)" role="alert" t-out="reject_refusals[row.id]"/>
