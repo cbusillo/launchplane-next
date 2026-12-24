@@ -10,7 +10,7 @@ body:has(.lp_preview_entry, .lp_production_secrets) {
 
     #wrapwrap { background: var(--lp-page); }
     :is(.lp_preview_entry, .lp_production_secrets) h1 { color: var(--lp-strong); }
-    :is(.lp_preview_entry, .lp_production_secrets) a { color: var(--lp-link); }
+    .lp_preview_entry a { color: var(--lp-link); }
 
     .lp_preview_entry .btn-primary {
         @include lp-action;
@@ -18,7 +18,7 @@ body:has(.lp_preview_entry, .lp_production_secrets) {
     }
 }
 
-body .lp_production_secrets .btn.btn-primary {
+.lp_production_secrets .btn.lp-secret-primary {
     @include lp-action;
     @include lp-primary-action;
     color: var(--lp-link);
@@ -32,6 +32,7 @@ body .lp_production_secrets .btn.btn-primary {
     max-width: 54rem;
     font-family: $lp-body-font;
     h1 { font-family: $lp-heading-font; }
+    a { color: var(--lp-link); }
     .text-body-secondary, .form-text { color: var(--lp-muted) !important; }
 
     .form-control {
@@ -57,7 +58,13 @@ body .lp_production_secrets .btn.btn-primary {
     .lp-secret-replace summary { list-style: none; }
     .lp-secret-replace summary::-webkit-details-marker { display: none; }
     .lp-secret-replace[open] { grid-column: 1 / -1; }
+    #lp-secret-save:not(:has(details[open])) .lp-secret-save-action { display: none; }
     .lp-secret-waiting {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: .5rem 1rem;
         grid-column: 1 / -1;
         border: 1px solid var(--lp-border);
     }
@@ -69,6 +76,8 @@ body .lp_production_secrets .btn.btn-primary {
         padding: 0;
         width: calc(100vw - 2rem);
         max-width: 32rem;
+        > :is(.modal-header, .modal-body, .modal-footer) { padding: .75rem 1rem; }
+        > .modal-footer { border-top: 1px solid var(--lp-border); }
         &::backdrop { background: rgba(0, 0, 0, .6); }
     }
 
