@@ -142,6 +142,12 @@ def read_version(root: Path, version: str) -> Version:
     return Version(values, version_edits(root, version))
 
 
+def version_folders(root: Path) -> Generator[Path]:
+    for folder in sorted(root.iterdir()):
+        if folder.is_dir() and re.fullmatch(BOT_SETTINGS_NAME, folder.name):
+            yield version_folder(root, folder.name)
+
+
 def stored_edits(folder: Path) -> dict[str, Edit]:
     path = folder / EDITS
     if path.is_symlink():
@@ -161,6 +167,25 @@ def version_edits(root: Path, version: str) -> dict[str, Edit]:
             raise Refused("The worker could not confirm the saved key details.")
         edits[key] = detail.model_copy(update={"origin": origin})
     return edits
+
+
+def copies_of_edit(root: Path, key: str, saved: Edit, value: bytes) -> list[tuple[Path, dict[str, Edit]]]:
+    copies: list[tuple[Path, dict[str, Edit]]] = []
+    for folder in version_folders(root):
+        if folder.name == saved.origin:
+            continue
+        edits = stored_edits(folder)
+        copy = edits.get(key)
+        path = folder / key
+        if (
+            copy
+            and (copy.saved, copy.actor) == (saved.saved, saved.actor)
+            and path.is_file()
+            and not path.is_symlink()
+            and path.read_bytes() == value
+        ):
+            copies.append((folder, edits))
+    return sorted(copies, key=lambda item: not item[1][key].origin)
 
 
 def write_version(root: Path, name: str, version: Version) -> None:
@@ -272,6 +297,17 @@ def different(live: Version, selected: Version, names: frozenset[str]) -> frozen
     return frozenset(name for name in names if live.values.get(name) != selected.values.get(name))
 
 
+def replacements(entry: Entry, saved: Version, live: Version) -> dict[str, bytes]:
+    supplied = {key: value_bytes(value) for key, value in entry.values.items()}
+    changed = {key: value for key, value in supplied.items() if value != saved.values.get(key)}
+    for key in entry.end_dates:
+        if key not in changed or changed[key] == live.values.get(key):
+            raise Refused(f"Use Change end date to edit the date on the saved {key} key.")
+    if not changed:
+        raise Refused("The entered values already match the saved values.")
+    return changed
+
+
 @dataclass(frozen=True)
 class Settings:
     product: Product
@@ -370,10 +406,7 @@ class Settings:
         if self.waiting and self.waiting.baseline != (self.source.id or 0):
             raise Refused("Discard the earlier save before replacing values for this production release.")
         source = self.pending_version() if self.waiting else self.live
-        supplied = {name: value_bytes(value) for name, value in entry.values.items()}
-        changed = {name: value for name, value in supplied.items() if value != source.values.get(name)}
-        if not changed:
-            raise Refused("The entered values already match the saved values.")
+        changed = replacements(entry, source, self.live)
         now = datetime.now(UTC)
         name = uuid4().hex[:30]
         edits = source.edits | {key: Edit(saved=now, actor=actor, end_date=entry.end_dates.get(key)) for key in changed}
@@ -424,12 +457,13 @@ class Settings:
         saved = self.saved_edits().get(key)
         if saved is None or not saved.origin:
             raise Refused("Save this key before changing its end date.")
-        if self.waiting and self.waiting.version != saved.origin:
-            pending = version_folder(self.root, self.waiting.version)
-            aliases = stored_edits(pending)
-            if key in aliases and key not in different(self.live, self.pending_version(), self.names):
+        value = read_version(self.root, saved.origin).values.get(key)
+        if value is None:
+            raise Refused("The worker could not confirm the saved key.")
+        for copy, aliases in copies_of_edit(self.root, key, saved, value):
+            if aliases[key].origin != saved.origin:
                 aliases[key] = saved.model_copy(update={"end_date": None})
-                replace_metadata(pending / EDITS, EDIT_MAP.dump_json(aliases), staging=self.root)
+                replace_metadata(copy / EDITS, EDIT_MAP.dump_json(aliases), staging=self.root)
         folder = version_folder(self.root, saved.origin)
         edits = stored_edits(folder)
         edits[key] = saved.model_copy(update={"end_date": end_date, "origin": ""})
@@ -488,12 +522,7 @@ def reminder_end(edit: Edit, today: date) -> date | None:
 
 def product_reminders(product: Product, root: Path) -> list[JsonValue]:
     today = fields.Date.context_today(product)
-    if not any(
-        reminder_end(edit, today)
-        for path in root.iterdir()
-        if path.is_dir() and re.fullmatch(BOT_SETTINGS_NAME, path.name)
-        for edit in stored_edits(version_folder(root, path.name)).values()
-    ):
+    if not any(reminder_end(edit, today) for folder in version_folders(root) for edit in stored_edits(folder).values()):
         return []
     names = declared_names(product)
     settings = Settings.read(product, root, names, read_waiting(root))

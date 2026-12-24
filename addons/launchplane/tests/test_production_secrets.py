@@ -188,12 +188,15 @@ class TestProductionSecrets(TransactionCase):
         with TemporaryDirectory() as folder:
             root = Path(folder)
             write_version(root, "first", Version({"account": b"fixture"}, {"account": initial}))
-            live = read_version(root, "first")
-            write_version(root, "second", live)
+            legacy = Version({"account": b"fixture"}, {"account": initial})
+            write_version(root, "second", legacy)
+            live = read_version(root, "second")
+            write_version(root, "third", read_version(root, "first"))
             setup = self.settings(root, live)
             setup.change_end_date({"account": end_date + timedelta(days=1)})
-            saved = read_version(root, "first").edits["account"]
-            inherited = read_version(root, "second").edits["account"]
+            saved = read_version(root, "second").edits["account"]
+            inherited = read_version(root, "first").edits["account"]
+            self.assertEqual(read_version(root, "third").edits["account"], saved)
             self.assertEqual(saved, inherited)
             self.assertEqual(saved.saved, now)
             self.assertEqual(saved.actor, self.env.uid)
@@ -229,6 +232,22 @@ class TestProductionSecrets(TransactionCase):
             self.assertEqual(pending.edits["shipping"].end_date, today)
             self.assertTrue(reminder_end(pending.edits["shipping"], today))
             self.assertTrue(reminder_end(read_version(root, "active").edits["account"], today))
+
+    def test_a_save_cannot_silently_ignore_the_date_for_an_unchanged_key(self) -> None:
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            settings = self.settings(root, Version({"account": b"original"}))
+            entry = Entry.model_validate(
+                {
+                    "product": "fixture",
+                    "action": "save",
+                    "values": {"account": "original", "shipping": "next"},
+                    "end_dates": {"account": "2027-01-09"},
+                }
+            )
+            with cast(TestCase, self).assertRaises(Refused):
+                settings.save(entry, self.env.uid)
+            self.assertFalse((root / WAITING).exists())
 
     def test_undeclared_values_and_multiline_replacements_do_not_make_a_waiting_selection(self) -> None:
         with TemporaryDirectory() as folder:
