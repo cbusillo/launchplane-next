@@ -208,9 +208,6 @@ def bring_back(copying: Copying, *, unchanged_data: str | None = None) -> steps.
 
 def open_step(copying: Copying, cancel: steps.Cancel | None) -> plan.Step[CopyResult] | plan.StepBack:
     lane, copy = copying.lane, copying.copy
-    returned = lane.route.installed_by.split(" ")[0] == copying.generation
-    if returned and (step := maintenance.resume_jobs(copying.judged, copying.product, copying.done)):
-        return step
     if plan.is_turned_back(cancel) and copy is not None and copying.is_whole and not copying.given_up:
         return steps.TooLate(
             f"The copy {copy.data_set} of {copy.copy_of} is whole and {lane.web_address} is out of maintenance again, so "
@@ -218,6 +215,7 @@ def open_step(copying: Copying, cancel: steps.Cancel | None) -> plan.Step[CopyRe
         )
     if plan.is_turned_back(cancel):
         return plan.put_back_or_what_is_left(copying.judged, copying.generation)
+    returned = copying.lane.route.installed_by.split(" ")[0] == copying.generation
     return copying.answer() if returned or copying.is_whole or copying.given_up else begin_step(copying)
 
 

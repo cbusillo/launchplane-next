@@ -929,7 +929,7 @@ class BedLanes(Lanes):
             return None
         self.check_deployment_room(target.product, target.lane, product, witness)
         self.scratch.discard_restores(target.product, target.lane, generation)
-        prepared = target.model_copy(update={"run": product.run, "settings_revision": product.settings_revision})
+        prepared = target.model_copy(update={"run": product.run, "settings_revision": product.settings_revision_for(target.lane)})
 
         def take(action: Action, by: Witness) -> HostEvent:
             if not isinstance(action, RestoreDataSet):
@@ -1036,7 +1036,7 @@ class BedLanes(Lanes):
             build=(active.build if active else None) or "",
             run=description.run_for(lane),
             published=True,
-            settings_revision=description.settings_revision,
+            settings_revision=description.settings_revision_for(lane),
             public_host=None if description.single_instance else self.store.configured_testing_host(product),
         )
         return self.restore_testing_candidate(request, attempt, witness, target, description, replica)

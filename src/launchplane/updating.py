@@ -492,10 +492,6 @@ def verify_rollback(move: Move) -> Decided:
     own = [part for part in (*lane.background_services, *lane.instances) if part.generation == move.generation]
     if running := next((part for part in own if part.state is not InstanceState.STOPPED), None):
         return steps.StopPart(running.container)
-    if move.product.has_production_jobs(lane.lane) and any(part in own for part in lane.background_services):
-        return steps.OperatorWait(
-            "Production is in maintenance. Its jobs part could have delivered outside effects before the failure."
-        )
     if move.original is None and not move.first_production:
         return steps.OperatorWait("Production is in maintenance. The original instance could not be identified.")
     candidate = move.instance(move.gate.candidate)
@@ -648,7 +644,7 @@ def check_source_attachment(move: Move, active: RunningInstance | None) -> steps
         and active
         and move.target.lane != "production"
         and active.state == InstanceState.RUNNING
-        and active.settings_revision == source.settings_revision
+        and active.settings_revision == source.settings_revision_for(move.target.lane)
     ):
         check = steps.Check(active.container, command=odoo.check_data([]), source_attachment=True)
         if check not in move.done:
@@ -695,7 +691,7 @@ def begin_checked_copy(move: Move, of: Copying) -> Decided:
         and active
         and active.state == InstanceState.RUNNING
         and lane.web_address_failure is None
-        and active.settings_revision in (of.product.settings_revision, of.product.revision(exclude_unset=True))
+        and of.product.matches_revision(active.settings_revision, lane.lane)
         and copying.can_replace_unhealthy_web(lane)
     ):
         check = maintenance.earlier_check(of.product, active)

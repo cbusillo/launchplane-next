@@ -813,10 +813,10 @@ class ProductionJobs(BaseModel, extra="forbid", frozen=True):
         if any(key.startswith(("PG", "ODOO_", "LD_", "PYTHON")) or key == "PATH" for key in self.settings):
             raise ValueError("Production jobs settings cannot replace database, Odoo or process configuration.")
         if any(
-            endpoint.address is not None and not endpoint.private and not endpoint.address.is_global
+            endpoint.address is None or (not endpoint.private and not endpoint.address.is_global)
             for endpoint in self.connections.values()
         ):
-            raise ValueError("A production jobs connection needs a public address or an explicitly private destination.")
+            raise ValueError("Production jobs need a fixed public address or a declared private relay address.")
         return self
 
 

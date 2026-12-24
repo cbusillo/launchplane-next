@@ -46,7 +46,7 @@ with TCPServer(("0.0.0.0", PORT), Relay) as relay:
 QUEUE = """
 import json
 parameters = env["ir.config_parameter"]
-code = "model.set_param({key!r}, str(int(model.get_param({key!r}, '0')) + 1))"
+code = "model.set_str({key!r}, str(int(model.get_str({key!r}, '0')) + 1))"
 job = env["ir.cron"].create({{
     "name": {marker!r}, "model_id": env["ir.model"]._get_id("ir.config_parameter"),
     "state": "code", "code": code, "interval_number": 1, "interval_type": "days",
@@ -70,7 +70,7 @@ import json
 parameters = env["ir.config_parameter"]
 result = {{}}
 for marker in {markers!r}:
-    executions = parameters.get_param("lp.witness." + marker, "0")
+    executions = parameters.get_str("lp.witness." + marker, "0")
     mail = env["mail.mail"].search([("subject", "=", marker)]).mapped("state")
     result[marker] = [int(executions), mail]
 print("jobs-proof:" + json.dumps(result))
@@ -152,7 +152,7 @@ def verify(host: ContainerHost, lanes: ObservedLanes, relay: str, expected: tupl
         result = read_execution(host, active.container, expected)
         received = host.client.containers.get(relay).logs().decode().splitlines()
         if received == list(expected) and result == {key: [1, ["sent"]] for key in expected}:
-            print(f"{expected[-1]}: one execution and one SMTP receipt per marker", flush=True)  # noqa: T201
+            print(json.dumps({"phase": expected[-1], "executions": result, "receipts": received}), flush=True)  # noqa: T201
             return
         assert len(received) <= len(expected) and all(value[0] <= 1 for value in result.values())
         sleep(2)
@@ -182,17 +182,26 @@ def release(lanes: ObservedLanes, description: Product, build: str, *, first: bo
     return result.data_set
 
 
+def restart_jobs(host: ContainerHost, lanes: ObservedLanes, mark: str) -> None:
+    lane = lanes.read(lanes.reading(public=True)).lane(*lanes.lane)
+    assert lane.active is not None and lane.web_address_failure is None
+    [jobs] = lane.background_services
+    host.stop_part(jobs.container)
+    assert lanes.count_jobs() == 0
+    shell(host, lane.active.container, QUEUE.format(marker=mark, key="lp.witness." + mark, mail_host=MAIL_HOST, mail_port=MAIL_PORT))
+    assert read_execution(host, lane.active.container, (mark,)) == {mark: [0, ["outgoing"]]}
+    host.client.containers.get(jobs.container).restart()
+
+
 def exercise(host: ContainerHost, product: str, description: Product, builds: tuple[str, str], relay: str) -> None:
-    lanes = ObservedLanes(host, TraefikProxy(host), product, description)
+    lanes = ObservedLanes(host, TraefikProxy(host, attached_address=host.address), product, description)
     try:
         lanes.source = release(lanes, description, builds[0], first=True)
         for index, mark in enumerate(VISITS):
             lanes.mark = mark
             lanes.queued = False
             if mark == "restart":
-                result = lanes.begin_maintenance(*lanes.lane, token())
-                assert result.in_maintenance and lanes.count_jobs() == 0
-                lanes.end_maintenance(*lanes.lane, token())
+                restart_jobs(host, lanes, mark)
             else:
                 assert (
                     release(lanes, description, builds[0 if mark == "rollback" else 1], rollback=mark == "rollback") == lanes.source

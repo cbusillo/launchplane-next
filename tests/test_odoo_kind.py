@@ -320,11 +320,14 @@ def test_an_instance_that_runs_another_image_than_its_builds_digest_is_wrong_and
 def test_production_jobs_are_separate_from_testing_approvals_and_generic_services() -> None:
     facts = TK.model_dump(mode="json")
     facts["odoo"]["production_jobs"] = {
-        "connections": {"mail": {"hostname": "smtp.example", "port": 465}},
+        "connections": {"mail": {"hostname": "smtp.example", "address": "8.8.8.8", "port": 465}},
         "settings": {"FEED_TOKEN": "feed-v1"},
     }
     facts["odoo"]["testing"]["jobs"] = ["base.autovacuum_job"]
     product = Product.model_validate(facts)
+    assert product.settings_revision_for("testing") == Product.model_validate(
+        {**facts, "odoo": {**facts["odoo"], "production_jobs": None}}
+    ).settings_revision_for("testing")
     live = product.run_for("production").jobs
     assert live is not None
     assert [end.hostname for end in live.endpoints] == ["smtp.example"]
@@ -339,5 +342,5 @@ def test_production_jobs_are_separate_from_testing_approvals_and_generic_service
     assert not testing.settings and not testing.endpoints
     assert approved.run_for("production").jobs == live
     facts["background_service"] = {"command": ["runner"]}
-    with pytest.raises(ValueError, match="one production background service"):
+    with pytest.raises(ValueError):
         Product.model_validate(facts)

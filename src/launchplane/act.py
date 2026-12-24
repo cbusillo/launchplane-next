@@ -754,7 +754,9 @@ class Lanes:
             else partial(self.check_deployment_room, target.product, target.lane, product, build=target.build, protected=True)
         )
         of = (
-            target.model_copy(update={"run": product.run_for(target.lane), "settings_revision": product.settings_revision}),
+            target.model_copy(
+                update={"run": product.run_for(target.lane), "settings_revision": product.settings_revision_for(target.lane)}
+            ),
             product,
             generation,
             attempt,
@@ -1349,7 +1351,7 @@ class Lanes:
         app, database = size.parts(database=description.database is not None)
         if active and build is not None:
             same_build = active.build == build and found.route.public_host == public_host
-            if same_build and active.settings_revision == description.settings_revision and active.size_mark == size.mark:
+            if same_build and active.settings_revision == description.settings_revision_for(lane) and active.size_mark == size.mark:
                 return
             if active.data_set and not protected:
                 database = None
@@ -1601,10 +1603,7 @@ class Lanes:
         web_address = web_address_of(product, lane)
         route = self.read(ROUTES_ONLY).proxy.route_of(web_address)
         witness.look(route, ())
-        resumes_jobs = (
-            lane == "production" and bool(witness.generation) and route.installed_by.partition(" ")[0] == witness.generation
-        )
-        if not (resumes_jobs or route.in_maintenance or isinstance(route.file, Unread) or isinstance(route.loaded, Conflicting)):
+        if not (route.in_maintenance or isinstance(route.file, Unread) or isinstance(route.loaded, Conflicting)):
             if not route.proxy_runs and isinstance(route.file, WrittenRoute):
                 self.gate(witness)
             if (route.proxy_runs or isinstance(route.file, WrittenRoute)) and not is_loaded_as_written(route):
@@ -1654,10 +1653,7 @@ class Lanes:
         pause_witness: Witness | None = None,
         previous: tuple[RunningInstance, Product] | None = None,
     ) -> tuple[Callable[[], LaneReading], Callable[[LaneReading, bool], Judgement]]:
-        checks_reopen = (
-            work in (Work.END_MAINTENANCE, Work.COPY) and isinstance(description, Product) and description.has_production_jobs(lane)
-        )
-        scope = Scope(lane=(product, lane), web_addresses=work.switches_route or checks_reopen, storage=work is not Work.MOVE)
+        scope = Scope(lane=(product, lane), web_addresses=work.switches_route, storage=work is not Work.MOVE)
 
         def read_lane() -> LaneReading:
             receipt = write_barrier.receipt() if write_barrier is not None else None

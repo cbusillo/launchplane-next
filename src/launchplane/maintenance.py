@@ -35,7 +35,6 @@ from launchplane.steps import (
     MaintenanceOutcome,
     MaintenanceResult,
     ReadLog,
-    ReadPageAgain,
     StartBackgroundService,
     StartRefused,
     StartStopped,
@@ -43,6 +42,7 @@ from launchplane.steps import (
     StopDatabase,
     StopPart,
     TooLate,
+    Wait,
 )
 
 STARTED_AGAIN: Final = {Kind.STOPPED, Kind.NOT_RUNNING, Kind.UNSTEADY}
@@ -249,24 +249,27 @@ def resume_jobs(judged: Judgement, product: Product, done: tuple[Event, ...]) ->
     lane = judged.lane
     if not product.has_production_jobs(lane.lane):
         return None
-    if lane.active is None or lane.route.in_maintenance:
-        return Stop("Production has no confirmed serving instance. Its scheduled jobs were left stopped.")
+    serving = lane.active
+    if serving is None or lane.route.in_maintenance:
+        return Wait("Waiting for the original production route before resuming its scheduled jobs.")
     if failure := lane.web_address_failure:
-        if failure.unconfirmed:
-            return ReadPageAgain(failure.why)
-        return Stop(f"The public check failed. Production scheduled jobs were left stopped. {failure.why}")
+        return Wait(f"Waiting to resume production scheduled jobs after the public check failed. {failure.why}")
     containers = {part.container for part in lane.background_services}
     for event in done:
         if isinstance(event, BackgroundServiceRefused | StartRefused) and event.container in containers:
             return Stop(f"Production scheduled jobs could not resume. {event.report}")
     if not containers:
-        return replace_missing_jobs(judged, product, lane.active, done)
+        return replace_missing_jobs(judged, product, serving, done)
     return background_service_step(judged, done)
 
 
 def replace_missing_jobs(judged: Judgement, product: Product, serving: RunningInstance, done: tuple[Event, ...]) -> Action | Stop:
     lane = judged.lane
-    if not serving.build or not isinstance(serving.generation, str) or serving.settings_revision != product.settings_revision:
+    if (
+        not serving.build
+        or not isinstance(serving.generation, str)
+        or not product.matches_revision(serving.settings_revision, lane.lane)
+    ):
         return Stop("The scheduled jobs part is missing. The serving build and settings must be confirmed before replacing it.")
     use = prepared(judged, serving.data_set, None, product, done)
     if not isinstance(use, DataSetUse):
@@ -293,7 +296,7 @@ def decide_end(
     answer = answer_for(lane, MaintenanceOutcome.ENDED)
     if lane.route.in_maintenance:
         return bring_back(judged, product, answer, done)
-    return resume_jobs(judged, product, done) or not_as_it_must_be(judged, done) or Done(answer)
+    return not_as_it_must_be(judged, done) or Done(answer)
 
 
 # The first thing beginning maintenance changes is what visitors get, and bringing a lane back is ending maintenance.

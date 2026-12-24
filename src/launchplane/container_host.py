@@ -106,6 +106,7 @@ from launchplane.instance import (
     LaneBuild,
     OdooJobs,
     OnHost,
+    RunningBackgroundService,
     RunningInstance,
     Unread,
     background_service_container_of,
@@ -542,7 +543,24 @@ class ContainerHost:
             for index, checked_pair in zip(selected, checked_sets, strict=True):
                 data_sets[index] = checked_pair
         self.probe_databases(data_sets, selected, held)
-        return replace(on_host, data_sets=data_sets, instances=instances)
+        jobs = self.read_jobs_egress(on_host.background_services)
+        return replace(on_host, data_sets=data_sets, instances=instances, background_services=jobs)
+
+    def read_jobs_egress(self, parts: list[RunningBackgroundService]) -> list[RunningBackgroundService]:
+        names = {
+            part.container: network
+            for part in parts
+            if part.lane == "production" and (network := egress_name(part.container)) in part.networks
+        }
+        if not names:
+            return parts
+        self.require_inventory_time()
+        listed: object = self.client.api.containers(filters={"label": EGRESS_STAMP})  # pyright: ignore[reportUnknownMemberType]
+        running = {summary.name for summary in container_summaries(listed) if summary.state == "running"}
+        return [
+            part.model_copy(update={"egress_running": names[part.container] in running}) if part.container in names else part
+            for part in parts
+        ]
 
     def probe_databases(self, pairs: list[DataSet], selected: list[int], held: Mapping[tuple[str | None, str], set[str]]) -> None:
         def holds(data_set: DataSet) -> set[str]:
@@ -1705,8 +1723,20 @@ class ContainerHost:
                         self.refuse_shared_lane_identity(product, lane, private)
                         self.refuse_running_identity(private, container)
                         self.bot_egress(product, lane, volume, container)
+                if found.labels.get(LANE_LABEL) == "production" and found.labels.get(PART_LABEL) == "background-service":
+                    self.restart_jobs_egress(found)
                 with sent(by, "start", container, already=found.status == "running"):
                     found.start()
+
+    def restart_jobs_egress(self, part: Container) -> None:
+        name = egress_name(part.name or "")
+        if name not in part.attrs.get("NetworkSettings", {}).get("Networks", {}):
+            return
+        helper = self.find_container(name)
+        if helper is None or not helper.labels.get(EGRESS_STAMP):
+            raise ContainerHostRefused(f"The outside connections for {part.name} are missing. Replace the jobs part.")
+        if helper.status in STOPPED:
+            helper.start()
 
     def stop_part(self, container: str, by: Witness = NOBODY) -> None:
         self.stop(container, RETIRE_GRACE_SECONDS, by)

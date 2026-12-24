@@ -2614,31 +2614,85 @@ def test_public_failure_cannot_start_candidate_jobs_and_reopens_the_original_job
     old_web = proxy.host.instances[old]
     [old_jobs] = proxy.host.background_services
     original_check = proxy.why_web_address_fails
-    saw_candidate = False
+    checked_candidates: list[str] = []
+    reopening_probes: list[str] = []
 
     def public_check(site: str, container: str, port: int = 80, health_path: str = "/") -> PageFailure | None:
-        nonlocal saw_candidate
         if container != old:
-            saw_candidate = True
+            checked_candidates.append(container)
             assert all(part.state is STOPPED for part in proxy.host.background_services.values())
             return PageFailure(PageState.DOWN, "fixture public failure")
-        if saw_candidate and proxy.host.background_services[old_jobs].state is STOPPED:
+        if checked_candidates and proxy.host.background_services[old_jobs].state is STOPPED:
             assert proxy.loaded_to(address) == old
+            if not reopening_probes:
+                reopening_probes.append(container)
+                return PageFailure(PageState.DOWN, "fixture brief interruption while reopening")
         return original_check(site, container, port, health_path)
 
     monkeypatch.setattr(proxy, "why_web_address_fails", public_check)
-    result = lanes.move_with_backup(
-        BUILD_B.model_copy(update={"lane": "production", "settings_revision": product.settings_revision}),
-        GENERATION,
-        1,
-        first(),
-        backup=(1, lambda _step: None),
-        original=product,
-        original_instance=old_web,
-        writes=ReleaseWriteCheck(lambda _position: None, lambda _position: None),
-    )
 
-    assert saw_candidate and result.outcome is Outcome.PUBLIC_CHECK_FAILED
+    def release(attempt: int) -> steps.MoveResult:
+        return lanes.move_with_backup(
+            BUILD_B.model_copy(update={"lane": "production", "settings_revision": product.settings_revision}),
+            GENERATION,
+            attempt,
+            first(attempt),
+            backup=(1, lambda _step: None),
+            original=product,
+            original_instance=old_web,
+            writes=ReleaseWriteCheck(lambda _position: None, lambda _position: None),
+        )
+
+    with pytest.raises(Waiting, match="fixture brief interruption"):
+        release(1)
+    assert reopening_probes == [old]
+    assert proxy.host.background_services[old_jobs].state is STOPPED
+    result = release(2)
+
+    assert checked_candidates and result.outcome is Outcome.PUBLIC_CHECK_FAILED
     assert proxy.loaded_to(address) == old
     assert list(proxy.host.background_services) == [old_jobs]
     assert proxy.host.background_services[old_jobs].state is InstanceState.RUNNING
+
+
+def test_public_failure_after_jobs_start_waits_without_rolling_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    facts = TK.model_dump(mode="json")
+    facts["odoo"]["production_jobs"] = {}
+    product = Product.model_validate(facts)
+    target = BUILD_A.model_copy(update={"lane": "production"})
+    lanes, proxy, old = serving(target, product=product)
+    mount_release_overlays(monkeypatch, proxy)
+    address = web_address_of(target.product, target.lane)
+    original = proxy.host.instances[old]
+    check = proxy.why_web_address_fails
+    flaky: list[str] = []
+
+    def public_check(site: str, container: str, port: int = 80, health_path: str = "/") -> PageFailure | None:
+        if container != old and not flaky and any(job.instance == container for job in proxy.host.background_services.values()):
+            flaky.append(container)
+            return PageFailure(PageState.DOWN, "fixture public failure")
+        return check(site, container, port, health_path)
+
+    monkeypatch.setattr(proxy, "why_web_address_fails", public_check)
+
+    def release(attempt: int) -> steps.MoveResult:
+        return lanes.move_with_backup(
+            BUILD_B.model_copy(update={"lane": "production", "settings_revision": product.settings_revision}),
+            GENERATION,
+            attempt,
+            first(attempt),
+            backup=(1, lambda _step: None),
+            original=product,
+            original_instance=original,
+            writes=ReleaseWriteCheck(lambda _position: None, lambda _: pytest.fail("The release must keep current data.")),
+        )
+
+    with pytest.raises(Waiting, match="fixture public failure"):
+        release(1)
+    assert flaky == [proxy.loaded_to(address)]
+    [jobs] = proxy.host.background_services.values()
+    assert jobs.instance == proxy.loaded_to(address)
+    assert jobs.state is InstanceState.RUNNING
+
+    assert release(2).outcome is Outcome.SWITCHED
+    assert set(proxy.host.background_services) == {jobs.container}

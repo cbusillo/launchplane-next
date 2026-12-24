@@ -1349,3 +1349,40 @@ def test_a_production_bot_never_connects_on_an_emptied_state_volume(tmp_path: Pa
     monkeypatch.setattr(host, "run_on_bot_state", Mock(return_value=0))
     host.bot_options(production, host.instance_options(production, "candidate", None, None))
     assert connect.call_args.args[1] == container_host.BOT_ENDPOINTS
+
+
+def test_production_jobs_use_their_pair_and_private_settings_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from launchplane.odoo import FILES_PATH, JOBS_COMMAND
+    from tests.odoo_product import TK
+
+    folder = tmp_path / "shop" / "production"
+    folder.mkdir(parents=True)
+    private_value = "invented-production-token"
+    (folder / "feed-v1").write_text(private_value)
+    monkeypatch.setenv("LAUNCHPLANE_PRODUCTION_SETTINGS_DIR", str(tmp_path))
+    product = TK.model_dump(mode="json")
+    product["odoo"]["production_jobs"] = {
+        "connections": {"mail": {"hostname": "relay.example", "address": "10.0.0.2", "private": True, "port": 2525}},
+        "settings": {"FIXTURE_TOKEN": "feed-v1"},
+    }
+    description = Product.model_validate(product)
+    target = TARGET.model_copy(update={"lane": "production", "run": description.run_for("production")})
+    use = replace(LINK, files="d1-files")
+    host = ContainerHost(RecordingDocker().as_client(), "test")
+    run = Mock()
+    monkeypatch.setattr(host, "run_part", run)
+    monkeypatch.setattr(host, "ensure_egress", Mock(return_value="jobs-egress"))
+
+    host.start_background_service(target, "shop-web", use, list(JOBS_COMMAND))
+
+    options = run.call_args.args[0]
+    assert options.volumes == {use.files: FILES_PATH}
+    assert set(options.networks) == {use.network, "jobs-egress"}
+    assert options.environment["FIXTURE_TOKEN"] == private_value
+    assert "FIXTURE_TOKEN" in options.labels[SECRET_VARIABLES_LABEL]
+    for lane in ("production", "testing", "preview-1"):
+        web = host.instance_options(target.model_copy(update={"lane": lane, "run": description.run_for(lane)}), "web", use, None)
+        assert "FIXTURE_TOKEN" not in web.environment
+        assert "jobs-egress" not in web.networks
+    with pytest.raises(ContainerHostRefused):
+        host.start_background_service(target.model_copy(update={"lane": "testing"}), "shop-test", use, list(JOBS_COMMAND))

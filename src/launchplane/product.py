@@ -94,12 +94,22 @@ class Product(BaseModel, extra="forbid", frozen=True):
     def settings_revision(self) -> str:
         return self.revision(exclude_unset=False)
 
-    def revision(self, *, exclude_unset: bool) -> str:
+    def settings_revision_for(self, lane: str) -> str:
+        return self.revision(exclude_unset=False, lane=lane)
+
+    def matches_revision(self, revision: str | None, lane: str, *, allow_earlier: bool = True) -> bool:
+        return revision == self.settings_revision_for(lane) or (
+            allow_earlier and revision == self.revision(exclude_unset=True, lane=lane)
+        )
+
+    def revision(self, *, exclude_unset: bool, lane: str = "production") -> str:
         facts = self.model_dump(mode="json", exclude={"publisher", "bridge", SIZE_SETTING}, exclude_unset=exclude_unset)
         if self.jobs_for("testing") is not None:
             facts["background_service"] = {"command": list(JOBS_COMMAND)}
         if self.odoo is not None and (not exclude_unset or "earlier_update" in self.odoo.model_fields_set):
             facts["odoo"]["update"] = self.odoo.earlier_update
+        if lane != "production" and "odoo" in facts and facts["odoo"] is not None:
+            facts["odoo"].pop("production_jobs", None)
         return sha256(json.dumps([facts, self.testing_settings], sort_keys=True).encode()).hexdigest()
 
     @model_validator(mode="after")

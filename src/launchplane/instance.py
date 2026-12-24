@@ -109,6 +109,7 @@ class RunningBackgroundService(BaseModel, frozen=True):
     mounts: tuple[Mount, ...] = ()
     data_set: str | None = None
     generation: Stamp | None = None
+    egress_running: bool | None = Field(default=None, exclude_if=lambda running: running is None)
 
 
 class HostNetwork(BaseModel, frozen=True):

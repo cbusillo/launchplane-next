@@ -173,5 +173,6 @@ def test_production_jobs_and_mail_run_once_through_release_restart_and_rollback(
         output = odoo_exec("worker", "/venv/bin/python", "-", fixture, given=probe)
     except CalledProcessError as error:
         pytest.fail(error.stderr or error.stdout, pytrace=False)
-    for stage in ("release", "restart", "rollback"):
-        assert f"{stage}: one execution and one SMTP receipt per marker" in output
+    reports = [json.loads(line) for line in output.splitlines()]
+    assert [report["phase"] for report in reports] == ["release", "restart", "rollback"]
+    assert reports[-1]["receipts"] == [report["phase"] for report in reports]

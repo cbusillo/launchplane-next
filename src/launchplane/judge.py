@@ -412,7 +412,9 @@ def connection_findings(running: RunningBackgroundService, beside: RunningInstan
         if run.files is not None and len(data.files) == 1:
             mounts = (Mount(source=data.files[0], path=run.files),)
     labelled = f"{part} says it runs against the data set {running.data_set}, not {beside.data_set}"
+    egress_down = running.egress_running is False and running.state != InstanceState.STOPPED
     return [
+        *([Found(Weight.FAULT, subject, Kind.MISPLACED, f"{part}'s outside connections are stopped")] if egress_down else []),
         *([] if running.data_set == beside.data_set else [Found(Weight.FAULT, subject, Kind.MISPLACED, labelled)]),
         *attachment_findings(part, subject, running.networks, expected, of.lane),
         *mount_findings(part, subject, running.mounts, mounts),

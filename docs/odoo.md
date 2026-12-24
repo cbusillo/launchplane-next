@@ -311,15 +311,20 @@ Staff testing follows the product's recorded sandbox qualifications. [Testing ac
 
 Declare `odoo.production_jobs` to run Odoo's active scheduled actions, including its mail queue, on the production lane.
 An empty declaration runs jobs with the lane's database and filestore and keeps outside connections closed.
-The jobs part starts after the public route passes its check. Maintenance stops the jobs part before stopping the web
-part and database. Reopening checks the public route before resuming the jobs part. Lane status reports a missing or stopped part.
+A release stops the original jobs part before it freezes the web part and database. After the public route passes its check,
+the release starts the jobs part for the serving build. If the original build returns, its jobs wait for the public check too.
+Docker can restart the previously checked serving jobs part. A part stopped by a release stays stopped.
+Lane status reports a missing or stopped jobs part or its stopped outside connections.
 
 Under `production_jobs.connections`, give each destination a name and a hostname. Set the port for services that
-use a port other than 443. Public TLS destinations use the configured hostname for routing. A private TCP relay, including
-SMTP with STARTTLS, uses an explicit private address and port. Each private TCP destination needs its own port.
-Only the production jobs part can use these routes.
+use a port other than 443. Give public TLS destinations a fixed public IPv4 address and a TLS hostname.
+For a service with changing addresses, use an approved relay with a stable address. A private TCP relay, including SMTP
+with STARTTLS, uses a declared private address and a dedicated port. Only the production jobs part can use these routes.
 
 Under `production_jobs.settings`, map each application environment variable to a file name under the executor's
 production settings directory at `<product>/production`. Use a new file name when changing a value and release
 the updated declaration through the ordinary gate. The executor delivers the values only to this jobs part.
 Odoo also reads settings already present in the production database. Keep test approvals under `odoo.testing`.
+
+Odoo owns cron and mail retry state. If SMTP accepts a message just before the jobs process loses its database connection,
+read the relay receipt and the Odoo queue before retrying that message. Delivery in that interval can be uncertain.

@@ -540,8 +540,18 @@ def background_service_step(move: Move, serving: RunningInstance, use: DataSetUs
     return AwaitBackgroundService(own.container) if watched else Retire(own.container)
 
 
+def jobs_were_started(move: Move, serving: RunningInstance) -> bool:
+    return any(part.instance == serving.container for part in move.lane.background_services) or any(
+        isinstance(event, StartBackgroundService) and event.instance == serving.container for event in move.done
+    )
+
+
 def public_failure(move: Move, serving: RunningInstance) -> Step[MoveResult] | None:
     if failure := move.lane.web_address_failure:
+        if move.product.has_production_jobs(move.lane.lane) and jobs_were_started(move, serving):
+            return Wait(
+                f"The production route had passed and scheduled jobs may have run. Waiting for the public check. {failure.why}"
+            )
         if failure.unconfirmed:
             return ReadPageAgain(failure.why)
         if move.gate.verdict is Verdict.COMMITTED:
