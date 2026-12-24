@@ -1074,9 +1074,10 @@ class TestReleaseReviews(HttpCase):
             patch.object(release_reviews, "call_operation", self._socket),
             patch.object(release_reviews, "observe", return_value=reading),
         ):
-            rejected = self._post("reject", reason="Leave the old site serving.", number=review.ids[0], accept="text/html")
+            rejected = self._post("reject", reason="Leave the old site serving.", number=review.ids[0])
             self.assertEqual(rejected.status_code, 200, rejected.text)
-            self.assertNotIn("Your site is moving", rejected.text)
+            page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+            self.assertNotIn("Your site is moving", page.text)
             undone = self._post("undo_rejection", number=review.ids[0])
             self.assertEqual(undone.status_code, 200, undone.text)
             reopened = undone.json()["review"]

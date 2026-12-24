@@ -873,7 +873,11 @@ class BedLanes(Lanes):
         source, proxy = production.host, production.proxy
         address = web_address_of(proof.product, "production")
         witness.hold()
-        if production.gate(witness).abandon(address, witness.generation).verdict is not Verdict.ABANDONED:
+        try:
+            verdict = production.gate(witness).abandon(address, witness.generation).verdict
+        except (ContainerHostError, ProxyError) as error:
+            raise Waiting(f"The release gate could not confirm legacy recovery. {error}") from error
+        if verdict is not Verdict.ABANDONED:
             raise NeedsOperator("The adopted site may have taken writes. Keep its data and ask the Director to recover it.")
         scope = Scope(lane=(proof.product, "production"), storage=False)
         lane = production.read(scope).lane(proof.product, "production")
