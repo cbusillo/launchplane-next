@@ -7,7 +7,7 @@ from odoo import api, fields, models
 from odoo.exceptions import AccessError, UserError, ValidationError
 
 from launchplane.judge import Work
-from launchplane.public_check import public_url
+from launchplane.public_check import lane_public_host
 from launchplane.record import Stands
 
 from .description import Description
@@ -24,6 +24,16 @@ def release_hold_revision(product: Product) -> str:
     return str(product.sudo()["release_hold_marker"] or product.id)
 
 
+class LaneAddress(models.Model):
+    _name = "launchplane.lane.address"
+    _description = "Reserved lane hostname"
+
+    product_id = fields.Many2one("launchplane.product", required=True, ondelete="cascade")
+    hostname = fields.Char(required=True)
+
+    _one_lane = models.Constraint("unique(hostname)", "Another lane already uses this hostname.")
+
+
 class Product(models.Model):
     _name = "launchplane.product"
     _description = "Launchplane Product"
@@ -35,6 +45,7 @@ class Product(models.Model):
     description = Description()
     sizing_lines = fields.Text(compute="_compute_sizing_lines", groups="base.group_system")
     public_address = fields.Char(string="Public production address", groups="base.group_system", copy=False)
+    testing_address = fields.Char(string="Testing address", groups="base.group_system", copy=False)
     check_gap_notified = fields.Boolean(readonly=True, groups=".", copy=False)
     production_use = fields.Selection(PRODUCTION_USES, default=LIVE, required=True, copy=False, groups="base.group_system")  # pyright: ignore[reportArgumentType]
     releases_held = fields.Boolean(string="Hold releases", groups="base.group_system", copy=False)
@@ -70,17 +81,35 @@ class Product(models.Model):
             problem = reply.body.get("error") if isinstance(reply.body, dict) else None
             raise UserError(problem if isinstance(problem, str) else "Could not assign the lane host.")
 
-    @api.constrains("public_address")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
-    def _check_public_address(self) -> None:
+    def _lane_hosts(self) -> set[str]:
+        return {host for field in ("public_address", "testing_address") if (host := lane_public_host(self[field] or None))}
+
+    @api.constrains("public_address", "testing_address")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
+    def _check_public_addresses(self) -> None:
         for product in self:
-            if address := product.public_address:
-                try:
-                    public_url(address)
-                except ValueError:
-                    # noinspection PyProtectedMember
-                    raise ValidationError(
-                        self.env._("Enter a public HTTPS address without sign-in details, a query, or a fragment.")  # pyright: ignore[reportUnknownMemberType]
-                    ) from None
+            product._reserve_lane_hosts()
+
+    def _reserve_lane_hosts(self) -> None:
+        try:
+            hosts = self._lane_hosts()
+            if len(hosts) != sum(bool(self[field]) for field in ("public_address", "testing_address")):
+                raise ValueError
+        except ValueError:
+            # noinspection PyProtectedMember
+            raise ValidationError(
+                self.env._("Enter a different HTTPS DNS name for each lane, outside the internal .test domain.")  # pyright: ignore[reportUnknownMemberType]
+            ) from None
+        if hosts:
+            other_products = self.sudo().search(
+                [("id", "!=", self.id), "|", ("public_address", "!=", False), ("testing_address", "!=", False)]
+            )
+            if any(hosts & product._lane_hosts() for product in other_products):
+                # noinspection PyProtectedMember
+                raise ValidationError(self.env._("Another lane already uses this hostname."))  # pyright: ignore[reportUnknownMemberType]
+        claims = self.env["launchplane.lane.address"].sudo()
+        existing = claims.search([("product_id", "=", self.id)])
+        existing.filtered(lambda claim: claim["hostname"] not in hosts).unlink()
+        claims.create([{"product_id": self.id, "hostname": host} for host in sorted(hosts - set(existing.mapped("hostname")))])
 
     @api.depends("team_id.name")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
     def _compute_name(self) -> None:

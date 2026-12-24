@@ -131,6 +131,7 @@ class AwaitRoute:
     port: int = DEFAULT_HTTP_PORT
     events: bool = False
     private: bool = False
+    public_host: str | None = None
 
 
 @dataclass(frozen=True)
@@ -343,6 +344,7 @@ class Switch:
     empty_data: bool = False
     private: bool = False
     bridge: tuple[str, ...] = ()
+    public_host: str | None = None
 
 
 @dataclass(frozen=True)

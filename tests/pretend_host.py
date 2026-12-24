@@ -586,7 +586,9 @@ class PretendProxy:
         port: int = 80,
         events: bool = False,
         private: bool = False,
+        public_host: str | None = None,
     ) -> None:
+        assert public_host is None
         assert enabled in (True, False)
         written = self.written.get(web_address)
         assert container is None or self.ports.get(container, 80) == port
@@ -661,7 +663,9 @@ class PretendProxy:
         events: bool = False,
         private: bool = False,
         bridge: tuple[str, ...] = (),
+        public_host: str | None = None,
     ) -> GateAnswer:
+        assert public_host is None
         self.ports[candidate] = port
         if events:
             self.events_for.add(candidate)

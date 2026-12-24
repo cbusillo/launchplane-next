@@ -60,6 +60,7 @@ from launchplane.legacy_import import IMPORT_DIRECTORY, LEGACY_SOURCE, LegacyImp
 from launchplane.plan import Step, StepBack, decide_retire, own_part_step, put_back_or_what_is_left
 from launchplane.product import MissingProductRegistration, Product, ProductError
 from launchplane.proxy import ProxyError, TraefikProxy
+from launchplane.public_check import lane_public_host
 from launchplane.record import Asked, Interrupted, Refused, Request, Stands
 from launchplane.refreshing import Decision
 from launchplane.refreshing import decide as decide_refresh
@@ -478,7 +479,13 @@ class BedLanes(Lanes):
                 if original and serving and serving.build == target.build
                 else description
             )
-            candidate = target.model_copy(update={"published": True, "settings_revision": description.settings_revision})
+            candidate = target.model_copy(
+                update={
+                    "published": True,
+                    "settings_revision": description.settings_revision,
+                    "public_host": None if description.single_instance else lane_public_host(accepted.public_address),
+                }
+            )
 
             wait, reopened = self.store.release_backup_wait(witness.generation)
             save_wait = partial(self.store.record_release_backup_wait, witness.attempt)
@@ -842,6 +849,8 @@ class BedLanes(Lanes):
                 raise Stopped("Production needs a recorded Client decision bound to its verified backup.")
             return self.moved_backup_only(target, accepted, witness) or self.accepted_move(target, accepted, witness)
         original = self.store.settings_before_testing_move(generation) if target.lane == "testing" else None
+        if target.lane == "testing":
+            target = target.model_copy(update={"public_host": self.store.testing_host(target.product)})
         return self.move_with_backup(
             target, generation, attempt, witness, original=original, testing_settings_change=original is not None
         )
@@ -1025,6 +1034,7 @@ class BedLanes(Lanes):
             run=description.run,
             published=True,
             settings_revision=description.settings_revision,
+            public_host=None if description.single_instance else self.store.testing_host(product),
         )
         return self.restore_testing_candidate(request, attempt, witness, target, description, replica)
 

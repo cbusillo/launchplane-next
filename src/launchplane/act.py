@@ -170,6 +170,7 @@ class Proxy(Protocol):
         port: int = DEFAULT_HTTP_PORT,
         events: bool = False,
         private: bool = False,
+        public_host: str | None = None,
     ) -> None: ...
     def edit(
         self,
@@ -195,6 +196,7 @@ class Proxy(Protocol):
         events: bool = False,
         private: bool = False,
         bridge: tuple[str, ...] = (),
+        public_host: str | None = None,
     ) -> GateAnswer: ...
     @property
     def gate(self) -> AskedGate: ...
@@ -331,7 +333,13 @@ TAKE: Final[dict[type, Callable[[InstanceHost, Proxy, Any, Witness], object]]] =
     steps.ConnectTestingWebsite: lambda host, _proxy, step, _by: host.connect_testing_website(step.container, step.endpoints),
     steps.StartProxy: lambda _host, proxy, _step, _by: proxy.start(),
     steps.AwaitRoute: lambda _host, proxy, step, _by: proxy.await_route(
-        step.web_address, step.container, enabled=step.enabled, port=step.port, events=step.events, private=step.private
+        step.web_address,
+        step.container,
+        enabled=step.enabled,
+        port=step.port,
+        events=step.events,
+        private=step.private,
+        public_host=step.public_host,
     ),
     steps.CreateDataSetNetwork: lambda host, _proxy, step, _by: host.create_data_set_network(*astuple(step)),
     steps.CreateDataSetVolume: lambda host, _proxy, step, _by: host.create_data_set_volume(*astuple(step)),
@@ -620,9 +628,11 @@ class Lanes:
     ) -> dict[str, PageFailure | None]:
         if not (proxy.runs and probes):
             return {}
+        hosts = {address: route.public_host or address for address, route in proxy.enabled_routes() if address in probes}
         if only is not None:
-            return {only: self.proxy.why_web_address_fails(only, *probes[only])}
-        return self.proxy.check_web_addresses(probes, deadline)
+            return {only: self.proxy.why_web_address_fails(hosts[only], *probes[only])}
+        answers = self.proxy.check_web_addresses({host: probes[address] for address, host in hosts.items()}, deadline)
+        return {address: answers[host] for address, host in hosts.items() if host in answers}
 
     def check_heartbeat(self, container: str, path: str, port: int, deadline: float) -> PageFailure | None:
         if monotonic() >= deadline:
@@ -1577,6 +1587,7 @@ class Lanes:
                     port=route.file.port if isinstance(route.file, WrittenRoute) else DEFAULT_HTTP_PORT,
                     events=route.events,
                     private=route.private,
+                    public_host=route.public_host,
                 )
             return maintenance.answer_for(LaneReading(product, lane, route), MaintenanceOutcome.NOT_IN_MAINTENANCE)
         description = self.operation_product(product, witness.generation)
@@ -1701,6 +1712,7 @@ class Lanes:
                 events=action.events,
                 private=action.private,
                 bridge=action.bridge,
+                public_host=action.public_host,
             )
             return steps.Switched(action.container, answer == GateAnswer(Verdict.COMMITTED, action.container))
         if isinstance(action, steps.Discard):

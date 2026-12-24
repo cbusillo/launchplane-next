@@ -150,6 +150,7 @@ def loading_step(judged: Judgement) -> Action | None:
             port=route.file.port if isinstance(route.file, WrittenRoute) else DEFAULT_HTTP_PORT,
             events=route.events,
             private=route.private,
+            public_host=route.public_host,
         )
     return None
 
@@ -425,6 +426,10 @@ class Move:
             )
         return answer
 
+    @property
+    def public_host(self) -> str | None:
+        return None if self.product.single_instance else self.target.public_host
+
     def reopened_problem(self) -> str | None:
         route = self.lane.route
         active = self.instance(route.sends_visitors_to)
@@ -609,6 +614,7 @@ def finish_committed(move: Move) -> Step[MoveResult] | CannotPutBack:
             port=lane.route.file.port if isinstance(lane.route.file, WrittenRoute) else move.product.port,
             events=lane.route.events,
             private=lane.route.private,
+            public_host=lane.route.public_host,
         )
     return finish(move, serving)
 
@@ -651,6 +657,7 @@ def prepare(move: Move) -> Step[MoveResult] | CannotPutBack:
         and isinstance(lane.route.file, WrittenRoute)
         and lane.route.file.identified
         and lane.route.file.port == move.product.port
+        and lane.route.public_host == move.public_host
     ):
         return finish(move, receiving)
     if (step := old_part_step(move, lane.route.written)) is not None:
@@ -741,7 +748,7 @@ def switch_or_check(
     check = move.product.check(candidate.container, events=move.target.run.events or candidate.events)
     if move.check_website and odoo and odoo.website_path and move.target.lane in {"testing", "production"}:
         production = move.target.lane == "production"
-        address = move.public_address if production else f"https://{move.lane.web_address}"
+        address = move.public_address if production else f"https://{move.target.public_host or move.lane.web_address}"
         url = urlsplit(address)._replace(path=odoo.website_path).geturl() if address else None
         check = replace(check, website_url=url, match_origin=production)
     if not is_checked(candidate, check, move.done):
@@ -774,6 +781,7 @@ def switch_or_check(
         events=check.events,
         private=move.product.single_instance,
         bridge=move.product.bridge_sources,
+        public_host=move.public_host,
         empty_data=empty_data and move.backup_registration is not None,
     )
 

@@ -44,7 +44,7 @@ from tests.bed_odoo import (
 from tests.odoo_product import ATTACHMENT_SHA256, MODULES, first_start_product
 from tests.recorded_git_host import LATER_RUN, RUN, build_of
 from tests.watch import forward
-from tests.website_builds import WEBSITE_A, WEBSITE_PAGE
+from tests.website_builds import WEBSITE_A, WEBSITE_B, WEBSITE_PAGE
 
 pytestmark = [needs_test_bed, pytest.mark.usefixtures("website_builds")]
 
@@ -451,9 +451,15 @@ def visit_door(origin: str, host: str, path: str, *, upgrade: bool = False) -> t
     return bed.read_page(host, path, origin=origin, headers=headers)
 
 
+def set_testing_address(product: str, host: str | None) -> None:
+    address = f"https://{host}" if host else False
+    bed.odoo_shell(
+        f'env["launchplane.product"].search([("name", "=", {product!r})]).write({{"testing_address": {address!r}}})\nenv.cr.commit()'
+    )
+
+
 def prove_product_door(site: str, odoo: str, instance: str) -> None:
     assert "80/tcp" not in on_scratch(f"docker port {PROXY_NAME}")
-    web_address = f"testing.{odoo}.test"
     endpoint = "https://identity.example.test/authorize"
     setup = f"""
 providers = env["auth.oauth.provider"]
@@ -472,15 +478,19 @@ env.cr.commit()
     on_scratch(f"docker exec -i {shlex.quote(instance)} {SERVER} shell --no-http --log-level=error", given=setup)
     with outside_product_door() as door:
         for product, path in ((site, "/"), (odoo, "/web/login")):
-            host = f"testing.{product}.test"
+            internal_name = f"testing.{product}.test"
+            host = f"{product}.example.com"
             status, headers, _page = visit_door(door, host, path)
             assert status == 200 and headers.get(INSTANCE_HEADER)
+            assert visit_door(door, internal_name, path)[1][INSTANCE_HEADER] == headers[INSTANCE_HEADER]
+            address = next(each for each in bed.read_running()["web_addresses"] if each["web_address"] == internal_name)
+            assert address["public_host"] == host and address["answers"] is True
             if product == odoo:
                 assert headers[INSTANCE_HEADER] == instance
                 sign_in_status, sign_in_headers, _page = visit_door(door, host, "/authentik/login")
                 sign_in = sign_in_headers["Location"]
                 assert sign_in_status == 303 and sign_in.startswith(endpoint)
-                assert parse_qs(urlsplit(sign_in).query)["redirect_uri"] == [f"https://{web_address}/auth_oauth/signin"]
+                assert parse_qs(urlsplit(sign_in).query)["redirect_uri"] == [f"https://{host}/auth_oauth/signin"]
                 assert visit_door(door, host, "/websocket", upgrade=True)[0] == 101
             assert ask_and_wait(f"/lanes/{product}/testing/maintenance/begin", {})[0] == 200
             try:
@@ -491,6 +501,27 @@ env.cr.commit()
                 assert ask_and_wait(f"/lanes/{product}/testing/maintenance/end", {})[0] == 200
             status, reopened, _body = visit_door(door, host, path)
             assert status == 200 and reopened[INSTANCE_HEADER] == headers[INSTANCE_HEADER]
+        prove_website_changes(door, site)
+
+
+def prove_website_changes(door: str, site: str) -> None:
+    move = f"/lanes/{site}/testing/move"
+    host = f"{site}.example.com"
+    first = visit_door(door, host, "/")[2]
+    assert ask_and_wait(move, {"build": WEBSITE_B})[0] == 200
+    second = visit_door(door, host, "/")
+    assert second[0] == 200 and second[2] != first
+    assert ask_and_wait(move, {"build": WEBSITE_A})[0] == 200
+    assert visit_door(door, host, "/")[2] == first
+    changed = f"new-{site}.example.com"
+    set_testing_address(site, changed)
+    assert ask_and_wait(move, {"build": WEBSITE_A})[0] == 200
+    assert visit_door(door, changed, "/")[2] == first
+    assert visit_door(door, host, "/")[0] == 404
+    set_testing_address(site, None)
+    assert ask_and_wait(move, {"build": WEBSITE_A})[0] == 200
+    assert visit_door(door, changed, "/")[0] == 404
+    assert visit_door(door, f"testing.{site}.test", "/")[2] == first
 
 
 @pytest.mark.parametrize("odoo", [(*MODULES, "auth_oauth")], indirect=True)
@@ -500,6 +531,9 @@ def test_first_start_from_descriptions(odoo: str, request: pytest.FixtureRequest
     request.addfinalizer(lambda: retire_first_start(site))
     describe(failing, watch_description())
     request.addfinalizer(lambda: retire_first_start(failing))
+    for product in (site, odoo):
+        set_testing_address(product, f"{product}.example.com")
+        request.addfinalizer(lambda product=product: set_testing_address(product, None))
     print(f"New watch: website at testing.{site}.test and Odoo at testing.{odoo}.test/web/login", flush=True)  # noqa: T201
     assert ask_and_wait(f"/lanes/{site}/testing/move", {"build": WEBSITE_A})[0] == 200
     status, _headers, page = bed.read_page(f"testing.{site}.test")

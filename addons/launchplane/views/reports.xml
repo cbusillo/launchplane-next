@@ -8,6 +8,7 @@
                 <field name="production_use"/>
                 <field name="releases_held"/>
                 <field name="public_address" groups="base.group_system" placeholder="https://example.com"/>
+                <field name="testing_address" groups="base.group_system" placeholder="https://testing.example.com"/>
                 <field name="backup_binding" groups="base.group_system"/>
                 <field name="host_id" groups="base.group_system" options="{'no_create': True}"/>
             </group><group string="Testing and preview placement" groups="base.group_system" invisible="not id">

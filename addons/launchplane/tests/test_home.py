@@ -1021,6 +1021,17 @@ class TestHome(TransactionCase):
         with cast(TestCase, self).assertRaises(ValidationError), self.env.cr.savepoint():
             product.public_address = "https://user:password@example.com"
 
+    def test_lane_hostnames_are_unique_across_products_and_lanes(self) -> None:
+        first, second = self._product("first-site"), self._product("second-site")
+        first.public_address = "https://Shop.example.com:443/home"
+        for record in (first, second):
+            with cast(TestCase, self).assertRaises(ValidationError), self.env.cr.savepoint():
+                record.testing_address = "https://shop.example.com/"
+        first.public_address = False
+        second.testing_address = "https://shop.example.com/"
+        with cast(TestCase, self).assertRaises(ValidationError), self.env.cr.savepoint():
+            first.public_address = "https://shop.example.com"
+
     def _director(self) -> models.BaseModel:
         admin = self.env.ref("base.user_admin")
         admin.write({"group_ids": [fields.Command.link(self.env.ref("launchplane.group_director").ids[0])]})

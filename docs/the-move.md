@@ -108,6 +108,17 @@ Nothing is decided inside Launchplane, so a second Launchplane process, and the 
 
 Traefik runs on the container host as `launchplane-proxy`. It publishes HTTPS on 443 through `launchplane-proxy-outside` with a locally presented certificate. Outside proxies keep the lane hostname in `Host` and skip origin certificate verification for that upstream. Traefik forwards to the application and events listeners on the private `launchplane-lanes` network. Launchplane refuses to start an instance while that network lets attached containers reach out. Retire the lanes and remove the proxy before recreating a network that fails this check.
 
+An administrator can set the Testing address or Public production address on a
+product. Use an HTTPS DNS name unique to that lane. The next move installs it
+beside the internal name. A testing refresh that switches an instance also
+applies the setting. Clear the field and move the lane to remove the address.
+Production changes travel through the gated release path. Point DNS and the
+outside proxy to the lane separately. Configure the outside proxy to pass the
+original Host through to the lane proxy, including on WebSocket requests.
+Launchplane verifies the responding page through the lane proxy with that Host
+and links to the address once the route is loaded. Preview addresses continue
+to use their existing entry point.
+
 - Routes are one file per lane, such as `testing.test-bed-site.test.yml`, in the folder `routes` of the volume `launchplane-proxy-routes`. Retiring a lane deletes its file.
 - The gate's folder `gate` is beside `routes` in the same volume, so the gate's rename stays inside one file system. Reading where visitors go fetches the folder `routes` and nothing else, also while the proxy is stopped.
 - The proxy's container makes the folder `routes` before it starts Traefik, which watches no folder that is missing when it starts. Its log then begins with `'sh' is not a Traefik command: assuming shell execution`.

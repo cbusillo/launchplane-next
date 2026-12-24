@@ -697,7 +697,9 @@ def lane_card(
     address = check.address if check else None
     match = PREVIEW.fullmatch(name)
     server = check.active if check and check.serving else None
-    url = public_lane_url(address.web_address) if not private and address and address.sends_to_container else ""
+    url = (
+        public_lane_url(address.public_host or address.web_address) if not private and address and address.sends_to_container else ""
+    )
     if match and not private:
         paused = check and check.lane.in_maintenance and is_idle_pause(latest_preview_move(product.env, product.ids[0], name))
         if paused and surface.request_id is None and surface.label != "Down":

@@ -403,6 +403,7 @@ def finish_release_rollback(move: Move) -> Decided:
             port=port,
             events=route.events,
             private=route.private,
+            public_host=route.public_host,
         )
     if not move.first_production and move.product.guest_backup_only and (refusal := guest_recovery_refusal(move)):
         return refusal
@@ -654,7 +655,10 @@ def begin_update(move: Move, of: Copying, protected: bool, settings_move: bool, 
         receiving.build == move.target.build
         and not settings_move
         and not move.first_live_release
-        and (not protected or receiving.settings_revision == move.target.settings_revision)
+        and (
+            not protected
+            or (receiving.settings_revision == move.target.settings_revision and move.lane.route.public_host == move.public_host)
+        )
     ):
         return plan.decide_move(move, cancel)
     if protected and backup_facts(move, receiving.data_set) is None:

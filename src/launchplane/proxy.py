@@ -25,6 +25,8 @@ from launchplane.gate import Answer, Gate
 from launchplane.instance import (
     BACK_SOON,
     DEFAULT_HTTP_PORT,
+    DNS_NAME,
+    LANE_DOMAIN,
     LANE_NETWORK,
     PREVIEW,
     Conflicting,
@@ -110,6 +112,7 @@ LOADED_ROUTES_URL: Final = "http://127.0.0.1:8080/api/rawdata"
 BRIDGE_LISTENER_URL: Final = f"http://127.0.0.1:8080/api/entrypoints/{BRIDGE}"
 FROM_ROUTES_FILE: Final = "@file"
 HOST_RULE: Final = re.compile(r"Host\(`(?P<web_address>[^`]+)`\)")
+DUAL_HOST_RULE: Final = re.compile(r"\(Host\(`(?P<web_address>[^`]+)`\) \|\| Host\(`(?P<public_host>[a-z0-9.-]+)`\)\)")
 INSTANCE_URL: Final = re.compile(r"http://(?P<container>[\w.-]+):(?P<port>[1-9][0-9]{0,4})")
 INSTANCE_HEADER: Final = "X-Launchplane-Instance"
 CHECK_REQUEST_SECONDS: Final = 2
@@ -199,6 +202,7 @@ def route_text(
     private: bool = False,
     events: bool = False,
     bridge: tuple[str, ...] = (),
+    public_host: str | None = None,
 ) -> str:
     lane = lane_at_address(web_address)
     noindex = prelaunch or lane is None or lane[1] != "production"
@@ -213,16 +217,22 @@ def route_text(
         visit_log=not prelaunch,
         private=private,
         bridge=bridge,
+        public_host=public_host,
     )
     return f"# {generation} {attempt}\n{route}" if generation else route
 
 
-def events_rule(web_address: str) -> str:
-    return f"Host(`{web_address}`) && PathPrefix(`/websocket`)"
+def host_rule(web_address: str, public_host: str | None) -> str:
+    internal = f"Host(`{web_address}`)"
+    return f"({internal} || Host(`{public_host}`))" if public_host else internal
 
 
-def probe_rule(web_address: str, events: bool) -> str:
-    host_and_header = f"Host(`{web_address}`) && Header(`{PROBE_HEADER}`, `1`)"
+def events_rule(host: str) -> str:
+    return f"{host} && PathPrefix(`/websocket`)"
+
+
+def probe_rule(host: str, events: bool) -> str:
+    host_and_header = f"{host} && Header(`{PROBE_HEADER}`, `1`)"
     return f"{host_and_header} && !PathPrefix(`/websocket`)" if events else host_and_header
 
 
@@ -268,9 +278,11 @@ def route_body(
     visit_log: bool = True,
     noindex: bool = False,
     bridge: tuple[str, ...] = (),
+    public_host: str | None = None,
 ) -> str:
+    host = host_rule(web_address, public_host)
     router: dict[str, object] = {
-        "rule": f"Host(`{web_address}`)",
+        "rule": host,
         "entryPoints": [LOOPBACK if private else ENTRY_POINT],
         "service": service,
     }
@@ -302,12 +314,12 @@ def route_body(
         http["middlewares"] = middlewares
     if log_visits:
         routers[web_address + PROBE_SUFFIX] = router | {
-            "rule": probe_rule(web_address, events),
+            "rule": probe_rule(host, events),
             "observability": {"accessLogs": False},
         }
     if events:
         event_service = service + EVENTS_SUFFIX
-        routers[web_address + EVENTS_SUFFIX] = router | {"rule": events_rule(web_address), "service": event_service}
+        routers[web_address + EVENTS_SUFFIX] = router | {"rule": events_rule(host), "service": event_service}
         services[event_service] = {"loadBalancer": {"servers": [{"url": instance_url(container, events_port_for(port))}]}}
     return json.dumps({"http": http}, indent=2)
 
@@ -323,11 +335,14 @@ def container_behind(router: LoadedRouter, services: Mapping[str, object]) -> tu
     return match["container"], int(match["port"])
 
 
-def web_address_in(router: LoadedRouter) -> str:
-    match = HOST_RULE.fullmatch(router.rule)
-    if match is None:
-        raise ProxyError(f"The proxy has a route with the rule {router.rule}, which Launchplane did not write.")
-    return match["web_address"]
+def route_hosts(rule: str) -> tuple[str, str | None]:
+    if match := HOST_RULE.fullmatch(rule):
+        return match["web_address"], None
+    if match := DUAL_HOST_RULE.fullmatch(rule):
+        public_host = match["public_host"]
+        if DNS_NAME.fullmatch(public_host) and not public_host.endswith(f".{LANE_DOMAIN}"):
+            return match["web_address"], public_host
+    raise ProxyError(f"The proxy has a route with the rule {rule}, which Launchplane did not write.")
 
 
 type Loaded = LoadedRoute | Conflicting[LoadedRoute]
@@ -352,9 +367,12 @@ def lane_routes_by_web_address(routes: LoadedRoutes) -> dict[str, Loaded]:
         if name.endswith(BRIDGE_SUFFIX):
             doors[name.removesuffix(BRIDGE_SUFFIX)] = router
             continue
-        found = seen.setdefault(web_address_in(router), [])
+        address, public_host = route_hosts(router.rule)
+        found = seen.setdefault(address, [])
         container, port = container_behind(router, routes.services)
-        found.append(LoadedRoute(container, router.status, key, port, private=router.listeners == [LOOPBACK]))
+        found.append(
+            LoadedRoute(container, router.status, key, port, private=router.listeners == [LOOPBACK], public_host=public_host)
+        )
     for address, router in events.items():
         seen[address] = [with_events_route(address, seen.get(address, []), router, routes.services)]
     for address, router in probes.items():
@@ -375,7 +393,7 @@ def check_probe_route(
         len(main) != 1
         or main[0].private
         or not tracks_visits(address, legacy_prelaunch=True)
-        or router.rule != probe_rule(address, events)
+        or router.rule != probe_rule(host_rule(address, main[0].public_host), events)
         or container_behind(router, services) != (main[0].container, main[0].port)
     ):
         raise ProxyError(f"The probe route for {address} does not match its lane.")
@@ -408,7 +426,7 @@ def bridge_of(body: str, web_address: str) -> tuple[str, ...]:
 
 
 def with_events_route(address: str, main: list[LoadedRoute], router: LoadedRouter, services: Mapping[str, object]) -> LoadedRoute:
-    if len(main) != 1 or main[0].private or router.rule != events_rule(address):
+    if len(main) != 1 or main[0].private or router.rule != events_rule(host_rule(address, main[0].public_host)):
         raise ProxyError(f"The websocket route for {address} does not match its web route.")
     [web] = main
     if container_behind(router, services) != (web.container, events_port_for(web.port)) or web.container == BACK_SOON:
@@ -418,6 +436,15 @@ def with_events_route(address: str, main: list[LoadedRoute], router: LoadedRoute
 
 # A first line the proxy reads as a comment is not part of the route. A file that is otherwise not the route Launchplane
 # writes for its web address is said to be that, for its lane alone.
+def public_host_in(text: str, web_address: str) -> str | None:
+    body = text.partition("\n")[2] if text.startswith("#") else text
+    try:
+        address, public_host = route_hosts(json.loads(body)["http"]["routers"][web_address]["rule"])
+    except ValueError, KeyError, TypeError, ProxyError:
+        return None
+    return public_host if address == web_address else None
+
+
 def written_route_from_file(text: str, web_address: str, written_at: datetime) -> WrittenRoute | Unread:
     first, _, rest = text.partition("\n")
     body = rest if first.startswith("#") else text
@@ -426,6 +453,7 @@ def written_route_from_file(text: str, web_address: str, written_at: datetime) -
     generation = stamp.partition(" ")[0]
     if found and (port := int(found["port"])) <= 65535 and (found["container"] != BACK_SOON or port == DEFAULT_HTTP_PORT):
         bridge = bridge_of(body, web_address)
+        public_host = public_host_in(body, web_address)
         shapes = [(True, False, False), (True, False, True)]
         if port == DEFAULT_HTTP_PORT:
             shapes.append((False, False, False))
@@ -445,11 +473,14 @@ def written_route_from_file(text: str, web_address: str, written_at: datetime) -
                     private=private,
                     noindex='"X-Robots-Tag"' in body,
                     bridge=bridge,
+                    public_host=public_host,
                 )
                 for service in (generation or web_address, web_address)
                 for visit_log in (True, False)
             ):
-                return WrittenRoute(found["container"], written_at, text, stamp, port, identified, events, private, bridge)
+                return WrittenRoute(
+                    found["container"], written_at, text, stamp, port, identified, events, private, bridge, public_host
+                )
     return Unread(asked=f"The routes file {route_file_of(web_address)}", why="it is not the route Launchplane writes")
 
 
@@ -461,6 +492,7 @@ def is_loaded(
     port: int = DEFAULT_HTTP_PORT,
     events: bool = False,
     private: bool = False,
+    public_host: str | None = None,
 ) -> bool:
     if not isinstance(route, LoadedRoute) or container is None:
         return route is None and container is None
@@ -469,6 +501,7 @@ def is_loaded(
         and route.port == port
         and route.events == events
         and route.private == private
+        and route.public_host == public_host
         and (route.status == RouteStatus.ENABLED or not enabled)
     )
 
@@ -641,9 +674,8 @@ async def public_page_failure(
     origin = direct_origin or (None if attached_address else os.environ.get("LAUNCHPLANE_PUBLIC_ORIGIN"))
     scratch = urlsplit(attached_address or os.environ.get("LAUNCHPLANE_CONTAINER_HOST", "")).hostname
     public = public_lane_url(web_address)
-    bed_lane = web_address.endswith(".test")
-    ingress = origin or (urlunsplit(("https", scratch, "", "", "")) if bed_lane and scratch else None)
-    local_origin = direct_origin is not None or (bed_lane and ingress is not None)
+    ingress = origin or (urlunsplit(("https", scratch, "", "", "")) if scratch else None)
+    local_origin = ingress is not None
     headers = {"Host": web_address, "Cache-Control": "no-cache", PROBE_HEADER: "1"}
     identified = True
     timeout = ClientTimeout(total=None, connect=CHECK_REQUEST_SECONDS, sock_read=CHECK_REQUEST_SECONDS)
@@ -776,10 +808,17 @@ class TraefikProxy:
         port: int = DEFAULT_HTTP_PORT,
         events: bool = False,
         private: bool = False,
+        public_host: str | None = None,
     ) -> None:
         started = self.clock()
         while not is_loaded(
-            loaded := self.read_routes().get(web_address), container, enabled=enabled, port=port, events=events, private=private
+            loaded := self.read_routes().get(web_address),
+            container,
+            enabled=enabled,
+            port=port,
+            events=events,
+            private=private,
+            public_host=public_host,
         ):
             if self.clock() - started >= self.load_deadline_seconds:
                 raise ProxyError(
@@ -805,6 +844,7 @@ class TraefikProxy:
         events: bool = False,
         private: bool = False,
         bridge: tuple[str, ...] = (),
+        public_host: str | None = None,
     ) -> Answer:
         text = route_text(
             web_address,
@@ -816,8 +856,9 @@ class TraefikProxy:
             private=private,
             prelaunch=self.prelaunch,
             bridge=bridge,
+            public_host=public_host,
         )
-        return self.gate.switch(web_address, generation, attempt, candidate, text, route_file_of(web_address))
+        return self.gate.switch(web_address, generation, attempt, candidate, text, route_file_of(web_address), public_host)
 
     def edit(
         self,
@@ -832,6 +873,7 @@ class TraefikProxy:
         private: bool = False,
         bridge: tuple[str, ...] = (),
     ) -> str:
+        public_host = public_host_in(read, web_address)
         if container == BACK_SOON:
             self.host.ensure_helper(BACK_SOON_PAGE)
         text = (
@@ -847,9 +889,12 @@ class TraefikProxy:
                 private=private,
                 prelaunch=self.prelaunch or self.first_live_release,
                 bridge=bridge,
+                public_host=public_host,
             )
         )
-        return self.gate.edit(web_address, generation, attempt, read, text, route_file_of(web_address))
+        return self.gate.edit(
+            web_address, generation, attempt, read, text, route_file_of(web_address), public_host if text else None
+        )
 
     def request_instance(
         self, container: str, health_path: str, port: int = DEFAULT_HTTP_PORT, *, seconds: int = CHECK_REQUEST_SECONDS
