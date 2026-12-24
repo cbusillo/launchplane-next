@@ -535,7 +535,43 @@ def restore_preview(source: Path, folder: Path, owner: str, receipt: str) -> Non
     run("cp", "-a", "--reflink=auto", "--", str(saved / "plain"), str(folder / "incoming" / "plain"))
 
 
-FOLDER_COMMANDS: Final = frozenset({"prepare", "owner", "remove", "keep", "kept"})
+def pair_digest(plain: Path) -> str:
+    overlay_path(plain)
+    if {entry.name for entry in plain.iterdir()} != {"database", "files"}:
+        raise CopyError("The staged pair must have a database and filestore.")
+    if not all(part.is_dir() and not part.is_symlink() for part in plain.iterdir()):
+        raise CopyError("The staged database and filestore must be independent directories.")
+    links: dict[tuple[int, int], str] = {}
+    value = hashlib.sha256()
+    for path in sorted(plain.rglob("*")):
+        if path.is_symlink() or not (path.is_file() or path.is_dir()) or path.stat().st_dev != plain.stat().st_dev:
+            raise CopyError("The staged data has an unmanaged file or mount.")
+        entry = path.relative_to(plain).as_posix(), describe(path, "file", links)
+        value.update(json.dumps(entry, sort_keys=True).encode() + b"\n")
+    return value.hexdigest()
+
+
+def place_adoption(source: Path, destination: Path, owner: str, expected: str) -> None:
+    overlay_path(destination)
+    mark = destination / "adoption-origin"
+    if destination.exists():
+        require_owner(destination, owner)
+        if restore_marker(mark) != expected:
+            raise CopyError("The adoption destination belongs to another attempt.")
+        return
+    with TemporaryDirectory(prefix=".adopt-", dir=destination.parent) as temporary:
+        pending = Path(temporary) / "owned"
+        mark_owner(pending, owner)
+        run("cp", "-a", "--reflink=auto", "--", str(source / "plain"), str(pending / "plain"))
+        if pair_digest(pending / "plain") != expected:
+            raise CopyError("The staged database or filestore changed after review.")
+        (pending / mark.name).write_text(expected)
+        run("sync", "-f", str(pending))
+        pending.rename(destination)
+        run("sync", "-f", str(destination))
+
+
+FOLDER_COMMANDS: Final = frozenset({"prepare", "owner", "remove", "keep", "kept", "adoption-receipt", "adoption-place"})
 RESTORE_COMMANDS: Final = frozenset(
     {
         "restored",
@@ -592,6 +628,11 @@ def read_inventory_folder(directory: Path, source: str, destination: str | None)
 def operate_folder(command: str, directory: Path, source: str, destination: str, details: list[str]) -> None:
     folder = directory / source
     match command, details:
+        case "adoption-receipt", []:
+            overlay_path(folder)
+            print(restore_marker(folder / "checked.json"))  # noqa: T201
+        case "adoption-place", [owner, expected] if source != destination:
+            place_adoption(folder, directory / destination, owner, expected)
         case "prepare", [owner] if destination in ("database", "files"):
             mark_owner(folder, owner)
             (folder / "plain" / destination).mkdir(parents=True, exist_ok=True)

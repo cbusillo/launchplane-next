@@ -11,7 +11,7 @@ from typing import Final, Protocol
 from pydantic import BaseModel
 
 from launchplane import steps
-from launchplane.act import Cancelled, CouldNotPutBack, NeedsOperator, RefreshWaiting, Stopped, Waiting
+from launchplane.act import Cancelled, CouldNotPutBack, NeedsOperator, RefreshWaiting, ReturnedToLegacy, Stopped, Waiting
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, LoginRemovalRefused, RollbackAddonsMissing
 from launchplane.gate import Answer as GateAnswer
 from launchplane.instance import BACK_SOON, LaneBuild, LaneRoute, Verdict
@@ -488,7 +488,7 @@ class Worker:
             unanswered = [] if kept is None else kept.commands_not_answered()
             answer = cancelled.put_back.model_copy(update={"put_back": told, "not_answered": unanswered})
             return Ending(Stands.CANCELLED, answer, error=answer.earlier_problem, verdict=Verdict.ABANDONED)
-        except CouldNotPutBack as error:
+        except (CouldNotPutBack, ReturnedToLegacy) as error:
             return Ending(Stands.FAILED, error=str(error), verdict=Verdict.ABANDONED)
         except STOPPED as error:
             if isinstance(error, (Waiting, *HOST_UNREAD)) and not isinstance(error, ContainerHostRefused):

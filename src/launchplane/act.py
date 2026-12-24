@@ -12,7 +12,7 @@ from launchplane.container_host import ContainerHost, PartStopped
 from launchplane.control_barrier import BarrierBusy, BarrierReceipt, BarrierUnproven, ControlDoor, ControlWriteBarrier, DoorNotOpen
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.docker_answers import CommandResult, ContainerHostError, ContainerHostRefused, observing
-from launchplane.gate import ALREADY, LOST, GateAddressTaken
+from launchplane.gate import ALREADY, LOST, GateAddressTaken, GateRouteChanged
 from launchplane.gate import Answer as GateAnswer
 from launchplane.guest_backup import GuestBackupUnavailable
 from launchplane.host_backup import BackupRefusal
@@ -199,6 +199,7 @@ class Proxy(Protocol):
         private: bool = False,
         bridge: tuple[str, ...] = (),
         public_host: str | None = None,
+        expected_route: str = "",
     ) -> GateAnswer: ...
     @property
     def gate(self) -> AskedGate: ...
@@ -269,6 +270,10 @@ class HostBackupWaiting(RefreshWaiting):
 
 
 # A cancel won at the gate, and Docker refused to remove a part of its release, which is still there.
+class ReturnedToLegacy(Stopped):
+    pass
+
+
 class CouldNotPutBack(Exception):
     pass
 
@@ -713,6 +718,7 @@ class Lanes:
         recover_first: bool = False,
         backup: tuple[int, Callable[[steps.VerifyReleaseBackup], None]] | None = None,
         first_production: bool = False,
+        adoption_data: str = "",
         first_live_release: bool = False,
         check_host_backup: Callable[[], None] | None = None,
         recover_backup: BackupRefusal | None = None,
@@ -790,6 +796,7 @@ class Lanes:
                 backup_registration=backup[0] if backup else None,
                 backup_capture=backup_capture,
                 first_production=first_production,
+                adoption_data=adoption_data,
                 first_live_release=first_live_release,
                 original=original,
                 testing_settings_change=testing_settings_change,
@@ -808,7 +815,7 @@ class Lanes:
                 not done
                 and cancel is None
                 and move.gate.verdict is Verdict.NONE
-                and (taking_closed or not move.lane.route.in_maintenance)
+                and (taking_closed or adoption_data or not move.lane.route.in_maintenance)
             ):
                 if not target.published and isinstance(literal := product.named_build(target.product, target.build), Stop):
                     return literal
@@ -858,6 +865,7 @@ class Lanes:
                 if (replacing_unhealthy or requested_rollback) and original_instance and original
                 else None,
                 requested_rollback=requested_rollback,
+                judged_work=Work.END_MAINTENANCE if adoption_data else None,
             )
             self.finish_control_barrier(write_barrier, result, original_instance)
         self.wait_after_release_recovery(target, generation, attempt, witness, result, deferred)
@@ -1095,6 +1103,7 @@ class Lanes:
         write_barrier: ControlWriteBarrier | None = None,
         previous_release: tuple[RunningInstance, Product] | None = None,
         requested_rollback: bool = False,
+        judged_work: Work | None = None,
     ) -> MoveResult:
         previous = self.previous_writer(target.product, target.lane, ran[0], witness) if product.single_instance else None
         recovery = earlier or product
@@ -1121,6 +1130,7 @@ class Lanes:
                     target.lane,
                     product,
                     Work.MOVE,
+                    judged_work=judged_work,
                     write_barrier=write_barrier,
                     previous=previous_release,
                     pause_witness=witness if target.lane == "production" and write_barrier is None else None,
@@ -1660,6 +1670,7 @@ class Lanes:
         work: Work,
         turned_back: Work | None = None,
         *,
+        judged_work: Work | None = None,
         write_barrier: ControlWriteBarrier | None = None,
         pause_witness: Witness | None = None,
         previous: tuple[RunningInstance, Product] | None = None,
@@ -1680,7 +1691,8 @@ class Lanes:
                 self.observe_release_pause(found, pause_witness)
             return found
 
-        return read_lane, lambda read, back: judge(read, description, (turned_back or work) if back else work)
+        normal = judged_work or work
+        return read_lane, lambda read, back: judge(read, description, (turned_back or normal) if back else normal)
 
     @staticmethod
     def observe_release_pause(lane: LaneReading, witness: Witness) -> None:
@@ -1778,8 +1790,9 @@ class Lanes:
                 private=action.private,
                 bridge=action.bridge,
                 public_host=action.public_host,
+                **({"expected_route": action.expected_route} if action.expected_route else {}),
             )
-        except GateAddressTaken as error:
+        except (GateAddressTaken, GateRouteChanged) as error:
             return steps.CheckRefused(action.container, str(error))
         return steps.Switched(action.container, answer == GateAnswer(Verdict.COMMITTED, action.container))
 

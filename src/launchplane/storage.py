@@ -28,7 +28,19 @@ FOLDER_READER: Final = "launchplane-folder-reader"
 DATA: Final = PurePosixPath("/srv/launchplane/data")
 STORAGE_PATHS: Final = "launchplane.storage-paths"
 SCRUB_PATH: Final = "launchplane.scrub-path"
-READS: Final = frozenset({"owner", "state", "kept", "filesystem", "restored", "preview-source", "restore-attempts", "inventory"})
+READS: Final = frozenset(
+    {
+        "owner",
+        "state",
+        "kept",
+        "filesystem",
+        "restored",
+        "preview-source",
+        "restore-attempts",
+        "inventory",
+        "adoption-receipt",
+    }
+)
 INVENTORY_FOLDERS_PER_READ: Final = 64
 FOLDER_READS: Final = TypeAdapter(list[FolderRead])
 

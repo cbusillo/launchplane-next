@@ -16,6 +16,8 @@ from psycopg2 import Error as DatabaseError
 from werkzeug.exceptions import Forbidden, NotFound
 
 from launchplane.act import Lanes, RefreshWaiting, Scope, Stopped
+from launchplane.adoption import Adoption, read_adoption
+from launchplane.container_host import ContainerHost
 from launchplane.control_release import DIGEST
 from launchplane.docker_answers import ContainerHostError
 from launchplane.git_host import GitHostError, linked_change_body
@@ -39,7 +41,15 @@ from launchplane.worker import SECONDS_BEFORE_TAKING_UP_AGAIN
 
 from . import store as request_store
 from .backup_work import ProductionStorage, closed_release, current_production
-from .backups import Backup, FirstProductionInvitation, InvitationBackup, ReleaseAddresses, ReleaseInvitation, WebsiteInvitation
+from .backups import (
+    AdoptionInvitation,
+    Backup,
+    FirstProductionInvitation,
+    InvitationBackup,
+    ReleaseAddresses,
+    ReleaseInvitation,
+    WebsiteInvitation,
+)
 from .boundary import process_secrets
 from .client import is_client
 from .controllers import browser_problem, current, has_browser_session, json_response
@@ -131,6 +141,12 @@ def observe(
         raise Refused("Testing has no attached host.")
     hosts = assignments(env, product)
     observed_after = last_switch(product)
+    adoption_candidate = not hotfix and not observed_after and product["production_use"] == LIVE and description.odoo is not None
+    adopted_settings = (
+        description.with_lane_size(RequestStore.production_lane_settings(env, product.id)).settings_revision
+        if adoption_candidate
+        else ""
+    )
     use = product["production_use"]
     first_production = inviting and use == PRELAUNCH
     registry, registration = env.registry, product.ids[0]
@@ -153,6 +169,11 @@ def observe(
             lane = production.lane(name, "production")
             host.read_secrets()
             source.read_secrets()
+            adoption = observe_adoption(source, lane, registration, build, address, adopted_settings)
+            if adoption is not None:
+                proof = AdoptionInvitation(registration, name, build, invited_at or datetime.now(UTC), adoption)
+                addresses = ReleaseAddresses(url=address, previous_host=lane.route.public_host)
+                return ReleaseReading(store, proof, str(active.generation), "", "", hosts, addresses=addresses)
         addresses = ReleaseAddresses(url=address, previous_host=lane.route.public_host)
         if first_production and lane.is_unopened():
             check_prelaunch_testing(lanes, description.odoo, serving)
@@ -186,6 +207,17 @@ def observe(
             closed_generation,
             addresses,
         )
+
+
+def observe_adoption(
+    source: ContainerHost, lane: LaneReading, registration: int, build: str, address: str | None, settings: str
+) -> Adoption | None:
+    if not settings or not lane.route.in_maintenance or lane.instances:
+        return None
+    try:
+        return read_adoption(source, lane, registration=registration, build=build, address=address, settings=settings)
+    except ContainerHostError as error:
+        raise ReviewNotReady(str(error), "Production operator") from error
 
 
 def release_origin(product: Product, lane: LaneReading, build: str, *, hotfix: bool) -> tuple[RunningInstance, str]:
@@ -271,6 +303,10 @@ def check_original(row: MoveRequest, generation: str, build: str, observed_after
 
 def review_baseline(env: api.Environment, product: Product, reading: ReleaseReading, hotfix: bool) -> MoveRequest:
     model = records(env, MoveRequest)
+    if isinstance(reading.proof, AdoptionInvitation):
+        if hotfix or product["production_use"] != LIVE or last_switch(product):
+            raise ReviewNotReady("Production already has a release. Confirm the serving build.", "Production operator")
+        return model.browse()
     if isinstance(reading.proof, FirstProductionInvitation):
         if hotfix or product["production_use"] != PRELAUNCH:
             raise ReviewNotReady("Production already has a release. Confirm the serving build.", "Production operator")
@@ -293,6 +329,7 @@ def publish_review(
 ) -> ReleaseReview:
     proof = reading.proof
     addresses = reading.addresses.model_dump(mode="json") if reading.addresses else False
+    adoption = proof.adoption.model_dump(mode="json") if isinstance(proof, AdoptionInvitation) else False
     if (hotfix_actor is not None and product["production_use"] != LIVE) or (
         product["production_use"] == PRELAUNCH and intent is None
     ):
@@ -338,6 +375,7 @@ def publish_review(
         if (
             decided
             and decided["addresses"] == addresses
+            and decided.sudo()["adoption"] == adoption
             and reusable_decision(decided, pending, baseline, intent)
             and not decided._superseded()  # pyright: ignore[reportPrivateUsage]
         ):
@@ -350,6 +388,7 @@ def publish_review(
         and not review_expired(pending)
         and pending.build == proof.build
         and pending["addresses"] == addresses
+        and pending.sudo()["adoption"] == adoption
         and (pending.baseline or "") == reading.baseline
         and pending["client_id"] == product["client_id"]
         and pending["testing_id"] == testing
@@ -375,6 +414,7 @@ def publish_review(
             "source": source.repository if source else proof.build.partition("@")[0],
             "baseline": reading.baseline,
             "addresses": addresses,
+            "adoption": adoption,
             "changes": changes,
             "invited_at": values["invited_at"],
         }
@@ -1005,6 +1045,9 @@ def match_review(review: ReleaseReview, reading: ReleaseReading) -> ReleaseInvit
         raise ReviewNotReady("The build or tested backup changed. A new release review is needed.", "Testing operator")
     if review["addresses"] and (not reading.addresses or review["addresses"] != reading.addresses.model_dump(mode="json")):
         raise ReviewNotReady("The production address changed. Request a new release review.", "Release requester")
+    adoption = proof.adoption.model_dump(mode="json") if isinstance(proof, AdoptionInvitation) else False
+    if adoption != review.sudo()["adoption"]:
+        raise ReviewNotReady("The staged live adoption changed. Request a new release review.", "Production operator")
     invited = invitation_time(review)
     if isinstance(proof, InvitationBackup) and proof.snapshot and proof.snapshot.needs_refresh_at(invited):
         raise ReviewNotReady("The tested backup is too old. Refresh testing before a new review.", "Testing operator")
@@ -1470,6 +1513,7 @@ def render_review(*, number: int | None = None, reply: Reply | None = None) -> h
     context = {
         "reviews": shown,
         "notes": {row.ids[0]: release_note(row) for row in shown},
+        "adoptions": {row.id for row in shown if row.sudo()["adoption"]},
         "requesters": {row.ids[0]: human_name(row["asked_by_id"]) for row in shown},
         "senders": {row.ids[0]: human_name(row["relayed_by_id"]) for row in shown},
         "client_time": client_time,

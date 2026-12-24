@@ -6,6 +6,7 @@ import shlex
 import shutil
 import subprocess
 import tarfile
+from contextlib import closing
 from datetime import UTC, datetime
 from hashlib import file_digest, sha1, sha256
 from pathlib import Path, PurePosixPath
@@ -13,11 +14,17 @@ from tempfile import TemporaryDirectory
 from time import monotonic
 from uuid import uuid4
 
+import docker
 from pydantic import AwareDatetime, TypeAdapter
 
+from launchplane.adoption import AdoptionSource, record_adoption
+from launchplane.container_host import ContainerHost
 from launchplane.data_set import DATA_PATH, DATABASE_NAME, PSQL, SET_UP_COMPLETE, SET_UP_SCRIPT
+from launchplane.docker_answers import ContainerHostError
 from launchplane.guest_backup import Archive
 from launchplane.legacy_import import CheckedCapture, LegacyImportError
+from launchplane.overlay_copy import pair_digest
+from launchplane.storage import DATA
 
 LOAD_POSTGRES = f"""\
 initdb -A trust >/dev/null
@@ -169,11 +176,33 @@ def stage(arguments: argparse.Namespace) -> str:
             name = f"live-{capture}-{uuid4().hex}"
             plain = work / "plain"
             plain.chmod(0o700)
-            publish_pair(plain, arguments.destination / name)
+            adoption = getattr(arguments, "adoption", None)
+            if adoption:
+                name = publish_adoption(work, adoption, archive, arguments.registration, arguments.destination)
+            else:
+                publish_pair(plain, arguments.destination / name)
         else:
             name = package_for_testing(work, arguments.destination, arguments.registration, archive)
     print(f"PostgreSQL load took {loaded:.1f}s. Filestore and staging took {monotonic() - started - loaded:.1f}s.")  # noqa: T201
     return name
+
+
+def publish_adoption(work: Path, configuration: Path, archive: Archive, registration: int, destination: Path) -> str:
+    if destination != Path(DATA):
+        raise LegacyImportError("An adoption pair must be staged on the delegated production data mount.")
+    source = AdoptionSource.model_validate_json(configuration.read_bytes())
+    capture = CheckedCapture(
+        registration=registration,
+        guest=archive.vmid,
+        volume=archive.volid,
+        capture=datetime.fromtimestamp(archive.ctime, UTC),
+        archive_sha256=pair_digest(work / "plain"),
+    )
+    with closing(docker.from_env()) as client:
+        proof = record_adoption(ContainerHost(client, "local"), source, capture)
+    (work / "checked.json").write_text(proof.model_dump_json())
+    publish_pair(work, destination / proof.stage)
+    return proof.stage
 
 
 def publish_pair(plain: Path, destination: Path) -> None:
@@ -226,13 +255,16 @@ def main() -> None:
     parser.add_argument("--destination", type=Path, required=True)
     parser.add_argument("--production-pair", action="store_true", help="Write a detached pair without issuing a testing receipt.")
     parser.add_argument("--writers-stopped-at", help="Time the source writers stopped, in ISO 8601 with a UTC offset.")
+    parser.add_argument("--adoption", type=Path, help="Bind the production pair to the stopped site and its saved route.")
+    arguments = parser.parse_args()
+    if arguments.adoption and not arguments.production_pair:
+        parser.error("--adoption requires --production-pair")
     os.umask(0o022)
     try:
-        arguments = parser.parse_args()
         if arguments.writers_stopped_at is not None:
             arguments.writers_stopped_at = TypeAdapter(AwareDatetime).validate_python(arguments.writers_stopped_at)
         print(stage(arguments))  # noqa: T201
-    except (LegacyImportError, ValueError) as error:
+    except (ContainerHostError, ValueError) as error:
         parser.exit(1, f"{error}\n")
 
 

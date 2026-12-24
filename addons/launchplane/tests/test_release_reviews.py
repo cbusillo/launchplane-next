@@ -30,6 +30,7 @@ from odoo.tests.common import new_test_user  # pyright: ignore[reportUnknownVari
 from odoo.tools import SQL
 from pydantic import ValidationError as PayloadError
 from requests import Response
+from werkzeug.exceptions import NotFound
 
 import launchplane.act as act
 import launchplane.git_host as git_host
@@ -45,6 +46,7 @@ from launchplane.act import (
     Stopped,
     Take,
 )
+from launchplane.adoption import Adoption, LegacyPart
 from launchplane.backup import FRESHNESS, BackupFacts, Snapshot
 from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, DockerVolumeSummary, data_sets_from
@@ -63,7 +65,7 @@ from launchplane.instance import (
     WrittenRoute,
 )
 from launchplane.judge import Standing, WebAddressJudged, Work
-from launchplane.legacy_import import LEGACY_SOURCE
+from launchplane.legacy_import import LEGACY_SOURCE, CheckedCapture
 from launchplane.odoo import (
     ANONYMIZATION,
     CHECK_LEGACY_RECORDS,
@@ -124,6 +126,7 @@ from .. import models as lane_models
 from ..backup_work import ProductionStorage
 from ..backups import (
     AcceptedRelease,
+    AdoptionInvitation,
     FirstProductionInvitation,
     InvitationBackup,
     ReleaseAddresses,
@@ -902,6 +905,74 @@ class TestReleaseReviews(HttpCase):
         refresh = self._testing_request(BUILD, refresh=True)
         self._finish_testing(refresh, AssertionError("A routine testing refresh must not request production."))
         self.assertFalse(refresh["saved_answer"].get("release_review"))
+
+    def test_live_adoption_needs_the_current_clients_decision_and_the_same_capture(self) -> None:
+        product = records(self.env, Product).create(
+            {
+                "name": "live-adoption-fixture",
+                "client_id": self.client["partner_id"].id,
+                "responsible_id": self.env.uid,
+                "description": ODOO_DESCRIPTION,
+                "production_use": LIVE,
+            }
+        )
+        testing = records(self.env, MoveRequest).create(
+            {
+                "product": product.name,
+                "product_id": product.id,
+                "lane": "testing",
+                "build": BUILD,
+                "work": "moving",
+                "stands": "done",
+            }
+        )
+        at = datetime.now(UTC).replace(microsecond=0)
+        old = LegacyPart(container="1" * 64, fingerprint="2" * 64, started=at - timedelta(days=1), stopped=at - timedelta(seconds=1))
+        address = "https://adoption.example.invalid"
+        proof = Adoption(
+            product=str(product.name),
+            build=BUILD,
+            settings=self.store.description(product).settings_revision,
+            address=address,
+            docker_host="host",
+            project="old-site",
+            database=old,
+            web=old.model_copy(update={"container": "3" * 64}),
+            web_name="legacy-web",
+            port=8069,
+            maintenance="4" * 64,
+            capture=CheckedCapture(
+                registration=product.id, guest=300, volume="pbs:backup/ct/300/final", capture=at, archive_sha256="5" * 64
+            ),
+        )
+        invitation = AdoptionInvitation(product.id, str(product.name), BUILD, at, proof)
+        reading = ReleaseReading(
+            self.store,
+            invitation,
+            str(testing.generation),
+            "",
+            "",
+            (0, 0),
+            addresses=ReleaseAddresses(url=address, previous_host="adoption.example.invalid"),
+        )
+        with patch.object(release_reviews, "try_lane_turn", return_value=True):
+            review = release_reviews.publish_review(self.env, product, reading, "Take over the live site")
+        current_client = self.client.id
+        self.assertFalse(review["baseline_id"])
+        self.assertFalse(review.decision)
+        changed = proof.model_copy(update={"capture": proof.capture.model_copy(update={"archive_sha256": "6" * 64})})
+        with self.assertRaisesRegex(Refused, "adoption changed"):
+            release_reviews.match_review(review, replace(reading, proof=replace(invitation, adoption=changed)))
+        with self.assertRaises(NotFound):
+            release_reviews.review_for(self.env(user=self.other.id, su=False), review.id)
+        reply = release_reviews.save_decision(self.store, current_client, review.id, "accept", "", reading)
+        self.assertEqual(reply.status, 202)
+        request = records(self.env, MoveRequest).search([("release_review_id", "=", review.id)]).ensure_one()
+        accepted = self.store.resolve_release(request)
+        if accepted is None:
+            self.fail("The worker could not resolve the accepted adoption.")
+        self.assertEqual(accepted.invitation, invitation)
+        self.assertFalse(accepted.first_production)
 
     def test_empty_production_queues_only_an_explicit_prelaunch_release_of_the_tested_build(self) -> None:
         director = self._director()

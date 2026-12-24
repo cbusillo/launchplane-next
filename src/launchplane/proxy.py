@@ -845,6 +845,7 @@ class TraefikProxy:
         private: bool = False,
         bridge: tuple[str, ...] = (),
         public_host: str | None = None,
+        expected_route: str = "",
     ) -> Answer:
         text = route_text(
             web_address,
@@ -858,7 +859,19 @@ class TraefikProxy:
             bridge=bridge,
             public_host=public_host,
         )
-        return self.gate.switch(web_address, generation, attempt, candidate, text, route_file_of(web_address), public_host)
+        switch = self.gate.switch
+        if expected_route:
+            return switch(
+                web_address,
+                generation,
+                attempt,
+                candidate,
+                text,
+                route_file_of(web_address),
+                public_host,
+                expected_route=expected_route,
+            )
+        return switch(web_address, generation, attempt, candidate, text, route_file_of(web_address), public_host)
 
     def edit(
         self,

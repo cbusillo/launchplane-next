@@ -426,6 +426,8 @@ def finish_release_rollback(move: Move) -> Decided:
                 error=f"The public check failed.{preserved_data} The original instance is back in service.",
             )
         )
+    if move.adoption_data:
+        return hold_adoption(move)
     if move.first_production:
         return undo_first_release(move)
     if not move.product.guest_backup_only and not move.rollback_verified:
@@ -478,6 +480,17 @@ def reopen_original(move: Move) -> Decided:
     return bring_back_for_release(
         frozen, require_director_after_failure=move.replacing_unhealthy or move.target.product == CONTROL_PRODUCT
     )
+
+
+def hold_adoption(move: Move) -> Decided:
+    lane = move.lane
+    own = [part for part in (*lane.background_services, *lane.instances) if part.generation == move.generation]
+    if running := next((part for part in own if part.state is not InstanceState.STOPPED), None):
+        return steps.StopPart(running.container)
+    data = lane.data_set(move.adoption_data)
+    if data and (database := next((part for part in data.databases if part.state is not InstanceState.STOPPED), None)):
+        return steps.StopDatabase(database.container)
+    return steps.OperatorWait("The adopted site may have taken writes. Production stays in maintenance for the Director to recover.")
 
 
 def undo_first_release(move: Move) -> Decided:

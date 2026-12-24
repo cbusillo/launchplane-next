@@ -346,6 +346,7 @@ class Switch:
     private: bool = False
     bridge: tuple[str, ...] = ()
     public_host: str | None = None
+    expected_route: str = ""
 
 
 @dataclass(frozen=True)

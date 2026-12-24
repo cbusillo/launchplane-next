@@ -127,7 +127,32 @@ uncertain result or any new write keeps the old writer fenced. Preserve the
 current pair. Restore a whole guest stopped and isolated, with Docker, other
 legacy launch paths and network access fenced before its first boot.
 
-A later release-review step must bind the accepted build and settings to the
-observed source, the verified final pair, the backed-up destination mount, the
-writer fence and the route inverse. It must re-read those facts before opening
-the route and record when and how a return is still safe.
+### Ask the Client to adopt the staged site
+
+On the rehearsal bed, give the existing staging command `--adoption` with the
+path of a private JSON file. Use the delegated production data directory as
+`--destination`. The file names the `product`, full image digest as `build`,
+production `settings` revision, canonical `address`, and legacy Compose
+`project`. Give the full Docker IDs of its `database` and `web` containers
+and of each container in `jobs`. Give the saved visitor route text as
+`route`. Keep the old deployment and restart paths held. Staging checks the
+complete stopped Compose group and the back-soon route on the assigned guest.
+It saves the checked capture and a fingerprint of the detached data beside the
+pair. The staging file holds no credential values.
+
+Deploy the exact verified build in Testing and request its normal release
+review. The recorded Client accepts the same build that served the old site.
+A changed source, settings revision, canonical route or staged pair invalidates
+the adoption. Launchplane checks the final capture again and takes and checks
+the release's own PBS backup and LXC snapshot. The managed candidate uses a
+separate plain pair. It passes the private attachment, schema and website checks
+before the gate can send it traffic.
+
+Before the switch, Launchplane can reopen the unchanged legacy site after the
+gate revokes the candidate and the worker confirms that its writers are
+stopped. Once the gate commits the switch, a failed public check leaves the
+new data in maintenance for the Director. The old writer stays fenced. Only a
+successful public check establishes the first managed release. Until a later
+release is accepted and verified, there is no earlier managed release for
+ordinary rollback. A subsequent rollback uses the adopted build on current
+data.

@@ -30,6 +30,7 @@ class ReleaseReview(models.Model):
     source = fields.Char()
     baseline = fields.Char()
     addresses = fields.Json(readonly=True, copy=False)
+    adoption = fields.Json(readonly=True, copy=False, groups="base.group_system")
     changes = fields.Text(required=True)
     invited_at = fields.Datetime(required=True)
     decision = fields.Selection([("accept", "Accepted"), ("reject", "Rejected")])  # pyright: ignore[reportArgumentType]

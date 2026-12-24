@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 from odoo import api, fields, models
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
+from launchplane.adoption import Adoption
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.docker_answers import ContainerHostError
 from launchplane.instance import Unread
@@ -46,6 +47,15 @@ class FirstProductionInvitation:
 
 
 @dataclass(frozen=True)
+class AdoptionInvitation:
+    registration: int
+    product: str
+    build: str
+    invited_at: datetime
+    adoption: Adoption
+
+
+@dataclass(frozen=True)
 class RollbackProof:
     registration: int
     product: str
@@ -53,7 +63,7 @@ class RollbackProof:
     invited_at: datetime
 
 
-type ReleaseInvitation = InvitationBackup | WebsiteInvitation | FirstProductionInvitation | RollbackProof
+type ReleaseInvitation = InvitationBackup | WebsiteInvitation | FirstProductionInvitation | AdoptionInvitation | RollbackProof
 
 
 class ReleaseAddresses(BaseModel, frozen=True):

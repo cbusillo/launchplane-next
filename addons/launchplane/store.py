@@ -17,6 +17,7 @@ from psycopg2.extensions import make_dsn  # pyright: ignore[reportMissingModuleS
 
 import launchplane.git_host as git_host
 from launchplane.act import DATA_UPDATE_EXIT, NeedsOperator, ReleaseWriteCheck, Stopped
+from launchplane.adoption import Adoption
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.control_release import is_control
@@ -72,6 +73,7 @@ from launchplane.workflow import Publisher
 from .backup_work import failed_to_reopen, production_backup_host
 from .backups import (
     AcceptedRelease,
+    AdoptionInvitation,
     Backup,
     FirstProductionInvitation,
     InvitationBackup,
@@ -623,6 +625,10 @@ class RequestStore:
             backup_id = row.id
         settings = self.production_lane_settings(env, proof.registration)
         description = self.with_production_bot_settings(description.with_lane_size(settings), settings)
+        if isinstance(proof, AdoptionInvitation) and (
+            not description.odoo or not description.database or proof.adoption.settings != description.settings_revision
+        ):
+            raise Refused("The Odoo production settings changed after the live pair was staged.")
         return {
             "accepted_backup_id": backup_id,
             "accepted_build": proof.build,
@@ -932,6 +938,22 @@ class RequestStore:
         backup: Backup = row["accepted_backup_id"]
         if row["rollback_of_id"]:
             return RollbackProof(registration, product, build, invited)
+        if raw_adoption := review.sudo()["adoption"]:
+            proof = Adoption.model_validate(raw_adoption)
+            if (
+                review["baseline_id"]
+                or review.baseline
+                or backup
+                or row.accepted_testing_data_set
+                or review.temporary_hotfix
+                or review.production_use != LIVE
+                or description.odoo is None
+                or description.database is None
+                or (proof.capture.registration, proof.product, proof.build, proof.settings)
+                != (registration, product, build, description.settings_revision)
+            ):
+                raise Refused("The accepted adoption does not match this live Odoo release.")
+            return AdoptionInvitation(registration, product, build, invited, proof)
         if not review["baseline_id"]:
             if (
                 review.baseline

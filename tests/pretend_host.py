@@ -16,7 +16,7 @@ from launchplane.docker_answers import (
     attempting,
     sent,
 )
-from launchplane.gate import ALREADY, DONE, LOST, GateError
+from launchplane.gate import ALREADY, DONE, LOST, GateError, GateRouteChanged
 from launchplane.gate import Answer as GateAnswer
 from launchplane.instance import (
     BACK_SOON,
@@ -683,7 +683,14 @@ class PretendProxy:
         private: bool = False,
         bridge: tuple[str, ...] = (),
         public_host: str | None = None,
+        expected_route: str = "",
     ) -> GateAnswer:
+        if (
+            expected_route
+            and self.gate.verdict(web_address, generation).verdict is Verdict.NONE
+            and self.installed(web_address).rstrip("\n") != expected_route
+        ):
+            raise GateRouteChanged("The staged maintenance route changed before the switch.")
         self.ports[candidate] = port
         if events:
             self.events_for.add(candidate)

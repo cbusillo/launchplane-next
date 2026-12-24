@@ -44,6 +44,12 @@
                     <p t-elif="row.id in refresh_checks">
                         The update could not be checked on a copy of production data. The release will check a fresh copy before switching.
                     </p>
+                    <div t-if="row.id in adoptions">
+                        <p>This release brings your existing live site and its data under Launchplane.</p>
+                        <p>If checks fail before the new site can take writes, Launchplane can reopen the old site after verifying it is unchanged.
+                            Once the new site can take writes, Launchplane keeps its data and asks the Director to recover it.</p>
+                        <p>This is your first managed release. Ordinary rollback becomes available after a later accepted release.</p>
+                    </div>
                     <details class="mb-3">
                         <summary>Technical details</summary>
                         <p class="text-break">Release <t t-out="row.id"/><br/>Exact version <code t-out="row.build"/><br/>
