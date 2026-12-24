@@ -5,15 +5,26 @@ document.addEventListener("click", (event) => {
     }
 });
 
-document.addEventListener("toggle", (event) => {
-    const disclosure = event.target;
-    if (!disclosure.matches(".lp-secret-replace")) {
+document.addEventListener("click", (event) => {
+    const button = event.target.closest(".lp-secret-replace");
+    if (!button) {
         return;
     }
-    const field = disclosure.querySelector("input");
-    if (disclosure.open) {
-        field.focus();
+    const editor = document.getElementById(button.getAttribute("aria-controls"));
+    const opening = editor.hidden;
+    editor.hidden = !opening;
+    button.setAttribute("aria-expanded", String(opening));
+    button.setAttribute("aria-label", opening ? button.dataset.openLabel : button.dataset.closedLabel);
+    if (opening) {
+        const date = button.closest(".lp-secret-columns").querySelector(".lp-secret-date");
+        if (date) {
+            date.open = false;
+        }
+        editor.querySelector("input[type=password]").focus();
     } else {
-        field.value = "";
+        for (const input of editor.querySelectorAll("input")) {
+            input.value = "";
+        }
+        button.focus();
     }
-}, true);
+});
