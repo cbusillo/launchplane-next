@@ -46,7 +46,7 @@ from launchplane.act import (
     Stopped,
     Take,
 )
-from launchplane.adoption import Adoption, LegacyPart
+from launchplane.adoption import Adoption, LegacyPart, RestartPolicy
 from launchplane.backup import FRESHNESS, BackupFacts, Snapshot
 from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, DockerVolumeSummary, data_sets_from
@@ -65,7 +65,7 @@ from launchplane.instance import (
     WrittenRoute,
 )
 from launchplane.judge import Standing, WebAddressJudged, Work
-from launchplane.legacy_import import LEGACY_SOURCE, CheckedCapture
+from launchplane.legacy_import import LEGACY_SOURCE
 from launchplane.odoo import (
     ANONYMIZATION,
     CHECK_LEGACY_RECORDS,
@@ -906,7 +906,7 @@ class TestReleaseReviews(HttpCase):
         self._finish_testing(refresh, AssertionError("A routine testing refresh must not request production."))
         self.assertFalse(refresh["saved_answer"].get("release_review"))
 
-    def test_live_adoption_needs_the_current_clients_decision_and_the_same_capture(self) -> None:
+    def test_live_adoption_needs_the_current_clients_decision_and_the_same_rehearsal(self) -> None:
         product = records(self.env, Product).create(
             {
                 "name": "live-adoption-fixture",
@@ -927,10 +927,17 @@ class TestReleaseReviews(HttpCase):
             }
         )
         at = datetime.now(UTC).replace(microsecond=0)
-        old = LegacyPart(container="1" * 64, fingerprint="2" * 64, started=at - timedelta(days=1), stopped=at - timedelta(seconds=1))
+        old = LegacyPart(
+            container="1" * 64,
+            fingerprint="2" * 64,
+            started=at - timedelta(days=1),
+            restart=RestartPolicy(name="on-failure", retries=2),
+        )
         address = "https://adoption.example.invalid"
+        product.public_address = address
         proof = Adoption(
             product=str(product.name),
+            registration=product.id,
             build=BUILD,
             settings=self.store.description(product).settings_revision,
             address=address,
@@ -940,10 +947,9 @@ class TestReleaseReviews(HttpCase):
             web=old.model_copy(update={"container": "3" * 64}),
             web_name="legacy-web",
             port=8069,
-            maintenance="4" * 64,
-            capture=CheckedCapture(
-                registration=product.id, guest=300, volume="pbs:backup/ct/300/final", capture=at, archive_sha256="5" * 64
-            ),
+            route="4" * 64,
+            rehearsed_at=at,
+            pause_seconds=10,
         )
         invitation = AdoptionInvitation(product.id, str(product.name), BUILD, at, proof)
         reading = ReleaseReading(
@@ -960,7 +966,7 @@ class TestReleaseReviews(HttpCase):
         current_client = self.client.id
         self.assertFalse(review["baseline_id"])
         self.assertFalse(review.decision)
-        changed = proof.model_copy(update={"capture": proof.capture.model_copy(update={"archive_sha256": "6" * 64})})
+        changed = proof.model_copy(update={"pause_seconds": 20})
         with self.assertRaisesRegex(Refused, "adoption changed"):
             release_reviews.match_review(review, replace(reading, proof=replace(invitation, adoption=changed)))
         with self.assertRaises(NotFound):
@@ -973,6 +979,23 @@ class TestReleaseReviews(HttpCase):
             self.fail("The worker could not resolve the accepted adoption.")
         self.assertEqual(accepted.invitation, invitation)
         self.assertFalse(accepted.first_production)
+        self._finish_production(request, data_set="adopted-fixture")
+        with self.assertRaisesRegex(Refused, "no earlier verified release"):
+            self.store.rollback_target(request)
+        after = testing.copy({"build": BASELINE, "generation": instance.new_generation()})
+        later = replace(
+            reading,
+            proof=InvitationBackup(product.id, str(product.name), BASELINE, "testing-fixture", None, at),
+            testing=str(after.generation),
+            baseline=BUILD,
+            original=str(request.generation),
+        )
+        with patch.object(release_reviews, "try_lane_turn", return_value=True):
+            second = release_reviews.publish_review(self.env, product, later, "Next ordinary release")
+        self.assertEqual(release_reviews.save_decision(self.store, current_client, second.id, "accept", "", later).status, 202)
+        next_request = records(self.env, MoveRequest).search([("release_review_id", "=", second.id)]).ensure_one()
+        self._finish_production(next_request, data_set="adopted-fixture")
+        self.assertEqual(self.store.rollback_target(next_request), request)
 
     def test_empty_production_queues_only_an_explicit_prelaunch_release_of_the_tested_build(self) -> None:
         director = self._director()

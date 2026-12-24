@@ -535,43 +535,40 @@ def restore_preview(source: Path, folder: Path, owner: str, receipt: str) -> Non
     run("cp", "-a", "--reflink=auto", "--", str(saved / "plain"), str(folder / "incoming" / "plain"))
 
 
-def pair_digest(plain: Path) -> str:
-    overlay_path(plain)
-    if {entry.name for entry in plain.iterdir()} != {"database", "files"}:
-        raise CopyError("The staged pair must have a database and filestore.")
-    if not all(part.is_dir() and not part.is_symlink() for part in plain.iterdir()):
-        raise CopyError("The staged database and filestore must be independent directories.")
-    links: dict[tuple[int, int], str] = {}
-    value = hashlib.sha256()
-    for path in sorted(plain.rglob("*")):
-        if path.is_symlink() or not (path.is_file() or path.is_dir()) or path.stat().st_dev != plain.stat().st_dev:
-            raise CopyError("The staged data has an unmanaged file or mount.")
-        entry = path.relative_to(plain).as_posix(), describe(path, "file", links)
-        value.update(json.dumps(entry, sort_keys=True).encode() + b"\n")
-    return value.hexdigest()
+def start_adoption(folder: Path, owner: str, generation: str, receipt: str) -> str:
+    overlay_path(folder)
+    if (folder / "plain").exists():
+        require_owner(folder, owner)
+        if restore_marker(folder / "adoption-origin") != receipt:
+            raise CopyError("The loaded pair belongs to another adoption.")
+        return "ready"
+    if folder.exists():
+        require_owner(folder, owner)
+        if restore_marker(folder / "restore-generation") != generation:
+            raise CopyError("The load folder belongs to another adoption.")
+    return "pending"
 
 
-def place_adoption(source: Path, destination: Path, owner: str, expected: str) -> None:
-    overlay_path(destination)
-    mark = destination / "adoption-origin"
-    if destination.exists():
-        require_owner(destination, owner)
-        if restore_marker(mark) != expected:
-            raise CopyError("The adoption destination belongs to another attempt.")
-        return
-    with TemporaryDirectory(prefix=".adopt-", dir=destination.parent) as temporary:
-        pending = Path(temporary) / "owned"
-        mark_owner(pending, owner)
-        run("cp", "-a", "--reflink=auto", "--", str(source / "plain"), str(pending / "plain"))
-        if pair_digest(pending / "plain") != expected:
-            raise CopyError("The staged database or filestore changed after review.")
-        (pending / mark.name).write_text(expected)
-        run("sync", "-f", str(pending))
-        pending.rename(destination)
-        run("sync", "-f", str(destination))
+def finish_adoption(folder: Path, owner: str, receipt: str) -> None:
+    require_owner(folder, owner)
+    plain = folder / "incoming" / "plain"
+    if (
+        (folder / "plain").exists()
+        or plain.is_symlink()
+        or {entry.name for entry in plain.iterdir()} != {"database", "files"}
+        or any(part.is_symlink() or not part.is_dir() for part in plain.iterdir())
+    ):
+        raise CopyError("The isolated loader did not leave one database and filestore pair.")
+    (folder / "adoption-origin").write_text(receipt)
+    run("sync", "-f", str(folder))
+    plain.rename(folder / "plain")
+    run("sync", "-f", str(folder))
 
 
-FOLDER_COMMANDS: Final = frozenset({"prepare", "owner", "remove", "keep", "kept", "adoption-receipt", "adoption-place"})
+FOLDER_COMMANDS: Final = frozenset({"prepare", "owner", "remove", "keep", "kept"})
+ADOPTION_COMMANDS: Final = frozenset(
+    {"adoption-profile", "adoption-receipt", "adoption-begin", "adoption-reset", "adoption-finish", "adoption-stage"}
+)
 RESTORE_COMMANDS: Final = frozenset(
     {
         "restored",
@@ -625,14 +622,33 @@ def read_inventory_folder(directory: Path, source: str, destination: str | None)
         return FolderRead("", None, "", str(error))
 
 
+def operate_adoption(command: str, folder: Path, details: list[str]) -> None:
+    match command, details:
+        case "adoption-profile" | "adoption-receipt", []:
+            overlay_path(folder)
+            name = "source.json" if command == "adoption-profile" else "checked.json"
+            print(restore_marker(folder / name))  # noqa: T201
+        case "adoption-begin", [owner, generation, receipt]:
+            print(start_adoption(folder, owner, generation, receipt))  # noqa: T201
+        case "adoption-reset", [owner, generation]:
+            prepare_restore(folder, owner, generation)
+            (folder / "incoming" / "plain" / "database").mkdir(parents=True)
+        case "adoption-finish", [owner, receipt]:
+            finish_adoption(folder, owner, receipt)
+        case "adoption-stage", [receipt]:
+            overlay_path(folder)
+            marker = folder / "checked.tmp"
+            marker.write_text(receipt)
+            run("sync", "-f", str(marker))
+            marker.rename(folder / "checked.json")
+            run("sync", "-f", str(folder))
+        case _:
+            raise CopyError("The adoption storage command or its arguments are invalid.")
+
+
 def operate_folder(command: str, directory: Path, source: str, destination: str, details: list[str]) -> None:
     folder = directory / source
     match command, details:
-        case "adoption-receipt", []:
-            overlay_path(folder)
-            print(restore_marker(folder / "checked.json"))  # noqa: T201
-        case "adoption-place", [owner, expected] if source != destination:
-            place_adoption(folder, directory / destination, owner, expected)
         case "prepare", [owner] if destination in ("database", "files"):
             mark_owner(folder, owner)
             (folder / "plain" / destination).mkdir(parents=True, exist_ok=True)
@@ -677,6 +693,9 @@ def main(arguments: list[str]) -> None:
     if command == "inventory" and len(details) == 1:
         locations: list[tuple[str, str | None]] = json.loads(details[0])
         print(json.dumps([asdict(read_inventory_folder(directory, base, copy)) for base, copy in locations]))  # noqa: T201
+        return
+    if command in ADOPTION_COMMANDS:
+        operate_adoption(command, directory / source, details)
         return
     if command in FOLDER_COMMANDS:
         operate_folder(command, directory, source, destination, details)

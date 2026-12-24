@@ -127,32 +127,38 @@ uncertain result or any new write keeps the old writer fenced. Preserve the
 current pair. Restore a whole guest stopped and isolated, with Docker, other
 legacy launch paths and network access fenced before its first boot.
 
-### Ask the Client to adopt the staged site
+### Rehearse and request adoption
 
-On the rehearsal bed, give the existing staging command `--adoption` with the
-path of a private JSON file. Use the delegated production data directory as
-`--destination`. The file names the `product`, full image digest as `build`,
-production `settings` revision, canonical `address`, and legacy Compose
-`project`. Give the full Docker IDs of its `database` and `web` containers
-and of each container in `jobs`. Give the saved visitor route text as
-`route`. Keep the old deployment and restart paths held. Staging checks the
-complete stopped Compose group and the back-soon route on the assigned guest.
-It saves the checked capture and a fingerprint of the detached data beside the
-pair. The staging file holds no credential values.
+On an attached throwaway guest, register the canonical address and the exact
+image that the legacy site is serving. Keep the legacy deploy paths held while
+its application continues to serve. Put the adoption profile in the worker's
+private delegated data directory as `adopt-PRODUCT/source.json`. It names two
+independent Compose groups under `serving` and `rehearsal`. Each group names
+its `project`, the Docker IDs of its `database` and `web`, and the IDs of any
+containers in `jobs`. Give the rehearsal group a consistent, stopped copy of
+the same kind of database and filestore on that guest. Use invented data for
+the throwaway proof. The profile holds no credential values.
 
-Deploy the exact verified build in Testing and request its normal release
-review. The recorded Client accepts the same build that served the old site.
-A changed source, settings revision, canonical route or staged pair invalidates
-the adoption. Launchplane checks the final capture again and takes and checks
-the release's own PBS backup and LXC snapshot. The managed candidate uses a
-separate plain pair. It passes the private attachment, schema and website checks
-before the gate can send it traffic.
+Deploy the exact verified build in Testing and request its ordinary release
+review. The worker loads the rehearsal copy in isolation, checks its paired
+data, and measures the load while the original site keeps serving. The review
+shows the measured time and warns that the actual pause can differ. It binds
+the exact image, settings, visitor route, destination and rehearsal. New leads
+can arrive on the old site after acceptance.
 
-Before the switch, Launchplane can reopen the unchanged legacy site after the
-gate revokes the candidate and the worker confirms that its writers are
-stopped. Once the gate commits the switch, a failed public check leaves the
-new data in maintenance for the Director. The old writer stays fenced. Only a
-successful public check establishes the first managed release. Until a later
-release is accepted and verified, there is no earlier managed release for
-ordinary rollback. A subsequent rollback uses the adopted build on current
-data.
+At the accepted release time, Launchplane checks the guest backup, verifies
+the bound facts, installs the back-soon page, and stops the old writers. It
+disables their restart policies, reads back the fence and checks the guest
+snapshot of the stopped source.
+The worker copies the final stopped PostgreSQL cluster locally and runs only
+that copy in isolation for the dump. It restores into the managed PostgreSQL
+cluster and copies the matching filestore locally. It checks the database
+settings, sequence values, ownership and attachment bytes before opening the
+lane. The checked backup and snapshot remain available for recovery.
+
+If the release fails before the switch, Launchplane can reopen the unchanged
+legacy site after the gate fences the candidate and its writers stop. Once
+the gate commits a switch, Launchplane preserves the new data if the public
+check fails. The old writer stays fenced. A successful public check establishes
+the first managed release. After the next accepted and verified release,
+ordinary rollback runs the adopted build on current data.

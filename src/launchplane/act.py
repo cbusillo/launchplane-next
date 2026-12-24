@@ -835,6 +835,7 @@ class Lanes:
             check_host_backup=check_host_backup,
             first_production=first_production,
             write_barrier=write_barrier,
+            adoption=bool(adoption_data),
         )
         deferred = next(iter(recovery), None)
 
@@ -1391,6 +1392,7 @@ class Lanes:
         check_host_backup: Callable[[], None] | None = None,
         first_production: bool = False,
         write_barrier: ControlWriteBarrier | None = None,
+        adoption: bool = False,
     ) -> Event:
         self.require_overlay_maintenance(action, target, witness)
         if isinstance(action, steps.OverlayStep) and action.operation == "seal":
@@ -1412,6 +1414,8 @@ class Lanes:
             return action
         if isinstance(action, steps.Switch) and verify_backup is not None:
             return self.take_release_switch(action, witness, writes, write_barrier, forward, check_host_backup, first_production)
+        if adoption:
+            return self.take(action, witness, behind_back_soon=True)
         return self.take_behind_back_soon(web_address_of(target.product, target.lane), action, witness, with_logs=True)
 
     def verify_release_writes(

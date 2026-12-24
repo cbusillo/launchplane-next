@@ -26,7 +26,16 @@ from launchplane.act import (
     settle,
     taken_and_told,
 )
-from launchplane.adoption import Adoption, check_maintenance, check_source
+from launchplane.adoption import (
+    OBJECT,
+    Adoption,
+    RestartPolicy,
+    check_serving_route,
+    digest,
+    source_layout,
+    source_parts,
+    stopped_pair,
+)
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.bot_handoff import (
     await_moved_backup,
@@ -39,7 +48,7 @@ from launchplane.bot_handoff import (
 )
 from launchplane.container_host import ContainerHost
 from launchplane.control_release import is_control
-from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, ReplicaDamaged
+from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, ReplicaDamaged, attempting
 from launchplane.gate import LOST, Answer
 from launchplane.guest_backup import GuestBackup, GuestBackupError, GuestBackupTaskFailed, GuestSnapshotPending
 from launchplane.host_backup import BackupRefusal
@@ -59,9 +68,10 @@ from launchplane.instance import (
 )
 from launchplane.judge import Judgement, Work, is_loaded_as_written, serving_data_set
 from launchplane.legacy_import import IMPORT_DIRECTORY, LEGACY_SOURCE, LegacyImportError, legacy_archive, legacy_snapshot
+from launchplane.legacy_load import StoppedPair, fence_loader, load_stopped_pair
 from launchplane.plan import Step, StepBack, decide_retire, own_part_step, put_back_or_what_is_left
 from launchplane.product import MissingProductRegistration, Product, ProductError
-from launchplane.proxy import ProxyError, TraefikProxy
+from launchplane.proxy import CheckFailed, ProxyError, TraefikProxy
 from launchplane.public_check import lane_public_host
 from launchplane.record import Asked, Interrupted, Refused, Request, Stands
 from launchplane.refreshing import Decision
@@ -81,6 +91,7 @@ from launchplane.steps import (
     Outcome,
     PutBack,
     RestoreDataSet,
+    Retire,
     RetireResult,
     SavePreviewSource,
     SetAside,
@@ -597,10 +608,7 @@ class BedLanes(Lanes):
         verdict = production.gate(witness).verdict(address, witness.generation).verdict
         cancelled = witness.cancel_asked()
         if verdict is Verdict.ABANDONED or (cancelled and verdict is Verdict.NONE):
-            self.reopen_legacy(production, proof, witness)
-            if cancelled:
-                raise Cancelled(PutBack())
-            raise ReturnedToLegacy("The adoption did not switch. The unchanged legacy site is back in service.")
+            self.end_legacy_recovery(production, proof, witness, cancelled=cancelled)
         scope = Scope(lane=(target.product, "production"), storage=False)
         lane = production.read(scope).lane(target.product, "production")
         data_set = f"adopted-{witness.generation}"
@@ -612,11 +620,13 @@ class BedLanes(Lanes):
         def read_permission() -> str | None:
             current = production.read(scope).lane(target.product, "production")
             self.check_adoption(source, current, proof, witness)
+            stopped_pair(source_parts(source, proof, paused=True), proof)
             return self.store.release_permission(witness.generation)
 
-        check_backup = release_backup_check(
-            partial(
-                self.check_release_backup,
+        def check_legacy_backup(*, paused: bool) -> None:
+            parts = source_parts(source, proof, paused=paused)
+            self.bind_legacy_storage(source, source_layout(parts[proof.database.container], parts[proof.web.container]))
+            self.check_release_backup(
                 source,
                 candidate,
                 lane,
@@ -625,34 +635,44 @@ class BedLanes(Lanes):
                 witness,
                 first=True,
                 first_database=True,
-            ),
-            partial(self.store.record_release_backup_wait, witness.attempt),
-        )
+                in_maintenance=paused,
+                snapshot=paused,
+            )
+
+        save_wait = partial(self.store.record_release_backup_wait, witness.attempt)
+        check_backup = release_backup_check(partial(check_legacy_backup, paused=False), save_wait)
+        check_final_snapshot = release_backup_check(partial(check_legacy_backup, paused=True), save_wait)
 
         try:
             if verdict is Verdict.NONE:
-                production.require_release_close(read_permission())
-                self.require_release_start(accepted, None, witness.generation, partial(check_backup, before_close=True))
-                self.place_live_pair(source, proof, data_set, witness)
+                self.check_adoption(source, lane, proof, witness)
+                if not self.owns_maintenance(lane.route, witness):
+                    self.require_release_start(accepted, None, witness.generation, partial(check_backup, before_close=True))
+                current = production.read(scope).lane(target.product, "production")
+                self.check_adoption(source, current, proof, witness)
+                self.pause_legacy(production, current, proof, witness)
+                check_final_snapshot()
+                self.place_live_pair(source, accepted.description, proof, data_set, witness)
             result = production.move_with_backup(
                 candidate,
                 witness.generation,
                 witness.attempt,
                 witness,
-                backup=(registration, lambda _action: check_backup()),
+                backup=(registration, lambda _action: check_final_snapshot()),
                 first_production=True,
                 adoption_data=data_set,
                 public_address=proof.address,
                 previous_public_host=public_host,
                 writes=writes,
                 forward=read_permission,
-                check_host_backup=check_backup,
+                check_host_backup=check_final_snapshot,
             )
         except Cancelled:
             self.reopen_legacy(production, proof, witness)
             raise
-        except (Stopped, ContainerHostRefused) as error:
-            if verdict is not Verdict.NONE or isinstance(error, Waiting):
+        except (Stopped, ContainerHostRefused, GuestBackupError) as error:
+            route = production.read(ROUTES_ONLY).proxy.route_of(address)
+            if verdict is not Verdict.NONE or isinstance(error, Waiting) or not self.owns_maintenance(route, witness):
                 raise
             self.reopen_legacy(production, proof, witness)
             raise ReturnedToLegacy(f"{error} The unchanged legacy site is back in service.") from error
@@ -661,41 +681,85 @@ class BedLanes(Lanes):
             raise ReturnedToLegacy(f"{result.error} The unchanged legacy site is back in service.")
         return result
 
-    @staticmethod
-    def check_adoption(source: ContainerHost, lane: LaneReading, proof: Adoption, witness: Witness) -> None:
+    def end_legacy_recovery(self, production: Lanes, proof: Adoption, witness: Witness, *, cancelled: bool) -> None:
+        self.reopen_legacy(production, proof, witness)
+        if cancelled:
+            raise Cancelled(PutBack())
+        raise ReturnedToLegacy("The adoption did not switch. The unchanged legacy site is back in service.")
+
+    def check_adoption(self, source: ContainerHost, lane: LaneReading, proof: Adoption, witness: Witness) -> None:
         storage = source.lane_storage()
         if storage.overlay("adoption-receipt", proof.stage, "record") != proof.model_dump_json():
-            raise Stopped("The staged live adoption changed. Request a new review.")
+            raise Stopped("The live rehearsal changed. Request a new release review.")
         if any(part.generation != witness.generation for part in (*lane.instances, *lane.background_services, *lane.data_sets)):
             raise Stopped("Production has another managed instance or data set. Nothing was switched.")
-        try:
-            check_maintenance(lane, proof)
-            check_source(source, proof)
-        except (ContainerHostError, ValueError) as error:
-            raise Stopped(str(error)) from error
+        paused = self.owns_maintenance(lane.route, witness)
+        if not paused:
+            check_serving_route(lane, proof)
+        source_parts(source, proof, paused=paused)
+
+    def pause_legacy(self, production: Lanes, lane: LaneReading, proof: Adoption, witness: Witness) -> None:
+        source = production.host
+        if not isinstance(source, ContainerHost):
+            raise NeedsOperator("The adoption needs the assigned Docker executor.")
+        route = lane.route
+        self.require_release_close(self.store.release_permission(witness.generation))
+        if not self.owns_maintenance(route, witness):
+            action = EditRoute(lane.web_address, BACK_SOON, route.installed, was=route.written, public_host=route.public_host)
+            taken_and_told(action, production.take, witness, back=False)
+        paused = production.read(ROUTES_ONLY).proxy.route_of(lane.web_address)
+        if not self.owns_maintenance(paused, witness):
+            raise Waiting("Launchplane could not pin the legacy maintenance route.")
+        production.proxy.await_route(lane.web_address, BACK_SOON, enabled=True, public_host=paused.public_host)
+        source_parts(source, proof, paused=True)
+        for part in (*proof.jobs, proof.web, proof.database):
+            self.legacy_restart_policy(source, part.container, RestartPolicy(name="no", retries=0))
+            if part == proof.database:
+                source.stop_database(part.container)
+            else:
+                source.stop_part(part.container, witness)
+        stopped_pair(source_parts(source, proof, paused=True), proof)
 
     @staticmethod
-    def place_live_pair(source: ContainerHost, proof: Adoption, data_set: str, witness: Witness) -> None:
+    def legacy_restart_policy(source: ContainerHost, container: str, policy: RestartPolicy) -> None:
+        with attempting("Setting the accepted legacy restart policy", source.address):
+            source.client.containers.get(container).update(restart_policy={"Name": policy.name, "MaximumRetryCount": policy.retries})
+
+    @staticmethod
+    def bind_legacy_storage(source: ContainerHost, legacy: StoppedPair) -> None:
+        guest = source.open_guest_backup()
+        if guest is None:
+            raise Stopped("Production needs the existing checked backup binding.")
+        for folder in (legacy.database_path, legacy.filestore_path):
+            guest.bind_folder(str(folder))
+
+    @staticmethod
+    def place_live_pair(source: ContainerHost, product: Product, proof: Adoption, data_set: str, witness: Witness) -> None:
         storage = source.lane_storage()
-        try:
-            guest = source.open_guest_backup()
-            if guest is None:
-                raise GuestBackupError("Production needs the checked archive of the stopped legacy guest.")
-            if guest.vmid != proof.capture.guest or not any(
-                archive.volid == proof.capture.volume
-                and archive.ctime == proof.capture.capture.timestamp()
-                and archive.size > 0
-                and archive.verification is not None
-                and archive.verification.state == "ok"
-                for archive in guest.archives()
+        if product.database is None:
+            raise Stopped("The accepted Odoo adoption has no database image.")
+        parts = source_parts(source, proof, paused=True)
+        legacy = stopped_pair(parts, proof)
+        BedLanes.bind_legacy_storage(source, legacy)
+        owner = f"{proof.product}/production"
+        stopped_at = [OBJECT.validate_python(parts[part.container].get("State")).get("FinishedAt") for part in proof.parts]
+        receipt = digest([proof.model_dump(mode="json"), witness.generation, stopped_at])
+        ready = storage.overlay("adoption-begin", data_set, "record", owner, witness.generation, receipt)
+        if ready != "ready":
+            folder = storage.directory(data_set)
+            fence_loader(source, folder / "incoming", product.database.image)
+            storage.overlay("adoption-reset", data_set, "record", owner, witness.generation)
+            load_stopped_pair(source, legacy, product.database.image, folder / "incoming")
+            latest = source_parts(source, proof, paused=True)
+            if stopped_pair(latest, proof) != legacy or any(
+                OBJECT.validate_python(parts[part.container].get("State")).get("FinishedAt")
+                != OBJECT.validate_python(latest[part.container].get("State")).get("FinishedAt")
+                for part in proof.parts
             ):
-                raise GuestBackupError("PBS no longer confirms the final checked archive of the stopped legacy guest.")
-            guest.bind_data_volume(storage.filesystem())
-            storage.overlay("adoption-place", proof.stage, data_set, f"{proof.product}/production", proof.capture.archive_sha256)
-            source.create_data_set_volume(proof.product, "production", data_set, generation=witness.generation)
-            source.create_data_set_volume(proof.product, "production", data_set, files=True, generation=witness.generation)
-        except GuestBackupError as error:
-            raise RefreshWaiting(str(error), "Storage operator") from error
+                raise Stopped("A legacy writer changed during the final load. Nothing was switched.")
+            storage.overlay("adoption-finish", data_set, "record", owner, receipt)
+        source.create_data_set_volume(proof.product, "production", data_set, generation=witness.generation)
+        source.create_data_set_volume(proof.product, "production", data_set, files=True, generation=witness.generation)
 
     def reopen_legacy(self, production: Lanes, proof: Adoption, witness: Witness) -> None:
         if not isinstance(production.host, ContainerHost) or not isinstance(production.proxy, TraefikProxy):
@@ -715,13 +779,16 @@ class BedLanes(Lanes):
             and route.public_host == public_host
         )
         try:
-            if not reopened:
-                check_maintenance(lane, proof)
-            check_source(source, proof, returning=witness.previous_starts)
+            if not reopened and not self.owns_maintenance(route, witness):
+                check_serving_route(lane, proof)
+                return
+            parts = source_parts(source, proof, paused=True, returning=witness.previous_starts)
             self.stop_adoption_candidate(production, lane, witness)
-            for part in (proof.database, proof.web):
-                source.start_part(part.container, witness)
-            proxy.check_page(proof.web_name, proof.port, production.read_product(proof.product).health_path)
+            source.start_part(proof.database.container, witness)
+            legacy = source_layout(parts[proof.database.container], parts[proof.web.container])
+            self.await_legacy_database(source, proof.database.container, legacy.login, legacy.database)
+            source.start_part(proof.web.container, witness)
+            proxy.await_steady_http(proof.web_name, production.read_product(proof.product).health_path, proof.port)
             if (
                 not reopened
                 and proxy.edit(
@@ -742,7 +809,10 @@ class BedLanes(Lanes):
             restored = production.read(scope).lane(proof.product, "production").route
             if not is_loaded_as_written(restored) or restored.sends_visitors_to != proof.web_name:
                 raise Waiting("Waiting for the unchanged legacy site's route to load.")
-        except (ContainerHostError, ProxyError, ValueError) as error:
+            for part in proof.parts:
+                self.legacy_restart_policy(source, part.container, part.restart)
+            self.retire_adoption_candidate(production, lane, witness)
+        except (ContainerHostError, ProxyError, CheckFailed, ValueError) as error:
             raise NeedsOperator("The unchanged legacy site could not be verified for automatic recovery.") from error
 
     @staticmethod
@@ -757,6 +827,22 @@ class BedLanes(Lanes):
         parts = (*observed.instances, *observed.background_services, *observed.databases)
         if any(part.state != InstanceState.STOPPED for part in parts):
             raise ContainerHostRefused("The fenced candidate could not be read back stopped.")
+
+    @staticmethod
+    def await_legacy_database(source: ContainerHost, container: str, login: str, database: str) -> None:
+        deadline = source.clock() + 60
+        while not source.run_in(container, ["pg_isready", "--username", login, "--dbname", database]).succeeded:
+            if source.clock() >= deadline:
+                raise ContainerHostRefused("The legacy database did not finish restarting.")
+            source.sleep(1)
+
+    @staticmethod
+    def retire_adoption_candidate(production: Lanes, lane: LaneReading, witness: Witness) -> None:
+        if not isinstance(production.host, ContainerHost):
+            raise NeedsOperator("Could not confirm the executor for adoption cleanup.")
+        for part in (*lane.background_services, *lane.instances):
+            production.take(Retire(part.container), witness)
+        production.host.discard_restores(lane.product, lane.lane, witness.generation)
 
     def release_capture(self, witness: Witness, wait: BackupRefusal | None, *, reopened: bool) -> str | None:
         capture = self.store.release_backup_capture(witness.generation)
@@ -779,6 +865,7 @@ class BedLanes(Lanes):
         shared_bot_host: bool = False,
         capture: str | None = None,
         in_maintenance: bool = False,
+        snapshot: bool = True,
     ) -> None:
         try:
             if isinstance(proof, InvitationBackup) and source.address == self.scratch.address:
@@ -793,7 +880,16 @@ class BedLanes(Lanes):
         except (GuestBackupError, ContainerHostError, OSError) as error:
             raise RefreshWaiting(str(error), "Storage operator") from error
         self.require_guest_release_backup(
-            guest, target, lane, serving, proof.registration, witness, first=first, capture=capture, in_maintenance=in_maintenance
+            guest,
+            target,
+            lane,
+            serving,
+            proof.registration,
+            witness,
+            first=first,
+            capture=capture,
+            in_maintenance=in_maintenance,
+            snapshot=snapshot,
         )
 
     def require_guest_release_backup(
@@ -808,6 +904,7 @@ class BedLanes(Lanes):
         first: bool = False,
         capture: str | None = None,
         in_maintenance: bool = False,
+        snapshot: bool = True,
     ) -> None:
         data = lane.data_set(serving.data_set) if serving else None
         if not first and (
@@ -835,7 +932,7 @@ class BedLanes(Lanes):
             result = guest.check_backup(task, facts) if task else guest.start_backup(facts)
             if isinstance(result, str):
                 self.store.record_release_backup_task(witness.attempt, result)
-            if isinstance(result, Snapshot):
+            if isinstance(result, Snapshot) and (snapshot or facts.data_set):
                 self.check_release_storage(guest, facts, in_maintenance=in_maintenance, site_state=site_state)
         except GuestBackupTaskFailed:
             raise

@@ -949,7 +949,7 @@ class RequestStore:
                 or review.production_use != LIVE
                 or description.odoo is None
                 or description.database is None
-                or (proof.capture.registration, proof.product, proof.build, proof.settings)
+                or (proof.registration, proof.product, proof.build, proof.settings)
                 != (registration, product, build, description.settings_revision)
             ):
                 raise Refused("The accepted adoption does not match this live Odoo release.")

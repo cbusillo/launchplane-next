@@ -16,12 +16,12 @@ from psycopg2 import Error as DatabaseError
 from werkzeug.exceptions import Forbidden, NotFound
 
 from launchplane.act import Lanes, RefreshWaiting, Scope, Stopped
-from launchplane.adoption import Adoption, read_adoption
+from launchplane.adoption import Adoption, prepare_rehearsal, read_adoption
 from launchplane.container_host import ContainerHost
 from launchplane.control_release import DIGEST
 from launchplane.docker_answers import ContainerHostError
 from launchplane.git_host import GitHostError, linked_change_body
-from launchplane.instance import LaneReading, RunningInstance, Verdict
+from launchplane.instance import LaneReading, RunningInstance, Verdict, WrittenRoute
 from launchplane.judge import Work, serving_data_set
 from launchplane.odoo import Odoo
 from launchplane.product import ProductError
@@ -212,7 +212,7 @@ def observe(
 def observe_adoption(
     source: ContainerHost, lane: LaneReading, registration: int, build: str, address: str | None, settings: str
 ) -> Adoption | None:
-    if not settings or not lane.route.in_maintenance or lane.instances:
+    if not settings or lane.route.in_maintenance or lane.instances:
         return None
     try:
         return read_adoption(source, lane, registration=registration, build=build, address=address, settings=settings)
@@ -522,6 +522,8 @@ def read_opening(intent: MoveRequest, build: str, *, inviting: bool, unavailable
     if refusal := opening_refusal(intent, product):
         return Opening(number, reason=refusal, actor="Release requester")
     try:
+        if inviting and not unavailable:
+            rehearse_if_needed(intent.env, product, build)
         return Opening(number, observe(intent.env, product, build, inviting=inviting, without_backup=unavailable))
     except InvitationRefresh as error:
         return Opening(number, refresh=error.asked)
@@ -531,6 +533,35 @@ def read_opening(intent: MoveRequest, build: str, *, inviting: bool, unavailable
         return Opening(number, reason=str(error), actor="Release requester")
     except DockerException, ContainerHostError, ProxyError, OSError:
         return Opening(number, reason="Could not confirm testing and production for a review.", actor="Testing operator", retry=True)
+
+
+def rehearse_if_needed(env: api.Environment, product: Product, build: str) -> None:
+    if product["production_use"] != LIVE or last_switch(product):
+        return
+    description = RequestStore.description(product)
+    if description.odoo is None or description.database is None or not product["public_address"]:
+        return
+    storage = ProductionStorage.for_registration(product)
+    if storage is None:
+        return
+    name = str(product.name)
+    settings = RequestStore.production_lane_settings(env, product.id)
+    with closing(storage.attached.connect(process_secrets)) as host:
+        lane = (
+            Lanes(host, storage.proxy(host), lambda _product: description)
+            .read(Scope(lane=(name, "production"), storage=False))
+            .lane(name, "production")
+        )
+        if isinstance(lane.route.file, WrittenRoute) and not lane.route.in_maintenance and not lane.instances:
+            prepare_rehearsal(
+                host,
+                lane,
+                registration=product.id,
+                build=build,
+                address=str(product["public_address"]),
+                settings=description.with_lane_size(settings).settings_revision,
+                image=description.database.image,
+            )
 
 
 def keep_latest_opening(row: MoveRequest, *, due_by: datetime | None = None) -> bool:
@@ -1513,7 +1544,9 @@ def render_review(*, number: int | None = None, reply: Reply | None = None) -> h
     context = {
         "reviews": shown,
         "notes": {row.ids[0]: release_note(row) for row in shown},
-        "adoptions": {row.id for row in shown if row.sudo()["adoption"]},
+        "adoption_pauses": {
+            row.id: round(Adoption.model_validate(raw).pause_seconds, 1) for row in shown if (raw := row.sudo()["adoption"])
+        },
         "requesters": {row.ids[0]: human_name(row["asked_by_id"]) for row in shown},
         "senders": {row.ids[0]: human_name(row["relayed_by_id"]) for row in shown},
         "client_time": client_time,

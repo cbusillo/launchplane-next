@@ -38,6 +38,7 @@ READS: Final = frozenset(
         "preview-source",
         "restore-attempts",
         "inventory",
+        "adoption-profile",
         "adoption-receipt",
     }
 )

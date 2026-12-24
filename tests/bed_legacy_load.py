@@ -16,7 +16,7 @@ install -d -m 0700 -o postgres -g postgres "$PGDATA"
 "$as_postgres" postgres initdb -A trust >/dev/null
 "$as_postgres" postgres pg_ctl -o "-c listen_addresses=" -w start >/dev/null
 {PSQL} --dbname=postgres <<'SQL'
-CREATE DATABASE legacy;
+CREATE DATABASE legacy TEMPLATE template0 LC_COLLATE 'C' LC_CTYPE 'C';
 SQL
 {PSQL} --dbname=legacy <<'SQL'
 CREATE TABLE crm_lead (id serial PRIMARY KEY, name text);

@@ -1,17 +1,18 @@
-from collections.abc import Callable
 from datetime import UTC, datetime
 from hashlib import sha256
 from json import dumps
+from pathlib import PurePosixPath
+from time import monotonic
 from typing import Annotated, Final
 
 from pydantic import AwareDatetime, BaseModel, Field, StringConstraints, TypeAdapter
 
 from launchplane.container_host import ContainerHost
-from launchplane.docker_answers import ContainerHostRefused
-from launchplane.instance import LaneReading, WrittenRoute, web_address_of
+from launchplane.data_set import variable_value
+from launchplane.docker_answers import ContainerHostRefused, attempting
+from launchplane.instance import LaneReading, WrittenRoute, new_generation
 from launchplane.judge import is_loaded_as_written
-from launchplane.legacy_import import CheckedCapture
-from launchplane.proxy import TraefikProxy, written_route_from_file
+from launchplane.legacy_load import StoppedPair, load_stopped_pair
 from launchplane.public_check import lane_public_host
 
 type Digest = Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")]
@@ -19,34 +20,45 @@ type ContainerId = Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")]
 type Slug = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9_-]*$")]
 
 OBJECT: Final = TypeAdapter(dict[str, object])
+ROWS: Final = TypeAdapter(list[dict[str, object]])
+ENVIRONMENT: Final = TypeAdapter(list[str])
+
+
+class RestartPolicy(BaseModel, extra="forbid", frozen=True):
+    name: str
+    retries: int = Field(ge=0)
 
 
 class LegacyPart(BaseModel, extra="forbid", frozen=True):
     container: ContainerId
     fingerprint: Digest
     started: AwareDatetime
-    stopped: AwareDatetime
+    restart: RestartPolicy
 
 
-class AdoptionSource(BaseModel, extra="forbid", frozen=True):
-    product: Slug
-    build: str
-    settings: str
-    address: str
+class LegacyGroup(BaseModel, extra="forbid", frozen=True):
     project: Slug
     database: ContainerId
     web: ContainerId
     jobs: tuple[ContainerId, ...] = ()
-    route: str
+
+    @property
+    def containers(self) -> tuple[str, ...]:
+        return self.database, self.web, *self.jobs
+
+
+class AdoptionProfile(BaseModel, extra="forbid", frozen=True):
+    serving: LegacyGroup
+    rehearsal: LegacyGroup
 
 
 class Adoption(BaseModel, extra="forbid", frozen=True):
     product: Slug
+    registration: int = Field(gt=0)
     build: str
     settings: str
     address: str
     docker_host: str = Field(min_length=1)
-    capture: CheckedCapture
     project: Slug
     database: LegacyPart
     web: LegacyPart
@@ -54,11 +66,13 @@ class Adoption(BaseModel, extra="forbid", frozen=True):
     web_name: Slug
     port: int = Field(ge=1, le=65535)
     events: bool = False
-    maintenance: Digest
+    route: Digest
+    rehearsed_at: AwareDatetime
+    pause_seconds: float = Field(gt=0, allow_inf_nan=False)
 
     @property
     def parts(self) -> tuple[LegacyPart, ...]:
-        return self.database, self.web, *self.jobs
+        return (self.database, self.web, *self.jobs)
 
     @property
     def stage(self) -> str:
@@ -69,76 +83,117 @@ def digest(value: object) -> str:
     return sha256(dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def observe_part(
-    inspect: Callable[[str], object], container: str, project: str, returning: LegacyPart | None = None
-) -> tuple[LegacyPart, str, str]:
-    row = OBJECT.validate_python(inspect(container))
+def observed_part(row: dict[str, object], container: str, project: str) -> LegacyPart:
     config = OBJECT.validate_python(row.get("Config"))
     labels = OBJECT.validate_python(config.get("Labels"))
     state = OBJECT.validate_python(row.get("State"))
     host = OBJECT.validate_python(row.get("HostConfig"))
-    restart = OBJECT.validate_python(host.get("RestartPolicy"))
+    restart = OBJECT.validate_python(host.pop("RestartPolicy", None))
     if (
         row.get("Id") != container
         or labels.get("com.docker.compose.project") != project
         or "com.docker.swarm.service.id" in labels
         or "launchplane.product" in labels
-        or restart.get("Name") not in ("", "no")
     ):
-        raise ContainerHostRefused("The named legacy writer is no longer stopped and fenced.")
-    fingerprint = digest([config, host, row.get("Mounts"), row.get("Image")])
-    image, found_name = row.get("Image"), row.get("Name")
-    if not isinstance(image, str) or not isinstance(found_name, str):
-        raise ContainerHostRefused("Docker could not identify a legacy container.")
-    name = found_name.removeprefix("/")
-    if returning is not None and state.get("Status") == "running" and fingerprint == returning.fingerprint:
-        return returning, image, name
-    if state.get("Status") != "exited":
-        raise ContainerHostRefused("The named legacy writer is no longer stopped and fenced.")
-    return (
-        LegacyPart.model_validate(
-            {
-                "container": container,
-                "fingerprint": fingerprint,
-                "started": state.get("StartedAt"),
-                "stopped": state.get("FinishedAt"),
-            }
-        ),
-        image,
-        name,
+        raise ContainerHostRefused("Docker no longer identifies the accepted legacy container.")
+    return LegacyPart.model_validate(
+        {
+            "container": container,
+            "fingerprint": digest([config, host, row.get("Mounts"), row.get("Image")]),
+            "started": state.get("StartedAt"),
+            "restart": {"name": restart.get("Name") or "no", "retries": restart.get("MaximumRetryCount", 0)},
+        }
     )
 
 
-def check_source(host: ContainerHost, proof: Adoption, returning: tuple[str, ...] = ()) -> None:
+def project_parts(host: ContainerHost, project: str, docker_host: str) -> set[str]:
     summary = OBJECT.validate_python(host.system_information())
-    if summary.get("ID") != proof.docker_host:
-        raise ContainerHostRefused("The Docker host changed since the live pair was staged.")
-    filters: dict[str, str | list[str] | bool] = {"label": f"com.docker.compose.project={proof.project}"}
-    containers = host.client.containers.list(all=True, filters=filters)
-    if {container.id for container in containers} != {part.container for part in proof.parts}:
-        raise ContainerHostRefused("The legacy writer group changed since the live pair was staged.")
-    for part in proof.parts:
-        observed, image, name = observe_part(
-            host.describe, part.container, proof.project, part if part.container in returning else None
-        )
-        if part != observed or observed.stopped >= proof.capture.capture:
-            raise ContainerHostRefused("The stopped legacy writer changed after the final capture.")
-        if part == proof.web and (
-            name != proof.web_name or proof.build not in (host.client.images.get(image).attrs.get("RepoDigests") or ())
+    if not docker_host or summary.get("ID") != docker_host:
+        raise ContainerHostRefused("The Docker host changed since the site was rehearsed.")
+    filters: dict[str, str | list[str] | bool] = {"label": f"com.docker.compose.project={project}"}
+    return {identity for container in host.client.containers.list(all=True, filters=filters) if (identity := container.id)}
+
+
+def source_parts(
+    host: ContainerHost, proof: Adoption, *, paused: bool = False, returning: tuple[str, ...] = ()
+) -> dict[str, dict[str, object]]:
+    with attempting("Reading the accepted legacy writer group", host.address):
+        if project_parts(host, proof.project, proof.docker_host) != {part.container for part in proof.parts}:
+            raise ContainerHostRefused("The legacy writer group changed since the site was rehearsed.")
+        result: dict[str, dict[str, object]] = {}
+        for part in proof.parts:
+            row = OBJECT.validate_python(host.describe(part.container))
+            actual = observed_part(row, part.container, proof.project)
+            state = OBJECT.validate_python(row.get("State"))
+            if (actual.started != part.started and part.container not in returning) or actual.fingerprint != part.fingerprint:
+                raise ContainerHostRefused("A legacy container restarted or changed after the adoption was reviewed.")
+            expected = (part.restart.name, "no") if paused else (part.restart.name,)
+            if actual.restart.name not in expected or state.get("Status") not in ("running", "exited"):
+                raise ContainerHostRefused("The accepted legacy container changed state or restart policy.")
+            result[part.container] = row
+        web = result[proof.web.container]
+        image = web.get("Image")
+        if (
+            web.get("Name") != f"/{proof.web_name}"
+            or not isinstance(image, str)
+            or proof.build not in (host.client.images.get(image).attrs.get("RepoDigests") or ())
         ):
             raise ContainerHostRefused("The verified image is no longer the one the legacy site ran.")
+    return result
 
 
-def check_maintenance(lane: LaneReading, proof: Adoption) -> None:
+def environment(row: dict[str, object]) -> list[str]:
+    config = OBJECT.validate_python(row.get("Config"))
+    return ENVIRONMENT.validate_python(config.get("Env") or [])
+
+
+def backing_path(row: dict[str, object], path: PurePosixPath) -> PurePosixPath:
+    mounts = ROWS.validate_python(row.get("Mounts"))
+    found: list[tuple[PurePosixPath, PurePosixPath]] = []
+    for mount in mounts:
+        source, destination = mount.get("Source"), mount.get("Destination")
+        if not isinstance(source, str) or not isinstance(destination, str) or mount.get("Type") not in ("bind", "volume"):
+            continue
+        inside = PurePosixPath(destination)
+        if inside.is_absolute() and path.is_relative_to(inside):
+            found.append((inside, PurePosixPath(source) / path.relative_to(inside)))
+    if not found or len({part for part, _ in found}) != len(found):
+        raise ContainerHostRefused("Docker did not identify the accepted legacy data mount.")
+    return max(found, key=lambda binding: len(binding[0].parts))[1]
+
+
+def stopped_pair(parts: dict[str, dict[str, object]], proof: Adoption) -> StoppedPair:
+    for part in proof.parts:
+        row = parts[part.container]
+        restart = observed_part(row, part.container, proof.project).restart
+        if restart.name != "no" or OBJECT.validate_python(row.get("State")).get("Status") != "exited":
+            raise ContainerHostRefused("A legacy writer could still run. No data was loaded.")
+    return source_layout(parts[proof.database.container], parts[proof.web.container])
+
+
+def source_layout(database: dict[str, object], web: dict[str, object]) -> StoppedPair:
+    env = environment(database)
+    home = variable_value(env, "PGDATA")
+    login = variable_value(env, "POSTGRES_USER") or "postgres"
+    name = variable_value(env, "POSTGRES_DB") or login
+    files = variable_value(environment(web), "ODOO_DATA_DIR") or "/var/lib/odoo"
+    if not home or not name or "/" in name or name in (".", ".."):
+        raise ContainerHostRefused("The legacy database does not identify its cluster and filestore.")
+    return StoppedPair(
+        backing_path(database, PurePosixPath(home)), backing_path(web, PurePosixPath(files) / "filestore" / name), login, name
+    )
+
+
+def check_serving_route(lane: LaneReading, proof: Adoption) -> None:
     route = lane.route
     if (
-        not route.in_maintenance
+        not isinstance(route.file, WrittenRoute)
         or not is_loaded_as_written(route)
-        or not route.back_soon_runs
+        or route.sends_visitors_to != proof.web_name
         or route.public_host != lane_public_host(proof.address)
-        or digest(route.installed) != proof.maintenance
+        or digest(route.installed) != proof.route
     ):
-        raise ContainerHostRefused("The legacy site's maintenance route changed since the live pair was staged.")
+        raise ContainerHostRefused("The serving legacy route changed since the site was rehearsed.")
 
 
 def read_adoption(
@@ -151,57 +206,112 @@ def read_adoption(
         proof = Adoption.model_validate_json(raw)
         if (lane.product, registration, build, address, settings) != (
             proof.product,
-            proof.capture.registration,
+            proof.registration,
             proof.build,
             proof.address,
             proof.settings,
-        ):
-            raise ContainerHostRefused("The staged live pair belongs to another product, build, address or settings revision.")
-        if proof.capture.capture > datetime.now(UTC):
-            raise ContainerHostRefused("The final checked capture has a future timestamp.")
+        ) or proof.rehearsed_at > datetime.now(UTC):
+            raise ContainerHostRefused("The rehearsal belongs to another product, source, build, address or settings revision.")
         if lane.instances or lane.background_services or lane.data_sets:
             raise ContainerHostRefused("Production already has managed instances or data.")
-        check_maintenance(lane, proof)
-        check_source(host, proof)
+        check_serving_route(lane, proof)
+        parts = source_parts(host, proof)
+        if any(OBJECT.validate_python(parts[part.container].get("State")).get("Status") != "running" for part in proof.parts):
+            raise ContainerHostRefused("The legacy site is not fully serving. Its release review cannot open.")
     except ValueError as error:
-        raise ContainerHostRefused("The staged live adoption proof is invalid.") from error
+        raise ContainerHostRefused("The staged live rehearsal proof is invalid.") from error
     return proof
 
 
-def record_adoption(host: ContainerHost, source: AdoptionSource, capture: CheckedCapture) -> Adoption:
-    web_address = web_address_of(source.product, "production")
-    route = written_route_from_file(source.route, web_address, datetime.now(UTC))
-    maintenance = TraefikProxy(host).read().route_of(web_address)
-    database, _, _ = observe_part(host.describe, source.database, source.project)
-    web, _, web_name = observe_part(host.describe, source.web, source.project)
+def rehearsal_group(host: ContainerHost, group: LegacyGroup, docker_host: str) -> StoppedPair:
+    with attempting("Reading a stopped rehearsal copy", host.address):
+        ids = set(group.containers)
+        if len(ids) != len(group.containers) or project_parts(host, group.project, docker_host) != ids:
+            raise ContainerHostRefused("The rehearsal copy does not identify one independent legacy writer group.")
+        parts = {container: OBJECT.validate_python(host.describe(container)) for container in ids}
+        for container, row in parts.items():
+            state = OBJECT.validate_python(row.get("State"))
+            if state.get("Status") != "exited" or observed_part(row, container, group.project).restart.name != "no":
+                raise ContainerHostRefused("The consistent rehearsal copy must be stopped and fenced.")
+        return source_layout(parts[group.database], parts[group.web])
+
+
+def prepare_rehearsal(
+    host: ContainerHost, lane: LaneReading, *, registration: int, build: str, address: str, settings: str, image: str
+) -> None:
+    storage = host.lane_storage()
+    stage = f"adopt-{lane.product}"
+    raw = storage.overlay("adoption-profile", stage, "record")
+    if not raw:
+        return
+    try:
+        if read_adoption(host, lane, registration=registration, build=build, address=address, settings=settings):
+            return
+    except ContainerHostRefused:
+        if lane.route.in_maintenance or lane.instances or lane.data_sets:
+            raise
+    profile = AdoptionProfile.model_validate_json(raw)
+    group = profile.serving
+    route = lane.route
     if (
-        len({source.database, source.web, *source.jobs}) != 2 + len(source.jobs)
-        or not isinstance(route, WrittenRoute)
-        or route.container != web_name
-        or route.public_host != lane_public_host(source.address)
-        or route.private
-        or route.bridge
+        not isinstance(route.file, WrittenRoute)
+        or not is_loaded_as_written(route)
+        or route.in_maintenance
+        or route.public_host != lane_public_host(address)
+        or lane.instances
+        or lane.background_services
+        or lane.data_sets
+        or set(group.containers).intersection(profile.rehearsal.containers)
     ):
-        raise ContainerHostRefused("The saved route does not return this site's address to the named legacy writer.")
-    docker_host = OBJECT.validate_python(host.system_information()).get("ID")
-    if not isinstance(docker_host, str) or not docker_host:
-        raise ContainerHostRefused("Docker did not identify the source host.")
+        raise ContainerHostRefused("The rehearsal needs the serving legacy route and an independent stopped copy.")
+    with attempting("Reading the serving site for adoption rehearsal", host.address):
+        worker_id = OBJECT.validate_python(host.system_information()).get("ID")
+        if not isinstance(worker_id, str) or project_parts(host, group.project, worker_id) != set(group.containers):
+            raise ContainerHostRefused("The legacy site is not attached to the host assigned for the rehearsal.")
+        parts = {container: OBJECT.validate_python(host.describe(container)) for container in group.containers}
+        if any(OBJECT.validate_python(row.get("State")).get("Status") != "running" for row in parts.values()):
+            raise ContainerHostRefused("The original site must keep serving through rehearsal.")
+        web = parts[group.web]
+        if web.get("Name") != f"/{route.written}" or build not in (
+            host.client.images.get(str(web["Image"])).attrs.get("RepoDigests") or ()
+        ):
+            raise ContainerHostRefused("The visitor route and verified build do not match the legacy site.")
+    live_layout = source_layout(parts[group.database], web)
+    copy = rehearsal_group(host, profile.rehearsal, worker_id)
+    legacy_mounts = (live_layout.database_path, live_layout.filestore_path)
+    if any(
+        path.is_relative_to(live) or live.is_relative_to(path)
+        for path in (copy.database_path, copy.filestore_path)
+        for live in legacy_mounts
+    ):
+        raise ContainerHostRefused("The rehearsal copy shares storage with the serving site.")
+    generation = new_generation()
+    name = f"rehearsal-{generation}"
+    owner = f"{lane.product}/production"
+    started = monotonic()
+    storage.overlay("adoption-reset", name, "record", owner, generation)
+    try:
+        load_stopped_pair(host, copy, image, storage.directory(name) / "incoming")
+        seconds = monotonic() - started
+    finally:
+        storage.overlay("remove", name, "record", owner)
     proof = Adoption(
-        product=source.product,
-        build=source.build,
-        settings=source.settings,
-        address=source.address,
-        docker_host=docker_host,
-        capture=capture,
-        project=source.project,
-        database=database,
-        web=web,
-        jobs=tuple(observe_part(host.describe, job, source.project)[0] for job in source.jobs),
-        web_name=web_name,
-        port=route.port,
-        events=route.events,
-        maintenance=digest(maintenance.installed),
+        product=lane.product,
+        registration=registration,
+        build=build,
+        settings=settings,
+        address=address,
+        docker_host=worker_id,
+        project=group.project,
+        database=observed_part(parts[group.database], group.database, group.project),
+        web=observed_part(web, group.web, group.project),
+        jobs=tuple(observed_part(parts[job], job, group.project) for job in group.jobs),
+        web_name=route.file.container,
+        port=route.file.port,
+        events=route.file.events,
+        route=digest(route.installed),
+        rehearsed_at=datetime.now(UTC),
+        pause_seconds=seconds,
     )
-    check_maintenance(LaneReading(source.product, "production", maintenance), proof)
-    check_source(host, proof)
-    return proof
+    source_parts(host, proof)
+    storage.overlay("adoption-stage", stage, "record", proof.model_dump_json())
