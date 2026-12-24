@@ -63,7 +63,7 @@ if [[ $mode == start ]]; then
     digest=$(awk '$1 ~ /^caddy:/ {print $2}' "$pins")
     [[ $digest =~ ^[a-f0-9]{64}$ ]]
     image="mirror.gcr.io/library/caddy@sha256:$digest"
-    docker run --rm -d --name "$name" --network host --mount "type=bind,source=$file,target=/etc/caddy/Caddyfile,readonly" \
+    docker run -d --name "$name" --network host --mount "type=bind,source=$file,target=/etc/caddy/Caddyfile,readonly" \
         "$image" >/dev/null
     curl -fsS --retry 8 --retry-delay 1 --retry-connrefused --max-time 4 "http://$address:$port/v2/" >/dev/null
 fi
