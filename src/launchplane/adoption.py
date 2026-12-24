@@ -85,6 +85,33 @@ def digest(value: object) -> str:
     return sha256(dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+def read_container(host: ContainerHost, container: str) -> dict[str, object]:
+    row = OBJECT.validate_python(host.describe(container))
+    mounts = ROWS.validate_python(row.get("Mounts") or [])
+    row["Mounts"] = [local_source_mount(host, mount) for mount in mounts]
+    return row
+
+
+def local_source_mount(host: ContainerHost, mount: dict[str, object]) -> dict[str, object]:
+    if mount.get("Type") != "volume":
+        return mount
+    volume = mount.get("Name")
+    if not isinstance(volume, str):
+        raise ContainerHostRefused("Docker did not identify the legacy volume.")
+    found = OBJECT.validate_python(host.client.volumes.get(volume).attrs)
+    if found.get("Driver") != "local":
+        raise ContainerHostRefused("The legacy pair needs a local volume on the assigned Docker host.")
+    options = OBJECT.validate_python(found.get("Options") or {})
+    if not options:
+        return mount
+    device, mode = options.get("device"), options.get("o")
+    if options.get("type") != "none" or not isinstance(mode, str) or "bind" not in mode.split(","):
+        raise ContainerHostRefused("The legacy volume uses storage outside the direct local load.")
+    if not isinstance(device, str) or not PurePosixPath(device).is_absolute():
+        raise ContainerHostRefused("Docker did not identify the local backing directory of the legacy volume.")
+    return mount | {"Source": device}
+
+
 def observed_part(row: dict[str, object], container: str, project: str) -> LegacyPart:
     config = OBJECT.validate_python(row.get("Config"))
     labels = OBJECT.validate_python(config.get("Labels"))
@@ -125,7 +152,7 @@ def source_parts(
             raise ContainerHostRefused("The legacy writer group changed since the site was rehearsed.")
         result: dict[str, dict[str, object]] = {}
         for part in proof.parts:
-            row = OBJECT.validate_python(host.describe(part.container))
+            row = read_container(host, part.container)
             actual = observed_part(row, part.container, proof.project)
             state = OBJECT.validate_python(row.get("State"))
             if (actual.started != part.started and part.container not in returning) or actual.fingerprint != part.fingerprint:
@@ -236,7 +263,7 @@ def rehearsal_group(host: ContainerHost, group: LegacyGroup, docker_host: str) -
         ids = set(group.containers)
         if len(ids) != len(group.containers) or project_parts(host, group.project, docker_host) != ids:
             raise ContainerHostRefused("The rehearsal copy does not identify one independent legacy writer group.")
-        parts = {container: OBJECT.validate_python(host.describe(container)) for container in ids}
+        parts = {container: read_container(host, container) for container in ids}
         for container, row in parts.items():
             state = OBJECT.validate_python(row.get("State"))
             if state.get("Status") != "exited" or observed_part(row, container, group.project).restart.name != "no":
@@ -286,7 +313,7 @@ def prepare_rehearsal(
         worker_id = OBJECT.validate_python(host.system_information()).get("ID")
         if not isinstance(worker_id, str) or project_parts(host, group.project, worker_id) != set(group.containers):
             raise ContainerHostRefused("The legacy site is not attached to the host assigned for the rehearsal.")
-        parts = {container: OBJECT.validate_python(host.describe(container)) for container in group.containers}
+        parts = {container: read_container(host, container) for container in group.containers}
         if any(OBJECT.validate_python(row.get("State")).get("Status") != "running" for row in parts.values()):
             raise ContainerHostRefused("The original site must keep serving through rehearsal.")
         web = parts[group.web]

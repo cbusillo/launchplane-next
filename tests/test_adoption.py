@@ -3,7 +3,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from launchplane.adoption import Adoption, check_destination, digest, observed_part, source_parts, stopped_pair
+from launchplane.adoption import Adoption, check_destination, digest, local_source_mount, observed_part, source_parts, stopped_pair
 from launchplane.docker_answers import ContainerHostRefused
 
 DATABASE, WEB, IMAGE = "a" * 64, "b" * 64, "sha256:" + "c" * 64
@@ -101,3 +101,15 @@ def test_a_changed_destination_invalidates_the_rehearsal(proof: Adoption) -> Non
     host.lane_storage.return_value.filesystem.return_value = "new-device"
     with pytest.raises(ContainerHostRefused, match="destination storage changed"):
         check_destination(host, proof)
+
+
+def test_a_stopped_bind_volume_uses_its_backing_directory() -> None:
+    host = Mock()
+    host.client.volumes.get.return_value.attrs = {
+        "Driver": "local",
+        "Options": {"type": "none", "o": "bind", "device": "/srv/legacy/database"},
+    }
+    observed: dict[str, object] = {"Type": "volume", "Name": "db", "Source": "/var/lib/docker/volumes/db/_data"}
+    mapped = local_source_mount(host, observed)
+    assert mapped["Source"] == "/srv/legacy/database"
+    assert observed["Source"] == "/var/lib/docker/volumes/db/_data"
