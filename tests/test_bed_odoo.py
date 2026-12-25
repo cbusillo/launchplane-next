@@ -280,7 +280,7 @@ def test_a_refused_update_reopens_the_serving_build_with_its_previous_schema_fau
         answer = ended["answer"]
         assert ended["release_verdict"] == "none" and answer["container_receiving_visitors"] == original["container"]
         assert answer["reopened_with_previous_problem"] and column in answer["error"]
-        assert any("its files volume holds 0 of them" in (event["error"] or "") for event in ended["events"])
+        assert any("attachment files and its files volume holds" in (event["error"] or "") for event in ended["events"])
         running = ask("/running")[1]
         [serving] = [each for each in running["instances"] if each["product"] == PRODUCT]
         [route] = [each for each in running["web_addresses"] if each["web_address"] == WEB_ADDRESS]

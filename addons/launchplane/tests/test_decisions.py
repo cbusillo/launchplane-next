@@ -217,7 +217,7 @@ class TestDecisions(TransactionCase):
             saved.write_text(script)
             run_path(str(saved), init_globals={"env": self.env})
 
-    def test_the_data_check_refuses_files_that_are_not_the_databases_and_passes_a_copy_with_a_few_lost(self) -> None:
+    def test_the_data_check_refuses_files_that_are_not_the_databases_and_passes_a_copy_with_one_in_ten_lost(self) -> None:
         odoo = Odoo(
             repository="owner/site",
             workflow=".github/workflows/build.yml",
@@ -227,24 +227,25 @@ class TestDecisions(TransactionCase):
         )
         script = odoo.check[2].split("<<'CHECK'\n")[1].removesuffix("CHECK\n")
         attachments = self.env["ir.attachment"]
-        self.env.cr.execute("UPDATE ir_attachment SET store_fname = NULL WHERE store_fname <> ''")  # pyright: ignore[reportUnknownMemberType]
         with TemporaryDirectory() as folder, patch.object(type(attachments), "_filestore", return_value=f"{folder}/own") as store:
             own, volume = Path(folder) / "own", Path(folder) / "volume"
             files = attachments.create(
                 [{"name": f"Fixture {number}", "raw": f"fixture file {number}".encode()} for number in range(20)]
             )
             self.env.flush_all()
+            self.env.cr.execute("UPDATE ir_attachment SET store_fname = NULL WHERE id NOT IN %s", [tuple(files.ids)])  # pyright: ignore[reportUnknownMemberType]
             names = sorted(str(name) for name in files.mapped("store_fname"))
             store.return_value = str(volume)
             with TestCase.assertRaisesRegex(self, SystemExit, "holds 0 of them"):
                 self._run_check_script(script)
             cases: tuple[tuple[str, list[str], list[str], str | None], ...] = (
                 ("its own files", names, [], None),
-                ("a few files lost long ago", names[3:], [], None),
+                ("two of twenty files lost long ago", names[2:], [], None),
                 ("one damaged file", names, names[:1], None),
                 ("an empty volume", [], [], "holds 0 of them"),
-                ("the files of other data", names[:5], [], "holds 5 of them"),
-                ("damaged files", names, names[:9], "9 could not be read or do not match"),
+                ("the volume of a site that shares its build's files", names[:16], [], "holds 16 of them"),
+                ("three of twenty files lost", names[3:], [], "holds 17 of them"),
+                ("damaged files", names, names[10:], "8 could not be read or do not match"),
             )
             for label, kept, damaged, refusal in cases:
                 rmtree(volume, ignore_errors=True)

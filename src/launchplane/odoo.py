@@ -84,8 +84,8 @@ print(json.dumps({'updates': updates, 'missing': missing}))
 """
 # Run by Odoo's own shell in the instance, so with the registry Odoo loads for its database: each declared module's
 # state, and the files its attachment rows name, looked for where Odoo keeps them. A site may hold a few rows whose
-# file was lost long ago, and a faithful copy of it must pass. So the check refuses only when most of what it looked
-# at is wrong: over half the named files absent, or over half of the sixteen it reads unlike their rows.
+# file was lost long ago, and a faithful copy of it must pass. So the check allows one in ten: of the named files to
+# be absent, and of the sixteen it reads to be unlike their rows.
 CHECK: Final = """\
 import hashlib, json, os
 want = json.loads({want!r})
@@ -100,18 +100,19 @@ for folder in os.scandir(store) if os.path.isdir(store) else ():
     if folder.is_dir(follow_symlinks=False):
         kept.update(f"{{folder.name}}/{{entry.name}}" for entry in os.scandir(folder.path) if entry.is_file(follow_symlinks=False))
 found = sorted(listed.keys() & kept)
-if len(found) * 2 < len(listed):
+if (len(listed) - len(found)) * 10 > len(listed):
     raise SystemExit(f"The database {{env.cr.dbname}} lists {{len(listed)}} attachment files and its files volume holds "
-                     f"{{len(found)}} of them. The volume is empty or belongs to other data.")
+                     f"{{len(found)}} of them. The volume is empty, incomplete or belongs to other data.")
 def unlike(name):
     try:
         with open(os.path.join(store, name), "rb") as stream:
             return listed[name] not in (None, hashlib.file_digest(stream, "sha1").hexdigest())
     except OSError:
         return True
-read = found[:: len(found) // 16 or 1][:16]
-if (damaged := sum(map(unlike, read))) * 2 > len(read):
-    raise SystemExit(f"The check read {{len(read)}} attachment files of the database {{env.cr.dbname}} from its files "
+count = min(16, len(found))
+read = [found[number * len(found) // count] for number in range(count)]
+if (damaged := sum(map(unlike, read))) * 10 > count:
+    raise SystemExit(f"The check read {{count}} attachment files of the database {{env.cr.dbname}} from its files "
                      f"volume. {{damaged}} could not be read or do not match their rows, so the volume's files are damaged.")
 """
 

@@ -136,7 +136,7 @@ For private images, provide the executor with `deploy/odoo/private/registry.env`
 
 On the addon, admission and same-key replay answer 202 with a Location. Read that location for the verified run, digest and eventual outcome. The description's optional integer `port` (1–65535, default 80) names the product listener next to `health_path`. The published website in the watch specifies port 3000.
 
-On the assigned throwaway bed, set the control URL, both outer bed shells, scratch hostname and web container name. Run `uv run python -m tests.cold_watch`. The launcher starts the installed image against a separate PostgreSQL database, worker, and empty scratch daemon. Each replay replaces only this watch's dedicated fixtures. The anonymous literal pull of the private digest must fail while outside visits still get the original build-specific page. A move by verified run then uses the worker's normal registry login. Both published products must switch, and outside visitors must get the website's pinned revision and homepage, and Odoo's login page and attachment. The factory login must be refused.
+On the assigned throwaway bed, set the control URL, both outer bed shells, scratch hostname and web container name. Run `uv run python -m tests.cold_watch`. The launcher starts the installed image against a separate PostgreSQL database, worker, and empty scratch daemon. Each replay replaces only this watch's dedicated fixtures. The anonymous literal pull of the private digest must fail while outside visits still get the original build-specific page. A move by verified run then uses the worker's normal registry login. Both published products must switch, and outside visitors must get the website's pinned revision and homepage, and Odoo's login page. The factory login must be refused.
 
 **What runs is held to the digest.** At every reading, an instance whose build names a digest is compared with the image the host has for that digest. One that runs another image, or whose image the host no longer has, shows as wrong with `runs <image>, which is not its build`. A move to that build replaces it, and no move switches to it.
 
@@ -160,14 +160,18 @@ Defined once for the kind, in `src/launchplane/odoo.py`. The product declares on
 A candidate must answer `health_path` with success for 3 s, as any instance. On an updated copy, the update has already completed, so Odoo’s own shell can check the registry and files while the proxy checks HTTP. Both must pass on the candidate’s first process. On other moves the shell runs after the steady HTTP check. The shell loads the registry for the lane's database as the server does, and the check fails unless:
 
 - every declared module is installed
-- at least half of the files the database's attachment rows name are in the files volume, where Odoo keeps them
-- at least half of up to sixteen of those files, spread across the volume, hold the bytes their rows' checksums describe
+- no more than one in ten of the files the database's attachment rows name is absent from the files volume, where Odoo keeps them
+- no more than one in ten of up to sixteen of those files, spread evenly across the volume, cannot be read or holds other bytes than its rows' checksum describes
 
 Every Odoo lane gets this one check: first start, restore, release, rollback and a site [taken over from elsewhere](copying.md#rehearse-and-request-adoption). It asks for nothing a person made up.
 
-The file part catches a files volume that is missing, empty, unreadable or paired with other data. It lists the volume's folders and reads no file but the sixteen. In an emulated x86 container on a laptop, with the cache warm, a volume of 1,024,000 empty files took 1.2 s to list and match, and the process peaked at 430 MiB. A cold disk and a real site were not measured.
+The file part catches a files volume that is missing, empty, unreadable, incomplete or paired with other data. It lists the volume's folders and reads no file but the sixteen. In an emulated x86 container on a laptop, with the cache warm, a volume of 1,024,000 empty files took 1.2 s to list and match, and the process peaked at 430 MiB. A cold disk and a real site were not measured.
 
-A site may hold a few rows whose file was lost long ago. A faithful copy of it passes, because half is the line. The check therefore does not catch a copy that lost a minority of its files. The overlay copy, the verified backup and the takeover's load each prove their own copy.
+A site may hold a few rows whose file was lost long ago. A faithful copy of it passes, because one in ten is the line. Three things therefore pass that the check cannot tell from a correct pair:
+
+- a copy that lost under one in ten of its files. The overlay copy, the verified backup and the takeover's load each prove their own copy.
+- the volume of another site that holds nine in ten of the same files, as two new sites of one build do.
+- any volume, when the database names no file, as when its attachments are kept in the database.
 
 A failure answers `check failed` with what the check read, the candidate is removed, and the lane keeps what it served. It fails this way on a database that has only `base` installed, although `/web/login` answers `200` there, and on a files volume that holds none of the database's files.
 

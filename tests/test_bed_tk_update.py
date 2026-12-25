@@ -300,7 +300,7 @@ def test_4_a_check_that_fails_on_the_updated_copy_leaves_no_switch_and_the_origi
         ended = failed_with_no_switch(asked["id"], "check failed")
     restored = lane_state(ended["id"])
     said("4. Check fails: restored", request=ended["stands"], error=ended["error"].splitlines()[0], state=restored)
-    assert "attachment files and its files volume holds 0 of them" in ended["error"]
+    assert "attachment files and its files volume holds" in ended["error"]
     assert (restored["condition"], restored["route"], restored["request"]) == ("good", "answering", "failed")
     original_serves_everything_written()
     write("after the check failed")

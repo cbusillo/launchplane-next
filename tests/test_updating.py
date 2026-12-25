@@ -2809,12 +2809,12 @@ def test_a_takeover_cannot_pass_a_check_weaker_than_its_next_release(monkeypatch
     assert odoo is not None
     lanes, proxy, target = loaded_takeover()
     reach = proxy.check_instance
-    asked: list[tuple[str, ...]] = []
+    asked: set[str] = set()
 
     def record_check(
         container: str, health_path: str, command: Sequence[str] = (), port: int = 80, *, updated_copy: bool = False
     ) -> None:
-        asked.append(tuple(command))
+        asked.add(command[2].partition("<<'CHECK'\n")[2])
         reach(container, health_path, command, port, updated_copy=updated_copy)
 
     monkeypatch.setattr(proxy, "check_instance", record_check)
@@ -2829,7 +2829,7 @@ def test_a_takeover_cannot_pass_a_check_weaker_than_its_next_release(monkeypatch
         writes=ReleaseWriteCheck(lambda _position: None, lambda _: pytest.fail("The old site cannot resume.")),
     )
     assert result.outcome is Outcome.SWITCHED
-    assert set(asked) == {odoo.check}
+    assert asked == {odoo.check[2].partition("<<'CHECK'\n")[2]}
 
 
 def test_public_failure_cannot_start_candidate_jobs_and_reopens_the_original_jobs(monkeypatch: pytest.MonkeyPatch) -> None:
