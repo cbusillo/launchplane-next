@@ -794,10 +794,7 @@ def begin_update(move: Move, of: Copying, protected: bool, settings_move: bool, 
         receiving.build == move.target.build
         and not settings_move
         and not move.first_live_release
-        and (
-            not protected
-            or (receiving.settings_revision == move.target.settings_revision and move.lane.route.public_host == move.public_host)
-        )
+        and (not protected or (receiving.settings_revision == move.target.settings_revision and move.same_address))
     ):
         return plan.decide_move(move, cancel)
     if protected and backup_facts(move, receiving.data_set) is None:

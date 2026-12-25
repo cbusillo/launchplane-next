@@ -167,6 +167,39 @@ or path policies, the ingress operator must preserve those in the override.
    preparation, the cut and both checks. Once takeover starts, leave the
    override in place and use Launchplane's release recovery.
 
+### Keep a second production name
+
+Set `production_alias` in the product description to one lowercase DNS name,
+for example `"production_alias": "staff.example.net"`. Keep the public URL
+as the address Launchplane checks. Point the alias proxy at the production
+server's own address on 443, preserving the incoming Host and WebSocket
+upgrades. Register the exact sign-in callback on that name. Change both names together in a release review.
+A rollback or settings change keeps the serving names. An older Launchplane cannot
+read a route with an alias and will refuse to manage it.
+
+For takeover, put the same `production_alias` in the private `site.json` used
+for staging. Before step 2 above, add an exact router to the staged override
+for the old guest proxy. Read the old alias web and WebSocket priorities.
+Choose a higher priority for this router. The example assumes both names
+have the same TLS and middleware policy. Preserve the alias policy separately
+if it differs.
+
+```sh
+jq -e --slurpfile site site.json --argjson priority 500 '
+  ($site[0].production_alias // error("missing production_alias")) as $alias
+  | .http.routers |= (to_entries[0] as $public
+    | .[$public.key + "-alias"] = ($public.value
+      | .rule = "Host(`\($alias)`)"
+      | .priority = $priority))
+' launchplane-example.yml > both.yml
+```
+
+Install `both.yml` as the one override in step 2. Check that both names return
+the same instance header and serve WebSockets. With public DNS unavailable to
+the test browser, sign in through the alias and check the return stays on it.
+The public check still needs the public site. When the old guest proxy leaves,
+the same two names reach the lane proxy directly.
+
 ## Known and not fixed
 
 - **A slow reader can lose the end of a large download when the old instance stops.** Measured: a 24 MiB download read at 1.8 MB/s across a move lost its last 2.4 to 2.9 MB in 4 of 4 runs. Comes back if a real product kind shows it.

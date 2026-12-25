@@ -549,6 +549,7 @@ class PretendGate:
 
 class PretendProxy:
     prelaunch = False
+    production_alias: str | None = None
 
     def __init__(self, host: PretendHost, running: bool = True, starts: bool = True) -> None:
         self.host = host

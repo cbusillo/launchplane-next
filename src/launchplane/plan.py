@@ -358,6 +358,7 @@ class Move:
     original_instance: RunningInstance | None = None
     public_address: str | None = None
     previous_public_host: str | Literal[False] | None = False
+    production_alias: str | None = None
     check_website: bool = True
     destination_checks: dict[str, DestinationCheck] = field(default_factory=dict[str, DestinationCheck])
     destination_refusal: str | None = None
@@ -442,6 +443,10 @@ class Move:
     @property
     def public_host(self) -> str | None:
         return None if self.product.single_instance else self.target.public_host
+
+    @property
+    def same_address(self) -> bool:
+        return self.lane.route.public_host == self.public_host and self.lane.route.alias == self.production_alias
 
     def reopened_problem(self) -> str | None:
         route = self.lane.route
@@ -700,7 +705,7 @@ def prepare(move: Move) -> Step[MoveResult] | CannotPutBack:
         and isinstance(lane.route.file, WrittenRoute)
         and lane.route.file.identified
         and lane.route.file.port == move.product.port
-        and lane.route.public_host == move.public_host
+        and move.same_address
     ):
         return finish(move, receiving)
     if (step := old_part_step(move, lane.route.written)) is not None:

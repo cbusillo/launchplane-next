@@ -168,12 +168,16 @@ def observe(
             lane = production.lane(name, "production")
             host.read_secrets()
             source.read_secrets()
-            adoption = observe_adoption(source, lane, registration, build, address, adopted_settings)
+            addresses = ReleaseAddresses(
+                url=address,
+                previous_host=lane.route.public_host,
+                alias=description.production_alias,
+                previous_alias=lane.route.alias,
+            )
+            adoption = observe_adoption(source, lane, registration, build, addresses, adopted_settings)
             if adoption is not None:
                 proof = AdoptionInvitation(registration, name, build, invited_at or datetime.now(UTC), adoption)
-                addresses = ReleaseAddresses(url=address, previous_host=lane.route.public_host)
                 return ReleaseReading(store, proof, str(active.generation), "", "", hosts, addresses=addresses)
-        addresses = ReleaseAddresses(url=address, previous_host=lane.route.public_host)
         if first_production and lane.is_unopened():
             check_prelaunch_testing(lanes, description.odoo, serving)
             proof = FirstProductionInvitation(registration, name, build, datetime.now(UTC))
@@ -214,14 +218,18 @@ def adoption_settings(env: api.Environment, product: Product, description: Produ
 
 
 def observe_adoption(
-    source: ContainerHost, lane: LaneReading, registration: int, build: str, address: str | None, settings: str
+    source: ContainerHost, lane: LaneReading, registration: int, build: str, addresses: ReleaseAddresses, settings: str
 ) -> Adoption | None:
     if not settings or lane.route.in_maintenance or lane.instances:
         return None
     try:
-        return read_adoption(source, lane, registration=registration, build=build, address=address, settings=settings)
+        proof = read_adoption(source, lane, registration=registration, build=build, address=addresses.url, settings=settings)
     except ContainerHostError as error:
         raise ReviewNotReady(str(error), "Production operator") from error
+    if proof and addresses.alias != addresses.previous_alias:
+        reason = "Stage the production alias before takeover."
+        raise ReviewNotReady(reason, "Production operator")
+    return proof
 
 
 def release_origin(product: Product, lane: LaneReading, build: str, *, hotfix: bool) -> tuple[RunningInstance, str]:

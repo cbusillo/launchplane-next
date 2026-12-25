@@ -18,13 +18,26 @@ from unittest.mock import AsyncMock
 
 import pytest
 from docker import DockerClient
+from pydantic import ValidationError
 
 from launchplane import container_host
 from launchplane.container_host import DOCKER_API_VERSION, AddressCheck, ContainerHost, FileRead, HelperContainer, RunCheck
 from launchplane.docker_answers import CommandResult, ContainerHostError
 from launchplane.gate import DONE, GATE_FOLDER_NAME, Answer, GateAddressTaken, GateError
-from launchplane.instance import BACK_SOON, Conflicting, LaneRoute, LoadedRoute, RouteStatus, Unread, Verdict, WrittenRoute
+from launchplane.instance import (
+    BACK_SOON,
+    Conflicting,
+    LaneRoute,
+    LoadedRoute,
+    RouteStatus,
+    Unread,
+    Verdict,
+    WrittenRoute,
+    new_generation,
+)
 from launchplane.judge import is_loaded_as_written
+from launchplane.prepare_serving_route import PreparationError, Site, stage_route
+from launchplane.product import Product
 from launchplane.proxy import (
     BRIDGE,
     BRIDGE_LISTENER_URL,
@@ -172,6 +185,7 @@ class ProxyHost(HelperHost):
     # The commands of the gate are run as they are, by a real shell, on a folder that stands for the proxy's.
     def run_in_a_folder(self, command: list[str]) -> CommandResult:
         with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / ROUTES_FOLDER.relative_to(VOLUME_FOLDER)).mkdir()
             for path, text in self.files.items():
                 there = Path(folder) / path.relative_to(VOLUME_FOLDER)
                 there.parent.mkdir(parents=True, exist_ok=True)
@@ -287,6 +301,81 @@ def test_real_host_follows_the_lanes_routes_and_can_only_be_served_by_one_lane()
     assert proxy.switch(WEB_ADDRESS, EARLIER, 1, "first").verdict is Verdict.COMMITTED
     assert proxy.read().route_of(WEB_ADDRESS).public_host is None
     assert proxy.switch(OTHER, GENERATION, 1, "elsewhere", public_host=real).verdict is Verdict.COMMITTED
+
+
+def test_a_takeover_keeps_both_names_on_one_route_through_maintenance_and_every_switch() -> None:
+    site = Site(
+        product="site",
+        docker_id="example",
+        web="original",
+        address="https://shop.example.org",
+        production_alias="staff.example.net",
+        ingress="old-proxy",
+        routers=("shop@file", "events@file"),
+        overlay="ingress",
+    )
+    host = ProxyHost({})
+    proxy = TraefikProxy(host, production_alias=site.production_alias)
+    stage_route(proxy, site, WRITTEN_AT, cut=False)
+    stage_route(proxy, site, WRITTEN_AT, cut=True)
+    with pytest.raises(PreparationError):
+        stage_route(proxy, site.model_copy(update={"production_alias": "another.example.net"}), WRITTEN_AT, cut=True)
+
+    def serves(container: str) -> None:
+        route = proxy.read().route_of(OTHER)
+        assert route.sends_visitors_to == container
+        assert is_loaded_as_written(route)
+        assert route.public_host == site.hostname
+        assert isinstance(route.loaded, LoadedRoute)
+        assert route.loaded.alias == site.production_alias
+        assert route.events == (container != BACK_SOON)
+
+    serves(site.web)
+    for web in ("adopted", "release", "fix", "adopted"):
+        assert edit(TraefikProxy(host), OTHER, BACK_SOON) == DONE
+        serves(BACK_SOON)
+        result = proxy.switch(OTHER, new_generation(), 1, web, port=site.web_port, events=True, public_host=site.hostname)
+        assert result.verdict is Verdict.COMMITTED
+        serves(web)
+
+
+@pytest.mark.parametrize("replacement", ["shop.example.org", "new-staff.example.org", None])
+def test_a_refused_switch_puts_both_old_names_back_even_when_they_swap(replacement: str | None) -> None:
+    host = ProxyHost({OTHER: "first"})
+    public, alias = "shop.example.org", "staff.example.org"
+    original = TraefikProxy(host, production_alias=alias)
+    original.switch(OTHER, EARLIER, 1, "current", public_host=public)
+    proxy = TraefikProxy(host, production_alias=replacement, previous_alias=alias)
+    assert edit(proxy, OTHER, BACK_SOON) == DONE
+    assert proxy.switch(OTHER, GENERATION, 1, "candidate", public_host=alias).verdict is Verdict.COMMITTED
+    failed = proxy.read().route_of(OTHER)
+    assert failed.alias == replacement
+    assert proxy.edit(OTHER, GENERATION, 1, failed.installed, BACK_SOON, public_host=public) == DONE
+    assert edit(proxy, OTHER, "current") == DONE
+    reopened = proxy.read().route_of(OTHER)
+    assert reopened.sends_visitors_to == "current"
+    assert (reopened.public_host, reopened.alias) == (public, alias)
+
+
+def test_the_gate_will_not_give_an_alias_to_another_lane_in_either_order() -> None:
+    host = ProxyHost({})
+    shared = "staff.example.org"
+    production = TraefikProxy(host, production_alias=shared)
+    testing = TraefikProxy(host)
+    testing.switch(WEB_ADDRESS, GENERATION, 1, "testing", public_host=shared)
+    with pytest.raises(GateAddressTaken):
+        production.switch(OTHER, GENERATION, 1, "production", public_host="shop.example.org")
+    assert edit(testing, WEB_ADDRESS, None) == DONE
+    production.switch(OTHER, GENERATION, 2, "production", public_host="shop.example.org")
+    with pytest.raises(GateAddressTaken):
+        testing.switch(WEB_ADDRESS, EARLIER, 1, "later", public_host=shared)
+    assert production.read().route_of(OTHER).sends_visitors_to == "production"
+
+
+@pytest.mark.parametrize("name", ["*.example.org", "https://staff.example.org", "shop.test", "staff.example.org/path"])
+def test_a_production_alias_is_one_external_dns_name(name: str) -> None:
+    with pytest.raises(ValidationError):
+        Product(production_alias=name)
 
 
 def test_removing_a_lanes_route_leaves_what_the_gate_keeps_of_its_releases() -> None:
