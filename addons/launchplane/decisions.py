@@ -137,7 +137,8 @@ class Turns(NamedTuple):
 
 def whose_turn(director: int | None, reply: int | None, reading: int | None, answered: int | None, withdrawn: int | None) -> Turns:
     director, reply, reading = director or 0, reply or 0, reading or 0
-    if settled := answered or withdrawn:
+    settled = answered or withdrawn
+    if settled:
         if director > max(settled, reply, reading):
             return Turns("seat", director, director)
         if reading > max(settled, director):
@@ -439,11 +440,11 @@ class Question(models.Model):
         if self.env.uid != self.sudo()["create_uid"].id:
             # noinspection PyProtectedMember
             raise AccessError(self.env._("Only the seat that asked can withdraw a question."))  # pyright: ignore[reportUnknownMemberType]
+        if self["withdrawn"]:
+            return True
         if self["current_id"]:
             # noinspection PyProtectedMember
             raise UserError(self.env._("This question already has an answer, so it cannot be withdrawn."))  # pyright: ignore[reportUnknownMemberType]
-        if self["withdrawn"]:
-            return True
         text = reason.strip() if isinstance(reason, str) else ""
         if not text:
             # noinspection PyProtectedMember

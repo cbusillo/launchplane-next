@@ -613,6 +613,7 @@ class TestDecisions(TransactionCase):
         self.decisions.create({"question_id": self.question.id, "reading": "Archive the bucket.", "turn_id": turn.id})
         self.assertEqual(self._waiting_on(self.question), "you")
         self._press(self.question, "action_confirm_reading")
+        self.question.withdraw("Settled in chat.")
         self.assertEqual(self._waiting_on(self.question), "answered")
         self.assertEqual(self.question["answer"], "Archive the bucket.")
 
