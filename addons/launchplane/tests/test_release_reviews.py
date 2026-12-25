@@ -1010,6 +1010,7 @@ class TestReleaseReviews(HttpCase):
             patch.object(self.store, "release_recovery", return_value=(None, Mock())),
             patch.object(lanes, "private_destination_proof", return_value=({}, None)),
             patch.object(lanes, "check_adoption"),
+            patch.object(self.store, "release_permission", return_value=None),
             patch.object(lanes, "require_release_start"),
             patch.object(lanes, "pause_legacy"),
             patch.object(lanes, "check_adoption_snapshot"),
@@ -1186,7 +1187,12 @@ class TestReleaseReviews(HttpCase):
         self._sign_in(director)
         self._retry_jobs(self._odoo_settings_change(director))
 
-    def _retry_jobs(self, row: MoveRequest) -> None:
+    def test_a_hold_allows_retrying_jobs_on_the_release_still_serving(self) -> None:
+        row = self._accept_release()
+        self._sign_in(self._director())
+        self._retry_jobs(row, held=True)
+
+    def _retry_jobs(self, row: MoveRequest, *, held: bool = False) -> None:
         _, writes = self.store.release_recovery(str(row.generation))
         self.assertIsNone(writes.save("production 42|1.0|99"))
 
@@ -1199,6 +1205,8 @@ class TestReleaseReviews(HttpCase):
             self.assertIsNone(self.store.take_up(row.ids[0]))
 
         fail_jobs()
+        if held:
+            self.product.releases_held = True
         url = f"/requests/{row.ids[0]}/release/retry"
         description = ProductDescription.model_validate(row["accepted_description"])
         serving = self.production_source.model_copy(
@@ -1224,7 +1232,7 @@ class TestReleaseReviews(HttpCase):
             self.assertEqual(stale.status_code, 409)
         self.assertIsNone(self.store.take_up(row.ids[0]))
 
-    def test_a_hold_after_maintenance_allows_the_accepted_build_to_switch(self) -> None:
+    def test_a_hold_blocks_new_work_but_allows_recording_the_current_switch(self) -> None:
         row = self._accept_release()
         generation = str(row.generation)
         self.assertIsNotNone(self.store.take_up(row.ids[0]))
@@ -1257,7 +1265,7 @@ class TestReleaseReviews(HttpCase):
         self.assertIsNone(self.store.take_up(row.ids[0]))
         self.assertFalse(row["attempt_ids"])
 
-    def test_a_hold_cannot_strand_a_settings_change_in_maintenance(self) -> None:
+    def test_a_late_hold_allows_recording_the_settings_switch(self) -> None:
         row = self._odoo_settings_change(self._director())
         self.assertIsNotNone(self.store.take_up(row.ids[0]))
         self.product.releases_held = True

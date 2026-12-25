@@ -1059,15 +1059,13 @@ class RequestStore:
     def release_permission(self, generation: str, *, starting: bool = True) -> str | None:
         with self.transaction() as env:
             row = records(env, MoveRequest).search([("generation", "=", generation)], limit=1)
-            return self.check_release(row) if starting else self.release_authority(row)
+            refusal = self.check_release(row)
+            if refusal or not starting:
+                return refusal
+            hotfix = not row["rollback_of_id"] and row["release_review_id"].temporary_hotfix
+            return self.hold_refusal(row["product_id"], row["hotfix_hold_revision"] if hotfix else "")
 
     def check_release(self, row: MoveRequest) -> str | None:
-        if refusal := self.release_authority(row):
-            return refusal
-        hotfix = not row["rollback_of_id"] and row["release_review_id"].temporary_hotfix
-        return self.hold_refusal(row["product_id"], row["hotfix_hold_revision"] if hotfix else "")
-
-    def release_authority(self, row: MoveRequest) -> str | None:
         env = row.env
         product = row["product_id"]
         if not product:
@@ -1298,7 +1296,7 @@ class RequestStore:
         def save(position: str) -> str | None:
             with self.transaction() as transaction:
                 release = records(transaction, MoveRequest).search([("generation", "=", generation)], limit=1).ensure_one()
-                if refusal := self.release_authority(release):
+                if refusal := self.check_release(release):
                     return refusal
                 release.write({"release_write_position": position, "release_switch_sent": True})
                 return None

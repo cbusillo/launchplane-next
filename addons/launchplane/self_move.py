@@ -374,13 +374,14 @@ class BedLanes(Lanes):
             if first and description.single_instance
             else None
         )
-        return Lanes(
+        production = Lanes(
             source,
             proxy,
             lambda _product: description,
-            release_start=self.store.release_permission,
             outside=None if folder is None else partial(take_outside_state, folder, source, keep=self.keeping(source, moved)),
         )
+        production.release_start = self.store.release_permission
+        return production
 
     @staticmethod
     def keeping(source: ContainerHost, moved: BackupFacts | None) -> Callable[[], None]:
@@ -424,9 +425,8 @@ class BedLanes(Lanes):
         )
 
     # After the ready notice only the operator's folder can change. Its backup check already passed in this request.
-    # A refused or held release takes the full path, which decides whether it ends or waits.
     def check_outside_folder(self, name: str, witness: Witness) -> None:
-        if self.store.release_permission(witness.generation) is not None:
+        if self.store.release_permission(witness.generation, starting=False) is not None:
             return
         if (folder := self.outside_folder(self.scratch, name, announced=True)) is not None:
             stopped_files(folder / "stopped", witness, earlier=False)
@@ -544,8 +544,7 @@ class BedLanes(Lanes):
                 taking_over=taking_over,
                 moved=moved,
             )
-            address = web_address_of(target.product, target.lane)
-            verdict = self.release_verdict(production, address, witness, first=first)
+            verdict = self.release_verdict(production, web_address_of(target.product, target.lane), witness, first=first)
             lane = production.read(Scope(lane=(target.product, target.lane), storage=False)).lane(target.product, target.lane)
             placed, forward = self.release_permission(source, lane, accepted, witness, verdict)
             serving, writes, closed_generation = self.release_source(accepted, lane, verdict, witness)
@@ -570,7 +569,6 @@ class BedLanes(Lanes):
             wait, reopened = self.store.release_backup_wait(witness.generation)
             save_wait = partial(self.store.record_release_backup_wait, witness.attempt)
             capture = self.release_capture(witness, wait, reopened=reopened)
-            route = lane.route
 
             check_host_backup = release_backup_check(
                 lambda: self.check_release_backup(
@@ -584,7 +582,7 @@ class BedLanes(Lanes):
                     first_database=first and description.database is not None,
                     shared_bot_host=description.single_instance,
                     capture=capture,
-                    in_maintenance=self.owns_maintenance(route, witness),
+                    in_maintenance=self.owns_maintenance(lane.route, witness),
                 ),
                 save_wait,
                 # The ready notice follows this request's passing check. Checking again after the outside writer stops
@@ -592,13 +590,14 @@ class BedLanes(Lanes):
                 checked=witness.outside_ready,
             )
 
-            recovering = (wait if not reopened else None) or self.interrupted_backup_wait(route, verdict, witness, check_host_backup)
-            if recovering is None and self.release_can_start(route, verdict, witness):
-                if accepted.addresses and accepted.addresses.previous_host != route.public_host:
+            recovering = (wait if not reopened else None) or self.interrupted_backup_wait(
+                lane.route, verdict, witness, check_host_backup
+            )
+            if recovering is None and self.release_can_start(lane.route, verdict, witness):
+                if accepted.addresses and accepted.addresses.previous_host != lane.route.public_host:
                     raise Stopped("The serving production address changed. Request a new release review.")
-                stopped = serving and serving.state == InstanceState.STOPPED and serving.container in witness.previous_stops
-                resuming = description.single_instance and (witness.outside_placed or stopped)
-                self.require_release_close(self.store.release_permission(witness.generation, starting=not resuming))
+                starting = not description.single_instance or production.starting_bot(serving, witness)
+                self.require_release_close(self.store.release_permission(witness.generation, starting=starting))
                 proof = self.require_release_start(
                     accepted, serving, witness.generation, partial(check_host_backup, before_close=True)
                 )

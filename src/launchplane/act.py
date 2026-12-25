@@ -572,10 +572,9 @@ class Lanes:
         read_move_product: Callable[[str], Product] | None = None,
         outside: Callable[[LaneBuild, Witness], None] | None = None,
         control_door: ControlDoor | None = None,
-        release_start: Callable[[str], str | None] = lambda _generation: None,
     ) -> None:
         self.host = host
-        self.release_start = release_start
+        self.release_start: Callable[[str], str | None] = lambda _generation: None
         self.outside = outside
         self.control_door = control_door
         self.proxy = proxy
@@ -1143,7 +1142,7 @@ class Lanes:
             if isinstance(action, steps.StartInstance | steps.StartStopped):
                 current = self.writer(target.product, target.lane, previous=previous_release[0] if previous_release else None)
                 previous = previous or current
-                self.pause_writer(current, by)
+                self.pause_writer(current, previous, by)
                 if self.outside is not None and isinstance(action, steps.StartInstance):
                     self.outside(action.target, by)
             event = take(action, by)
@@ -1236,9 +1235,18 @@ class Lanes:
         }
         return next((candidates[key] for key in by.previous_stops if key in candidates), None)
 
-    def pause_writer(self, current: RunningInstance | None, by: Witness) -> None:
-        starting = current.generation != by.generation if current else not (by.previous_stops or by.outside_placed)
-        if starting:
+    @staticmethod
+    def starting_bot(current: RunningInstance | None, by: Witness, previous: RunningInstance | None = None) -> bool:
+        if by.outside_ready:
+            return False
+        if current is None:
+            return previous is None
+        if current.state == InstanceState.STOPPED and current.container in by.previous_stops:
+            return False
+        return current.generation != by.generation
+
+    def pause_writer(self, current: RunningInstance | None, previous: RunningInstance | None, by: Witness) -> None:
+        if self.starting_bot(current, by, previous):
             self.require_release_close(self.release_start(by.generation))
         if current is None or current.lane is None:
             return

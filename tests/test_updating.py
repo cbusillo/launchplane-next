@@ -3,6 +3,7 @@ import sys
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import NamedTuple
 from unittest.mock import Mock, call, patch
@@ -16,12 +17,14 @@ from launchplane.act import (
     HostBackupWaiting,
     Lanes,
     NeedsOperator,
+    OutsideWriterWaiting,
     RefreshWaiting,
     ReleaseRecoveryWaiting,
     ReleaseWriteCheck,
     Stopped,
     Waiting,
 )
+from launchplane.bot_handoff import take_outside_state
 from launchplane.container_host import ContainerHost
 from launchplane.control_barrier import BarrierReceipt, BarrierUnproven
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
@@ -50,7 +53,7 @@ from launchplane.odoo import DestinationCheck, Odoo
 from launchplane.plan import FreshNames, Move, lane_data_set
 from launchplane.product import BackgroundService, Database, Product
 from launchplane.proxy import CheckFailed, kind_check_failure
-from launchplane.record import RELEASE_HELD, Event, Kept, Stands
+from launchplane.record import RELEASE_HELD, RELEASE_HOLD_CHANGED, Event, Kept, Stands
 from launchplane.steps import CloneDataSet, Outcome, Stop, Update
 from launchplane.telling import BOT_RESTART_REFUSED, EARLIER_CHECK, EARLIER_PROBLEM, NOBODY, Witness
 from launchplane.test_settings import TestingPolicy as Policy
@@ -68,6 +71,7 @@ from tests.pretend_host import (
     lanes_on,
 )
 from tests.recording_docker import as_docker_client
+from tests.test_bot_handoff import BOT, OUTSIDE_FILES, RELEASE, outside_bundle, outside_host, tar_with
 from tests.test_copying import DATABASE, SOURCE, brought_back, copy_of_d1, copy_on, first, frozen
 
 STOPPED = InstanceState.STOPPED
@@ -215,6 +219,21 @@ def test_a_hold_after_the_writer_stops_lets_the_switch_finish(live_release: Live
     writes = ReleaseWriteCheck(lambda _: None, lambda _: pytest.fail("Unexpected return."))
     result = lanes.move_with_backup(target, GENERATION, 1, first(), backup=(1, Mock()), writes=writes)
     assert result.outcome is Outcome.SWITCHED
+
+
+def test_a_hold_after_the_ready_notice_allows_only_a_verified_outside_handoff(tmp_path: Path) -> None:
+    host, files = outside_host([tar_with({})])
+    proxy = PretendProxy(PretendHost())
+    lanes = lanes_on(proxy, BOT)
+    lanes.outside = partial(take_outside_state, tmp_path, host)
+    lanes.release_start = Mock(return_value=RELEASE_HELD)
+    with pytest.raises(OutsideWriterWaiting):
+        lanes.move(RELEASE, GENERATION, 2, first(2, outside_ready=True))
+    assert not proxy.host.instances
+    outside_bundle(tmp_path, OUTSIDE_FILES)
+    result = lanes.move(RELEASE, GENERATION, 3, first(3, outside_ready=True))
+    assert result.outcome is Outcome.SWITCHED
+    files.put_archive.assert_called_once()
 
 
 def test_successive_overlay_releases_use_distinct_logins_on_the_plain_database(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2679,7 +2698,9 @@ def test_an_old_copy_left_half_deleted_with_no_database_server_never_keeps_the_n
     )
 
 
-def switched_bot_release(*, earlier_fails: bool) -> tuple[PretendProxy, str, Callable[[int, Witness], steps.MoveResult]]:
+def switched_bot_release(
+    *, earlier_fails: bool, hold: str | None = None
+) -> tuple[PretendProxy, str, Callable[[int, Witness], steps.MoveResult]]:
     proxy = PretendProxy(PretendHost())
     original = Product(health_path="/health", single_instance=True)
     lanes = lanes_on(proxy, original)
@@ -2693,6 +2714,7 @@ def switched_bot_release(*, earlier_fails: bool) -> tuple[PretendProxy, str, Cal
 
     def checked(container: str) -> None:
         if container != old:
+            lanes.release_start = Mock(return_value=hold)
             proxy.not_answering[web_address_of(target.product, target.lane)] = "No recent Discord acknowledgement."
         elif earlier_fails:
             proxy.failing.add(old)
@@ -2764,6 +2786,14 @@ def test_failure_on_resuming_a_switch_ends_the_request_without_touching_the_lane
         proxy.host.instances[old] = proxy.host.instances[old].model_copy(update={"state": STOPPED})
     assert_failed_switch(lanes, BUILD_A, Witness(generation=EARLIER, attempt=2))
     assert not proxy.host.actions
+
+
+@pytest.mark.parametrize("hold", [RELEASE_HELD, RELEASE_HOLD_CHANGED], ids=["release", "renewed-hotfix-hold"])
+def test_a_late_hold_cannot_block_the_old_bot_returning_in_the_same_attempt(hold: str) -> None:
+    proxy, old, release = switched_bot_release(earlier_fails=False, hold=hold)
+    result = release(1, first())
+    assert result.outcome is Outcome.PUBLIC_CHECK_FAILED
+    assert proxy.host.instances[old].state == InstanceState.RUNNING
 
 
 def test_a_switched_bot_release_ends_after_one_failed_restart() -> None:
