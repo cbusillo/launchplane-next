@@ -1224,6 +1224,46 @@ class TestReleaseReviews(HttpCase):
             self.assertEqual(stale.status_code, 409)
         self.assertIsNone(self.store.take_up(row.ids[0]))
 
+    def test_a_hold_after_maintenance_allows_the_accepted_build_to_switch(self) -> None:
+        row = self._accept_release()
+        generation = str(row.generation)
+        self.assertIsNotNone(self.store.take_up(row.ids[0]))
+        accepted = self.store.resolve_release(row)
+        if accepted is None:
+            self.fail("The accepted release is missing.")
+        route = WrittenRoute(instance.BACK_SOON, datetime.now(UTC), by=f"{generation} 1")
+        lane = LaneReading(str(row.product), "production", LaneRoute(None, route))
+        lanes = BedLanes(Mock(), Mock(), self.store)
+        production = lanes.release_lanes(str(row.product), accepted.description, lanes.scratch, Mock())
+        _, permission = lanes.release_permission(lanes.scratch, lane, accepted, Witness(generation=generation), Verdict.NONE)
+        _, writes = self.store.release_recovery(generation)
+        self.product.releases_held = True
+        self.assertEqual(production.release_start(generation), RELEASE_HELD)
+        self.assertIsNone(permission())
+        self.assertIsNone(writes.save("production 42|1.0|99"))
+        self.assertEqual(row.release_write_position, "production 42|1.0|99")
+
+    def test_a_changed_client_still_blocks_the_switch_after_maintenance(self) -> None:
+        row = self._accept_release()
+        self.assertIsNotNone(self.store.take_up(row.ids[0]))
+        _, writes = self.store.release_recovery(str(row.generation))
+        self.product["client_id"] = self.other["partner_id"]
+        self.assertTrue(writes.save("production 42|1.0|100"))
+        self.assertFalse(row.release_switch_sent)
+
+    def test_held_settings_wait_before_the_first_attempt(self) -> None:
+        row = self._odoo_settings_change(self._director())
+        self.product.releases_held = True
+        self.assertIsNone(self.store.take_up(row.ids[0]))
+        self.assertFalse(row["attempt_ids"])
+
+    def test_a_hold_cannot_strand_a_settings_change_in_maintenance(self) -> None:
+        row = self._odoo_settings_change(self._director())
+        self.assertIsNotNone(self.store.take_up(row.ids[0]))
+        self.product.releases_held = True
+        _, writes = self.store.release_recovery(str(row.generation))
+        self.assertIsNone(writes.save("production 42|1.0|99"))
+
     def test_changed_position_keeps_an_ordinary_release_available_for_director_retry(self) -> None:
         self._retry_after_write(self._accept_release(), self._director())
 
@@ -4436,7 +4476,6 @@ class TestReleaseReviews(HttpCase):
         accepted = AcceptedRelease(self.proof, self.store.description(self.product), BASELINE, False)
         newer = self.production_source.model_copy(update={"data_set": "new-production"})
         with (
-            patch.object(self.store, "release_permission", return_value=None),
             patch.object(lanes, "require_tested_release", return_value=self.proof),
             cast(TestCase, self).assertRaises(Stopped) as stopped,
         ):

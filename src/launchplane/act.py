@@ -572,8 +572,10 @@ class Lanes:
         read_move_product: Callable[[str], Product] | None = None,
         outside: Callable[[LaneBuild, Witness], None] | None = None,
         control_door: ControlDoor | None = None,
+        release_start: Callable[[str], str | None] = lambda _generation: None,
     ) -> None:
         self.host = host
+        self.release_start = release_start
         self.outside = outside
         self.control_door = control_door
         self.proxy = proxy
@@ -867,7 +869,7 @@ class Lanes:
         def take_step(action: Action, by: Witness) -> Event:
             nonlocal deferred
             if isinstance(action, steps.EditRoute) and action.to == BACK_SOON and action.was is None:
-                return self.take_release_close(take, action, by, forward, check_host_backup, resume_backup)
+                return self.take_release_close(take, action, by, check_host_backup, resume_backup)
             self.invalidate_backup_before_reopening(action, deferred, release_reopening)
             event = self.try_release_step(
                 take, action, by, check_copy_room, record_start_refusal=requested_rollback and product.guest_backup_only
@@ -1235,6 +1237,9 @@ class Lanes:
         return next((candidates[key] for key in by.previous_stops if key in candidates), None)
 
     def pause_writer(self, current: RunningInstance | None, by: Witness) -> None:
+        starting = current.generation != by.generation if current else not (by.previous_stops or by.outside_placed)
+        if starting:
+            self.require_release_close(self.release_start(by.generation))
         if current is None or current.lane is None:
             return
         by.hold()
@@ -1351,16 +1356,15 @@ class Lanes:
         take: Take,
         action: Action,
         by: Witness,
-        forward: Callable[[], str | None] | None,
         check_host_backup: Callable[[], None] | None,
         resume_backup: Callable[[], None] | None,
     ) -> Event:
-        self.require_release_close(forward() if forward else None)
+        self.require_release_close(self.release_start(by.generation))
         if check_host_backup is not None:
             check_host_backup()
         if resume_backup is not None:
             resume_backup()
-        self.require_release_close(forward() if forward else None)
+        self.require_release_close(self.release_start(by.generation))
         return take(action, by)
 
     @staticmethod
@@ -1539,9 +1543,9 @@ class Lanes:
         first_production: bool = False,
     ) -> Event:
         if action.empty_data:
-            self.require_release_close(forward() if forward else None)
             if check_host_backup is not None:
                 check_host_backup()
+            self.require_release_close(forward() if forward else None)
             if writes:
                 self.require_release_close(writes.save(""))
             elif forward:

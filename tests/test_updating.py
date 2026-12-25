@@ -4,6 +4,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import NamedTuple
 from unittest.mock import Mock, call, patch
 
 import pytest
@@ -15,6 +16,7 @@ from launchplane.act import (
     HostBackupWaiting,
     Lanes,
     NeedsOperator,
+    RefreshWaiting,
     ReleaseRecoveryWaiting,
     ReleaseWriteCheck,
     Stopped,
@@ -48,7 +50,7 @@ from launchplane.odoo import DestinationCheck, Odoo
 from launchplane.plan import FreshNames, Move, lane_data_set
 from launchplane.product import BackgroundService, Database, Product
 from launchplane.proxy import CheckFailed, kind_check_failure
-from launchplane.record import Event, Kept, Stands
+from launchplane.record import RELEASE_HELD, Event, Kept, Stands
 from launchplane.steps import CloneDataSet, Outcome, Stop, Update
 from launchplane.telling import BOT_RESTART_REFUSED, EARLIER_CHECK, EARLIER_PROBLEM, NOBODY, Witness
 from launchplane.test_settings import TestingPolicy as Policy
@@ -171,6 +173,48 @@ def test_canonical_check_applies_to_deploy_and_promote(monkeypatch: pytest.Monke
         assert checked
         assert result.outcome is Outcome.CHECK_FAILED
         assert proxy.loaded_to(address) == old
+
+
+class LiveRelease(NamedTuple):
+    lanes: Lanes
+    proxy: PretendProxy
+    web: str
+    target: LaneBuild
+
+
+@pytest.fixture(params=[TK, Product(single_instance=True, health_path="/health")], ids=["database", "bot"])
+def live_release(request: pytest.FixtureRequest) -> LiveRelease:
+    product: Product = request.param
+    old = BUILD_A.model_copy(update={"lane": "production", "run": product.run})
+    lanes, proxy, web = serving(old, product=product)
+    target = old.model_copy(update={"build": BUILD_B.build, "settings_revision": product.settings_revision})
+    return LiveRelease(lanes, proxy, web, target)
+
+
+def test_a_hold_during_preparation_keeps_the_old_writer_running(live_release: LiveRelease) -> None:
+    lanes, proxy, web, target = live_release
+    lanes.release_start = Mock(return_value=RELEASE_HELD)
+    with pytest.raises(RefreshWaiting):
+        lanes.move_with_backup(target, GENERATION, 1, first(), backup=(1, Mock()))
+    assert proxy.loaded_to(web_address_of(target.product, target.lane)) == web
+    assert proxy.host.instances[web].state == InstanceState.RUNNING
+
+
+def test_a_hold_after_the_writer_stops_lets_the_switch_finish(live_release: LiveRelease) -> None:
+    lanes, proxy, web, target = live_release
+
+    def permission(_generation: str) -> str | None:
+        if (
+            proxy.loaded_to(web_address_of(target.product, target.lane)) != web
+            or proxy.host.instances[web].state != InstanceState.RUNNING
+        ):
+            return RELEASE_HELD
+        return None
+
+    lanes.release_start = permission
+    writes = ReleaseWriteCheck(lambda _: None, lambda _: pytest.fail("Unexpected return."))
+    result = lanes.move_with_backup(target, GENERATION, 1, first(), backup=(1, Mock()), writes=writes)
+    assert result.outcome is Outcome.SWITCHED
 
 
 def test_successive_overlay_releases_use_distinct_logins_on_the_plain_database(monkeypatch: pytest.MonkeyPatch) -> None:

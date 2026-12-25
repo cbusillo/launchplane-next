@@ -1031,7 +1031,11 @@ class RequestStore:
         )
 
     @staticmethod
-    def release_refusal(product: ProductRecord, review: ReleaseReview, *, hold_revision: str = "") -> str | None:
+    def release_refusal(product: ProductRecord, review: ReleaseReview) -> str | None:
+        return RequestStore.review_refusal(product, review) or RequestStore.hold_refusal(product)
+
+    @staticmethod
+    def review_refusal(product: ProductRecord, review: ReleaseReview) -> str | None:
         if product["client_id"] != review["client_id"]:
             return "The recorded Client no longer authorizes this release."
         if not review._matches_production_use():  # pyright: ignore[reportPrivateUsage]
@@ -1042,18 +1046,28 @@ class RequestStore:
             return "This acceptance was superseded by a rollback."
         if review._was_rejected():  # pyright: ignore[reportPrivateUsage]
             return RELEASE_REJECTED
+        return None
+
+    @staticmethod
+    def hold_refusal(product: ProductRecord, hold_revision: str = "") -> str | None:
         if not product["releases_held"]:
             return None
         if not hold_revision:
             return RELEASE_HELD
         return None if hold_revision == release_hold_revision(product) else RELEASE_HOLD_CHANGED
 
-    def release_permission(self, generation: str) -> str | None:
+    def release_permission(self, generation: str, *, starting: bool = True) -> str | None:
         with self.transaction() as env:
             row = records(env, MoveRequest).search([("generation", "=", generation)], limit=1)
-            return self.check_release(row)
+            return self.check_release(row) if starting else self.release_authority(row)
 
     def check_release(self, row: MoveRequest) -> str | None:
+        if refusal := self.release_authority(row):
+            return refusal
+        hotfix = not row["rollback_of_id"] and row["release_review_id"].temporary_hotfix
+        return self.hold_refusal(row["product_id"], row["hotfix_hold_revision"] if hotfix else "")
+
+    def release_authority(self, row: MoveRequest) -> str | None:
         env = row.env
         product = row["product_id"]
         if not product:
@@ -1080,8 +1094,7 @@ class RequestStore:
             return "The temporary hotfix needs a recorded start from the Director."
         if row.stands == Stands.REPLACED:
             return "A newer accepted release replaced this request."
-        hold_revision = row["hotfix_hold_revision"] if not original and review.temporary_hotfix else ""
-        return self.address_refusal(release, product) or self.release_refusal(product, review, hold_revision=hold_revision)
+        return self.address_refusal(release, product) or self.review_refusal(product, review)
 
     @staticmethod
     def address_refusal(release: AcceptedRelease, product: ProductRecord) -> str | None:
@@ -1102,7 +1115,7 @@ class RequestStore:
             return "The product no longer declares a single-instance bot."
         if selected.odoo and not declared.odoo:
             return "The product no longer declares Odoo."
-        return RELEASE_HELD if product["releases_held"] else None
+        return None
 
     def keep_accepted(self, review: ReleaseReview, proof: ReleaseInvitation, actor: int, *, hold_revision: str = "") -> MoveRequest:
         env = review.env
@@ -1285,7 +1298,7 @@ class RequestStore:
         def save(position: str) -> str | None:
             with self.transaction() as transaction:
                 release = records(transaction, MoveRequest).search([("generation", "=", generation)], limit=1).ensure_one()
-                if refusal := self.check_release(release):
+                if refusal := self.release_authority(release):
                     return refusal
                 release.write({"release_write_position": position, "release_switch_sent": True})
                 return None
@@ -1767,7 +1780,7 @@ class RequestStore:
     def wait_for_release_hold(row: MoveRequest, now: datetime) -> bool:
         if (
             row.lane != "production"
-            or not (row["release_review_id"] or row["rollback_to_id"])
+            or not (row["release_review_id"] or row["rollback_to_id"] or row["settings_source_id"])
             or row["hotfix_hold_revision"]
             or not row["product_id"].releases_held
         ):
