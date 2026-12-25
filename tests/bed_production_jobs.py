@@ -7,6 +7,8 @@ from typing import Any
 from unittest.mock import patch
 from uuid import uuid4
 
+from docker.models.containers import Container
+
 from launchplane import steps
 from launchplane.act import Lanes, ReleaseWriteCheck, Scope
 from launchplane.container_host import ContainerHost
@@ -33,7 +35,14 @@ class Relay(StreamRequestHandler):
             command = line.split(maxsplit=1)[0].upper()
             if command == b"DATA":
                 self.wfile.write(b"354 body\\r\\n")
-                message = b"".join(iter(self.rfile.readline, b".\\r\\n"))
+                lines = []
+                for body_line in self.rfile:
+                    if body_line == b".\\r\\n":
+                        break
+                    lines.append(body_line)
+                else:
+                    return
+                message = b"".join(lines)
                 print(BytesParser(policy=policy.default).parsebytes(message)["Subject"], flush=True)
             elif command == b"QUIT":
                 self.wfile.write(b"221 bye\\r\\n")
@@ -142,21 +151,30 @@ class ObservedLanes(Lanes):
         return event
 
 
-def verify(host: ContainerHost, lanes: ObservedLanes, relay: str, expected: tuple[str, ...]) -> None:
+def verify(host: ContainerHost, lanes: ObservedLanes, relay: Container, expected: tuple[str, ...]) -> None:
     active = lanes.read(lanes.reading()).lane(*lanes.lane).active
     assert active is not None
     deadline = monotonic() + 100
+    subjects = list(expected)
+    sent = {key: [1, ["sent"]] for key in expected}
     received: list[str] = []
     result: dict[str, list[Any]] = {}
     while monotonic() < deadline:
         result = read_execution(host, active.container, expected)
-        received = host.client.containers.get(relay).logs().decode().splitlines()
-        if received == list(expected) and result == {key: [1, ["sent"]] for key in expected}:
-            print(json.dumps({"phase": expected[-1], "executions": result, "receipts": received}), flush=True)  # noqa: T201
-            return
-        assert len(received) <= len(expected) and all(value[0] <= 1 for value in result.values())
+        received = relay.logs(stderr=False).decode().splitlines()
+        if received != subjects[: len(received)] or any(value[0] > 1 for value in result.values()):
+            break
+        if received == subjects and result == sent:
+            break
         sleep(2)
-    raise AssertionError(f"{result!r} with SMTP receipts {received!r}")
+    diagnostics = relay.logs(stdout=False).decode(errors="replace").splitlines()
+    assert received == subjects and result == sent, (
+        f"{expected[-1]} did not run once. Expected {subjects!r}. Executions and mail states: {result!r}. "
+        f"SMTP receipt lines: {received!r}. Relay diagnostics: {diagnostics!r}."
+    )
+    print(  # noqa: T201
+        json.dumps({"phase": expected[-1], "executions": result, "receipts": received, "relay_diagnostics": diagnostics}), flush=True
+    )
 
 
 def release(lanes: ObservedLanes, description: Product, build: str, *, first: bool = False, rollback: bool = False) -> str:
@@ -194,7 +212,7 @@ def restart_jobs(host: ContainerHost, lanes: ObservedLanes, mark: str) -> None:
     host.client.containers.get(jobs.container).restart()
 
 
-def exercise(host: ContainerHost, product: str, description: Product, builds: tuple[str, str], relay: str) -> None:
+def exercise(host: ContainerHost, product: str, description: Product, builds: tuple[str, str], relay: Container) -> None:
     lanes = ObservedLanes(host, TraefikProxy(host, attached_address=host.address), product, description)
     try:
         lanes.source = release(lanes, description, builds[0], first=True)
@@ -241,14 +259,14 @@ def main() -> None:
             }
             for _attempt in range(50):
                 result = relay.exec_run(
-                    ["python3", "-c", f"from socket import create_connection; create_connection(('127.0.0.1', {MAIL_PORT})).close()"]
+                    ["python3", "-c", f"from smtplib import SMTP; SMTP('127.0.0.1', {MAIL_PORT}, timeout=1).quit()"]
                 )
                 if result.exit_code == 0:
                     break
                 sleep(0.2)
             else:
                 raise AssertionError("The disposable SMTP relay did not start.")
-            exercise(host, product, Product.model_validate(facts), (old, new), relay_name)
+            exercise(host, product, Product.model_validate(facts), (old, new), relay)
         finally:
             relay.remove(force=True)
 

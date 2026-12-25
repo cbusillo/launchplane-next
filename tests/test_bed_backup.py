@@ -179,6 +179,7 @@ def test_production_jobs_and_mail_run_once_through_release_restart_and_rollback(
     description = first_start_product(modules=("mail",)).model_dump(mode="json")
     fixture = json.dumps([description, build_of(RUN), build_of(LATER_RUN)])
     try:
-        odoo_exec("worker", "/venv/bin/python", "-", fixture, given=probe)
+        proof = odoo_exec("worker", "/venv/bin/python", "-", fixture, given=probe)
     except CalledProcessError as error:
-        pytest.fail(error.stderr or error.stdout, pytrace=False)
+        pytest.fail("\n".join(part for part in (error.stdout, error.stderr) if part), pytrace=False)
+    print(proof, end="")  # noqa: T201
