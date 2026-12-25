@@ -22,7 +22,7 @@ The question page follows the shape the Director tried on December 21, 2026:
 - The product and the headline, then why it matters, the recommended choice with its reason, the other choices, what a senior developer would say, and You do, By when and What I checked when the seat gave them. Empty parts do not show.
 - A small gray line with the seat, the question number and the date.
 - The conversation, oldest first, like a text thread: the seat's messages on the left, his on the right, each with who and when. His words show exactly as typed. A seat's reading and each answer show as a line in it, and a reading quotes the words it read unless it sits right under them.
-- One button per choice, recommended first, or **That's right** and **Not quite** while a reading waits. Once answered, "You answered:" and a quiet **Change answer** take their place; changing shows the answer being replaced beside the choices. Below them, one plain box with the placeholder "Or write back" and **Send**.
+- One button per choice, recommended first, or **That's right** and **Not quite** while a reading waits. Once answered, "You answered:" and a quiet **Change answer** take their place; changing shows the answer being replaced beside the choices. A question the seat took back shows "Withdrawn by the seat. No answer was recorded." instead of buttons, and the conversation holds the reason. Below them, one plain box with the placeholder "Or write back" and **Send**.
 - The page uses no Odoo chatter: no To, Cc, followers, attachments, notes or activities, and no message on a question sends an email or an inbox notice.
 
 From about 1200 pixels wide, the question and its answer buttons sit on the left and the conversation with its box on the right, each kept to about 75 characters a line. The conversation and its box stay in view while a long question scrolls, and the conversation scrolls on its own, opening at the newest message. Narrower screens keep one column. This is CSS only.
@@ -31,7 +31,7 @@ In the box, Enter sends on a computer and Shift+Enter or Alt+Enter starts a new 
 
 The answer area and the box are a small view widget, `launchplane_answer_box`, placed twice: once for the answer and once for the box. A native form cannot keep **Change answer** open without storing a status, and it saves the record before a button runs, which the Director cannot do. The widget checks for new messages every 5 seconds while the page is in view and reloads only when one arrived, so a seat's reply appears without a reload. Each open question page costs one small read every 5 seconds, and nothing while the page is hidden. After a change, its buttons ignore taps for 1.5 seconds so nothing new lands under a finger.
 
-One **Questions** menu holds **Needs you**, **With a seat** and **Answered**. Odoo's top bar opens a menu with entries as a dropdown, so Needs you is its first entry and Home links straight to it. Each is a native list showing product, question and since when. On a phone they show cards.
+One **Questions** menu holds **Needs you**, **With a seat** and **Settled**. Odoo's top bar opens a menu with entries as a dropdown, so Needs you is its first entry and Home links straight to it. Each is a native list showing product, question and since when. On a phone they show cards. Settled also marks each question Answered or Withdrawn.
 
 The page focuses no button when it opens. Odoo's read-only forms otherwise focus the first primary button, which draws its focus ring before anyone touches it.
 

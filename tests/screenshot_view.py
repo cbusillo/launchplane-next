@@ -106,6 +106,14 @@ questions = asks.create([
         ],
         "senior": "Rename it, and keep the old name as an alias for a week.",
     },
+    {
+        "product_id": products[0].id, "subject": "Close the shop's old order page?", "why": "Two order pages confuse customers.",
+        "choices": [
+            {"label": "Close it", "outcome": "Customers use the new page.", "recommended": True, "reason": "Few still use it."},
+            {"label": "Keep both", "outcome": "Both pages stay."},
+        ],
+        "senior": "Close it, and send old links to the new page.",
+    },
 ])
 
 
@@ -131,6 +139,7 @@ env["launchplane.decision"].with_user(seat).create({
 })
 director_says(questions[2], "How long would the move take?")
 env["launchplane.decision"].with_user(viewer)._decide(questions[3].with_user(viewer), "Rename it")
+questions[4].withdraw("Settled in chat: the old page stays until spring.")
 env.cr.commit()
 """
 

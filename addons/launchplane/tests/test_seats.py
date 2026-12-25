@@ -377,6 +377,7 @@ class TestSeats(HttpCase):
             self.assertEqual(self._rpc("mail.message", "read", ids=note.json(), fields=["body"]).status_code, HTTPStatus.FORBIDDEN)
             for method, arguments in (
                 ("message_post", {"body": "Outside the Seat.", "message_type": "comment"}),
+                ("withdraw", {"reason": "Outside the Seat."}),
                 ("action_choose", {"choice": 0}),
                 ("action_confirm_reading", {}),
             ):
