@@ -38,7 +38,7 @@ from launchplane.sizing import SIZE_SETTING
 from launchplane.telling import Witness
 from launchplane.worker import carried_out, failed_bot_restarts
 
-from .backup_work import adoption_can_retry, committed_adoption, failed_to_reopen, rollback_can_retry
+from .backup_work import committed_release, failed_to_reopen, release_can_retry, rollback_can_retry
 from .backups import ReleaseInvitation
 from .boundary import history_for_request, process_secrets, read_admission_gate
 from .controllers import bearer_get, bearer_post, current, has_browser_session, json_response
@@ -426,13 +426,13 @@ def retry_rollback(env: api.Environment, number: int, *, director_session: bool,
     )
 
 
-def retry_adoption(env: api.Environment, number: int, *, director_session: bool, forward: bool = False) -> http.Response:
+def retry_committed_release(env: api.Environment, number: int, *, director_session: bool, forward: bool = False) -> http.Response:
     if not director_session or not is_director(env):
         return error_response("Only the signed-in Director can try this release again.", HTTPStatus.FORBIDDEN)
     visible = operator_request(env, number)
     if not visible:
         return error_response("Launchplane could not find the release.", HTTPStatus.NOT_FOUND)
-    if not committed_adoption(visible.sudo()):
+    if not committed_release(visible.sudo()):
         return error_response("The release is no longer waiting for another check.", HTTPStatus.CONFLICT)
     if forward:
         return forward_operation(env, "cancel", {"number": number, "retry_adoption": True})
@@ -440,11 +440,11 @@ def retry_adoption(env: api.Environment, number: int, *, director_session: bool,
     with store.transaction() as transaction:
         row = records(transaction, MoveRequest).browse(number)
         lock_requests(row)
-        if not committed_adoption(row):
+        if not committed_release(row):
             return error_response("The release is no longer waiting for another check.", HTTPStatus.CONFLICT)
         if row.stands == Stands.DONE:
             return json_response({"request": number, "message": "The site already reopened on its new data."})
-        if adoption_can_retry(row):
+        if release_can_retry(row):
             if not try_lane_turn(transaction, str(row.product), str(row.lane)):
                 return error_response("The lane is still finishing its previous check. Try again in a moment.", HTTPStatus.CONFLICT)
             row.write({"needs_operator": False, "retry_at": False, "waiting_for": False, "error": False, "wait_error_digest": False})

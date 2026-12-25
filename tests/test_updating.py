@@ -28,6 +28,7 @@ from launchplane.instance import (
     LoadedRoute,
     PageFailure,
     PageState,
+    RunningInstance,
     Verdict,
     WrittenRoute,
     web_address_of,
@@ -2769,7 +2770,7 @@ def test_adoption_public_refusal_stops_candidate_on_its_current_pair(monkeypatch
             first(number),
             backup=(1, lambda _: None),
             first_production=True,
-            adoption_data=pair,
+            placed_data=pair,
             writes=ReleaseWriteCheck(
                 lambda position: positions.append(position), lambda _: pytest.fail("The old site cannot resume.")
             ),
@@ -2794,6 +2795,90 @@ def test_adoption_public_refusal_stops_candidate_on_its_current_pair(monkeypatch
     assert proxy.loaded_to(address) == result.container_receiving_visitors
     assert len(positions) == 1
     assert lead_rows == ["last legacy lead", "lead written just before public failure"]
+
+
+def change_closed_site(monkeypatch: pytest.MonkeyPatch, proxy: PretendProxy, winner: RunningInstance, fault: str) -> None:
+    host = proxy.host
+    if fault == "wrong image":
+        host.instances[winner.container] = winner.model_copy(update={"other_image": "unexpected"})
+    elif fault == "unknown writer":
+        host.instances["other"] = winner.model_copy(
+            update={"container": "other", "state": InstanceState.RUNNING, "generation": None}
+        )
+    elif fault == "gate changed":
+        monkeypatch.setattr(proxy.gate, "verdict", Mock(return_value=GateAnswer(Verdict.NONE)))
+    elif fault == "storage missing":
+        host.change_data_set(winner.product, "production", str(winner.data_set), storage_ready=False)
+
+
+@pytest.mark.parametrize("fault", ["wrong image", "unknown writer", "gate changed", "late refusal", "storage missing", "none"])
+def test_only_the_committed_web_can_reopen_on_the_database_that_took_a_write(monkeypatch: pytest.MonkeyPatch, fault: str) -> None:
+    facts = TK.model_dump(mode="json")
+    facts["odoo"]["production_jobs"] = {}
+    product = Product.model_validate(facts)
+    target = BUILD_B.model_copy(update={"lane": "production", "settings_revision": product.settings_revision})
+    lanes, proxy, old = serving(BUILD_A.model_copy(update={"lane": "production"}), product=product)
+    mount_release_overlays(monkeypatch, proxy)
+    host, address = proxy.host, web_address_of(target.product, target.lane)
+    previous = host.instances[old]
+    before = proxy.why_web_address_fails
+    writes: list[str] = []
+
+    def public(site: str, container: str, port: int = 80, health_path: str = "/") -> PageFailure | None:
+        if container in (old, BACK_SOON):
+            if container == BACK_SOON and writes and fault == "late refusal":
+                monkeypatch.setattr(proxy.gate, "verdict", Mock(return_value=GateAnswer(Verdict.NONE)))
+            return before(site, container, port, health_path)
+        assert proxy.loaded_to(site) == container
+        assert all(job.state == STOPPED for job in host.background_services.values())
+        writes.append(container)
+        return PageFailure(PageState.WRONG, "Wrong public page", container)
+
+    def changed(_position: str) -> None:
+        reason = "Written after switch"
+        raise NeedsOperator(reason)
+
+    def release(attempt: int) -> steps.MoveResult:
+        return lanes.move_with_backup(
+            target,
+            GENERATION,
+            attempt,
+            first(attempt),
+            backup=(1, lambda _: None),
+            original=product,
+            original_instance=host.instances[old],
+            placed_data=str(previous.data_set) if attempt > 1 else "",
+            writes=ReleaseWriteCheck(lambda _: None, changed),
+        )
+
+    monkeypatch.setattr(proxy, "why_web_address_fails", public)
+    with pytest.raises(NeedsOperator, match="Written after switch"):
+        release(1)
+    winner = host.instances[writes[0]]
+    assert winner.data_set == previous.data_set
+    assert winner.state == STOPPED
+    assert proxy.loaded_to(address) == BACK_SOON
+    host.actions.clear()
+    change_closed_site(monkeypatch, proxy, winner, fault)
+    with pytest.raises(NeedsOperator):
+        release(2)
+    assert proxy.loaded_to(address) == BACK_SOON
+    if fault == "late refusal":
+        assert f"start {winner.container}" in host.actions
+        assert proxy.written[address] == BACK_SOON
+        return
+    if fault != "none":
+        assert not host.actions
+        return
+    assert host.instances[winner.container].state == STOPPED
+    assert f"start {winner.container}" in host.actions
+    monkeypatch.setattr(proxy, "why_web_address_fails", before)
+    assert release(3).outcome == Outcome.SWITCHED
+    assert proxy.loaded_to(address) == winner.container
+    assert host.instances[winner.container].data_set == previous.data_set
+    assert [job.instance for job in host.background_services.values() if job.state != STOPPED] == [winner.container]
+    assert f"start {old}" not in host.actions
+    assert not any(action.startswith(("clone ", "update ", "start database ")) for action in host.actions)
 
 
 def test_public_failure_cannot_start_candidate_jobs_and_reopens_the_original_jobs(monkeypatch: pytest.MonkeyPatch) -> None:

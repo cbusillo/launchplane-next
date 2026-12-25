@@ -12,11 +12,11 @@ from pydantic import BaseModel
 
 from launchplane import steps
 from launchplane.act import (
-    AdoptionRecoveryWaiting,
     Cancelled,
     CouldNotPutBack,
     NeedsOperator,
     RefreshWaiting,
+    ReleaseRecoveryWaiting,
     ReturnedToLegacy,
     Stopped,
     Waiting,
@@ -441,7 +441,7 @@ class Worker:
                 came_to.error or "",
                 needs_operator=isinstance(wait, NeedsOperator),
                 waiting_for=wait.actor if isinstance(wait, RefreshWaiting) else None,
-                park_committed=isinstance(wait, AdoptionRecoveryWaiting),
+                park_committed=isinstance(wait, ReleaseRecoveryWaiting),
             )
             return True
         kept = self.record.read(request.id) if (came_to.stands, came_to.answer) == (Stands.FAILED, None) else None

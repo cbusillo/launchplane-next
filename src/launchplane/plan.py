@@ -350,7 +350,7 @@ class Move:
     backup_registration: int | None = None
     backup_capture: str | None = None
     first_production: bool = False
-    adoption_data: str = ""
+    placed_data: str = ""
     first_live_release: bool = False
     original: Product | None = None
     testing_settings_change: bool = False
@@ -375,10 +375,10 @@ class Move:
     def selected_data_set(self, fresh: str) -> str | Stop | None:
         if self.product.database is None:
             return None
-        if self.adoption_data:
-            if self.lane.data_set(self.adoption_data) is None:
+        if self.placed_data:
+            if self.lane.data_set(self.placed_data) is None:
                 return Stop("The accepted live pair is missing from the production lane.")
-            return self.adoption_data
+            return self.placed_data
         return lane_data_set(self.lane, fresh)
 
     def instance(self, container: str | None) -> RunningInstance | None:
@@ -528,7 +528,7 @@ def old_part_step(move: Move, kept: str | None, *, background_services_only: boo
 
 def in_service(move: Move) -> Action | Stop | None:
     lane, target = move.lane, move.target
-    if lane.route.in_maintenance and not move.adoption_data:
+    if lane.route.in_maintenance and not move.placed_data:
         return Stop(
             f"The routes file of {lane.web_address} points at the back "
             f"soon page. End maintenance first, with POST /lanes/{target.product}/{target.lane}/maintenance/end. Nothing was "
@@ -574,7 +574,11 @@ def public_failure(move: Move, serving: RunningInstance) -> Step[MoveResult] | N
         jobs_started = jobs_were_started(move, serving)
         if jobs_started and not any(isinstance(event, ReadPageAgain) and event.once for event in move.done):
             return ReadPageAgain(failure.why, once=True)
-        if failure.unconfirmed and not jobs_started:
+        if not jobs_started and move.placed_data:
+            rereads = sum(isinstance(event, ReadPageAgain) for event in move.done)
+            if rereads < (4 if failure.unconfirmed else 1):
+                return ReadPageAgain(failure.why, once=True)
+        elif failure.unconfirmed and not jobs_started:
             return ReadPageAgain(failure.why)
         if move.gate.verdict is Verdict.COMMITTED:
             why = f"The route switched to {serving.container}, but the public page failed verification: {failure.why}"
@@ -803,7 +807,7 @@ def move_check(move: Move, candidate: RunningInstance) -> Check:
         address = move.public_address if production else f"https://{move.target.public_host or move.lane.web_address}"
         url = urlsplit(address)._replace(path=odoo.website_path).geturl() if address else None
         check = replace(check, website_url=url, match_origin=production)
-    if move.adoption_data and odoo:
+    if move.first_production and move.placed_data and odoo:
         check = replace(check, command=odoo.check_data([], schema=True, stable=True))
     return check
 
@@ -857,7 +861,7 @@ def switch_or_check(
         bridge=move.product.bridge_sources,
         public_host=move.public_host,
         empty_data=empty_data and move.backup_registration is not None,
-        expected_route=move.lane.route.installed.rstrip("\n") if move.adoption_data else "",
+        expected_route=move.lane.route.installed.rstrip("\n") if move.placed_data else "",
     )
 
 
@@ -917,7 +921,7 @@ def put_lane_back(move: Move) -> Step[PutBack] | CannotPutBack:
         return step
     if not any(isinstance(event, Abandon) for event in move.done):
         return Abandon(move.lane.web_address, move.generation)
-    if move.adoption_data:
+    if move.placed_data:
         return Done(PutBack())
     if move.first_production:
         return discard_first_data(move) or put_back_or_what_is_left(move.judged, move.generation)
@@ -942,7 +946,7 @@ def decide_move(move: Move, cancel: Cancel | None = None) -> Step[MoveResult] | 
         return put_lane_back(move)
     if move.gate.verdict is Verdict.COMMITTED:
         return TooLate(too_late_to_cancel(move.lane.web_address)) if asked else finish_committed(move)
-    if move.first_production and not move.adoption_data and not move.lane.is_unopened(move.generation):
+    if move.first_production and not move.placed_data and not move.lane.is_unopened(move.generation):
         return Stop("Production gained a route or data outside this first release.")
     if asked:
         return Abandon(move.lane.web_address, move.generation) if move.lane.route.proxy_runs else StartProxy()

@@ -36,7 +36,6 @@ import launchplane.act as act
 import launchplane.git_host as git_host
 import launchplane.instance as instance
 from launchplane.act import (
-    AdoptionRecoveryWaiting,
     Cancelled,
     CouldNotPutBack,
     HostBackupWaiting,
@@ -44,6 +43,7 @@ from launchplane.act import (
     NeedsOperator,
     OutsideWriterWaiting,
     RefreshWaiting,
+    ReleaseRecoveryWaiting,
     ReturnedToLegacy,
     Stopped,
     Take,
@@ -964,7 +964,7 @@ class TestReleaseReviews(HttpCase):
                 lanes.adopt_on_host(production, source, target, accepted, proof, witness)
             reopen.assert_called_once_with(production, proof, witness)
 
-    def test_committed_adoption_keeps_recovery_available_after_a_storage_refusal(self) -> None:
+    def test_committed_release_keeps_recovery_available_after_a_storage_refusal(self) -> None:
         product = "live-adoption-fixture"
         witness = Witness(generation=instance.new_generation(), attempt=2)
         route = LaneRoute(
@@ -991,7 +991,7 @@ class TestReleaseReviews(HttpCase):
             patch.object(lanes, "stop_adoption_candidate") as stop,
             patch.object(lanes, "reopen_legacy") as reopen,
         ):
-            with cast(TestCase, self).assertRaisesRegex(AdoptionRecoveryWaiting, "source volume.*Try this release again"):
+            with cast(TestCase, self).assertRaisesRegex(ReleaseRecoveryWaiting, "source volume.*Try this release again"):
                 lanes.adopt_on_host(production, lanes.scratch, target, accepted, proof, witness)
             stop.assert_called_once()
             reopen.assert_not_called()
@@ -1129,8 +1129,7 @@ class TestReleaseReviews(HttpCase):
             self.fail("The worker could not resolve the accepted adoption.")
         self.assertEqual(accepted.invitation, invitation)
         self.assertFalse(accepted.first_production)
-        self._try_closed_adoption_again(request)
-        self._finish_production(request, data_set="adopted-fixture")
+        self._try_closed_release_again(request, data_set="adopted-fixture")
         with cast(TestCase, self).assertRaisesRegex(Refused, "no earlier verified release"):
             self.store.rollback_target(request)
         after = testing.copy({"build": BASELINE, "generation": instance.new_generation()})
@@ -1148,10 +1147,26 @@ class TestReleaseReviews(HttpCase):
         self._finish_production(next_request, data_set="adopted-fixture")
         self.assertEqual(self.store.rollback_target(next_request), request)
 
-    def _try_closed_adoption_again(self, request: MoveRequest) -> None:
+    def test_changed_position_keeps_an_ordinary_release_available_for_director_retry(self) -> None:
+        self._sign_in(self.client)
+        with (
+            patch.object(release_reviews, "call_operation", self._socket),
+            patch.object(release_reviews, "observe", return_value=self.reading),
+        ):
+            reply = self._post("accept")
+        self.assertEqual(reply.status_code, 202)
+        row = records(self.env, MoveRequest).browse(reply.json()["request"])
+        _, writes = self.store.release_recovery(str(row.generation))
+        self.assertIsNone(writes.save("production 42|1.0|99"))
+        with cast(TestCase, self).assertRaises(ReleaseRecoveryWaiting):
+            writes.verify("production 42|1.0|100")
+        self.assertFalse(row.release_rollback_verified)
+        self._try_closed_release_again(row, data_set="production")
+
+    def _try_closed_release_again(self, request: MoveRequest, *, data_set: str) -> None:
         taken = self.store.take_up(request.ids[0])
         if taken is None:
-            raise AssertionError("The accepted takeover did not start.")
+            self.fail("The accepted release did not start.")
         request.release_switch_sent = True
         self.store.leave_open(taken.attempt, "The proxy returned a different page.", needs_operator=True, park_committed=True)
         self.assertEqual(request.release_verdict, Verdict.COMMITTED)
@@ -1171,7 +1186,15 @@ class TestReleaseReviews(HttpCase):
         self.assertEqual(reopened.status_code, 202, reopened.text)
         self.assertEqual(repeated.json(), reopened.json())
         self.assertFalse(request.cancel_asked_at)
-        self.assertIsNotNone(self.store.take_up(request.ids[0]))
+        resolved = self.store.resolve_release(request)
+        self.assertTrue(resolved and resolved.switch_recorded)
+        self._finish_production(request, data_set=data_set)
+        attempts = request["attempt_ids"].ids
+        with patch.object(moves, "forward_operation", side_effect=forward):
+            done = self.url_open(url, data={"csrf_token": self.csrf_token()})  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+        self.assertEqual(done.status_code, 200)
+        self.assertIsNone(self.store.take_up(request.ids[0]))
+        self.assertEqual(request["attempt_ids"].ids, attempts)
 
     def test_empty_production_queues_only_an_explicit_prelaunch_release_of_the_tested_build(self) -> None:
         director = self._director()

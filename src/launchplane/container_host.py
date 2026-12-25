@@ -144,6 +144,7 @@ from launchplane.storage import DATA, OVERLAY_IMAGE, SCRUB_PATH, STORAGE_PATHS, 
 from launchplane.telling import NOBODY, Said, Witness
 from launchplane.test_settings import TestEndpoint
 
+WRITE_POSITION: Final = re.compile(r"(\S+ \d+)\|\d+\.\d+\|(\d+)")
 DOCKER_API_VERSION: Final = "1.47"
 ADDRESS_CHECKS_AT_ONCE: Final = 4
 DATABASE_CHECKS_AT_ONCE: Final = 6
@@ -245,6 +246,13 @@ class RunOptions:
 
 def endpoints(networks: dict[str, list[str]]) -> dict[str, EndpointConfig]:
     return {network: EndpointConfig(DOCKER_API_VERSION, aliases=aliases or None) for network, aliases in networks.items()}
+
+
+def can_reopen_database(saved: str, current: str) -> bool:
+    # Returning to the predecessor requires exact equality. The winner can survive a PostgreSQL restart.
+    before = WRITE_POSITION.fullmatch(saved)
+    after = WRITE_POSITION.fullmatch(current)
+    return bool(before and after and before[1] == after[1] and int(after[2]) >= int(before[2]))
 
 
 def data_set_labels(product: str, lane: str, data_set: str) -> dict[str, str]:
@@ -1721,15 +1729,18 @@ class ContainerHost:
                 "-d",
                 DATABASE_NAME,
                 "-c",
-                "SELECT extract(epoch FROM pg_postmaster_start_time()), pg_current_wal_insert_lsn() "
-                "WHERE NOT EXISTS (SELECT FROM pg_class WHERE relpersistence = 'u') "
-                "AND NOT EXISTS (SELECT FROM pg_prepared_xacts)",
+                (
+                    "SELECT system_identifier, extract(epoch FROM pg_postmaster_start_time()), "
+                    "pg_wal_lsn_diff(pg_current_wal_insert_lsn(), '0/0') FROM pg_control_system() "
+                    "WHERE NOT EXISTS (SELECT FROM pg_class WHERE relpersistence = 'u') "
+                    "AND NOT EXISTS (SELECT FROM pg_prepared_xacts)"
+                ),
             ],
         )
-        position = result.output.strip()
-        if not result.succeeded or not re.fullmatch(r"\d+\.\d+\|[A-F0-9]+/[A-F0-9]+", position):
+        position = f"{container} {result.output.strip()}"
+        if not result.succeeded or not WRITE_POSITION.fullmatch(position):
             raise ContainerHostError("The candidate database cannot establish a write position for safe rollback.")
-        return f"{container} {position}"
+        return position
 
     def create_database(
         self,

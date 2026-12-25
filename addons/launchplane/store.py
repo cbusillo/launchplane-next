@@ -16,7 +16,7 @@ from psycopg2 import OperationalError  # pyright: ignore[reportMissingModuleSour
 from psycopg2.extensions import make_dsn  # pyright: ignore[reportMissingModuleSource]
 
 import launchplane.git_host as git_host
-from launchplane.act import DATA_UPDATE_EXIT, NeedsOperator, ReleaseWriteCheck, Stopped
+from launchplane.act import DATA_UPDATE_EXIT, NeedsOperator, ReleaseRecoveryWaiting, ReleaseWriteCheck, Stopped
 from launchplane.adoption import Adoption
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
@@ -70,7 +70,7 @@ from launchplane.updating import MODULE_UPDATE_SUFFIX, NOT_FINISHED
 from launchplane.worker import SECONDS_BEFORE_TAKING_UP_AGAIN
 from launchplane.workflow import Publisher
 
-from .backup_work import adoption_can_retry, failed_to_reopen, production_backup_host
+from .backup_work import failed_to_reopen, production_backup_host, release_can_retry
 from .backups import (
     AcceptedRelease,
     AdoptionInvitation,
@@ -1296,9 +1296,10 @@ class RequestStore:
                         "Production is in maintenance on the candidate data. No write position was saved at the switch."
                     )
                 if release.release_write_position != position:
-                    raise NeedsOperator(
-                        "Production is in maintenance on the candidate data. Its write position changed after the switch."
-                    )
+                    reason = "Production is in maintenance on the candidate data. Its write position changed after the switch."
+                    if release["release_review_id"] or release["rollback_to_id"]:
+                        raise ReleaseRecoveryWaiting(reason)
+                    raise NeedsOperator(reason)
                 release.release_rollback_verified = True
 
         return name, ReleaseWriteCheck(save, verify, verified)
@@ -1670,7 +1671,7 @@ class RequestStore:
 
     @staticmethod
     def ready_for_turn(row: MoveRequest, now: datetime) -> bool:
-        if row.needs_operator and (row.error == PREVIOUS_RESTART_EXHAUSTED or adoption_can_retry(row)):
+        if row.needs_operator and (row.error == PREVIOUS_RESTART_EXHAUSTED or release_can_retry(row)):
             return False
         if row.needs_operator and failed_to_reopen(row):
             return bool(row.cancel_asked_at and not row.retry_at and row.waiting_for != "Director")
