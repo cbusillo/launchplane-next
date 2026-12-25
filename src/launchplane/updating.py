@@ -388,7 +388,7 @@ def finish_step(move: Move, cancel: steps.Cancel | None) -> Decided:
     step = plan.decide_move(move, cancel)
     if isinstance(step, Done) and isinstance(step.answer, MoveResult) and step.answer.outcome is Outcome.PUBLIC_CHECK_FAILED:
         serving = move.instance(move.gate.candidate)
-        if protected and not (serving and plan.jobs_were_started(move, serving)):
+        if protected and not (serving and plan.jobs_require_service(move, serving)):
             return steps.EditRoute(
                 move.lane.web_address,
                 BACK_SOON,
@@ -498,9 +498,9 @@ def other_writers(move: Move, candidate: RunningInstance, data: DataSet) -> bool
         return True
     if any(part != candidate and (part != old or part.state != InstanceState.STOPPED) for part in lane.instances):
         return True
+    owners = {(web.container, web.generation) for web in (candidate, old) if web}
     if any(
-        not old or part.instance != old.container or part.generation != old.generation or part.state != InstanceState.STOPPED
-        for part in lane.background_services
+        part.state != InstanceState.STOPPED or (part.instance, part.generation) not in owners for part in lane.background_services
     ):
         return True
     return any(
@@ -527,7 +527,7 @@ def reopen_winner(move: Move) -> Decided:
         or other_writers(move, candidate, data)
         or move.judged.of_kind(Kind.NOT_QUIET)
         or not lane.route.back_soon_runs
-        or lane.route.public_host != move.public_host
+        or lane.route.public_host not in (move.public_host, move.previous_public_host)
         or move.destination_refusal
         or any(problem.kind != Kind.STOPPED for problem in move.judged.about_instance(candidate))
     ):

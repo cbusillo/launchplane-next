@@ -1445,7 +1445,8 @@ class Lanes:
         if isinstance(action, steps.EditRoute) and action.was == BACK_SOON and action.to not in (None, BACK_SOON):
             if forward is not None and (refusal := forward()):
                 return steps.CheckRefused(action.to, refusal)
-            host = action.public_host or action.web_address
+            closed = self.proxy.read().route_of(action.web_address)
+            host = closed.public_host or action.web_address
             if failure := self.proxy.why_web_address_fails(host, BACK_SOON):
                 return steps.CheckRefused(action.to, failure.why)
             if self.gate(witness).verdict(action.web_address, witness.generation) != GateAnswer(Verdict.COMMITTED, action.to):

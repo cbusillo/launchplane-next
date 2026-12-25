@@ -559,8 +559,9 @@ def background_service_step(judged: Judgement, start: StartBackgroundService, do
     return AwaitBackgroundService(own.container) if watched else Retire(own.container)
 
 
-def jobs_were_started(move: Move, serving: RunningInstance) -> bool:
-    if not move.product.has_production_jobs(move.lane.lane):
+def jobs_require_service(move: Move, serving: RunningInstance) -> bool:
+    # Adoption can only reopen the same site. Its jobs stop with it even after an interrupted start.
+    if (move.first_production and move.placed_data) or not move.product.has_production_jobs(move.lane.lane):
         return False
     return (
         background_service_container_of(serving.container) in move.previous_starts
@@ -571,7 +572,7 @@ def jobs_were_started(move: Move, serving: RunningInstance) -> bool:
 
 def public_failure(move: Move, serving: RunningInstance) -> Step[MoveResult] | None:
     if failure := move.lane.web_address_failure:
-        jobs_started = jobs_were_started(move, serving)
+        jobs_started = jobs_require_service(move, serving)
         if jobs_started and not any(isinstance(event, ReadPageAgain) and event.once for event in move.done):
             return ReadPageAgain(failure.why, once=True)
         if not jobs_started and move.placed_data:

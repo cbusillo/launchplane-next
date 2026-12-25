@@ -2733,9 +2733,12 @@ def test_an_earlier_bot_that_came_back_healthy_can_still_be_reopened_after_a_lat
 
 
 def test_adoption_public_refusal_stops_candidate_on_its_current_pair(monkeypatch: pytest.MonkeyPatch) -> None:
-    target = BUILD_A.model_copy(update={"lane": "production", "settings_revision": TK.settings_revision})
+    facts = TK.model_dump(mode="json")
+    facts["odoo"]["production_jobs"] = {}
+    product = Product.model_validate(facts)
+    target = BUILD_A.model_copy(update={"lane": "production", "settings_revision": product.settings_revision})
     proxy = PretendProxy(PretendHost())
-    lanes = lanes_on(proxy, TK)
+    lanes = lanes_on(proxy, product)
     address = web_address_of(target.product, target.lane)
     proxy.route(address, BACK_SOON)
     pair = "adopted-fixture"
@@ -2795,6 +2798,14 @@ def test_adoption_public_refusal_stops_candidate_on_its_current_pair(monkeypatch
     assert proxy.loaded_to(address) == result.container_receiving_visitors
     assert len(positions) == 1
     assert lead_rows == ["last legacy lead", "lead written just before public failure"]
+    assert any(part.state == InstanceState.RUNNING for part in proxy.host.background_services.values())
+    repaired = False
+    with pytest.raises(NeedsOperator, match="fixture public failure"):
+        attempt(4)
+    assert proxy.loaded_to(address) == BACK_SOON
+    assert all(part.state == STOPPED for part in proxy.host.background_services.values())
+    repaired = True
+    assert attempt(5).data_set == pair
 
 
 def change_closed_site(monkeypatch: pytest.MonkeyPatch, proxy: PretendProxy, winner: RunningInstance, fault: str) -> None:
@@ -2816,7 +2827,9 @@ def test_only_the_committed_web_can_reopen_on_the_database_that_took_a_write(mon
     facts = TK.model_dump(mode="json")
     facts["odoo"]["production_jobs"] = {}
     product = Product.model_validate(facts)
-    target = BUILD_B.model_copy(update={"lane": "production", "settings_revision": product.settings_revision})
+    target = BUILD_B.model_copy(
+        update={"lane": "production", "settings_revision": product.settings_revision, "public_host": "new.example.invalid"}
+    )
     lanes, proxy, old = serving(BUILD_A.model_copy(update={"lane": "production"}), product=product)
     mount_release_overlays(monkeypatch, proxy)
     host, address = proxy.host, web_address_of(target.product, target.lane)
@@ -2829,7 +2842,7 @@ def test_only_the_committed_web_can_reopen_on_the_database_that_took_a_write(mon
             if container == BACK_SOON and writes and fault == "late refusal":
                 monkeypatch.setattr(proxy.gate, "verdict", Mock(return_value=GateAnswer(Verdict.NONE)))
             return before(site, container, port, health_path)
-        assert proxy.loaded_to(site) == container
+        assert proxy.loaded_to(address) == container
         assert all(job.state == STOPPED for job in host.background_services.values())
         writes.append(container)
         return PageFailure(PageState.WRONG, "Wrong public page", container)
@@ -2847,6 +2860,7 @@ def test_only_the_committed_web_can_reopen_on_the_database_that_took_a_write(mon
             backup=(1, lambda _: None),
             original=product,
             original_instance=host.instances[old],
+            previous_public_host=None,
             placed_data=str(previous.data_set) if attempt > 1 else "",
             writes=ReleaseWriteCheck(lambda _: None, changed),
         )
@@ -2875,6 +2889,7 @@ def test_only_the_committed_web_can_reopen_on_the_database_that_took_a_write(mon
     monkeypatch.setattr(proxy, "why_web_address_fails", before)
     assert release(3).outcome == Outcome.SWITCHED
     assert proxy.loaded_to(address) == winner.container
+    assert proxy.read().route_of(address).public_host == target.public_host
     assert host.instances[winner.container].data_set == previous.data_set
     assert [job.instance for job in host.background_services.values() if job.state != STOPPED] == [winner.container]
     assert f"start {old}" not in host.actions

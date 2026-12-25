@@ -467,9 +467,17 @@ class BedLanes(Lanes):
             return self.move_adoption(target, accepted, proof.adoption, witness)
         try:
             return self.move_accepted_release(target, accepted, witness)
-        except (NeedsOperator, ContainerHostError, ProxyError) as error:
-            if not accepted.switch_recorded:
+        except (Stopped, ContainerHostError, ProxyError) as error:
+            if not accepted.switch_recorded or accepted.description.guest_backup_only:
                 raise
+            try:
+                with self.production_lane(target.product, witness.generation) as production:
+                    if production is None:
+                        raise Waiting(str(error)) from error
+                    route = production.read(ROUTES_ONLY).proxy.route_of(web_address_of(target.product, target.lane))
+            except (Stopped, ContainerHostError, ProxyError) as unread:
+                raise Waiting(str(unread)) from error
+            self.require_closed_route(route, witness, error)
             raise ReleaseRecoveryWaiting(str(error)) from error
 
     def release_permission(
@@ -735,15 +743,18 @@ class BedLanes(Lanes):
         self.reopen_legacy(production, proof, witness)
         raise ReturnedToLegacy(f"{error} The unchanged legacy site is back in service.") from error
 
-    def hold_committed_adoption(
-        self, production: Lanes, route: LaneRoute, product: str, witness: Witness, error: Exception
-    ) -> Never:
+    def require_closed_route(self, route: LaneRoute, witness: Witness, error: Exception) -> None:
         if isinstance(error, RefreshWaiting):
             raise error
         if not self.owns_maintenance(route, witness):
             raise Waiting(f"The committed site will be checked again. {error}") from error
-        if not is_loaded_as_written(route):
+        if not is_loaded_as_written(route) or route.sends_visitors_to != BACK_SOON:
             raise Waiting("Waiting for Back soon to load before stopping the new site.") from error
+
+    def hold_committed_adoption(
+        self, production: Lanes, route: LaneRoute, product: str, witness: Witness, error: Exception
+    ) -> Never:
+        self.require_closed_route(route, witness, error)
         try:
             scope = Scope(lane=(product, "production"), storage=False)
             lane = production.read(scope).lane(product, "production")
