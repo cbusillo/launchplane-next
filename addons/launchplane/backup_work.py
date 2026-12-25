@@ -96,7 +96,7 @@ def database_recovery(row: MoveRequest) -> bool:
         row
         and row.lane == "production"
         and row.product != CONTROL_PRODUCT
-        and (row["rollback_to_id"] or row["release_review_id"].temporary_hotfix)
+        and (row["rollback_to_id"] or row["release_review_id"])
         and product_description(row["accepted_description"]).database is not None
     )
 
@@ -151,6 +151,11 @@ def holds_current_data(row: MoveRequest) -> bool:
         and (waits_for_director or row.stands == Stands.REPLACED)
         and product_description(row["accepted_description"]).database is not None
     )
+
+
+def can_replace_with(closed: MoveRequest, build: str) -> bool:
+    previous = closed["rollback_of_id"] or closed["release_review_id"]["baseline_id"]
+    return (build != closed.build or never_switched(closed)) and (build != previous.build or holds_current_data(closed))
 
 
 def release_can_retry(row: MoveRequest) -> bool:

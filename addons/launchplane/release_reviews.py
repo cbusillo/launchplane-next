@@ -43,7 +43,7 @@ from launchplane.secret_boundary import JsonValue
 from launchplane.worker import SECONDS_BEFORE_TAKING_UP_AGAIN
 
 from . import store as request_store
-from .backup_work import ProductionStorage, closed_release, current_production
+from .backup_work import ProductionStorage, can_replace_with, closed_release, current_production
 from .backups import (
     AdoptionInvitation,
     Backup,
@@ -228,7 +228,7 @@ def release_origin(product: Product, lane: LaneReading, build: str, *, hotfix: b
     if not hotfix or not lane.route.in_maintenance:
         return current_production(lane), ""
     failed, original = closed_release(product, lane)
-    if failed.build == build:
+    if not can_replace_with(failed, build):
         raise ReviewNotReady("Put a different fix on Testing and let it pass its checks.", "Testing operator")
     return original, str(failed.generation)
 

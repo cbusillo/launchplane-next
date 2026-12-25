@@ -5744,9 +5744,15 @@ class TestReleaseReviews(HttpCase):
             production.read.return_value.lane.return_value = lane
             pending.release_verdict = Verdict.COMMITTED
             self.assertEqual(release_reviews.review_baseline(self.env, self.product, observed, True).build, observed.baseline)
-            pending.release_verdict = False
+            with cast(TestCase, self).assertRaises(ReviewNotReady):
+                release_reviews.release_origin(self.product, lane, str(pending.build), hotfix=True)
+            pending.write({"release_verdict": Verdict.ABANDONED, "release_rollback_verified": False})
             pending.record_end(Stands.FAILED, {"error": "Unexpected host error"})
             self.assertEqual(release_reviews.release_origin(self.product, lane, fix, hotfix=True), (stopped, pending.generation))
+            self.assertEqual(
+                release_reviews.release_origin(self.product, lane, str(pending.build), hotfix=True), (stopped, pending.generation)
+            )
+            pending.write({"release_verdict": False, "release_rollback_verified": True})
             opened = hotfix.hotfix_from_session(actor, values)
             self.assertEqual(opened.status, 202, opened.body)
             production.fence.assert_called_once_with(original.product, "production", pending.generation, taken.attempt)
@@ -6255,10 +6261,9 @@ class TestReleaseReviews(HttpCase):
             }
         )
         review = fixture.original["release_review_id"]
-        review.temporary_hotfix = True
-        hotfix = model.create(base | {"build": fixture.original.build, "release_review_id": review.id})
+        release = model.create(base | {"build": fixture.original.build, "release_review_id": review.id})
         now = datetime.now(UTC)
-        for row in (rollback, hotfix):
+        for row in (rollback, release):
             records(self.env, AttemptRecord).create({"request_id": row.id, "ended": "failed", "ended_at": now.replace(tzinfo=None)})
 
         fix = HotfixTarget("fixture@sha256:" + "c" * 64, "Restore checkout")
@@ -6270,14 +6275,20 @@ class TestReleaseReviews(HttpCase):
             (Stands.WORKING, FAILED_TO_REOPEN, True, False),
             (Stands.WORKING, "An earlier write could not be checked.", True, True),
         )
-        for failed in (rollback, hotfix):
-            other = hotfix if failed == rollback else rollback
+        for failed, temporary in ((rollback, False), (release, False), (release, True)):
+            review.temporary_hotfix = temporary
+            other = release if failed == rollback else rollback
             other.stands = Stands.REPLACED
             for stands, recorded, source, unverified_switch in cases:
                 for has_route in (False, True):
-                    for tested in (fix, None):
+                    for tested in (fix, HotfixTarget(str(failed.build), "Retry checkout"), None):
                         with self.subTest(
-                            rollback=failed == rollback, recorded=recorded, source=source, tested=tested, route=has_route
+                            rollback=failed == rollback,
+                            temporary=temporary,
+                            recorded=recorded,
+                            source=source,
+                            tested=tested,
+                            route=has_route,
                         ):
                             failed.write(
                                 {
