@@ -2831,7 +2831,8 @@ def test_a_release_reaches_the_sign_in_provider_only_after_the_public_check_even
     assert result.outcome is Outcome.SWITCHED
     new = result.container_receiving_visitors
     assert new is not None
-    assert networks_when_checked and egress_name(new) not in networks_when_checked[0]
+    [checked, *_later] = networks_when_checked
+    assert egress_name(new) not in checked
     assert egress_name(new) in proxy.host.instances[new].networks
 
 

@@ -342,7 +342,7 @@ A production website has no way out until its product declares one. Odoo asks th
 signs in, so a site with provider sign-in needs that provider's hostname and address under `odoo.production_connections`:
 
 ```json
-"production_connections": {"staff_sign_in": {"hostname": "login.example.com", "address": "203.0.113.10"}}
+{"odoo": {"production_connections": {"staff_sign_in": {"hostname": "login.example.com", "address": "203.0.113.10"}}}}
 ```
 
 The rules for destinations are those of `production_jobs.connections`. The declaration holds no key. The provider's settings,
