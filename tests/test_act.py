@@ -25,7 +25,7 @@ from launchplane.judge import Condition, Work
 from launchplane.product import Product, ProductError
 from launchplane.proxy import TraefikProxy
 from launchplane.record import Asked, Attempt, Event, Kept, Stands
-from launchplane.steps import MaintenanceOutcome, Outcome, Retire, RetireOutcome
+from launchplane.steps import Command, MaintenanceOutcome, Outcome, Retire, RetireOutcome
 from launchplane.telling import NOBODY, Witness
 from launchplane.worker import Worker
 from tests.pretend_host import (
@@ -747,7 +747,12 @@ def test_a_retry_never_restarts_an_earlier_bot_that_already_failed_its_heartbeat
     _, proxy = lanes_serving(BUILD_A, "a")
     lanes = lanes_on(proxy, Product(single_instance=True, health_path="/health"))
     proxy.failing.add("site-testing-0")
-    retry = Witness(generation=GENERATION, attempt=2, previous_stops=("a",), failed_bot_restarts=frozenset({"a"}))
+    retry = Witness(
+        generation=GENERATION,
+        attempt=2,
+        previous_commands=((Command(verb="stop", container="a"), True),),
+        failed_bot_restarts=frozenset({"a"}),
+    )
     with pytest.raises(Stopped, match="earlier restart"):
         lanes.move(BUILD_B, GENERATION, 2, retry)
     assert "start a" not in proxy.host.actions
@@ -813,7 +818,11 @@ def test_a_retry_after_an_early_return_recovers_the_earlier_bot_not_its_own_stop
             proxy.failing.add(container)
 
     proxy.while_checking = fails_unless_earlier
-    retry = Witness(generation=GENERATION, attempt=2, previous_stops=("a", "site-testing-0"))
+    retry = Witness(
+        generation=GENERATION,
+        attempt=2,
+        previous_commands=tuple((Command(verb="stop", container=name), True) for name in ("a", "site-testing-0")),
+    )
     result = lanes.move(BUILD_B, GENERATION, 2, retry)
     assert result.outcome == Outcome.CHECK_FAILED
     assert proxy.host.instances["a"].state is InstanceState.RUNNING

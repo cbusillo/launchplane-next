@@ -960,7 +960,7 @@ class BedLanes(Lanes):
             if not reopened and not self.owns_maintenance(route, witness):
                 check_serving_route(lane, proof)
                 return
-            parts = source_parts(source, proof, paused=True, returning=witness.previous_starts)
+            parts = source_parts(source, proof, paused=True, returning=witness.commanded("start"))
             self.stop_adoption_candidate(production, lane, witness)
             source.start_part(proof.database.container, witness)
             legacy = source_layout(parts[proof.database.container], parts[proof.web.container])
@@ -1945,7 +1945,7 @@ class BedLanes(Lanes):
                 if (
                     accepted
                     and accepted.description.single_instance
-                    and by.previous_stops
+                    and by.commanded("stop")
                     and (problem := self.restore_stopped_bot(production, product, generation, by, keep_closed=accepted.rollback))
                 ):
                     left.append(problem)
@@ -1960,13 +1960,13 @@ class BedLanes(Lanes):
         self, production: Lanes, name: str, generation: str, by: Witness, *, keep_closed: bool = False
     ) -> str | None:
         original, _ = self.store.release_recovery(generation)
-        if original not in by.previous_stops:
+        if original not in by.commanded("stop"):
             return None
         lane = production.read(Scope(lane=(name, "production"), storage=False)).lane(name, "production")
         if keep_closed and lane.route.in_maintenance:
             return None
         previous = current_production(lane)
-        if previous.container != original or (previous.state is InstanceState.RUNNING and original not in by.previous_starts):
+        if previous.container != original or (previous.state is InstanceState.RUNNING and original not in by.commanded("start")):
             return None
         if original in by.failed_bot_restarts:
             if previous.state is not InstanceState.STOPPED:

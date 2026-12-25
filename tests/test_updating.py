@@ -53,7 +53,7 @@ from launchplane.odoo import DestinationCheck, Odoo
 from launchplane.plan import FreshNames, Move, lane_data_set
 from launchplane.product import BackgroundService, Database, Product
 from launchplane.proxy import CheckFailed, kind_check_failure
-from launchplane.record import RELEASE_HELD, RELEASE_HOLD_CHANGED, Event, Kept, Stands
+from launchplane.record import RELEASE_HELD, RELEASE_HOLD_CHANGED, Event, Kept, Reply, Stands
 from launchplane.steps import CloneDataSet, Outcome, Stop, Update
 from launchplane.telling import BOT_RESTART_REFUSED, EARLIER_CHECK, EARLIER_PROBLEM, NOBODY, Witness
 from launchplane.test_settings import TestingPolicy as Policy
@@ -221,25 +221,49 @@ def test_a_hold_after_the_writer_stops_lets_the_switch_finish(live_release: Live
     assert result.outcome is Outcome.SWITCHED
 
 
+def interrupted_bot(old: str, *, returned: bool, interrupted_again: bool = False) -> Witness:
+    commands = [
+        steps.Command(verb="stop", container=old),
+        steps.Command(verb="start", container="candidate"),
+        steps.Command(verb="stop", container="candidate"),
+        steps.Command(verb="start", container=old),
+    ]
+    if interrupted_again:
+        commands.append(steps.Command(verb="stop", container=old))
+    events = [
+        Event(
+            id=index,
+            at=datetime.now(UTC),
+            attempt=1,
+            did=command.line,
+            error=None,
+            command=command,
+            outcome=Reply(made=True) if command.container != old or command.verb != "start" or returned else None,
+        )
+        for index, command in enumerate(commands)
+    ]
+    return next_attempt([], commands=events)
+
+
 @pytest.mark.parametrize("state", [InstanceState.RUNNING, InstanceState.STOPPED])
 def test_a_returned_bot_cannot_be_replaced_under_a_hold_even_if_it_exits(state: InstanceState) -> None:
     lanes, proxy, old = serving(RELEASE, product=BOT)
     proxy.host.change_part(old, state)
     target = RELEASE.model_copy(update={"build": "bot:replacement", "settings_revision": BOT.settings_revision})
     lanes.release_start = Mock(return_value=RELEASE_HELD)
-    by = first(2, previous_stops=(old, "candidate"), previous_starts=("candidate", old))
     with pytest.raises(RefreshWaiting):
-        lanes.move_with_backup(target, GENERATION, 2, by, backup=(1, Mock()))
+        lanes.move_with_backup(target, GENERATION, 2, interrupted_bot(old, returned=True), backup=(1, Mock()))
     assert proxy.loaded_to(web_address_of(target.product, target.lane)) == old
 
 
-def test_a_hold_allows_finishing_a_second_interruption_after_the_bot_was_returned() -> None:
+@pytest.mark.parametrize("returned", [False, True], ids=["unanswered-restart", "second-stop"])
+def test_a_hold_allows_finishing_an_unresolved_bot_handoff(*, returned: bool) -> None:
     lanes, proxy, old = serving(RELEASE, product=BOT)
     proxy.host.change_part(old, STOPPED)
     target = RELEASE.model_copy(update={"build": "bot:replacement", "settings_revision": BOT.settings_revision})
     lanes.release_start = Mock(return_value=RELEASE_HELD)
-    by = first(3, previous_stops=(old, "candidate", old), previous_starts=("candidate", old))
-    result = lanes.move_with_backup(target, GENERATION, 3, by, backup=(1, Mock()))
+    by = interrupted_bot(old, returned=returned, interrupted_again=returned)
+    result = lanes.move_with_backup(target, GENERATION, 2, by, backup=(1, Mock()))
     assert result.outcome is Outcome.SWITCHED
 
 
@@ -251,7 +275,7 @@ def test_a_hold_cannot_strand_a_started_replacement_when_the_old_bot_was_down() 
         lanes.move_with_backup(target, GENERATION, 1, first(), backup=(1, Mock()))
     [replacement] = [part for part in proxy.host.instances.values() if part.state == InstanceState.RUNNING]
     lanes.release_start = Mock(return_value=RELEASE_HELD)
-    result = lanes.move_with_backup(target, GENERATION, 2, first(2, previous_starts=(replacement.container,)), backup=(1, Mock()))
+    result = lanes.move_with_backup(target, GENERATION, 2, next_attempt([], started_part=replacement.container), backup=(1, Mock()))
     assert result.outcome is Outcome.SWITCHED
     assert proxy.loaded_to(web_address_of(target.product, target.lane)) == result.container_receiving_visitors
 
@@ -2775,14 +2799,16 @@ def switched_bot_release(
 
 # The next attempt's witness is made by the worker from what this request's record kept: what it told, and the parts it
 # stopped and started.
-def next_attempt(told: list[tuple[str, str | None]], *, stopped_part: str = "", started_part: str = "") -> Witness:
+def next_attempt(
+    told: list[tuple[str, str | None]], *, stopped_part: str = "", started_part: str = "", commands: Sequence[Event] = ()
+) -> Witness:
 
     events = [Mock(did=did, error=error, command=None) for did, error in told]
     for verb, part in (("stop", stopped_part), ("start", started_part)):
         if part:
             events.append(Mock(did=f"{verb} {part}", error=None, command=Mock(verb=verb, container=part), is_own=True))
     record = Mock()
-    record.read.return_value = Mock(events=events, cancel_asked_at=None)
+    record.read.return_value = Mock(events=[*events, *commands], cancel_asked_at=None)
     record.cancel_asked.return_value = False
     worker = Worker(record, Mock(), Mock())
     with patch.object(worker, "reading_back"):

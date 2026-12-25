@@ -1221,7 +1221,8 @@ class Lanes:
 
     # This request's own candidates are stopped too when a move returns early; they are never the earlier writer.
     def previous_writer(self, name: str, lane: str, generation: str, by: Witness) -> RunningInstance | None:
-        if not by.previous_stops:
+        stops = by.commanded("stop")
+        if not stops:
             return None
         candidates = {
             part.container: part
@@ -1233,15 +1234,16 @@ class Lanes:
             and not part.is_update
             and not part.other_image
         }
-        return next((candidates[key] for key in by.previous_stops if key in candidates), None)
+        return next((candidates[key] for key in stops if key in candidates), None)
 
     @staticmethod
     def resuming_bot(writer: RunningInstance | None, by: Witness) -> bool:
         if writer and writer.state != InstanceState.STOPPED:
             return writer.generation == by.generation
-        if writer and by.previous_starts[-1:] == (writer.container,):
-            return by.previous_stops.count(writer.container) > by.previous_starts.count(writer.container)
-        return bool(by.previous_stops or by.previous_starts or by.outside_ready)
+        for command, confirmed in reversed(by.previous_commands):
+            if confirmed:
+                return writer is None or command.verb != "start" or command.container != writer.container
+        return bool(by.previous_commands or by.outside_ready)
 
     def pause_writer(self, current: RunningInstance | None, previous: RunningInstance | None, action: Action, by: Witness) -> None:
         if isinstance(action, steps.StartInstance) and not self.resuming_bot(current or previous, by):
@@ -1616,7 +1618,7 @@ class Lanes:
             attempt,
             verdict,
             earlier_problems=by.earlier_problems,
-            previous_starts=by.previous_starts,
+            previous_starts=by.commanded("start"),
         )
 
     def refresh(self, request: Request, attempt: int, witness: Witness = NOBODY) -> MoveResult:
