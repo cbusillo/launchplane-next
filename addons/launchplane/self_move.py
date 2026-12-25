@@ -911,7 +911,7 @@ class BedLanes(Lanes):
         ready = storage.overlay("adoption-begin", data_set, "record", owner, witness.generation, receipt)
         if ready != "ready":
             folder = storage.directory(data_set)
-            fence_loader(source, folder / "incoming", product.database.image)
+            fence_loader(source, folder / "incoming")
             witness.hold()
             storage.overlay("adoption-reset", data_set, "record", owner, witness.generation)
             load_stopped_pair(source, legacy, product.database.image, folder / "incoming", hold=witness.hold)
@@ -1021,7 +1021,7 @@ class BedLanes(Lanes):
         description = production.read_product(lane.product)
         if description.database is not None:
             name = f"adopted-{witness.generation}"
-            fence_loader(production.host, production.host.lane_storage().directory(name) / "incoming", description.database.image)
+            fence_loader(production.host, production.host.lane_storage().directory(name) / "incoming")
         production.host.discard_restores(lane.product, lane.lane, witness.generation)
 
     def private_destination_proof(
