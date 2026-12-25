@@ -82,8 +82,9 @@ def candidate_step(move: Move, copy: DataSet) -> steps.Action | Stop:
         if isinstance(scope, steps.ReadOdooUpdate):
             return scope
         if scope:
+            container = f"{move.fresh.container}{MODULE_UPDATE_SUFFIX}"
             return steps.Update(
-                move.target, f"{move.fresh.container}{MODULE_UPDATE_SUFFIX}", use, Odoo.update_command(scope), move.generation
+                move.target, container, use, Odoo.update_command(scope), move.generation, keep_fields=move.replacing_unhealthy
             )
     return plan.private_destination_step(move, use) or steps.StartInstance(move.target, move.fresh.container, use, move.generation)
 

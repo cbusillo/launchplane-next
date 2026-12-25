@@ -1,16 +1,19 @@
 import time
 from collections.abc import Callable, Generator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import astuple, dataclass, field, replace
 from datetime import UTC, datetime
 from functools import cache, partial
 from time import monotonic
 from typing import Any, Final, Literal, Protocol
 
+from pydantic import TypeAdapter
+
 from launchplane import copying, maintenance, plan, steps, updating
 from launchplane.container_host import ContainerHost, PartStopped
 from launchplane.control_barrier import BarrierBusy, BarrierReceipt, BarrierUnproven, ControlDoor, ControlWriteBarrier, DoorNotOpen
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
+from launchplane.data_set import Ask, psql_command
 from launchplane.docker_answers import CommandResult, ContainerHostError, ContainerHostRefused, observing
 from launchplane.gate import ALREADY, LOST, GateAddressTaken, GateRouteChanged
 from launchplane.gate import Answer as GateAnswer
@@ -344,6 +347,33 @@ def private_check_failure(name: str) -> str:
     return f"The private check for {name} did not confirm the production destination."
 
 
+# The stopped source and its fresh copy are identical here. Count all fields in one scan per table, without reading values out.
+STORED_FIELDS: Final = r"""
+SELECT CASE WHEN :before THEN format('SELECT json_build_array(%L, %L, json_strip_nulls(row_to_json(r))) FROM
+    (SELECT %s FROM public.%I HAVING count(*) > 0) r', c.relname, coalesce(m.name->>'en_US', c.relname),
+    string_agg(format('CASE WHEN count(%I)>0 THEN %L END AS %I',
+                      a.attname, coalesce(f.field_description->>'en_US', a.attname), a.attname), ','), c.relname)
+    ELSE format('SELECT %L', json_build_array(c.relname, '', json_object_agg(a.attname, ''))) END
+FROM pg_class c JOIN pg_attribute a ON a.attrelid=c.oid
+LEFT JOIN public.ir_model m ON replace(m.model, '.', '_')=c.relname
+LEFT JOIN public.ir_model_fields f ON f.model_id=m.id AND f.name=a.attname
+WHERE c.relnamespace='public'::regnamespace AND c.relkind IN ('r','p')
+  AND a.attnum>0 AND NOT a.attisdropped AND m.transient IS NOT TRUE
+GROUP BY c.oid, m.id
+\gexec
+"""
+
+
+def stored_fields(host: InstanceHost, database: str, *, before: bool) -> dict[str, tuple[str, dict[str, str]]]:
+    setup = "BEGIN READ ONLY; SET LOCAL ROLE app; SET LOCAL search_path=pg_catalog;"
+    row = TypeAdapter(tuple[str, str, dict[str, str]])
+    with suppress(ContainerHostError, ValueError):
+        read = host.run_in(database, psql_command(Ask(setup + STORED_FIELDS), before=str(before)))
+        if read.succeeded:
+            return {table: (name, fields) for table, name, fields in map(row.validate_json, read.output.splitlines())}
+    return {}
+
+
 # A lost reply is no answer: only what the command itself answered says the update failed.
 def run_update(host: InstanceHost, action: steps.Update, by: Witness) -> steps.UpdateRefused | None:
     if action.private_destination:
@@ -351,10 +381,22 @@ def run_update(host: InstanceHost, action: steps.Update, by: Witness) -> steps.U
             confirmed = host.run_once(action, by).succeeded
         except ContainerHostRefused:
             confirmed = False
-        if confirmed:
-            return None
-        return steps.UpdateRefused(action.container, private_check_failure(action.private_destination))
+        return None if confirmed else steps.UpdateRefused(action.container, private_check_failure(action.private_destination))
+    database = action.use.database_container
+    saved = stored_fields(host, database, before=True) if action.keep_fields else None
+    if saved == {}:
+        return steps.StorageRefused(action.container, "Couldn't check what people saved before the update.")
     ran = host.run_once(action, by)
+    if ran.succeeded and saved:
+        if not (present := stored_fields(host, database, before=False)):
+            return steps.StorageRefused(action.container, "Couldn't check what the requested version kept.")
+        for table, (name, fields) in saved.items():
+            missing = fields.keys() - present.get(table, ("", {}))[1].keys()
+            if table not in present or missing:
+                loss = f"{name} records" if table not in present else f"{fields[min(missing)]} on {name} records"
+                version = action.target.build.rsplit(":", 1)[-1][:12]
+                reason = f"Version {version} would erase {loss}. Test a fix that keeps this data and start a hotfix."
+                return steps.StorageRefused(action.container, reason)
     if ran.succeeded:
         return None
     prefix = "The testing service check, run in " if action.testing_endpoints else DATA_UPDATE_EXIT

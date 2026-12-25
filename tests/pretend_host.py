@@ -227,7 +227,10 @@ class PretendHost:
     def read_odoo_update(self, action: ReadOdooUpdate) -> ReadOdooUpdate:
         return replace(action, modules=self.odoo_update_modules)
 
-    def run_in(self, _container: str, _command: list[str]) -> CommandResult:
+    @staticmethod
+    def run_in(_container: str, command: list[str]) -> CommandResult:
+        if "psql" in command:
+            return CommandResult(0, '["sample_order","Order",{"id":"ID"}]')
         return CommandResult(0, "")
 
     def start_instance(

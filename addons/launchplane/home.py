@@ -36,6 +36,7 @@ from launchplane.record import ATTEMPTED, COMMAND_HISTORY_PREFIX, Stands
 from launchplane.running import InstanceAnswer, LaneAnswer, WebAddressJudged
 from launchplane.steps import PREVIOUS_CHECK_PROBLEM
 from launchplane.steps import Outcome as MoveOutcome
+from launchplane.telling import CHECK_SAVED_FIELDS
 from launchplane.updating import FAILED_TO_REOPEN
 
 from . import inventory
@@ -631,8 +632,11 @@ def missing_installed_addon(move: MoveRequest, error: str) -> bool:
 
 def recovery_failure_reason(move: MoveRequest, target: str, previous: str) -> str:
     error = str(move.error or "")
+    # A failed restart can leave the request waiting with no final answer.
+    problem = next((event.error for event in move["attempt_ids"]["event_ids"] if event.did == CHECK_SAVED_FIELDS), None)
     if error in REOPEN_FAILURES:
-        return f"{previous} couldn't run on today's data." if previous else FAILED_TO_REOPEN
+        reason = f"{previous} couldn't run on today's data." if previous else FAILED_TO_REOPEN
+        return f"{problem} {reason}" if problem else reason
     if error in RESTART_FAILURES:
         return f"{previous or 'The previous version'} couldn't restart."
     answer: dict[str, Any] = move["answer"] or {}
@@ -641,7 +645,7 @@ def recovery_failure_reason(move: MoveRequest, target: str, previous: str) -> st
         failed = (
             f"{attempted} didn't pass its checks."
             if answer.get("outcome") == MoveOutcome.CHECK_FAILED
-            else f"The update to {attempted} did not finish."
+            else problem or f"The update to {attempted} did not finish."
         )
         return f"{failed} {previous or 'The previous version'} still has a check problem from before maintenance."
     match answer.get("outcome"):
@@ -662,6 +666,8 @@ def recovery_failure_reason(move: MoveRequest, target: str, previous: str) -> st
         case _:
             if missing_installed_addon(move, error):
                 return f"{target or 'The earlier version'} is missing an installed add-on."
+            if problem or (move["rollback_to_id"] and answer.get("outcome") == MoveOutcome.NOT_UPDATED):
+                return str(problem or "The earlier version couldn't keep today's data and changes. Test a fix and start a hotfix.")
             return "Launchplane couldn't tell why."
 
 

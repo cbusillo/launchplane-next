@@ -109,7 +109,7 @@ from launchplane.steps import (
     Switch,
     Switched,
 )
-from launchplane.telling import NOBODY, PREVIOUS_RESTART_EXHAUSTED, Witness
+from launchplane.telling import CHECK_SAVED_FIELDS, NOBODY, PREVIOUS_RESTART_EXHAUSTED, Witness
 from launchplane.updating import FAILED_TO_REOPEN, NOT_FINISHED
 from launchplane.worker import Worker, of_every_attempt
 
@@ -6124,6 +6124,21 @@ class TestReleaseReviews(HttpCase):
         self.assertIsNone(self.store.take_up(undo.ids[0]))
         self.assertEqual(undo.stands, Stands.WAITING)
 
+    def test_a_rollback_counts_zero_false_and_blank_as_saved_but_allows_a_column_full_of_nulls_to_disappear(self) -> None:
+        self.env.cr.execute(  # pyright: ignore[reportUnknownMemberType]
+            "CREATE TABLE sample_quote AS SELECT 0 AS amount, false AS paid, '' AS note, NULL::text AS unused"
+        )
+        for before in (True, False):
+            query = act.STORED_FIELDS.partition("\\gexec")[0].replace(":before", "TRUE" if before else "FALSE")
+            self.env.cr.execute(query)  # pyright: ignore[reportUnknownMemberType]
+            statements = [row[0] for row in self.env.cr.fetchall()]
+            [sample] = [statement for statement in statements if "sample_quote" in statement]
+            self.env.cr.execute(sample)  # pyright: ignore[reportUnknownMemberType]
+            [result] = self.env.cr.fetchall()
+            table = result[0] if before else json.loads(result[0])
+            expected = {"amount", "paid", "note"} if before else {"amount", "paid", "note", "unused"}
+            self.assertEqual(set(table[2]), expected)
+
     def test_recovery_failures_show_only_the_reason_the_worker_established(self) -> None:
         from launchplane.record import Reply as CommandReply
         from launchplane.steps import PREVIOUS_CHECK_PROBLEM, Command
@@ -6246,6 +6261,59 @@ class TestReleaseReviews(HttpCase):
         line = progress(rollback, active, None, True)
         self.assertTrue(line.endswith(f"{recovery.version(active)} couldn't restart."), line)
         self.assertNotIn("Trying", line)
+
+        loss = "Version 42 would erase Quantity on Order records."
+        records(self.env, EventRecord).create({"attempt_id": attempt.id, "did": CHECK_SAVED_FIELDS, "error": loss})
+        rollback.write({"stands": Stands.FAILED, "error": private_error, "answer": {"outcome": Outcome.NOT_UPDATED}})
+        line = progress(rollback, active, now, maintenance=False)
+        self.assertIn(loss, line)
+        self.assertNotIn("private-postgres", line)
+
+    def test_refusing_a_hotfix_that_would_erase_data_keeps_start_hotfix_on_an_open_or_closed_site(self) -> None:
+        original, reading = self._tested_hotfix(records(self.env, ReleaseReview).browse(self.number))
+        actor = self.env(user=self._director().ids[0], su=False)
+        name = str(self.product.name)
+        values: dict[str, JsonValue] = {"product": name, "build": BASELINE, "reason": "Fix checkout.", "key": "restore"}
+        with patch.object(hotfix, "observe", return_value=reading):
+            reply = hotfix.hotfix_from_session(actor, values)
+        self.assertEqual(reply.status, 202, reply.body)
+        number = cast(int, cast(dict[str, JsonValue], reply.body)["request"])
+        taken = self.store.take_up(number)
+        if taken is None:
+            self.fail("The hotfix did not start.")
+        failed = records(self.env, MoveRequest).browse(number)
+        self.store.release_recovery(str(failed.generation), original.container)
+        problem = "Version 41 would erase Amount on Order records."
+        self.store.note(taken.attempt, CHECK_SAVED_FIELDS, problem)
+        self.store.end(taken.attempt, Stands.FAILED, {"outcome": Outcome.NOT_UPDATED}, problem, decided=Verdict.NONE)
+        failed.invalidate_recordset()
+        lane = cast(
+            LaneRecovery, self.env["launchplane.lane"].new({"product_id": self.product.id, "product": name, "lane": "production"})
+        )
+        site = instance.web_address_of(name, "production")
+        live = InstanceAnswer.model_validate(original.model_dump() | {"receives_visitors_for": site})
+        tested = HotfixTarget(str(failed.build), "Restore checkout")
+        for closed in (False, True):
+            address = WebAddressJudged(
+                web_address=site,
+                product=name,
+                lane="production",
+                sends_to_container=instance.BACK_SOON if closed else original.container,
+                answers=not closed,
+                shows_back_soon_page=closed,
+                maintenance_generation=str(failed.generation) if closed else None,
+                error=None,
+                says="",
+                standing=Standing.ON_PURPOSE if closed else Standing.GOOD,
+            )
+            screen = self._production_recovery(lane, address, None if closed else live, tested=tested)
+            self.assertEqual(screen.hotfix, tested)
+            self.assertIn(problem, progress(screen.latest, screen.live, screen.confirmed, screen.maintenance))
+            if closed:
+                failed.write({"stands": Stands.WORKING, "error": FAILED_TO_REOPEN, "needs_operator": True, "answer": False})
+                waiting = self._production_recovery(lane, address, tested=tested)
+                self.assertEqual(waiting.hotfix, tested)
+                self.assertIn(problem, progress(waiting.latest, waiting.live, waiting.confirmed, waiting.maintenance))
 
     def test_every_offline_recovery_failure_offers_an_action_or_a_next_step(self) -> None:
         fixture = self._rollback_fixture()

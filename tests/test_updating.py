@@ -59,7 +59,7 @@ from launchplane.product import BackgroundService, Database, Product
 from launchplane.proxy import CheckFailed, kind_check_failure
 from launchplane.record import RELEASE_HELD, RELEASE_HOLD_CHANGED, Event, Kept, Reply, Stands
 from launchplane.steps import CloneDataSet, Outcome, Stop, Update
-from launchplane.telling import BOT_RESTART_REFUSED, EARLIER_CHECK, EARLIER_PROBLEM, NOBODY, Witness
+from launchplane.telling import BOT_RESTART_REFUSED, CHECK_SAVED_FIELDS, EARLIER_CHECK, EARLIER_PROBLEM, NOBODY, Witness
 from launchplane.test_settings import TestingPolicy as Policy
 from launchplane.worker import Worker, failed_bot_restarts
 from tests.odoo_product import BUILD_A, BUILD_B, TK
@@ -1498,9 +1498,20 @@ def refuse_connections(host: PretendHost, _container: str) -> None:
             host.change_database(database.container, accepts_connections=False)
 
 
+def report_order_fields(monkeypatch: pytest.MonkeyPatch, host: PretendHost, *, removed: bool) -> None:
+    answers = iter(['["orders","Order",{"amount":"Amount"}]', '["orders","",{"id":""}]'])
+    read = host.run_in
+
+    def fields(container: str, command: list[str]) -> CommandResult:
+        return CommandResult(0, next(answers)) if removed and "psql" in command else read(container, command)
+
+    monkeypatch.setattr(host, "run_in", fields)
+
+
 @pytest.mark.parametrize(
     "how",
     [
+        "its update would erase saved values",
         "its check fails after the merge",
         "its backup cannot be read",
         "it is cancelled after its backup could not be read",
@@ -1558,6 +1569,8 @@ def test_a_failed_replacement_never_reopens_the_site_it_replaces(monkeypatch: py
             raise HostBackupWaiting(BackupRefusal.UNREAD)
 
     proxy.while_checking = fail_after_the_merge
+    losing_data = how == "its update would erase saved values"
+    report_order_fields(monkeypatch, proxy.host, removed=losing_data)
     fix = candidate.model_copy(update={"build": "fixture@sha256:" + "c" * 64})
 
     def replace_it() -> steps.MoveResult:
@@ -1572,6 +1585,7 @@ def test_a_failed_replacement_never_reopens_the_site_it_replaces(monkeypatch: py
             writes=writes,
             closed_generation=GENERATION,
             source_stays_closed=True,
+            replacing_unhealthy=True,
         )
 
     if how == "it is cancelled after its backup could not be read":
@@ -1581,6 +1595,7 @@ def test_a_failed_replacement_never_reopens_the_site_it_replaces(monkeypatch: py
         result = replace_it()
         assert result.outcome is (Outcome.CHECK_FAILED if "check" in how else Outcome.NOT_UPDATED)
         assert updating.STAYS_CLOSED in str(result.error)
+        assert ("Amount" in str(result.error)) == losing_data
     assert proxy.loaded_to(public_address) == BACK_SOON
     assert proxy.host.instances[old].state is InstanceState.STOPPED
     assert [part.generation for part in proxy.host.instances.values()] == [replaced.generation]
@@ -2395,9 +2410,11 @@ def test_a_refused_candidate_returns_the_serving_version_with_its_previous_kind_
     previous_command = odoo.check_data(odoo.modules, schema=True, stable=True)
     cancelled = False
 
+    run_in = proxy.host.run_in
+
     def answer_kind(container: str, command: list[str]) -> CommandResult:
         found = container == old and tuple(command) == previous_command and fault_state != "new fault"
-        return CommandResult(1, fault) if found else CommandResult(0, "")
+        return CommandResult(1, fault) if found else run_in(container, command)
 
     check = proxy.check_instance
 
@@ -2456,6 +2473,84 @@ def test_a_refused_candidate_returns_the_serving_version_with_its_previous_kind_
     assert proxy.gate.verdict(address, GENERATION).verdict is Verdict.NONE
     assert any(fault in str(event.args[1]) for event in tell.call_args_list)
     assert fault in (answer.error or "")
+
+
+@pytest.mark.parametrize(
+    ("kind", "lost"),
+    [
+        ("rollback", "table"),
+        ("rollback", "field"),
+        ("rollback", "unreadable before"),
+        ("rollback", "unreadable after"),
+        ("rollback", "nothing"),
+        ("hotfix", "field"),
+        ("hotfix", "nothing"),
+        ("release", "field"),
+    ],
+)
+def test_recovery_keeps_populated_storage_while_an_accepted_release_can_remove_it(
+    monkeypatch: pytest.MonkeyPatch, kind: str, lost: str
+) -> None:
+    current = BUILD_B.model_copy(update={"lane": "production"})
+    lanes, proxy, old = serving(current)
+    mount_release_overlays(monkeypatch, proxy)
+    original = proxy.host.instances[old]
+    target = BUILD_A.model_copy(update={"lane": "production", "settings_revision": TK.settings_revision})
+    read = proxy.host.run_in
+    databases: list[str] = []
+    updated: list[str] = []
+    run = proxy.host.run_once
+
+    def update(action: Update, by: Witness) -> CommandResult:
+        updated.append(action.use.database_container)
+        return run(action, by)
+
+    def fields(container: str, command: list[str]) -> CommandResult:
+        if "psql" not in command:
+            return read(container, command)
+        databases.append(container)
+        if lost == ("unreadable after" if updated else "unreadable before"):
+            return CommandResult(1, "private failure")
+        if updated and lost == "table":
+            return CommandResult(0, '["other","",{"id":""}]')
+        if updated and lost == "field":
+            return CommandResult(0, '["sample_order","",{"id":""}]')
+        return CommandResult(0, '["sample_order","Order",{"id":"ID","amount":"Amount"}]')
+
+    monkeypatch.setattr(proxy.host, "run_in", fields)
+    monkeypatch.setattr(proxy.host, "run_once", update)
+    tell = Mock()
+    answer = lanes.move_with_backup(
+        target,
+        GENERATION,
+        1,
+        first(tell=tell),
+        backup=(11, Mock()),
+        original=TK,
+        original_instance=original,
+        requested_rollback=kind == "rollback",
+        replacing_unhealthy=kind == "hotfix",
+        writes=ReleaseWriteCheck(lambda _: None, lambda _: None),
+    )
+    if lost == "unreadable before":
+        assert not updated
+    else:
+        assert len(updated) == 1
+        assert databases == ([] if kind == "release" else updated * 2)
+    if lost == "nothing" or kind == "release":
+        assert answer.outcome == Outcome.SWITCHED
+        return
+    assert answer.outcome == Outcome.NOT_UPDATED
+    assert answer.container_receiving_visitors == proxy.loaded_to(answer.web_address) == old
+    assert proxy.host.instances[old].data_set == original.data_set
+    assert proxy.gate.verdict(answer.web_address, GENERATION).verdict is Verdict.NONE
+    [problem] = [event.args[1] for event in tell.call_args_list if event.args[0] == CHECK_SAVED_FIELDS]
+    assert problem in str(answer.error)
+    assert "private failure" not in problem
+    if lost in {"table", "field"}:
+        assert target.build.rsplit(":", 1)[-1][:12] in problem
+        assert "Order" in problem
+        assert ("Amount" in problem) == (lost == "field")
 
 
 @pytest.mark.parametrize("live_readable", [True, False])

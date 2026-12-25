@@ -179,9 +179,7 @@ def maintenance_request(owner: MoveRequest, latest: MoveRequest) -> MoveRequest:
     return owner
 
 
-REPLACE_THIS_BUILD = (
-    "To replace this build, put a fixed build or the earlier build on Testing and let it pass its checks. Then start a hotfix."
-)
+REPLACE_THIS_BUILD = "Put a fix that keeps today's data on Testing. Once it passes its checks, start a hotfix."
 
 
 def offline_guidance(row: MoveRequest, *, handover: bool) -> tuple[str, bool]:
@@ -225,7 +223,8 @@ def progress(row: MoveRequest, live: MoveRequest, confirmed_at: datetime | None,
         if rollback and not maintenance and confirmed_at and live == previous:
             return f"Rollback failed. {reason} {version(live)} is still live."
         failure = "Hotfix failed." if maintenance and not rollback and failed_to_reopen(row) else f"{action} failed."
-        return f"{failure} {reason}"
+        closed = rollback and maintenance and not row.release_switch_sent and failed_to_reopen(row)
+        return f"Site closed. Retry {version(previous)} or start a tested hotfix. {reason}" if closed else f"{failure} {reason}"
     if row.stands in ACTIVE:
         return waiting_line(row, action, ongoing)
     if row.stands == Stands.CANCELLED:

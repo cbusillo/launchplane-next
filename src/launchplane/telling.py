@@ -95,6 +95,7 @@ NOBODY: Final = Witness()
 
 # Ends the line of a change that puts a lane back. What a cancel put back is told from these lines.
 TO_PUT_BACK: Final = ", to put the lane back"
+CHECK_SAVED_FIELDS: Final = "check that the update keeps the saved fields"
 EARLIER_CHECK: Final = "read the earlier version before maintenance "
 EARLIER_PROBLEM: Final = "check the earlier version for an already reported problem "
 
@@ -176,6 +177,8 @@ def told(action: Action, event: Event) -> tuple[str, str | None]:
     match event:
         case steps.GiveUp(why=why) if isinstance(action, steps.VerifyReleaseBackup | steps.Switch):
             return named(action), why
+        case steps.StorageRefused(report=report):
+            return CHECK_SAVED_FIELDS, report
         case steps.Refused(report=report):
             return named(action), report
         case steps.LogRead(unreadable=unreadable):

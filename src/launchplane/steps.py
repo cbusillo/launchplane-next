@@ -307,6 +307,7 @@ class Update:
     testing_endpoints: tuple[TestEndpoint, ...] = ()
     secret_scan: bool = False
     private_destination: str | None = None
+    keep_fields: bool = False
 
 
 @dataclass(frozen=True)
@@ -493,6 +494,10 @@ class CopyRefused(Refused):
 
 
 class UpdateRefused(Refused):
+    pass
+
+
+class StorageRefused(UpdateRefused):
     pass
 
 
