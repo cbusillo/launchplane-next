@@ -1235,18 +1235,9 @@ class Lanes:
         }
         return next((candidates[key] for key in by.previous_stops if key in candidates), None)
 
-    @staticmethod
-    def starting_bot(current: RunningInstance | None, by: Witness, previous: RunningInstance | None = None) -> bool:
-        if by.outside_ready:
-            return False
-        if current is None:
-            return previous is None
-        if current.state == InstanceState.STOPPED and current.container in by.previous_stops:
-            return False
-        return current.generation != by.generation
-
     def pause_writer(self, current: RunningInstance | None, previous: RunningInstance | None, by: Witness) -> None:
-        if self.starting_bot(current, by, previous):
+        starting = current.generation != by.generation if current else not (previous or by.previous_starts or by.outside_ready)
+        if starting:
             self.require_release_close(self.release_start(by.generation))
         if current is None or current.lane is None:
             return

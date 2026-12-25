@@ -110,7 +110,7 @@ from launchplane.steps import (
     Switched,
 )
 from launchplane.telling import NOBODY, PREVIOUS_RESTART_EXHAUSTED, Witness
-from launchplane.updating import FAILED_TO_REOPEN
+from launchplane.updating import FAILED_TO_REOPEN, NOT_FINISHED
 from launchplane.worker import Worker, of_every_attempt
 
 from .. import (
@@ -561,8 +561,8 @@ class TestReleaseReviews(HttpCase):
             self.store.end(
                 taken.attempt,
                 Stands.FAILED,
-                {"outcome": Outcome.NOT_UPDATED, "container_receiving_visitors": original, "error": RELEASE_HELD},
-                RELEASE_HELD,
+                {"outcome": Outcome.NOT_UPDATED, "container_receiving_visitors": original, "error": NOT_FINISHED},
+                NOT_FINISHED,
                 decided=Verdict.NONE,
             )
             retry: MoveRequest = row["replaced_by_id"]
@@ -1010,7 +1010,6 @@ class TestReleaseReviews(HttpCase):
             patch.object(self.store, "release_recovery", return_value=(None, Mock())),
             patch.object(lanes, "private_destination_proof", return_value=({}, None)),
             patch.object(lanes, "check_adoption"),
-            patch.object(self.store, "release_permission", return_value=None),
             patch.object(lanes, "require_release_start"),
             patch.object(lanes, "pause_legacy"),
             patch.object(lanes, "check_adoption_snapshot"),
@@ -1250,6 +1249,19 @@ class TestReleaseReviews(HttpCase):
         self.assertIsNone(permission())
         self.assertIsNone(writes.save("production 42|1.0|99"))
         self.assertEqual(row.release_write_position, "production 42|1.0|99")
+
+    def test_a_hold_allows_rechecking_an_interrupted_release_before_the_old_jobs_resume(self) -> None:
+        row = self._accept_release()
+        self.assertIsNotNone(self.store.take_up(row.ids[0]))
+        accepted = self.store.resolve_release(row)
+        if accepted is None:
+            self.fail("The accepted release is missing.")
+        self.product.releases_held = True
+        lanes = BedLanes(Mock(), Mock(), self.store)
+        verify = Mock()
+        with patch.object(lanes, "require_tested_release", return_value=accepted.invitation):
+            lanes.require_release_start(accepted, self.production_source, str(row.generation), verify)
+        verify.assert_called_once()
 
     def test_a_changed_client_still_blocks_the_switch_after_maintenance(self) -> None:
         row = self._accept_release()
@@ -4484,6 +4496,7 @@ class TestReleaseReviews(HttpCase):
         accepted = AcceptedRelease(self.proof, self.store.description(self.product), BASELINE, False)
         newer = self.production_source.model_copy(update={"data_set": "new-production"})
         with (
+            patch.object(self.store, "release_permission", return_value=None),
             patch.object(lanes, "require_tested_release", return_value=self.proof),
             cast(TestCase, self).assertRaises(Stopped) as stopped,
         ):
@@ -6788,8 +6801,8 @@ class TestReleaseReviews(HttpCase):
             self.store.end(
                 taken.attempt,
                 Stands.FAILED,
-                {"outcome": Outcome.NOT_UPDATED, "container_receiving_visitors": current_container, "error": RELEASE_HELD},
-                RELEASE_HELD,
+                {"outcome": Outcome.NOT_UPDATED, "container_receiving_visitors": current_container, "error": NOT_FINISHED},
+                NOT_FINISHED,
                 decided=Verdict.NONE,
             )
             request.invalidate_recordset()

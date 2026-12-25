@@ -2190,7 +2190,7 @@ class RequestStore:
             or answer.get("outcome") != Outcome.NOT_UPDATED
             or not request.release_original
             or answer.get("container_receiving_visitors") != request.release_original
-            or not reason.startswith((RELEASE_HELD, NOT_FINISHED))
+            or not reason.startswith(NOT_FINISHED)
         ):
             return
         lock_lane(request.env, str(request.product), "production")

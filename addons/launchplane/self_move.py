@@ -544,7 +544,8 @@ class BedLanes(Lanes):
                 taking_over=taking_over,
                 moved=moved,
             )
-            verdict = self.release_verdict(production, web_address_of(target.product, target.lane), witness, first=first)
+            address = web_address_of(target.product, target.lane)
+            verdict = self.release_verdict(production, address, witness, first=first)
             lane = production.read(Scope(lane=(target.product, target.lane), storage=False)).lane(target.product, target.lane)
             placed, forward = self.release_permission(source, lane, accepted, witness, verdict)
             serving, writes, closed_generation = self.release_source(accepted, lane, verdict, witness)
@@ -569,6 +570,7 @@ class BedLanes(Lanes):
             wait, reopened = self.store.release_backup_wait(witness.generation)
             save_wait = partial(self.store.record_release_backup_wait, witness.attempt)
             capture = self.release_capture(witness, wait, reopened=reopened)
+            route = lane.route
 
             check_host_backup = release_backup_check(
                 lambda: self.check_release_backup(
@@ -582,7 +584,7 @@ class BedLanes(Lanes):
                     first_database=first and description.database is not None,
                     shared_bot_host=description.single_instance,
                     capture=capture,
-                    in_maintenance=self.owns_maintenance(lane.route, witness),
+                    in_maintenance=self.owns_maintenance(route, witness),
                 ),
                 save_wait,
                 # The ready notice follows this request's passing check. Checking again after the outside writer stops
@@ -590,14 +592,10 @@ class BedLanes(Lanes):
                 checked=witness.outside_ready,
             )
 
-            recovering = (wait if not reopened else None) or self.interrupted_backup_wait(
-                lane.route, verdict, witness, check_host_backup
-            )
-            if recovering is None and self.release_can_start(lane.route, verdict, witness):
-                if accepted.addresses and accepted.addresses.previous_host != lane.route.public_host:
+            recovering = (wait if not reopened else None) or self.interrupted_backup_wait(route, verdict, witness, check_host_backup)
+            if recovering is None and self.release_can_start(route, verdict, witness):
+                if accepted.addresses and accepted.addresses.previous_host != route.public_host:
                     raise Stopped("The serving production address changed. Request a new release review.")
-                starting = not description.single_instance or production.starting_bot(serving, witness)
-                self.require_release_close(self.store.release_permission(witness.generation, starting=starting))
                 proof = self.require_release_start(
                     accepted, serving, witness.generation, partial(check_host_backup, before_close=True)
                 )
@@ -706,7 +704,6 @@ class BedLanes(Lanes):
             if verdict is Verdict.NONE:
                 self.check_adoption(source, lane, proof, witness)
                 if not self.owns_maintenance(lane.route, witness):
-                    self.require_release_close(self.store.release_permission(witness.generation))
                     self.require_release_start(accepted, None, witness.generation, partial(check_backup, before_close=True))
                 current = production.read(scope).lane(target.product, "production")
                 self.check_adoption(source, current, proof, witness)
@@ -1312,6 +1309,7 @@ class BedLanes(Lanes):
             )
         ):
             raise Stopped("Production changed since the release was reviewed.")
+        self.require_release_close(self.store.release_permission(generation, starting=False))
         stateless = isinstance(invitation, WebsiteInvitation) or (accepted.rollback and accepted.description.guest_backup_only)
         if stateless and not (accepted.settings_change and accepted.description.odoo):
             if serving is None or serving.data_set is not None:

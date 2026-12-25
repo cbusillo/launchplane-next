@@ -221,6 +221,19 @@ def test_a_hold_after_the_writer_stops_lets_the_switch_finish(live_release: Live
     assert result.outcome is Outcome.SWITCHED
 
 
+def test_a_hold_cannot_strand_a_started_replacement_when_the_old_bot_was_down() -> None:
+    lanes, proxy, old = serving(RELEASE, product=BOT)
+    proxy.host.change_part(old, STOPPED)
+    target = RELEASE.model_copy(update={"build": "bot:replacement", "settings_revision": BOT.settings_revision})
+    with patch.object(proxy, "while_checking", side_effect=LaunchplaneKilled), pytest.raises(LaunchplaneKilled):
+        lanes.move_with_backup(target, GENERATION, 1, first(), backup=(1, Mock()))
+    [started] = [part for part in proxy.host.instances.values() if part.state == InstanceState.RUNNING]
+    lanes.release_start = Mock(return_value=RELEASE_HELD)
+    result = lanes.move_with_backup(target, GENERATION, 2, first(2, previous_starts=(started.container,)), backup=(1, Mock()))
+    assert result.outcome is Outcome.SWITCHED
+    assert proxy.loaded_to(web_address_of(target.product, target.lane)) == result.container_receiving_visitors
+
+
 def test_a_hold_after_the_ready_notice_allows_only_a_verified_outside_handoff(tmp_path: Path) -> None:
     host, files = outside_host([tar_with({})])
     proxy = PretendProxy(PretendHost())
