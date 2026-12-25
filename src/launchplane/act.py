@@ -758,6 +758,7 @@ class Lanes:
         requested_rollback: bool = False,
         replacing_unhealthy: bool = False,
         closed_generation: str = "",
+        source_stays_closed: bool = False,
     ) -> MoveResult:
         product = self.operation_product(target.product, generation)
         write_barrier = self.control_barrier(target, generation, backed=backup is not None)
@@ -832,6 +833,7 @@ class Lanes:
                 requested_rollback=requested_rollback,
                 replacing_unhealthy=replacing_unhealthy or requested_rollback,
                 closed_generation=closed_generation,
+                source_stays_closed=source_stays_closed,
             )
             step = self.protect_first_start(updating.decide(protected, cancel, self.host.inspect_data), witness)
             self.require_public_confirmation(protected, step)

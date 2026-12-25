@@ -361,7 +361,7 @@ def publish_review(
     reviews = records(env, ReleaseReview)
     production_use = product["production_use"]
     pending = current_review(reviews, product, product["client_id"])
-    if hotfix_actor is not None:
+    if hotfix_actor is not None and not RequestStore.accepted_and_switched(baseline):
         reading.store.checked_acceptance(
             baseline, missing_acceptance="A temporary hotfix needs an earlier verified Client-accepted release."
         )
@@ -837,7 +837,7 @@ def completed(model: MoveRequest, product: Product, lane: str, generation: str) 
         ],
         limit=1,
     )
-    if not row or (row.stands != Stands.DONE and not RequestStore.production_switch(row, Stands.FAILED)):
+    if not row or (row.stands != Stands.DONE and not RequestStore.ended_after_switching(row)):
         raise Refused(f"The serving {lane} build has no completed move record.")
     return row
 

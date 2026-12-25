@@ -129,7 +129,7 @@ from .. import (
 )
 from .. import inventory as monitor
 from .. import models as lane_models
-from ..backup_work import ProductionStorage
+from ..backup_work import ProductionStorage, holds_current_data
 from ..backups import (
     AcceptedRelease,
     AdoptionInvitation,
@@ -5686,6 +5686,84 @@ class TestReleaseReviews(HttpCase):
             accepted, lane, Verdict.NONE, Witness(generation=str(retry.generation), attempt=2)
         )
         self.assertEqual((source, previous), (stopped, pending.generation))
+
+    def test_a_hotfix_replaces_a_switched_release_on_the_database_that_took_its_writes(self) -> None:
+        parked = self._accept_release()
+        taken = self.store.take_up(parked.ids[0])
+        if taken is None:
+            raise AssertionError("The accepted release did not start.")
+        parked.write(
+            {"release_switch_sent": True, "release_verdict": Verdict.COMMITTED, "release_write_position": "postgres 7|1.5|10"}
+        )
+        self.store.leave_open(taken.attempt, "The public page is wrong.", needs_operator=True, park_committed=True)
+        self.assertTrue(holds_current_data(parked))
+
+        name = str(self.product.name)
+        fix = f"fixture@sha256:{'c' * 64}"
+        testing = self._testing_request(fix, requested=False)
+        testing.stands = Stands.DONE
+        proof = InvitationBackup(self.product.ids[0], name, fix, "tested-fix", None, self.reading.proof.invited_at)
+        observed = replace(
+            self.reading,
+            proof=proof,
+            testing=str(testing.generation),
+            baseline=str(parked.build),
+            original=str(parked.generation),
+            closed_generation=str(parked.generation),
+            observed_after=parked.ids[0],
+        )
+        earlier = self.production_source.model_copy(update={"state": InstanceState.STOPPED})
+        winner = earlier.model_copy(update={"container": "winner", "build": parked.build, "generation": parked.generation})
+        data = DataSet(
+            product=name,
+            lane="production",
+            data_set=str(winner.data_set),
+            networks=(instance.HostNetwork(name="production", is_quiet=True),),
+            volumes=("production",),
+            databases=(instance.DataSetDatabase(container="postgres", state=InstanceState.RUNNING, networks=("production",)),),
+            storage_ready=True,
+        )
+        route = LaneRoute(
+            LoadedRoute(instance.BACK_SOON, RouteStatus.ENABLED),
+            WrittenRoute(instance.BACK_SOON, datetime.now(UTC), by=f"{parked.generation} {taken.attempt}"),
+        )
+        lane = LaneReading(name, "production", route, instances=(earlier, winner), data_sets=(data,))
+        actor = self.env(user=self._director().ids[0], su=False)
+        values: dict[str, JsonValue] = {"product": name, "build": fix, "reason": "Replace the wrong page.", "key": "replace-parked"}
+        storage = Mock()
+        source = storage.attached.connect.return_value
+        with (
+            patch.object(hotfix, "observe", return_value=observed),
+            patch.object(ProductionStorage, "for_registration", return_value=storage),
+            patch.object(hotfix, "Lanes") as lanes,
+        ):
+            production = lanes.return_value
+            production.read.return_value.lane.return_value = lane
+            production.fence.return_value.verdict = Verdict.COMMITTED
+            source.database_write_position.return_value = "postgres 9|1.5|12"
+            refused = hotfix.hotfix_from_session(actor, values)
+            self.assertEqual(refused.status, 409)
+            self.assertIn("database that took production writes", str(refused.body))
+            self.assertEqual(parked.stands, Stands.WORKING)
+
+            source.database_write_position.return_value = "postgres 7|1.5|12"
+            opened = hotfix.hotfix_from_session(actor, values)
+            self.assertEqual(opened.status, 202, opened.body)
+
+        replacement = records(self.env, MoveRequest).browse(cast(int, cast(dict[str, JsonValue], opened.body)["request"]))
+        self.assertEqual(parked.stands, Stands.REPLACED)
+        self.assertEqual(parked["replaced_by_id"], replacement)
+        self.assertEqual(replacement["release_review_id"]["baseline_id"], parked)
+        self.assertEqual(replacement.release_original, winner.container)
+        accepted = self.store.accepted_release(str(replacement.generation))
+        if accepted is None:
+            raise AssertionError("The replacement is missing its tested build.")
+        worker = object.__new__(BedLanes)
+        worker.store = self.store
+        witness = Witness(generation=str(replacement.generation), attempt=1)
+        self.assertTrue(worker.replaces_switched_release(accepted, witness.generation))
+        copied_from, _, closed = worker.release_source(accepted, lane, Verdict.NONE, witness)
+        self.assertEqual((copied_from, closed), (winner, parked.generation))
 
     def test_a_queued_testing_move_does_not_displace_or_block_the_tested_hotfix(self) -> None:
         _, reading = self._tested_hotfix(records(self.env, ReleaseReview).browse(self.number))

@@ -5,8 +5,9 @@ from docker.errors import DockerException
 from odoo import api, http
 
 from launchplane.act import Lanes, RefreshWaiting, Scope, Stopped
+from launchplane.container_host import ContainerHost, can_reopen_database
 from launchplane.docker_answers import ContainerHostError
-from launchplane.instance import Verdict
+from launchplane.instance import DataSet, InstanceState, Verdict
 from launchplane.product import ProductError
 from launchplane.proxy import ProxyError
 from launchplane.record import (
@@ -21,7 +22,7 @@ from launchplane.record import (
 )
 from launchplane.secret_boundary import JsonValue
 
-from .backup_work import ProductionStorage, closed_release
+from .backup_work import ProductionStorage, closed_release, holds_current_data
 from .boundary import process_secrets
 from .controllers import current, json_response
 from .moves import SLUG, admit_accepted
@@ -42,7 +43,7 @@ from .reports import Product, release_hold_revision
 from .requests import MoveRequest, RequestKey, records
 from .reviews import REVIEW_REPLACED, ReleaseReview, existing_decision, review_lock
 from .rollback import admit_rollback, observe_hotfix, rejection_key, signed_in_director
-from .store import RequestStore, lock_lane, lock_request_key, lock_requests, try_lane_turn
+from .store import NO_EARLIER_ACCEPTANCE, RequestStore, lock_lane, lock_request_key, lock_requests, try_lane_turn
 
 
 def hotfix_reply(row: MoveRequest, *, replayed: bool = False) -> Reply:
@@ -102,11 +103,12 @@ def keep_hotfix(reading: ReleaseReading, reason: str, digest: str, actor: int, h
         if row := replay(env, product, proof.build, reason, digest, actor, hold_revision):
             return hotfix_reply(row, replayed=True)
         require_hotfix_hold(product, hold_revision)
-        review = publish_review(env, product, reading, reason, hotfix_actor=actor)
         source = end_closed_failure(product, reading) if reading.closed_generation else ""
+        review = publish_review(env, product, reading, reason, hotfix_actor=actor)
         row = admit_accepted(store, review, proof, actor, hold_revision=hold_revision, closed_handover=bool(source))
         if source:
             row.release_original = source
+            review["baseline_id"].filtered(lambda closed: closed.stands == Stands.REPLACED).replaced_by_id = row
         records(env, RequestKey).create({"digest": digest, "request_id": row.id})
         return hotfix_reply(row)
 
@@ -131,12 +133,26 @@ def end_closed_failure(product: Product, reading: ReleaseReading) -> str:
         if not attempt.ended_at or (failed.stands == Stands.WORKING and attempt["saved_ended"] != "unfinished"):
             raise Refused("The earlier release has not finished stopping. Try again after it stops.")
         verdict = lanes.fence(name, "production", str(failed.generation), attempt.ids[0]).verdict
-        if verdict is Verdict.COMMITTED and not failed.release_rollback_verified:
+        if holds_current_data(failed):
+            require_unchanged_writer(source, failed, lane.data_set(original.data_set))
+            failed.record_end(Stands.REPLACED, {"needs_operator": False, "waiting_for": False})
+        elif verdict is Verdict.COMMITTED and not failed.release_rollback_verified:
             raise Refused("Production writes after the earlier switch are unconfirmed. Open the request.")
-        if failed.stands == Stands.WORKING:
+        elif failed.stands == Stands.WORKING:
             failed.record_end(Stands.FAILED, {"release_verdict": verdict})
         source.read_secrets()
     return original.container
+
+
+def require_unchanged_writer(source: ContainerHost, failed: MoveRequest, pair: DataSet | None) -> None:
+    saved = str(failed.release_write_position)
+    database = pair.databases[0] if pair else None
+    stopped = database is not None and database.state is InstanceState.STOPPED
+    if database is None or not (stopped or can_reopen_database(saved, source.database_write_position(database.container))):
+        raise Refused("Could not confirm the database that took production writes. Open the request.")
+
+
+KEEPS_HOTFIX = "No earlier release accepted by this Client exists to go back to, so the live site keeps this hotfix."
 
 
 def check_client_decision(review: ReleaseReview) -> MoveRequest:
@@ -149,7 +165,12 @@ def decide_hotfix(env: api.Environment, review: ReleaseReview, decision: str, re
     product = str(review["product_id"].name)
     row = check_client_decision(review)
     if decision == "reject":
-        return admit_rollback(env, product, row.ids[0], rejection_key(review), env.uid, rejection=reason)
+        try:
+            return admit_rollback(env, product, row.ids[0], rejection_key(review), env.uid, rejection=reason)
+        except Refused as error:
+            if str(error) != NO_EARLIER_ACCEPTANCE:
+                raise
+            raise Refused(KEEPS_HOTFIX) from error
     actor, number = env.uid, review.ids[0]
     observed_after = last_switch(review["product_id"])
     store, active = observe_hotfix(env, review)

@@ -34,6 +34,8 @@ from launchplane.instance import (
     DataSetUse,
     InstanceState,
     LaneBuild,
+    LaneReading,
+    LaneRoute,
     LoadedRoute,
     PageFailure,
     PageState,
@@ -62,7 +64,9 @@ from tests.pretend_host import (
     LaunchplaneKilled,
     PretendHost,
     PretendProxy,
+    background_service_of,
     data_set_named,
+    lane_instance,
     lanes_on,
 )
 from tests.recording_docker import as_docker_client
@@ -1207,6 +1211,76 @@ def test_a_second_hotfix_can_reopen_after_both_builds_fail_unless_a_writer_is_un
         archive.assert_called()
         assert all(call.args[0].facts.data_set == original.data_set for call in copies.call_args_list)
         assert {call.args[0].switching for call in copies.call_args_list} == {False, True}
+
+
+def test_only_the_instance_holding_the_data_stays_before_a_closed_site_is_copied() -> None:
+    winner, earlier = lane_instance("winner", "b"), lane_instance("earlier", "a")
+    jobs = background_service_of(earlier, None)
+    lane = LaneReading("site", "production", LaneRoute(None, None), instances=(earlier, winner), background_services=(jobs,))
+
+    assert updating.stale_sibling(lane, "winner") == steps.Retire(jobs.container)
+    assert updating.stale_sibling(replace(lane, background_services=()), "winner") == steps.Retire("earlier")
+    assert updating.stale_sibling(replace(lane, instances=(winner,), background_services=()), "winner") is None
+
+
+def test_a_failed_replacement_never_reopens_the_site_it_replaces(monkeypatch: pytest.MonkeyPatch) -> None:
+    target = BUILD_A.model_copy(update={"lane": "production"})
+    lanes, proxy, old = serving(target)
+    mount_release_overlays(monkeypatch, proxy)
+    public_address = web_address_of(target.product, target.lane)
+    replaced = proxy.host.instances[old]
+    check = proxy.why_web_address_fails
+
+    def failed_public(address: str, container: str, port: int, path: str) -> PageFailure | None:
+        if container != old:
+            proxy.failing.add(old)
+            return PageFailure(PageState.DOWN, "The candidate failed its public check.")
+        return check(address, container, port, path)
+
+    monkeypatch.setattr(proxy, "why_web_address_fails", failed_public)
+    candidate = BUILD_B.model_copy(update={"lane": "production", "settings_revision": TK.settings_revision})
+    writes = ReleaseWriteCheck(lambda _: None, lambda _: None)
+    with pytest.raises(NeedsOperator):
+        lanes.move_with_backup(
+            candidate,
+            GENERATION,
+            1,
+            first(),
+            backup=(11, Mock()),
+            original=TK,
+            original_instance=replaced,
+            writes=writes,
+            replacing_unhealthy=True,
+        )
+    monkeypatch.setattr(proxy, "why_web_address_fails", check)
+    proxy.failing.clear()
+
+    def fail_the_fix(container: str) -> None:
+        if container != old:
+            proxy.failing.add(container)
+
+    proxy.while_checking = fail_the_fix
+    fix = candidate.model_copy(update={"build": "fixture@sha256:" + "c" * 64})
+
+    result = lanes.move_with_backup(
+        fix,
+        LATER,
+        2,
+        Witness(generation=LATER, attempt=2),
+        backup=(11, Mock()),
+        original=TK,
+        original_instance=replaced,
+        writes=writes,
+        closed_generation=GENERATION,
+        source_stays_closed=True,
+    )
+
+    assert result.outcome is Outcome.CHECK_FAILED
+    assert updating.STAYS_CLOSED in str(result.error)
+    assert proxy.loaded_to(public_address) == BACK_SOON
+    assert proxy.host.instances[old].state is InstanceState.STOPPED
+    assert [part.generation for part in proxy.host.instances.values()] == [replaced.generation]
+    assert not any(part.state is InstanceState.RUNNING for part in proxy.host.background_services.values())
 
 
 @pytest.mark.parametrize("original_events", [False, True], ids=["legacy-threaded", "worker-mode"])

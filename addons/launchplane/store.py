@@ -686,8 +686,18 @@ class RequestStore:
         return (row.lane, row.work, row.stands, row.release_verdict) == ("production", Work.MOVE, stands, Verdict.COMMITTED)
 
     @classmethod
+    def ended_after_switching(cls, row: MoveRequest) -> bool:
+        return cls.production_switch(row, Stands.FAILED) or cls.production_switch(row, Stands.REPLACED)
+
+    @classmethod
+    def accepted_and_switched(cls, row: MoveRequest) -> bool:
+        review = row["release_review_id"]
+        accepted = review.decision == "accept" and review["client_id"] == row["product_id"]["client_id"]
+        return bool(accepted and cls.ended_after_switching(row))
+
+    @classmethod
     def check_source(cls, row: MoveRequest) -> None:
-        if not cls.production_switch(row, Stands.FAILED):
+        if not cls.ended_after_switching(row):
             cls.checked_data(row)
 
     @classmethod

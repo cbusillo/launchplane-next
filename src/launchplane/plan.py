@@ -365,6 +365,7 @@ class Move:
     requested_rollback: bool = False
     replacing_unhealthy: bool = False
     closed_generation: str = ""
+    source_stays_closed: bool = False
     earlier_problems: dict[str, str | None] = field(default_factory=dict[str, str | None])
     previous_starts: tuple[str, ...] = ()
 
