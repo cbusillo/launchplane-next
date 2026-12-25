@@ -6129,7 +6129,7 @@ class TestReleaseReviews(HttpCase):
             "CREATE TABLE sample_quote AS SELECT 0 AS amount, false AS paid, '' AS note, NULL::text AS unused"
         )
         for before in (True, False):
-            query = act.ROLLBACK_FIELDS.partition("\\gexec")[0].replace(":before", "TRUE" if before else "FALSE")
+            query = act.STORED_FIELDS.partition("\\gexec")[0].replace(":before", "TRUE" if before else "FALSE")
             self.env.cr.execute(query)  # pyright: ignore[reportUnknownMemberType]
             statements = [row[0] for row in self.env.cr.fetchall()]
             [sample] = [statement for statement in statements if "sample_quote" in statement]
@@ -6165,8 +6165,8 @@ class TestReleaseReviews(HttpCase):
         review.temporary_hotfix = True
         private_error = "Could not reach private-postgres.example for Customer Blue. Password: fixture-only."
         now = datetime.now(UTC)
-        loss = "Rolling back would erase Quantity on Order records."
-        rollback.write({"answer": {"outcome": Outcome.NOT_UPDATED, "rollback_problem": loss, "error": private_error}})
+        loss = "Version 42 would erase Quantity on Order records."
+        rollback.write({"answer": {"outcome": Outcome.NOT_UPDATED, "storage_problem": loss, "error": private_error}})
         line = progress(rollback, active, now, maintenance=False)
         self.assertIn(loss, line)
         self.assertNotIn("private-postgres", line)
@@ -6266,6 +6266,48 @@ class TestReleaseReviews(HttpCase):
         line = progress(rollback, active, None, True)
         self.assertTrue(line.endswith(f"{recovery.version(active)} couldn't restart."), line)
         self.assertNotIn("Trying", line)
+
+    def test_refusing_a_hotfix_that_would_erase_data_keeps_start_hotfix_on_an_open_or_closed_site(self) -> None:
+        original, reading = self._tested_hotfix(records(self.env, ReleaseReview).browse(self.number))
+        actor = self.env(user=self._director().ids[0], su=False)
+        name = str(self.product.name)
+        values: dict[str, JsonValue] = {"product": name, "build": BASELINE, "reason": "Fix checkout.", "key": "restore"}
+        with patch.object(hotfix, "observe", return_value=reading):
+            reply = hotfix.hotfix_from_session(actor, values)
+        self.assertEqual(reply.status, 202, reply.body)
+        number = cast(int, cast(dict[str, JsonValue], reply.body)["request"])
+        taken = self.store.take_up(number)
+        if taken is None:
+            raise AssertionError("The hotfix did not start.")
+        failed = records(self.env, MoveRequest).browse(number)
+        self.store.release_recovery(str(failed.generation), original.container)
+        problem = "Version 41 would erase Amount on Order records."
+        self.store.end(
+            taken.attempt, Stands.FAILED, {"outcome": Outcome.NOT_UPDATED, "storage_problem": problem}, problem, decided=Verdict.NONE
+        )
+        failed.invalidate_recordset()
+        lane = cast(
+            LaneRecovery, self.env["launchplane.lane"].new({"product_id": self.product.id, "product": name, "lane": "production"})
+        )
+        site = instance.web_address_of(name, "production")
+        live = InstanceAnswer.model_validate(original.model_dump() | {"receives_visitors_for": site})
+        tested = HotfixTarget(str(failed.build), "Restore checkout")
+        for closed in (False, True):
+            address = WebAddressJudged(
+                web_address=site,
+                product=name,
+                lane="production",
+                sends_to_container=instance.BACK_SOON if closed else original.container,
+                answers=not closed,
+                shows_back_soon_page=closed,
+                maintenance_generation=str(failed.generation) if closed else None,
+                error=None,
+                says="",
+                standing=Standing.ON_PURPOSE if closed else Standing.GOOD,
+            )
+            screen = self._production_recovery(lane, address, None if closed else live, tested=tested)
+            self.assertEqual(screen.hotfix, tested)
+            self.assertIn(problem, progress(screen.latest, screen.live, screen.confirmed, screen.maintenance))
 
     def test_every_offline_recovery_failure_offers_an_action_or_a_next_step(self) -> None:
         fixture = self._rollback_fixture()

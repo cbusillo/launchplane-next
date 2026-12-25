@@ -76,6 +76,7 @@ from launchplane.steps import (
     StartStopped,
     Stop,
     StopDatabase,
+    StorageRefused,
     Switch,
     Switched,
     TooLate,
@@ -430,6 +431,7 @@ class Move:
             container_receiving_visitors=self.lane.route.written,
             data_set=None if receiving is None else receiving.data_set,
             did=changes_made(done),
+            storage_problem=next((event.report for event in done if isinstance(event, StorageRefused)), None),
         )
         answer = answer.model_copy(update=update)
         if answer.error and (problem := self.reopened_problem()):

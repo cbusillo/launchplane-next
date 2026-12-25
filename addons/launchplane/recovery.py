@@ -179,9 +179,7 @@ def maintenance_request(owner: MoveRequest, latest: MoveRequest) -> MoveRequest:
     return owner
 
 
-REPLACE_THIS_BUILD = (
-    "To replace this build, put a fixed build or the earlier build on Testing and let it pass its checks. Then start a hotfix."
-)
+REPLACE_THIS_BUILD = "Put a fix that keeps today's data on Testing. Once it passes its checks, start a hotfix."
 
 
 def offline_guidance(row: MoveRequest, *, handover: bool) -> tuple[str, bool]:

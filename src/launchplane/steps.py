@@ -43,7 +43,7 @@ class MoveResult(Result):
     # Each command for a part that may have been sent and had no answer, so `did` cannot say whether it was done.
     not_answered: list[str] = []
     error: str | None = None
-    rollback_problem: str | None = Field(default=None, exclude_if=lambda problem: not problem)
+    storage_problem: str | None = Field(default=None, exclude_if=lambda problem: not problem)
     reopened_with_previous_problem: bool = Field(default=False, exclude_if=lambda present: not present)
 
 
@@ -308,7 +308,7 @@ class Update:
     testing_endpoints: tuple[TestEndpoint, ...] = ()
     secret_scan: bool = False
     private_destination: str | None = None
-    rollback: bool = False
+    keep_fields: bool = False
 
 
 @dataclass(frozen=True)
@@ -498,7 +498,7 @@ class UpdateRefused(Refused):
     pass
 
 
-class RollbackRefused(UpdateRefused):
+class StorageRefused(UpdateRefused):
     pass
 
 

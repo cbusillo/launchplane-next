@@ -84,7 +84,7 @@ def candidate_step(move: Move, copy: DataSet) -> steps.Action | Stop:
         if scope:
             container = f"{move.fresh.container}{MODULE_UPDATE_SUFFIX}"
             return steps.Update(
-                move.target, container, use, Odoo.update_command(scope), move.generation, rollback=move.requested_rollback
+                move.target, container, use, Odoo.update_command(scope), move.generation, keep_fields=move.replacing_unhealthy
             )
     return plan.private_destination_step(move, use) or steps.StartInstance(move.target, move.fresh.container, use, move.generation)
 
@@ -632,8 +632,7 @@ def resume_original_jobs(move: Move) -> steps.Action | Stop | None:
 
 def not_updated(move: Move, why: str) -> Done[MoveResult]:
     what, line_end, log = why.partition("\n")
-    problem = next((event.report for event in move.done if isinstance(event, steps.RollbackRefused)), None)
-    return Done(move.answer(outcome=Outcome.NOT_UPDATED, error=f"{what} {KEPT}{line_end}{log}", rollback_problem=problem))
+    return Done(move.answer(outcome=Outcome.NOT_UPDATED, error=f"{what} {KEPT}{line_end}{log}"))
 
 
 def open_copy_result(move: Move, of: Copying) -> Done[MoveResult] | Wait | None:

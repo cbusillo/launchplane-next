@@ -348,7 +348,7 @@ def private_check_failure(name: str) -> str:
 
 
 # The stopped source and its fresh copy are identical here. Count all fields in one scan per table, without reading values out.
-ROLLBACK_FIELDS: Final = r"""
+STORED_FIELDS: Final = r"""
 SELECT CASE WHEN :before THEN format('SELECT json_build_array(%L, %L, json_strip_nulls(row_to_json(r))) FROM
     (SELECT %s FROM public.%I HAVING count(*) > 0) r', c.relname, coalesce(m.name->>'en_US', c.relname),
     string_agg(format('CASE WHEN count(%I)>0 THEN %L END AS %I',
@@ -364,11 +364,11 @@ GROUP BY c.oid, m.id
 """
 
 
-def rollback_fields(host: InstanceHost, database: str, *, before: bool) -> dict[str, tuple[str, dict[str, str]]]:
+def stored_fields(host: InstanceHost, database: str, *, before: bool) -> dict[str, tuple[str, dict[str, str]]]:
     setup = "BEGIN READ ONLY; SET LOCAL ROLE app; SET LOCAL search_path=pg_catalog;"
     row = TypeAdapter(tuple[str, str, dict[str, str]])
     with suppress(ContainerHostError, ValueError):
-        read = host.run_in(database, psql_command(Ask(setup + ROLLBACK_FIELDS), before=str(before)))
+        read = host.run_in(database, psql_command(Ask(setup + STORED_FIELDS), before=str(before)))
         if read.succeeded:
             return {table: (name, fields) for table, name, fields in map(row.validate_json, read.output.splitlines())}
     return {}
@@ -383,18 +383,20 @@ def run_update(host: InstanceHost, action: steps.Update, by: Witness) -> steps.U
             confirmed = False
         return None if confirmed else steps.UpdateRefused(action.container, private_check_failure(action.private_destination))
     database = action.use.database_container
-    saved = rollback_fields(host, database, before=True) if action.rollback else None
+    saved = stored_fields(host, database, before=True) if action.keep_fields else None
     if saved == {}:
-        return steps.RollbackRefused(action.container, "Couldn't check what people saved before rolling back.")
+        return steps.StorageRefused(action.container, "Couldn't check what people saved before the update.")
     ran = host.run_once(action, by)
     if ran.succeeded and saved:
-        if not (present := rollback_fields(host, database, before=False)):
-            return steps.RollbackRefused(action.container, "Couldn't check what the earlier version kept.")
+        if not (present := stored_fields(host, database, before=False)):
+            return steps.StorageRefused(action.container, "Couldn't check what the requested version kept.")
         for table, (name, fields) in saved.items():
             missing = fields.keys() - present.get(table, ("", {}))[1].keys()
             if table not in present or missing:
                 loss = f"{name} records" if table not in present else f"{fields[min(missing)]} on {name} records"
-                return steps.RollbackRefused(action.container, f"Rolling back would erase {loss}. Test a fix and start a hotfix.")
+                version = action.target.build.rsplit(":", 1)[-1][:12]
+                reason = f"Version {version} would erase {loss}. Test a fix that keeps this data and start a hotfix."
+                return steps.StorageRefused(action.container, reason)
     if ran.succeeded:
         return None
     prefix = "The testing service check, run in " if action.testing_endpoints else DATA_UPDATE_EXIT

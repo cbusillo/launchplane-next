@@ -1498,9 +1498,20 @@ def refuse_connections(host: PretendHost, _container: str) -> None:
             host.change_database(database.container, accepts_connections=False)
 
 
+def report_order_fields(monkeypatch: pytest.MonkeyPatch, host: PretendHost, *, removed: bool) -> None:
+    answers = iter(['["orders","Order",{"amount":"Amount"}]', '["orders","",{"id":""}]'])
+    read = host.run_in
+
+    def fields(container: str, command: list[str]) -> CommandResult:
+        return CommandResult(0, next(answers)) if removed and "psql" in command else read(container, command)
+
+    monkeypatch.setattr(host, "run_in", fields)
+
+
 @pytest.mark.parametrize(
     "how",
     [
+        "its update would erase saved values",
         "its check fails after the merge",
         "its backup cannot be read",
         "it is cancelled after its backup could not be read",
@@ -1558,6 +1569,8 @@ def test_a_failed_replacement_never_reopens_the_site_it_replaces(monkeypatch: py
             raise HostBackupWaiting(BackupRefusal.UNREAD)
 
     proxy.while_checking = fail_after_the_merge
+    losing_data = how == "its update would erase saved values"
+    report_order_fields(monkeypatch, proxy.host, removed=losing_data)
     fix = candidate.model_copy(update={"build": "fixture@sha256:" + "c" * 64})
 
     def replace_it() -> steps.MoveResult:
@@ -1572,6 +1585,7 @@ def test_a_failed_replacement_never_reopens_the_site_it_replaces(monkeypatch: py
             writes=writes,
             closed_generation=GENERATION,
             source_stays_closed=True,
+            replacing_unhealthy=True,
         )
 
     if how == "it is cancelled after its backup could not be read":
@@ -1581,6 +1595,7 @@ def test_a_failed_replacement_never_reopens_the_site_it_replaces(monkeypatch: py
         result = replace_it()
         assert result.outcome is (Outcome.CHECK_FAILED if "check" in how else Outcome.NOT_UPDATED)
         assert updating.STAYS_CLOSED in str(result.error)
+        assert ("Amount" in str(result.storage_problem)) == losing_data
     assert proxy.loaded_to(public_address) == BACK_SOON
     assert proxy.host.instances[old].state is InstanceState.STOPPED
     assert [part.generation for part in proxy.host.instances.values()] == [replaced.generation]
@@ -2460,9 +2475,21 @@ def test_a_refused_candidate_returns_the_serving_version_with_its_previous_kind_
     assert fault in (answer.error or "")
 
 
-@pytest.mark.parametrize("lost", ["table", "field", "unreadable before", "unreadable after", "nothing", "forward"])
-def test_only_a_rollback_must_keep_the_storage_that_held_values_before_the_update(
-    monkeypatch: pytest.MonkeyPatch, lost: str
+@pytest.mark.parametrize(
+    ("kind", "lost"),
+    [
+        ("rollback", "table"),
+        ("rollback", "field"),
+        ("rollback", "unreadable before"),
+        ("rollback", "unreadable after"),
+        ("rollback", "nothing"),
+        ("hotfix", "field"),
+        ("hotfix", "nothing"),
+        ("release", "field"),
+    ],
+)
+def test_recovery_keeps_populated_storage_while_an_accepted_release_can_remove_it(
+    monkeypatch: pytest.MonkeyPatch, kind: str, lost: str
 ) -> None:
     current = BUILD_B.model_copy(update={"lane": "production"})
     lanes, proxy, old = serving(current)
@@ -2500,26 +2527,28 @@ def test_only_a_rollback_must_keep_the_storage_that_held_values_before_the_updat
         backup=(11, Mock()),
         original=TK,
         original_instance=original,
-        requested_rollback=lost != "forward",
+        requested_rollback=kind == "rollback",
+        replacing_unhealthy=kind == "hotfix",
         writes=ReleaseWriteCheck(lambda _: None, lambda _: None),
     )
     if lost == "unreadable before":
         assert not updated
     else:
         assert len(updated) == 1
-        assert databases == ([] if lost == "forward" else updated * 2)
-    if lost in {"nothing", "forward"}:
+        assert databases == ([] if kind == "release" else updated * 2)
+    if lost == "nothing" or kind == "release":
         assert answer.outcome == Outcome.SWITCHED
         return
     assert answer.outcome == Outcome.NOT_UPDATED
     assert answer.container_receiving_visitors == proxy.loaded_to(answer.web_address) == old
     assert proxy.host.instances[old].data_set == original.data_set
     assert proxy.gate.verdict(answer.web_address, GENERATION).verdict is Verdict.NONE
-    assert answer.rollback_problem
-    assert "private failure" not in answer.rollback_problem
+    assert answer.storage_problem
+    assert "private failure" not in answer.storage_problem
     if lost in {"table", "field"}:
-        assert "Order" in answer.rollback_problem
-        assert ("Amount" in answer.rollback_problem) == (lost == "field")
+        assert target.build.rsplit(":", 1)[-1][:12] in answer.storage_problem
+        assert "Order" in answer.storage_problem
+        assert ("Amount" in answer.storage_problem) == (lost == "field")
 
 
 @pytest.mark.parametrize("live_readable", [True, False])
