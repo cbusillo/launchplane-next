@@ -450,7 +450,7 @@ def lost_progress_connection(error: OSError) -> bool:
 def request_ended(request: int, *, seconds: float = REQUEST_WAIT_SECONDS, with_answer: bool = False) -> dict[str, Any]:
     deadline = time.monotonic() + seconds
     disconnected: OSError | None = None
-    stands: Stands | None = None
+    result: dict[str, Any] = {}
     while (remaining := deadline - time.monotonic()) > 0:
         try:
             status, result = ask(f"/requests/{request}", timeout=min(60, remaining))
@@ -467,10 +467,15 @@ def request_ended(request: int, *, seconds: float = REQUEST_WAIT_SECONDS, with_a
                     return result
                 assert result["answer"] is None, result
         time.sleep(min(0.1, max(0, deadline - time.monotonic())))
+    message = f"Waited {seconds:g} s for request {request} to end."
+    if result:
+        events = result.get("events", [])
+        step = events[-1]["did"] if events else "none recorded"
+        message += f" Last standing: {result['stands']}. Last step: {step}.\n{event_timeline(result)}"
     if disconnected is not None:
-        disconnected.add_note(f"Could not read request {request} at the end of its {seconds:g} s wait. Last standing: {stands}.")
+        disconnected.add_note(message)
         raise disconnected
-    raise AssertionError(f"Waited {seconds:g} s for request {request} to end. Last standing: {stands}.")
+    raise AssertionError(message)
 
 
 def kill_once(call: Callable[[], object], seen: Callable[[], bool], kill: Callable[[], None] = kill_launchplane) -> None:
