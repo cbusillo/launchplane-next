@@ -1115,6 +1115,30 @@ class TestHome(TransactionCase):
         with cast(TestCase, self).assertRaises(ValidationError), self.env.cr.savepoint():
             first.public_address = "https://shop.example.com"
 
+    def test_an_alias_needs_a_public_name_before_a_release_can_close_the_site(self) -> None:
+        site = self._product("catalog")
+        site.write({"public_address": "https://shop.example.org", "description": {"production_alias": "staff.example.net"}})
+        with cast(TestCase, self).assertRaises(ValidationError), self.env.cr.savepoint():
+            site.public_address = False
+
+    def test_an_alias_and_a_lane_cannot_claim_the_same_name_in_either_order(self) -> None:
+        site, neighbor = self._product("catalog"), self._product("another")
+        alias = "staff.example.org"
+        address = f"https://{alias}/"
+        description = {"production_alias": alias}
+        site.write({"public_address": "https://shop.example.org", "description": description})
+        neighbor.public_address = "https://another.example.org"
+        for record in (site, neighbor):
+            for field in ("public_address", "testing_address"):
+                with cast(TestCase, self).assertRaises(ValidationError), self.env.cr.savepoint():
+                    record.write({field: address})
+        with cast(TestCase, self).assertRaises(ValidationError), self.env.cr.savepoint():
+            neighbor.description = description
+        site.description = {}
+        neighbor.testing_address = address
+        with cast(TestCase, self).assertRaises(ValidationError), self.env.cr.savepoint():
+            site.description = description
+
     def _director(self) -> models.BaseModel:
         admin = self.env.ref("base.user_admin")
         admin.write({"group_ids": [fields.Command.link(self.env.ref("launchplane.group_director").ids[0])]})

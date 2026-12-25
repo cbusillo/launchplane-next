@@ -139,16 +139,30 @@ legacy launch paths and network access fenced before its first boot.
 On an attached throwaway guest, register the canonical address and the exact
 image that the legacy site is serving. Keep the legacy deploy paths held while
 its application continues to serve. Put the adoption profile in the worker's
-private delegated data directory as `adopt-PRODUCT/source.json`. It names two
-independent Compose groups under `serving` and `rehearsal`. Each group names
-its `project`, the Docker IDs of its `database` and `web`, and the IDs of any
-containers in `jobs`. Give the rehearsal group a consistent, stopped copy of
-the same kind of database and filestore on that guest. Use invented data for
-the throwaway proof. The profile holds no credential values.
+private delegated data directory as `adopt-PRODUCT/source.json`. It names the
+serving Compose group under `serving`: its `project`, the Docker IDs of its
+`database` and `web`, and the IDs of any containers in `jobs`. Use invented
+data for the throwaway proof. The profile holds no credential values.
 
 Deploy the exact verified build in Testing and request its ordinary release
-review. The worker loads the rehearsal copy in isolation, checks its paired
-data, and measures the load while the original site keeps serving. The review
+review. The worker copies the serving database with `pg_basebackup`, run by
+that database's own image inside its network. The isolated loader reads the
+serving filestore once, through a read-only mount, after loading the database.
+It checks every file listed by that copy of the database. A missing or changed
+file stops the practice without changing the serving site. A base backup
+requests a checkpoint and switches the write-ahead log. Archiving also saves
+its small history file. The database must allow a replication connection
+from 127.0.0.1, as the stock image does.
+
+The practice needs room for the backup, the loader's source and the loaded
+database. The dump is removed before the files are copied, so allow the larger
+of one more database folder or the filestore. Keep one additional database
+folder free for serving writes. The worker estimates this from the space used
+on disk and refuses before copying if there is too little room. Keep
+Launchplane's data folder on the site's disk.
+
+The worker loads the copy in isolation, checks its paired data, measures the
+load while the original site keeps serving, and deletes the copy. The review
 shows the measured time and explains why the actual pause includes more work. It binds
 the exact image, settings, visitor route, destination and rehearsal. New leads
 can arrive on the old site after acceptance.

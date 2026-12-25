@@ -458,6 +458,10 @@ Launchplane stores neither what runs now nor what should run. The status page co
 
 Each kind supplies its update, its quiet and active checks, and the scrub and independent check for copied data. The quiet check runs with outbound connections closed. The active check runs with the connections the lane uses. Both checks only look and cause no effects outside. A product with no outside connections may use the same check for both.
 
+Launchplane sets `PLATFORM_INSTANCE` on every site container, including jobs, first installs and updates. Production gets `prod`, testing gets `testing`, and every other lane gets `preview`. Product settings cannot override it. An update preparing production data gets `prod` even while isolated. A testing copy gets `testing` from its first cleanup step. A takeover practice runs only a database.
+
+Before switching, Launchplane reads the word back from the candidate's container. If it is missing or wrong, the switch stops. A site already serving before this check was introduced can still reopen. The word describes the lane the container was created for. Copying a server by hand would copy that word too.
+
 ## Who uses it
 
 - **The Director:** everything.

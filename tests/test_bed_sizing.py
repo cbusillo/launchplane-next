@@ -195,7 +195,7 @@ def test_a_sized_odoo_and_its_neighbor_serve_under_measured_load(
         size = Size(cpu_millis=2000, memory_mib=4096)
         description = first_start_product().with_lane_size({"sizing": size.model_dump()})
         describe_bed_product(site, description.model_dump(mode="json"))
-        status, release = ask_and_wait(f"/lanes/{site}/{LANE}/move", {"run": RUN}, timeout=900)
+        status, release = ask_and_wait(f"/lanes/{site}/{LANE}/move", {"run": RUN})
         assert status == 200, release
         assert sizing_line(site).endswith(f"{LANE} · {size.label}")
         assert sample_product(site, "/websocket/health") > 0

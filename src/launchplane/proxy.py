@@ -113,7 +113,9 @@ LOADED_ROUTES_URL: Final = "http://127.0.0.1:8080/api/rawdata"
 BRIDGE_LISTENER_URL: Final = f"http://127.0.0.1:8080/api/entrypoints/{BRIDGE}"
 FROM_ROUTES_FILE: Final = "@file"
 HOST_RULE: Final = re.compile(r"Host\(`(?P<web_address>[^`]+)`\)")
-DUAL_HOST_RULE: Final = re.compile(r"\(Host\(`(?P<web_address>[^`]+)`\) \|\| Host\(`(?P<public_host>[a-z0-9.-]+)`\)\)")
+NAMED_HOST_RULE: Final = re.compile(
+    r"\(Host\(`(?P<web_address>[^`]+)`\) \|\| Host\(`(?P<public_host>[a-z0-9.-]+)`\)(?: \|\| Host\(`(?P<alias>[a-z0-9.-]+)`\))?\)"
+)
 INSTANCE_URL: Final = re.compile(r"http://(?P<container>[\w.-]+):(?P<port>[1-9][0-9]{0,4})")
 INSTANCE_HEADER: Final = "X-Launchplane-Instance"
 CHECK_REQUEST_SECONDS: Final = 2
@@ -204,8 +206,12 @@ def route_text(
     events: bool = False,
     bridge: tuple[str, ...] = (),
     public_host: str | None = None,
+    alias: str | None = None,
 ) -> str:
     lane = lane_at_address(web_address)
+    if alias and (not lane or lane[1] != "production" or not public_host or alias == public_host or private):
+        reason = "The production alias needs a website with a separate public hostname."
+        raise ProxyError(reason)
     noindex = prelaunch or lane is None or lane[1] != "production"
     route = route_body(
         web_address,
@@ -219,13 +225,15 @@ def route_text(
         private=private,
         bridge=bridge,
         public_host=public_host,
+        alias=alias,
     )
     return f"# {generation} {attempt}\n{route}" if generation else route
 
 
-def host_rule(web_address: str, public_host: str | None) -> str:
-    internal = f"Host(`{web_address}`)"
-    return f"({internal} || Host(`{public_host}`))" if public_host else internal
+def host_rule(web_address: str, public_host: str | None, alias: str | None = None) -> str:
+    if not public_host:
+        return f"Host(`{web_address}`)"
+    return "(" + " || ".join(f"Host(`{name}`)" for name in (web_address, public_host, alias) if name) + ")"
 
 
 def events_rule(host: str) -> str:
@@ -280,8 +288,9 @@ def route_body(
     noindex: bool = False,
     bridge: tuple[str, ...] = (),
     public_host: str | None = None,
+    alias: str | None = None,
 ) -> str:
-    host = host_rule(web_address, public_host)
+    host = host_rule(web_address, public_host, alias)
     router: dict[str, object] = {
         "rule": host,
         "entryPoints": [LOOPBACK if private else ENTRY_POINT],
@@ -336,13 +345,15 @@ def container_behind(router: LoadedRouter, services: Mapping[str, object]) -> tu
     return match["container"], int(match["port"])
 
 
-def route_hosts(rule: str) -> tuple[str, str | None]:
+def route_hosts(rule: str) -> tuple[str, str | None, str | None]:
     if match := HOST_RULE.fullmatch(rule):
-        return match["web_address"], None
-    if match := DUAL_HOST_RULE.fullmatch(rule):
+        return match["web_address"], None, None
+    if match := NAMED_HOST_RULE.fullmatch(rule):
         public_host = match["public_host"]
-        if DNS_NAME.fullmatch(public_host) and not public_host.endswith(f".{LANE_DOMAIN}"):
-            return match["web_address"], public_host
+        alias = match["alias"]
+        names = (public_host, alias) if alias else (public_host,)
+        if alias != public_host and all(DNS_NAME.fullmatch(name) and not name.endswith(f".{LANE_DOMAIN}") for name in names):
+            return match["web_address"], public_host, alias
     raise ProxyError(f"The proxy has a route with the rule {rule}, which Launchplane did not write.")
 
 
@@ -368,11 +379,13 @@ def lane_routes_by_web_address(routes: LoadedRoutes) -> dict[str, Loaded]:
         if name.endswith(BRIDGE_SUFFIX):
             doors[name.removesuffix(BRIDGE_SUFFIX)] = router
             continue
-        address, public_host = route_hosts(router.rule)
+        address, public_host, alias = route_hosts(router.rule)
         found = seen.setdefault(address, [])
         container, port = container_behind(router, routes.services)
         found.append(
-            LoadedRoute(container, router.status, key, port, private=router.listeners == [LOOPBACK], public_host=public_host)
+            LoadedRoute(
+                container, router.status, key, port, private=router.listeners == [LOOPBACK], public_host=public_host, alias=alias
+            )
         )
     for address, router in events.items():
         seen[address] = [with_events_route(address, seen.get(address, []), router, routes.services)]
@@ -394,7 +407,7 @@ def check_probe_route(
         len(main) != 1
         or main[0].private
         or not tracks_visits(address, legacy_prelaunch=True)
-        or router.rule != probe_rule(host_rule(address, main[0].public_host), events)
+        or router.rule != probe_rule(host_rule(address, main[0].public_host, main[0].alias), events)
         or container_behind(router, services) != (main[0].container, main[0].port)
     ):
         raise ProxyError(f"The probe route for {address} does not match its lane.")
@@ -427,7 +440,7 @@ def bridge_of(body: str, web_address: str) -> tuple[str, ...]:
 
 
 def with_events_route(address: str, main: list[LoadedRoute], router: LoadedRouter, services: Mapping[str, object]) -> LoadedRoute:
-    if len(main) != 1 or main[0].private or router.rule != events_rule(host_rule(address, main[0].public_host)):
+    if len(main) != 1 or main[0].private or router.rule != events_rule(host_rule(address, main[0].public_host, main[0].alias)):
         raise ProxyError(f"The websocket route for {address} does not match its web route.")
     [web] = main
     if container_behind(router, services) != (web.container, events_port_for(web.port)) or web.container == BACK_SOON:
@@ -437,13 +450,13 @@ def with_events_route(address: str, main: list[LoadedRoute], router: LoadedRoute
 
 # A first line the proxy reads as a comment is not part of the route. A file that is otherwise not the route Launchplane
 # writes for its web address is said to be that, for its lane alone.
-def public_host_in(text: str, web_address: str) -> str | None:
+def hosts_in(text: str, web_address: str) -> tuple[str | None, str | None]:
     body = text.partition("\n")[2] if text.startswith("#") else text
     try:
-        address, public_host = route_hosts(json.loads(body)["http"]["routers"][web_address]["rule"])
+        address, public_host, alias = route_hosts(json.loads(body)["http"]["routers"][web_address]["rule"])
     except ValueError, KeyError, TypeError, ProxyError:
-        return None
-    return public_host if address == web_address else None
+        return None, None
+    return (public_host, alias) if address == web_address else (None, None)
 
 
 def written_route_from_file(text: str, web_address: str, written_at: datetime) -> WrittenRoute | Unread:
@@ -454,7 +467,7 @@ def written_route_from_file(text: str, web_address: str, written_at: datetime) -
     generation = stamp.partition(" ")[0]
     if found and (port := int(found["port"])) <= 65535 and (found["container"] != BACK_SOON or port == DEFAULT_HTTP_PORT):
         bridge = bridge_of(body, web_address)
-        public_host = public_host_in(body, web_address)
+        public_host, alias = hosts_in(body, web_address)
         shapes = [(True, False, False), (True, False, True)]
         if port == DEFAULT_HTTP_PORT:
             shapes.append((False, False, False))
@@ -475,12 +488,13 @@ def written_route_from_file(text: str, web_address: str, written_at: datetime) -
                     noindex='"X-Robots-Tag"' in body,
                     bridge=bridge,
                     public_host=public_host,
+                    alias=alias,
                 )
                 for service in (generation or web_address, web_address)
                 for visit_log in (True, False)
             ):
                 return WrittenRoute(
-                    found["container"], written_at, text, stamp, port, identified, events, private, bridge, public_host
+                    found["container"], written_at, text, stamp, port, identified, events, private, bridge, public_host, alias
                 )
     return Unread(asked=f"The routes file {route_file_of(web_address)}", why="it is not the route Launchplane writes")
 
@@ -752,6 +766,8 @@ class TraefikProxy:
     attached_address: str | None = None
     direct_origin: str | None = field(default=None, kw_only=True)
     control_port: int | None = field(default=None, kw_only=True)
+    production_alias: str | None = field(default=None, kw_only=True)
+    previous_alias: str | Literal[False] | None = field(default=False, kw_only=True)
     prelaunch: bool = field(default=False, kw_only=True)
     first_live_release: bool = field(default=False, kw_only=True)
     # Every lane's routes file is in the one folder. It is held while the folder is read whole or a file in it is
@@ -879,20 +895,11 @@ class TraefikProxy:
             prelaunch=self.prelaunch,
             bridge=bridge,
             public_host=public_host,
+            alias=self.production_alias,
         )
-        switch = self.gate.switch
-        if expected_route:
-            return switch(
-                web_address,
-                generation,
-                attempt,
-                candidate,
-                text,
-                route_file_of(web_address),
-                public_host,
-                expected_route=expected_route,
-            )
-        return switch(web_address, generation, attempt, candidate, text, route_file_of(web_address), public_host)
+        route = route_file_of(web_address)
+        hosts = public_host or "", self.production_alias or ""
+        return self.gate.switch(web_address, generation, attempt, candidate, text, route, hosts, expected_route=expected_route)
 
     def edit(
         self,
@@ -908,9 +915,13 @@ class TraefikProxy:
         bridge: tuple[str, ...] = (),
         public_host: str | Literal[False] | None = False,
     ) -> str:
-        host = public_host if isinstance(public_host, str) else None
-        if public_host is False:
-            host = public_host_in(read, web_address)
+        host, alias = hosts_in(read, web_address)
+        if public_host is not False:
+            host = public_host
+            if self.previous_alias is not False:
+                alias = self.previous_alias or None
+        if not read:
+            alias = self.production_alias
         if container == BACK_SOON:
             self.host.ensure_helper(BACK_SOON_PAGE)
         text = (
@@ -927,9 +938,11 @@ class TraefikProxy:
                 prelaunch=self.prelaunch or self.first_live_release,
                 bridge=bridge,
                 public_host=host,
+                alias=alias,
             )
         )
-        return self.gate.edit(web_address, generation, attempt, read, text, route_file_of(web_address), host if text else None)
+        hosts = host or "", alias or ""
+        return self.gate.edit(web_address, generation, attempt, read, text, route_file_of(web_address), hosts)
 
     def request_instance(
         self, container: str, health_path: str, port: int = DEFAULT_HTTP_PORT, *, seconds: int = CHECK_REQUEST_SECONDS

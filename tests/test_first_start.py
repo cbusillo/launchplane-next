@@ -8,7 +8,7 @@ from launchplane.act import Lanes, ReleaseWriteCheck, Stopped
 from launchplane.container_host import ContainerHost, data_set_labels
 from launchplane.data_set import FIRST_SET_UP_SCRIPT, SET_UP_COMPLETE, SET_UP_PATH, SET_UP_SCRIPT
 from launchplane.docker_answers import GENERATION_LABEL, PART_LABEL, CommandResult, ContainerHostError, ContainerHostRefused
-from launchplane.instance import InstanceState, LaneBuild, new_generation, web_address_of
+from launchplane.instance import SITE_LANE_VARIABLE, InstanceState, LaneBuild, new_generation, web_address_of
 from launchplane.judge import Work
 from launchplane.product import Product
 from launchplane.record import Event, Kept, Request, Stands
@@ -21,7 +21,7 @@ from tests.odoo_product import TK, first_start_product
 from tests.pretend_host import D1, EARLIER, GENERATION, SINCE, Given, lanes_on
 from tests.recorded_git_host import RUN
 from tests.recording_docker import RecordingContainer, RecordingDocker
-from tests.test_container_host import read
+from tests.test_container_host import given_to, read
 from tests.test_odoo_kind import BUILD_A, D1_WITH_FILES, OLD_WITH_FILES, SERVING
 
 
@@ -39,6 +39,16 @@ def test_only_an_opted_in_first_move_initializes_before_web_and_repeats_leave_it
     lanes.read_status()
     assert lanes.move(BUILD_A, EARLIER, 1).container_receiving_visitors == result.container_receiving_visitors
     assert not actions
+
+
+def test_the_first_install_gets_the_lane_before_it_creates_site_content(monkeypatch: pytest.MonkeyPatch) -> None:
+    docker = RecordingDocker()
+    host = ContainerHost(docker.as_client(), "bed")
+    monkeypatch.setattr(host, "run_in", Mock(return_value=CommandResult(0, "")))
+    host.logins.make = Mock(return_value={})
+    step = Initialize(BUILD_A, D1_WITH_FILES, ("install",))
+    host.run_initializer(step, "install", "database", Witness(cancel_asked=lambda: True))
+    assert given_to(docker, "install")[SITE_LANE_VARIABLE] == "testing"
 
 
 def test_factory_password_is_gone_when_the_completion_row_commits() -> None:

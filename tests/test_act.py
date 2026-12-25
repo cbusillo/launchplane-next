@@ -659,6 +659,17 @@ def test_ending_maintenance_killed_after_any_action_is_finished_by_the_same_call
     assert killed_then_asked_again(lane_in_maintenance, end, after) == state_of(brought_back)
 
 
+def test_changing_only_the_alias_does_not_skip_the_production_switch() -> None:
+    build = BUILD_A.model_copy(update={"lane": "production", "public_host": "shop.example.org"})
+    proxy = PretendProxy(PretendHost())
+    lanes = Lanes(proxy.host, proxy, lambda _: Product(), numbered_names())
+    first = lanes.move(build, EARLIER, 1)
+    proxy.production_alias = "staff.example.net"
+    second = lanes.move(build, GENERATION, 1)
+    assert second.outcome == Outcome.SWITCHED
+    assert second.container_receiving_visitors != first.container_receiving_visitors
+
+
 def test_changing_a_port_on_the_same_build_rechecks_and_switches_the_backend() -> None:
     product = Product(port=3000)
     proxy = PretendProxy(PretendHost())
