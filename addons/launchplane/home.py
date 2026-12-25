@@ -22,7 +22,6 @@ from odoo.orm.registry import Registry
 from odoo.orm.utils import SUPERUSER_ID
 from psycopg2 import ProgrammingError
 from psycopg2.errors import QueryCanceled
-from pydantic import BaseModel
 
 from launchplane.act import OutsideWriterWaiting
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
@@ -484,18 +483,10 @@ class Observed:
     production_subjects: dict[int, str] = field(default_factory=dict[int, str])
 
 
-class LaneInventory(BaseModel):
-    read_at: datetime
-    lanes: list[LaneAnswer]
-    instances: list[InstanceAnswer]
-    web_addresses: list[WebAddressJudged]
-    host_errors: dict[str, str] = {}
-
-
 def observe(snapshot: inventory.Snapshot | None) -> Observed:
     if snapshot is None:
         return Observed(unavailable=True)
-    answer = LaneInventory.model_validate_json(snapshot.body)
+    answer = inventory.LaneInventory.model_validate_json(snapshot.body)
     result = Observed(failed_hosts=set(answer.host_errors), production_subjects=snapshot.production_subjects)
     addresses = {row.web_address: row for row in answer.web_addresses}
     instances = {row.container: row for row in answer.instances}
