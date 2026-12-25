@@ -157,7 +157,8 @@ The guest needs free room for five copies of the serving database folder and
 two of its files. Four and two are the most the practice holds at once: its
 copy, the loader's source, the dump and the loaded result. The fifth is left
 free so the serving database can keep writing. The worker refuses before
-copying otherwise, and says how much is missing.
+copying otherwise, and says how much is missing. It counts what the site
+occupies on its own disk, so keep Launchplane's data folder on that disk.
 
 The worker loads the copy in isolation, checks its paired data, measures the
 load while the original site keeps serving, and deletes the copy. The review

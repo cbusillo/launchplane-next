@@ -2,9 +2,10 @@ from pathlib import PurePosixPath
 from unittest.mock import Mock
 
 import pytest
+from docker.errors import DockerException
 
 from launchplane.docker_answers import ContainerHostRefused
-from launchplane.legacy_load import StoppedPair, copy_serving_pair, load_stopped_pair
+from launchplane.legacy_load import NO_ROOM, StoppedPair, copy_serving_pair, load_stopped_pair
 from launchplane.storage import DATA, OVERLAY_IMAGE
 
 OLD_IMAGE, DECLARED = "sha256:" + "a" * 64, "postgres:18"
@@ -22,7 +23,7 @@ def host_whose_loaders_end(*statuses: int) -> tuple[Mock, list[tuple[str, list[s
     def create(image: str, _command: list[str], *, mounts: list[dict[str, str]], network_mode: str, **_labels: object) -> Mock:
         loader = Mock(status="exited")
         loader.wait.return_value = {"StatusCode": statuses[len(started)]}
-        loader.logs.return_value = b"331\n"
+        loader.logs.side_effect = [b"331\n"] if statuses[len(started)] == NO_ROOM else DockerException("This host keeps no logs.")
         started.append((image, [mount["Source"] for mount in mounts]))
         host.joined.append(network_mode)
         host.writable.append([mount["Source"] for mount in mounts if not mount["ReadOnly"]])
@@ -65,7 +66,7 @@ def test_a_serving_database_that_gives_no_replication_copy_is_named_and_nothing_
 
 
 def test_too_little_room_for_the_practice_says_how_much_is_missing() -> None:
-    host, started = host_whose_loaders_end(24)
+    host, started = host_whose_loaders_end(NO_ROOM)
     with pytest.raises(ContainerHostRefused, match="needs 331 MB more free room"):
         copy_serving_pair(host, SOURCE, SERVING_DATABASE, WORK)
     assert len(started) == 1

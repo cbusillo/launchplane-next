@@ -14,6 +14,7 @@ from launchplane.docker_answers import ContainerHostError, ContainerHostRefused,
 from launchplane.storage import OVERLAY_IMAGE, STORAGE_PATHS
 
 LEGACY_LOAD: Final = "launchplane.legacy-pair-load"
+NO_ROOM: Final = 24
 
 ATTACHMENT_SQL: Final = """
 SELECT coalesce(json_agg(json_build_array(store_fname, checksum)), '[]')
@@ -115,10 +116,11 @@ exec "$as_postgres" postgres bash -e -o pipefail -c "$1" dump "$2" "$3"
 """
 # Run by the serving database's own image inside that database's network, where its stock rules trust a replication client.
 # Its room check counts the practice's peak, four database folders and two filestores, and one more database folder left free.
-COPY_SERVING: Final = """
-needed=$(du -sk /old /files | awk 'NR == 1 {size = 5 * $1} NR == 2 {size += 2 * $1} END {print size}')
-free=$(df -Pk /practice | awk 'NR == 2 {print $4}')
-test "$free" -ge "$needed" || { echo $(( (needed - free) / 1024 + 1 )); exit 24; }
+COPY_SERVING: Final = f"""
+read -r database files <<< "$(du -sk /old /files | cut -f1 | tr '\\n' ' ')"
+needed=$(( 5 * database + 2 * files ))
+free=$(df -Pk /practice | awk 'NR == 2 {{print $4}}')
+test "$free" -ge "$needed" || {{ echo $(( (needed - free) / 1024 + 1 )); exit {NO_ROOM}; }}
 pg_basebackup -h 127.0.0.1 -U "$1" -w -D /practice/serving/database -X stream -c fast || exit 23
 chown -R postgres:postgres /practice/serving
 """
@@ -196,8 +198,11 @@ def run_loader(
                 host.sleep(1)
                 container.reload()
             status = container.wait()["StatusCode"]
+            if status == NO_ROOM:
+                missing = container.logs(tail=1).decode().strip()
+                room = f"The practice needs {missing} MB more free room on the site's server. Nothing was copied."
+                raise ContainerHostRefused(room)
             if status:
-                said = container.logs(tail=1).decode().strip()
                 reason = {
                     19: "The database image places PostgreSQL outside the delegated bind.",
                     20: "The legacy database uses an unsupported collation provider.",
@@ -205,7 +210,6 @@ def run_loader(
                     22: "The declared database image is an older PostgreSQL than the site's. A dump cannot load into an older one.",
                     23: "The serving database did not give the practice a replication copy. It needs wal_level replica, two free "
                     "WAL senders, a free replication slot and a trusted replication line for 127.0.0.1 in pg_hba.conf.",
-                    24: f"The practice needs {said} MB more free room on the site's server. Nothing was copied.",
                 }.get(status, "The isolated loader could not verify the legacy database and paired files.")
                 raise ContainerHostRefused(reason)
         finally:
