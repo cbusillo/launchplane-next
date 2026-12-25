@@ -4,7 +4,7 @@ import os
 import socket
 import subprocess
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
 from email.message import Message
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -106,7 +106,7 @@ WORKING = {"id": 41, "stands": "working", "asked_at": STAMP, "events": [STEP]}
 def test_request_can_finish_after_the_original_deadline(
     monkeypatch: pytest.MonkeyPatch, elapsed: Callable[[], float], progress: dict[str, object]
 ) -> None:
-    def poll(path: str, *_args: object, **_kwargs: object) -> tuple[int, dict[str, object]]:
+    def poll(path: str, *_args: object, **_kwargs: object) -> tuple[int, Mapping[str, object]]:
         if path == "/move":
             return 202, {"id": 41}
         if elapsed() > bed.REQUEST_WAIT_SECONDS:
@@ -125,7 +125,8 @@ def test_a_stalled_request_reports_its_last_step_and_history(
     actor = "Director" if state == "waiting" else "Lane worker"
     stalled = WORKING | {"events": events, "stands": state, "next_actor": actor}
 
-    def poll(_path: str, *, timeout: float) -> tuple[int, dict[str, object]]:
+    def poll(_path: str, *, timeout: float) -> tuple[int, Mapping[str, object]]:
+        assert 0 < timeout <= bed.REQUEST_WAIT_SECONDS - elapsed()
         return 200, stalled | {"retry_at": elapsed()}
 
     monkeypatch.setattr(bed, "ask", poll)
@@ -136,18 +137,21 @@ def test_a_stalled_request_reports_its_last_step_and_history(
     assert bed.event_timeline(stalled) in str(expired.value)
 
 
-@pytest.mark.parametrize("limit", [None, 1.0], ids=["repeating-step", "short-caller-budget"])
+@pytest.mark.parametrize("limit", [None, 1.0, 600.0], ids=["repeating-step", "short-caller-budget", "update-budget"])
 def test_even_repeated_progress_has_a_deadline(
     monkeypatch: pytest.MonkeyPatch, elapsed: Callable[[], float], limit: float | None
 ) -> None:
-    def poll(_path: str, *, timeout: float) -> tuple[int, dict[str, object]]:
-        interval = (bed.REQUEST_WAIT_SECONDS if limit is None else limit) / 2
+    cap = limit or bed.REQUEST_LIMIT_SECONDS
+    interval = min(bed.REQUEST_WAIT_SECONDS, cap) / 2
+
+    def poll(_path: str, *, timeout: float) -> tuple[int, Mapping[str, object]]:
+        assert 0 < timeout <= cap - elapsed()
         return 200, WORKING | {"events": [STEP] * (1 + int(elapsed() / interval))}
 
     monkeypatch.setattr(bed, "ask", poll)
     with pytest.raises(AssertionError, match="start original"):
         bed.request_ended(41, seconds=limit)
-    assert elapsed() == pytest.approx(limit or bed.REQUEST_LIMIT_SECONDS)
+    assert elapsed() == pytest.approx(cap)
 
 
 @pytest.mark.parametrize("status", [404, 503])

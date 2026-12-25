@@ -450,7 +450,7 @@ def lost_progress_connection(error: OSError) -> bool:
 
 def request_progress(result: dict[str, Any]) -> int:
     events: list[dict[str, Any]] = result.get("events", [])
-    replies = (event.get("outcome") or {} for event in events)
+    replies = (event["outcome"] for event in events if event.get("outcome"))
     answered = sum(1 for reply in replies for stamp in ("at", "read_back_at") if reply.get(stamp))
     return len(result.get("attempts", [])) + len(events) + answered
 
