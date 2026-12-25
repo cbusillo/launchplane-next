@@ -490,9 +490,9 @@ class BedLanes(Lanes):
         if verdict is not Verdict.COMMITTED:
             reason = "The gate could not confirm the release. The route stays closed."
             raise ReleaseRecoveryWaiting(reason)
-        if accepted.description.guest_backup_only and not lane.route.in_maintenance:
+        if accepted.description.guest_backup_only:
             check = partial(self.store.release_permission, witness.generation)
-            if refusal := check():
+            if not lane.route.in_maintenance and (refusal := check()):
                 raise ReleaseRecoveryWaiting(refusal)
             return "", check
         with self.store.transaction() as env:
@@ -650,7 +650,8 @@ class BedLanes(Lanes):
         connection = ProductionStorage.for_product(self.store, target.product)
         if connection is None:
             if accepted.switch_recorded:
-                raise ReleaseRecoveryWaiting("Reconnect the approved production source. The new data is kept.")
+                reason = "Reconnect the approved production source. The new data is kept."
+                raise ReleaseRecoveryWaiting(reason)
             raise Stopped("Connect the production backup source before starting this adoption.")
         try:
             with connection.open(self.scratch) as source:
@@ -771,7 +772,8 @@ class BedLanes(Lanes):
                 self.stop_adoption_candidate(production, lane, witness)
         except (ContainerHostError, ProxyError) as stop:
             witness.tell("Stop the new site behind Back soon", str(stop))
-        raise ReleaseRecoveryWaiting(f"{error} The new data is kept. Once this is fixed, choose Try this release again.") from error
+        reason = f"{error} The new data is kept. Once this is fixed, choose Try this release again."
+        raise ReleaseRecoveryWaiting(reason) from error
 
     def adoption_verdict(self, production: Lanes, proof: Adoption, accepted: AcceptedRelease, witness: Witness) -> Verdict:
         try:
@@ -779,7 +781,8 @@ class BedLanes(Lanes):
         except (ContainerHostError, ProxyError) as error:
             raise Waiting(f"The release gate could not be read. {error}") from error
         if accepted.switch_recorded and verdict is not Verdict.COMMITTED:
-            raise ReleaseRecoveryWaiting("The gate could not confirm the new site's switch. The new data is kept.")
+            reason = "The gate could not confirm the new site's switch. The new data is kept."
+            raise ReleaseRecoveryWaiting(reason)
         cancelled = witness.cancel_asked()
         if verdict is Verdict.ABANDONED or (cancelled and verdict is Verdict.NONE):
             self.end_legacy_recovery(production, proof, witness, cancelled=cancelled)

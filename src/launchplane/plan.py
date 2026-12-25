@@ -542,13 +542,14 @@ def in_service(move: Move) -> Action | Stop | None:
 def background_service_step(judged: Judgement, start: StartBackgroundService, done: tuple[Event, ...]) -> Action | Stop | None:
     own = next((part for part in judged.lane.background_services if part.instance == start.instance), None)
     name = background_service_container_of(start.instance)
-    refused = next((event.report for event in done if isinstance(event, BackgroundServiceRefused) and event.container == name), None)
-    if refused is not None:
+    for event in done:
+        if not isinstance(event, BackgroundServiceRefused) or event.container != name:
+            continue
         if start.target.run.jobs is None or start.target.run.jobs.lane != "production":
-            return Stop(refused)
+            return Stop(event.report)
         if own and own.state != InstanceState.RUNNING:
             return Retire(own.container)
-        return Stop(f"Production scheduled jobs could not start. {refused}")
+        return Stop(f"Production scheduled jobs could not start. {event.report}")
     if own is None:
         return start if start.command else None
     kinds = {finding.kind for finding in judged.about({own.container})}

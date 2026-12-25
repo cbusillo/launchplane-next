@@ -1155,6 +1155,17 @@ class TestReleaseReviews(HttpCase):
         self._finish_production(next_request, data_set="adopted-fixture")
         self.assertEqual(self.store.rollback_target(next_request), request)
 
+    def test_a_stateless_retry_interrupted_in_maintenance_can_return_to_its_predecessor(self) -> None:
+        invitation = WebsiteInvitation(self.product.ids[0], self.proof.product, BUILD, datetime.now(UTC))
+        release = AcceptedRelease(invitation, ProductDescription(), BASELINE, retry=False, switch_recorded=True)
+        closed = WrittenRoute(instance.BACK_SOON, datetime.now(UTC), by="fixture 2")
+        lane = LaneReading(self.proof.product, "production", LaneRoute(None, closed))
+        lanes = BedLanes(Mock(), Mock(), self.store)
+        with patch.object(self.store, "release_permission", return_value=RELEASE_HELD) as permission:
+            placed, _ = lanes.release_permission(lanes.scratch, lane, release, Witness(generation="fixture"), Verdict.COMMITTED)
+        self.assertFalse(placed)
+        permission.assert_not_called()
+
     def test_an_ended_jobs_failure_can_retry_once_only_while_its_build_still_serves(self) -> None:
         self._sign_in(self.client)
         with (
@@ -1178,14 +1189,19 @@ class TestReleaseReviews(HttpCase):
         fail_jobs()
         self._sign_in(self._director())
         url = f"/requests/{row.ids[0]}/release/retry"
-        with patch.object(operations, "call_operation", self._socket):
+        serving = self.production_source.model_copy(update={"generation": row.generation, "build": row.build})
+        with (
+            patch.object(operations, "call_operation", self._socket),
+            patch.object(rollback, "read_production", return_value=rollback.ProductionReading(serving, checked=True)) as read,
+            patch.object(release_reviews, "last_switch", return_value=row.ids[0] + 1),
+        ):
             for _ in range(2):
                 retry = self.url_open(url, data={"csrf_token": self.csrf_token()})  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
                 self.assertEqual(retry.status_code, 202, retry.text)
             fail_jobs()
             self.assertEqual(len(row["attempt_ids"]), 2)
-            with patch.object(release_reviews, "last_switch", return_value=row.ids[0] + 1):
-                stale = self.url_open(url, data={"csrf_token": self.csrf_token()})  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+            read.return_value = rollback.ProductionReading(self.production_source, checked=True)
+            stale = self.url_open(url, data={"csrf_token": self.csrf_token()})  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
             self.assertEqual(stale.status_code, 409)
         self.assertIsNone(self.store.take_up(row.ids[0]))
 
@@ -2841,6 +2857,14 @@ class TestReleaseReviews(HttpCase):
         self.assertNotIn("bot_settings", lane["settings"] or {})
         self.assertIsNone(self.store.release_permission(asked.generation))
         failed = records(self.env, MoveRequest).browse(asked.id)
+        taken = self.store.take_up(asked.id)
+        if taken is None:
+            self.fail("The approved settings did not start.")
+        failed.release_switch_sent = True
+        self.store.leave_open(taken.attempt, "Public check uncertain", needs_operator=True, park_committed=True)
+        self.assertFalse(failed.waiting_for)
+        self.assertTrue(failed.retry_at)
+        self.assertIsNone(self.store.take_up(asked.id))
         failed.record_end(Stands.FAILED, {"release_verdict": Verdict.COMMITTED})
         self.assertEqual(self.store.production_lane_settings(self.env, self.product.ids[0], serving=failed)["bot_settings"], "next")
         repair = self.store.admit_bot_settings(name, asked.id, "corrected", "correct-settings", director.ids[0])

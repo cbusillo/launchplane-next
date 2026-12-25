@@ -70,7 +70,7 @@ from launchplane.updating import MODULE_UPDATE_SUFFIX, NOT_FINISHED
 from launchplane.worker import SECONDS_BEFORE_TAKING_UP_AGAIN
 from launchplane.workflow import Publisher
 
-from .backup_work import failed_to_reopen, production_backup_host, release_can_retry
+from .backup_work import committed_release, failed_to_reopen, production_backup_host, release_can_retry
 from .backups import (
     AcceptedRelease,
     AdoptionInvitation,
@@ -1859,6 +1859,7 @@ class RequestStore:
             retry: datetime | Literal[False] = now + timedelta(seconds=SECONDS_BEFORE_TAKING_UP_AGAIN)
             if park_committed:
                 request.release_verdict = Verdict.COMMITTED
+                park_committed = needs_operator = committed_release(request)
             if park_committed or (needs_operator and error == PREVIOUS_RESTART_EXHAUSTED):
                 retry, waiting_for = False, "Director"
             elif needs_operator and isinstance(error, str) and failed_to_reopen(request, reason=error):

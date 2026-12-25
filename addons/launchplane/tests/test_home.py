@@ -880,7 +880,7 @@ class TestHome(TransactionCase):
                 sample()
             post.assert_called_once()
             self.assertEqual(post.call_args.args[-1], Outcome.STUCK)
-            self.assertIn("scheduled jobs", post.call_args.kwargs["message"])
+            self.assertIn(home.JOBS_OFF, post.call_args.kwargs["message"])
             lane.findings.clear()
             check = replace(check, at=check.at + timedelta(seconds=home.PUBLIC_CHECK_INTERVAL))
             sample()
@@ -1064,8 +1064,10 @@ class TestHome(TransactionCase):
                 self.assertEqual(post.call_count, int(at - started >= home.UNREAD_NOTICE_AFTER))
                 at += timedelta(seconds=home.PUBLIC_CHECK_INTERVAL)
             self.assertEqual(post.call_args.args[-1], Outcome.STUCK)
-            self.assertIn("release", post.call_args.kwargs["message"])
-            self.assertNotIn("is down", post.call_args.kwargs["message"])
+            number = move["product_id"].ids[0]
+            saved = home.latest_public_checks(self.env, [number])[number]
+            self.assertTrue(saved.reason)
+            self.assertIn(saved.reason, post.call_args.kwargs["message"])
             move.write({"stands": "done", "waiting_for": False, "needs_operator": False})
             lane.a_move_is_at_work = False
             sweep(at)

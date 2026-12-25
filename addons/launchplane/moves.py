@@ -428,14 +428,20 @@ def retry_rollback(env: api.Environment, number: int, *, director_session: bool,
 
 
 def release_retry_refusal(store: RequestStore, row: MoveRequest) -> str | None:
-    from .release_reviews import last_switch
+    from .rollback import read_production
 
     if not try_lane_turn(row.env, str(row.product), str(row.lane)):
         return "The lane is still finishing its previous check. Try again in a moment."
     if row.stands != Stands.FAILED:
         return None
     review = (row["rollback_to_id"] or row)["release_review_id"]
-    if last_switch(row["product_id"]) != row.id or release_work(review, lanes=("production",)):
+    if release_work(review, lanes=("production",)):
+        return "Production changed. Refresh the lane."
+    try:
+        active = read_production(row.env, row["product_id"]).active
+    except ContainerHostError, DockerException, ProxyError, Refused, Stopped, ProductError, RecordError, OSError:
+        return "Could not confirm which site is serving production. Refresh the lane."
+    if (active.generation, active.build) != (row.generation, row.build):
         return "Production changed. Refresh the lane."
     return store.check_release(row)
 

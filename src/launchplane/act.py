@@ -1290,7 +1290,7 @@ class Lanes:
             and move.backup_registration is not None
             and sum(isinstance(event, steps.ReadPageAgain) for event in move.done) >= PUBLIC_REREADS
         ):
-            reason = f"{step.reason} The route stayed open. Try this release again."
+            reason = f"{step.reason} The route stayed open."
             raise ReleaseRecoveryWaiting(reason)
 
     def protect_first_start(self, step: updating.Decided, witness: Witness) -> updating.Decided:
