@@ -667,11 +667,12 @@ def test_a_cold_page_can_finish_before_the_proxy_sends_another_request(monkeypat
     assert len(cold_requests) == 1
 
 
-@pytest.mark.parametrize("scenario", ["cold page", "early disconnect", "no answer"])
+@pytest.mark.parametrize("scenario", ["cold page", "early disconnect", "redirect then disconnect", "no answer", "late health"])
 def test_static_health_and_the_first_homepage_share_one_deadline(monkeypatch: pytest.MonkeyPatch, scenario: str) -> None:
     now = 0.0
     requests: list[tuple[float, float]] = []
     host = ProxyHost({})
+    render_seconds = 6
 
     def advance(seconds: float) -> None:
         nonlocal now
@@ -679,29 +680,37 @@ def test_static_health_and_the_first_homepage_share_one_deadline(monkeypatch: py
 
     def answer(_container: str, command: list[str]) -> CommandResult:
         if "check-page" not in command:
+            if scenario == "late health" and not now:
+                advance(proxy.check_deadline_seconds - 1)
             return CommandResult(0, "")
         budget = float(command[-2])
         requests.append((now, budget))
-        if scenario == "early disconnect" and len(requests) == 1:
+        if scenario.endswith("disconnect") and len(requests) == 1:
             advance(3)
-            return CommandResult(1, "")
-        if scenario == "no answer" or budget < 6:
+            return CommandResult(1, "302" if scenario.startswith("redirect") else "")
+        if scenario == "no answer" or budget < render_seconds:
             advance(budget)
             return CommandResult(1, "")
-        advance(6)
+        advance(render_seconds)
         return CommandResult(0, "200")
 
     monkeypatch.setattr(host, "run_in", answer)
     proxy = TraefikProxy(host, sleep=advance, clock=lambda: now)
+    if scenario == "late health":
+        with pytest.raises(CheckFailed, match="steady"):
+            proxy.check_instance("candidate", "/static/health")
+        assert not requests
+        assert now == pytest.approx(proxy.check_deadline_seconds)
+        return
     if scenario == "no answer":
         with pytest.raises(CheckFailed, match="own page"):
             proxy.check_instance("candidate", "/static/health")
         assert now == pytest.approx(proxy.check_deadline_seconds)
     else:
         proxy.check_instance("candidate", "/static/health")
-    assert len(requests) == (2 if scenario == "early disconnect" else 1)
-    for started, budget in requests:
-        assert started + budget == pytest.approx(proxy.check_deadline_seconds)
+    assert len(requests) == (2 if scenario.endswith("disconnect") else 1)
+    for started, allowed in requests:
+        assert started + allowed == pytest.approx(proxy.check_deadline_seconds)
 
 
 @pytest.mark.parametrize(
@@ -719,13 +728,12 @@ def test_a_homepage_response_is_checked_without_fetching_another(
     monkeypatch: pytest.MonkeyPatch, health: str, status: int, body: str, *, accepted: bool
 ) -> None:
     host = ProxyHost({})
-    pages = 0
+    pages: list[str] = []
 
     def answer(_container: str, command: list[str]) -> CommandResult:
-        nonlocal pages
         if command[0] == "wget":
             return CommandResult(0, "")
-        pages += 1
+        pages.append(command[-1])
         stub = """
 timeout() { shift; "$@"; }
 wget() { echo "  HTTP/1.1 $STATUS" >&2; printf '%s' "$BODY"; test "$STATUS" = 200; }
@@ -746,7 +754,7 @@ wget() { echo "  HTTP/1.1 $STATUS" >&2; printf '%s' "$BODY"; test "$STATUS" = 20
     else:
         with pytest.raises(CheckFailed):
             proxy.check_instance("candidate", health)
-    assert pages == 1
+    assert len(pages) == 1
 
 
 def test_an_updated_copy_must_pass_its_kind_check_even_when_http_is_steady(monkeypatch: pytest.MonkeyPatch) -> None:

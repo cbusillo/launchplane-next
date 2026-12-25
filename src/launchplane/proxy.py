@@ -589,8 +589,11 @@ def protected_root(status: int, has_health: bool, path: str) -> bool:
     return has_health and path == "/" and access_refused(status)
 
 
+PAGE_REDIRECTS: Final = (301, 302, 303, 307, 308)
+
+
 def page_redirect(status: int, location: str | None) -> bool:
-    return location is not None and status in (301, 302, 303, 307, 308)
+    return location is not None and status in PAGE_REDIRECTS
 
 
 async def page_text(response: ClientResponse) -> str:
@@ -964,10 +967,12 @@ class TraefikProxy:
             status = result.output.strip()
             if result.succeeded or (health_path != "/" and status in {"401", "403"}):
                 return
-            if status:
-                break
+            if status and status not in map(str, PAGE_REDIRECTS):
+                reason = f"{container} did not serve its own page at / (HTTP {status}, empty or stock nginx)."
+                raise CheckFailed(reason)
             self.sleep(min(POLL_SECONDS, left))
-        raise CheckFailed(f"{container} did not serve its own page at / (unreachable, empty or stock nginx).")
+        reason = f"The deadline expired waiting for {container} to serve its own page at /."
+        raise CheckFailed(reason)
 
     def why_control_health_fails(self, web_address: str, container: str) -> PageFailure | None:
         return asyncio.run(self.control_health_failure(web_address, container))
@@ -1064,13 +1069,12 @@ class TraefikProxy:
             seconds = max(1, ceil(deadline - now)) if answering_since is None else CHECK_REQUEST_SECONDS
             result = self.request_instance(container, health_path, port, seconds=seconds)
             now = self.clock()
+            if now >= deadline and (page or not result.succeeded):
+                url = instance_url(container, port) + health_path
+                reason = f"{url} did not reach steady health within {self.check_deadline_seconds:g} s. {result.output}"
+                raise CheckFailed(reason.strip())
             if not result.succeeded:
                 answering_since = None
-                if now >= deadline:
-                    raise CheckFailed(
-                        f"{instance_url(container, port)}{health_path} did not answer the proxy with success "
-                        f"within {self.check_deadline_seconds:g} s: {result.output}"
-                    )
             elif answering_since is None:
                 answering_since = now
             elif now - answering_since >= self.steady_seconds:
