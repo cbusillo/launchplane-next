@@ -8,7 +8,7 @@ from odoo.exceptions import AccessError, UserError
 from odoo.http import request
 
 from launchplane.down_alert import eastern_time
-from launchplane.instance import InstanceState, Verdict
+from launchplane.instance import Verdict
 from launchplane.judge import Kind, Work
 from launchplane.record import RELEASE_HELD, Refused, Stands
 from launchplane.steps import Outcome
@@ -75,7 +75,6 @@ def observed_move(model: MoveRequest, product: Product, lane: str, check: LaneCh
     if (
         active
         and (active.product, active.lane) == (product.name, lane)
-        and active.state == InstanceState.RUNNING
         and not active.is_update
         and isinstance(active.generation, str)
     ):
