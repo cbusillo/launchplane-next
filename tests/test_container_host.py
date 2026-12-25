@@ -102,7 +102,9 @@ def test_every_part_of_a_site_says_its_own_lane_and_only_the_production_lane_say
     host.start_instance(target, WEB, None)
     host.start_background_service(target, WEB, None, ["work"])
     update = f"{WEB}-update"
-    host.run_once(Update(target, update, LINK, ("update",)))
+    host.read_testing_secrets = Mock(return_value={SITE_LANE_VARIABLE: "prod"})
+    secrets = {SITE_LANE_VARIABLE: "lane"} if lane == "testing" else {}
+    host.run_once(Update(target, update, LINK, ("update",), setting_secrets=secrets))
 
     parts = (WEB, f"{WEB}-background-service", update)
     assert {given_to(docker, part)[SITE_LANE_VARIABLE] for part in parts} == {says}
@@ -116,8 +118,12 @@ def test_a_private_job_setting_cannot_replace_the_lane_a_site_says(tmp_path: Pat
     (folder / "lane").write_text("testing")
     jobs = OdooJobs(lane="production", settings={SITE_LANE_VARIABLE: "lane"})
     target = TARGET.model_copy(update={"lane": "production", "run": replace(TARGET.run, jobs=jobs)})
-    host = ContainerHost(RecordingDocker().as_client(), "test")
-    assert host.options_for_odoo_jobs(target, "jobs", LINK, GENERATION, [], jobs).environment[SITE_LANE_VARIABLE] == "prod"
+    docker = RecordingDocker()
+    host = database_made(docker)
+    host.logins = Mock(make=Mock(return_value={}), given_to=Mock(return_value={}))
+    host.start_instance(target, WEB, LINK)
+    host.start_background_service(target, WEB, replace(LINK, files="files"), ["work"], GENERATION)
+    assert given_to(docker, BACKGROUND_SERVICE)[SITE_LANE_VARIABLE] == "prod"
 
 
 def test_a_bundle_selection_without_files_does_not_mount_a_volume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

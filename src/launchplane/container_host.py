@@ -308,8 +308,7 @@ def part_options(target: LaneBuild, container: str, part: Part, networks: list[s
     labels = {PRODUCT_LABEL: target.product, LANE_LABEL: target.lane, BUILD_LABEL: target.build, PART_LABEL: part}
     if target.settings_revision is not None:
         labels[SETTINGS_LABEL] = target.settings_revision
-    says = {SITE_LANE_VARIABLE: site_lane(target.lane)}
-    return RunOptions(target.build, container, labels, {network: [] for network in networks}, command, says)
+    return RunOptions(target.build, container, labels, {network: [] for network in networks}, command)
 
 
 def on_data_set(options: RunOptions, use: DataSetUse, login: dict[str, str]) -> RunOptions:
@@ -829,7 +828,8 @@ class ContainerHost:
         ready = options if use is None else on_data_set(options, use, login_on(use))
         self.client.images.get(ready.image)
         with self.with_odoo_private_mount(ready, target) as mounted, sent(by, "make", ready.container):
-            made = self.create(mounted)
+            environment = mounted.environment | {SITE_LANE_VARIABLE: site_lane(mounted.labels[LANE_LABEL])}
+            made = self.create(replace(mounted, environment=environment))
         if prepare is not None:
             prepare(made)
         with sent(by, "start", ready.container):
@@ -917,7 +917,7 @@ class ContainerHost:
         stamped = replace(options, labels=labels, volumes=files, user=run.user)
         if part == "web" and run.limit and run.size_mark:
             stamped = replace(stamped, limit=run.limit, labels=stamped.labels | {SIZE_LABEL: run.size_mark})
-        return replace(stamped, environment={**run.environment, **stamped.environment})
+        return replace(stamped, environment=dict(run.environment))
 
     def prepare_build(self, target: LaneBuild) -> None:
         self.images.ensure(target.build, published=target.published)
@@ -1409,7 +1409,7 @@ class ContainerHost:
             labels=labels,
             networks=networks,
             command=command,
-            environment=private | options.environment | {"ODOO_MAX_CRON_THREADS": "1"},
+            environment=options.environment | private | {"ODOO_MAX_CRON_THREADS": "1"},
         )
 
     def odoo_jobs_inputs(self, target: LaneBuild, jobs: OdooJobs) -> dict[str, str]:

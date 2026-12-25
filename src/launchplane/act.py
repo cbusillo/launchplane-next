@@ -334,13 +334,6 @@ NOT_THE_FIRST: Final = (
 )
 
 
-def wrong_site_lane(container: str, lane: str, says: str | None) -> str:
-    return (
-        f"{container} is on the {lane} lane, but its {SITE_LANE_VARIABLE} says {says or 'nothing'}, so the site would not "
-        "know which lane it is on. It is not switched to."
-    )
-
-
 def fresh_names(target: LaneBuild) -> FreshNames:
     return FreshNames(container=new_container_name(target), data_set=new_data_set_name())
 
@@ -1969,11 +1962,14 @@ class Lanes:
         if check.source_attachment:
             result = self.host.run_in(check.container, list(check.command))
             return check if result.succeeded else steps.CheckRefused(check.container, result.output)
+        if check.lane is not None:
+            expected = site_lane(check.lane)
+            if self.host.site_lane_said_by(check.container) != expected:
+                reason = f"Cannot open {check.container}. It needs {SITE_LANE_VARIABLE} set to {expected} for {check.lane}."
+                return steps.CheckRefused(check.container, reason)
         try:
             if check.match_origin and not check.website_url:
                 raise CheckFailed(steps.PUBLIC_ADDRESS_REQUIRED)
-            if check.lane and (says := self.host.site_lane_said_by(check.container)) != site_lane(check.lane):
-                raise CheckFailed(wrong_site_lane(check.container, check.lane, says))
             if check.heartbeat:
                 self.proxy.heartbeat(check.container, check.health_path, check.port, wait=True)
             else:
