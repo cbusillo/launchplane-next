@@ -325,14 +325,14 @@ Staff testing follows the product's recorded sandbox qualifications. [Testing ac
 ## Production jobs
 
 Declare `odoo.production_jobs` to run Odoo's active scheduled actions, including its mail queue, on the production lane.
-For a Live website the worker joins the checked web container to an ordinary Docker bridge just before switching the route.
-Only that website and its jobs share this bridge. The database stays on its internal network.
-The product server's network controls access to local machines. Launchplane keeps no list of public destinations.
+A Live site and its jobs may reach the public internet, their own database on their own server, and only the local
+machines named by the product. Before going Live, enforce the private-address restrictions on the server and its
+network, including access to the server itself. A Docker bridge alone does not enforce them.
 
-A release stops the original jobs before freezing the web process and database. Jobs start after the public check.
-If the original build returns, its jobs also wait for the public check.
-Docker can restart the serving jobs. A part stopped by a release stays stopped.
-Prelaunch, updates, testing and previews do not get the Live bridge. Testing keeps its approved connections.
+The worker connects the checked site to its own bridge just before switching. Its jobs join after the public check.
+Retry checks the connection before reopening the site or restarting jobs. The database stays on its internal network.
+Prelaunch, update copies, Testing and previews get no Live bridge. Testing keeps its approved test services.
+A release stops the original jobs before freezing the site and database. If the original returns, its jobs wait for the public check too.
 
 Under `production_jobs.settings`, map each application environment variable to a file name under the executor's
 production settings directory at `<product>/production` before the first managed key change. The Director can replace

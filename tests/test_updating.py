@@ -2903,6 +2903,13 @@ def loaded_takeover(product: Product = TK) -> tuple[Lanes, PretendProxy, LaneBui
     return lanes_on(proxy, product), proxy, target
 
 
+def detach_live_bridge(host: PretendHost, name: str) -> None:
+    web = host.instances[name]
+    network = live_network(name)
+    host.networks.pop(network)
+    host.instances[name] = web.model_copy(update={"networks": tuple(n for n in web.networks if n != network)})
+
+
 def test_adoption_public_refusal_stops_candidate_on_its_current_pair(monkeypatch: pytest.MonkeyPatch) -> None:
     facts = TK.model_dump(mode="json")
     facts["odoo"]["production_jobs"] = {}
@@ -2918,6 +2925,7 @@ def test_adoption_public_refusal_stops_candidate_on_its_current_pair(monkeypatch
         if container == BACK_SOON:
             return None if repaired else PageFailure(PageState.DOWN, "fixture public failure")
         assert proxy.loaded_to(site) == container
+        assert live_network(container) in proxy.host.instances[container].networks
         if len(lead_rows) == 1:
             lead_rows.append("lead written just before public failure")
         return None if repaired else PageFailure(PageState.DOWN, "fixture public failure")
@@ -2957,7 +2965,16 @@ def test_adoption_public_refusal_stops_candidate_on_its_current_pair(monkeypatch
     assert all(candidate.state == STOPPED for candidate in proxy.host.instances.values())
 
     repaired = True
-    result = attempt(3)
+    [winner] = proxy.host.instances
+    detach_live_bridge(proxy.host, winner)
+    with monkeypatch.context() as refused:
+        refused.setattr(proxy.host, "connect_live", Mock(side_effect=ContainerHostRefused("Bridge refused")))
+        with pytest.raises(NeedsOperator):
+            attempt(3)
+        assert proxy.loaded_to(address) == BACK_SOON
+        assert proxy.host.instances[winner].state == STOPPED
+        assert not proxy.host.background_services
+    result = attempt(4)
     assert result.outcome == Outcome.SWITCHED
     assert result.data_set == pair
     assert proxy.loaded_to(address) == result.container_receiving_visitors
@@ -2966,11 +2983,11 @@ def test_adoption_public_refusal_stops_candidate_on_its_current_pair(monkeypatch
     assert any(part.state == InstanceState.RUNNING for part in proxy.host.background_services.values())
     repaired = False
     with pytest.raises(NeedsOperator, match="fixture public failure"):
-        attempt(4)
+        attempt(5)
     assert proxy.loaded_to(address) == BACK_SOON
     assert all(part.state == STOPPED for part in proxy.host.background_services.values())
     repaired = True
-    assert attempt(5).data_set == pair
+    assert attempt(6).data_set == pair
 
 
 def change_closed_site(monkeypatch: pytest.MonkeyPatch, proxy: PretendProxy, winner: RunningInstance, fault: str) -> None:
@@ -3123,13 +3140,20 @@ def test_a_jobs_failure_keeps_the_site_open_and_leaves_the_next_move_possible(
         start.assert_not_called()
         assert proxy.loaded_to(failed.web_address) == winner
         host.instances[winner] = active
+        detach_live_bridge(host, winner)
+        with monkeypatch.context() as refused:
+            refused.setattr(host, "connect_live", Mock(side_effect=ContainerHostRefused("Bridge refused")))
+            failed_retry = lanes.move_with_backup(target, GENERATION, 3, first(3), backup=(1, checks), placed_data=previous.data_set)
+            assert failed_retry.outcome is Outcome.BACKGROUND_SERVICE_FAILED
+            assert proxy.loaded_to(failed.web_address) == winner
+            start.assert_not_called()
     generation = GENERATION if retry else "next-release"
-    build = target if retry else current
+    attempt = 4 if retry else 1
     answer = lanes.move_with_backup(
-        build,
+        target if retry else current,
         generation,
-        2,
-        replace(first(2), generation=generation),
+        attempt,
+        replace(first(attempt), generation=generation),
         backup=(1, checks),
         original=product,
         original_instance=None if retry else host.instances[winner],
@@ -3139,11 +3163,14 @@ def test_a_jobs_failure_keeps_the_site_open_and_leaves_the_next_move_possible(
     )
     assert answer.outcome is Outcome.SWITCHED
     assert answer.data_set == previous.data_set
-    assert (proxy.loaded_to(failed.web_address) == winner) == retry
+    web = proxy.loaded_to(failed.web_address)
+    assert (web == winner) == retry
     assert checks.called != retry
     [jobs] = host.background_services.values()
-    assert jobs.instance == answer.container_receiving_visitors
+    assert jobs.instance == answer.container_receiving_visitors == web
     assert jobs.state == InstanceState.RUNNING
+    assert live_network(web) in jobs.networks
+    assert live_network(web) in host.instances[web].networks
     start.assert_called_once()
 
 
