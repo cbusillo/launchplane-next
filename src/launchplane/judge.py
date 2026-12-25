@@ -241,16 +241,17 @@ type Part = RunningInstance | RunningBackgroundService | DataSetDatabase
 
 
 def attachment_findings(part: str, item: Part, expected: set[str], of: Judged, web: RunningInstance | None = None) -> list[Found]:
-    subject, attached, lane = item.container, item.networks, of.lane
+    subject, lane = item.container, of.lane
+    attached: tuple[str, ...] = item.networks
     outside = None
     if web and lane.lane == "production" and not web.is_update and of.product and not of.product.single_instance:
         outside = live_network(web.container)
         if outside in web.networks:
             expected.add(outside)
-    extra = sorted(set(attached) - expected)
+    extra: list[str] = sorted(set(attached) - expected)
     missing = sorted(expected - set(attached))
-    reaching_out = sorted(name for name in attached if lane.network_quiet.get(name) is False and name != outside)
-    unread = sorted(name for name in attached if name not in lane.network_quiet)
+    reaching_out: list[str] = sorted(name for name in attached if lane.network_quiet.get(name) is False and name != outside)
+    unread: list[str] = sorted(name for name in attached if name not in lane.network_quiet)
     sentences = [
         *([f"{part} is attached to {', '.join(extra)}, which it must not be"] if extra else []),
         *([f"{part} is not attached to {', '.join(missing)}"] if missing else []),

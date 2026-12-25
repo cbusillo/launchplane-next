@@ -36,7 +36,7 @@ from launchplane.instance import (
 )
 from launchplane.judge import Condition, Work
 from launchplane.legacy_import import LEGACY_SOURCE
-from launchplane.odoo import DestinationCheck, Odoo
+from launchplane.odoo import DestinationCheck, Odoo, ProductionJobs
 from launchplane.plan import FreshNames, Move, lane_data_set
 from launchplane.product import BackgroundService, Database, Product
 from launchplane.proxy import CheckFailed, kind_check_failure
@@ -332,6 +332,7 @@ def test_control_release_keeps_maintenance_until_the_switch_or_return_is_proven(
         return
 
     result = control.release()
+    assert live_network(str(control.serving)) not in control.proxy.host.networks
     assert result.outcome is (Outcome.PUBLIC_CHECK_FAILED if failed else Outcome.SWITCHED)
     assert (result.container_receiving_visitors == old) == failed
     assert result.data_set == earlier.data_set
@@ -729,9 +730,9 @@ def test_same_website_build_switches_only_for_first_live_release(first_live_rele
         assert proxy.loaded_to(initial.web_address) == old
 
 
-@pytest.mark.parametrize("mode", ["release", "first live", "rollback", "hotfix", "prelaunch", "refused"])
+@pytest.mark.parametrize("mode", ["release", "first live", "rollback", "hotfix", "prelaunch", "refused", "bot"])
 def test_only_the_checked_live_website_can_reach_out_at_switch(mode: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    site = Product()
+    site = Product(single_instance=mode == "bot", health_path="/health")
     current = BUILD_A.model_copy(update={"lane": "production", "build": "website:one", "run": site.run})
     lanes, proxy, old = serving(current, product=site)
     proxy.prelaunch = mode == "prelaunch"
@@ -751,9 +752,9 @@ def test_only_the_checked_live_website_can_reach_out_at_switch(mode: str, monkey
 
     def at_gate(address: str, generation: str, attempt: int, container: str) -> GateAnswer:
         assert checked[-1] == container
-        assert bool(outside(container)) == (mode != "prelaunch")
+        assert bool(outside(container)) == (mode not in {"prelaunch", "bot"})
         if mode == "refused":
-            raise GateAddressTaken("Address already in use")
+            raise GateAddressTaken
         return switch(address, generation, attempt, container)
 
     monkeypatch.setattr(proxy.gate, "switch", at_gate)
@@ -772,16 +773,16 @@ def test_only_the_checked_live_website_can_reach_out_at_switch(mode: str, monkey
     )
     if mode == "refused":
         assert result.outcome is Outcome.CHECK_FAILED
-        assert list(host.instances) == [old] and proxy.loaded_to(result.web_address) == old
-        assert not outside(old) and all(host.networks.values())
+        assert list(host.instances) == [old]
+        assert proxy.loaded_to(result.web_address) == old
+        assert not outside(old)
+        assert all(host.networks.values())
     else:
         assert result.outcome is Outcome.SWITCHED
         assert proxy.loaded_to(result.web_address) == checked[-1]
 
 
 def test_only_the_final_web_and_its_jobs_share_the_way_out(monkeypatch: pytest.MonkeyPatch) -> None:
-    from launchplane.odoo import ProductionJobs
-
     current = BUILD_A.model_copy(update={"lane": "production"})
     lanes, proxy, old = serving(current)
     previous = lanes.read_product(current.product)
@@ -801,8 +802,9 @@ def test_only_the_final_web_and_its_jobs_share_the_way_out(monkeypatch: pytest.M
 
     def before_route(container: str) -> None:
         assert host.instances[container].data_set == serving_web.data_set
-        assert checked[-1] == serving_web.data_set and checked[0] != checked[-1]
-        assert not any(job.state == InstanceState.RUNNING for job in host.background_services.values())
+        assert checked[-1] == serving_web.data_set
+        assert checked[0] != checked[-1]
+        assert not any(part.state == InstanceState.RUNNING for part in host.background_services.values())
         connect(container)
 
     proxy.while_checking = quiet
@@ -821,7 +823,8 @@ def test_only_the_final_web_and_its_jobs_share_the_way_out(monkeypatch: pytest.M
     assert result.outcome == Outcome.SWITCHED
     web = proxy.loaded_to(result.web_address)
     [job] = host.background_services.values()
-    assert live_network(web) in host.instances[web].networks and live_network(web) in job.networks
+    assert live_network(web) in host.instances[web].networks
+    assert live_network(web) in job.networks
     assert all(host.networks[name] for pair in host.data_sets.values() for db in pair.databases for name in db.networks)
 
 

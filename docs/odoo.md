@@ -317,7 +317,6 @@ Declare `odoo.production_jobs` to run Odoo's active scheduled actions, including
 For a Live website the worker joins the checked web container to an ordinary Docker bridge just before switching the route.
 Only that website and its jobs share this bridge. The database stays on its internal network.
 The product server's network controls access to local machines. Launchplane keeps no list of public destinations.
-Remove `production_jobs.connections` from product descriptions before upgrading.
 
 A release stops the original jobs before freezing the web process and database. Jobs start after the public check.
 If the original build returns, its jobs also wait for the public check.

@@ -1448,12 +1448,14 @@ class ContainerHost:
             self.ensure_network(name, quiet=False)
             network = self.client.networks.get(name)
             if network.attrs["Internal"]:
-                raise ContainerHostRefused(f"The website network {name} is internal.")
+                reason = f"The website network {name} is internal."
+                raise ContainerHostRefused(reason)
             if name not in web.attrs["NetworkSettings"]["Networks"]:
                 network.connect(web)  # pyright: ignore[reportUnknownMemberType]
                 web.reload()
             if not web.attrs["NetworkSettings"]["Networks"].get(name, {}).get("Gateway"):
-                raise ContainerHostRefused(f"Docker did not give {container} a gateway on {name}.")
+                reason = f"Docker did not give {container} a gateway on {name}."
+                raise ContainerHostRefused(reason)
 
     def connect_testing_website(self, container: str, approved: tuple[TestEndpoint, ...], /) -> None:
         with attempting(f"Connecting the approved testing services to {container}", self.address):

@@ -1463,8 +1463,8 @@ def test_production_jobs_use_their_pair_and_private_settings_only(tmp_path: Path
     host = ContainerHost(RecordingDocker().as_client(), "test")
     run = Mock()
     monkeypatch.setattr(host, "run_part", run)
-    network = live_network("shop-web")
-    website = Mock(attrs={"NetworkSettings": {"Networks": {network: {}}}})
+    uplink = live_network("shop-web")
+    website = Mock(attrs={"NetworkSettings": {"Networks": {uplink: {}}}})
     monkeypatch.setattr(host.client.containers, "get", Mock(return_value=website))
     egress = Mock()
     monkeypatch.setattr(host, "ensure_egress", egress)
@@ -1476,12 +1476,41 @@ def test_production_jobs_use_their_pair_and_private_settings_only(tmp_path: Path
     assert jobs is not None
     egress.assert_not_called()
     assert options.volumes == {use.files: FILES_PATH}
-    assert set(options.networks) == {use.network, network}
+    assert set(options.networks) == {use.network, uplink}
     assert options.environment["FIXTURE_TOKEN"] == private_value
     assert "FIXTURE_TOKEN" in options.labels[SECRET_VARIABLES_LABEL]
     for lane in ("production", "testing", "preview-1"):
         web = host.instance_options(target.model_copy(update={"lane": lane, "run": description.run_for(lane)}), "web", use, None)
         assert "FIXTURE_TOKEN" not in web.environment
-        assert network not in web.networks
+        assert uplink not in web.networks
     with pytest.raises(ContainerHostRefused):
         host.start_background_service(target.model_copy(update={"lane": "testing"}), "shop-test", use, list(JOBS_COMMAND))
+
+
+@pytest.mark.parametrize("problem", ["internal", "no gateway", "none"])
+def test_live_network_is_checked_and_retired_with_its_website(problem: str) -> None:
+    client = Mock()
+    host = ContainerHost(client, "test")
+    name = "shop-production-web"
+    uplink = live_network(name)
+    attached: dict[str, dict[str, str]] = {}
+    web = Mock(labels={}, attrs={"NetworkSettings": {"Networks": attached}})
+    client.containers.get.return_value = web
+    bridge = client.networks.get.return_value
+    bridge.attrs = {"Internal": problem == "internal"}
+
+    def connect(part: object) -> None:
+        assert part is web
+        attached[uplink] = {"Gateway": "" if problem == "no gateway" else "gateway"}
+
+    bridge.connect.side_effect = connect
+    if problem == "none":
+        host.connect_live(name)
+        host.connect_live(name)
+        bridge.connect.assert_called_once_with(web)
+    else:
+        with pytest.raises(ContainerHostRefused, match=r"internal|gateway"):
+            host.connect_live(name)
+    host.retire_instance(name)
+    bridge.remove.assert_called_once()
+    client.networks.get.assert_called_with(uplink)
