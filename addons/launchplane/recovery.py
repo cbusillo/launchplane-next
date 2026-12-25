@@ -17,6 +17,7 @@ from launchplane.telling import PREVIOUS_RESTART_EXHAUSTED
 from . import inventory
 from .backup_work import (
     can_hand_over_closed_release,
+    can_replace_with,
     committed_release,
     failed_to_reopen,
     holds_current_data,
@@ -167,8 +168,7 @@ def maintenance_request(owner: MoveRequest, latest: MoveRequest) -> MoveRequest:
         return replacement
     if (
         owner
-        and is_recovery_request(owner)
-        and owner.stands == Stands.FAILED
+        and owner.stands in (Stands.FAILED, Stands.CANCELLED)
         and latest["release_review_id"].temporary_hotfix
         and latest.ids[0] > owner.ids[0]
         and latest.stands != Stands.CANCELLED
@@ -347,9 +347,7 @@ class LaneRecovery(models.Model):
             and (not pending or pending.ids == closed.ids)
         )
         if handover:
-            previous = closed["rollback_of_id"] or closed["release_review_id"]["baseline_id"]
-            unusable = (closed.build,) if holds_current_data(closed) else (closed.build, previous.build)
-            hotfix = tested if tested and tested.build not in unusable else None
+            hotfix = tested if tested and can_replace_with(closed, tested.build) else None
         retry_label = ""
         if pending and release_can_retry(pending):
             retry_label = "this release"
