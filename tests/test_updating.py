@@ -1724,12 +1724,12 @@ def test_an_unreadable_serving_attachment_refuses_the_update_before_pausing_test
     assert not proxy.host.actions
 
 
-def test_an_update_can_supply_a_new_attachment_when_the_check_changed(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_changed_settings_do_not_run_their_check_in_the_serving_build(monkeypatch: pytest.MonkeyPatch) -> None:
     lanes, proxy, _old = serving()
     assert TK.odoo is not None
-    changed = TK.model_copy(update={"odoo": TK.odoo.model_copy(update={"attachment": "new-witness"})})
+    changed = TK.model_copy(update={"odoo": TK.odoo.model_copy(update={"addons_path": [*TK.odoo.addons_path, "/opt/new"]})})
     monkeypatch.setattr(lanes, "read_product", Mock(return_value=changed))
-    source_check = Mock(return_value=CommandResult(1, "Only the new build can supply this attachment."))
+    source_check = Mock(return_value=CommandResult(1, "Only the new build has this addon folder."))
     monkeypatch.setattr(proxy.host, "run_in", source_check)
 
     assert lanes.move(BUILD_B, GENERATION, 1, first()).outcome is Outcome.SWITCHED
@@ -2731,16 +2731,24 @@ def test_an_earlier_bot_that_came_back_healthy_can_still_be_reopened_after_a_lat
     assert proxy.host.instances[old].state is InstanceState.RUNNING
 
 
-def test_adoption_public_refusal_stops_candidate_on_its_current_pair(monkeypatch: pytest.MonkeyPatch) -> None:
+ADOPTED_PAIR = "adopted-fixture"
+
+
+# A production lane behind the back soon page that holds one loaded pair, as a takeover leaves it before its site starts.
+def loaded_takeover() -> tuple[Lanes, PretendProxy, LaneBuild]:
     target = BUILD_A.model_copy(update={"lane": "production", "settings_revision": TK.settings_revision})
     proxy = PretendProxy(PretendHost())
-    lanes = lanes_on(proxy, TK)
-    address = web_address_of(target.product, target.lane)
-    proxy.route(address, BACK_SOON)
-    pair = "adopted-fixture"
-    proxy.host.create_data_set_network(target.product, target.lane, pair, GENERATION)
+    proxy.route(web_address_of(target.product, target.lane), BACK_SOON)
+    proxy.host.create_data_set_network(target.product, target.lane, ADOPTED_PAIR, GENERATION)
     for files in (False, True):
-        proxy.host.create_data_set_volume(target.product, target.lane, pair, files, generation=GENERATION)
+        proxy.host.create_data_set_volume(target.product, target.lane, ADOPTED_PAIR, files, generation=GENERATION)
+    return lanes_on(proxy, TK), proxy, target
+
+
+def test_adoption_public_refusal_stops_candidate_on_its_current_pair(monkeypatch: pytest.MonkeyPatch) -> None:
+    lanes, proxy, target = loaded_takeover()
+    address = web_address_of(target.product, target.lane)
+    pair = ADOPTED_PAIR
     prepared = proxy.host.start_instance
     lead_rows: list[str] = ["last legacy lead"]
     repaired = False
@@ -2794,6 +2802,34 @@ def test_adoption_public_refusal_stops_candidate_on_its_current_pair(monkeypatch
     assert proxy.loaded_to(address) == result.container_receiving_visitors
     assert len(positions) == 1
     assert lead_rows == ["last legacy lead", "lead written just before public failure"]
+
+
+def test_a_takeover_cannot_pass_a_check_weaker_than_its_next_release(monkeypatch: pytest.MonkeyPatch) -> None:
+    odoo = TK.odoo
+    assert odoo is not None
+    lanes, proxy, target = loaded_takeover()
+    reach = proxy.check_instance
+    asked: set[str] = set()
+
+    def record_check(
+        container: str, health_path: str, command: Sequence[str] = (), port: int = 80, *, updated_copy: bool = False
+    ) -> None:
+        asked.add(command[2].partition("<<'CHECK'\n")[2])
+        reach(container, health_path, command, port, updated_copy=updated_copy)
+
+    monkeypatch.setattr(proxy, "check_instance", record_check)
+    result = lanes.move_with_backup(
+        target,
+        GENERATION,
+        1,
+        first(),
+        backup=(1, lambda _: None),
+        first_production=True,
+        adoption_data=ADOPTED_PAIR,
+        writes=ReleaseWriteCheck(lambda _position: None, lambda _: pytest.fail("The old site cannot resume.")),
+    )
+    assert result.outcome is Outcome.SWITCHED
+    assert asked == {odoo.check[2].partition("<<'CHECK'\n")[2]}
 
 
 def test_public_failure_cannot_start_candidate_jobs_and_reopens_the_original_jobs(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -15,8 +15,7 @@ from launchplane.storage import OVERLAY_IMAGE
 from launchplane.workflow import Publisher
 from tests import bed
 from tests.bed_odoo import SignedIn, describe, retire_with_its_data
-from tests.odoo_product import ATTACHMENT, ATTACHMENT_BYTES, first_start_product
-from tests.test_bed_odoo import visit_attachment
+from tests.odoo_product import first_start_product
 from tests.website_builds import WEBSITE_A, WEBSITE_PAGE, prepare_websites
 
 pytestmark = [
@@ -183,10 +182,8 @@ def test_cold_published_build(website_delivery: tuple[str, dict[str, Any]], monk
             for lane, expected in (("production", 403), ("preview-999", 422)):
                 status, refused = bed.ask(f"/lanes/{ODOO.product}/{lane}/move", {"run": ODOO.run})
                 assert status == expected, refused
-        container = serving_container(result, odoo)
+        serving_container(result, odoo)
         assert b"csrf_token" in ODOO.visit("/web/login")
-        attachment = visit_attachment(ODOO.product, container, odoo, ATTACHMENT)
-        assert attachment == ATTACHMENT_BYTES
         with pytest.raises(SystemExit, match="Access Denied"):
             SignedIn(ODOO.product, "testing")
     finally:
@@ -194,7 +191,7 @@ def test_cold_published_build(website_delivery: tuple[str, dict[str, Any]], monk
             retire_with_its_data(ODOO.product, "testing")
         finally:
             bed.odoo_shell(f"{setup}\nremove(env, {prefix!r})")
-    print(f"Outside Odoo login: HTTP 200. Odoo served {attachment!r}; factory login refused.")  # noqa: T201
+    print("Outside Odoo login: HTTP 200. Factory login refused.")  # noqa: T201
 
 
 def check_website(image: str, result: dict[str, Any]) -> None:

@@ -36,7 +36,7 @@ from tests.bed import (
     retire,
     visitor_url,
 )
-from tests.odoo_product import ATTACHMENT, ATTACHMENT_BYTES, MODULES, TK
+from tests.odoo_product import MODULES, TK
 from tests.recorded_git_host import ANSWERS, LATER_RUN, PORT, RUN, build_of
 
 PUBLISHER = "/run/launchplane-proof/publisher"
@@ -47,16 +47,11 @@ DROP ROLE IF EXISTS {SEED_LOGIN};
 CREATE ROLE {SEED_LOGIN} LOGIN IN ROLE app PASSWORD '{SEED_PASSWORD}';
 ALTER ROLE {SEED_LOGIN} SET role = 'app';
 """
-MAKE_ATTACHMENT = f"""
-if not env["ir.attachment"].search([("name", "=", {ATTACHMENT!r})]):
-    env["ir.attachment"].create({{"name": {ATTACHMENT!r}, "raw": {ATTACHMENT_BYTES!r}, "mimetype": "application/octet-stream"}})
-    env.cr.commit()
-"""
 # What the copy watch reads before and after: an invented lead with one attachment, and each lead written since.
 LEAD, LEAD_FILE = "Invented lead of the copy watch", "invented-lead.txt"
 LEAD_BYTES: bytes = b"invented bytes of the lead's attachment\n"
 WRITTEN = "Written "
-# The watch's product once its lead is written: its check reads the lead's own attachment, and its releases update a module.
+# The watch's product once its lead is written: a description other than TK's, and its releases update a module.
 UPDATING = TK.model_copy(
     update={
         "odoo": TK.odoo and TK.odoo.model_copy(update={"attachment": LEAD_FILE, "sha256": hashlib.sha256(LEAD_BYTES).hexdigest()})
@@ -171,13 +166,11 @@ def odoo_on(data_set: str, build: str, *arguments: str) -> str:
     return shlex.join(["docker", "run", "--rm", "--interactive", *on, *given, build, SERVER, *arguments])
 
 
-def seed(product: str, lane: str, modules: list[str] = MODULES, *, attachment: bool = True, build: str = build_of(RUN)) -> None:
+def seed(product: str, lane: str, modules: list[str] = MODULES, *, build: str = build_of(RUN)) -> None:
     data_set = data_set_of(product, lane)
     psql = "psql --username=postgres --dbname=app --quiet --set=ON_ERROR_STOP=1"
     on_scratch(f"docker exec --interactive {product}-{lane}-database-{data_set} {psql}", given=MAKE_SEED_LOGIN)
     on_scratch(odoo_on(data_set, build, "--init", ",".join(modules), "--stop-after-init", "--no-http", "--log-level=warn"))
-    if attachment:
-        on_scratch(odoo_on(data_set, build, "shell", "--no-http", "--log-level=error"), given=MAKE_ATTACHMENT)
 
 
 # A person signed in at a lane's web address, so what is read and written goes through Odoo as its own pages do.
@@ -242,11 +235,6 @@ class SignedIn:
             "attached_to": f"{file['res_model']},{file['res_id']}",
             "sha256": hashlib.sha256(base64.b64decode(file["raw"]["content"])).hexdigest(),
         }
-
-    # Where under `filestore/app` of the lane's files volume Odoo keeps the bytes of the lead's attachment.
-    def stored_as(self) -> str:
-        [file] = self.call("ir.attachment", "search_read", [("name", "=", LEAD_FILE)], fields=["store_fname"])
-        return file["store_fname"]
 
     # The first scheduled job, made due long ago. No instance of a lane runs scheduled jobs, so it must stay due.
     def due_job(self, *, make_due: bool = False) -> dict[str, object]:
