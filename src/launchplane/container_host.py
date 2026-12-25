@@ -110,13 +110,13 @@ from launchplane.instance import (
     LaneBuild,
     OdooJobs,
     OnHost,
-    RunningBackgroundService,
     RunningInstance,
     Unread,
     background_service_container_of,
     bot_testing_volume,
     data_network_name,
     data_volume_name,
+    live_network,
     new_password,
     odoo_private_mount,
     production_bot_volume,
@@ -559,22 +559,7 @@ class ContainerHost:
             for index, checked_pair in zip(selected, checked_sets, strict=True):
                 data_sets[index] = checked_pair
         self.probe_databases(data_sets, selected, held)
-        jobs = self.read_jobs_egress(on_host.background_services)
-        return replace(on_host, data_sets=data_sets, instances=instances, background_services=jobs)
-
-    def read_jobs_egress(self, parts: list[RunningBackgroundService]) -> list[RunningBackgroundService]:
-        names = {part.container for part in parts if part.lane == "production" and egress_name(part.container) in part.networks}
-        if not names:
-            return parts
-        self.require_inventory_time()
-        listed = container_summaries(
-            self.client.api.containers(filters={"label": EGRESS_STAMP})  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]
-        )
-        running = {summary.name for summary in listed if summary.state == "running"}
-        return [
-            part.model_copy(update={"egress_running": egress_name(part.container) in running}) if part.container in names else part
-            for part in parts
-        ]
+        return replace(on_host, data_sets=data_sets, instances=instances)
 
     def probe_databases(self, pairs: list[DataSet], selected: list[int], held: Mapping[tuple[str | None, str], set[str]]) -> None:
         def holds(data_set: DataSet) -> set[str]:
@@ -1382,6 +1367,11 @@ class ContainerHost:
                     raise ContainerHostRefused(f"Odoo scheduled jobs need paired data in their {jobs.lane} lane.")
                 options = self.options_for_odoo_jobs(target, name, use, generation, command, jobs)
                 target = target.model_copy(update={"run": replace(target.run, odoo_secret_names=tuple(jobs.settings.values()))})
+            if target.lane == "production":
+                web = self.client.containers.get(instance)
+                network = live_network(instance)
+                if network in web.attrs["NetworkSettings"]["Networks"]:
+                    options = replace(options, networks=options.networks | {network: []})
             marked = replace(options, labels=options.labels | {INSTANCE_LABEL: instance} | stamp_of(generation))
             self.run_part(marked, use, lambda _on: self.logins.given_to(instance), by, target=target)
 
@@ -1392,7 +1382,7 @@ class ContainerHost:
         private = self.odoo_jobs_inputs(target, jobs)
         networks: dict[str, list[str]] = {use.network: []}
         if jobs.endpoints:
-            networks[self.ensure_egress(name, jobs.endpoints, verify_routes=jobs.lane == "production")] = []
+            networks[self.ensure_egress(name, jobs.endpoints)] = []
         labels = options.labels | {SECRET_VARIABLES_LABEL: ",".join(sorted(private))}
         return replace(
             options,
@@ -1408,11 +1398,9 @@ class ContainerHost:
             return {variable: values[name].decode() for variable, name in jobs.settings.items()}
         return self.read_private_inputs(target.product, jobs.lane, dict(jobs.settings))
 
-    def ensure_egress(
-        self, service: str, approved: tuple[TestEndpoint, ...], *, stopped_bot: bool = False, verify_routes: bool = False
-    ) -> str:
+    def ensure_egress(self, service: str, approved: tuple[TestEndpoint, ...], *, stopped_bot: bool = False) -> str:
         name = egress_name(service)
-        revision = egress_revision(approved, verify_routes=verify_routes)
+        revision = egress_revision(approved)
         found = self.find_container(name)
         stale = found is not None and found.labels.get(EGRESS_STAMP) != revision
         if stale and not (stopped_bot and found and found.labels.get(EGRESS_STAMP)):
@@ -1421,10 +1409,10 @@ class ContainerHost:
             )
         if not stale and found is not None and found.status == "running":
             self.ensure_network(name, quiet=True)
-            self.await_egress(name, approved, verify_routes=verify_routes)
+            self.await_egress(name, approved)
             return name
         try:
-            config = routes_for(approved, verify_routes=verify_routes)
+            config = routes_for(approved)
         except DestinationUnavailable as error:
             raise ContainerHostRefused(str(error)) from error
         self.images.ensure(TRAEFIK_IMAGE)
@@ -1435,18 +1423,16 @@ class ContainerHost:
             found = None
         if found is None:
             networks = {EGRESS_OUTSIDE: [], name: [each.hostname for each in approved]}
-            options = RunOptions(
-                TRAEFIK_IMAGE, name, {EGRESS_STAMP: revision}, networks, command_for(approved, verify_routes=verify_routes)
-            )
+            options = RunOptions(TRAEFIK_IMAGE, name, {EGRESS_STAMP: revision}, networks, command_for(approved))
             found = self.create(options)
         path = PurePosixPath(EGRESS_RULES)
         found.put_archive(str(path.parent), tar_of(path.name, config))  # pyright: ignore[reportUnknownMemberType]
         found.start()
-        self.await_egress(name, approved, verify_routes=verify_routes)
+        self.await_egress(name, approved)
         return name
 
-    def await_egress(self, name: str, approved: tuple[TestEndpoint, ...], *, verify_routes: bool = False) -> None:
-        flags = readiness_flags(approved, verify_routes=verify_routes)
+    def await_egress(self, name: str, approved: tuple[TestEndpoint, ...]) -> None:
+        flags = readiness_flags(approved)
         if not flags:
             return
         deadline = self.clock() + EGRESS_READY_SECONDS
@@ -1454,6 +1440,20 @@ class ContainerHost:
             if self.clock() >= deadline:
                 raise ContainerHostRefused(f"The outside routes in {name} did not load. Check its proxy log before retrying.")
             self.sleep(POLL_SECONDS)
+
+    def connect_live(self, container: str) -> None:
+        with attempting(f"Connecting the production website {container}", self.address):
+            web = self.client.containers.get(container)
+            name = live_network(container)
+            self.ensure_network(name, quiet=False)
+            network = self.client.networks.get(name)
+            if network.attrs["Internal"]:
+                raise ContainerHostRefused(f"The website network {name} is internal.")
+            if name not in web.attrs["NetworkSettings"]["Networks"]:
+                network.connect(web)  # pyright: ignore[reportUnknownMemberType]
+                web.reload()
+            if not web.attrs["NetworkSettings"]["Networks"].get(name, {}).get("Gateway"):
+                raise ContainerHostRefused(f"Docker did not give {container} a gateway on {name}.")
 
     def connect_testing_website(self, container: str, approved: tuple[TestEndpoint, ...], /) -> None:
         with attempting(f"Connecting the approved testing services to {container}", self.address):
@@ -1892,6 +1892,8 @@ class ContainerHost:
         with attempting(f"Stopping and removing {container}", self.address):
             helper = self.find_container(egress_name(container))
             self.retire_container(container, by)
+            with suppress(NotFound):
+                self.client.networks.get(live_network(container)).remove()
             if helper is not None and helper.labels.get(EGRESS_STAMP):
                 with suppress(NotFound):
                     helper.remove(force=True)

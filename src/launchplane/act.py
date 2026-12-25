@@ -105,6 +105,7 @@ class InstanceHost(Protocol):
     def read_for_move(self, lane: Lane | str) -> OnHost: ...
     def inspect_data(self, found: DataSet) -> DataSet: ...
     def database_write_position(self, container: str) -> str: ...
+    def connect_live(self, container: str) -> None: ...
     def connect_testing_website(self, container: str, endpoints: tuple[TestEndpoint, ...], /) -> None: ...
     def start_instance(self, to: LaneBuild, name: str, use: DataSetUse | None, generation: str | None, by: Witness, /) -> None: ...
     def start_background_service(
@@ -159,6 +160,8 @@ class AskedGate(Protocol):
 
 
 class Proxy(Protocol):
+    @property
+    def prelaunch(self) -> bool: ...
     def is_running(self) -> bool: ...
     def has_bridge_listener(self) -> bool: ...
     def start(self) -> None: ...
@@ -1817,6 +1820,19 @@ class Lanes:
             raise Waiting(f"{error} The site is in maintenance. Launchplane will try again.") from error
 
     def switch_route(self, action: steps.Switch) -> Event:
+        lane = lane_at_address(action.web_address)
+        if (
+            (action.empty_data or action.write_database)
+            and lane
+            and lane[1] == "production"
+            and lane[0] != CONTROL_PRODUCT
+            and not action.private
+            and not self.proxy.prelaunch
+        ):
+            try:
+                self.host.connect_live(action.container)
+            except ContainerHostRefused as error:
+                return steps.CheckRefused(action.container, str(error))
         try:
             answer = self.proxy.switch(
                 action.web_address,

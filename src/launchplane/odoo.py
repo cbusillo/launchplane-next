@@ -12,11 +12,9 @@ from launchplane.test_settings import (
     CREDENTIAL,
     ModelName,
     SecretName,
-    SettingName,
     TestEndpoint,
     TestingPolicy,
     TestService,
-    check_endpoint_conflicts,
     setting_rules,
 )
 from launchplane.workflow import Publisher
@@ -811,19 +809,12 @@ class FirstStart(BaseModel, extra="forbid", frozen=True):
 
 
 class ProductionJobs(BaseModel, extra="forbid", frozen=True):
-    connections: dict[SettingName, TestEndpoint] = {}
     settings: dict[JobsVariable, SecretName] = {}
 
     @model_validator(mode="after")
     def check_inputs(self) -> Self:
-        check_endpoint_conflicts(tuple(self.connections.values()))
         if any(key.startswith(("PG", "ODOO_", "LD_", "PYTHON")) or key == "PATH" for key in self.settings):
             raise ValueError("Production jobs settings cannot replace database, Odoo or process configuration.")
-        if any(
-            endpoint.address is None or (not endpoint.private and not endpoint.address.is_global)
-            for endpoint in self.connections.values()
-        ):
-            raise ValueError("Production jobs need a fixed public address or a declared private relay address.")
         return self
 
 

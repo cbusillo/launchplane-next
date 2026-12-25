@@ -320,7 +320,6 @@ def test_an_instance_that_runs_another_image_than_its_builds_digest_is_wrong_and
 def test_production_jobs_are_separate_from_testing_approvals_and_generic_services() -> None:
     facts = TK.model_dump(mode="json")
     facts["odoo"]["production_jobs"] = {
-        "connections": {"mail": {"hostname": "smtp.example", "address": "8.8.8.8", "port": 465}},
         "settings": {"FEED_TOKEN": "feed-v1"},
     }
     facts["odoo"]["testing"]["jobs"] = ["base.autovacuum_job"]
@@ -330,7 +329,7 @@ def test_production_jobs_are_separate_from_testing_approvals_and_generic_service
     ).settings_revision_for("testing")
     live = product.run_for("production").jobs
     assert live is not None
-    assert [end.hostname for end in live.endpoints] == ["smtp.example"]
+    assert not live.endpoints
     assert live.settings == {"FEED_TOKEN": "feed-v1"}
     assert product.run_for("preview-1").jobs is None
     assert not product.background_command("preview-1")

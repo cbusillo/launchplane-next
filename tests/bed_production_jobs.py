@@ -12,8 +12,7 @@ from docker.models.containers import Container
 from launchplane import steps
 from launchplane.act import Lanes, ReleaseWriteCheck, Scope
 from launchplane.container_host import ContainerHost
-from launchplane.instance import InstanceState, LaneBuild, new_generation, web_address_of
-from launchplane.job_egress import EGRESS_OUTSIDE
+from launchplane.instance import InstanceState, LaneBuild, live_network, new_generation, web_address_of
 from launchplane.odoo import SERVER
 from launchplane.product import Product
 from launchplane.proxy import TraefikProxy
@@ -104,8 +103,9 @@ def read_execution(host: ContainerHost, web: str, marks: tuple[str, ...]) -> dic
 
 
 class ObservedLanes(Lanes):
-    def __init__(self, host: ContainerHost, proxy: TraefikProxy, product: str, description: Product) -> None:
+    def __init__(self, host: ContainerHost, proxy: TraefikProxy, product: str, description: Product, relay: Container) -> None:
         super().__init__(host, proxy, lambda _name: description)
+        self.relay = relay
         self.engine = host
         self.lane = (product, "production")
         self.address = web_address_of(*self.lane)
@@ -128,6 +128,9 @@ class ObservedLanes(Lanes):
             serving = self.read(self.reading(public=True)).lane(*self.lane)
             assert self.count_jobs() == 0
             assert self.queued and serving.active and serving.web_address_failure is None
+        if isinstance(action, steps.StartBackgroundService):
+            network = self.engine.client.networks.get(live_network(action.instance))
+            network.connect(self.relay, aliases=[MAIL_HOST])  # pyright: ignore[reportUnknownMemberType]
         event = super().take(action, witness, behind_back_soon=behind_back_soon)
         lane = self.read(self.reading()).lane(*self.lane)
         assert self.count_jobs() <= 1
@@ -179,6 +182,8 @@ def verify(host: ContainerHost, lanes: ObservedLanes, relay: Container, expected
 
 def release(lanes: ObservedLanes, description: Product, build: str, *, first: bool = False, rollback: bool = False) -> str:
     previous = lanes.read(lanes.reading()).lane(*lanes.lane).active
+    if previous:
+        lanes.engine.client.networks.get(live_network(previous.container)).disconnect(lanes.relay)  # pyright: ignore[reportUnknownMemberType]
     by = token()
     target = LaneBuild(
         product=lanes.lane[0], lane=lanes.lane[1], build=build, published=True, settings_revision=description.settings_revision
@@ -213,7 +218,7 @@ def restart_jobs(host: ContainerHost, lanes: ObservedLanes, mark: str) -> None:
 
 
 def exercise(host: ContainerHost, product: str, description: Product, builds: tuple[str, str], relay: Container) -> None:
-    lanes = ObservedLanes(host, TraefikProxy(host, attached_address=host.address), product, description)
+    lanes = ObservedLanes(host, TraefikProxy(host, attached_address=host.address), product, description, relay)
     try:
         lanes.source = release(lanes, description, builds[0], first=True)
         for index, mark in enumerate(VISITS):
@@ -228,6 +233,7 @@ def exercise(host: ContainerHost, product: str, description: Product, builds: tu
             verify(host, lanes, relay, VISITS[: index + 1])
         assert lanes.count_jobs() == 1
     finally:
+        relay.remove(force=True)
         lanes.retire(*lanes.lane, witness=token())
         data = host.read_for_move(lanes.lane).data_sets
         for pair in sorted(data, key=lambda item: item.copy_of is None):
@@ -241,22 +247,16 @@ def main() -> None:
     product = f"jobs-proof-{uuid4().hex[:10]}"
     host = ContainerHost.from_environment()
     with closing(host.client):
-        host.ensure_network(EGRESS_OUTSIDE, quiet=False)
         relay_name = product + "-relay"
         relay = host.client.containers.run(
             old,
             ["-u", "-c", SMTP.replace("PORT", str(MAIL_PORT))],
             entrypoint=["python3"],
             name=relay_name,
-            network=EGRESS_OUTSIDE,
             detach=True,
         )
         try:
-            relay.reload()
-            address = relay.attrs["NetworkSettings"]["Networks"][EGRESS_OUTSIDE]["IPAddress"]
-            facts["odoo"]["production_jobs"] = {
-                "connections": {"relay": {"hostname": MAIL_HOST, "port": MAIL_PORT, "address": address, "private": True}}
-            }
+            facts["odoo"]["production_jobs"] = {}
             for _attempt in range(50):
                 result = relay.exec_run(
                     ["python3", "-c", f"from smtplib import SMTP; SMTP('127.0.0.1', {MAIL_PORT}, timeout=1).quit()"]
@@ -268,7 +268,8 @@ def main() -> None:
                 raise AssertionError("The disposable SMTP relay did not start.")
             exercise(host, product, Product.model_validate(facts), (old, new), relay)
         finally:
-            relay.remove(force=True)
+            if leftover := host.find_container(relay_name):
+                leftover.remove(force=True)
 
 
 if __name__ == "__main__":

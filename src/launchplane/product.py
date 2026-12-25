@@ -73,7 +73,7 @@ class Product(BaseModel, extra="forbid", frozen=True):
         if self.odoo is None:
             return None
         if lane == "production" and (jobs := self.odoo.production_jobs) is not None:
-            return OdooJobs("production", tuple(jobs.connections.values()), jobs.settings)
+            return OdooJobs("production", settings=jobs.settings)
         policy, settings = self.odoo.testing, self.testing_settings
         if lane == "testing" and policy.approved_jobs(settings):
             endpoints = policy.endpoints if settings.get(SCHEDULED_JOBS) else ()
