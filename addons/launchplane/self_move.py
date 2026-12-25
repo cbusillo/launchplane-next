@@ -472,6 +472,8 @@ class BedLanes(Lanes):
         except (Stopped, ContainerHostError, ProxyError) as error:
             if not accepted.switch_recorded or accepted.description.guest_backup_only:
                 raise
+            if isinstance(error, NeedsOperator):
+                raise ReleaseRecoveryWaiting(str(error)) from error
             try:
                 with self.production_lane(target.product, witness.generation) as production:
                     if production is None:

@@ -255,10 +255,12 @@ def name_release_request(env: api.Environment, asked: Asked) -> tuple[Asked, tup
     return asked, (product.ids[0], client.ids[0])
 
 
-def release_work(review: ReleaseReview, *, lock: bool = False, lanes: tuple[str, ...] = ("testing", "production")) -> MoveRequest:
-    pending = records(review.env, MoveRequest).search(
+def release_work(
+    source: ReleaseReview | MoveRequest, *, lock: bool = False, lanes: tuple[str, ...] = ("testing", "production")
+) -> MoveRequest:
+    pending = records(source.env, MoveRequest).search(
         [
-            ("product", "=", review["product_id"]["name"]),
+            ("product", "=", source["product_id"]["name"]),
             ("lane", "in", lanes),
             ("stands", "in", [Stands.WORKING.value, Stands.WAITING.value]),
         ]
@@ -434,8 +436,7 @@ def release_retry_refusal(store: RequestStore, row: MoveRequest) -> str | None:
         return "The lane is still finishing its previous check. Try again in a moment."
     if row.stands != Stands.FAILED:
         return None
-    review = (row["rollback_to_id"] or row)["release_review_id"]
-    if release_work(review, lanes=("production",)):
+    if release_work(row, lanes=("production",)):
         return "Production changed. Refresh the lane."
     try:
         active = read_production(row.env, row["product_id"]).active

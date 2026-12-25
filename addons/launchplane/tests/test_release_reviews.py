@@ -1135,7 +1135,7 @@ class TestReleaseReviews(HttpCase):
             self.fail("The accepted takeover did not start.")
         request.release_switch_sent = True
         self.store.leave_open(taken.attempt, "The proxy returned a different page.", needs_operator=True, park_committed=True)
-        self._try_closed_release_again(request)
+        self._try_closed_release_again(request, self._director())
         self._finish_production(request, data_set="adopted-fixture")
         self._repeat_finished_release(request)
         with cast(TestCase, self).assertRaisesRegex(Refused, "no earlier verified release"):
@@ -1167,14 +1167,26 @@ class TestReleaseReviews(HttpCase):
         permission.assert_not_called()
 
     def test_an_ended_jobs_failure_can_retry_once_only_while_its_build_still_serves(self) -> None:
-        self._sign_in(self.client)
-        with (
-            patch.object(release_reviews, "call_operation", self._socket),
-            patch.object(release_reviews, "observe", return_value=self.reading),
-        ):
-            reply = self._post("accept")
-        self.assertEqual(reply.status_code, 202)
-        row = records(self.env, MoveRequest).browse(reply.json()["request"])
+        row = self._accept_release()
+        self._sign_in(self._director())
+        self._retry_jobs(row)
+
+    def _odoo_settings_change(self, director: models.BaseModel) -> MoveRequest:
+        self.product["description"] = ODOO_DESCRIPTION | {
+            "odoo": ODOO_DESCRIPTION["odoo"] | {"production_secrets": ["account"], "production_jobs": {}}
+        }
+        serving = self._checked_release(records(self.env, ReleaseReview).browse(self.number), self.proof, "production")
+        changed = self.store.admit_private_settings(
+            str(self.product.name), serving.ids[0], "next", "settings-with-jobs", director.ids[0], key="odoo_bundle"
+        )
+        return records(self.env, MoveRequest).browse(changed.id)
+
+    def test_an_odoo_settings_change_can_retry_jobs_without_a_new_release_review(self) -> None:
+        director = self._director()
+        self._sign_in(director)
+        self._retry_jobs(self._odoo_settings_change(director))
+
+    def _retry_jobs(self, row: MoveRequest) -> None:
         _, writes = self.store.release_recovery(str(row.generation))
         self.assertIsNone(writes.save("production 42|1.0|99"))
 
@@ -1187,33 +1199,40 @@ class TestReleaseReviews(HttpCase):
             self.assertIsNone(self.store.take_up(row.ids[0]))
 
         fail_jobs()
-        self._sign_in(self._director())
         url = f"/requests/{row.ids[0]}/release/retry"
-        serving = self.production_source.model_copy(update={"generation": row.generation, "build": row.build})
+        description = ProductDescription.model_validate(row["accepted_description"])
+        serving = self.production_source.model_copy(
+            update={"generation": row.generation, "build": row.build, "settings_revision": description.settings_revision}
+        )
         with (
             patch.object(operations, "call_operation", self._socket),
             patch.object(rollback, "read_production", return_value=rollback.ProductionReading(serving, checked=True)) as read,
             patch.object(release_reviews, "last_switch", return_value=row.ids[0] + 1),
         ):
+            pending = row.copy({"generation": "next", "stands": Stands.WAITING})
+            blocked = self.url_open(url, data={"csrf_token": self.csrf_token()})  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+            self.assertEqual(blocked.status_code, 409)
+            pending.record_end(Stands.CANCELLED)
             for _ in range(2):
                 retry = self.url_open(url, data={"csrf_token": self.csrf_token()})  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
                 self.assertEqual(retry.status_code, 202, retry.text)
             fail_jobs()
             self.assertEqual(len(row["attempt_ids"]), 2)
-            read.return_value = rollback.ProductionReading(self.production_source, checked=True)
+            older = serving.model_copy(update={"generation": self.production_source.generation})
+            read.return_value = rollback.ProductionReading(older, checked=True)
             stale = self.url_open(url, data={"csrf_token": self.csrf_token()})  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
             self.assertEqual(stale.status_code, 409)
         self.assertIsNone(self.store.take_up(row.ids[0]))
 
     def test_changed_position_keeps_an_ordinary_release_available_for_director_retry(self) -> None:
+        self._retry_after_write(self._accept_release(), self._director())
+
+    def test_changed_position_keeps_an_odoo_settings_change_available_for_director_retry(self) -> None:
+        director = self._director()
         self._sign_in(self.client)
-        with (
-            patch.object(release_reviews, "call_operation", self._socket),
-            patch.object(release_reviews, "observe", return_value=self.reading),
-        ):
-            reply = self._post("accept")
-        self.assertEqual(reply.status_code, 202)
-        row = records(self.env, MoveRequest).browse(reply.json()["request"])
+        self._retry_after_write(self._odoo_settings_change(director), director)
+
+    def _retry_after_write(self, row: MoveRequest, director: models.BaseModel) -> None:
         _, writes = self.store.release_recovery(str(row.generation))
         self.assertIsNone(writes.save("production 42|1.0|99"))
         host = Mock()
@@ -1234,7 +1253,7 @@ class TestReleaseReviews(HttpCase):
         with patch.object(lanes, "move_accepted_release", side_effect=changed):
             run_attempt()
         self.assertFalse(row.release_rollback_verified)
-        self._try_closed_release_again(row)
+        self._try_closed_release_again(row, director)
         with patch.object(lanes, "move_accepted_release", side_effect=ReleaseRecoveryWaiting("Still unconfirmed")):
             run_attempt()
         self.assertFalse(row.retry_at)
@@ -1254,14 +1273,14 @@ class TestReleaseReviews(HttpCase):
         self.assertFalse(row.waiting_for)
         self.assertTrue(self.store.ready_for_turn(row, retry))
 
-    def _try_closed_release_again(self, request: MoveRequest) -> None:
+    def _try_closed_release_again(self, request: MoveRequest, director: models.BaseModel) -> None:
         self.assertEqual(request.release_verdict, Verdict.COMMITTED)
         self.assertIsNone(self.store.take_up(request.ids[0]))
 
         url = f"/requests/{request.ids[0]}/release/retry"
         refused = self.url_open(url, data={"csrf_token": self.csrf_token()})  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
         self.assertEqual(refused.status_code, 403)
-        self._sign_in(self._director())
+        self._sign_in(director)
         self._retry_as_director(request)
 
     def _retry_as_director(self, request: MoveRequest) -> None:
@@ -2862,9 +2881,10 @@ class TestReleaseReviews(HttpCase):
             self.fail("The approved settings did not start.")
         failed.release_switch_sent = True
         self.store.leave_open(taken.attempt, "Public check uncertain", needs_operator=True, park_committed=True)
-        self.assertFalse(failed.waiting_for)
-        self.assertTrue(failed.retry_at)
+        self.assertFalse(failed.retry_at)
         self.assertIsNone(self.store.take_up(asked.id))
+        self._sign_in(director)
+        self._retry_as_director(failed)
         failed.record_end(Stands.FAILED, {"release_verdict": Verdict.COMMITTED})
         self.assertEqual(self.store.production_lane_settings(self.env, self.product.ids[0], serving=failed)["bot_settings"], "next")
         repair = self.store.admit_bot_settings(name, asked.id, "corrected", "correct-settings", director.ids[0])

@@ -2992,6 +2992,14 @@ def test_a_jobs_failure_keeps_the_site_open_and_leaves_the_next_move_possible(
     start.side_effect = None
     host.background_services_that_stop.clear()
     retry = follow_up == "retry"
+    if retry:
+        active = host.instances[winner]
+        host.instances[winner] = active.model_copy(update={"settings_revision": "other"})
+        with pytest.raises(NeedsOperator):
+            lanes.move_with_backup(target, GENERATION, 2, first(2), backup=(1, checks), placed_data=previous.data_set)
+        start.assert_not_called()
+        assert proxy.loaded_to(failed.web_address) == winner
+        host.instances[winner] = active
     generation = GENERATION if retry else "next-release"
     build = target if retry else current
     answer = lanes.move_with_backup(

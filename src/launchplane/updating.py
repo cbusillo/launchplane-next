@@ -517,12 +517,8 @@ def reopen_winner(move: Move) -> Decided:
     data = lane.data_set(move.placed_data)
     if (
         candidate is None
-        or (candidate.generation, candidate.build, candidate.data_set, candidate.settings_revision)
-        != (move.generation, move.target.build, move.placed_data, move.target.settings_revision)
-        or candidate.other_image
         or data is None
         or len(data.databases) != 1
-        or candidate.is_update
         or data.copy_of
         or data.initializer
         or data.set_aside
@@ -676,13 +672,29 @@ def recover_guest_rollback(move: Move, *, cancelling: bool) -> Decided | None:
     )
 
 
+def winner_refusal(move: Move, inspect: Callable[[DataSet], DataSet]) -> steps.OperatorWait | None:
+    route = move.lane.route
+    candidate = move.instance(move.gate.candidate)
+    if (
+        candidate is None
+        or (candidate.generation, candidate.build, candidate.data_set, candidate.settings_revision)
+        != (move.generation, move.target.build, move.placed_data, move.target.settings_revision)
+        or candidate.other_image
+        or candidate.is_update
+    ):
+        return steps.OperatorWait("Could not verify the switched site, its settings and its data.")
+    if route.in_maintenance:
+        data = move.lane.data_set(move.placed_data)
+        if route.installed_by.partition(" ")[0] != move.generation or data is None or not inspect(data).storage_ready:
+            return steps.OperatorWait("Could not verify the current production storage. The route stays closed.")
+    return None
+
+
 def decide(move: Move, cancel: steps.Cancel | None = None, inspect: Callable[[DataSet], DataSet] = lambda found: found) -> Decided:
     route = move.lane.route
     if move.gate.verdict is Verdict.COMMITTED:
-        if move.placed_data and route.in_maintenance:
-            data = move.lane.data_set(move.placed_data)
-            if route.installed_by.partition(" ")[0] != move.generation or data is None or not inspect(data).storage_ready:
-                return steps.OperatorWait("Could not verify the current production storage. The route stays closed.")
+        if move.placed_data and (refusal := winner_refusal(move, inspect)):
+            return refusal
         return finish_step(move, cancel)
     if move.placed_data and not move.first_production:
         return steps.OperatorWait("The release gate could not confirm the new site. The route stays closed.")

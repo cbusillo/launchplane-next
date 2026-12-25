@@ -128,7 +128,7 @@ def committed_release(row: MoveRequest) -> bool:
         row.lane == "production"
         and row.release_switch_sent
         and row.release_verdict == Verdict.COMMITTED
-        and (row["release_review_id"] or row["rollback_to_id"])
+        and (row["release_review_id"] or row["rollback_to_id"] or row["settings_source_id"])
         and not row.release_rollback_verified
     )
 

@@ -900,6 +900,7 @@ class RequestStore:
             baseline_generation=str(original.generation),
             prelaunch=product.production_use == PRELAUNCH,
             settings_change=True,
+            switch_recorded=row.release_verdict == Verdict.COMMITTED,
         )
 
     def accepted_release(self, generation: str) -> AcceptedRelease | None:
@@ -1297,10 +1298,9 @@ class RequestStore:
                         "Production is in maintenance on the candidate data. No write position was saved at the switch."
                     )
                 if position_at_switch(release.release_write_position, position) != position:
-                    reason = "Production is in maintenance on the candidate data. Its write position changed after the switch."
-                    if release["release_review_id"] or release["rollback_to_id"]:
-                        raise ReleaseRecoveryWaiting(reason)
-                    raise NeedsOperator(reason)
+                    raise ReleaseRecoveryWaiting(
+                        "Production is in maintenance on the candidate data. Its write position changed after the switch."
+                    )
                 release.release_rollback_verified = True
 
         return name, ReleaseWriteCheck(save, verify, verified)
