@@ -58,9 +58,8 @@ def form(session: requests.Session, path: str, action: str, *, build: str = "") 
 
 
 class JourneyAPI:
-    def __init__(self, receipt: Receipt, accounts: dict[str, Any], guard: Callable[[], None]) -> None:
+    def __init__(self, receipt: Receipt, accounts: dict[str, Any]) -> None:
         self.receipt = receipt
-        self.guard = guard
         self.images: set[str] = set()
         self.operator = signed_in(accounts["director"])
         self.client = signed_in(accounts["client"])
@@ -74,7 +73,6 @@ class JourneyAPI:
     def post(
         self, path: str, values: dict[str, str], *, client: bool = False, headers: dict[str, str] | None = None
     ) -> tuple[int, dict[str, Any]]:
-        self.guard()
         started = monotonic()
         session = self.client if client else self.operator
         reply = session.post(
@@ -88,7 +86,6 @@ class JourneyAPI:
         return reply.status_code, body
 
     def admit(self, step: str, product: str, lane: str, action: str, body: dict[str, Any]) -> int:
-        self.guard()
         started = monotonic()
         status, answer = ask_for_admission(
             f"/lanes/{product}/{lane}/{action}", body, timeout=60, headers={"Authorization": self.reader.headers["Authorization"]}
@@ -104,7 +101,6 @@ class JourneyAPI:
         started = monotonic()
         prior = None
         while monotonic() < started + timeout:
-            self.guard()
             reply = self.reader.get(f"{LAUNCHPLANE_URL}/requests/{number}", timeout=30)
             reply.raise_for_status()
             body = reply.json()
@@ -205,7 +201,6 @@ class JourneyAPI:
         return csrf[1]
 
     def first_live(self, product: str) -> None:
-        self.guard()
         found = rpc(self.operator, "launchplane.product", "search", [[["name", "=", product]]])
         [number] = found["result"]
         changed = rpc(self.operator, "launchplane.product", "write", [[number], {"production_use": "first_live_release"}])
@@ -214,7 +209,6 @@ class JourneyAPI:
         self.receipt.record("first live release selected", {"product": product})
 
     def remove_fixture_images(self, repo: str) -> None:
-        self.guard()
         on_scratch("docker info --format '{{.ID}}' >/dev/null")
         repository = f"ghcr.io/{repo.lower()}"
         listing = shlex.join(["docker", "image", "ls", "--digests", "--format", "{{.Repository}}@{{.Digest}}", repository])

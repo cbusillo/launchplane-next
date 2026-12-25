@@ -55,7 +55,7 @@ def test_preflight_allows_an_unrelated_guest_but_refuses_an_occupied_spare(monke
 def test_backup_executor_refuses_a_grant_outside_the_pool(path: str) -> None:
     host = object.__new__(BedHost)
     host.pool = "test-pool"
-    host.require_booking = Mock()
+    host.owns_guest = True
     principal = f"{host.executor_account()}!executor"
     host.remote = Mock(
         return_value=json.dumps([{"ugid": principal, "path": f"/pool/{host.pool}"}, {"ugid": principal, "path": path}])
@@ -65,7 +65,7 @@ def test_backup_executor_refuses_a_grant_outside_the_pool(path: str) -> None:
     host.remote.assert_called_once_with("pveum", "acl", "list", "--output-format", "json")
 
 
-def test_booking_retires_the_executor_when_the_scope_probe_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_run_retires_the_executor_when_the_scope_probe_fails(monkeypatch: pytest.MonkeyPatch) -> None:
     host = object.__new__(BedHost)
     host.ssh, host.host, host.pool, host.attachment = "ssh", "bed-operator", "test-pool", "test-guest"
     host.cc, host.scratch = 300, 301
@@ -87,10 +87,9 @@ def test_booking_retires_the_executor_when_the_scope_probe_fails(monkeypatch: py
     control = Mock()
     monkeypatch.setattr(journey_host, "on_control", control)
     monkeypatch.setattr(journey_host, "odoo_exec", Mock(return_value="1000"))
-    monkeypatch.setattr(journey_host, "book_beds", Mock(return_value=nullcontext(Mock(poll=Mock(return_value=None)))))
     monkeypatch.setattr(journey_host, "time", lambda: float(now))
 
-    with pytest.raises(RuntimeError, match="scope probe refused"), host.booking():
+    with pytest.raises(RuntimeError, match="scope probe refused"), host.fixture():
         host.activate_executor()
 
     rotated, _, revoked, readback = host.remote.call_args_list
@@ -102,8 +101,34 @@ def test_booking_retires_the_executor_when_the_scope_probe_fails(monkeypatch: py
     assert "fixture-secret" not in installed.args[0]
     assert installed.kwargs["given"] == f"{host.executor_account()}!executor=fixture-secret\n"
     assert not host.executor_active
-    assert host.lock is None
     host.receipt.record.assert_any_call("bed executor token retired", {"expired": True, "file_removed": True})
+
+
+def test_late_cleanup_keeps_the_credential_another_run_activated(monkeypatch: pytest.MonkeyPatch) -> None:
+    host = object.__new__(BedHost)
+    host.pool, host.attachment = "test-pool", "test-guest"
+    host.receipt = Mock()
+    host.executor_active = True
+    host.executor_expiry = int(journey_host.time()) + 100
+    host.remote = Mock(return_value=json.dumps([{"tokenid": "executor", "expire": host.executor_expiry + 1}]))
+    control = Mock()
+    monkeypatch.setattr(journey_host, "on_control", control)
+    host.revoke_executor()
+    assert [call.args[3] for call in host.remote.call_args_list] == ["list"]
+    control.assert_called_once()
+    assert not host.executor_active
+
+
+def test_temporary_guest_waits_for_room_on_the_host(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    host = object.__new__(BedHost)
+    host.template, host.guest, host.name, host.pool = 291, 399, "test-guest", "test-pool"
+    host.remote = Mock(side_effect=['{"busy": "short of memory"}', '{"cloned": true}'])
+    pause = Mock()
+    monkeypatch.setattr(journey_host, "sleep", pause)
+    host.clone_guest()
+    pause.assert_called_once()
+    assert host.remote.call_count == 2
+    assert "short of memory" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("negative_response", [403, 200])

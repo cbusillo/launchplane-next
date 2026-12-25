@@ -5,17 +5,19 @@ import shlex
 import shutil
 import socket
 import subprocess
+import sys
 from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 from time import monotonic, sleep, time
 from typing import Any, cast
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 from launchplane.guest_backup import HEAVY_TASKS, Archive
 from tests.backup_fixture import Bed
 from tests.bed import CONTROL_SHELL, LAUNCHPLANE_URL, SCRATCH_SHELL, odoo_directory, odoo_exec, on_control
-from tests.bed_booking import book_beds
+from tests.bed_job import host_program
 from tests.journey_api import Receipt
 
 RANGE = range(300, 400)
@@ -24,6 +26,7 @@ TEMPLATE_TAG = "lp-template"
 EXECUTOR = "executor"
 EXPIRED = 1
 EXECUTOR_BACKSTOP_SECONDS = 6 * 60 * 60
+ROOM_WAIT_SECONDS = 60 * 60
 
 
 class BedHost:
@@ -51,7 +54,6 @@ class BedHost:
         self.binding_prepared = False
         self.executor_active = False
         self.executor_expiry = EXPIRED
-        self.lock: subprocess.Popen[str] | None = None
         if (
             self.cc % 2
             or self.ssh is None
@@ -65,7 +67,7 @@ class BedHost:
                 for item in (self.host, self.node, self.pool, self.storage, self.datastore, self.namespace)
             )
         ):
-            raise ValueError("Supply the booking and the existing scoped PVE/PBS configuration.")
+            raise ValueError("Supply the assigned pair and the existing scoped PVE/PBS configuration.")
         if (
             len(CONTROL_SHELL) != 1
             or Path(CONTROL_SHELL[0]).name != f"lp-control-tb{self.cc}"
@@ -109,9 +111,13 @@ class BedHost:
     def active_tasks(self) -> list[dict[str, Any]]:
         return json.loads(self.remote("pvesh", "get", f"/nodes/{self.node}/tasks", "--source", "active", "--output-format", "json"))
 
-    def require_booking(self) -> None:
-        if self.lock is None or self.lock.poll() is not None:
-            raise RuntimeError("The nightly bed lock is no longer held.")
+    def guest_storage_tasks(self) -> list[dict[str, Any]]:
+        own = {"", str(self.guest)}
+        return [task for task in self.active_tasks() if task.get("type") in HEAVY_TASKS and str(task.get("id") or "") in own]
+
+    def require_own_guest(self) -> None:
+        if not self.owns_guest:
+            raise RuntimeError("This run does not hold the temporary guest.")
 
     @staticmethod
     def confirm_wrappers() -> None:
@@ -125,19 +131,19 @@ class BedHost:
         if (store.get("type"), store.get("datastore"), store.get("namespace")) != ("pbs", self.datastore, self.namespace):
             raise RuntimeError("The configured backup storage does not name the assigned throwaway PBS namespace.")
         if self.guest in guests or self.archives():
-            raise RuntimeError("The temporary guest or its scoped archives already exist.")
+            raise RuntimeError("Another run holds the temporary guest, or its scoped archives remain. One run uses it at a time.")
         for vmid in (self.cc, self.scratch):
             row = guests.get(vmid, {})
             if TAG not in (row.get("tags") or "").split(";") or row.get("pool") != self.pool or row.get("status") != "running":
-                raise RuntimeError("The booked control and scratch must be running tagged beds in the scoped pool.")
+                raise RuntimeError("The assigned control and scratch must be running tagged beds in the scoped pool.")
         template = guests.get(self.template, {})
         if not template.get("template") or TEMPLATE_TAG not in (template.get("tags") or "").split(";"):
             raise RuntimeError("The assigned scratch template did not identify itself.")
         pbs = guests.get(self.pbs, {})
         if pbs.get("name") != self.settings["pbs_name"] or pbs.get("status") != "running":
             raise RuntimeError("The assigned PBS container is absent or has a different identity.")
-        if any(task.get("type") in HEAVY_TASKS for task in self.active_tasks()):
-            raise RuntimeError("Proxmox is running a storage job. The bed was not changed.")
+        if self.guest_storage_tasks():
+            raise RuntimeError("Proxmox is running a storage job for the temporary guest. The bed was not changed.")
         self.confirm_wrappers()
         install = shlex.quote(odoo_directory())
         host = self.attachment
@@ -148,40 +154,30 @@ class BedHost:
         )
 
     @contextmanager
-    def booking(self) -> Generator[None]:
+    def fixture(self) -> Generator[None]:
         try:
-            with book_beds(str(self.ssh), self.host) as lock:
-                self.lock = lock
-                self.receipt.record("bed lock held", {"control": self.cc, "scratch": self.scratch})
-                try:
-                    self.preflight()
-                    yield
-                finally:
-                    self.revoke_executor()
+            self.preflight()
+            yield
         finally:
-            if self.lock is not None:
-                self.lock = None
-                self.receipt.record("bed lock released", {"control": self.cc, "scratch": self.scratch})
+            self.revoke_executor()
+
+    def clone_guest(self) -> None:
+        options = [str(self.template), str(self.guest), "--hostname", self.name, "--pool", self.pool, "--full", "0"]
+        command = host_program("clone", str(uuid4()), *options)
+        deadline = monotonic() + ROOM_WAIT_SECONDS
+        while reason := json.loads(self.remote(*command)).get("busy"):
+            if monotonic() >= deadline:
+                raise RuntimeError(f"The host had no room for the temporary guest within an hour. {reason}")
+            sys.stderr.write(f"Waiting for room: {reason}\n")
+            sleep(30)
 
     def create(self, marker: str, private: Path) -> None:
-        self.require_booking()
         self.preflight()
         if not re.fullmatch(r"lp-journey-[a-z0-9-]{8,34}", marker):
             raise ValueError("Name the temporary guest with this run's Journey marker.")
         self.name = f"lp-tb{self.guest - 1}-{marker}-host"
         self.owns_guest = True
-        self.remote(
-            "pct",
-            "clone",
-            str(self.template),
-            str(self.guest),
-            "--hostname",
-            self.name,
-            "--pool",
-            self.pool,
-            "--full",
-            "0",
-        )
+        self.clone_guest()
         self.remote("pct", "set", str(self.guest), "--tags", TAG, "--cores", "2", "--memory", "3072", "--onboot", "0")
         self.remote("pct", "start", str(self.guest))
         address = f"{self.name}.{self.settings['guest_domain']}"
@@ -219,7 +215,7 @@ class BedHost:
         return matches[0]
 
     def verify_executor_scope(self) -> tuple[int, ...]:
-        self.require_booking()
+        self.require_own_guest()
         token = f"{self.executor_account()}!{EXECUTOR}"
         acls = json.loads(self.remote("pveum", "acl", "list", "--output-format", "json"))
         if {row["path"] for row in acls if row["ugid"] == token} != {f"/pool/{self.pool}"}:
@@ -307,17 +303,9 @@ with Session() as checks:
     def revoke_executor(self) -> None:
         if not self.executor_active:
             return
-        if self.lock is not None and self.lock.poll() is None:
-            self.retire_executor()
-        else:
-            with book_beds(str(self.ssh), self.host):
-                self.retire_executor()
-
-    def retire_executor(self) -> None:
         root = shlex.quote(str(Path(odoo_directory()) / "private/guest-access" / self.attachment))
         try:
-            expiry = self.executor_metadata().get("expire")
-            if expiry == self.executor_expiry:
+            if self.holds_executor():
                 self.remote(
                     "pveum",
                     "user",
@@ -330,9 +318,8 @@ with Session() as checks:
                     "--output-format",
                     "json",
                 )
-                expiry = self.executor_metadata().get("expire")
-            if expiry != EXPIRED:
-                raise RuntimeError("The disposable executor did not read back retired. A different activation was kept.")
+                if self.holds_executor():
+                    raise RuntimeError("The disposable executor did not read back retired.")
         finally:
             on_control(
                 f"test ! -L {root} && rm -f -- {root}/proxmox.token && "
@@ -340,6 +327,9 @@ with Session() as checks:
             )
         self.executor_active = False
         self.receipt.record("bed executor token retired", {"expired": True, "file_removed": True})
+
+    def holds_executor(self) -> bool:
+        return self.executor_expiry > time() and self.executor_metadata().get("expire") == self.executor_expiry
 
     def await_address(self, address: str) -> None:
         deadline = monotonic() + 120
@@ -378,7 +368,7 @@ with Session() as checks:
         on_control(f"cat > {shlex.quote(folder + '/proxmox-ca.pem')}", given=ca)
 
     def pbs_change(self, method: str, endpoint: str, time: int) -> None:
-        self.require_booking()
+        self.require_own_guest()
         self.remote(
             "pct",
             "exec",
@@ -401,9 +391,7 @@ with Session() as checks:
         )
 
     def verify_archives(self) -> None:
-        if any(
-            task.get("type") == "vzdump" and str(task.get("id") or self.guest) == str(self.guest) for task in self.active_tasks()
-        ):
+        if any(task["type"] == "vzdump" for task in self.guest_storage_tasks()):
             return
         for row in map(Archive.model_validate, self.archives()):
             epoch = row.ctime
@@ -436,7 +424,6 @@ with Session() as checks:
     def detach(self) -> None:
         if not self.binding_prepared:
             return
-        self.require_booking()
         install = shlex.quote(odoo_directory())
         on_control(
             f"cd {install} && if test -L tls/hosts/{self.attachment}/current; then "
@@ -461,7 +448,6 @@ with Session() as checks:
             return
         deadline = monotonic() + 900
         while True:
-            self.require_booking()
             self.wait_for_storage()
             if self.remove_unlocked_guest():
                 return
@@ -471,13 +457,13 @@ with Session() as checks:
 
     def wait_for_storage(self) -> None:
         deadline = monotonic() + 120
-        while any(task.get("type") in HEAVY_TASKS for task in self.active_tasks()):
+        while self.guest_storage_tasks():
             if monotonic() >= deadline:
-                raise RuntimeError("Storage work is still active. The guest and its archive were kept.")
+                raise RuntimeError("Storage work on the guest is still active. The guest and its archive were kept.")
             sleep(3)
 
     def remove_unlocked_guest(self) -> bool:
-        self.require_booking()
+        self.require_own_guest()
         matches = [row for row in self.inventory() if row["vmid"] == self.guest]
         if not matches and not self.archives():
             self.owns_guest = False

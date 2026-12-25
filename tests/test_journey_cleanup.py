@@ -35,7 +35,6 @@ def test_cleanup_refuses_other_guest_with_the_reused_number(monkeypatch: pytest.
     host.pool = "fixture-pool"
     remote, pbs = Mock(), Mock()
     foreign = [{"vmid": host.guest, "name": "another-run", "pool": host.pool, "tags": "lp-throwaway"}]
-    monkeypatch.setattr(host, "require_booking", Mock())
     monkeypatch.setattr(host, "active_tasks", Mock(return_value=[]))
     monkeypatch.setattr(host, "inventory", Mock(return_value=foreign))
     monkeypatch.setattr(host, "pbs_change", pbs)
@@ -60,7 +59,6 @@ def test_teardown_waits_for_the_fixture_verifier_before_deleting_the_archive(mon
     archive = {"ctime": 23}
     locked = RuntimeError("unable to acquire snapshot lock")
     remove = Mock(side_effect=[locked, locked, None])
-    monkeypatch.setattr(host, "require_booking", Mock())
     monkeypatch.setattr(host, "active_tasks", Mock(return_value=[]))
     monkeypatch.setattr(host, "inventory", Mock(side_effect=[[guest], [guest], [guest], []]))
     monkeypatch.setattr(host, "archives", Mock(side_effect=[[archive], [archive], [archive], []]))
@@ -70,6 +68,17 @@ def test_teardown_waits_for_the_fixture_verifier_before_deleting_the_archive(mon
     host.remove()
     remove.assert_called_with("delete", "snapshots", archive["ctime"])
     assert not host.owns_guest
+
+
+def test_storage_work_on_another_guest_does_not_hold_up_this_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    host = object.__new__(BedHost)
+    host.guest = 305
+    tasks = [{"type": "vzdump", "id": "104"}, {"type": "vzclone", "id": "291"}]
+    monkeypatch.setattr(host, "active_tasks", Mock(side_effect=lambda: tasks))
+    assert not host.guest_storage_tasks()
+    whole_host = {"type": "vzdump", "id": ""}
+    tasks.append(whole_host)
+    assert host.guest_storage_tasks() == [whole_host]
 
 
 def test_cleanup_receipt_keeps_the_failed_control_command() -> None:
@@ -84,7 +93,7 @@ def test_verification_does_not_run_while_proxmox_is_writing_an_archive(monkeypat
     host.guest = 305
     archives = Mock(return_value=[])
     pbs = Mock()
-    monkeypatch.setattr(host, "active_tasks", Mock(return_value=[{"type": "vzdump"}]))
+    monkeypatch.setattr(host, "active_tasks", Mock(return_value=[{"type": "vzdump", "id": "305"}]))
     monkeypatch.setattr(host, "archives", archives)
     monkeypatch.setattr(host, "pbs_change", pbs)
     host.verify_archives()

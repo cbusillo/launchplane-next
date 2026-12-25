@@ -6,9 +6,8 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Generator, Iterable
+from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -18,13 +17,16 @@ from typing import Any
 
 from deploy.odoo.production.bed_pass import bed_modules, unique_fields
 from tests.backup_fixture import Bed, allocated_control_url
-from tests.bed_booking import BookingLost, book_beds, run_while_booked
 from tests.bed_dns import write_guest_wrapper
-from tests.bed_host import ACTIVE_PAIRS, Guest, Pair
+from tests.bed_host import Guest
+from tests.bed_job import JobLost, host_job, run_during_job
 from tests.nightly_results import has_case_started, nightly_receipt, read_group_plan, shard_results
 from tests.release_evidence import recorded_results
 
 PAIR_READY_SECONDS = 30
+QUALIFYING_WORKERS = 2
+ROOM_CHECK_SECONDS = 15
+ROOM_NOTICE_SECONDS = 300
 BACKUP_MODULE = "tests/test_bed_backup.py"
 
 
@@ -40,8 +42,8 @@ class Allocation:
 
 
 @dataclass(frozen=True)
-class Booking:
-    lock: subprocess.Popen[str]
+class Job:
+    connection: subprocess.Popen[str]
     wire: Lock = field(default_factory=Lock)
     allocator: Lock = field(default_factory=Lock)
     cancelled: Event = field(default_factory=Event)
@@ -57,41 +59,34 @@ class Booking:
     def request(self, command: str) -> Any:  # noqa: ANN401 the reply depends on the operation
         with self.wire:
             try:
-                return exchange(self.lock, command)
+                return exchange(self.connection, command)
             except OSError as error:
-                raise BookingLost(f"Lost the throwaway bed booking during {command}.") from error
+                raise JobLost(f"Lost the test server job on the host during {command}.") from error
 
-    def allocate(self) -> dict[str, Any] | None:
+    def when_room(self, command: str) -> dict[str, Any] | None:
         with self.allocator:
-            waiting = False
+            notice_at = time.monotonic()
             while not self.cancelled.is_set():
                 if self.failed.is_set():
                     return None
-                reply: dict[str, Any] = self.request("allocate")
+                reply: dict[str, Any] = self.request(command)
                 if not (reason := reply.get("busy")):
                     return reply
-                if not waiting:
-                    sys.stderr.write(f"Waiting to allocate the next bed: {reason}\n")
-                    waiting = True
-                self.cancelled.wait(5)
-            raise BookingLost("The bed run stopped before allocating the next group.")
+                if time.monotonic() >= notice_at:
+                    sys.stderr.write(f"Waiting for room: {reason}\n")
+                    notice_at = time.monotonic() + ROOM_NOTICE_SECONDS
+                self.cancelled.wait(ROOM_CHECK_SECONDS)
+            raise JobLost("The bed run stopped while waiting for room on the host.")
 
 
-@contextmanager
-def booking(host: str) -> Generator[subprocess.Popen[str]]:
-    remote = Path(__file__).with_name("bed_host.py").read_text()
-    with book_beds("ssh", host, ["python3", "-u", "-c", remote]) as lock:
-        yield lock
-
-
-def exchange(lock: subprocess.Popen[str], command: str) -> Any:  # noqa: ANN401 the remote reply depends on the action
-    assert lock.stdin is not None and lock.stdout is not None
-    if lock.poll() is not None:
-        raise RuntimeError(f"Lost the throwaway bed booking before {command}.")
-    lock.stdin.write(command + "\n")
-    lock.stdin.flush()
-    if not (reply := lock.stdout.readline()):
-        raise RuntimeError(f"The throwaway bed booking ended during {command}.")
+def exchange(connection: subprocess.Popen[str], command: str) -> Any:  # noqa: ANN401 the remote reply depends on the action
+    assert connection.stdin is not None and connection.stdout is not None
+    if connection.poll() is not None:
+        raise RuntimeError(f"Lost the test server job on the host before {command}.")
+    connection.stdin.write(command + "\n")
+    connection.stdin.flush()
+    if not (reply := connection.stdout.readline()):
+        raise RuntimeError(f"The test server job on the host ended during {command}.")
     return json.loads(reply)
 
 
@@ -119,7 +114,7 @@ def make_bed(folder: Path, identity: Path, allocation: Allocation) -> Bed:
     )
 
 
-def capture_guest_status(lease: Booking, bed: Bed, folder: Path) -> None:
+def capture_guest_status(job: Job, bed: Bed, folder: Path) -> None:
     fields = "__REALTIME_TIMESTAMP,_SYSTEMD_UNIT,PRIORITY"
     for role, helper, services in (
         ("control", bed.control, "docker.service launchplane-host-renewal.service"),
@@ -132,9 +127,7 @@ def capture_guest_status(lease: Booking, bed: Bed, folder: Path) -> None:
         )
         try:
             with (folder / f"{role}-services.log").open("w") as stream:
-                run_while_booked(
-                    lease.lock, [helper, command], output=stream.fileno(), heartbeat=True, timeout=40, cancelled=lease.cancelled
-                )
+                run_during_job(job.connection, [helper, command], output=stream.fileno(), timeout=40, cancelled=job.cancelled)
         except (OSError, subprocess.TimeoutExpired) as error:
             sys.stderr.write(f"Could not capture {role} guest diagnostics in {folder}: {error}\n")
 
@@ -144,18 +137,18 @@ class Group:
     name: str
     cases: list[str]
 
-    def run(self, lease: Booking, identity: Path, output: Path, number: int) -> int:
+    def run(self, job: Job, identity: Path, output: Path, number: int) -> int:
         assignment = output / f"bed-{number}.args"
         assignment.write_text("\n".join(self.cases) + "\n")
         folder = output / f"group-{number}"
         folder.mkdir()
         (folder / "name").write_text(self.name + "\n")
-        status = run_attempt(lease, identity, folder, assignment, number)
+        status = run_attempt(job, identity, folder, assignment, number)
         if status is None:
             return 1
         if not status or has_case_started(assignment):
             return status
-        if lease.failed.is_set():
+        if job.failed.is_set():
             sys.stderr.write(f"Bed group {number} failed before its first test. Run already failed. See {folder}.\n")
             return status
 
@@ -166,85 +159,84 @@ class Group:
             report.rename(first / report.name)
         folder.mkdir()
         (folder / "name").write_text(self.name + "\n")
-        status = run_attempt(lease, identity, folder, assignment, number, previous=first)
+        status = run_attempt(job, identity, folder, assignment, number, previous=first)
         return status if status is not None else 1
 
 
 def run_attempt(
-    lease: Booking, identity: Path, folder: Path, assignment: Path, number: int, *, previous: Path | None = None
+    job: Job, identity: Path, folder: Path, assignment: Path, number: int, *, previous: Path | None = None
 ) -> int | None:
-    reply = lease.allocate()
+    reply = job.when_room("allocate")
     if reply is None:
         sys.stderr.write(f"Bed group {number} did not start because the run already failed. See {previous or folder}.\n")
         return None
     if problem := reply.get("failed"):
         status = record_failure(folder, problem)
         if previous is not None:
-            lease.fail_group(number, status, folder, started=False)
+            job.fail_group(number, status, folder, started=False)
         return status
 
     allocation = Allocation.from_reply(reply)
     try:
         (folder / "allocation.json").write_text(json.dumps({"number": allocation.control.number, "label": allocation.label}))
-        if lease.failed.is_set():
+        if job.failed.is_set():
             sys.stderr.write(f"Bed group {number} will retire its unused pair because the run already failed. See {folder}.\n")
             return None
         if previous is not None:
             sys.stderr.write(f"Bed group {number} failed before its first test. Retrying on one fresh pair. See {previous}.\n")
-        return exercise_allocation(lease, identity, allocation, folder, assignment, number, final=previous is not None)
+        return exercise_allocation(job, identity, allocation, folder, assignment, number, final=previous is not None)
     finally:
-        if lease.request(f"retire {allocation.control.number} {allocation.label}") != "retired":
-            raise BookingLost(f"The booking did not confirm retirement for group {number}.")
+        if job.request(f"retire {allocation.control.number} {allocation.label}") != "retired":
+            raise JobLost(f"The host did not confirm retirement for group {number}.")
 
 
 def exercise_allocation(
-    lease: Booking, identity: Path, allocation: Allocation, folder: Path, assignment: Path, number: int, *, final: bool
+    job: Job, identity: Path, allocation: Allocation, folder: Path, assignment: Path, number: int, *, final: bool
 ) -> int:
     with TemporaryDirectory(dir=folder, prefix="connection-") as connection:
         bed = None
         reachable = False
         try:
             bed = make_bed(Path(connection), identity, allocation)
-            wait_for_pair(lease, bed, folder / "pytest.log")
+            wait_for_pair(job, bed, folder / "pytest.log")
             reachable = True
-            status = exercise_group(lease, bed, folder, assignment)
+            status = exercise_group(job, bed, folder, assignment)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             status = record_failure(folder, str(error))
         started = has_case_started(assignment)
         if status and (final or started):
-            lease.fail_group(number, status, folder, started=started)
+            job.fail_group(number, status, folder, started=started)
             if started:
                 try:
                     shard_results(assignment)
                 except ValueError as error:
                     sys.stderr.write(f"Studio group {number}: {error}\n")
-        if reachable and bed is not None and lease.lock.poll() is None and not lease.cancelled.is_set():
-            capture_guest_status(lease, bed, folder)
+        if reachable and bed is not None and job.connection.poll() is None and not job.cancelled.is_set():
+            capture_guest_status(job, bed, folder)
         return status
 
 
-def wait_for_pair(lease: Booking, bed: Bed, log: Path) -> None:
+def wait_for_pair(job: Job, bed: Bed, log: Path) -> None:
     deadline = time.monotonic() + PAIR_READY_SECONDS
     with log.open("w") as stream:
         while (remaining := deadline - time.monotonic()) > 0:
             try:
                 if (
-                    run_while_booked(
-                        lease.lock,
+                    run_during_job(
+                        job.connection,
                         [sys.executable, "-m", "tests.backup_fixture"],
                         env=dict(os.environ) | bed.environment(),
                         output=stream.fileno(),
-                        heartbeat=True,
                         timeout=remaining,
-                        cancelled=lease.cancelled,
+                        cancelled=job.cancelled,
                     )
                     == 0
                 ):
                     return
             except subprocess.TimeoutExpired:
                 break
-            if lease.cancelled.wait(1):
-                raise BookingLost("The bed run stopped while waiting for the new pair.")
+            if job.cancelled.wait(1):
+                raise JobLost("The bed run stopped while waiting for the new pair.")
     raise TimeoutError(f"Bed {bed.number} did not prove both allocated guests over SSH from the runner in time.")
 
 
@@ -256,7 +248,7 @@ def record_failure(folder: Path, problem: str) -> int:
     return 1
 
 
-def exercise_group(lease: Booking, bed: Bed, folder: Path, assignment: Path) -> int:
+def exercise_group(job: Job, bed: Bed, folder: Path, assignment: Path) -> int:
     command = [
         "./scripts/setup-bed-tests",
         "--",
@@ -273,59 +265,60 @@ def exercise_group(lease: Booking, bed: Bed, folder: Path, assignment: Path) -> 
     ]
     env = dict(os.environ) | bed.environment() | {"LAUNCHPLANE_NIGHTLY_REPORTS": "1"}
     with (folder / "pytest.log").open("a") as stream:
-        return run_while_booked(
-            lease.lock,
+        return run_during_job(
+            job.connection,
             command,
             env=env,
             output=stream.fileno(),
-            heartbeat=True,
-            cancelled=lease.cancelled,
+            cancelled=job.cancelled,
         )
 
 
-def make_template(lease: Booking, identity: Path, output: Path) -> None:
-    allocation = Allocation.from_reply(lease.request("seed"))
+def make_template(job: Job, identity: Path, output: Path) -> None:
+    reply = job.when_room("seed")
+    if reply is None:
+        raise RuntimeError("The run failed before its image template was made.")
+    allocation = Allocation.from_reply(reply)
     (output / "template.json").write_text(json.dumps({"number": allocation.control.number, "label": allocation.label}))
     with TemporaryDirectory(dir=output, prefix="template-connection-") as connection:
         bed = make_bed(Path(connection), identity, allocation)
         log_path = output / "template.log"
         try:
-            wait_for_pair(lease, bed, log_path)
+            wait_for_pair(job, bed, log_path)
         except TimeoutError as error:
             raise RuntimeError(f"Could not reach the run's image template. See {log_path}.") from error
         with log_path.open("a") as log:
-            result = run_while_booked(
-                lease.lock,
+            result = run_during_job(
+                job.connection,
                 [sys.executable, "-m", "tests.bed_seed"],
                 output=log.fileno(),
                 env=dict(os.environ) | bed.environment(),
-                heartbeat=True,
             )
-    if result or lease.request("seal") != "sealed":
+    if result or job.request("seal") != "sealed":
         raise RuntimeError(f"Could not prepare the run's image template. See {output / 'template.log'}.")
 
 
-def run_one(lease: Booking, identity: Path, output: Path, number: int, group: Group) -> bool:
-    if lease.failed.is_set():
+def run_one(job: Job, identity: Path, output: Path, number: int, group: Group) -> bool:
+    if job.failed.is_set():
         return False
     sys.stderr.write(f"Bed group {number}: {group.name}\n")
     try:
-        return group.run(lease, identity, output, number) == 0
+        return group.run(job, identity, output, number) == 0
     except OSError as error:
-        lease.failed.set()
+        job.failed.set()
         sys.stderr.write(f"Bed group {number} could not preserve local evidence: {error}. No new groups will start.\n")
         return False
 
 
-def run_queue(lease: Booking, identity: Path, output: Path, groups: list[Group], workers: int) -> bool:
+def run_queue(job: Job, identity: Path, output: Path, groups: list[Group], workers: int) -> bool:
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        jobs = [pool.submit(run_one, lease, identity, output, number, group) for number, group in enumerate(groups, start=1)]
+        runs = [pool.submit(run_one, job, identity, output, number, group) for number, group in enumerate(groups, start=1)]
         try:
-            outcomes = [job.result() for job in as_completed(jobs)]
+            outcomes = [run.result() for run in as_completed(runs)]
         except BaseException:
-            lease.cancelled.set()
-            for job in jobs:
-                job.cancel()
+            job.cancelled.set()
+            for run in runs:
+                run.cancel()
             raise
     return all(outcomes)
 
@@ -333,12 +326,12 @@ def run_queue(lease: Booking, identity: Path, output: Path, groups: list[Group],
 def run_groups(host: str, identity: Path, output: Path, groups: list[Group], *, full: bool = False) -> bool:
     output.mkdir(mode=0o700)
     start = time.monotonic()
-    with booking(host) as lock:
-        lease = Booking(lock)
+    with host_job(host) as connection:
+        job = Job(connection)
         if full:
-            make_template(lease, identity, output)
+            make_template(job, identity, output)
             sys.stderr.write(f"Image template ready after {time.monotonic() - start:.1f} seconds.\n")
-        passed = run_queue(lease, identity, output, groups, ACTIVE_PAIRS if full else 1)
+        passed = run_queue(job, identity, output, groups, QUALIFYING_WORKERS if full else 1)
     sys.stderr.write(f"Bed setup, tests and verified retirement took {time.monotonic() - start:.1f} seconds.\n")
     return passed
 
@@ -425,15 +418,15 @@ def interrupted(number: int, _frame: FrameType | None) -> None:
     raise SystemExit(128 + number)
 
 
-def recover(host: str, pair: Pair, *, template: bool) -> None:
-    verb = "retire-seed" if template else "retire"
-    with booking(host) as lock:
-        if exchange(lock, f"{verb} {pair.control} {pair.label}") != "retired":
-            raise BookingLost("Could not verify retirement.")
+def retire_dead_jobs(host: str) -> None:
+    with host_job(host) as connection:
+        reply = Job(connection).when_room("retire-dead")
+    if reply is None or reply["left"]:
+        raise RuntimeError("\n".join(reply["left"]) if reply else "Could not look for servers left by dead jobs.")
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run each test group on its own throwaway pair under one host booking.")
+    parser = argparse.ArgumentParser(description="Run each test group on its own throwaway pair when the host has room.")
     parser.add_argument("host")
     parser.add_argument("identity", type=Path, nargs="?")
     parser.add_argument("collection", type=Path, nargs="?")
@@ -441,8 +434,7 @@ def main() -> int:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--group", action="append", help="Run a named group without producing a qualification receipt.")
     mode.add_argument("--qualify", nargs=2, metavar=("REVISION", "RUN"))
-    mode.add_argument("--retire", nargs=2, metavar=("BED_NUMBER", "ALLOCATION_ID"))
-    mode.add_argument("--retire-template", nargs=2, metavar=("BED_NUMBER", "ALLOCATION_ID"))
+    mode.add_argument("--retire-dead", action="store_true", help="Remove the test servers of jobs that are gone.")
     parser.add_argument("--reverse", action="store_true")
     parser.add_argument("--durations", type=Path)
     parser.add_argument("--github-results", type=Path, help="Use the verified GitHub results for this commit.")
@@ -451,10 +443,8 @@ def main() -> int:
     for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, interrupted)
     try:
-        recovery = args.retire or args.retire_template
-        if recovery:
-            number, label = recovery
-            recover(args.host, Pair(int(number), label), template=bool(args.retire_template))
+        if args.retire_dead:
+            retire_dead_jobs(args.host)
             return 0
         if not (args.identity and args.collection and args.output):
             parser.error("Provide the identity path, collected cases and output directory.")

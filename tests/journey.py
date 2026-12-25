@@ -259,7 +259,6 @@ def exercise(
 def settle_requests(api: JourneyAPI, name: str) -> None:
     deadline = monotonic() + 600
     while monotonic() < deadline:
-        api.guard()
         response = api.reader.get(f"{LAUNCHPLANE_URL}/requests", timeout=30)
         response.raise_for_status()
         pending = [oid(item["id"]) for item in response.json()["unfinished"] if item["product"] == name]
@@ -353,7 +352,7 @@ def pass_for(github: Path, settings: dict[str, Any], bed: BedHost, receipt: Rece
                 bed.create(name, Path(private))
                 accounts = register(name, bed.attachment, description)
                 os.environ["LAUNCHPLANE_TEST_BEARER"] = accounts["bearer"]
-                api = JourneyAPI(receipt, accounts, bed.require_booking)
+                api = JourneyAPI(receipt, accounts)
                 cleanup.callback(api.close)
                 cleanup.callback(cleanup_call, lambda: settle(api), errors, "settle requests and retire testing and preview")
                 cleanup.callback(cleanup_call, lambda: clear_merge(name), errors, "revoke fixture merge token")
@@ -411,7 +410,7 @@ def retry_package_cleanup(github: Path, settings: dict[str, Any], prior: Path, r
 def main() -> None:
     parser = ArgumentParser(description="Run both protected Launchplane Journey fixtures and prove teardown.")
     parser.add_argument(
-        "bed_config", type=Path, help="Private configuration for the booked disposable bed and fixture repositories."
+        "bed_config", type=Path, help="Private configuration for the assigned disposable bed and fixture repositories."
     )
     parser.add_argument("receipt", type=Path, help="New receipt file inside the task-evidence directory.")
     parser.add_argument("--preflight", action="store_true", help="Check inventory and fixture metadata without changing a resource.")
@@ -437,7 +436,7 @@ def main() -> None:
         return
     for signum in (signal.SIGHUP, signal.SIGTERM):
         signal.signal(signum, stop_run)
-    with host.booking(), resolve_bed_clients(bed_addresses()):
+    with host.fixture(), resolve_bed_clients(bed_addresses()):
         if args.retry_package_cleanup:
             retry_package_cleanup(github, settings, args.retry_package_cleanup, receipt)
             return

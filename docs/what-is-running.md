@@ -117,7 +117,7 @@ HAProxy reloads gracefully during routine renewal, and Docker keeps running. Fre
 
 Use the shell helpers, URLs and credentials supplied by the person who assigned the throwaway bed. Use the same control and scratch pair throughout the watch.
 
-Use the booked group runner for a new qualification or a focused Studio proof. It dials the address Proxmox reports for each guest. For a manually assigned bed from the standalone `bed-up` helper, the allocator waits for DNS to confirm that same guest address before writing the shell helper. Retire those manual pairs with `bed-down`.
+Use the group runner for a new qualification or a focused Studio proof. It dials the address Proxmox reports for each guest. For a manually assigned bed from the standalone `bed-up` helper, the allocator waits for DNS to confirm that same guest address before writing the shell helper. Retire those manual pairs with `bed-down`.
 
 Product lanes on scratch answer on HTTPS port 443. A direct request to the bed keeps the lane hostname in `Host` and accepts the bed proxy's locally presented certificate. The control site keeps its separate listener.
 
@@ -139,7 +139,20 @@ trap './scripts/setup-bed-tests --revoke' EXIT
 
 Setup checks for a recorded publisher and leftover scratch data before it deploys. If it refuses, use a fresh allocated pair or stop the recorded publisher on the assigned bed. After a successful test command, setup checks that `/running` returns a complete inventory within the bed's deadline before reporting success.
 
-The Studio's full-suite runner uses the same Proxmox booking as the Journey. It holds that booking through each group's allocation, `setup-bed-tests` command, and verified retirement. The final inventory and bearer revocation still run through `setup-bed-tests`. A busy booking stops the run before it allocates.
+The final inventory and bearer revocation still run through `setup-bed-tests`.
+
+### Share the test server host
+
+Several jobs can use the host at once. Each time a job wants a pair, it reads the host and starts only if all of these hold:
+
+- Memory covers the new pair, a reserve for live guests, and what running test servers may still use.
+- The pool has enough free storage.
+- Work did not wait too long for the processor or the disk over the last minute.
+- The last pair started at least a minute ago, so its load shows in those readings.
+
+Otherwise the job waits, says what is short, and looks again. The limits are at the top of [the host program](../tests/bed_host.py). A short host lock covers the check, the claim and the clone, so two jobs cannot take the same room. The room check covers new starts only. It never stops a job that is already running.
+
+Each pair's dataset names its job. When that job's process is gone from the host, the next job to ask removes the pair and reads back that it is gone.
 
 Testing refresh on a throwaway bed needs an invented production LXC with a checked PBS archive. Use the prepared production host binding and scoped Proxmox token described in [Copying a lane’s data](copying.md#attach-a-disposable-bed). The scratch guest uses its normal data folder.
 
