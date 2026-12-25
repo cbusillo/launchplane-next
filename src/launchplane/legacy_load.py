@@ -32,7 +32,7 @@ FROM pg_database d WHERE datname=current_database() AND coalesce(to_jsonb(d)->>'
 """
 SET_UP_MATCHING_DATABASE: Final = set_up_app(r"\i /work/create-app.sql")
 DATABASE_SETTINGS: Final = """
-SELECT jsonb_build_array(encoding, datcollate, datctype, to_jsonb(d)->'datlocprovider',
+SELECT jsonb_build_array(encoding, datcollate, datctype, coalesce(to_jsonb(d)->'datlocprovider', '"c"'),
   coalesce(to_jsonb(d)->'datlocale', to_jsonb(d)->'daticulocale'), to_jsonb(d)->'daticurules',
   (SELECT jsonb_agg(setconfig ORDER BY setconfig) FROM pg_db_role_setting WHERE setdatabase=d.oid))
 FROM pg_database d WHERE datname=current_database();
@@ -43,6 +43,7 @@ WHERE n.nspname='public' AND c.relkind IN ('r','p','S','v','m','f') AND c.relown
   AND NOT EXISTS (SELECT FROM pg_depend d WHERE d.classid='pg_class'::regclass AND d.objid=c.oid AND d.deptype='e');
 """
 DUMP_SOURCE: Final = f"""
+umask 077
 mkdir /tmp/old-socket
 chmod 700 /tmp/old-socket
 test "$(pg_controldata /work/source | awk -F ': +' '$1=="Database cluster state" {{print $2}}')" = 'shut down'

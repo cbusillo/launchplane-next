@@ -35,8 +35,8 @@ def test_only_the_image_the_old_database_ran_is_given_the_old_cluster() -> None:
     assert [str(SOURCE.database_path) in mounted for _, mounted in started] == [True, False, False]
 
 
-def test_a_declared_postgres_older_than_the_sites_is_refused_with_that_reason() -> None:
+def test_a_refusal_of_an_older_declared_postgres_says_so_and_stops_before_the_files() -> None:
     host, started = host_whose_loaders_end(0, 22)
     with pytest.raises(ContainerHostRefused, match="older PostgreSQL than the site's"):
         load_stopped_pair(host, SOURCE, "postgres:16", WORK)
-    assert len(started) == 2
+    assert [image for image, _ in started] == [OLD_IMAGE, "postgres:16"]

@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime
 from hashlib import sha256
 from json import dumps
@@ -212,7 +213,8 @@ def source_layout(database: dict[str, object], web: dict[str, object]) -> Stoppe
     files = variable_value(environment(web), "ODOO_DATA_DIR") or "/var/lib/odoo"
     image = database.get("Image")
     if not home or not name or "/" in name or name in (".", "..") or not isinstance(image, str) or not image:
-        raise ContainerHostRefused("The legacy database does not identify its cluster, image and filestore.")
+        unidentified = "The legacy database does not identify its cluster, image and filestore."
+        raise ContainerHostRefused(unidentified)
     return StoppedPair(
         backing_path(database, PurePosixPath(home)), backing_path(web, PurePosixPath(files) / "filestore" / name), login, name, image
     )
@@ -262,7 +264,7 @@ def read_adoption(
     return proof
 
 
-def rehearsal_group(host: ContainerHost, group: LegacyGroup, docker_host: str) -> StoppedPair:
+def rehearsal_group(host: ContainerHost, group: LegacyGroup, docker_host: str, serving_image: str) -> StoppedPair:
     with attempting("Reading a stopped rehearsal copy", host.address):
         ids = set(group.containers)
         if len(ids) != len(group.containers) or project_parts(host, group.project, docker_host) != ids:
@@ -272,7 +274,7 @@ def rehearsal_group(host: ContainerHost, group: LegacyGroup, docker_host: str) -
             state = OBJECT.validate_python(row.get("State"))
             if state.get("Status") != "exited" or observed_part(row, container, group.project).restart.name != "no":
                 raise ContainerHostRefused("The consistent rehearsal copy must be stopped and fenced.")
-        return source_layout(parts[group.database], parts[group.web])
+        return replace(source_layout(parts[group.database], parts[group.web]), image=serving_image)
 
 
 def prepare_rehearsal(
@@ -326,7 +328,7 @@ def prepare_rehearsal(
         ):
             raise ContainerHostRefused("The visitor route and verified build do not match the legacy site.")
     live_layout = source_layout(parts[group.database], web)
-    copy = rehearsal_group(host, profile.rehearsal, worker_id)
+    copy = rehearsal_group(host, profile.rehearsal, worker_id, live_layout.image)
     legacy_mounts = (live_layout.database_path, live_layout.filestore_path)
     if any(
         path.is_relative_to(live) or live.is_relative_to(path)
