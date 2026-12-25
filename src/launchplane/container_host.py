@@ -111,13 +111,13 @@ from launchplane.instance import (
     LaneBuild,
     OdooJobs,
     OnHost,
-    RunningBackgroundService,
     RunningInstance,
     Unread,
     background_service_container_of,
     bot_testing_volume,
     data_network_name,
     data_volume_name,
+    live_network,
     new_password,
     odoo_private_mount,
     production_bot_volume,
@@ -146,6 +146,7 @@ from launchplane.storage import DATA, OVERLAY_IMAGE, SCRUB_PATH, STORAGE_PATHS, 
 from launchplane.telling import NOBODY, Said, Witness
 from launchplane.test_settings import TestEndpoint
 
+WRITE_POSITION: Final = re.compile(r"(\S+ \d+)\|(\d+\.\d+)\|(\d+)")
 DOCKER_API_VERSION: Final = "1.47"
 ADDRESS_CHECKS_AT_ONCE: Final = 4
 DATABASE_CHECKS_AT_ONCE: Final = 6
@@ -247,6 +248,22 @@ class RunOptions:
 
 def endpoints(networks: dict[str, list[str]]) -> dict[str, EndpointConfig]:
     return {network: EndpointConfig(DOCKER_API_VERSION, aliases=aliases or None) for network, aliases in networks.items()}
+
+
+def position_at_switch(saved: str, current: str) -> str:
+    # A pre-upgrade position has no cluster ID. Only the same PostgreSQL process can supply it.
+    old = re.fullmatch(r"(\S+) (\d+\.\d+)\|([A-F0-9]{1,8})/([A-F0-9]{1,8})", saved)
+    if old and (now := WRITE_POSITION.fullmatch(current)) and (old[1], old[2]) == (now[1].partition(" ")[0], now[2]):
+        offset = (int(old[3], 16) << 32) + int(old[4], 16)
+        return f"{now[1]}|{old[2]}|{offset}"
+    return saved
+
+
+def can_reopen_database(saved: str, current: str) -> bool:
+    # Returning to the predecessor requires exact equality. The winner can survive a PostgreSQL restart.
+    before = WRITE_POSITION.fullmatch(position_at_switch(saved, current))
+    after = WRITE_POSITION.fullmatch(current)
+    return bool(before and after and before[1] == after[1] and int(after[3]) >= int(before[3]))
 
 
 def data_set_labels(product: str, lane: str, data_set: str) -> dict[str, str]:
@@ -562,22 +579,7 @@ class ContainerHost:
             for index, checked_pair in zip(selected, checked_sets, strict=True):
                 data_sets[index] = checked_pair
         self.probe_databases(data_sets, selected, held)
-        jobs = self.read_jobs_egress(on_host.background_services)
-        return replace(on_host, data_sets=data_sets, instances=instances, background_services=jobs)
-
-    def read_jobs_egress(self, parts: list[RunningBackgroundService]) -> list[RunningBackgroundService]:
-        names = {part.container for part in parts if part.lane == "production" and egress_name(part.container) in part.networks}
-        if not names:
-            return parts
-        self.require_inventory_time()
-        listed = container_summaries(
-            self.client.api.containers(filters={"label": EGRESS_STAMP})  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]
-        )
-        running = {summary.name for summary in listed if summary.state == "running"}
-        return [
-            part.model_copy(update={"egress_running": egress_name(part.container) in running}) if part.container in names else part
-            for part in parts
-        ]
+        return replace(on_host, data_sets=data_sets, instances=instances)
 
     def probe_databases(self, pairs: list[DataSet], selected: list[int], held: Mapping[tuple[str | None, str], set[str]]) -> None:
         def holds(data_set: DataSet) -> set[str]:
@@ -1385,6 +1387,11 @@ class ContainerHost:
                     raise ContainerHostRefused(f"Odoo scheduled jobs need paired data in their {jobs.lane} lane.")
                 options = self.options_for_odoo_jobs(target, name, use, generation, command, jobs)
                 target = target.model_copy(update={"run": replace(target.run, odoo_secret_names=tuple(jobs.settings.values()))})
+            if target.lane == "production":
+                web = self.client.containers.get(instance)
+                network = live_network(instance)
+                if network in web.attrs["NetworkSettings"]["Networks"]:
+                    options = replace(options, networks=options.networks | {network: []})
             marked = replace(options, labels=options.labels | {INSTANCE_LABEL: instance} | stamp_of(generation))
             self.run_part(marked, use, lambda _on: self.logins.given_to(instance), by, target=target)
 
@@ -1395,7 +1402,7 @@ class ContainerHost:
         private = self.odoo_jobs_inputs(target, jobs)
         networks: dict[str, list[str]] = {use.network: []}
         if jobs.endpoints:
-            networks[self.ensure_egress(name, jobs.endpoints, verify_routes=jobs.lane == "production")] = []
+            networks[self.ensure_egress(name, jobs.endpoints)] = []
         labels = options.labels | {SECRET_VARIABLES_LABEL: ",".join(sorted(private))}
         return replace(
             options,
@@ -1411,11 +1418,9 @@ class ContainerHost:
             return {variable: values[name].decode() for variable, name in jobs.settings.items()}
         return self.read_private_inputs(target.product, jobs.lane, dict(jobs.settings))
 
-    def ensure_egress(
-        self, service: str, approved: tuple[TestEndpoint, ...], *, stopped_bot: bool = False, verify_routes: bool = False
-    ) -> str:
+    def ensure_egress(self, service: str, approved: tuple[TestEndpoint, ...], *, stopped_bot: bool = False) -> str:
         name = egress_name(service)
-        revision = egress_revision(approved, verify_routes=verify_routes)
+        revision = egress_revision(approved)
         found = self.find_container(name)
         stale = found is not None and found.labels.get(EGRESS_STAMP) != revision
         if stale and not (stopped_bot and found and found.labels.get(EGRESS_STAMP)):
@@ -1424,10 +1429,10 @@ class ContainerHost:
             )
         if not stale and found is not None and found.status == "running":
             self.ensure_network(name, quiet=True)
-            self.await_egress(name, approved, verify_routes=verify_routes)
+            self.await_egress(name, approved)
             return name
         try:
-            config = routes_for(approved, verify_routes=verify_routes)
+            config = routes_for(approved)
         except DestinationUnavailable as error:
             raise ContainerHostRefused(str(error)) from error
         self.images.ensure(TRAEFIK_IMAGE)
@@ -1438,18 +1443,16 @@ class ContainerHost:
             found = None
         if found is None:
             networks = {EGRESS_OUTSIDE: [], name: [each.hostname for each in approved]}
-            options = RunOptions(
-                TRAEFIK_IMAGE, name, {EGRESS_STAMP: revision}, networks, command_for(approved, verify_routes=verify_routes)
-            )
+            options = RunOptions(TRAEFIK_IMAGE, name, {EGRESS_STAMP: revision}, networks, command_for(approved))
             found = self.create(options)
         path = PurePosixPath(EGRESS_RULES)
         found.put_archive(str(path.parent), tar_of(path.name, config))  # pyright: ignore[reportUnknownMemberType]
         found.start()
-        self.await_egress(name, approved, verify_routes=verify_routes)
+        self.await_egress(name, approved)
         return name
 
-    def await_egress(self, name: str, approved: tuple[TestEndpoint, ...], *, verify_routes: bool = False) -> None:
-        flags = readiness_flags(approved, verify_routes=verify_routes)
+    def await_egress(self, name: str, approved: tuple[TestEndpoint, ...]) -> None:
+        flags = readiness_flags(approved)
         if not flags:
             return
         deadline = self.clock() + EGRESS_READY_SECONDS
@@ -1457,6 +1460,22 @@ class ContainerHost:
             if self.clock() >= deadline:
                 raise ContainerHostRefused(f"The outside routes in {name} did not load. Check its proxy log before retrying.")
             self.sleep(POLL_SECONDS)
+
+    def connect_live(self, container: str) -> None:
+        with attempting(f"Connecting the production website {container}", self.address):
+            web = self.client.containers.get(container)
+            name = live_network(container)
+            self.ensure_network(name, quiet=False)
+            network = self.client.networks.get(name)
+            if network.attrs["Internal"]:
+                reason = f"The website network {name} is internal."
+                raise ContainerHostRefused(reason)
+            if name not in web.attrs["NetworkSettings"]["Networks"]:
+                network.connect(web)  # pyright: ignore[reportUnknownMemberType]
+                web.reload()
+            if not web.attrs["NetworkSettings"]["Networks"].get(name, {}).get("Gateway"):
+                reason = f"Docker did not give {container} a gateway on {name}."
+                raise ContainerHostRefused(reason)
 
     def connect_testing_website(self, container: str, approved: tuple[TestEndpoint, ...], /) -> None:
         with attempting(f"Connecting the approved testing services to {container}", self.address):
@@ -1724,15 +1743,18 @@ class ContainerHost:
                 "-d",
                 DATABASE_NAME,
                 "-c",
-                "SELECT extract(epoch FROM pg_postmaster_start_time()), pg_current_wal_insert_lsn() "
-                "WHERE NOT EXISTS (SELECT FROM pg_class WHERE relpersistence = 'u') "
-                "AND NOT EXISTS (SELECT FROM pg_prepared_xacts)",
+                (
+                    "SELECT system_identifier, extract(epoch FROM pg_postmaster_start_time()), "
+                    "pg_wal_lsn_diff(pg_current_wal_insert_lsn(), '0/0') FROM pg_control_system() "
+                    "WHERE NOT EXISTS (SELECT FROM pg_class WHERE relpersistence = 'u') "
+                    "AND NOT EXISTS (SELECT FROM pg_prepared_xacts)"
+                ),
             ],
         )
-        position = result.output.strip()
-        if not result.succeeded or not re.fullmatch(r"\d+\.\d+\|[A-F0-9]+/[A-F0-9]+", position):
+        position = f"{container} {result.output.strip()}"
+        if not result.succeeded or not WRITE_POSITION.fullmatch(position):
             raise ContainerHostError("The candidate database cannot establish a write position for safe rollback.")
-        return f"{container} {position}"
+        return position
 
     def create_database(
         self,
@@ -1881,6 +1903,9 @@ class ContainerHost:
             return
         with sent(by, "stop", container, already=found.status in STOPPED):
             found.stop(timeout=BOT_GRACE_SECONDS if TESTING_STATE in found.labels else RETIRE_GRACE_SECONDS)
+        if found.labels.get(PART_LABEL) == "web" and found.labels.get(LANE_LABEL) == "production":
+            with suppress(NotFound):
+                self.client.networks.get(live_network(container)).remove()
         private = found.labels.get(ODOO_PRIVATE_VOLUME)
         with sent(by, "remove", container):
             found.remove()

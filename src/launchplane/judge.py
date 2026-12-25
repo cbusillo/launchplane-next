@@ -30,6 +30,7 @@ from launchplane.instance import (
     Unread,
     WrittenRoute,
     bot_testing_volume,
+    live_network,
     odoo_private_mount,
     production_bot_volume,
     web_address_of,
@@ -239,11 +240,18 @@ class Judged:
 type Part = RunningInstance | RunningBackgroundService | DataSetDatabase
 
 
-def attachment_findings(part: str, subject: str, attached: tuple[str, ...], expected: set[str], lane: LaneReading) -> list[Found]:
-    extra = sorted(set(attached) - expected)
+def attachment_findings(part: str, item: Part, expected: set[str], of: Judged, web: RunningInstance | None = None) -> list[Found]:
+    subject, lane = item.container, of.lane
+    attached: tuple[str, ...] = item.networks
+    outside = None
+    if web and lane.lane == "production" and not web.is_update and of.product and not of.product.single_instance:
+        outside = live_network(web.container)
+        if outside in web.networks:
+            expected.add(outside)
+    extra: list[str] = sorted(set(attached) - expected)
     missing = sorted(expected - set(attached))
-    reaching_out = sorted(name for name in attached if lane.network_quiet.get(name) is False)
-    unread = sorted(name for name in attached if name not in lane.network_quiet)
+    reaching_out: list[str] = sorted(name for name in attached if lane.network_quiet.get(name) is False and name != outside)
+    unread: list[str] = sorted(name for name in attached if name not in lane.network_quiet)
     sentences = [
         *([f"{part} is attached to {', '.join(extra)}, which it must not be"] if extra else []),
         *([f"{part} is not attached to {', '.join(missing)}"] if missing else []),
@@ -323,7 +331,7 @@ def instance_findings(instance: RunningInstance, of: Judged) -> list[Found]:
         *stamp_findings(subject, instance.generation),
         *state_findings(part, instance, of, Weight.WRONG if serves else Weight.UNFINISHED),
         *data_set_label_findings(part, instance, of),
-        *attachment_findings(part, subject, instance.networks, networks, of.lane),
+        *attachment_findings(part, instance, networks, of, instance),
         *mount_findings(
             part,
             subject,
@@ -373,7 +381,7 @@ def database_findings(found: DataSet, database: DataSetDatabase, of: Judged) -> 
         mounted = mount_findings(part, subject, database.mounts, own)
     return [
         *database_state_findings(part, database, of, of.is_kept_offline(found.data_set)),
-        *attachment_findings(part, subject, database.networks, names, of.lane),
+        *attachment_findings(part, database, names, of),
         *mounted,
     ]
 
@@ -429,11 +437,9 @@ def connection_findings(running: RunningBackgroundService, beside: RunningInstan
         if run.files is not None and len(data.files) == 1:
             mounts = (Mount(source=data.files[0], path=run.files),)
     labelled = f"{part} says it runs against the data set {running.data_set}, not {beside.data_set}"
-    egress_down = running.egress_running is False and running.state != InstanceState.STOPPED
     return [
-        *([Found(Weight.FAULT, subject, Kind.NOT_RUNNING, f"{part}'s outside connections are stopped")] if egress_down else []),
         *([] if running.data_set == beside.data_set else [Found(Weight.FAULT, subject, Kind.MISPLACED, labelled)]),
-        *attachment_findings(part, subject, running.networks, expected, of.lane),
+        *attachment_findings(part, running, expected, of, beside),
         *mount_findings(
             part, subject, running.mounts, mounts + of.private_mounts(subject, running.mounts, beside.settings_revision, jobs=True)
         ),

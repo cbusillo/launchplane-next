@@ -120,7 +120,6 @@ class RunningBackgroundService(BaseModel, frozen=True):
     mounts: tuple[Mount, ...] = ()
     data_set: str | None = None
     generation: Stamp | None = None
-    egress_running: bool | None = Field(default=None, exclude_if=lambda running: running is None)
 
 
 class HostNetwork(BaseModel, frozen=True):
@@ -578,6 +577,10 @@ class Reading:
 
 def new_container_name(target: LaneBuild) -> str:
     return f"{target.product}-{target.lane}-{secrets.token_hex(6)}"
+
+
+def live_network(web: str) -> str:
+    return f"{web}-live"
 
 
 def data_network_name(data_set: str) -> str:

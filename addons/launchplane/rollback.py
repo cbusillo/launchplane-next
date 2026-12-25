@@ -19,7 +19,7 @@ from .backup_work import ProductionStorage, current_production, production_backu
 from .boundary import process_secrets
 from .controllers import current, has_browser_session, json_response
 from .description import product_description
-from .moves import SLUG, cancel_request, keep_held_releases, release_work, retry_adoption, retry_rollback
+from .moves import SLUG, cancel_request, keep_held_releases, release_work, retry_committed_release, retry_rollback
 from .operations import Reply, forward_operation
 from .people import is_director
 from .release_reviews import (
@@ -346,4 +346,4 @@ class Rollbacks(http.Controller):
 
     @http.route("/requests/<int:number>/release/retry", type="http", auth="user", methods=["POST"], csrf=True)
     def retry_release(self, number: int) -> http.Response:
-        return retry_adoption(current.env, number, forward=True, director_session=signed_in_director())
+        return retry_committed_release(current.env, number, forward=True, director_session=signed_in_director())

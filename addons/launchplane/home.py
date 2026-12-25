@@ -28,18 +28,18 @@ from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.docker_answers import ContainerHostError
 from launchplane.down_alert import confirm_outcome, post_notice, production_notice
 from launchplane.host_backup import control_backup_subject, read_status
-from launchplane.instance import InstanceState, web_address_of
+from launchplane.instance import InstanceState, background_service_container_of, web_address_of
 from launchplane.judge import Condition, Kind, Standing, Work
 from launchplane.proxy import public_lane_url
 from launchplane.public_check import SITE_UNREACHABLE, Outcome, Result, Target, check_products
 from launchplane.record import ATTEMPTED, COMMAND_HISTORY_PREFIX, Stands
-from launchplane.running import InstanceAnswer, LaneAnswer, RunningAnswer, WebAddressJudged
+from launchplane.running import InstanceAnswer, LaneAnswer, WebAddressJudged
 from launchplane.steps import PREVIOUS_CHECK_PROBLEM
 from launchplane.steps import Outcome as MoveOutcome
 from launchplane.updating import FAILED_TO_REOPEN
 
 from . import inventory
-from .backup_work import REOPEN_FAILURES, RESTART_FAILURES
+from .backup_work import REOPEN_FAILURES, RESTART_FAILURES, release_can_retry
 from .controllers import current as current_request
 from .controllers import product_form_path
 from .decisions import Question, is_director_session
@@ -63,6 +63,7 @@ CHECK_GAP_GRACE = timedelta(seconds=10 * PUBLIC_CHECK_INTERVAL)
 UNREAD_NOTICE_AFTER = timedelta(minutes=2)
 PAUSED_CHECK = "Production is intentionally paused."
 HOST_UNREAD = "Launchplane could not read the production host."
+JOBS_OFF = "The website is answering, but scheduled jobs are off."
 LANE_UNVERIFIED = "The host answered, but Launchplane could not verify the production lane."
 RELEASE_IDENTIFIER = re.compile(
     r"(?i)\b(?:sha256:[a-f0-9]+|[a-f0-9]{7,64}|(?:request|PR|commit)\s+#?\d+|\d{4}-\d{2}-\d{2}T\d{2}:\d{2})\b"
@@ -356,10 +357,14 @@ def deliver_production_notice(
             title = live_release_title(env, number, result.generation)
     elif result.outcome is Outcome.STUCK and result.reason == HOST_UNREAD:
         reason = f"It can't reach the server {product.display_name} runs on."
+    elif managed and result.outcome is Outcome.STUCK:
+        reason = result.reason or ""
     since = (row.previous_observed or result.at).replace(tzinfo=UTC)
     message = production_notice(
         product.display_name, result.outcome, since, datetime.now(UTC), reason=reason, title=title, down_for=down_for
     )
+    if managed and result.reason == JOBS_OFF:
+        message = f"{product.display_name}. {JOBS_OFF} Open production to try again or choose another release."
     return post_notice(webhook, product.display_name, result.outcome, link=urljoin(origin, path) if origin else "", message=message)
 
 
@@ -486,9 +491,8 @@ class Observed:
 def observe(snapshot: inventory.Snapshot | None) -> Observed:
     if snapshot is None:
         return Observed(unavailable=True)
-    body = json.loads(snapshot.body)
-    answer = RunningAnswer.model_validate(body)
-    result = Observed(failed_hosts=set(body.get("host_errors", {})), production_subjects=snapshot.production_subjects)
+    answer = inventory.LaneInventory.model_validate_json(snapshot.body)
+    result = Observed(failed_hosts=set(answer.host_errors), production_subjects=snapshot.production_subjects)
     addresses = {row.web_address: row for row in answer.web_addresses}
     instances = {row.container: row for row in answer.instances}
     for lane in answer.lanes:
@@ -516,13 +520,26 @@ def observe(snapshot: inventory.Snapshot | None) -> Observed:
     return result
 
 
-def managed_check(snapshot: inventory.Snapshot, check: LaneCheck | None, number: int, now: datetime) -> ManagedCheck:
+def jobs_off(check: LaneCheck) -> bool:
+    jobs = background_service_container_of(check.active.container) if check.active else None
+    return any(
+        finding.kind == Kind.NO_BACKGROUND_SERVICE
+        or (finding.subject == jobs and finding.kind in {Kind.STOPPED, Kind.NOT_RUNNING, Kind.UNSTEADY})
+        for finding in check.lane.findings
+    )
+
+
+def managed_check(
+    snapshot: inventory.Snapshot, check: LaneCheck | None, number: int, now: datetime, *, waiting: str = ""
+) -> ManagedCheck:
     if check is None or not fresh_observation(check.at, now):
-        return ManagedCheck(Outcome.STUCK, LANE_UNVERIFIED, at=now)
+        return ManagedCheck(Outcome.STUCK, waiting or LANE_UNVERIFIED, at=now)
     lane, address, active = check.lane, check.address, check.active
     if not lane.a_move_is_at_work and (check.paused or lane.in_maintenance):
         return ManagedCheck(Outcome.STUCK, PAUSED_CHECK, check.at)
-    if lane.a_move_is_at_work or (address and address.shows_back_soon_page):
+    if waiting and not address_down(check):
+        return ManagedCheck(Outcome.STUCK, waiting, check.at)
+    if not waiting and (lane.a_move_is_at_work or (address and address.shows_back_soon_page)):
         return ManagedCheck(Outcome.STUCK, at=check.at)
     owner = snapshot.owners.get((lane.product, lane.lane, str(active.generation))) if active else None
     generation = active.generation if active and owner == number and isinstance(active.generation, str) else None
@@ -531,6 +548,8 @@ def managed_check(snapshot: inventory.Snapshot, check: LaneCheck | None, number:
     if address_down(check):
         return ManagedCheck(Outcome.DOWN, at=check.at, generation=generation)
     if check.serving:
+        if jobs_off(check):
+            return ManagedCheck(Outcome.STUCK, JOBS_OFF, check.at, generation)
         return ManagedCheck(Outcome.HEALTHY, at=check.at, generation=generation)
     return ManagedCheck(Outcome.STUCK, LANE_UNVERIFIED, check.at, generation)
 
@@ -550,9 +569,29 @@ def read_managed_checks(env: api.Environment, host_id: int, lanes: Collection[in
             _logger.exception("The production host check failed for host %s.", host_id)
             snapshot = None
     now = datetime.now(UTC)
+    reasons: dict[int, str] = {}
+    waiting = records(env, MoveRequest).search(
+        [
+            ("product_id", "in", list(lanes)),
+            ("lane", "=", "production"),
+            ("stands", "=", Stands.WORKING),
+            ("waiting_for", "in", ["Director", OutsideWriterWaiting.operator]),
+        ]
+    )
+    for move in waiting:
+        if release_can_retry(move):
+            reason = "The release is waiting for you. Open production and choose Try this release again."
+        elif move.waiting_for == OutsideWriterWaiting.operator:
+            reason = "The release is waiting for the host operator. Open the request for the next step."
+        else:
+            reason = "Production is waiting for you. Open production for the next step."
+        reasons[move["product_id"].id] = reason
     if snapshot is None:
-        return {number: ManagedCheck(Outcome.STUCK, HOST_UNREAD, now) for number in lanes}
-    return {number: managed_check(snapshot, observed.checks.get((number, "production")), number, now) for number in lanes}
+        return {number: ManagedCheck(Outcome.STUCK, reasons.get(number, HOST_UNREAD), now) for number in lanes}
+    return {
+        number: managed_check(snapshot, observed.checks.get((number, "production")), number, now, waiting=reasons.get(number, ""))
+        for number in lanes
+    }
 
 
 def cancelled_with_earlier_problem(move: MoveRequest) -> bool:

@@ -8,14 +8,14 @@ from odoo.exceptions import AccessError, UserError
 from odoo.http import request
 
 from launchplane.down_alert import eastern_time
-from launchplane.instance import InstanceState, Verdict
+from launchplane.instance import Verdict
 from launchplane.judge import Kind, Work
 from launchplane.record import RELEASE_HELD, Refused, Stands
 from launchplane.steps import Outcome
 from launchplane.telling import PREVIOUS_RESTART_EXHAUSTED
 
 from . import inventory
-from .backup_work import adoption_can_retry, can_hand_over_closed_release, committed_adoption, failed_to_reopen, rollback_can_retry
+from .backup_work import can_hand_over_closed_release, committed_release, failed_to_reopen, release_can_retry, rollback_can_retry
 from .controllers import current
 from .description import product_description
 from .home import (
@@ -23,6 +23,7 @@ from .home import (
     address_down,
     cancelled_with_earlier_problem,
     fresh_observation,
+    jobs_off,
     observe,
     recovery_failed,
     release_title,
@@ -75,7 +76,6 @@ def observed_move(model: MoveRequest, product: Product, lane: str, check: LaneCh
     if (
         active
         and (active.product, active.lane) == (product.name, lane)
-        and active.state == InstanceState.RUNNING
         and not active.is_update
         and isinstance(active.generation, str)
     ):
@@ -173,7 +173,7 @@ def offline_guidance(row: MoveRequest, *, handover: bool) -> tuple[str, bool]:
         return "No tested fix is ready. Put a fix on Testing and let it pass its checks.", True
     if not row:
         return "Open Requests to check why production is in maintenance.", False
-    if committed_adoption(row) and row.stands in ACTIVE and not row.needs_operator:
+    if committed_release(row) and row.stands in ACTIVE and not row.needs_operator:
         return "", False
     if not is_recovery_request(row):
         return "Open View details to check the production request.", False
@@ -184,10 +184,10 @@ def offline_guidance(row: MoveRequest, *, handover: bool) -> tuple[str, bool]:
     return "", False
 
 
-def adoption_progress(row: MoveRequest) -> str:
-    if row.stands not in ACTIVE or not committed_adoption(row):
+def reopening_progress(row: MoveRequest) -> str:
+    if row.stands not in ACTIVE or not committed_release(row):
         return ""
-    return str(row.error or "Checking the site before reopening it on its new data.")
+    return str(row.error or "Checking the site on its current data.")
 
 
 def progress(row: MoveRequest, live: MoveRequest, confirmed_at: datetime | None, maintenance: bool) -> str:
@@ -300,10 +300,10 @@ class LaneRecovery(models.Model):
         live = observed_move(model, product, "production", production)
         tested = hotfix_target(model, product, testing)
         production_scope = [("product_id", "=", product.id), ("lane", "=", "production")]
-        domain = fields.Domain(
-            [*production_scope, "|", ("rollback_to_id", "!=", False), ("release_review_id.temporary_hotfix", "=", True)]
-        )
-        pending = model.search(domain & fields.Domain("stands", "in", ACTIVE), order="id desc", limit=1)
+        recovery = ["|", ("rollback_to_id", "!=", False), ("release_review_id.temporary_hotfix", "=", True)]
+        domain = fields.Domain([*production_scope, *recovery])
+        candidates = fields.Domain([*production_scope, "|", ("release_verdict", "=", Verdict.COMMITTED), *recovery])
+        pending = model.search(candidates & fields.Domain("stands", "in", ACTIVE), order="id desc", limit=1)
         latest = pending or model.search(domain & fields.Domain("stands", "!=", Stands.REPLACED), order="id desc", limit=1)
         if (
             not pending
@@ -334,11 +334,12 @@ class LaneRecovery(models.Model):
             previous = closed["rollback_of_id"] or closed["release_review_id"]["baseline_id"]
             hotfix = tested if tested and tested.build not in (closed.build, previous.build) else None
         retry_label = ""
-        if closed and closed.ids == pending.ids:
-            if adoption_can_retry(pending):
-                retry_label = "this release"
-            elif rollback_can_retry(pending):
-                retry_label = version(pending["rollback_of_id"])
+        if pending and release_can_retry(pending):
+            retry_label = "this release"
+        elif closed and closed.ids == pending.ids and rollback_can_retry(pending):
+            retry_label = version(pending["rollback_of_id"])
+        elif not pending and live and fresh and fresh.serving and jobs_off(fresh) and release_can_retry(live):
+            retry_label = "scheduled jobs"
         guidance, open_testing = (
             offline_guidance(latest, handover=handover)
             if maintenance and not (hotfix or retry_label or retry_pending(latest))
@@ -393,7 +394,7 @@ class LaneRecovery(models.Model):
                 elif reading.down:
                     health = "Down. The site is not answering."
                 line = (
-                    (adoption_progress(latest) or progress(latest, live, reading.confirmed, reading.maintenance)) if latest else ""
+                    (reopening_progress(latest) or progress(latest, live, reading.confirmed, reading.maintenance)) if latest else ""
                 )
                 if reading.maintenance_next_step:
                     line = f"{line} {reading.maintenance_next_step}".strip()
@@ -497,7 +498,8 @@ class LaneRecovery(models.Model):
         elif action == "stop" and reading.can_stop:
             params.update(url=f"/requests/{pending.id}/rollback/cancel", target=version(pending))
         elif action == "retry" and reading.retry_label:
-            kind = "release" if adoption_can_retry(pending) else "rollback"
+            pending = pending or live
+            kind = "release" if release_can_retry(pending) else "rollback"
             params.update(url=f"/requests/{pending.id}/{kind}/retry", target=reading.retry_label)
         else:
             raise UserError("This action is no longer available. Refresh the production lane.")

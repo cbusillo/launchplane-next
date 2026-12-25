@@ -21,7 +21,7 @@ from launchplane.instance import InstanceState, LaneReading, OnHost, Reading, Un
 from launchplane.judge import Condition, Kind, Standing, serving_data_set
 from launchplane.proxy import ProxyError, TraefikProxy
 from launchplane.record import Gate, RecordError
-from launchplane.running import RunningAnswer, running_answer
+from launchplane.running import InstanceAnswer, LaneAnswer, RunningAnswer, WebAddressJudged, running_answer
 from launchplane.secret_boundary import JsonValue, cleaned, cleaned_body
 
 from .boundary import process_secrets
@@ -60,6 +60,14 @@ class TestingObservation(BaseModel):
     data_sets: dict[str, str | Unread]
     owners: dict[str, int]
     proxy_runs: bool
+
+
+class LaneInventory(BaseModel):
+    read_at: datetime
+    lanes: list[LaneAnswer]
+    instances: list[InstanceAnswer]
+    web_addresses: list[WebAddressJudged]
+    host_errors: dict[str, str] = {}
 
 
 class InventoryAnswer(BaseModel):

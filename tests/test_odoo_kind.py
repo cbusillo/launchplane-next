@@ -1,9 +1,10 @@
 import hashlib
 import socket
 import sys
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
@@ -17,7 +18,7 @@ from launchplane.steps import Check, Outcome
 from launchplane.test_settings import TestEndpoint as Endpoint
 from launchplane.test_settings import TestingPolicy as Policy
 from launchplane.test_settings import TestService as Service
-from tests.odoo_product import ADDONS_PATH, ATTACHMENT, ATTACHMENT_BYTES, ATTACHMENT_SHA256, BUILD_A, BUILD_B, MODULES, TK
+from tests.odoo_product import ADDONS_PATH, BUILD_A, BUILD_B, MODULES, TK
 from tests.pretend_host import (
     D1,
     EARLIER,
@@ -167,33 +168,32 @@ def test_odoo_is_given_the_addons_path_its_product_declares_and_not_the_one_its_
     assert SETTINGS["ODOO_ADDONS_PATH"] == ",".join(ADDONS_PATH)
 
 
-@dataclass
-class Stored:
-    raw: bytes
-
-
-# What Odoo holds, as the check script reads it through `env`.
+# What Odoo holds, as the check script reads it through `env`: the installed modules, each listed file with the
+# checksum in its rows, and the folder Odoo keeps the files in.
 @dataclass
 class OdooAsRead:
     installed: list[str] = field(default_factory=lambda: [*MODULES, "base"])
-    attachments: list[Stored] = field(default_factory=lambda: [Stored(ATTACHMENT_BYTES)])
-    asked: list[object] = field(default_factory=list[object])
+    files: dict[str, str] = field(default_factory=dict[str, str])
+    store: Path = Path("/nowhere")
 
-    cr = SimpleNamespace(dbname="app")
+    @property
+    def cr(self) -> SimpleNamespace:
+        return SimpleNamespace(dbname="app", execute=Mock(), fetchall=lambda: list(self.files.items()))
 
     def __getitem__(self, model: str) -> OdooAsRead:
         assert model in ("ir.module.module", "ir.attachment")
-        return replace(self, asked=self.asked, attachments=self.attachments if model == "ir.attachment" else [])
+        return self
 
-    def search(self, domain: list[object]) -> OdooAsRead | list[Stored]:
-        if not self.attachments and domain == [("state", "=", "installed")]:
-            return self
-        self.asked.append(domain)
-        return self.attachments
+    def search(self, domain: list[object]) -> OdooAsRead:
+        assert domain == [("state", "=", "installed")]
+        return self
 
     def mapped(self, name: str) -> list[str]:
         assert name == "name"
         return self.installed
+
+    def _filestore(self) -> str:
+        return str(self.store)
 
 
 # The script the check command hands to Odoo's shell, run as that shell runs it: with `env` given.
@@ -205,10 +205,16 @@ def run_check(read: OdooAsRead, product: Product = TK) -> None:
     exec(script.removeprefix(CURRENT_SCHEMA), {"env": read})  # noqa: S102 the product's own check script
 
 
-def test_the_check_passes_a_database_with_every_declared_module_installed_and_the_attachment_as_declared() -> None:
-    read = OdooAsRead()
-    run_check(read)
-    assert read.asked == [[("name", "=", ATTACHMENT)]]
+LISTED_FILE = b"invented bytes of a listed file\n"
+LISTED_SHA1 = hashlib.sha1(LISTED_FILE, usedforsecurity=False).hexdigest()
+LISTED = {f"{LISTED_SHA1[:2]}/{LISTED_SHA1}": LISTED_SHA1}
+
+
+def test_the_check_passes_a_database_with_every_declared_module_installed_and_its_listed_file_in_the_volume(tmp_path: Path) -> None:
+    [name] = LISTED
+    (tmp_path / name).parent.mkdir()
+    (tmp_path / name).write_bytes(LISTED_FILE)
+    run_check(OdooAsRead(files=LISTED, store=tmp_path))
 
 
 CHECK_FAILS = {
@@ -216,16 +222,7 @@ CHECK_FAILS = {
         OdooAsRead(installed=["base", "crm"]),
         "does not have these modules installed: auth_passkey",
     ),
-    "the attachment's file is gone, which Odoo reads as no bytes": (
-        OdooAsRead(attachments=[Stored(b"")]),
-        f"it has: {hashlib.sha256(b'').hexdigest()}",
-    ),
-    "the attachment holds other bytes": (
-        OdooAsRead(attachments=[Stored(b"other")]),
-        f"must be there once with the SHA-256 {ATTACHMENT_SHA256}",
-    ),
-    "the database has no such attachment": (OdooAsRead(attachments=[]), "it has: none"),
-    "the database has the attachment twice": (OdooAsRead(attachments=[Stored(ATTACHMENT_BYTES)] * 2), "must be there once"),
+    "the files volume is missing": (OdooAsRead(files=LISTED), "lists 1 attachment files and its files volume holds 0 of them"),
 }
 
 
@@ -240,11 +237,10 @@ def test_a_declared_name_cannot_end_the_check_script_or_run_as_code() -> None:
     odoo = TK.odoo
     assert odoo is not None
     hostile = "x'\"\\\nCHECK\n); import os; os.abort() #"
-    product = TK.model_copy(update={"odoo": odoo.model_copy(update={"attachment": hostile})})
-    read = OdooAsRead()
-    run_check(read, product)
-    script = product.check("web").command[2]
-    assert (read.asked, script.count("\nCHECK\n")) == ([[("name", "=", hostile)]], 1)
+    product = TK.model_copy(update={"odoo": odoo.model_copy(update={"modules": [hostile]})})
+    with pytest.raises(SystemExit, match="does not have these modules installed: x"):
+        run_check(OdooAsRead(), product)
+    assert product.check("web").command[2].count("\nCHECK\n") == 1
 
 
 def moved_to_a(proxy: PretendProxy) -> str:
@@ -320,7 +316,6 @@ def test_an_instance_that_runs_another_image_than_its_builds_digest_is_wrong_and
 def test_production_jobs_are_separate_from_testing_approvals_and_generic_services() -> None:
     facts = TK.model_dump(mode="json")
     facts["odoo"]["production_jobs"] = {
-        "connections": {"mail": {"hostname": "smtp.example", "address": "8.8.8.8", "port": 465}},
         "settings": {"FEED_TOKEN": "feed-v1"},
     }
     facts["odoo"]["testing"]["jobs"] = ["base.autovacuum_job"]
@@ -330,7 +325,7 @@ def test_production_jobs_are_separate_from_testing_approvals_and_generic_service
     ).settings_revision_for("testing")
     live = product.run_for("production").jobs
     assert live is not None
-    assert [end.hostname for end in live.endpoints] == ["smtp.example"]
+    assert not live.endpoints
     assert live.settings == {"FEED_TOKEN": "feed-v1"}
     assert product.run_for("preview-1").jobs is None
     assert not product.background_command("preview-1")

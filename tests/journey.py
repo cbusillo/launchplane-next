@@ -1,5 +1,3 @@
-import base64
-import hashlib
 import json
 import os
 import re
@@ -37,7 +35,6 @@ from tests.odoo_product import ADDONS_PATH
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ".github/workflows/journey-ci.yml"
-ATTACHMENT = b"Invented attachment for the Launchplane Journey.\n"
 
 
 def fixture_data(repo: str, *, odoo: bool) -> dict[str, Any]:
@@ -51,9 +48,7 @@ def fixture_data(repo: str, *, odoo: bool) -> dict[str, Any]:
         | {
             "addons_path": ADDONS_PATH,
             "modules": ["website", "lp_journey"],
-            "attachment": "journey-check",
-            "sha256": hashlib.sha256(ATTACHMENT).hexdigest(),
-            "first_start": {"attachment": base64.b64encode(ATTACHMENT).decode()},
+            "first_start": {},
         },
     }
 
