@@ -301,7 +301,7 @@ To roll back to an earlier Prelaunch release before going live, finish canceling
 
 For a product with a database, the invitation gate reads the source of the checked testing data serving the requested build. If its production data is more than 24 hours old, the gate queues the existing refresh unless staff hold testing. A fresh eligible testing copy is reused without a new capture. When held, the request names the tester. Clear the hold and request a refresh. The Client gets the full review window once the tested copy passes the invitation check. Undoing a rejection keeps the proof of that same copy. Acceptance saves the accepted description and checked testing proof with the production request. The worker rechecks that proof even if testing now serves a newer build.
 
-When the Director is the recorded Client, an explicit request from testing records standing acceptance for the exact tested build on both First live release and later Live releases. The same production checks and release hold apply. If staff hold stopped the testing refresh, clear the hold and request the release again.
+When the Director is the recorded Client, an explicit request from testing records standing acceptance for the exact tested build on both First live release and later Live releases. The same production checks and release hold apply. A hold stops the next change and never keeps a site closed. If staff hold stopped the testing refresh, clear the hold and request the release again.
 
 A stateless website's review binds the verified testing build and the current production release. Changing either before acceptance requires a new review. Production still requires a checked PBS backup and LXC snapshot before the switch. See [The move](#the-move) for the release checks.
 

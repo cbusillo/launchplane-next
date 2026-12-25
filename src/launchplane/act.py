@@ -574,6 +574,7 @@ class Lanes:
         control_door: ControlDoor | None = None,
     ) -> None:
         self.host = host
+        self.release_start: Callable[[str], str | None] = lambda _generation: None
         self.outside = outside
         self.control_door = control_door
         self.proxy = proxy
@@ -867,7 +868,7 @@ class Lanes:
         def take_step(action: Action, by: Witness) -> Event:
             nonlocal deferred
             if isinstance(action, steps.EditRoute) and action.to == BACK_SOON and action.was is None:
-                return self.take_release_close(take, action, by, forward, check_host_backup, resume_backup)
+                return self.take_release_close(take, action, by, check_host_backup, resume_backup)
             self.invalidate_backup_before_reopening(action, deferred, release_reopening)
             event = self.try_release_step(
                 take, action, by, check_copy_room, record_start_refusal=requested_rollback and product.guest_backup_only
@@ -1141,7 +1142,7 @@ class Lanes:
             if isinstance(action, steps.StartInstance | steps.StartStopped):
                 current = self.writer(target.product, target.lane, previous=previous_release[0] if previous_release else None)
                 previous = previous or current
-                self.pause_writer(current, by)
+                self.pause_writer(current, previous, action, by)
                 if self.outside is not None and isinstance(action, steps.StartInstance):
                     self.outside(action.target, by)
             event = take(action, by)
@@ -1220,7 +1221,8 @@ class Lanes:
 
     # This request's own candidates are stopped too when a move returns early; they are never the earlier writer.
     def previous_writer(self, name: str, lane: str, generation: str, by: Witness) -> RunningInstance | None:
-        if not by.previous_stops:
+        stops = by.commanded("stop")
+        if not stops:
             return None
         candidates = {
             part.container: part
@@ -1232,9 +1234,21 @@ class Lanes:
             and not part.is_update
             and not part.other_image
         }
-        return next((candidates[key] for key in by.previous_stops if key in candidates), None)
+        return next((candidates[key] for key in stops if key in candidates), None)
 
-    def pause_writer(self, current: RunningInstance | None, by: Witness) -> None:
+    @staticmethod
+    def resuming_bot(writer: RunningInstance | None, by: Witness) -> bool:
+        if writer and writer.state != InstanceState.STOPPED:
+            return writer.generation == by.generation
+        # A stopped writer confirms a stop with a missing reply. A sent start cannot prove it came back.
+        for command, confirmed in reversed(by.previous_commands):
+            if confirmed or command.verb == "stop":
+                return writer is None or command.verb != "start" or command.container != writer.container
+        return bool(by.previous_commands or by.outside_ready)
+
+    def pause_writer(self, current: RunningInstance | None, previous: RunningInstance | None, action: Action, by: Witness) -> None:
+        if isinstance(action, steps.StartInstance) and not self.resuming_bot(current or previous, by):
+            self.require_release_close(self.release_start(by.generation))
         if current is None or current.lane is None:
             return
         by.hold()
@@ -1351,16 +1365,15 @@ class Lanes:
         take: Take,
         action: Action,
         by: Witness,
-        forward: Callable[[], str | None] | None,
         check_host_backup: Callable[[], None] | None,
         resume_backup: Callable[[], None] | None,
     ) -> Event:
-        self.require_release_close(forward() if forward else None)
+        self.require_release_close(self.release_start(by.generation))
         if check_host_backup is not None:
             check_host_backup()
         if resume_backup is not None:
             resume_backup()
-        self.require_release_close(forward() if forward else None)
+        self.require_release_close(self.release_start(by.generation))
         return take(action, by)
 
     @staticmethod
@@ -1539,9 +1552,9 @@ class Lanes:
         first_production: bool = False,
     ) -> Event:
         if action.empty_data:
-            self.require_release_close(forward() if forward else None)
             if check_host_backup is not None:
                 check_host_backup()
+            self.require_release_close(forward() if forward else None)
             if writes:
                 self.require_release_close(writes.save(""))
             elif forward:
@@ -1606,7 +1619,7 @@ class Lanes:
             attempt,
             verdict,
             earlier_problems=by.earlier_problems,
-            previous_starts=by.previous_starts,
+            previous_starts=by.commanded("start"),
         )
 
     def refresh(self, request: Request, attempt: int, witness: Witness = NOBODY) -> MoveResult:
