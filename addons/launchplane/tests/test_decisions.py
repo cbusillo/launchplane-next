@@ -17,7 +17,7 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from markupsafe import Markup
-from odoo import fields, models
+from odoo import api, fields, models, sql_db
 from odoo.exceptions import AccessError, UserError, ValidationError
 from odoo.tests import HttpCase, TransactionCase, new_test_user  # pyright: ignore[reportUnknownVariableType]
 from odoo.tools import SQL
@@ -579,6 +579,9 @@ class TestDecisions(TransactionCase):
                 lines = len(question.sudo()["message_ids"])
                 question.withdraw("Settled in chat on Thursday.")
                 self.assertEqual(len(question.sudo()["message_ids"]), lines)
+                self._write(question, "I still want this one.")
+                question.withdraw("Settled in chat on Thursday.")
+                self.assertEqual(self._waiting_on(question), "seat")
 
     def test_only_the_asking_seat_withdraws_and_never_an_answered_question(self) -> None:
         other = self._user("other-seat", "launchplane.group_agent")
@@ -640,6 +643,43 @@ class TestDecisions(TransactionCase):
         with TestCase.assertRaises(self, immutable), self.env.cr.savepoint():
             self.env.cr.execute("DELETE FROM launchplane_turn WHERE id = %s", (turn.id,))  # pyright: ignore[reportUnknownMemberType]
         self.assertEqual(turn["text"], "Original source")
+
+
+class TestAnswerRace(TransactionCase):
+    def test_a_withdrawal_that_started_before_an_answer_committed_is_retried(self) -> None:
+        connection = sql_db.db_connect(self.env.cr.dbname)
+        with connection.cursor() as cr:
+            env = api.Environment(cr, api.SUPERUSER_ID, {"no_reset_password": True})
+            seat, director = (
+                env["res.users"]
+                .create({"name": login, "login": login, "group_ids": [fields.Command.set(env.ref(group).ids)]})
+                .ids[0]
+                for login, group in (("race-seat", "launchplane.group_agent"), ("race-director", "launchplane.group_director"))
+            )
+            values = TestDecisions._question_values()  # pyright: ignore[reportPrivateUsage]
+            number = env["launchplane.question"].with_user(seat).create(values).ids[0]
+        try:
+            with connection.cursor() as slow, connection.cursor() as quick:
+                late = records(api.Environment(slow, seat, {}), decisions.Question).browse(number)
+                self.assertEqual(late["waiting_on"], "you")
+                context = {"current_id": False, "reading_id": False}
+                question = records(api.Environment(quick, director, context), decisions.Question).browse(number)
+                with TestDecisions._session(director):  # pyright: ignore[reportPrivateUsage]
+                    question.action_choose(0)
+                quick.commit()
+                with TestCase.assertRaises(self, errors.lookup(errorcodes.SERIALIZATION_FAILURE)):
+                    late.withdraw("Settled in chat.")
+                    late.env.flush_all()
+                slow.rollback()
+        finally:
+            with connection.cursor() as cr:
+                env = api.Environment(cr, api.SUPERUSER_ID, {})
+                env["launchplane.decision"].search([("question_id", "=", number)]).unlink()
+                env["launchplane.question"].browse(number).unlink()
+                users = env["res.users"].browse([seat, director])
+                partners = users["partner_id"]
+                users.unlink()
+                partners.unlink()
 
 
 class TestSeatApi(HttpCase):

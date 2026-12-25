@@ -135,9 +135,7 @@ class Turns(NamedTuple):
     floor: int
 
 
-def whose_turn(
-    director: int | None, reply: int | None, reading: int | None, answered: int | None, withdrawn: int | None = None
-) -> Turns:
+def whose_turn(director: int | None, reply: int | None, reading: int | None, answered: int | None, withdrawn: int | None) -> Turns:
     director, reply, reading = director or 0, reply or 0, reading or 0
     if settled := answered or withdrawn:
         if director > max(settled, reply, reading):
@@ -280,7 +278,7 @@ class Question(models.Model):
         clocks = [turn.clock for turn in turns.values() if turn.clock]
         dates = {message.id: message["date"] for message in self.env["mail.message"].sudo().browse(clocks)}
         for question in self:
-            turn = turns.get(question.ids[0]) or whose_turn(None, None, None, None)
+            turn = turns.get(question.ids[0]) or whose_turn(None, None, None, None, None)
             readings = [row for row in question._decisions("proposed") if row["message_id"].id > turn.floor]
             question.waiting_on = turn.waiting_on
             question.since = dates[turn.clock] if turn.clock else question["create_date"]
@@ -444,7 +442,7 @@ class Question(models.Model):
         if self["current_id"]:
             # noinspection PyProtectedMember
             raise UserError(self.env._("This question already has an answer, so it cannot be withdrawn."))  # pyright: ignore[reportUnknownMemberType]
-        if self["waiting_on"] == "withdrawn":
+        if self["withdrawn"]:
             return True
         text = reason.strip() if isinstance(reason, str) else ""
         if not text:
@@ -472,7 +470,8 @@ class Question(models.Model):
         _director_session(self.env)
         self.ensure_one()
         self.check_access("read")
-        self.env.cr.execute("SELECT id FROM launchplane_question WHERE id = %s FOR NO KEY UPDATE", (self.ids[0],))  # pyright: ignore[reportUnknownMemberType]
+        # Writing the row, not only locking it, makes a withdrawal that started earlier retry and see the answer.
+        self.env.cr.execute("UPDATE launchplane_question SET write_date = write_date WHERE id = %s", (self.ids[0],))  # pyright: ignore[reportUnknownMemberType]
         self.invalidate_recordset(["decision_ids", "current_id", "reading_id", "waiting_on", "withdrawn"])
         if (self["current_id"].id or False) != self._from_page("current_id"):
             # noinspection PyProtectedMember
