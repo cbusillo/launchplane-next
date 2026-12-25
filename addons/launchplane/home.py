@@ -636,14 +636,13 @@ def recovery_failure_reason(move: MoveRequest, target: str, previous: str) -> st
     if error in RESTART_FAILURES:
         return f"{previous or 'The previous version'} couldn't restart."
     answer: dict[str, Any] = move["answer"] or {}
-    if answer.get("rollback_problem"):
-        return str(answer["rollback_problem"])
+    problem = answer.get("rollback_problem")
     if answer.get("reopened_with_previous_problem") is True:
         attempted = target or "The requested version"
         failed = (
             f"{attempted} didn't pass its checks."
             if answer.get("outcome") == MoveOutcome.CHECK_FAILED
-            else f"The update to {attempted} did not finish."
+            else problem or f"The update to {attempted} did not finish."
         )
         return f"{failed} {previous or 'The previous version'} still has a check problem from before maintenance."
     match answer.get("outcome"):
@@ -665,7 +664,7 @@ def recovery_failure_reason(move: MoveRequest, target: str, previous: str) -> st
             if missing_installed_addon(move, error):
                 return f"{target or 'The earlier version'} is missing an installed add-on."
             if move["rollback_to_id"] and answer.get("outcome") == MoveOutcome.NOT_UPDATED:
-                return "The earlier version couldn't keep today's data and changes. Test a fix and start a hotfix."
+                return str(problem or "The earlier version couldn't keep today's data and changes. Test a fix and start a hotfix.")
             return "Launchplane couldn't tell why."
 
 

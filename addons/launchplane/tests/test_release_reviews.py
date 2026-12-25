@@ -6135,9 +6135,9 @@ class TestReleaseReviews(HttpCase):
             [sample] = [statement for statement in statements if "sample_quote" in statement]
             self.env.cr.execute(sample)  # pyright: ignore[reportUnknownMemberType]
             [result] = self.env.cr.fetchall()
-            fields = result[0] if before else json.loads(result[0])
+            table = result[0] if before else json.loads(result[0])
             expected = {"amount", "paid", "note"} if before else {"amount", "paid", "note", "unused"}
-            self.assertEqual(set(fields[2]), expected)
+            self.assertEqual(set(table[2]), expected)
 
     def test_recovery_failures_show_only_the_reason_the_worker_established(self) -> None:
         from launchplane.record import Reply as CommandReply
@@ -6167,7 +6167,7 @@ class TestReleaseReviews(HttpCase):
         now = datetime.now(UTC)
         loss = "Rolling back would erase Quantity on Order records."
         rollback.write({"answer": {"outcome": Outcome.NOT_UPDATED, "rollback_problem": loss, "error": private_error}})
-        line = progress(rollback, active, now, False)
+        line = progress(rollback, active, now, maintenance=False)
         self.assertIn(loss, line)
         self.assertNotIn("private-postgres", line)
         for failed in (rollback, active):

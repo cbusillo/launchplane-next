@@ -2515,7 +2515,8 @@ def test_only_a_rollback_must_keep_the_storage_that_held_values_before_the_updat
     assert answer.container_receiving_visitors == proxy.loaded_to(answer.web_address) == old
     assert proxy.host.instances[old].data_set == original.data_set
     assert proxy.gate.verdict(answer.web_address, GENERATION).verdict is Verdict.NONE
-    assert answer.rollback_problem and "private failure" not in answer.rollback_problem
+    assert answer.rollback_problem
+    assert "private failure" not in answer.rollback_problem
     if lost in {"table", "field"}:
         assert "Order" in answer.rollback_problem
         assert ("Amount" in answer.rollback_problem) == (lost == "field")

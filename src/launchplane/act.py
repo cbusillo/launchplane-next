@@ -365,10 +365,10 @@ GROUP BY c.oid, m.id
 
 
 def rollback_fields(host: InstanceHost, database: str, *, before: bool) -> dict[str, tuple[str, dict[str, str]]]:
-    ask = Ask("BEGIN READ ONLY; SET LOCAL ROLE app; SET LOCAL search_path=pg_catalog; " + ROLLBACK_FIELDS)
+    setup = "BEGIN READ ONLY; SET LOCAL ROLE app; SET LOCAL search_path=pg_catalog;"
     row = TypeAdapter(tuple[str, str, dict[str, str]])
     with suppress(ContainerHostError, ValueError):
-        read = host.run_in(database, psql_command(ask, before=str(before)))
+        read = host.run_in(database, psql_command(Ask(setup + ROLLBACK_FIELDS), before=str(before)))
         if read.succeeded:
             return {table: (name, fields) for table, name, fields in map(row.validate_json, read.output.splitlines())}
     return {}
@@ -381,9 +381,7 @@ def run_update(host: InstanceHost, action: steps.Update, by: Witness) -> steps.U
             confirmed = host.run_once(action, by).succeeded
         except ContainerHostRefused:
             confirmed = False
-        if confirmed:
-            return None
-        return steps.UpdateRefused(action.container, private_check_failure(action.private_destination))
+        return None if confirmed else steps.UpdateRefused(action.container, private_check_failure(action.private_destination))
     database = action.use.database_container
     saved = rollback_fields(host, database, before=True) if action.rollback else None
     if saved == {}:
