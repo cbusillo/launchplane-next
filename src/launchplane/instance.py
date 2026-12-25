@@ -339,6 +339,10 @@ class LaneRoute:
         return self.file.public_host if isinstance(self.file, WrittenRoute) else None
 
     @property
+    def alias(self) -> str | None:
+        return self.file.alias if isinstance(self.file, WrittenRoute) else None
+
+    @property
     def installed(self) -> str:
         return self.file.text if isinstance(self.file, WrittenRoute) else ""
 

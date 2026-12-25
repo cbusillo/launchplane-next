@@ -88,9 +88,11 @@ class Product(models.Model):
         production = lane_public_host(self.public_address or None)
         testing = lane_public_host(self.testing_address or None)
         alias = self["description"].get("production_alias") if self["description"] else None
-        if (self.testing_address and (not testing or testing == production)) or (alias and alias in (production, testing)):
+        if (self.testing_address and (not testing or testing == production)) or (
+            alias and (not production or alias in (production, testing))
+        ):
             raise ValueError
-        return {host for host in (production, testing, alias) if host}
+        return {host for host in (production, testing, alias) if isinstance(host, str)}
 
     @api.constrains("public_address", "testing_address", "description")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
     def _check_public_addresses(self) -> None:
@@ -103,7 +105,7 @@ class Product(models.Model):
         except ValueError:
             # noinspection PyProtectedMember
             raise ValidationError(
-                self.env._("Enter a different HTTPS DNS name for each lane, outside the internal .test domain.")  # pyright: ignore[reportUnknownMemberType]
+                self.env._("Use separate DNS names. A production alias requires a public address.")  # pyright: ignore[reportUnknownMemberType]
             ) from None
         if hosts:
             other_products = self.sudo().search([("id", "!=", self.id)])

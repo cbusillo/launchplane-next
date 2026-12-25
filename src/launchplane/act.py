@@ -1097,20 +1097,22 @@ class Lanes:
 
     def check_public_host(self, move: plan.Move, cancel: Cancel | None) -> None:
         host = move.public_host
-        if not host or move.done or cancel or move.gate.verdict is not Verdict.NONE or move.lane.route.in_maintenance:
+        if move.done or cancel or move.gate.verdict is not Verdict.NONE or move.lane.route.in_maintenance:
             return
-        names = {host}
-        if alias := self.proxy.production_alias:
-            if alias == host:
-                raise Stopped("The production alias must differ from the public hostname.")
-            names.add(alias)
+        if self.proxy.production_alias and (not host or host == self.proxy.production_alias):
+            reason = "The production alias needs a separate public hostname."
+            raise Stopped(reason)
+        if not host:
+            return
+        names = {name for name in (host, self.proxy.production_alias) if name}
         seen = self.proxy.read()
         for address in sorted((seen.written.keys() | seen.loaded.keys()) - {move.lane.web_address}):
             route = seen.route_of(address)
             loaded = route.loaded.seen if isinstance(route.loaded, Conflicting) else (route.loaded,)
             for part in (route.file, *loaded):
                 if isinstance(part, (WrittenRoute, LoadedRoute)) and (shared := names.intersection((part.public_host, part.alias))):
-                    raise Stopped(f"{address} still routes {shared.pop()}. Move or retire that lane first.")
+                    reason = f"{address} still routes {shared.pop()}. Move or retire that lane first."
+                    raise Stopped(reason)
 
     # The bridge port carries one bot's web part, so a second declaration on a host would let callers reach either.
     # A stopped proxy is started first, as the move would, so its listener and every loaded bridge can be read.
@@ -1436,7 +1438,8 @@ class Lanes:
         active = found.active
         app, database = size.parts(database=description.database is not None)
         if active and build is not None:
-            same_build = active.build == build and found.route.public_host == public_host
+            same_name = (found.route.public_host, found.route.alias) == (public_host, self.proxy.production_alias)
+            same_build = active.build == build and same_name
             if same_build and active.settings_revision == description.settings_revision_for(lane) and active.size_mark == size.mark:
                 return
             if active.data_set and not protected:
@@ -1638,6 +1641,7 @@ class Lanes:
             generation,
             attempt,
             verdict,
+            production_alias=self.proxy.production_alias,
             earlier_problems=by.earlier_problems,
             previous_starts=by.commanded("start"),
         )

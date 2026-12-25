@@ -548,6 +548,12 @@ class BedLanes(Lanes):
             verdict = self.release_verdict(production, address, witness, first=first)
             lane = production.read(Scope(lane=(target.product, target.lane), storage=False)).lane(target.product, target.lane)
             placed, forward = self.release_permission(source, lane, accepted, witness, verdict)
+            addresses = accepted.addresses
+            production.proxy = replace(
+                proxy,
+                production_alias=addresses.alias if addresses else lane.route.alias,
+                previous_alias=(addresses.alias if placed else addresses.previous_alias) if addresses else lane.route.alias,
+            )
             serving, writes, closed_generation = self.release_source(accepted, lane, verdict, witness)
             original = self.store.released_product(serving, proof.registration) if serving else None
             description = (
@@ -559,7 +565,7 @@ class BedLanes(Lanes):
                 update={
                     "published": True,
                     "settings_revision": description.settings_revision,
-                    "public_host": accepted.addresses.host if accepted.addresses else lane.route.public_host,
+                    "public_host": addresses.host if addresses else lane.route.public_host,
                 }
             )
             odoo_settings = bool(accepted.settings_change and description.odoo)
@@ -594,7 +600,7 @@ class BedLanes(Lanes):
 
             recovering = (wait if not reopened else None) or self.interrupted_backup_wait(route, verdict, witness, check_host_backup)
             if recovering is None and self.release_can_start(route, verdict, witness):
-                if accepted.addresses and accepted.addresses.previous_host != route.public_host:
+                if addresses and (addresses.previous_host, addresses.previous_alias) != (route.public_host, route.alias):
                     raise Stopped("The serving production address changed. Request a new release review.")
                 proof = self.require_release_start(
                     accepted,
@@ -620,7 +626,7 @@ class BedLanes(Lanes):
                     first_production=first and not placed,
                     placed_data=placed,
                     public_address=accepted.public_address,
-                    previous_public_host=accepted.addresses.previous_host if accepted.addresses else False,
+                    previous_public_host=addresses.previous_host if addresses else False,
                     check_website=not accepted.rollback,
                     requested_rollback=accepted.rollback,
                     closed_generation=closed_generation,
@@ -665,7 +671,8 @@ class BedLanes(Lanes):
             raise Stopped("Connect the production backup source before starting this adoption.")
         try:
             with connection.open(self.scratch) as source:
-                production = Lanes(source, connection.proxy(source), lambda _name: accepted.description)
+                proxy = replace(connection.proxy(source), production_alias=accepted.description.production_alias)
+                production = Lanes(source, proxy, lambda _name: accepted.description)
                 return self.adopt_on_host(production, source, target, accepted, proof, witness)
         except (ContainerHostError, ProxyError) as error:
             if accepted.switch_recorded:

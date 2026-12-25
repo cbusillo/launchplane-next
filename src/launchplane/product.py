@@ -121,7 +121,8 @@ class Product(BaseModel, extra="forbid", frozen=True):
         if self.single_instance and (self.database or self.background_service or self.health_path == "/"):
             raise ValueError("A single instance needs a private heartbeat path and no database or background service.")
         if self.production_alias and self.single_instance:
-            raise ValueError("Only a website can have a production alias.")
+            reason = "Only a website can have a production alias."
+            raise ValueError(reason)
         if self.bridge and not self.single_instance:
             raise ValueError("Only a single-instance product has a bridge port; remove bridge or declare single_instance.")
         if self.publisher is not None and self.odoo is not None:

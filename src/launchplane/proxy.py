@@ -210,7 +210,8 @@ def route_text(
 ) -> str:
     lane = lane_at_address(web_address)
     if alias and (not lane or lane[1] != "production" or not public_host or alias == public_host or private):
-        raise ProxyError("The production alias needs a website with a separate public hostname.")
+        reason = "The production alias needs a website with a separate public hostname."
+        raise ProxyError(reason)
     noindex = prelaunch or lane is None or lane[1] != "production"
     route = route_body(
         web_address,
@@ -350,9 +351,8 @@ def route_hosts(rule: str) -> tuple[str, str | None, str | None]:
     if match := NAMED_HOST_RULE.fullmatch(rule):
         public_host = match["public_host"]
         alias = match["alias"]
-        if alias and (alias == public_host or alias.endswith(f".{LANE_DOMAIN}") or not DNS_NAME.fullmatch(alias)):
-            raise ProxyError("The production alias is not a separate DNS name.")
-        if DNS_NAME.fullmatch(public_host) and not public_host.endswith(f".{LANE_DOMAIN}"):
+        names = (public_host, alias) if alias else (public_host,)
+        if alias != public_host and all(DNS_NAME.fullmatch(name) and not name.endswith(f".{LANE_DOMAIN}") for name in names):
             return match["web_address"], public_host, alias
     raise ProxyError(f"The proxy has a route with the rule {rule}, which Launchplane did not write.")
 
@@ -767,6 +767,7 @@ class TraefikProxy:
     direct_origin: str | None = field(default=None, kw_only=True)
     control_port: int | None = field(default=None, kw_only=True)
     production_alias: str | None = field(default=None, kw_only=True)
+    previous_alias: str | Literal[False] | None = field(default=False, kw_only=True)
     prelaunch: bool = field(default=False, kw_only=True)
     first_live_release: bool = field(default=False, kw_only=True)
     # Every lane's routes file is in the one folder. It is held while the folder is read whole or a file in it is
@@ -896,17 +897,9 @@ class TraefikProxy:
             public_host=public_host,
             alias=self.production_alias,
         )
-        return self.gate.switch(
-            web_address,
-            generation,
-            attempt,
-            candidate,
-            text,
-            route_file_of(web_address),
-            public_host,
-            expected_route=expected_route,
-            alias=self.production_alias,
-        )
+        route = route_file_of(web_address)
+        hosts = public_host or "", self.production_alias or ""
+        return self.gate.switch(web_address, generation, attempt, candidate, text, route, hosts, expected_route=expected_route)
 
     def edit(
         self,
@@ -925,10 +918,10 @@ class TraefikProxy:
         host, alias = hosts_in(read, web_address)
         if public_host is not False:
             host = public_host
+            if self.previous_alias is not False:
+                alias = self.previous_alias or None
         if not read:
             alias = self.production_alias
-        if not host:
-            alias = None
         if container == BACK_SOON:
             self.host.ensure_helper(BACK_SOON_PAGE)
         text = (
@@ -948,9 +941,8 @@ class TraefikProxy:
                 alias=alias,
             )
         )
-        return self.gate.edit(
-            web_address, generation, attempt, read, text, route_file_of(web_address), host if text else None, alias
-        )
+        hosts = host or "", alias or ""
+        return self.gate.edit(web_address, generation, attempt, read, text, route_file_of(web_address), hosts)
 
     def request_instance(
         self, container: str, health_path: str, port: int = DEFAULT_HTTP_PORT, *, seconds: int = CHECK_REQUEST_SECONDS
