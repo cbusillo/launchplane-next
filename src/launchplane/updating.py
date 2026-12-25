@@ -498,7 +498,9 @@ def other_writers(move: Move, candidate: RunningInstance, data: DataSet) -> bool
         return True
     if any(part != candidate and (part != old or part.state != InstanceState.STOPPED) for part in lane.instances):
         return True
-    owners = {(web.container, web.generation) for web in (candidate, old) if web}
+    owners = {(candidate.container, candidate.generation)}
+    if old is not None:
+        owners.add((old.container, old.generation))
     if any(
         part.state != InstanceState.STOPPED or (part.instance, part.generation) not in owners for part in lane.background_services
     ):
@@ -542,9 +544,9 @@ def reopen_winner(move: Move) -> Decided:
         )
     if candidate.state != InstanceState.RUNNING:
         start = steps.StartStopped(candidate.container)
-        if start in move.done:
-            return steps.OperatorWait("The checked site could not stay running. The route stays closed.")
-        return start if candidate.state == InstanceState.STOPPED else steps.StopPart(candidate.container)
+        failed = steps.OperatorWait("The checked site could not stay running. The route stays closed.")
+        restart = start if candidate.state == InstanceState.STOPPED else steps.StopPart(candidate.container)
+        return failed if start in move.done else restart
     check = plan.move_check(move, candidate)
     if not plan.is_checked(candidate, check, move.done):
         return check

@@ -921,7 +921,7 @@ class TestHome(TransactionCase):
             standing=Standing.WRONG,
         )
 
-        def snapshot(read_at: datetime) -> Snapshot:
+        def sweep(read_at: datetime, previous: datetime | None = None) -> None:
             answer = RunningAnswer(
                 read_at=read_at,
                 instances=[instance],
@@ -934,9 +934,10 @@ class TestHome(TransactionCase):
                 cancels=[],
             )
             builds: dict[tuple[str, str], str] = {key: instance.build} if address.answers and instance.build else {}
-            return Snapshot(
+            read.return_value = Snapshot(
                 answer.model_dump_json().encode(), {(*key, "accepted"): product.ids[0]}, {key: product.ids[0]}, builds, {}, {}
             )
+            home.sweep_public_checks(registry, Event(), previous)
 
         with (
             patch.object(self.env.cr, "commit"),
@@ -956,8 +957,7 @@ class TestHome(TransactionCase):
                 state = InstanceState.PAUSED if guard == "paused" else InstanceState.STOPPED
                 instance = instance.model_copy(update={"state": state})
                 address.shows_back_soon_page = guard == "back-soon"
-                read.return_value = snapshot(start - 2 * home.CHECK_FRESHNESS if guard == "stale" else at)
-                home.sweep_public_checks(registry, Event(), previous_sweep)
+                sweep(start - 2 * home.CHECK_FRESHNESS if guard == "stale" else at, previous_sweep)
                 first_down_at = previous_sweep
                 previous_sweep = at
                 saved = home.latest_public_checks(self.env, [product.ids[0]])[product.ids[0]]
@@ -989,20 +989,18 @@ class TestHome(TransactionCase):
 
             at += home.UNREAD_NOTICE_AFTER + timedelta(seconds=2 * home.PUBLIC_CHECK_INTERVAL)
             for _ in range(2):
-                read.return_value = snapshot(at)
-                home.sweep_public_checks(registry, Event())
+                sweep(at)
                 at += timedelta(seconds=home.PUBLIC_CHECK_INTERVAL)
                 self.assertEqual(post.call_count, 2)
             instance = instance.model_copy(update={"state": InstanceState.RUNNING})
             address.answers, address.standing = True, Standing.GOOD
             for _ in range(2):
-                read.return_value = snapshot(at)
-                home.sweep_public_checks(registry, Event())
+                sweep(at)
                 at += timedelta(seconds=home.PUBLIC_CHECK_INTERVAL)
                 self.assertEqual(post.call_count, 3)
             self.assertEqual(post.call_args.args[-1], Outcome.HEALTHY)
 
-            self._check_release_waits(move, lane, post, at, registry, read, snapshot)
+            self._check_release_waits(move, lane, post, at, sweep)
         self.assertFalse(records(self.env, home.PublicCheck).search([("product_id", "=", product.ids[0]), ("latest", "=", False)]))
 
     def _check_release_waits(
@@ -1011,14 +1009,8 @@ class TestHome(TransactionCase):
         lane: LaneAnswer,
         post: MagicMock,
         at: datetime,
-        registry: Registry,
-        read: MagicMock,
-        snapshot: Callable[[datetime], Snapshot],
+        sweep: Callable[[datetime], None],
     ) -> None:
-        def sweep(when: datetime) -> None:
-            read.return_value = snapshot(when)
-            home.sweep_public_checks(registry, Event())
-
         for actor in ("Director", OutsideWriterWaiting.operator):
             move.write(
                 {

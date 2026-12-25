@@ -301,8 +301,8 @@ class LaneRecovery(models.Model):
         production_scope = [("product_id", "=", product.id), ("lane", "=", "production")]
         recovery = ["|", ("rollback_to_id", "!=", False), ("release_review_id.temporary_hotfix", "=", True)]
         domain = fields.Domain([*production_scope, *recovery])
-        current = fields.Domain([*production_scope, "|", ("release_verdict", "=", Verdict.COMMITTED), *recovery])
-        pending = model.search(current & fields.Domain("stands", "in", ACTIVE), order="id desc", limit=1)
+        candidates = fields.Domain([*production_scope, "|", ("release_verdict", "=", Verdict.COMMITTED), *recovery])
+        pending = model.search(candidates & fields.Domain("stands", "in", ACTIVE), order="id desc", limit=1)
         latest = pending or model.search(domain & fields.Domain("stands", "!=", Stands.REPLACED), order="id desc", limit=1)
         if (
             not pending

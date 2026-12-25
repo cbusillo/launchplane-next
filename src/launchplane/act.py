@@ -89,6 +89,7 @@ from launchplane.telling import (
 from launchplane.test_settings import TestEndpoint
 
 MOST_STEPS: Final = 50
+PUBLIC_REREADS: Final = 4
 LOG_TAIL_LINES: Final = 20
 DATA_UPDATE_EXIT: Final = "The update of the data, run in "
 INVENTORY_SECONDS: Final = 15
@@ -1287,7 +1288,7 @@ class Lanes:
             and move.target.lane == "production"
             and move.target.product != CONTROL_PRODUCT
             and move.backup_registration is not None
-            and sum(isinstance(event, steps.ReadPageAgain) for event in move.done) >= 4
+            and sum(isinstance(event, steps.ReadPageAgain) for event in move.done) >= PUBLIC_REREADS
         ):
             reason = f"{step.reason} The route stayed open. Try this release again."
             raise ReleaseRecoveryWaiting(reason)

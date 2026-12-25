@@ -3036,10 +3036,11 @@ def test_uncertain_public_check_keeps_the_winner_and_retries_without_another_swi
     previous = host.instances[old]
     normal = proxy.why_web_address_fails
     seen: list[str] = []
+    brief_failures = 2
     monkeypatch.setattr("launchplane.act.time.sleep", Mock())
 
     def read(site: str, container: str, port: int = 80, health_path: str = "/") -> PageFailure | None:
-        if container in (old, BACK_SOON) or (fault == "brief" and len(seen) == 2):
+        if container in (old, BACK_SOON) or (fault == "brief" and len(seen) == brief_failures):
             return normal(site, container, port, health_path)
         if fault == "jobs" and not any(job.instance == container for job in host.background_services.values()):
             return normal(site, container, port, health_path)
@@ -3064,9 +3065,9 @@ def test_uncertain_public_check_keeps_the_winner_and_retries_without_another_swi
     if fault == "brief":
         result = release(1)
     else:
-        for attempt in (1, 2):
+        for turn in (1, 2):
             with pytest.raises(ReleaseRecoveryWaiting):
-                release(attempt)
+                release(turn)
             assert proxy.loaded_to(address) == seen[0]
             assert host.instances[seen[0]].state is InstanceState.RUNNING
             assert any(job.instance == seen[0] for job in host.background_services.values()) == (fault == "jobs")
