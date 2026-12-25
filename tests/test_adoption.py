@@ -94,6 +94,27 @@ def test_the_database_cannot_be_loaded_before_every_legacy_writer_is_fenced(
         stopped_pair(legacy, proof)
 
 
+def test_the_old_cluster_is_loaded_by_the_image_its_own_database_ran(legacy: dict[str, dict[str, object]], proof: Adoption) -> None:
+    ran = "sha256:" + "f" * 64
+    settings = ["PGDATA=/var/lib/postgresql/data", "POSTGRES_USER=odoo", "POSTGRES_DB=site"]
+    legacy[DATABASE] |= {
+        "Image": ran,
+        "Config": {"Labels": {"com.docker.compose.project": PROJECT}, "Env": settings},
+        "Mounts": [{"Type": "bind", "Source": "/srv/legacy/database", "Destination": "/var/lib/postgresql/data"}],
+    }
+    legacy[WEB]["Mounts"] = [{"Type": "bind", "Source": "/srv/legacy/files", "Destination": "/var/lib/odoo"}]
+    pair = stopped_pair(legacy, proof)
+    assert (pair.image, pair.database_path, pair.login, pair.database) == (
+        ran,
+        PurePosixPath("/srv/legacy/database"),
+        "odoo",
+        "site",
+    )
+    del legacy[DATABASE]["Image"]
+    with pytest.raises(ContainerHostRefused, match="cluster, image and filestore"):
+        stopped_pair(legacy, proof)
+
+
 def test_docker_mount_order_does_not_change_the_source_identity(legacy: dict[str, dict[str, object]]) -> None:
     row = legacy[WEB]
     mounts = [{"Destination": "/data", "Source": "/var/legacy/data"}, {"Destination": "/config", "Source": "/var/legacy/config"}]

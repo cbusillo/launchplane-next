@@ -158,8 +158,10 @@ the bound facts, installs the back-soon page, and stops the old writers. It
 disables their restart policies, reads back the fence and checks the guest
 snapshot of the stopped source.
 The worker copies the final stopped PostgreSQL cluster locally and runs only
-that copy in isolation for the dump. It restores into the managed PostgreSQL
-cluster and copies the matching filestore locally. It checks the database
+that copy in isolation for the dump, with the image the old database itself
+ran. It restores into the managed PostgreSQL cluster, which runs the product's
+declared image. That image may be the same PostgreSQL version or a newer one.
+An older one is refused. It then copies the matching filestore locally. It checks the database
 settings, sequence values, ownership and attachment bytes before opening the
 lane. The new site then passes [the check](odoo.md#the-check) every later
 release passes, declared modules included. The checked backup and snapshot

@@ -210,10 +210,11 @@ def source_layout(database: dict[str, object], web: dict[str, object]) -> Stoppe
     login = variable_value(env, "POSTGRES_USER") or "postgres"
     name = variable_value(env, "POSTGRES_DB") or login
     files = variable_value(environment(web), "ODOO_DATA_DIR") or "/var/lib/odoo"
-    if not home or not name or "/" in name or name in (".", ".."):
-        raise ContainerHostRefused("The legacy database does not identify its cluster and filestore.")
+    image = database.get("Image")
+    if not home or not name or "/" in name or name in (".", "..") or not isinstance(image, str) or not image:
+        raise ContainerHostRefused("The legacy database does not identify its cluster, image and filestore.")
     return StoppedPair(
-        backing_path(database, PurePosixPath(home)), backing_path(web, PurePosixPath(files) / "filestore" / name), login, name
+        backing_path(database, PurePosixPath(home)), backing_path(web, PurePosixPath(files) / "filestore" / name), login, name, image
     )
 
 
@@ -338,7 +339,7 @@ def prepare_rehearsal(
     owner = f"{lane.product}/production"
     work = storage.directory(name) / "incoming"
     hold()
-    fence_loader(host, work, image)
+    fence_loader(host, work)
     storage.overlay("remove", name, "record", owner)
     started = monotonic()
     storage.overlay("adoption-reset", name, "record", owner, generation)
@@ -347,7 +348,7 @@ def prepare_rehearsal(
         seconds = monotonic() - started
     finally:
         hold()
-        fence_loader(host, work, image)
+        fence_loader(host, work)
         storage.overlay("remove", name, "record", owner)
     proof = Adoption(
         product=lane.product,
