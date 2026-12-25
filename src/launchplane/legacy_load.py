@@ -1,6 +1,6 @@
 from collections.abc import Callable
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from importlib.resources import files
 from pathlib import PurePosixPath
 from typing import Final
@@ -113,6 +113,23 @@ chown -R postgres:postgres /work/source
 as_postgres=$(command -v gosu || command -v su-exec)
 exec "$as_postgres" postgres bash -e -o pipefail -c "$1" dump "$2" "$3"
 """
+# Run by the serving database's own image inside that database's network, where its stock rules trust a replication client.
+COPY_SERVING: Final = """
+needed=$(du -sk /old /files | awk '{size += $1} END {print size}')
+free=$(df -Pk /practice | awk 'NR == 2 {print $4}')
+test "$free" -ge "$needed" || { echo $(( (needed - free) / 1024 + 1 )); exit 24; }
+psql "host=127.0.0.1 user=$1 replication=true" -w -c IDENTIFY_SYSTEM >/dev/null || exit 23
+pg_basebackup -h 127.0.0.1 -U "$1" -w -D /practice/serving/database -X stream -c fast
+chown -R postgres:postgres /practice/serving
+"""
+# Run with no network. The loader takes only a cleanly stopped cluster, so PostgreSQL finishes the copy's recovery first.
+SETTLE_COPY: Final = """
+export PGDATA=/copy/database
+as_postgres=$(command -v gosu || command -v su-exec)
+"$as_postgres" postgres pg_ctl -o "-c listen_addresses= -c unix_socket_directories=/tmp -c archive_mode=off" -w start >/dev/null
+"$as_postgres" postgres pg_ctl -m fast -w stop >/dev/null
+cp -a /files /copy/files
+"""
 # Run by the product's declared image. A dump loads into the same PostgreSQL or a newer one, never an older one.
 PREPARE_COPY: Final = f"""
 case "$PGDATA" in {DATA_PATH}/*) ;; *) exit 19 ;; esac
@@ -162,12 +179,14 @@ def legacy_mount(path: PurePosixPath, destination: str) -> Mount:
     return Mount(destination, str(path), type="bind", read_only=True)
 
 
-def run_loader(host: ContainerHost, image: str, command: list[str], mounts: list[Mount], work: PurePosixPath) -> None:
+def run_loader(
+    host: ContainerHost, image: str, command: list[str], mounts: list[Mount], work: PurePosixPath, network: str = "none"
+) -> None:
     with attempting("Loading the fenced Odoo pair", host.address):
         container = host.client.containers.create(
             image,
             command,
-            network_mode="none",
+            network_mode=network,
             mounts=mounts,
             labels={STORAGE_PATHS: str(work), LEGACY_LOAD: str(work)},
         )
@@ -178,11 +197,15 @@ def run_loader(host: ContainerHost, image: str, command: list[str], mounts: list
                 container.reload()
             status = container.wait()["StatusCode"]
             if status:
+                missing = container.logs(tail=1).decode().strip() if status == 24 else ""
                 reason = {
                     19: "The database image places PostgreSQL outside the delegated bind.",
                     20: "The legacy database uses an unsupported collation provider.",
                     21: "The database encoding, collation or database settings would change.",
                     22: "The declared database image is an older PostgreSQL than the site's. A dump cannot load into an older one.",
+                    23: "The serving database refused the practice's replication connection. It needs wal_level replica, a free "
+                    "WAL sender and a trusted replication line for 127.0.0.1 in pg_hba.conf. The site was not changed.",
+                    24: f"The practice copy needs {missing} MB more free room on the site's server. Nothing was copied.",
                 }.get(status, "The isolated loader could not verify the legacy database and paired files.")
                 raise ContainerHostRefused(reason)
         finally:
@@ -196,6 +219,14 @@ def fence_loader(host: ContainerHost, work: PurePosixPath) -> None:
         for container in host.client.containers.list(all=True, filters=filters):
             with suppress(NotFound):
                 container.remove(force=True, v=True)
+
+
+def copy_serving_pair(host: ContainerHost, live: StoppedPair, database: str, work: PurePosixPath) -> StoppedPair:
+    copy, files_mount = work.parent / "serving", legacy_mount(live.filestore_path, "/files")
+    practice = [Mount("/practice", str(work.parent), type="bind"), legacy_mount(live.database_path, "/old"), files_mount]
+    run_loader(host, live.image, ["bash", "-ec", COPY_SERVING, "copy", live.login], practice, work, f"container:{database}")
+    run_loader(host, live.image, ["bash", "-ec", SETTLE_COPY], [Mount("/copy", str(copy), type="bind"), files_mount], work)
+    return replace(live, database_path=copy / "database", filestore_path=copy / "files")
 
 
 def load_stopped_pair(

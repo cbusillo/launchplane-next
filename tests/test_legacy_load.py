@@ -4,24 +4,28 @@ from unittest.mock import Mock
 import pytest
 
 from launchplane.docker_answers import ContainerHostRefused
-from launchplane.legacy_load import StoppedPair, load_stopped_pair
+from launchplane.legacy_load import StoppedPair, copy_serving_pair, load_stopped_pair
 from launchplane.storage import DATA, OVERLAY_IMAGE
 
 OLD_IMAGE, DECLARED = "sha256:" + "a" * 64, "postgres:18"
 SOURCE = StoppedPair(PurePosixPath("/srv/legacy/database"), PurePosixPath("/srv/legacy/files"), "odoo", "site", OLD_IMAGE)
 WORK = PurePosixPath(str(DATA)) / "adopted" / "incoming"
+SERVING_DATABASE = "d" * 64
 
 
 def host_whose_loaders_end(*statuses: int) -> tuple[Mock, list[tuple[str, list[str]]]]:
     host, started = Mock(), list[tuple[str, list[str]]]()
     host.lane_storage.return_value.root = str(DATA)
     host.client.containers.list.return_value = []
+    host.joined, host.writable = list[str](), list[list[str]]()
 
     def create(image: str, _command: list[str], *, mounts: list[dict[str, str]], network_mode: str, **_labels: object) -> Mock:
-        assert network_mode == "none"
         loader = Mock(status="exited")
         loader.wait.return_value = {"StatusCode": statuses[len(started)]}
+        loader.logs.return_value = b"331\n"
         started.append((image, [mount["Source"] for mount in mounts]))
+        host.joined.append(network_mode)
+        host.writable.append([mount["Source"] for mount in mounts if not mount["ReadOnly"]])
         return loader
 
     host.client.containers.create.side_effect = create
@@ -40,3 +44,27 @@ def test_a_refusal_of_an_older_declared_postgres_says_so_and_stops_before_the_fi
     with pytest.raises(ContainerHostRefused, match="older PostgreSQL than the site's"):
         load_stopped_pair(host, SOURCE, "postgres:16", WORK)
     assert [image for image, _ in started] == [OLD_IMAGE, "postgres:16"]
+
+
+def test_the_practice_copy_only_reads_the_serving_site_and_only_its_first_step_joins_the_database_network() -> None:
+    host, started = host_whose_loaders_end(0, 0, 0, 0, 0)
+    copy = copy_serving_pair(host, SOURCE, SERVING_DATABASE, WORK)
+    assert [image for image, _ in started] == [OLD_IMAGE, OLD_IMAGE]
+    assert host.writable == [[str(WORK.parent)], [str(WORK.parent / "serving")]]
+    load_stopped_pair(host, copy, DECLARED, WORK)
+    assert host.joined == [f"container:{SERVING_DATABASE}", "none", "none", "none", "none"]
+    assert started[2] == (OLD_IMAGE, [str(WORK), str(WORK.parent / "serving" / "database")])
+
+
+def test_a_serving_database_that_refuses_replication_is_named_and_nothing_more_starts() -> None:
+    host, started = host_whose_loaders_end(23)
+    with pytest.raises(ContainerHostRefused, match="refused the practice's replication connection"):
+        copy_serving_pair(host, SOURCE, SERVING_DATABASE, WORK)
+    assert len(started) == 1
+
+
+def test_too_little_room_for_the_practice_copy_says_how_much_is_missing() -> None:
+    host, started = host_whose_loaders_end(24)
+    with pytest.raises(ContainerHostRefused, match="needs 331 MB more free room"):
+        copy_serving_pair(host, SOURCE, SERVING_DATABASE, WORK)
+    assert len(started) == 1

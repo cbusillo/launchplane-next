@@ -1,5 +1,4 @@
 from collections.abc import Callable
-from dataclasses import replace
 from datetime import UTC, datetime
 from hashlib import sha256
 from json import dumps
@@ -14,7 +13,7 @@ from launchplane.data_set import variable_value
 from launchplane.docker_answers import ContainerHostRefused, attempting
 from launchplane.instance import LaneReading, WrittenRoute, new_generation
 from launchplane.judge import is_loaded_as_written
-from launchplane.legacy_load import StoppedPair, fence_loader, load_stopped_pair
+from launchplane.legacy_load import StoppedPair, copy_serving_pair, fence_loader, load_stopped_pair
 from launchplane.public_check import lane_public_host
 
 type Digest = Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")]
@@ -51,7 +50,6 @@ class LegacyGroup(BaseModel, extra="forbid", frozen=True):
 
 class AdoptionProfile(BaseModel, extra="forbid", frozen=True):
     serving: LegacyGroup
-    rehearsal: LegacyGroup
 
 
 class Adoption(BaseModel, extra="forbid", frozen=True):
@@ -264,19 +262,6 @@ def read_adoption(
     return proof
 
 
-def rehearsal_group(host: ContainerHost, group: LegacyGroup, docker_host: str, serving_image: str) -> StoppedPair:
-    with attempting("Reading a stopped rehearsal copy", host.address):
-        ids = set(group.containers)
-        if len(ids) != len(group.containers) or project_parts(host, group.project, docker_host) != ids:
-            raise ContainerHostRefused("The rehearsal copy does not identify one independent legacy writer group.")
-        parts = {container: read_container(host, container) for container in ids}
-        for container, row in parts.items():
-            state = OBJECT.validate_python(row.get("State"))
-            if state.get("Status") != "exited" or observed_part(row, container, group.project).restart.name != "no":
-                raise ContainerHostRefused("The consistent rehearsal copy must be stopped and fenced.")
-        return replace(source_layout(parts[group.database], parts[group.web]), image=serving_image)
-
-
 def prepare_rehearsal(
     host: ContainerHost,
     lane: LaneReading,
@@ -312,9 +297,8 @@ def prepare_rehearsal(
         or lane.instances
         or lane.background_services
         or lane.data_sets
-        or set(group.containers).intersection(profile.rehearsal.containers)
     ):
-        raise ContainerHostRefused("The rehearsal needs the serving legacy route and an independent stopped copy.")
+        raise ContainerHostRefused("The rehearsal needs the serving legacy route.")
     with attempting("Reading the serving site for adoption rehearsal", host.address):
         worker_id = OBJECT.validate_python(host.system_information()).get("ID")
         if not isinstance(worker_id, str) or project_parts(host, group.project, worker_id) != set(group.containers):
@@ -327,15 +311,6 @@ def prepare_rehearsal(
             host.client.images.get(str(web["Image"])).attrs.get("RepoDigests") or ()
         ):
             raise ContainerHostRefused("The visitor route and verified build do not match the legacy site.")
-    live_layout = source_layout(parts[group.database], web)
-    copy = rehearsal_group(host, profile.rehearsal, worker_id, live_layout.image)
-    legacy_mounts = (live_layout.database_path, live_layout.filestore_path)
-    if any(
-        path.is_relative_to(live) or live.is_relative_to(path)
-        for path in (copy.database_path, copy.filestore_path)
-        for live in legacy_mounts
-    ):
-        raise ContainerHostRefused("The rehearsal copy shares storage with the serving site.")
     generation = new_generation()
     name = f"rehearsal-{lane.product}"
     owner = f"{lane.product}/production"
@@ -343,9 +318,10 @@ def prepare_rehearsal(
     hold()
     fence_loader(host, work)
     storage.overlay("remove", name, "record", owner)
-    started = monotonic()
     storage.overlay("adoption-reset", name, "record", owner, generation)
     try:
+        copy = copy_serving_pair(host, source_layout(parts[group.database], web), group.database, work)
+        started = monotonic()
         load_stopped_pair(host, copy, image, work, hold=hold)
         seconds = monotonic() - started
     finally:
