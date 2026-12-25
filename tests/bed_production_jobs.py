@@ -17,7 +17,7 @@ from docker.models.containers import Container
 from launchplane import steps
 from launchplane.act import Lanes, NeedsOperator, ReleaseWriteCheck, Scope
 from launchplane.container_host import ContainerHost, can_reopen_database
-from launchplane.instance import BACK_SOON, InstanceState, LaneBuild, PageFailure, PageState, new_generation, web_address_of
+from launchplane.instance import BACK_SOON, InstanceState, LaneBuild, PageFailure, new_generation, web_address_of
 from launchplane.job_egress import EGRESS_OUTSIDE
 from launchplane.odoo import SERVER
 from launchplane.product import Product
@@ -369,7 +369,7 @@ def reopen_after_write(lanes: ObservedLanes, description: Product, build: str, p
             failures.append(container)
             failure = public(proxy, address, container, port, "/missing-" + release_id)
             assert failure
-            assert failure.state == PageState.WRONG
+            assert not failure.unconfirmed and failure.responding_container == container, failure.state
             return failure
         return public(proxy, address, container, port, health_path)
 
