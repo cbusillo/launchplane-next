@@ -2397,36 +2397,23 @@ class TestReleaseReviews(HttpCase):
             lanes.check_release_backup(production, target, lane, self.production_source, self.proof, NOBODY)
         production.open_guest_backup.assert_not_called()
 
-    def test_a_production_worker_checks_the_registered_testing_engine_before_a_database_backup(self) -> None:
+    def test_production_only_database_moves_check_the_backup_without_a_testing_engine(self) -> None:
         product = self.proof.product
         rollback = RollbackProof(self.proof.registration, product, BUILD, self.proof.invited_at)
         settings = WebsiteInvitation(self.proof.registration, product, BUILD, self.proof.invited_at)
         target = LaneBuild(product=product, lane="production", build=BUILD)
         lane = LaneReading(product, "production", LaneRoute(None, None))
-        production = Mock(address="tcp://production.example", system_information=Mock(return_value={"ID": "production"}))
-        testing = Mock(spec=ContainerHost)
-        assigned = Mock(spec=Host, address="tcp://testing.example", connect=Mock(return_value=testing))
-        lanes = BedLanes(production, Mock(), self.store)
 
-        for proof, identity in ((rollback, "testing"), (settings, "testing"), (rollback, "production"), (rollback, None)):
-            with (
-                self.subTest(proof=type(proof).__name__, identity=identity),
-                patch.object(self_move, "lane_host", return_value=assigned) as registered,
-                patch.object(lanes, "require_guest_release_backup") as backup,
-            ):
-                assigned.connect.reset_mock()
-                testing.close.reset_mock()
-                testing.system_information.return_value = {"ID": identity}
-                if identity == "testing":
+        for proof in (rollback, settings):
+            with self.subTest(proof=type(proof).__name__):
+                production = Mock(spec=ContainerHost, system_information=Mock(return_value={"ID": "production"}))
+                lanes = BedLanes(production, Mock(), self.store)
+                with patch.object(lanes, "require_guest_release_backup") as backup:
                     lanes.check_release_backup(production, target, lane, self.production_source, proof, NOBODY)
-                    backup.assert_called_once()
-                else:
-                    with cast(TestCase, self).assertRaises(RefreshWaiting):
-                        lanes.check_release_backup(production, target, lane, self.production_source, proof, NOBODY)
-                    backup.assert_not_called()
-                self.assertEqual(registered.call_args.args[1:], (product, "testing"))
-                assigned.connect.assert_called_once_with(production.secrets, reading=True)
-                testing.close.assert_called_once_with()
+                production.system_information.assert_not_called()
+                guest = production.open_guest_backup.return_value
+                guest.bind_data_volume.assert_called_once_with(production.lane_storage.return_value.filesystem.return_value)
+                backup.assert_called_once()
 
     def test_an_announced_release_looks_only_at_the_outside_writer_folder_until_it_is_usable(self) -> None:
         from tempfile import TemporaryDirectory
