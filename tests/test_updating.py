@@ -617,6 +617,39 @@ def test_first_database_release_switches_only_after_the_guest_backup_check() -> 
     assert moved.data_set
 
 
+def test_failed_reopen_of_first_production_closes_its_new_route(monkeypatch: pytest.MonkeyPatch) -> None:
+    product = Product(database=Database(image="postgres:18"))
+    target = first_database_release_target(product)
+    proxy = PretendProxy(PretendHost())
+    lanes = lanes_on(proxy, product)
+    address = web_address_of(target.product, target.lane)
+
+    def wrong(_site: str, container: str, port: int = 80, health_path: str = "/") -> PageFailure | None:
+        return None if container == BACK_SOON else PageFailure(PageState.WRONG, "Wrong site", container)
+
+    def written(_position: str) -> None:
+        raise NeedsOperator
+
+    monkeypatch.setattr(proxy, "why_web_address_fails", wrong)
+    with pytest.raises(NeedsOperator):
+        lanes.move_with_backup(
+            target,
+            GENERATION,
+            1,
+            first(),
+            backup=(1, Mock()),
+            first_production=True,
+            writes=ReleaseWriteCheck(lambda _: None, written),
+        )
+    assert proxy.loaded_to(address) == BACK_SOON
+    [winner] = proxy.host.instances.values()
+    assert winner.data_set
+    with pytest.raises(NeedsOperator):
+        lanes.move_with_backup(target, GENERATION, 2, first(2), backup=(1, Mock()), placed_data=winner.data_set)
+    assert proxy.loaded_to(address) == BACK_SOON
+    assert proxy.host.instances[winner.container].state == STOPPED
+
+
 def rehearsal_data(target: LaneBuild, rehearsal: str) -> dict[str, DataSet]:
     if rehearsal == "empty":
         return {}
@@ -3121,7 +3154,7 @@ def test_public_failure_after_jobs_start_rechecks_and_never_rolls_back(monkeypat
             release(1)
         monkeypatch.setattr(proxy, "why_web_address_fails", check)
     assert release(2 if outage else 1).outcome is Outcome.SWITCHED
-    assert flaky and set(flaky) == {proxy.loaded_to(address)}
+    assert set(flaky) == {proxy.loaded_to(address)}
     [jobs] = proxy.host.background_services.values()
     assert jobs.instance == proxy.loaded_to(address)
     assert jobs.state is InstanceState.RUNNING

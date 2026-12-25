@@ -575,8 +575,9 @@ def jobs_require_service(move: Move, serving: RunningInstance) -> bool:
 def public_failure(move: Move, serving: RunningInstance) -> Step[MoveResult] | None:
     if failure := move.lane.web_address_failure:
         jobs_started = jobs_require_service(move, serving)
-        # Cleanup can retire the old web instance before the last public read.
-        only_winner = move.lane.instances == (serving,) and not move.first_production
+        # Preserve an already open site after cleanup, but undo a failed reopening in this attempt.
+        reopened = any(isinstance(event, EditRoute) and event.to == serving.container for event in move.done)
+        only_winner = move.lane.instances == (serving,) and not move.first_production and not reopened
         if failure.unconfirmed or ((jobs_started or only_winner) and move.backup_registration is not None):
             return ReadPageAgain(failure.why, once=move.backup_registration is not None)
         if (jobs_started or move.placed_data) and not any(isinstance(event, ReadPageAgain) for event in move.done):
