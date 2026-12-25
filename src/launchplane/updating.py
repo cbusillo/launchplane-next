@@ -119,10 +119,10 @@ def back_step(move: Move, of: Copying) -> Decided:
 
 # The instance behind Back soon is the one this request replaces, so it is never opened again. A cancel ends as one.
 def closed_answer(move: Move) -> Decided:
+    if move.gate.verdict is Verdict.ABANDONED:
+        return plan.put_back_or_what_is_left(move.judged, move.generation)
     refused = next((each for each in move.done if isinstance(each, steps.CheckRefused | steps.StartRefused)), None)
     why = given_up(move) or (refused.report if refused else None)
-    if why is None and move.gate.verdict is Verdict.ABANDONED:
-        return plan.put_back_or_what_is_left(move.judged, move.generation)
     switched = move.gate.verdict is Verdict.COMMITTED
     outcome = Outcome.PUBLIC_CHECK_FAILED if switched else Outcome.CHECK_FAILED if refused else Outcome.NOT_UPDATED
     return Done(move.answer(outcome=outcome, error=f"{why or 'The public check failed.'} {STAYS_CLOSED}"))
