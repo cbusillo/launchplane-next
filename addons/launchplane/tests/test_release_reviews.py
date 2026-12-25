@@ -6124,6 +6124,21 @@ class TestReleaseReviews(HttpCase):
         self.assertIsNone(self.store.take_up(undo.ids[0]))
         self.assertEqual(undo.stands, Stands.WAITING)
 
+    def test_a_rollback_counts_zero_false_and_blank_as_saved_but_allows_a_column_full_of_nulls_to_disappear(self) -> None:
+        self.env.cr.execute(  # pyright: ignore[reportUnknownMemberType]
+            "CREATE TABLE sample_quote AS SELECT 0 AS amount, false AS paid, '' AS note, NULL::text AS unused"
+        )
+        for before in (True, False):
+            query = act.ROLLBACK_FIELDS.partition("\\gexec")[0].replace(":before", "TRUE" if before else "FALSE")
+            self.env.cr.execute(query)  # pyright: ignore[reportUnknownMemberType]
+            statements = [row[0] for row in self.env.cr.fetchall()]
+            [sample] = [statement for statement in statements if "sample_quote" in statement]
+            self.env.cr.execute(sample)  # pyright: ignore[reportUnknownMemberType]
+            [result] = self.env.cr.fetchall()
+            fields = result[0] if before else json.loads(result[0])
+            expected = {"amount", "paid", "note"} if before else {"amount", "paid", "note", "unused"}
+            self.assertEqual(set(fields[2]), expected)
+
     def test_recovery_failures_show_only_the_reason_the_worker_established(self) -> None:
         from launchplane.record import Reply as CommandReply
         from launchplane.steps import PREVIOUS_CHECK_PROBLEM, Command
@@ -6150,6 +6165,11 @@ class TestReleaseReviews(HttpCase):
         review.temporary_hotfix = True
         private_error = "Could not reach private-postgres.example for Customer Blue. Password: fixture-only."
         now = datetime.now(UTC)
+        loss = "Rolling back would erase Quantity on Order records."
+        rollback.write({"answer": {"outcome": Outcome.NOT_UPDATED, "rollback_problem": loss, "error": private_error}})
+        line = progress(rollback, active, now, False)
+        self.assertIn(loss, line)
+        self.assertNotIn("private-postgres", line)
         for failed in (rollback, active):
             for maintenance in (False, True):
                 with self.subTest(rollback=failed == rollback, maintenance=maintenance):

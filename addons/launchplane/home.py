@@ -636,6 +636,8 @@ def recovery_failure_reason(move: MoveRequest, target: str, previous: str) -> st
     if error in RESTART_FAILURES:
         return f"{previous or 'The previous version'} couldn't restart."
     answer: dict[str, Any] = move["answer"] or {}
+    if answer.get("rollback_problem"):
+        return str(answer["rollback_problem"])
     if answer.get("reopened_with_previous_problem") is True:
         attempted = target or "The requested version"
         failed = (
@@ -662,6 +664,8 @@ def recovery_failure_reason(move: MoveRequest, target: str, previous: str) -> st
         case _:
             if missing_installed_addon(move, error):
                 return f"{target or 'The earlier version'} is missing an installed add-on."
+            if move["rollback_to_id"] and answer.get("outcome") == MoveOutcome.NOT_UPDATED:
+                return "The earlier version couldn't keep today's data and changes. Test a fix and start a hotfix."
             return "Launchplane couldn't tell why."
 
 

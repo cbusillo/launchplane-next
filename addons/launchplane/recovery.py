@@ -225,7 +225,8 @@ def progress(row: MoveRequest, live: MoveRequest, confirmed_at: datetime | None,
         if rollback and not maintenance and confirmed_at and live == previous:
             return f"Rollback failed. {reason} {version(live)} is still live."
         failure = "Hotfix failed." if maintenance and not rollback and failed_to_reopen(row) else f"{action} failed."
-        return f"{failure} {reason}"
+        closed = rollback and maintenance and not row.release_switch_sent and failed_to_reopen(row)
+        return f"Site closed. Retry {version(previous)} or start a tested hotfix. {reason}" if closed else f"{failure} {reason}"
     if row.stands in ACTIVE:
         return waiting_line(row, action, ongoing)
     if row.stands == Stands.CANCELLED:

@@ -2395,9 +2395,11 @@ def test_a_refused_candidate_returns_the_serving_version_with_its_previous_kind_
     previous_command = odoo.check_data(odoo.modules, schema=True, stable=True)
     cancelled = False
 
+    run_in = proxy.host.run_in
+
     def answer_kind(container: str, command: list[str]) -> CommandResult:
         found = container == old and tuple(command) == previous_command and fault_state != "new fault"
-        return CommandResult(1, fault) if found else CommandResult(0, "")
+        return CommandResult(1, fault) if found else run_in(container, command)
 
     check = proxy.check_instance
 
@@ -2456,6 +2458,67 @@ def test_a_refused_candidate_returns_the_serving_version_with_its_previous_kind_
     assert proxy.gate.verdict(address, GENERATION).verdict is Verdict.NONE
     assert any(fault in str(event.args[1]) for event in tell.call_args_list)
     assert fault in (answer.error or "")
+
+
+@pytest.mark.parametrize("lost", ["table", "field", "unreadable before", "unreadable after", "nothing", "forward"])
+def test_only_a_rollback_must_keep_the_storage_that_held_values_before_the_update(
+    monkeypatch: pytest.MonkeyPatch, lost: str
+) -> None:
+    current = BUILD_B.model_copy(update={"lane": "production"})
+    lanes, proxy, old = serving(current)
+    mount_release_overlays(monkeypatch, proxy)
+    original = proxy.host.instances[old]
+    target = BUILD_A.model_copy(update={"lane": "production", "settings_revision": TK.settings_revision})
+    read = proxy.host.run_in
+    databases: list[str] = []
+    updated: list[str] = []
+    run = proxy.host.run_once
+
+    def update(action: Update, by: Witness) -> CommandResult:
+        updated.append(action.use.database_container)
+        return run(action, by)
+
+    def fields(container: str, command: list[str]) -> CommandResult:
+        if "psql" not in command:
+            return read(container, command)
+        databases.append(container)
+        if lost == ("unreadable after" if updated else "unreadable before"):
+            return CommandResult(1, "private failure")
+        if updated and lost == "table":
+            return CommandResult(0, '["other","",{"id":""}]')
+        if updated and lost == "field":
+            return CommandResult(0, '["sample_order","",{"id":""}]')
+        return CommandResult(0, '["sample_order","Order",{"id":"ID","amount":"Amount"}]')
+
+    monkeypatch.setattr(proxy.host, "run_in", fields)
+    monkeypatch.setattr(proxy.host, "run_once", update)
+    answer = lanes.move_with_backup(
+        target,
+        GENERATION,
+        1,
+        first(),
+        backup=(11, Mock()),
+        original=TK,
+        original_instance=original,
+        requested_rollback=lost != "forward",
+        writes=ReleaseWriteCheck(lambda _: None, lambda _: None),
+    )
+    if lost == "unreadable before":
+        assert not updated
+    else:
+        assert len(updated) == 1
+        assert databases == ([] if lost == "forward" else updated * 2)
+    if lost in {"nothing", "forward"}:
+        assert answer.outcome == Outcome.SWITCHED
+        return
+    assert answer.outcome == Outcome.NOT_UPDATED
+    assert answer.container_receiving_visitors == proxy.loaded_to(answer.web_address) == old
+    assert proxy.host.instances[old].data_set == original.data_set
+    assert proxy.gate.verdict(answer.web_address, GENERATION).verdict is Verdict.NONE
+    assert answer.rollback_problem and "private failure" not in answer.rollback_problem
+    if lost in {"table", "field"}:
+        assert "Order" in answer.rollback_problem
+        assert ("Amount" in answer.rollback_problem) == (lost == "field")
 
 
 @pytest.mark.parametrize("live_readable", [True, False])
