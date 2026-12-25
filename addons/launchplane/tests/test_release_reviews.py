@@ -5742,6 +5742,9 @@ class TestReleaseReviews(HttpCase):
             lane = replace(lane, data_sets=(quiet,))
             self.assertEqual(release_reviews.release_origin(self.product, lane, fix, hotfix=True), (stopped, pending.generation))
             production.read.return_value.lane.return_value = lane
+            pending.release_verdict = Verdict.COMMITTED
+            self.assertEqual(release_reviews.review_baseline(self.env, self.product, observed, True).build, observed.baseline)
+            pending.release_verdict = False
             pending.record_end(Stands.FAILED, {"error": "Unexpected host error"})
             self.assertEqual(release_reviews.release_origin(self.product, lane, fix, hotfix=True), (stopped, pending.generation))
             opened = hotfix.hotfix_from_session(actor, values)

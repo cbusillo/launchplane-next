@@ -316,9 +316,10 @@ def review_baseline(env: api.Environment, product: Product, reading: ReleaseRead
             raise ReviewNotReady("Production already has a release. Confirm the serving build.", "Production operator")
         return model.browse()
     baseline = completed(model, product, "production", reading.original)
-    check_original(
-        baseline, reading.original, reading.baseline, reading.observed_after, "Director" if hotfix else "Release requester"
-    )
+    # A handover ends the closed request first, and that can record its switch. The Director has seen that request.
+    closed = model.search([("product_id", "=", product.id), ("generation", "=", reading.closed_generation or False)], limit=1)
+    seen = max([reading.observed_after, *closed.ids])
+    check_original(baseline, reading.original, reading.baseline, seen, "Director" if hotfix else "Release requester")
     return baseline
 
 
