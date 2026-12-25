@@ -13,14 +13,17 @@ def hosted_groups(collection: dict[str, list[str]], discovered: dict[str, list[s
     groups: dict[str, list[str]] = json.loads(GROUPS.read_text(), object_pairs_hook=unique_fields)
     counts = Counter(case for cases in groups.values() for case in cases)
     if duplicates := sorted(case for case, count in counts.items() if count != 1):
-        raise ValueError(f"Hosted shards repeat collected cases: {duplicates}.")
+        problem = f"Hosted shards repeat collected cases: {duplicates}."
+        raise ValueError(problem)
     if missing := counts.keys() - collection.keys():
-        raise ValueError(f"Hosted shards name cases absent from the tested commit: {sorted(missing)}.")
+        problem = f"Hosted shards name cases absent from the tested commit: {sorted(missing)}."
+        raise ValueError(problem)
     dedicated = {frozenset(cases) for name, cases in discovered.items() if "::" in name}
     assigned_isolated = {case for cases in dedicated for case in cases}
     for name, cases in groups.items():
         if not cases or (assigned_isolated.intersection(cases) and frozenset(cases) not in dedicated):
-            raise ValueError(f"Hosted shard {name} must keep an isolated scenario on its own pair.")
+            problem = f"Hosted shard {name} must keep an isolated scenario on its own pair."
+            raise ValueError(problem)
     return groups
 
 
