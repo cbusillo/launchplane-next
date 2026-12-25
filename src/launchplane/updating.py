@@ -296,9 +296,11 @@ def merge_step(move: Move, of: Copying, copy: DataSet, cancel: steps.Cancel | No
     refused = any(
         isinstance(event, steps.CheckRefused | steps.StartRefused) and event.container in own_parts(move) for event in move.done
     )
-    if refused or move.destination_refusal or (applying_testing_settings(move) and given_up(move)):
+    can_go_back = applying_testing_settings(move) or move.source_stays_closed
+    if refused or move.destination_refusal or (can_go_back and given_up(move)):
         return back_step(move, of)
-    return on_plain_data(move, of, copy, source)
+    step = on_plain_data(move, of, copy, source)
+    return GiveUp(step.reason) if type(step) is Stop and move.source_stays_closed else step
 
 
 def on_plain_data(move: Move, of: Copying, copy: DataSet, source: DataSet) -> Decided:
