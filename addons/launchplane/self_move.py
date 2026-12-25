@@ -602,10 +602,7 @@ class BedLanes(Lanes):
                     witness.generation,
                     partial(check_host_backup, before_close=True),
                     resuming=(not reopened and route.installed_by.partition(" ")[0] == witness.generation)
-                    or (
-                        description.single_instance
-                        and bool(witness.outside_ready or witness.previous_stops or witness.previous_starts)
-                    ),
+                    or (description.single_instance and production.resuming_bot(serving, witness)),
                 )
 
             def verify(action: VerifyReleaseBackup) -> None:

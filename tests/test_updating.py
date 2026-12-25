@@ -2802,8 +2802,10 @@ def test_failure_on_resuming_a_switch_ends_the_request_without_touching_the_lane
 
 
 @pytest.mark.parametrize("hold", [RELEASE_HELD, RELEASE_HOLD_CHANGED], ids=["release", "renewed-hotfix-hold"])
-def test_a_late_hold_cannot_block_the_old_bot_returning_in_the_same_attempt(hold: str) -> None:
+@pytest.mark.parametrize("prior", [InstanceState.RUNNING, InstanceState.STOPPED])
+def test_a_late_hold_cannot_block_the_old_bot_returning_in_the_same_attempt(hold: str, prior: InstanceState) -> None:
     proxy, old, release = switched_bot_release(earlier_fails=False, hold=hold)
+    proxy.host.change_part(old, prior)
     result = release(1, first())
     assert result.outcome is Outcome.PUBLIC_CHECK_FAILED
     assert proxy.host.instances[old].state == InstanceState.RUNNING
