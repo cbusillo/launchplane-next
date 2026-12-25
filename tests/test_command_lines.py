@@ -8,6 +8,7 @@ from requests import ReadTimeout, Request, Response
 from launchplane.container_host import ContainerHost
 from launchplane.data_set import RULES_AS_READ
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused
+from launchplane.instance import SITE_LANE_VARIABLE
 from launchplane.record import Interrupted, RecordError, Sent
 from launchplane.steps import Command
 from launchplane.telling import Answered, Said, Witness
@@ -188,7 +189,7 @@ def test_each_command_for_a_part_reaches_docker_only_once_its_line_is_written_an
     assert [told.sent_before[did] for did in dids] == [["not made"], [], ["start"], ["start", "stop within 30 s"]]
     assert answered_when_written == [told.lines[:place] for place in range(len(told.lines))]
     given = given_to(told.docker, WEB)
-    assert not [value for value in given.values() for did in dids if value in did]
+    assert not [value for name, value in given.items() for did in dids if name != SITE_LANE_VARIABLE and value in did]
 
 
 def not_written(did: str, _command: Sent | Command) -> Answered:

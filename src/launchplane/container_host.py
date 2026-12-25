@@ -102,6 +102,7 @@ from launchplane.instance import (
     INITIAL_BOT_SETTINGS,
     LANE_NETWORK,
     ODOO_PRIVATE_FILES,
+    SITE_LANE_VARIABLE,
     DataSet,
     DataSetDatabase,
     DataSetUse,
@@ -120,6 +121,7 @@ from launchplane.instance import (
     new_password,
     odoo_private_mount,
     production_bot_volume,
+    site_lane,
 )
 from launchplane.job_egress import (
     EGRESS_OUTSIDE,
@@ -310,7 +312,7 @@ def part_options(target: LaneBuild, container: str, part: Part, networks: list[s
 
 
 def on_data_set(options: RunOptions, use: DataSetUse, login: dict[str, str]) -> RunOptions:
-    variables = {CLIENT_PASSWORD_VARIABLE, *options.labels.get(SECRET_VARIABLES_LABEL, "").split(",")} - {""}
+    variables = {CLIENT_PASSWORD_VARIABLE, *options.labels.get(SECRET_VARIABLES_LABEL, "").split(",")} - {"", SITE_LANE_VARIABLE}
     labels = options.labels | {DATA_SET_LABEL: use.data_set, SECRET_VARIABLES_LABEL: ",".join(sorted(variables))}
     connection = login | ({"PGHOST": use.database_address} if use.database_address else {})
     return replace(options, labels=labels, environment=options.environment | connection)
@@ -826,7 +828,8 @@ class ContainerHost:
         ready = options if use is None else on_data_set(options, use, login_on(use))
         self.client.images.get(ready.image)
         with self.with_odoo_private_mount(ready, target) as mounted, sent(by, "make", ready.container):
-            made = self.create(mounted)
+            environment = mounted.environment | {SITE_LANE_VARIABLE: site_lane(mounted.labels[LANE_LABEL])}
+            made = self.create(replace(mounted, environment=environment))
         if prepare is not None:
             prepare(made)
         with sent(by, "start", ready.container):
@@ -1939,6 +1942,11 @@ class ContainerHost:
     def restarts(self, container: str) -> int:
         with attempting(f"Reading how often Docker started {container} again", self.address):
             return checked(DOCKER_CONTAINER_DETAILS, self.describe(container), f"description of {container}").restart_count
+
+    def site_lane_said_by(self, container: str) -> str | None:
+        with attempting(f"Reading which lane {container} says it is on", self.address):
+            details = checked(DOCKER_CONTAINER_DETAILS, self.describe(container), f"description of {container}")
+        return variable_value(details.config.environment or [], SITE_LANE_VARIABLE)
 
     def read_log_tail(self, container: str, *, lines: int = LOG_TAIL_LINES) -> str:
         with attempting(f"Reading the log of {container}", self.address):

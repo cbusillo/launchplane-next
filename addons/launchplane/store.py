@@ -1130,7 +1130,8 @@ class RequestStore:
         if (
             release.addresses
             and not release.description.single_instance
-            and release.addresses.url != (product["public_address"] or None)
+            and (release.addresses.url, release.addresses.alias)
+            != (product["public_address"] or None, RequestStore.description(product).production_alias)
         ):
             return "The production address changed after review. Request a new release."
         return None

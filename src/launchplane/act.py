@@ -19,6 +19,7 @@ from launchplane.host_backup import BackupRefusal
 from launchplane.instance import (
     BACK_SOON,
     DEFAULT_HTTP_PORT,
+    SITE_LANE_VARIABLE,
     Conflicting,
     DataSet,
     DataSetUse,
@@ -39,6 +40,7 @@ from launchplane.instance import (
     lane_at_address,
     new_container_name,
     new_data_set_name,
+    site_lane,
     web_address_of,
 )
 from launchplane.judge import (
@@ -148,6 +150,7 @@ class InstanceHost(Protocol):
     def remove_unheld_logins(self, database: str, by: Witness, *, release_copy_of: str | None = None) -> Unread | None: ...
     def read_log_tail(self, container: str) -> str: ...
     def restarts(self, container: str) -> int: ...
+    def site_lane_said_by(self, container: str) -> str | None: ...
     def initialize(self, step: steps.Initialize, by: Witness, /) -> None: ...
     def run_once(self, update: steps.Update, by: Witness, /) -> CommandResult: ...
 
@@ -163,6 +166,8 @@ class AskedGate(Protocol):
 class Proxy(Protocol):
     @property
     def prelaunch(self) -> bool: ...
+    @property
+    def production_alias(self) -> str | None: ...
     def is_running(self) -> bool: ...
     def has_bridge_listener(self) -> bool: ...
     def start(self) -> None: ...
@@ -1094,14 +1099,22 @@ class Lanes:
 
     def check_public_host(self, move: plan.Move, cancel: Cancel | None) -> None:
         host = move.public_host
-        if not host or move.done or cancel or move.gate.verdict is not Verdict.NONE or move.lane.route.in_maintenance:
+        if move.done or cancel or move.gate.verdict is not Verdict.NONE or move.lane.route.in_maintenance:
             return
+        if self.proxy.production_alias and (not host or host == self.proxy.production_alias):
+            reason = "The production alias needs a separate public hostname."
+            raise Stopped(reason)
+        if not host:
+            return
+        names = {name for name in (host, self.proxy.production_alias) if name}
         seen = self.proxy.read()
         for address in sorted((seen.written.keys() | seen.loaded.keys()) - {move.lane.web_address}):
             route = seen.route_of(address)
             loaded = route.loaded.seen if isinstance(route.loaded, Conflicting) else (route.loaded,)
-            if route.public_host == host or any(isinstance(each, LoadedRoute) and each.public_host == host for each in loaded):
-                raise Stopped(f"{address} still routes {host}. Move or retire that lane first.")
+            for part in (route.file, *loaded):
+                if isinstance(part, (WrittenRoute, LoadedRoute)) and (shared := names.intersection((part.public_host, part.alias))):
+                    reason = f"{address} still routes {shared.pop()}. Move or retire that lane first."
+                    raise Stopped(reason)
 
     # The bridge port carries one bot's web part, so a second declaration on a host would let callers reach either.
     # A stopped proxy is started first, as the move would, so its listener and every loaded bridge can be read.
@@ -1427,7 +1440,8 @@ class Lanes:
         active = found.active
         app, database = size.parts(database=description.database is not None)
         if active and build is not None:
-            same_build = active.build == build and found.route.public_host == public_host
+            same_name = (found.route.public_host, found.route.alias) == (public_host, self.proxy.production_alias)
+            same_build = active.build == build and same_name
             if same_build and active.settings_revision == description.settings_revision_for(lane) and active.size_mark == size.mark:
                 return
             if active.data_set and not protected:
@@ -1629,6 +1643,7 @@ class Lanes:
             generation,
             attempt,
             verdict,
+            production_alias=self.proxy.production_alias,
             earlier_problems=by.earlier_problems,
             previous_starts=by.commanded("start"),
         )
@@ -1961,6 +1976,11 @@ class Lanes:
         if check.source_attachment:
             result = self.host.run_in(check.container, list(check.command))
             return check if result.succeeded else steps.CheckRefused(check.container, result.output)
+        if check.lane is not None:
+            expected = site_lane(check.lane)
+            if self.host.site_lane_said_by(check.container) != expected:
+                reason = f"Cannot open {check.container}. It needs {SITE_LANE_VARIABLE} set to {expected} for {check.lane}."
+                return steps.CheckRefused(check.container, reason)
         try:
             if check.match_origin and not check.website_url:
                 raise CheckFailed(steps.PUBLIC_ADDRESS_REQUIRED)
