@@ -55,8 +55,7 @@ class Witness:
     unmade: bool = False
     wait_for_read: Callable[[], None] | None = None
     capacity_checks: frozenset[str] = frozenset()
-    previous_stops: tuple[str, ...] = ()
-    previous_starts: tuple[str, ...] = ()
+    previous_commands: tuple[tuple[Command, bool], ...] = ()
     failed_bot_restarts: frozenset[str] = frozenset[str]()
     outside_ready: bool = False
     outside_placed: bool = False
@@ -64,6 +63,9 @@ class Witness:
     observe_pause: Callable[[bool, datetime], None] = lambda _paused, _at: None
     earlier_checks: dict[str, str | None] = field(default_factory=dict[str, str | None])
     earlier_problems: dict[str, str | None] = field(default_factory=dict[str, str | None])
+
+    def commanded(self, verb: Verb) -> tuple[str, ...]:
+        return tuple(command.container for command, _ in self.previous_commands if command.verb == verb)
 
     def __repr__(self) -> str:
         return f"the witness of attempt {self.attempt} of {self.generation or 'no request'}"

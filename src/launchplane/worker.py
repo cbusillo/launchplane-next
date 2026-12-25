@@ -38,7 +38,6 @@ from launchplane.steps import (
     RetireOutcome,
     RetireResult,
     Sent,
-    Verb,
 )
 from launchplane.telling import (
     BOT_RESTART_REFUSED,
@@ -196,17 +195,15 @@ def retirement_ending(answer: RetireResult, named: str | None, kept: Kept | None
     return Ending(Stands.FAILED, error=why)
 
 
-def parts_commanded(kept: Kept | None, verb: Verb) -> tuple[str, ...]:
+def previous_commands(kept: Kept | None) -> tuple[tuple[Command, bool], ...]:
     if kept is None:
         return ()
-    parts: list[str] = []
+    commands: list[tuple[Command, bool]] = []
     for event in kept.events:
         command = event.command
-        if command is None or command.verb != verb:
-            continue
-        if event.is_own or event.has_no_answer:
-            parts.append(command.container)
-    return tuple(parts)
+        if command is not None and command.verb in ("start", "stop") and (event.is_own or event.has_no_answer):
+            commands.append((command, event.is_own))
+    return tuple(commands)
 
 
 def failed_bot_restarts(kept: Kept | None) -> frozenset[str]:
@@ -389,8 +386,7 @@ class Worker:
         return replace(
             witness,
             look=self.reading_back(kept, witness.attempt),
-            previous_stops=parts_commanded(kept, "stop"),
-            previous_starts=parts_commanded(kept, "start"),
+            previous_commands=previous_commands(kept),
             failed_bot_restarts=failed_bot_restarts(kept),
             outside_ready=outside_ready,
             outside_placed=outside_placed,
@@ -462,8 +458,7 @@ class Worker:
             kept = self.record.read(request)
             witness = replace(
                 witness,
-                previous_stops=parts_commanded(kept, "stop"),
-                previous_starts=parts_commanded(kept, "start"),
+                previous_commands=previous_commands(kept),
                 failed_bot_restarts=failed_bot_restarts(kept),
             )
         try:
