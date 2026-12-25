@@ -76,6 +76,24 @@ def test_request_progress_deadline_reports_the_connection_error(monkeypatch: pyt
     assert [called.kwargs["timeout"] for called in read.call_args_list] == pytest.approx([0.2, 0.1])
 
 
+def test_request_timeout_shows_the_last_step_and_earlier_events(monkeypatch: pytest.MonkeyPatch) -> None:
+    asked = "2026-01-01T00:00:00"
+    events = [
+        {"attempt": 1, "at": asked, "did": "prepare volume"},
+        {"attempt": 1, "at": "2026-01-01T00:00:12", "did": "check candidate"},
+    ]
+    progress = {"id": 41, "stands": "working", "asked_at": asked, "events": events}
+    monkeypatch.setattr(bed, "ask", Mock(side_effect=[(200, progress)]))
+    monkeypatch.setattr(bed, "time", SimpleNamespace(monotonic=Mock(side_effect=[0, 0, 1, 1]), sleep=Mock()))
+
+    with pytest.raises(AssertionError) as expired:
+        bed.request_ended(41, seconds=1)
+
+    message = str(expired.value)
+    assert "check candidate" in message.splitlines()[0]
+    assert bed.event_timeline(progress) in message
+
+
 @pytest.mark.parametrize("status", [404, 503])
 def test_request_progress_reports_http_errors_without_retrying(monkeypatch: pytest.MonkeyPatch, status: int) -> None:
     read = Mock(return_value=(status, {"error": "request endpoint unavailable"}))
