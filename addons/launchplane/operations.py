@@ -204,13 +204,13 @@ def gate_operation(env: api.Environment, call: Call) -> Reply:
 
 
 def cancel_operation(env: api.Environment, number: int, call: Call) -> http.Response:
-    from .moves import cancel_request, retry_adoption, retry_rollback
+    from .moves import cancel_request, retry_committed_release, retry_rollback
 
     director_session = bool(call.session_id and not call.bearer)
     if call.arguments.get("retry_rollback") is True:
         return retry_rollback(env, number, director_session=director_session)
     if call.arguments.get("retry_adoption") is True:
-        return retry_adoption(env, number, director_session=director_session)
+        return retry_committed_release(env, number, director_session=director_session)
     return cancel_request(env, number, director_session=director_session)
 
 

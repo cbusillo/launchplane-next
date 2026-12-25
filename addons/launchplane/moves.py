@@ -38,7 +38,7 @@ from launchplane.sizing import SIZE_SETTING
 from launchplane.telling import Witness
 from launchplane.worker import carried_out, failed_bot_restarts
 
-from .backup_work import adoption_can_retry, committed_adoption, failed_to_reopen, rollback_can_retry
+from .backup_work import committed_release, failed_to_reopen, release_can_retry, rollback_can_retry
 from .backups import ReleaseInvitation
 from .boundary import history_for_request, process_secrets, read_admission_gate
 from .controllers import bearer_get, bearer_post, current, has_browser_session, json_response
@@ -49,11 +49,12 @@ from .operations import forward_operation
 from .people import can_hold_testing, can_operate, can_work_on, is_director
 from .reports import Product as ProductRecord
 from .requests import MoveRequest, is_disposable_copy_operation, is_routine_lane, records, release_bound, with_history
-from .reviews import ReleaseReview
+from .reviews import ReleaseReview, review_lock
 from .self_move import BedLanes
 from .store import (
     PreviewMoveNeedsWake,
     RequestStore,
+    lock_lane,
     lock_requests,
     set_testing_hold,
     try_lane_turn,
@@ -254,10 +255,12 @@ def name_release_request(env: api.Environment, asked: Asked) -> tuple[Asked, tup
     return asked, (product.ids[0], client.ids[0])
 
 
-def release_work(review: ReleaseReview, *, lock: bool = False, lanes: tuple[str, ...] = ("testing", "production")) -> MoveRequest:
-    pending = records(review.env, MoveRequest).search(
+def release_work(
+    source: ReleaseReview | MoveRequest, *, lock: bool = False, lanes: tuple[str, ...] = ("testing", "production")
+) -> MoveRequest:
+    pending = records(source.env, MoveRequest).search(
         [
-            ("product", "=", review["product_id"]["name"]),
+            ("product", "=", source["product_id"]["name"]),
             ("lane", "in", lanes),
             ("stands", "in", [Stands.WORKING.value, Stands.WAITING.value]),
         ]
@@ -426,32 +429,63 @@ def retry_rollback(env: api.Environment, number: int, *, director_session: bool,
     )
 
 
-def retry_adoption(env: api.Environment, number: int, *, director_session: bool, forward: bool = False) -> http.Response:
+def release_retry_refusal(store: RequestStore, row: MoveRequest) -> str | None:
+    from .rollback import read_production
+
+    if not try_lane_turn(row.env, str(row.product), str(row.lane)):
+        return "The lane is still finishing its previous check. Try again in a moment."
+    if row.stands != Stands.FAILED:
+        return None
+    if release_work(row, lanes=("production",)):
+        return "Production changed. Refresh the lane."
+    try:
+        active = read_production(row.env, row["product_id"]).active
+    except ContainerHostError, DockerException, ProxyError, Refused, Stopped, ProductError, RecordError, OSError:
+        return "Could not confirm which site is serving production. Refresh the lane."
+    if (active.generation, active.build) != (row.generation, row.build):
+        return "Production changed. Refresh the lane."
+    return store.check_release(row)
+
+
+def retry_committed_release(env: api.Environment, number: int, *, director_session: bool, forward: bool = False) -> http.Response:
     if not director_session or not is_director(env):
         return error_response("Only the signed-in Director can try this release again.", HTTPStatus.FORBIDDEN)
     visible = operator_request(env, number)
     if not visible:
         return error_response("Launchplane could not find the release.", HTTPStatus.NOT_FOUND)
-    if not committed_adoption(visible.sudo()):
+    if not committed_release(visible.sudo()):
         return error_response("The release is no longer waiting for another check.", HTTPStatus.CONFLICT)
     if forward:
         return forward_operation(env, "cancel", {"number": number, "retry_adoption": True})
     store = RequestStore(env.registry, Gate(process_secrets))
     with store.transaction() as transaction:
         row = records(transaction, MoveRequest).browse(number)
+        review_lock(row["product_id"])
+        lock_lane(transaction, str(row.product), str(row.lane))
         lock_requests(row)
-        if not committed_adoption(row):
+        if not committed_release(row):
             return error_response("The release is no longer waiting for another check.", HTTPStatus.CONFLICT)
         if row.stands == Stands.DONE:
-            return json_response({"request": number, "message": "The site already reopened on its new data."})
-        if adoption_can_retry(row):
-            if not try_lane_turn(transaction, str(row.product), str(row.lane)):
-                return error_response("The lane is still finishing its previous check. Try again in a moment.", HTTPStatus.CONFLICT)
-            row.write({"needs_operator": False, "retry_at": False, "waiting_for": False, "error": False, "wait_error_digest": False})
+            return json_response({"request": number, "message": "The release already finished."})
+        if release_can_retry(row):
+            if refusal := release_retry_refusal(store, row):
+                return error_response(refusal, HTTPStatus.CONFLICT)
+            row.write(
+                {
+                    "stands": Stands.WORKING,
+                    "ended_at": False,
+                    "answer": False,
+                    "needs_operator": False,
+                    "retry_at": False,
+                    "waiting_for": False,
+                    "error": False,
+                    "wait_error_digest": False,
+                }
+            )
         elif row.stands != Stands.WORKING or row.needs_operator:
             return error_response("The release is no longer waiting for another check.", HTTPStatus.CONFLICT)
     return json_response(
-        {"request": number, "message": "We'll check the site through its route and open it on its new data if it passes."},
+        {"request": number, "message": "We'll check the public page again and finish this release if it passes."},
         HTTPStatus.ACCEPTED,
     )
 

@@ -350,7 +350,7 @@ class Move:
     backup_registration: int | None = None
     backup_capture: str | None = None
     first_production: bool = False
-    adoption_data: str = ""
+    placed_data: str = ""
     first_live_release: bool = False
     original: Product | None = None
     testing_settings_change: bool = False
@@ -375,10 +375,10 @@ class Move:
     def selected_data_set(self, fresh: str) -> str | Stop | None:
         if self.product.database is None:
             return None
-        if self.adoption_data:
-            if self.lane.data_set(self.adoption_data) is None:
+        if self.placed_data:
+            if self.lane.data_set(self.placed_data) is None:
                 return Stop("The accepted live pair is missing from the production lane.")
-            return self.adoption_data
+            return self.placed_data
         return lane_data_set(self.lane, fresh)
 
     def instance(self, container: str | None) -> RunningInstance | None:
@@ -528,7 +528,7 @@ def old_part_step(move: Move, kept: str | None, *, background_services_only: boo
 
 def in_service(move: Move) -> Action | Stop | None:
     lane, target = move.lane, move.target
-    if lane.route.in_maintenance and not move.adoption_data:
+    if lane.route.in_maintenance and not move.placed_data:
         return Stop(
             f"The routes file of {lane.web_address} points at the back "
             f"soon page. End maintenance first, with POST /lanes/{target.product}/{target.lane}/maintenance/end. Nothing was "
@@ -541,15 +541,15 @@ def in_service(move: Move) -> Action | Stop | None:
 # and replaced when it is anything else that is wrong.
 def background_service_step(judged: Judgement, start: StartBackgroundService, done: tuple[Event, ...]) -> Action | Stop | None:
     own = next((part for part in judged.lane.background_services if part.instance == start.instance), None)
-    if start.target.run.jobs is not None and start.target.run.jobs.lane == "production":
-        name = background_service_container_of(start.instance)
-        refusals: tuple[BackgroundServiceRefused, ...] = tuple(
-            event for event in done if isinstance(event, BackgroundServiceRefused) and event.container == name
-        )
-        if len(refusals) > 1:
-            return Stop(f"Production scheduled jobs could not start. {refusals[-1].report}")
-        if refusals and own and own.state != InstanceState.RUNNING:
+    name = background_service_container_of(start.instance)
+    for event in done:
+        if not isinstance(event, BackgroundServiceRefused) or event.container != name:
+            continue
+        if start.target.run.jobs is None or start.target.run.jobs.lane != "production":
+            return Stop(event.report)
+        if own and own.state != InstanceState.RUNNING:
             return Retire(own.container)
+        return Stop(f"Production scheduled jobs could not start. {event.report}")
     if own is None:
         return start if start.command else None
     kinds = {finding.kind for finding in judged.about({own.container})}
@@ -559,11 +559,14 @@ def background_service_step(judged: Judgement, start: StartBackgroundService, do
     return AwaitBackgroundService(own.container) if watched else Retire(own.container)
 
 
-def jobs_were_started(move: Move, serving: RunningInstance) -> bool:
-    if not move.product.has_production_jobs(move.lane.lane):
+def jobs_require_service(move: Move, serving: RunningInstance) -> bool:
+    # Adoption can only reopen the same site. Its jobs stop with it even after an interrupted start.
+    if (move.first_production and move.placed_data) or not move.product.has_production_jobs(move.lane.lane):
         return False
+    name = background_service_container_of(serving.container)
     return (
-        background_service_container_of(serving.container) in move.previous_starts
+        name in move.previous_starts
+        or any(isinstance(event, BackgroundServiceRefused) and event.container == name for event in move.done)
         or any(part.instance == serving.container for part in move.lane.background_services)
         or any(isinstance(event, StartBackgroundService) and event.instance == serving.container for event in move.done)
     )
@@ -571,11 +574,14 @@ def jobs_were_started(move: Move, serving: RunningInstance) -> bool:
 
 def public_failure(move: Move, serving: RunningInstance) -> Step[MoveResult] | None:
     if failure := move.lane.web_address_failure:
-        jobs_started = jobs_were_started(move, serving)
-        if jobs_started and not any(isinstance(event, ReadPageAgain) and event.once for event in move.done):
+        jobs_started = jobs_require_service(move, serving)
+        # Preserve an already open site after cleanup, but undo a failed reopening in this attempt.
+        reopened = any(isinstance(event, EditRoute) and event.to == serving.container for event in move.done)
+        only_winner = move.lane.instances == (serving,) and not move.first_production and not reopened
+        if failure.unconfirmed or ((jobs_started or only_winner) and move.backup_registration is not None):
+            return ReadPageAgain(failure.why, once=move.backup_registration is not None)
+        if (jobs_started or move.placed_data) and not any(isinstance(event, ReadPageAgain) for event in move.done):
             return ReadPageAgain(failure.why, once=True)
-        if failure.unconfirmed and not jobs_started:
-            return ReadPageAgain(failure.why)
         if move.gate.verdict is Verdict.COMMITTED:
             why = f"The route switched to {serving.container}, but the public page failed verification: {failure.why}"
             if jobs_started:
@@ -615,19 +621,17 @@ def finish(move: Move, serving: RunningInstance) -> Step[MoveResult] | CannotPut
     use = prepared(judged, serving.data_set, None, move.product, done)
     if not (use is None or isinstance(use, DataSetUse)):
         return use
-    refused = (
-        None
-        if move.product.has_production_jobs(move.lane.lane)
-        else next((event for event in done if isinstance(event, BackgroundServiceRefused)), None)
-    )
-    if refused is not None and move.gate.verdict is Verdict.COMMITTED:
-        return Stop(f"The background service did not stay up: {refused.report}")
-    if refused is not None:
-        return Done(move.answer(outcome=Outcome.BACKGROUND_SERVICE_FAILED, error=refused.report))
     start = StartBackgroundService(
         move.target, serving.container, use, move.product.background_command(move.target.lane), move.generation
     )
-    step = background_service_step(judged, start, done) or old_part_step(move, serving.container)
+    step = background_service_step(judged, start, done)
+    if isinstance(step, Stop):
+        if move.gate.verdict is Verdict.COMMITTED and not move.product.has_production_jobs(move.lane.lane):
+            return Stop(f"The background service did not stay up: {step.reason}")
+        return old_part_step(move, serving.container) or Done(
+            move.answer(outcome=Outcome.BACKGROUND_SERVICE_FAILED, error=step.reason)
+        )
+    step = step or old_part_step(move, serving.container)
     if step is not None:
         return step
     left = left_for_a_move(judged, serving)
@@ -855,7 +859,7 @@ def switch_or_check(
         bridge=move.product.bridge_sources,
         public_host=move.public_host,
         empty_data=empty_data and move.backup_registration is not None,
-        expected_route=move.lane.route.installed.rstrip("\n") if move.adoption_data else "",
+        expected_route=move.lane.route.installed.rstrip("\n") if move.placed_data else "",
     )
 
 
@@ -915,7 +919,7 @@ def put_lane_back(move: Move) -> Step[PutBack] | CannotPutBack:
         return step
     if not any(isinstance(event, Abandon) for event in move.done):
         return Abandon(move.lane.web_address, move.generation)
-    if move.adoption_data:
+    if move.placed_data:
         return Done(PutBack())
     if move.first_production:
         return discard_first_data(move) or put_back_or_what_is_left(move.judged, move.generation)
@@ -940,7 +944,7 @@ def decide_move(move: Move, cancel: Cancel | None = None) -> Step[MoveResult] | 
         return put_lane_back(move)
     if move.gate.verdict is Verdict.COMMITTED:
         return TooLate(too_late_to_cancel(move.lane.web_address)) if asked else finish_committed(move)
-    if move.first_production and not move.adoption_data and not move.lane.is_unopened(move.generation):
+    if move.first_production and not move.placed_data and not move.lane.is_unopened(move.generation):
         return Stop("Production gained a route or data outside this first release.")
     if asked:
         return Abandon(move.lane.web_address, move.generation) if move.lane.route.proxy_runs else StartProxy()

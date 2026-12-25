@@ -16,9 +16,10 @@ from psycopg2 import OperationalError  # pyright: ignore[reportMissingModuleSour
 from psycopg2.extensions import make_dsn  # pyright: ignore[reportMissingModuleSource]
 
 import launchplane.git_host as git_host
-from launchplane.act import DATA_UPDATE_EXIT, NeedsOperator, ReleaseWriteCheck, Stopped
+from launchplane.act import DATA_UPDATE_EXIT, NeedsOperator, ReleaseRecoveryWaiting, ReleaseWriteCheck, Stopped
 from launchplane.adoption import Adoption
 from launchplane.backup import BackupFacts, Snapshot
+from launchplane.container_host import position_at_switch
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.control_release import is_control
 from launchplane.docker_answers import inventory_time_left
@@ -70,7 +71,7 @@ from launchplane.updating import MODULE_UPDATE_SUFFIX, NOT_FINISHED
 from launchplane.worker import SECONDS_BEFORE_TAKING_UP_AGAIN
 from launchplane.workflow import Publisher
 
-from .backup_work import adoption_can_retry, failed_to_reopen, production_backup_host
+from .backup_work import committed_release, failed_to_reopen, production_backup_host, release_can_retry
 from .backups import (
     AcceptedRelease,
     AdoptionInvitation,
@@ -899,6 +900,7 @@ class RequestStore:
             baseline_generation=str(original.generation),
             prelaunch=product.production_use == PRELAUNCH,
             settings_change=True,
+            switch_recorded=row.release_verdict == Verdict.COMMITTED,
         )
 
     def accepted_release(self, generation: str) -> AcceptedRelease | None:
@@ -1295,8 +1297,8 @@ class RequestStore:
                     raise NeedsOperator(
                         "Production is in maintenance on the candidate data. No write position was saved at the switch."
                     )
-                if release.release_write_position != position:
-                    raise NeedsOperator(
+                if position_at_switch(release.release_write_position, position) != position:
+                    raise ReleaseRecoveryWaiting(
                         "Production is in maintenance on the candidate data. Its write position changed after the switch."
                     )
                 release.release_rollback_verified = True
@@ -1670,7 +1672,7 @@ class RequestStore:
 
     @staticmethod
     def ready_for_turn(row: MoveRequest, now: datetime) -> bool:
-        if row.needs_operator and (row.error == PREVIOUS_RESTART_EXHAUSTED or adoption_can_retry(row)):
+        if row.needs_operator and (row.error == PREVIOUS_RESTART_EXHAUSTED or release_can_retry(row)):
             return False
         if row.needs_operator and failed_to_reopen(row):
             return bool(row.cancel_asked_at and not row.retry_at and row.waiting_for != "Director")
@@ -1858,6 +1860,7 @@ class RequestStore:
             retry: datetime | Literal[False] = now + timedelta(seconds=SECONDS_BEFORE_TAKING_UP_AGAIN)
             if park_committed:
                 request.release_verdict = Verdict.COMMITTED
+                park_committed = needs_operator = committed_release(request)
             if park_committed or (needs_operator and error == PREVIOUS_RESTART_EXHAUSTED):
                 retry, waiting_for = False, "Director"
             elif needs_operator and isinstance(error, str) and failed_to_reopen(request, reason=error):
