@@ -1,5 +1,5 @@
 from collections.abc import Callable, Generator
-from contextlib import contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -118,6 +118,7 @@ from .backups import (
     WebsiteInvitation,
     tested_backup,
 )
+from .hosts import lane_host
 from .reports import PRELAUNCH
 from .requests import PREVIEW, MoveRequest, records
 from .store import RequestStore, check_retirement
@@ -333,10 +334,19 @@ class BedLanes(Lanes):
             except GuestBackupError as error:
                 raise RefreshWaiting(str(error), "Storage operator") from error
 
-    def require_separate_production(self, host: ContainerHost) -> None:
+    def require_separate_production(self, host: ContainerHost, *, testing_product: str | None = None) -> None:
         info = TypeAdapter(dict[str, object])
         production_id = info.validate_python(host.system_information()).get("ID")
-        testing_id = info.validate_python(self.scratch.system_information()).get("ID")
+        with ExitStack() as connections:
+            testing = self.scratch
+            if testing_product is not None:
+                with self.store.transaction() as env:
+                    assigned = lane_host(env, testing_product, "testing")
+                if assigned is None:
+                    raise RefreshWaiting("Connect Testing to verify it uses a separate Docker host.", "Storage operator")
+                if assigned.address != testing.address:
+                    testing = connections.enter_context(closing(assigned.connect(testing.secrets, reading=True)))
+            testing_id = info.validate_python(testing.system_information()).get("ID")
         if not production_id or not testing_id or production_id == testing_id:
             raise RefreshWaiting("Testing and production must identify separate Docker hosts.", "Storage operator")
 
@@ -1050,7 +1060,9 @@ class BedLanes(Lanes):
             if isinstance(proof, InvitationBackup) and source.address == self.scratch.address:
                 raise RefreshWaiting("Testing and production need separate writable LXC storage.", "Storage operator")
             if isinstance(proof, InvitationBackup) or (first and not shared_bot_host) or (serving and serving.data_set):
-                self.require_separate_production(source)
+                self.require_separate_production(
+                    source, testing_product=target.product if isinstance(proof, RollbackProof) else None
+                )
             guest = source.open_guest_backup()
             if guest is not None and (first_database or (serving is not None and serving.data_set is not None)):
                 guest.bind_data_volume(source.lane_storage().filesystem())

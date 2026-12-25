@@ -2397,6 +2397,36 @@ class TestReleaseReviews(HttpCase):
             lanes.check_release_backup(production, target, lane, self.production_source, self.proof, NOBODY)
         production.open_guest_backup.assert_not_called()
 
+    def test_database_rollback_on_the_production_worker_checks_the_registered_testing_engine(self) -> None:
+        product = self.proof.product
+        proof = RollbackProof(self.proof.registration, product, BUILD, self.proof.invited_at)
+        target = LaneBuild(product=product, lane="production", build=BUILD)
+        lane = LaneReading(product, "production", LaneRoute(None, None))
+        production = Mock(address="tcp://production.example", system_information=Mock(return_value={"ID": "production"}))
+        testing = Mock(spec=ContainerHost)
+        assigned = Mock(spec=Host, address="tcp://testing.example", connect=Mock(return_value=testing))
+        lanes = BedLanes(production, Mock(), self.store)
+
+        for identity in ("testing", "production", None):
+            with (
+                self.subTest(identity=identity),
+                patch.object(self_move, "lane_host", return_value=assigned) as registered,
+                patch.object(lanes, "require_guest_release_backup") as backup,
+            ):
+                assigned.connect.reset_mock()
+                testing.close.reset_mock()
+                testing.system_information.return_value = {"ID": identity}
+                if identity == "testing":
+                    lanes.check_release_backup(production, target, lane, self.production_source, proof, NOBODY)
+                    backup.assert_called_once()
+                else:
+                    with cast(TestCase, self).assertRaises(RefreshWaiting):
+                        lanes.check_release_backup(production, target, lane, self.production_source, proof, NOBODY)
+                    backup.assert_not_called()
+                self.assertEqual(registered.call_args.args[1:], (product, "testing"))
+                assigned.connect.assert_called_once_with(production.secrets, reading=True)
+                testing.close.assert_called_once_with()
+
     def test_an_announced_release_looks_only_at_the_outside_writer_folder_until_it_is_usable(self) -> None:
         from tempfile import TemporaryDirectory
 
