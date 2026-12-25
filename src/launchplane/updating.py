@@ -28,7 +28,7 @@ MOST_DELETIONS: Final = 2
 COPIED_FROM: Final = "Kept: the lane's data was copied from it by an earlier release."
 MODULE_UPDATE_SUFFIX: Final = "-update"
 FAILED_TO_REOPEN: Final = "The previous version couldn't run on today's data."
-STAYS_CLOSED: Final = "The site stays closed on its current data. Start a hotfix with another tested build."
+STAYS_CLOSED: Final = "The site stays closed on its current data. Start a hotfix from the production lane."
 type Decided = plan.Step[MoveResult] | plan.StepBack | steps.CannotPutBack
 
 
@@ -110,11 +110,7 @@ def back_step(move: Move, of: Copying) -> Decided:
     )
     if move.source_stays_closed:
         return maintenance.next_to_stop(move.lane) or closed_answer(move)
-    return bring_back_for_release(
-        restore,
-        require_director_after_failure=move.replacing_unhealthy or (copy is not None and copy.overlay_state == "merged"),
-        unchanged_data=unchanged_data,
-    )
+    return bring_back_for_release(move, restore, unchanged_data=unchanged_data)
 
 
 # The instance behind Back soon is the one this request replaces, so it is never opened again. A cancel ends as one.
@@ -128,17 +124,25 @@ def closed_answer(move: Move) -> Decided:
     return Done(move.answer(outcome=outcome, error=f"{why or 'The public check failed.'} {STAYS_CLOSED}"))
 
 
-def bring_back_for_release(
-    of: Copying, *, require_director_after_failure: bool, unchanged_data: str | None = None
-) -> steps.Action | Wait:
+def bring_back_for_release(move: Move, of: Copying, *, unchanged_data: str | None = None) -> Decided:
     restore = copying.bring_back(of, unchanged_data=unchanged_data)
-    if (
-        require_director_after_failure
-        and isinstance(restore, Wait)
-        and any(isinstance(event, steps.CheckRefused | steps.StartRefused | steps.BackgroundServiceRefused) for event in of.done)
+    if not isinstance(restore, Wait) or not any(
+        isinstance(event, steps.CheckRefused | steps.StartRefused | steps.BackgroundServiceRefused) for event in of.done
     ):
-        return steps.OperatorWait(FAILED_TO_REOPEN)
-    return restore
+        return restore
+    merged = (copy := of.copy) is not None and copy.overlay_state == "merged"
+    if (
+        merged
+        and move.backup_registration
+        and move.gate.verdict is Verdict.NONE
+        and not (move.requested_rollback or move.settings_only or move.target.product == CONTROL_PRODUCT)
+    ):
+        return closed_answer(move)
+    if move.gate.verdict is Verdict.COMMITTED:
+        return (
+            steps.OperatorWait(FAILED_TO_REOPEN) if move.replacing_unhealthy or move.target.product == CONTROL_PRODUCT else restore
+        )
+    return steps.OperatorWait(FAILED_TO_REOPEN) if move.target.lane == "production" or merged else restore
 
 
 def update_outcome_is_unknown(move: Move, copy: DataSet) -> bool:
@@ -504,9 +508,7 @@ def reopen_original(move: Move) -> Decided:
             return steps.StopDatabase(running.container)
     if move.source_stays_closed:
         return maintenance.next_to_stop(move.lane) or closed_answer(move)
-    return bring_back_for_release(
-        frozen, require_director_after_failure=move.replacing_unhealthy or move.target.product == CONTROL_PRODUCT
-    )
+    return bring_back_for_release(move, frozen)
 
 
 def other_writers(move: Move, candidate: RunningInstance, data: DataSet) -> bool:

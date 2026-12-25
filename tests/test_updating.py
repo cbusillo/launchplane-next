@@ -201,6 +201,30 @@ def live_release(request: pytest.FixtureRequest) -> LiveRelease:
     return LiveRelease(lanes, proxy, web, target)
 
 
+def test_a_refused_gate_and_failed_restart_leave_the_unswitched_build_available(monkeypatch: pytest.MonkeyPatch) -> None:
+    current = BUILD_A.model_copy(update={"lane": "production"})
+    lanes, proxy, old = serving(current)
+    mount_release_overlays(monkeypatch, proxy)
+    proxy.host.parts_that_will_not_start.add(old)
+    monkeypatch.setattr(proxy.gate, "switch", Mock(side_effect=GateAddressTaken("Address in use")))
+    target = BUILD_B.model_copy(update={"lane": "production", "settings_revision": TK.settings_revision})
+    saved = Mock(return_value=None)
+    result = lanes.move_with_backup(
+        target,
+        GENERATION,
+        1,
+        first(),
+        backup=(1, Mock()),
+        original=TK,
+        original_instance=proxy.host.instances[old],
+        writes=ReleaseWriteCheck(saved, Mock()),
+    )
+    saved.assert_called_once()
+    assert result.outcome is Outcome.CHECK_FAILED
+    assert proxy.gate.verdict(result.web_address, GENERATION).verdict is Verdict.NONE
+    assert proxy.loaded_to(result.web_address) == BACK_SOON
+
+
 def test_a_hold_during_preparation_keeps_the_old_writer_running(live_release: LiveRelease) -> None:
     lanes, proxy, web, target = live_release
     lanes.release_start = Mock(return_value=RELEASE_HELD)

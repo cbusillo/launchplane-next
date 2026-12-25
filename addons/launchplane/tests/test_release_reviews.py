@@ -6331,6 +6331,15 @@ class TestReleaseReviews(HttpCase):
                                 else:
                                     self.assertIn("Open Requests", screen.maintenance_next_step)
 
+    def test_a_queued_hotfix_supersedes_the_closed_lanes_old_action(self) -> None:
+        fixture = self._rollback_fixture()
+        failed, queued = fixture.target, fixture.original
+        failed.write({"stands": Stands.FAILED, "release_original": "source", "release_verdict": Verdict.NONE})
+        queued["release_review_id"].temporary_hotfix = True
+        queued.write({"stands": Stands.WAITING, "release_original": failed.release_original, "release_verdict": False})
+        self.assertEqual(maintenance_request(failed, queued), queued)
+        self.assertFalse(can_park_held_release(queued))
+
     def test_offline_lane_follows_its_current_request_and_shows_a_next_step(self) -> None:
         fixture = self._rollback_fixture()
         model = records(self.env, MoveRequest)

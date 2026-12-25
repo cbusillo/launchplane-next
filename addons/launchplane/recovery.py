@@ -168,8 +168,7 @@ def maintenance_request(owner: MoveRequest, latest: MoveRequest) -> MoveRequest:
         return replacement
     if (
         owner
-        and is_recovery_request(owner)
-        and owner.stands == Stands.FAILED
+        and owner.stands in (Stands.FAILED, Stands.CANCELLED)
         and latest["release_review_id"].temporary_hotfix
         and latest.ids[0] > owner.ids[0]
         and latest.stands != Stands.CANCELLED
