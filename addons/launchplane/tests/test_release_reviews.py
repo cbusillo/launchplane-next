@@ -2397,9 +2397,10 @@ class TestReleaseReviews(HttpCase):
             lanes.check_release_backup(production, target, lane, self.production_source, self.proof, NOBODY)
         production.open_guest_backup.assert_not_called()
 
-    def test_database_rollback_on_the_production_worker_checks_the_registered_testing_engine(self) -> None:
+    def test_a_production_worker_checks_the_registered_testing_engine_before_a_database_backup(self) -> None:
         product = self.proof.product
-        proof = RollbackProof(self.proof.registration, product, BUILD, self.proof.invited_at)
+        rollback = RollbackProof(self.proof.registration, product, BUILD, self.proof.invited_at)
+        settings = WebsiteInvitation(self.proof.registration, product, BUILD, self.proof.invited_at)
         target = LaneBuild(product=product, lane="production", build=BUILD)
         lane = LaneReading(product, "production", LaneRoute(None, None))
         production = Mock(address="tcp://production.example", system_information=Mock(return_value={"ID": "production"}))
@@ -2407,9 +2408,9 @@ class TestReleaseReviews(HttpCase):
         assigned = Mock(spec=Host, address="tcp://testing.example", connect=Mock(return_value=testing))
         lanes = BedLanes(production, Mock(), self.store)
 
-        for identity in ("testing", "production", None):
+        for proof, identity in ((rollback, "testing"), (settings, "testing"), (rollback, "production"), (rollback, None)):
             with (
-                self.subTest(identity=identity),
+                self.subTest(proof=type(proof).__name__, identity=identity),
                 patch.object(self_move, "lane_host", return_value=assigned) as registered,
                 patch.object(lanes, "require_guest_release_backup") as backup,
             ):

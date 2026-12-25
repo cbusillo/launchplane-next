@@ -1,5 +1,5 @@
 from collections.abc import Callable, Generator
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -322,7 +322,7 @@ class BedLanes(Lanes):
             raise RefreshWaiting("Testing and production need separate writable LXC storage.", "Storage operator")
         with source.open(self.scratch) as host:
             try:
-                self.require_separate_production(host)
+                self.require_separate_production(host, self.scratch)
                 guest = host.open_guest_backup()
                 if guest is None:
                     raise RefreshWaiting("The production LXC has no PBS binding in the executor.", "Storage operator")
@@ -334,21 +334,26 @@ class BedLanes(Lanes):
             except GuestBackupError as error:
                 raise RefreshWaiting(str(error), "Storage operator") from error
 
-    def require_separate_production(self, host: ContainerHost, *, testing_product: str | None = None) -> None:
+    @staticmethod
+    def require_separate_production(production: ContainerHost, testing: ContainerHost) -> None:
         info = TypeAdapter(dict[str, object])
-        production_id = info.validate_python(host.system_information()).get("ID")
-        with ExitStack() as connections:
-            testing = self.scratch
-            if testing_product is not None:
-                with self.store.transaction() as env:
-                    assigned = lane_host(env, testing_product, "testing")
-                if assigned is None:
-                    raise RefreshWaiting("Connect Testing to verify it uses a separate Docker host.", "Storage operator")
-                if assigned.address != testing.address:
-                    testing = connections.enter_context(closing(assigned.connect(testing.secrets, reading=True)))
-            testing_id = info.validate_python(testing.system_information()).get("ID")
+        production_id = info.validate_python(production.system_information()).get("ID")
+        testing_id = info.validate_python(testing.system_information()).get("ID")
         if not production_id or not testing_id or production_id == testing_id:
             raise RefreshWaiting("Testing and production must identify separate Docker hosts.", "Storage operator")
+
+    @contextmanager
+    def testing_host_for_backup(self, source: ContainerHost, product: str) -> Generator[ContainerHost]:
+        if source.address != self.scratch.address:
+            yield self.scratch
+            return
+        with self.store.transaction() as env:
+            assigned = lane_host(env, product, "testing")
+        if assigned is None:
+            missing = "Connect Testing to verify it uses a separate Docker host."
+            raise RefreshWaiting(missing, "Storage operator")
+        with closing(assigned.connect(source.secrets, reading=True)) as testing:
+            yield testing
 
     def production_for_testing(self, product: str) -> RunningInstance:
         connection = ProductionStorage.for_product(self.store, product)
@@ -1060,9 +1065,8 @@ class BedLanes(Lanes):
             if isinstance(proof, InvitationBackup) and source.address == self.scratch.address:
                 raise RefreshWaiting("Testing and production need separate writable LXC storage.", "Storage operator")
             if isinstance(proof, InvitationBackup) or (first and not shared_bot_host) or (serving and serving.data_set):
-                self.require_separate_production(
-                    source, testing_product=target.product if isinstance(proof, RollbackProof) else None
-                )
+                with self.testing_host_for_backup(source, target.product) as testing:
+                    self.require_separate_production(source, testing)
             guest = source.open_guest_backup()
             if guest is not None and (first_database or (serving is not None and serving.data_set is not None)):
                 guest.bind_data_volume(source.lane_storage().filesystem())
@@ -1601,7 +1605,7 @@ class BedLanes(Lanes):
             )
             if not lane.is_unopened():
                 return False
-            self.require_separate_production(source)
+            self.require_separate_production(source, self.scratch)
             return True
 
     def finish_displaced(self, request: Request, result: MoveResult, witness: Witness) -> None:
