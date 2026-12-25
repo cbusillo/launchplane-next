@@ -167,7 +167,7 @@ class PretendHost:
     def database_write_position(container: str) -> str:
         return f"{container} 0/0"
 
-    def connect_testing_website(self, container: str, endpoints: tuple[TestEndpoint, ...]) -> None:
+    def connect_website(self, container: str, endpoints: tuple[TestEndpoint, ...]) -> None:
         if endpoints:
             self.attach(container, egress_name(container), quiet=True)
 

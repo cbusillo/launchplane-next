@@ -1485,6 +1485,17 @@ def test_production_jobs_use_their_pair_and_private_settings_only(tmp_path: Path
         host.start_background_service(target.model_copy(update={"lane": "testing"}), "shop-test", use, list(JOBS_COMMAND))
 
 
+def test_a_preview_website_is_never_given_a_way_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = Mock()
+    client.containers.get.return_value.labels = {container_host.LANE_LABEL: "preview-1"}
+    host = ContainerHost(client, "test")
+    egress = Mock()
+    monkeypatch.setattr(host, "ensure_egress", egress)
+    with pytest.raises(ContainerHostRefused, match="testing or production"):
+        host.connect_website("shop-preview", ())
+    egress.assert_not_called()
+
+
 def test_production_inventory_reports_when_the_jobs_egress_helper_disappears(monkeypatch: pytest.MonkeyPatch) -> None:
     docker = RecordingDocker()
     host = ContainerHost(docker.as_client(), "test")
@@ -1503,9 +1514,9 @@ def test_production_inventory_reports_when_the_jobs_egress_helper_disappears(mon
     listing = Mock(return_value=[container(egress_network, "egress", [egress_network])])
     monkeypatch.setattr(docker.api, "containers", listing)
 
-    [healthy] = host.read_jobs_egress([job])
+    [healthy] = host.read_egress([job])
     listing.return_value = []
-    [disconnected] = host.read_jobs_egress([job])
+    [disconnected] = host.read_egress([job])
 
     assert healthy.egress_running is True
     assert disconnected.egress_running is False

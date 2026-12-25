@@ -10,7 +10,7 @@ from launchplane.instance import BOT_SETTINGS_NAME, BOT_STATE, DEFAULT_HTTP_PORT
 from launchplane.odoo import JOBS_COMMAND, Odoo
 from launchplane.sizing import MIB, ODOO_BASE_MIB, ODOO_WORKER_MIB, SIZE_SETTING, Limit, OdooSize, Size
 from launchplane.steps import Check, Stop
-from launchplane.test_settings import SCHEDULED_JOBS
+from launchplane.test_settings import SCHEDULED_JOBS, TestEndpoint
 from launchplane.workflow import Publisher
 
 
@@ -80,6 +80,14 @@ class Product(BaseModel, extra="forbid", frozen=True):
             return OdooJobs("testing", (*endpoints, *policy.service_endpoints(settings, "jobs")))
         return None
 
+    def web_endpoints_for(self, lane: str) -> tuple[TestEndpoint, ...]:
+        if self.odoo is None:
+            return ()
+        if lane == "production":
+            return tuple(self.odoo.production_connections.values())
+        policy, settings = self.odoo.testing, self.testing_settings
+        return (*policy.sign_in_endpoints(settings), *policy.service_endpoints(settings, "website")) if lane == "testing" else ()
+
     def background_command(self, lane: str) -> tuple[str, ...]:
         if self.jobs_for(lane) is not None:
             return JOBS_COMMAND
@@ -111,6 +119,7 @@ class Product(BaseModel, extra="forbid", frozen=True):
             facts["odoo"]["update"] = self.odoo.earlier_update
         if lane != "production" and "odoo" in facts and facts["odoo"] is not None:
             facts["odoo"].pop("production_jobs", None)
+            facts["odoo"].pop("production_connections", None)
         return sha256(json.dumps([facts, self.testing_settings], sort_keys=True).encode()).hexdigest()
 
     @model_validator(mode="after")
@@ -174,7 +183,6 @@ class Product(BaseModel, extra="forbid", frozen=True):
         if self.odoo is None:
             return Run(limit=app, size_mark=mark)
         run = self.odoo.run
-        policy, settings = self.odoo.testing, self.testing_settings
         database = self.database_limit
         arguments = OdooSize.within(app, database).arguments() if app is not None and database is not None else ("--workers=1",)
         arguments += (f"--gevent-port={events_port_for(self.port)}",)
@@ -183,7 +191,6 @@ class Product(BaseModel, extra="forbid", frozen=True):
             command=run.command + arguments,
             events=True,
             environment={**run.environment, "ODOO_HTTP_PORT": str(self.port)},
-            testing_web_endpoints=(*policy.sign_in_endpoints(settings), *policy.service_endpoints(settings, "website")),
             limit=app,
             size_mark=mark,
             odoo_bundle=self.odoo_bundle,

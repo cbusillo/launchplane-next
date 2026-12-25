@@ -83,7 +83,7 @@ def answer_for(lane: LaneReading, outcome: MaintenanceOutcome) -> MaintenanceRes
 
 def not_as_it_must_be(judged: Judgement, done: tuple[Event, ...]) -> Stop | None:
     holders_unread = {event.container for event in done if isinstance(event, LoginsUnread)}
-    left = (finding for finding in judged.findings if finding.kind != Kind.LOGINS_UNREAD)
+    left = (finding for finding in judged.findings if finding.kind not in {Kind.LOGINS_UNREAD, Kind.DISCONNECTED})
     found = [finding for finding in left if not (finding.kind == Kind.LOGIN_UNHELD and finding.subject in holders_unread)]
     if not found:
         return None

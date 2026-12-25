@@ -559,10 +559,10 @@ class ContainerHost:
             for index, checked_pair in zip(selected, checked_sets, strict=True):
                 data_sets[index] = checked_pair
         self.probe_databases(data_sets, selected, held)
-        jobs = self.read_jobs_egress(on_host.background_services)
-        return replace(on_host, data_sets=data_sets, instances=instances, background_services=jobs)
+        jobs = self.read_egress(on_host.background_services)
+        return replace(on_host, data_sets=data_sets, instances=self.read_egress(instances), background_services=jobs)
 
-    def read_jobs_egress(self, parts: list[RunningBackgroundService]) -> list[RunningBackgroundService]:
+    def read_egress[Part: (RunningInstance, RunningBackgroundService)](self, parts: list[Part]) -> list[Part]:
         names = {part.container for part in parts if part.lane == "production" and egress_name(part.container) in part.networks}
         if not names:
             return parts
@@ -1455,12 +1455,13 @@ class ContainerHost:
                 raise ContainerHostRefused(f"The outside routes in {name} did not load. Check its proxy log before retrying.")
             self.sleep(POLL_SECONDS)
 
-    def connect_testing_website(self, container: str, approved: tuple[TestEndpoint, ...], /) -> None:
-        with attempting(f"Connecting the approved testing services to {container}", self.address):
+    def connect_website(self, container: str, approved: tuple[TestEndpoint, ...], /) -> None:
+        with attempting(f"Connecting the approved destinations to {container}", self.address):
             part = self.client.containers.get(container)
-            if part.labels.get(LANE_LABEL) != "testing":
-                raise ContainerHostRefused("Service connections through this helper belong only to testing. Use a testing lane.")
-            network = self.client.networks.get(self.ensure_egress(container, approved))
+            lane = part.labels.get(LANE_LABEL)
+            if lane not in ("testing", "production"):
+                raise ContainerHostRefused("Outside connections belong only to a testing or production website.")
+            network = self.client.networks.get(self.ensure_egress(container, approved, verify_routes=lane == "production"))
             if network.name not in part.attrs.get("NetworkSettings", {}).get("Networks", {}):
                 network.connect(part)  # pyright: ignore[reportUnknownMemberType]
 

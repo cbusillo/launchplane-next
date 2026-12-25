@@ -97,6 +97,7 @@ class RunningInstance(BaseModel, frozen=True):
     is_update: bool = False
     size_mark: str | None = Field(default=None, exclude=True)
     events: bool = Field(default=False, exclude=True)
+    egress_running: bool | None = Field(default=None, exclude=True)
 
     @property
     def recovery_key(self) -> str:
@@ -226,7 +227,6 @@ class Run:
     user: str | None = None
     files: str | None = None
     jobs: OdooJobs | None = None
-    testing_web_endpoints: tuple[TestEndpoint, ...] = ()
     limit: Limit | None = None
     size_mark: str | None = None
     bot_settings: str | None = None

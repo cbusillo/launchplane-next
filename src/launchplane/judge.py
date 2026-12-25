@@ -70,6 +70,7 @@ class Kind(StrEnum):
     NO_BUILD = "no build label"
     STOPPED = "stopped"
     NOT_RUNNING = "neither running nor stopped"
+    DISCONNECTED = "outside connections are down"
     STILL_UP = "not stopped for maintenance"
     KILLED = "did not stop cleanly"
     WRONG_DATA_SET = "labelled for a data set it cannot have"
@@ -305,6 +306,16 @@ def stamp_findings(subject: str, stamp: Stamp | None) -> list[Found]:
     return [Found(Weight.FAULT, subject, Kind.STAMP_UNREAD, str(stamp))] if isinstance(stamp, Unread | Conflicting) else []
 
 
+def website_connection_findings(part: str, instance: RunningInstance, of: Judged) -> list[Found]:
+    subject = egress_name(instance.container)
+    attached = subject in instance.networks
+    due = of.product is not None and of.product.matches_revision(instance.settings_revision, of.lane.lane)
+    missing = of.lane.lane == "production" and due and not attached
+    if instance.state != InstanceState.RUNNING or not (missing or (attached and instance.egress_running is False)):
+        return []
+    return [Found(Weight.UNFINISHED, subject, Kind.DISCONNECTED, f"{part}'s outside connections are stopped or missing")]
+
+
 def instance_findings(instance: RunningInstance, of: Judged) -> list[Found]:
     part, subject = f"The {'update' if instance.is_update else 'instance'} {instance.container}", instance.container
     serves = of.serving is not None and of.serving.container == subject
@@ -314,11 +325,11 @@ def instance_findings(instance: RunningInstance, of: Judged) -> list[Found]:
     of_the_lane: set[str] = set() if instance.is_update else {LANE_NETWORK}
     networks = of_the_lane | of.network_names(instance.data_set)
     egress = egress_name(instance.container)
-    if (of.product and of.product.single_instance) or (
-        serves and of.lane.lane == "testing" and of.product and of.product.run.testing_web_endpoints and egress in instance.networks
-    ):
+    declares = serves and of.product is not None and bool(of.product.web_endpoints_for(of.lane.lane))
+    if (of.product and of.product.single_instance) or (declares and egress in instance.networks):
         networks.add(egress)
     return [
+        *(website_connection_findings(part, instance, of) if declares else []),
         *([Found(Weight.WRONG, subject, Kind.NO_BUILD, f"{part} does not say which build it is")] if instance.build is None else []),
         *stamp_findings(subject, instance.generation),
         *state_findings(part, instance, of, Weight.WRONG if serves else Weight.UNFINISHED),

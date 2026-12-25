@@ -200,7 +200,7 @@ class DisarmControlBarrier:
 
 
 @dataclass(frozen=True)
-class ConnectTestingWebsite:
+class ConnectWebsite:
     container: str
     endpoints: tuple[TestEndpoint, ...]
 
@@ -574,7 +574,7 @@ type Action = (
     | VerifyRollback
     | OpenControlDatabase
     | DisarmControlBarrier
-    | ConnectTestingWebsite
+    | ConnectWebsite
     | SavePreviewSource
     | RestoreDataSet
     | GiveUp

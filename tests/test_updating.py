@@ -32,6 +32,7 @@ from launchplane.instance import (
     WrittenRoute,
     web_address_of,
 )
+from launchplane.job_egress import egress_name
 from launchplane.judge import Condition, Work
 from launchplane.legacy_import import LEGACY_SOURCE
 from launchplane.odoo import DestinationCheck, Odoo
@@ -2794,6 +2795,44 @@ def test_adoption_public_refusal_stops_candidate_on_its_current_pair(monkeypatch
     assert proxy.loaded_to(address) == result.container_receiving_visitors
     assert len(positions) == 1
     assert lead_rows == ["last legacy lead", "lead written just before public failure"]
+
+
+def test_a_release_reaches_the_sign_in_provider_only_after_the_public_check_even_when_the_old_connection_is_down(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    facts = TK.model_dump(mode="json")
+    facts["odoo"]["production_connections"] = {"sign_in": {"hostname": "login.example", "address": "8.8.8.8"}}
+    product = Product.model_validate(facts)
+    target = BUILD_A.model_copy(update={"lane": "production", "settings_revision": product.settings_revision})
+    lanes, proxy, old = serving(target, product=product)
+    mount_release_overlays(monkeypatch, proxy)
+    assert egress_name(old) in proxy.host.instances[old].networks
+    proxy.host.instances[old] = proxy.host.instances[old].model_copy(update={"egress_running": False})
+    original_check = proxy.why_web_address_fails
+    networks_when_checked: list[tuple[str, ...]] = []
+
+    def public_check(site: str, container: str, port: int = 80, health_path: str = "/") -> PageFailure | None:
+        if container != old and not networks_when_checked:
+            networks_when_checked.append(proxy.host.instances[container].networks)
+        return original_check(site, container, port, health_path)
+
+    monkeypatch.setattr(proxy, "why_web_address_fails", public_check)
+    result = lanes.move_with_backup(
+        BUILD_B.model_copy(update={"lane": "production", "settings_revision": product.settings_revision}),
+        GENERATION,
+        1,
+        first(1),
+        backup=(1, lambda _step: None),
+        original=product,
+        original_instance=proxy.host.instances[old],
+        writes=ReleaseWriteCheck(lambda _position: None, lambda _position: None),
+    )
+
+    assert result.outcome is Outcome.SWITCHED
+    new = result.container_receiving_visitors
+    assert new is not None
+    assert networks_when_checked and egress_name(new) not in networks_when_checked[0]
+    assert egress_name(new) in proxy.host.instances[new].networks
 
 
 def test_public_failure_cannot_start_candidate_jobs_and_reopens_the_original_jobs(monkeypatch: pytest.MonkeyPatch) -> None:

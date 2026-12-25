@@ -336,6 +336,22 @@ Keep test approvals under `odoo.testing`.
 Odoo owns cron and mail retry state. If SMTP accepts a message just before the jobs process loses its database connection,
 read the relay receipt and the Odoo queue before retrying that message. Delivery in that interval can be uncertain.
 
+## Production website connections
+
+A production website has no way out until its product declares one. Odoo asks the sign-in provider about each person who
+signs in, so a site with provider sign-in needs that provider's hostname and address under `odoo.production_connections`:
+
+```json
+"production_connections": {"staff_sign_in": {"hostname": "login.example.com", "address": "203.0.113.10"}}
+```
+
+The rules for destinations are those of `production_jobs.connections`. The declaration holds no key. The provider's settings,
+linked accounts and roles stay in the site's own database. A change takes effect with the next release.
+
+A release connects the website after its public check passes. A new website has no way out before then. Lane status reports a
+stopped or missing connection. The site keeps serving, and the next release makes the connection afresh. Testing and preview
+websites never receive these destinations.
+
 [earlier-copy-steps]: https://github.com/cbusillo/launchplane-next/blob/f891a17dcd5b850b61f27154722fb75c03807fc8/docs/copying.md#what-it-does
 [earlier-copy-removal]: https://github.com/cbusillo/launchplane-next/blob/f891a17dcd5b850b61f27154722fb75c03807fc8/docs/copying.md#old-copies-go
 [earlier-copy-measurements]: https://github.com/cbusillo/launchplane-next/blob/f891a17dcd5b850b61f27154722fb75c03807fc8/docs/copying.md#measured

@@ -7,13 +7,15 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from launchplane.act import Lanes, Scope
 from launchplane.data_set import DATABASE_NAME
 from launchplane.instance import Mount, Run
-from launchplane.job_egress import egress_revision, routes_for
-from launchplane.judge import Kind, Shown
+from launchplane.job_egress import egress_name, egress_revision, routes_for
+from launchplane.judge import Kind, Shown, judge
 from launchplane.odoo import CURRENT_SCHEMA, FILES_PATH
 from launchplane.product import Product
 from launchplane.steps import Check, Outcome
+from launchplane.telling import NOBODY
 from launchplane.test_settings import TestEndpoint as Endpoint
 from launchplane.test_settings import TestingPolicy as Policy
 from launchplane.test_settings import TestService as Service
@@ -58,9 +60,9 @@ def test_one_enabled_service_applies_its_settings_and_opens_only_the_needed_part
     )
     described = TK.model_copy(update={"odoo": TK.odoo.model_copy(update={"testing": policy})})
     active = described.with_testing_settings({"billing": True})
-    assert [endpoint.hostname for endpoint in active.run.testing_web_endpoints] == ["sandbox.example"]
+    assert [endpoint.hostname for endpoint in active.web_endpoints_for("testing")] == ["sandbox.example"]
     assert active.jobs_for("testing") is None
-    assert not described.run.testing_web_endpoints
+    assert not described.web_endpoints_for("testing")
     assert policy.commands_for(active.testing_settings)["parameters"] == {"billing.mode": "sandbox"}
     assert set(policy.private_references(active.testing_settings).values()) == {"billing-test"}
     assert policy.commands_for({})["remove"] == ["billing.api_key", "billing.mode"]
@@ -281,6 +283,17 @@ def test_a_product_that_is_no_odoo_is_not_asked_for_a_check_of_its_kind() -> Non
     assert lanes_on(proxy, WITH_DATA).move(WEBSITE_BUILD, GENERATION, 1).outcome is Outcome.SWITCHED
 
 
+def with_production_connections(connections: dict[str, dict[str, str]]) -> Product:
+    facts = TK.model_dump(mode="json")
+    facts["odoo"]["production_connections"] = connections
+    return Product.model_validate(facts)
+
+
+def lanes_and_proxy(product: Product) -> tuple[Lanes, PretendProxy]:
+    proxy = PretendProxy(PretendHost())
+    return lanes_on(proxy, product), proxy
+
+
 def kinds_found(given: Given, product: Product) -> dict[Kind, tuple[str, Shown]]:
     return {finding.kind: (finding.sentence, finding.shown) for finding in given.judged(None, product).findings}
 
@@ -315,6 +328,41 @@ def test_an_instance_that_runs_another_image_than_its_builds_digest_is_wrong_and
     moved = lanes_on(proxy, TK).move(BUILD_A, GENERATION, 1)
     assert (moved.outcome, list(proxy.host.instances)) == (Outcome.SWITCHED, [moved.container_receiving_visitors])
     assert moved.container_receiving_visitors != "old"
+
+
+def test_only_the_production_website_can_reach_a_production_sign_in_provider() -> None:
+    connections = {"sign_in": {"hostname": "login.example", "address": "8.8.8.8"}}
+    product = with_production_connections(connections)
+    assert [each.hostname for each in product.web_endpoints_for("production")] == ["login.example"]
+    assert not product.web_endpoints_for("testing")
+    assert not product.web_endpoints_for("preview-1")
+    assert product.jobs_for("production") is None
+    assert product.settings_revision_for("testing") == TK.settings_revision_for("testing")
+    assert product.settings_revision_for("production") != TK.settings_revision_for("production")
+    with pytest.raises(ValueError, match="fixed public address"):
+        with_production_connections({"sign_in": {"hostname": "login.example"}})
+
+
+def test_a_website_that_lost_its_sign_in_connection_is_not_reported_as_good() -> None:
+    product = with_production_connections({"sign_in": {"hostname": "login.example", "address": "8.8.8.8"}})
+    target = BUILD_A.model_copy(update={"lane": "production", "settings_revision": product.settings_revision})
+    lanes, proxy = lanes_and_proxy(product)
+    serving = lanes.move_with_backup(target, GENERATION, 1, NOBODY).container_receiving_visitors
+    assert serving is not None
+
+    def shown() -> list[str]:
+        lane = lanes.read(Scope(lane=(target.product, "production"))).lane(target.product, "production")
+        return [finding.subject for finding in judge(lane, product, None).findings if finding.kind is Kind.DISCONNECTED]
+
+    connected = proxy.host.instances[serving]
+    assert not shown()
+    proxy.host.instances[serving] = connected.model_copy(update={"egress_running": False})
+    assert shown() == [egress_name(serving)]
+    without = tuple(network for network in connected.networks if network != egress_name(serving))
+    proxy.host.instances[serving] = connected.model_copy(update={"networks": without})
+    assert shown() == [egress_name(serving)]
+    assert lanes.move_with_backup(target, GENERATION, 2, NOBODY).container_receiving_visitors == serving
+    assert not shown()
 
 
 def test_production_jobs_are_separate_from_testing_approvals_and_generic_services() -> None:

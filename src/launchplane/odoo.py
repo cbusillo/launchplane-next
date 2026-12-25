@@ -810,20 +810,22 @@ class FirstStart(BaseModel, extra="forbid", frozen=True):
     attachment: Base64Bytes
 
 
+def check_production_connections(connections: dict[SettingName, TestEndpoint]) -> None:
+    endpoints = tuple(connections.values())
+    check_endpoint_conflicts(endpoints)
+    if any(endpoint.address is None or (not endpoint.private and not endpoint.address.is_global) for endpoint in endpoints):
+        raise ValueError("A production connection needs a fixed public address or a declared private relay address.")
+
+
 class ProductionJobs(BaseModel, extra="forbid", frozen=True):
     connections: dict[SettingName, TestEndpoint] = {}
     settings: dict[JobsVariable, SecretName] = {}
 
     @model_validator(mode="after")
     def check_inputs(self) -> Self:
-        check_endpoint_conflicts(tuple(self.connections.values()))
+        check_production_connections(self.connections)
         if any(key.startswith(("PG", "ODOO_", "LD_", "PYTHON")) or key == "PATH" for key in self.settings):
             raise ValueError("Production jobs settings cannot replace database, Odoo or process configuration.")
-        if any(
-            endpoint.address is None or (not endpoint.private and not endpoint.address.is_global)
-            for endpoint in self.connections.values()
-        ):
-            raise ValueError("Production jobs need a fixed public address or a declared private relay address.")
         return self
 
 
@@ -842,6 +844,9 @@ class Odoo(BaseModel, Publisher, extra="forbid", frozen=True):
     first_start: FirstStart | None = None
     testing: TestingPolicy = TestingPolicy()
     production_jobs: ProductionJobs | None = Field(default=None, exclude_if=lambda jobs: jobs is None)
+    production_connections: dict[SettingName, TestEndpoint] = Field(
+        default_factory=dict, exclude_if=lambda connections: not connections
+    )
 
     @property
     def production_key_names(self) -> frozenset[str]:
@@ -854,6 +859,7 @@ class Odoo(BaseModel, Publisher, extra="forbid", frozen=True):
             raise ValueError("The first-start attachment must have the declared SHA-256.")
         if self.production_destinations.keys() - self.production_key_names:
             raise ValueError("Every production destination must name a declared private field.")
+        check_production_connections(self.production_connections)
         return self
 
     def initialize(self, pair: str) -> tuple[str, ...]:

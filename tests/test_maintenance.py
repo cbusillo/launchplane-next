@@ -2,10 +2,11 @@ from dataclasses import dataclass, replace
 
 import pytest
 
-from launchplane.instance import BACK_SOON, DataSet, InstanceState, RunningBackgroundService, RunningInstance
+from launchplane.instance import BACK_SOON, DataSet, InstanceState, RunningBackgroundService, RunningInstance, web_address_of
 from launchplane.judge import Work
 from launchplane.maintenance import decide_begin, decide_end
 from launchplane.plan import decide_move, decide_retire
+from launchplane.product import Product
 from launchplane.steps import (
     AwaitBackgroundService,
     AwaitDatabase,
@@ -30,15 +31,21 @@ from launchplane.steps import (
     StopDatabase,
     StopPart,
 )
+from launchplane.telling import NOBODY
+from tests.odoo_product import BUILD_A, TK
 from tests.pretend_host import (
+    GENERATION,
     SINCE,
     WEB_ADDRESS,
     WITH_DATA,
     Given,
+    PretendHost,
+    PretendProxy,
     background_service_of,
     changed,
     data_set_named,
     lane_instance,
+    lanes_on,
     on_data,
     with_database,
 )
@@ -354,6 +361,21 @@ def test_beginning_maintenance_does_not_answer_success_with_the_back_soon_page_n
 def test_ending_maintenance_switches_away_from_a_back_soon_page_that_is_not_running() -> None:
     without_page = replace(ALL_UP_BEHIND_BACK_SOON.given(), back_soon_runs=False)
     assert decide_end(without_page.judged(Work.END_MAINTENANCE), WITH_DATA, (CHECKED,)) == EditRoute(WEB_ADDRESS, WEB, BACK_SOON)
+
+
+def test_ending_maintenance_reopens_the_site_while_its_sign_in_provider_is_out_of_reach() -> None:
+    facts = TK.model_dump(mode="json")
+    facts["odoo"]["production_connections"] = {"sign_in": {"hostname": "login.example", "address": "8.8.8.8"}}
+    product = Product.model_validate(facts)
+    target = BUILD_A.model_copy(update={"lane": "production", "settings_revision": product.settings_revision})
+    proxy = PretendProxy(PretendHost())
+    lanes = lanes_on(proxy, product)
+    web = lanes.move_with_backup(target, GENERATION, 1, NOBODY).container_receiving_visitors
+    assert web is not None
+    lanes.begin_maintenance(target.product, "production")
+    proxy.host.instances[web] = proxy.host.instances[web].model_copy(update={"egress_running": False})
+    assert lanes.end_maintenance(target.product, "production").outcome is MaintenanceOutcome.ENDED
+    assert proxy.loaded_to(web_address_of(target.product, "production")) == web
 
 
 def test_ending_maintenance_starts_nothing_of_a_data_set_its_instance_does_not_use_and_switches_back() -> None:

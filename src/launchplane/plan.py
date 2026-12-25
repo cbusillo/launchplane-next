@@ -39,7 +39,7 @@ from launchplane.steps import (
     CheckRefused,
     CloneDataSet,
     Command,
-    ConnectTestingWebsite,
+    ConnectWebsite,
     CreateDatabase,
     CreateDataSetNetwork,
     CreateDataSetVolume,
@@ -292,11 +292,13 @@ def prepared(
 
 
 # A move answers for the instance it serves from and that instance's data set, not for another data set of the lane.
+# A website whose outside connections are down still serves its pages, so it may be released again or leave maintenance.
 def left_for_a_move(judged: Judgement, serving: RunningInstance) -> list[Finding]:
     of_other_data_sets = {
         subject for found in judged.lane.data_sets if found.data_set != serving.data_set for subject in subjects_of(found)
     }
-    return [finding for finding in judged.findings if finding.kind not in LOGIN_KINDS and finding.subject not in of_other_data_sets]
+    aside = {*LOGIN_KINDS, Kind.DISCONNECTED}
+    return [finding for finding in judged.findings if finding.kind not in aside and finding.subject not in of_other_data_sets]
 
 
 # A login no container holds goes, from every server that told its logins. One that did not is never taken to have none.
@@ -592,6 +594,16 @@ def public_failure(move: Move, serving: RunningInstance) -> Step[MoveResult] | N
     return None
 
 
+def connection_step(move: Move, serving: RunningInstance) -> ConnectWebsite | Stop | None:
+    connect = ConnectWebsite(serving.container, move.product.web_endpoints_for(move.target.lane))
+    connected = egress_name(serving.container) in serving.networks and serving.egress_running is not False
+    if connected or not connect.endpoints:
+        return None
+    if connect in move.done:
+        return Stop(f"The outside connections of {serving.container} did not stay up. {changes_so_far(move.done)}")
+    return connect
+
+
 def finish(move: Move, serving: RunningInstance) -> Step[MoveResult] | CannotPutBack:
     judged, done = move.judged, move.done
     if step := public_failure(move, serving):
@@ -604,12 +616,6 @@ def finish(move: Move, serving: RunningInstance) -> Step[MoveResult] | CannotPut
         and serving.settings_revision != move.target.settings_revision
     ):
         return Stop("Testing still serves its previous settings. Refresh testing to check and apply the declared services.")
-    if (
-        move.target.lane == "testing"
-        and (endpoints := move.product.run.testing_web_endpoints)
-        and egress_name(serving.container) not in serving.networks
-    ):
-        return ConnectTestingWebsite(serving.container, endpoints)
     if (step := old_part_step(move, serving.container, background_services_only=True)) is not None:
         return step
     use = prepared(judged, serving.data_set, None, move.product, done)
@@ -627,7 +633,7 @@ def finish(move: Move, serving: RunningInstance) -> Step[MoveResult] | CannotPut
     start = StartBackgroundService(
         move.target, serving.container, use, move.product.background_command(move.target.lane), move.generation
     )
-    step = background_service_step(judged, start, done) or old_part_step(move, serving.container)
+    step = background_service_step(judged, start, done) or connection_step(move, serving) or old_part_step(move, serving.container)
     if step is not None:
         return step
     left = left_for_a_move(judged, serving)
