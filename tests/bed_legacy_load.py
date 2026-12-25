@@ -76,7 +76,7 @@ def exercise(host: ContainerHost, image: str) -> None:
             labels={LEGACY_LOAD: str(target_folder)},
         )
         started = monotonic()
-        source = StoppedPair(database / cluster.decode().strip().splitlines()[-1], filestore, "postgres", "legacy")
+        source = StoppedPair(database / cluster.decode().strip().splitlines()[-1], filestore, "postgres", "legacy", image)
         load_stopped_pair(host, source, image, target_folder)
         assert host.find_container(abandoned) is None
         observed = inside(
@@ -92,7 +92,7 @@ def exercise(host: ContainerHost, image: str) -> None:
         assert saved == b"test"
         print(f"Stopped-source copy, load and readback took {monotonic() - started:.2f}s.")  # noqa: T201
     finally:
-        fence_loader(host, target_folder, image)
+        fence_loader(host, target_folder)
         for name in (target, legacy):
             storage.overlay("remove", name, "record", owner)
         for name in (target, legacy):
