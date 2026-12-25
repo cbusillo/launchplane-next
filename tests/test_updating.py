@@ -221,6 +221,28 @@ def test_a_hold_after_the_writer_stops_lets_the_switch_finish(live_release: Live
     assert result.outcome is Outcome.SWITCHED
 
 
+@pytest.mark.parametrize("state", [InstanceState.RUNNING, InstanceState.STOPPED])
+def test_a_returned_bot_cannot_be_replaced_under_a_hold_even_if_it_exits(state: InstanceState) -> None:
+    lanes, proxy, old = serving(RELEASE, product=BOT)
+    proxy.host.change_part(old, state)
+    target = RELEASE.model_copy(update={"build": "bot:replacement", "settings_revision": BOT.settings_revision})
+    lanes.release_start = Mock(return_value=RELEASE_HELD)
+    by = first(2, previous_stops=(old, "candidate"), previous_starts=("candidate", old))
+    with pytest.raises(RefreshWaiting):
+        lanes.move_with_backup(target, GENERATION, 2, by, backup=(1, Mock()))
+    assert proxy.loaded_to(web_address_of(target.product, target.lane)) == old
+
+
+def test_a_hold_allows_finishing_a_second_interruption_after_the_bot_was_returned() -> None:
+    lanes, proxy, old = serving(RELEASE, product=BOT)
+    proxy.host.change_part(old, STOPPED)
+    target = RELEASE.model_copy(update={"build": "bot:replacement", "settings_revision": BOT.settings_revision})
+    lanes.release_start = Mock(return_value=RELEASE_HELD)
+    by = first(3, previous_stops=(old, "candidate", old), previous_starts=("candidate", old))
+    result = lanes.move_with_backup(target, GENERATION, 3, by, backup=(1, Mock()))
+    assert result.outcome is Outcome.SWITCHED
+
+
 def test_a_hold_cannot_strand_a_started_replacement_when_the_old_bot_was_down() -> None:
     lanes, proxy, old = serving(RELEASE, product=BOT)
     proxy.host.change_part(old, STOPPED)

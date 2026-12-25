@@ -1142,7 +1142,7 @@ class Lanes:
             if isinstance(action, steps.StartInstance | steps.StartStopped):
                 current = self.writer(target.product, target.lane, previous=previous_release[0] if previous_release else None)
                 previous = previous or current
-                self.pause_writer(current, action, by)
+                self.pause_writer(current, previous, action, by)
                 if self.outside is not None and isinstance(action, steps.StartInstance):
                     self.outside(action.target, by)
             event = take(action, by)
@@ -1239,10 +1239,12 @@ class Lanes:
     def resuming_bot(writer: RunningInstance | None, by: Witness) -> bool:
         if writer and writer.state != InstanceState.STOPPED:
             return writer.generation == by.generation
+        if writer and by.previous_starts[-1:] == (writer.container,):
+            return by.previous_stops.count(writer.container) > by.previous_starts.count(writer.container)
         return bool(by.previous_stops or by.previous_starts or by.outside_ready)
 
-    def pause_writer(self, current: RunningInstance | None, action: steps.StartInstance | steps.StartStopped, by: Witness) -> None:
-        if isinstance(action, steps.StartInstance) and not self.resuming_bot(current, by):
+    def pause_writer(self, current: RunningInstance | None, previous: RunningInstance | None, action: Action, by: Witness) -> None:
+        if isinstance(action, steps.StartInstance) and not self.resuming_bot(current or previous, by):
             self.require_release_close(self.release_start(by.generation))
         if current is None or current.lane is None:
             return
