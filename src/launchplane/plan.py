@@ -573,14 +573,10 @@ def jobs_require_service(move: Move, serving: RunningInstance) -> bool:
 def public_failure(move: Move, serving: RunningInstance) -> Step[MoveResult] | None:
     if failure := move.lane.web_address_failure:
         jobs_started = jobs_require_service(move, serving)
-        if jobs_started and not any(isinstance(event, ReadPageAgain) and event.once for event in move.done):
+        if failure.unconfirmed or (jobs_started and move.backup_registration is not None):
+            return ReadPageAgain(failure.why, once=move.backup_registration is not None)
+        if (jobs_started or move.placed_data) and not any(isinstance(event, ReadPageAgain) for event in move.done):
             return ReadPageAgain(failure.why, once=True)
-        if not jobs_started and move.placed_data:
-            rereads = sum(isinstance(event, ReadPageAgain) for event in move.done)
-            if rereads < (4 if failure.unconfirmed else 1):
-                return ReadPageAgain(failure.why, once=True)
-        elif failure.unconfirmed and not jobs_started:
-            return ReadPageAgain(failure.why)
         if move.gate.verdict is Verdict.COMMITTED:
             why = f"The route switched to {serving.container}, but the public page failed verification: {failure.why}"
             if jobs_started:

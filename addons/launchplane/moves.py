@@ -443,7 +443,7 @@ def retry_committed_release(env: api.Environment, number: int, *, director_sessi
         if not committed_release(row):
             return error_response("The release is no longer waiting for another check.", HTTPStatus.CONFLICT)
         if row.stands == Stands.DONE:
-            return json_response({"request": number, "message": "The site already reopened on its new data."})
+            return json_response({"request": number, "message": "The release already finished."})
         if release_can_retry(row):
             if not try_lane_turn(transaction, str(row.product), str(row.lane)):
                 return error_response("The lane is still finishing its previous check. Try again in a moment.", HTTPStatus.CONFLICT)
@@ -451,7 +451,7 @@ def retry_committed_release(env: api.Environment, number: int, *, director_sessi
         elif row.stands != Stands.WORKING or row.needs_operator:
             return error_response("The release is no longer waiting for another check.", HTTPStatus.CONFLICT)
     return json_response(
-        {"request": number, "message": "We'll check the site through its route and open it on its new data if it passes."},
+        {"request": number, "message": "We'll check the public page again and finish this release if it passes."},
         HTTPStatus.ACCEPTED,
     )
 

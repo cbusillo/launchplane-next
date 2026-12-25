@@ -529,7 +529,7 @@ def reopen_winner(move: Move) -> Decided:
         or not lane.route.back_soon_runs
         or lane.route.public_host not in (move.public_host, move.previous_public_host)
         or move.destination_refusal
-        or any(problem.kind != Kind.STOPPED for problem in move.judged.about_instance(candidate))
+        or any(problem.kind not in (Kind.STOPPED, Kind.NOT_RUNNING) for problem in move.judged.about_instance(candidate))
     ):
         return steps.OperatorWait("The new site and its data could not be verified. The route stays closed.")
     use = plan.prepared(move.judged, data.data_set, None, move.product, move.done)
@@ -540,9 +540,11 @@ def reopen_winner(move: Move) -> Decided:
             if isinstance(use, steps.AwaitDatabase) or (move.first_production and isinstance(use, steps.StartDatabase))
             else refused
         )
-    start = steps.StartStopped(candidate.container)
-    if candidate.state == InstanceState.STOPPED and start not in move.done:
-        return start
+    if candidate.state != InstanceState.RUNNING:
+        start = steps.StartStopped(candidate.container)
+        if start in move.done:
+            return steps.OperatorWait("The checked site could not stay running. The route stays closed.")
+        return start if candidate.state == InstanceState.STOPPED else steps.StopPart(candidate.container)
     check = plan.move_check(move, candidate)
     if not plan.is_checked(candidate, check, move.done):
         return check

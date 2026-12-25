@@ -1185,6 +1185,10 @@ class TestReleaseReviews(HttpCase):
             run_attempt()
         self.assertFalse(row.release_rollback_verified)
         self._try_closed_release_again(row)
+        with patch.object(lanes, "move_accepted_release", side_effect=ReleaseRecoveryWaiting("Still unconfirmed")):
+            run_attempt()
+        self.assertFalse(row.retry_at)
+        self._retry_as_director(row)
         production = Mock()
         production.read.return_value.proxy.route_of.return_value = LaneRoute(
             LoadedRoute("winner", RouteStatus.ENABLED), WrittenRoute("winner", datetime.now(UTC), by=f"{row.generation} 2")
@@ -1208,6 +1212,21 @@ class TestReleaseReviews(HttpCase):
         refused = self.url_open(url, data={"csrf_token": self.csrf_token()})  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
         self.assertEqual(refused.status_code, 403)
         self._sign_in(self._director())
+        self._retry_as_director(request)
+
+    def _retry_as_director(self, request: MoveRequest) -> None:
+        url = f"/requests/{request.ids[0]}/release/retry"
+        lane = cast(
+            LaneRecovery,
+            self.env["launchplane.lane"].new(
+                {"product_id": request["product_id"].id, "product": request.product, "lane": "production"}
+            ),
+        )
+        with patch.object(monitor, "read_snapshot", return_value=None):
+            screen = lane._recovery()  # pyright: ignore[reportPrivateUsage]
+        self.assertFalse(screen.maintenance)
+        self.assertEqual(screen.pending, request)
+        self.assertTrue(screen.retry_label)
         with patch.object(operations, "call_operation", self._socket):
             reopened = self.url_open(url, data={"csrf_token": self.csrf_token()})  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
             repeated = self.url_open(url, data={"csrf_token": self.csrf_token()})  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]

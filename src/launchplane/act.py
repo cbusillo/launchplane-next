@@ -833,6 +833,7 @@ class Lanes:
                 closed_generation=closed_generation,
             )
             step = self.protect_first_start(updating.decide(protected, cancel, self.host.inspect_data), witness)
+            self.require_public_confirmation(protected, step)
             taking_closed = closed_generation and move.lane.route.installed_by.partition(" ")[0] == closed_generation
             if (
                 not done
@@ -1277,6 +1278,19 @@ class Lanes:
 
     def first_start_recorded(self, _step: steps.Initialize) -> bool:
         return False
+
+    @staticmethod
+    def require_public_confirmation(move: plan.Move, step: updating.Decided) -> None:
+        if (
+            isinstance(step, steps.ReadPageAgain)
+            and move.gate.verdict is Verdict.COMMITTED
+            and move.target.lane == "production"
+            and move.target.product != CONTROL_PRODUCT
+            and move.backup_registration is not None
+            and sum(isinstance(event, steps.ReadPageAgain) for event in move.done) >= 4
+        ):
+            reason = f"{step.reason} The route stayed open. Try this release again."
+            raise ReleaseRecoveryWaiting(reason)
 
     def protect_first_start(self, step: updating.Decided, witness: Witness) -> updating.Decided:
         if isinstance(step, steps.Initialize) and step.unopened and self.first_start_was_used(step, witness):

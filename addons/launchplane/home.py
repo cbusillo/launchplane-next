@@ -39,7 +39,7 @@ from launchplane.steps import Outcome as MoveOutcome
 from launchplane.updating import FAILED_TO_REOPEN
 
 from . import inventory
-from .backup_work import REOPEN_FAILURES, RESTART_FAILURES
+from .backup_work import REOPEN_FAILURES, RESTART_FAILURES, release_can_retry
 from .controllers import current as current_request
 from .controllers import product_form_path
 from .decisions import Question, is_director_session
@@ -356,6 +356,8 @@ def deliver_production_notice(
             title = live_release_title(env, number, result.generation)
     elif result.outcome is Outcome.STUCK and result.reason == HOST_UNREAD:
         reason = f"It can't reach the server {product.display_name} runs on."
+    elif managed and result.outcome is Outcome.STUCK:
+        reason = result.reason or ""
     since = (row.previous_observed or result.at).replace(tzinfo=UTC)
     message = production_notice(
         product.display_name, result.outcome, since, datetime.now(UTC), reason=reason, title=title, down_for=down_for
@@ -549,9 +551,30 @@ def read_managed_checks(env: api.Environment, host_id: int, lanes: Collection[in
             _logger.exception("The production host check failed for host %s.", host_id)
             snapshot = None
     now = datetime.now(UTC)
-    if snapshot is None:
-        return {number: ManagedCheck(Outcome.STUCK, HOST_UNREAD, now) for number in lanes}
-    return {number: managed_check(snapshot, observed.checks.get((number, "production")), number, now) for number in lanes}
+    results = {
+        number: managed_check(snapshot, observed.checks.get((number, "production")), number, now)
+        if snapshot
+        else ManagedCheck(Outcome.STUCK, HOST_UNREAD, now)
+        for number in lanes
+    }
+    waiting = records(env, MoveRequest).search(
+        [
+            ("product_id", "in", list(lanes)),
+            ("lane", "=", "production"),
+            ("stands", "=", Stands.WORKING),
+            ("waiting_for", "in", ["Director", OutsideWriterWaiting.operator]),
+        ]
+    )
+    for move in waiting:
+        if release_can_retry(move):
+            reason = "The release is waiting for you. Open production and choose Try this release again."
+        elif move.waiting_for == OutsideWriterWaiting.operator:
+            reason = "The release is waiting for the host operator. Open the request for the next step."
+        else:
+            continue
+        number = move["product_id"].id
+        results[number] = ManagedCheck(Outcome.STUCK, reason, results[number].at)
+    return results
 
 
 def cancelled_with_earlier_problem(move: MoveRequest) -> bool:

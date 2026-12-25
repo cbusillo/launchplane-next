@@ -1,5 +1,6 @@
 import json
 import os
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import replace
@@ -25,7 +26,7 @@ from launchplane.act import OutsideWriterWaiting
 from launchplane.control_release import PRODUCT
 from launchplane.host_backup import BackupStatus
 from launchplane.host_tls import RENEW_BEFORE, ServerCertificate
-from launchplane.instance import DataSet, InstanceState, web_address_of
+from launchplane.instance import DataSet, InstanceState, Verdict, web_address_of
 from launchplane.judge import Condition, Standing, WebAddressJudged, Work
 from launchplane.proxy import public_lane_url
 from launchplane.public_check import Outcome, Result
@@ -1000,7 +1001,49 @@ class TestHome(TransactionCase):
                 at += timedelta(seconds=home.PUBLIC_CHECK_INTERVAL)
                 self.assertEqual(post.call_count, 3)
             self.assertEqual(post.call_args.args[-1], Outcome.HEALTHY)
+
+            self._check_release_waits(move, lane, post, at, registry, read, snapshot)
         self.assertFalse(records(self.env, home.PublicCheck).search([("product_id", "=", product.ids[0]), ("latest", "=", False)]))
+
+    def _check_release_waits(
+        self,
+        move: MoveRequest,
+        lane: LaneAnswer,
+        post: MagicMock,
+        at: datetime,
+        registry: Registry,
+        read: MagicMock,
+        snapshot: Callable[[datetime], Snapshot],
+    ) -> None:
+        def sweep(when: datetime) -> None:
+            read.return_value = snapshot(when)
+            home.sweep_public_checks(registry, Event())
+
+        for actor in ("Director", OutsideWriterWaiting.operator):
+            move.write(
+                {
+                    "stands": "working",
+                    "waiting_for": actor,
+                    "needs_operator": actor == "Director",
+                    "release_switch_sent": actor == "Director",
+                    "release_verdict": Verdict.COMMITTED if actor == "Director" else False,
+                }
+            )
+            lane.a_move_is_at_work = True
+            post.reset_mock()
+            started = at
+            while at - started <= 2 * home.UNREAD_NOTICE_AFTER:
+                sweep(at)
+                self.assertEqual(post.call_count, int(at - started >= home.UNREAD_NOTICE_AFTER))
+                at += timedelta(seconds=home.PUBLIC_CHECK_INTERVAL)
+            self.assertEqual(post.call_args.args[-1], Outcome.STUCK)
+            self.assertIn("release", post.call_args.kwargs["message"])
+            self.assertNotIn("is down", post.call_args.kwargs["message"])
+            move.write({"stands": "done", "waiting_for": False, "needs_operator": False})
+            lane.a_move_is_at_work = False
+            sweep(at)
+            self.assertEqual(post.call_args.args[-1], Outcome.HEALTHY)
+            at += timedelta(seconds=home.PUBLIC_CHECK_INTERVAL)
 
     def test_a_recovered_check_preserves_the_observation_gap(self) -> None:
         product = self._product("external")

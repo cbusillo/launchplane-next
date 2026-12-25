@@ -186,7 +186,7 @@ def offline_guidance(row: MoveRequest, *, handover: bool) -> tuple[str, bool]:
 def reopening_progress(row: MoveRequest) -> str:
     if row.stands not in ACTIVE or not committed_release(row):
         return ""
-    return str(row.error or "Checking the site before reopening it on its new data.")
+    return str(row.error or "Checking the site on its current data.")
 
 
 def progress(row: MoveRequest, live: MoveRequest, confirmed_at: datetime | None, maintenance: bool) -> str:
@@ -299,10 +299,10 @@ class LaneRecovery(models.Model):
         live = observed_move(model, product, "production", production)
         tested = hotfix_target(model, product, testing)
         production_scope = [("product_id", "=", product.id), ("lane", "=", "production")]
-        domain = fields.Domain(
-            [*production_scope, "|", ("rollback_to_id", "!=", False), ("release_review_id.temporary_hotfix", "=", True)]
-        )
-        pending = model.search(domain & fields.Domain("stands", "in", ACTIVE), order="id desc", limit=1)
+        recovery = ["|", ("rollback_to_id", "!=", False), ("release_review_id.temporary_hotfix", "=", True)]
+        domain = fields.Domain([*production_scope, *recovery])
+        current = fields.Domain([*production_scope, "|", ("release_verdict", "=", Verdict.COMMITTED), *recovery])
+        pending = model.search(current & fields.Domain("stands", "in", ACTIVE), order="id desc", limit=1)
         latest = pending or model.search(domain & fields.Domain("stands", "!=", Stands.REPLACED), order="id desc", limit=1)
         if (
             not pending
@@ -333,11 +333,10 @@ class LaneRecovery(models.Model):
             previous = closed["rollback_of_id"] or closed["release_review_id"]["baseline_id"]
             hotfix = tested if tested and tested.build not in (closed.build, previous.build) else None
         retry_label = ""
-        if closed and closed.ids == pending.ids:
-            if release_can_retry(pending):
-                retry_label = "this release"
-            elif rollback_can_retry(pending):
-                retry_label = version(pending["rollback_of_id"])
+        if pending and release_can_retry(pending):
+            retry_label = "this release"
+        elif closed and closed.ids == pending.ids and rollback_can_retry(pending):
+            retry_label = version(pending["rollback_of_id"])
         guidance, open_testing = (
             offline_guidance(latest, handover=handover)
             if maintenance and not (hotfix or retry_label or retry_pending(latest))

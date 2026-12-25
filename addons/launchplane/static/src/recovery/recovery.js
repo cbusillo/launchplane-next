@@ -123,7 +123,7 @@ function recoveryAction(env, { params }) {
     } else if (params.decision === "retry") {
         dialogs.add(ConfirmationDialog, {
             title: _t("Try %s again?", params.target),
-            body: _t("Launchplane will check %s and bring it back if it passes. Until then visitors see the maintenance page.", params.target),
+            body: _t("Launchplane will check %s again. If the checks pass, it will finish on the current data.", params.target),
             confirm: submit,
             confirmLabel: _t("Try %s again", params.target),
             cancel: () => {},

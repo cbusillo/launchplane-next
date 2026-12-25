@@ -10,7 +10,16 @@ import pytest
 from docker.errors import APIError
 
 from launchplane import refreshing, steps, updating
-from launchplane.act import Cancelled, HostBackupWaiting, Lanes, NeedsOperator, ReleaseWriteCheck, Stopped, Waiting
+from launchplane.act import (
+    Cancelled,
+    HostBackupWaiting,
+    Lanes,
+    NeedsOperator,
+    ReleaseRecoveryWaiting,
+    ReleaseWriteCheck,
+    Stopped,
+    Waiting,
+)
 from launchplane.container_host import ContainerHost
 from launchplane.control_barrier import BarrierReceipt, BarrierUnproven
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
@@ -2816,14 +2825,29 @@ def change_closed_site(monkeypatch: pytest.MonkeyPatch, proxy: PretendProxy, win
         host.instances["other"] = winner.model_copy(
             update={"container": "other", "state": InstanceState.RUNNING, "generation": None}
         )
+    elif fault == "restarting":
+        host.change_part(winner.container, InstanceState.RESTARTING)
     elif fault == "gate changed":
         monkeypatch.setattr(proxy.gate, "verdict", Mock(return_value=GateAnswer(Verdict.NONE)))
     elif fault == "storage missing":
         host.change_data_set(winner.product, "production", str(winner.data_set), storage_ready=False)
 
 
-@pytest.mark.parametrize("fault", ["wrong image", "unknown writer", "gate changed", "late refusal", "storage missing", "none"])
-def test_only_the_committed_web_can_reopen_on_the_database_that_took_a_write(monkeypatch: pytest.MonkeyPatch, fault: str) -> None:
+@pytest.mark.parametrize(
+    ("fault", "kind", "answer"),
+    [
+        (fault, "release", PageState.WRONG)
+        for fault in ("wrong image", "unknown writer", "gate changed", "late refusal", "storage missing", "restarting")
+    ]
+    + [
+        ("none", kind, answer)
+        for kind in ("release", "hotfix", "rollback")
+        for answer in (PageState.WRONG, PageState.DOWN, PageState.REDIRECTED)
+    ],
+)
+def test_only_the_committed_web_can_reopen_on_the_database_that_took_a_write(
+    monkeypatch: pytest.MonkeyPatch, fault: str, kind: str, answer: PageState
+) -> None:
     facts = TK.model_dump(mode="json")
     facts["odoo"]["production_jobs"] = {}
     product = Product.model_validate(facts)
@@ -2845,7 +2869,7 @@ def test_only_the_committed_web_can_reopen_on_the_database_that_took_a_write(mon
         assert proxy.loaded_to(address) == container
         assert all(job.state == STOPPED for job in host.background_services.values())
         writes.append(container)
-        return PageFailure(PageState.WRONG, "Wrong public page", container)
+        return PageFailure(answer, answer.value, container if answer == PageState.WRONG else None)
 
     def changed(_position: str) -> None:
         reason = "Written after switch"
@@ -2861,6 +2885,8 @@ def test_only_the_committed_web_can_reopen_on_the_database_that_took_a_write(mon
             original=product,
             original_instance=host.instances[old],
             previous_public_host=None,
+            requested_rollback=kind == "rollback",
+            replacing_unhealthy=kind == "hotfix",
             placed_data=str(previous.data_set) if attempt > 1 else "",
             writes=ReleaseWriteCheck(lambda _: None, changed),
         )
@@ -2881,7 +2907,7 @@ def test_only_the_committed_web_can_reopen_on_the_database_that_took_a_write(mon
         assert f"start {winner.container}" in host.actions
         assert proxy.written[address] == BACK_SOON
         return
-    if fault != "none":
+    if fault not in ("none", "restarting"):
         assert not host.actions
         return
     assert host.instances[winner.container].state == STOPPED
@@ -2984,9 +3010,73 @@ def test_public_failure_after_jobs_start_rechecks_and_never_rolls_back(monkeypat
             writes=ReleaseWriteCheck(lambda _position: None, lambda _: pytest.fail("The release must keep current data.")),
         )
 
-    result = release(1)
-    assert result.outcome is (Outcome.PUBLIC_CHECK_FAILED if outage else Outcome.SWITCHED)
+    if outage:
+        with pytest.raises(ReleaseRecoveryWaiting):
+            release(1)
+        monkeypatch.setattr(proxy, "why_web_address_fails", check)
+    assert release(2 if outage else 1).outcome is Outcome.SWITCHED
     assert flaky and set(flaky) == {proxy.loaded_to(address)}
     [jobs] = proxy.host.background_services.values()
     assert jobs.instance == proxy.loaded_to(address)
     assert jobs.state is InstanceState.RUNNING
+
+
+@pytest.mark.parametrize("fault", ["brief", "header", "slow", "jobs", "stateless"])
+def test_uncertain_public_check_keeps_the_winner_and_retries_without_another_switch(
+    monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    facts = TK.model_dump(mode="json")
+    facts["odoo"]["production_jobs"] = {}
+    product = Product() if fault == "stateless" else Product.model_validate(facts)
+    initial = BUILD_A.model_copy(update={"lane": "production", "run": product.run, "settings_revision": product.settings_revision})
+    target = initial.model_copy(update={"build": BUILD_B.build})
+    lanes, proxy, old = serving(initial, product=product)
+    mount_release_overlays(monkeypatch, proxy)
+    host, address = proxy.host, web_address_of(target.product, target.lane)
+    previous = host.instances[old]
+    normal = proxy.why_web_address_fails
+    seen: list[str] = []
+    monkeypatch.setattr("launchplane.act.time.sleep", Mock())
+
+    def read(site: str, container: str, port: int = 80, health_path: str = "/") -> PageFailure | None:
+        if container in (old, BACK_SOON) or (fault == "brief" and len(seen) == 2):
+            return normal(site, container, port, health_path)
+        if fault == "jobs" and not any(job.instance == container for job in host.background_services.values()):
+            return normal(site, container, port, health_path)
+        assert proxy.loaded_to(site) == container
+        seen.append(container)
+        return PageFailure(PageState.UNREAD if fault == "slow" else PageState.NO_HEADER, "Cannot identify this response.")
+
+    def release(attempt: int) -> steps.MoveResult:
+        return lanes.move_with_backup(
+            target,
+            GENERATION,
+            attempt,
+            first(attempt),
+            backup=(1, Mock()),
+            original=product,
+            original_instance=previous,
+            placed_data=str(previous.data_set or "") if attempt > 1 else "",
+            writes=ReleaseWriteCheck(lambda _: None, lambda _: pytest.fail("An uncertain read cannot authorize a rewind.")),
+        )
+
+    monkeypatch.setattr(proxy, "why_web_address_fails", read)
+    if fault == "brief":
+        result = release(1)
+    else:
+        for attempt in (1, 2):
+            with pytest.raises(ReleaseRecoveryWaiting):
+                release(attempt)
+            assert proxy.loaded_to(address) == seen[0]
+            assert host.instances[seen[0]].state is InstanceState.RUNNING
+            assert any(job.instance == seen[0] for job in host.background_services.values()) == (fault == "jobs")
+        monkeypatch.setattr(proxy, "why_web_address_fails", normal)
+        result = release(3)
+    assert result.outcome is Outcome.SWITCHED
+    assert set(seen) == {proxy.loaded_to(address)}
+    assert host.actions.count(f"route {seen[0]}") == 1
+    assert list(host.instances) == [seen[0]]
+    assert host.instances[seen[0]].data_set == previous.data_set
+    if product.odoo:
+        [jobs] = host.background_services.values()
+        assert jobs.instance == seen[0]

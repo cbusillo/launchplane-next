@@ -467,6 +467,8 @@ class BedLanes(Lanes):
             return self.move_adoption(target, accepted, proof.adoption, witness)
         try:
             return self.move_accepted_release(target, accepted, witness)
+        except ReleaseRecoveryWaiting:
+            raise
         except (Stopped, ContainerHostError, ProxyError) as error:
             if not accepted.switch_recorded or accepted.description.guest_backup_only:
                 raise
@@ -488,6 +490,11 @@ class BedLanes(Lanes):
         if verdict is not Verdict.COMMITTED:
             reason = "The gate could not confirm the release. The route stays closed."
             raise ReleaseRecoveryWaiting(reason)
+        if accepted.description.guest_backup_only and not lane.route.in_maintenance:
+            check = partial(self.store.release_permission, witness.generation)
+            if refusal := check():
+                raise ReleaseRecoveryWaiting(refusal)
+            return "", check
         with self.store.transaction() as env:
             row = records(env, MoveRequest).search([("generation", "=", witness.generation)], limit=1).ensure_one()
             saved = str(row.release_write_position)
@@ -714,6 +721,8 @@ class BedLanes(Lanes):
                 check_host_backup=check_final_snapshot,
                 destination_checks=destination_checks,
             )
+        except ReleaseRecoveryWaiting:
+            raise
         except Cancelled:
             self.reopen_legacy(production, proof, witness)
             raise
