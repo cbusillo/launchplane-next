@@ -529,13 +529,17 @@ def jobs_off(check: LaneCheck) -> bool:
     )
 
 
-def managed_check(snapshot: inventory.Snapshot, check: LaneCheck | None, number: int, now: datetime) -> ManagedCheck:
+def managed_check(
+    snapshot: inventory.Snapshot, check: LaneCheck | None, number: int, now: datetime, *, waiting: str = ""
+) -> ManagedCheck:
     if check is None or not fresh_observation(check.at, now):
-        return ManagedCheck(Outcome.STUCK, LANE_UNVERIFIED, at=now)
+        return ManagedCheck(Outcome.STUCK, waiting or LANE_UNVERIFIED, at=now)
     lane, address, active = check.lane, check.address, check.active
     if not lane.a_move_is_at_work and (check.paused or lane.in_maintenance):
         return ManagedCheck(Outcome.STUCK, PAUSED_CHECK, check.at)
-    if lane.a_move_is_at_work or (address and address.shows_back_soon_page):
+    if waiting and not address_down(check):
+        return ManagedCheck(Outcome.STUCK, waiting, check.at)
+    if not waiting and (lane.a_move_is_at_work or (address and address.shows_back_soon_page)):
         return ManagedCheck(Outcome.STUCK, at=check.at)
     owner = snapshot.owners.get((lane.product, lane.lane, str(active.generation))) if active else None
     generation = active.generation if active and owner == number and isinstance(active.generation, str) else None
@@ -565,12 +569,7 @@ def read_managed_checks(env: api.Environment, host_id: int, lanes: Collection[in
             _logger.exception("The production host check failed for host %s.", host_id)
             snapshot = None
     now = datetime.now(UTC)
-    results = {
-        number: managed_check(snapshot, observed.checks.get((number, "production")), number, now)
-        if snapshot
-        else ManagedCheck(Outcome.STUCK, HOST_UNREAD, now)
-        for number in lanes
-    }
+    reasons: dict[int, str] = {}
     waiting = records(env, MoveRequest).search(
         [
             ("product_id", "in", list(lanes)),
@@ -585,14 +584,14 @@ def read_managed_checks(env: api.Environment, host_id: int, lanes: Collection[in
         elif move.waiting_for == OutsideWriterWaiting.operator:
             reason = "The release is waiting for the host operator. Open the request for the next step."
         else:
-            continue
-        number = move["product_id"].id
-        check = observed.checks.get((number, "production"))
-        if check and fresh_observation(check.at, now) and address_down(check):
-            results[number] = ManagedCheck(Outcome.DOWN, at=check.at)
-        else:
-            results[number] = ManagedCheck(Outcome.STUCK, reason, results[number].at)
-    return results
+            reason = "Production is waiting for you. Open production for the next step."
+        reasons[move["product_id"].id] = reason
+    if snapshot is None:
+        return {number: ManagedCheck(Outcome.STUCK, reasons.get(number, HOST_UNREAD), now) for number in lanes}
+    return {
+        number: managed_check(snapshot, observed.checks.get((number, "production")), number, now, waiting=reasons.get(number, ""))
+        for number in lanes
+    }
 
 
 def cancelled_with_earlier_problem(move: MoveRequest) -> bool:

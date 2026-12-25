@@ -1048,18 +1048,19 @@ class TestHome(TransactionCase):
         *,
         address: WebAddressJudged,
     ) -> None:
-        for actor in ("Director", OutsideWriterWaiting.operator):
+        for actor, switched in (("Director", True), (OutsideWriterWaiting.operator, False), ("Director", False)):
             move.write(
                 {
                     "stands": "working",
                     "waiting_for": actor,
                     "needs_operator": actor == "Director",
-                    "release_switch_sent": actor == "Director",
-                    "release_verdict": Verdict.COMMITTED if actor == "Director" else False,
+                    "release_switch_sent": switched,
+                    "release_verdict": Verdict.COMMITTED if switched else False,
                 }
             )
             lane.a_move_is_at_work = True
             post.reset_mock()
+            address.shows_back_soon_page = actor == "Director" and not switched
             started = at
             while at - started <= 2 * home.UNREAD_NOTICE_AFTER:
                 sweep(at)
@@ -1070,11 +1071,13 @@ class TestHome(TransactionCase):
             saved = home.latest_public_checks(self.env, [number])[number]
             self.assertTrue(saved.reason)
             self.assertIn(saved.reason, post.call_args.kwargs["message"])
+            address.shows_back_soon_page = False
             address.answers, address.standing = False, Standing.WRONG
             for _ in range(2):
                 sweep(at)
                 at += timedelta(seconds=home.PUBLIC_CHECK_INTERVAL)
             self.assertEqual(post.call_args.args[-1], Outcome.DOWN)
+            self.assertIn(home.release_title(move), post.call_args.kwargs["message"])
             address.answers, address.standing = True, Standing.GOOD
             move.write({"stands": "done", "waiting_for": False, "needs_operator": False})
             lane.a_move_is_at_work = False

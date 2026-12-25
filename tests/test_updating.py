@@ -2984,7 +2984,7 @@ def test_a_jobs_failure_keeps_the_site_open_and_leaves_the_next_move_possible(
 
 
 @pytest.mark.parametrize("jobs", [True, False])
-def test_public_failure_after_retiring_the_predecessor_keeps_the_only_site(monkeypatch: pytest.MonkeyPatch, jobs: bool) -> None:
+def test_public_failure_after_retiring_the_predecessor_keeps_the_only_site(monkeypatch: pytest.MonkeyPatch, *, jobs: bool) -> None:
     facts = TK.model_dump(mode="json")
     if jobs:
         facts["odoo"]["production_jobs"] = {}
@@ -3019,8 +3019,11 @@ def test_public_failure_after_retiring_the_predecessor_keeps_the_only_site(monke
     assert winner.container == proxy.loaded_to(address)
     assert winner.generation == GENERATION
     assert winner.state == InstanceState.RUNNING
+    with pytest.raises(ReleaseRecoveryWaiting):
+        lanes.move_with_backup(target, GENERATION, 2, first(2), backup=(1, Mock()), placed_data=str(winner.data_set))
+    assert proxy.loaded_to(address) == winner.container
     monkeypatch.setattr(proxy, "why_web_address_fails", public)
-    resumed = lanes.move_with_backup(target, GENERATION, 2, first(2), backup=(1, Mock()), placed_data=str(winner.data_set))
+    resumed = lanes.move_with_backup(target, GENERATION, 3, first(3), backup=(1, Mock()), placed_data=str(winner.data_set))
     assert resumed.outcome == Outcome.SWITCHED
     assert resumed.container_receiving_visitors == winner.container
 
