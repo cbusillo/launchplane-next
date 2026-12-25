@@ -636,17 +636,12 @@ async def routed_health(
         return await page_text(response), stamp is not None
 
 
+HTTP_STATUS: Final = r"""awk '/^[[:space:]]*HTTP\// { code=$2 } END { print code }'"""
+
+
 def root_status_command(url: str, headers: list[str]) -> list[str]:
-    return [
-        "sh",
-        "-c",
-        r"""limit=$1; shift
-wget -S -O /dev/null -T "$limit" "$@" 2>&1 | awk '/^[[:space:]]*HTTP\// { code=$2 } END { print code }'""",
-        "root-status",
-        str(CHECK_REQUEST_SECONDS),
-        *headers,
-        url,
-    ]
+    script = 'limit=$1; shift; wget -S -O /dev/null -T "$limit" "$@" 2>&1 | ' + HTTP_STATUS
+    return ["sh", "-c", script, "root-status", str(CHECK_REQUEST_SECONDS), *headers, url]
 
 
 async def compare_health(
@@ -950,29 +945,29 @@ class TraefikProxy:
         url = instance_url(container, port) + health_path
         return self.host.run_in(PROXY_NAME, ["wget", "-q", "-O", "/dev/null", "-T", str(seconds), url])
 
-    def check_page(self, container: str, port: int, health_path: str = "/") -> None:
-        result = self.host.run_in(
-            PROXY_NAME,
-            [
-                "sh",
-                "-ec",
-                """set -o pipefail
-wget -q -O - -T "$1" "$2" | awk '
+    def check_page(self, container: str, port: int, health_path: str, deadline: float) -> None:
+        url = instance_url(container, port) + "/"
+        script = (
+            """set -o pipefail
+{ timeout "$1" wget -S -O - "$2" | awk '
     /[^[:space:]]/ { content = 1 }
     index(tolower($0), "<title>welcome to nginx!</title>") { stock = 1 }
     END { if (!content || stock) exit 1 }
-'""",
-                "check-page",
-                str(CHECK_REQUEST_SECONDS),
-                instance_url(container, port) + "/",
-            ],
+'; } 2>&1 | """
+            + HTTP_STATUS
         )
-        if not result.succeeded and health_path != "/":
-            status = self.host.run_in(PROXY_NAME, root_status_command(instance_url(container, port) + "/", []))
-            if status.succeeded and status.output.strip() in {"401", "403"}:
+        while (remaining := deadline - self.clock()) > 0:
+            result = self.host.run_in(PROXY_NAME, ["sh", "-ec", script, "check-page", str(remaining), url])
+            left = deadline - self.clock()
+            if left < 0:
+                break
+            status = result.output.strip()
+            if result.succeeded or (health_path != "/" and status in {"401", "403"}):
                 return
-        if not result.succeeded:
-            raise CheckFailed(f"{container} did not serve its own page at / (unreachable, empty or stock nginx).")
+            if status:
+                break
+            self.sleep(min(POLL_SECONDS, left))
+        raise CheckFailed(f"{container} did not serve its own page at / (unreachable, empty or stock nginx).")
 
     def why_control_health_fails(self, web_address: str, container: str) -> PageFailure | None:
         return asyncio.run(self.control_health_failure(web_address, container))
@@ -1080,7 +1075,7 @@ wget -q -O - -T "$1" "$2" | awk '
                 answering_since = now
             elif now - answering_since >= self.steady_seconds:
                 if page:
-                    self.check_page(container, port, health_path)
+                    self.check_page(container, port, health_path, deadline)
                 return
             self.sleep(POLL_SECONDS)
 

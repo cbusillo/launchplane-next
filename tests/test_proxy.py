@@ -667,6 +667,88 @@ def test_a_cold_page_can_finish_before_the_proxy_sends_another_request(monkeypat
     assert len(cold_requests) == 1
 
 
+@pytest.mark.parametrize("scenario", ["cold page", "early disconnect", "no answer"])
+def test_static_health_and_the_first_homepage_share_one_deadline(monkeypatch: pytest.MonkeyPatch, scenario: str) -> None:
+    now = 0.0
+    requests: list[tuple[float, float]] = []
+    host = ProxyHost({})
+
+    def advance(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+
+    def answer(_container: str, command: list[str]) -> CommandResult:
+        if "check-page" not in command:
+            return CommandResult(0, "")
+        budget = float(command[-2])
+        requests.append((now, budget))
+        if scenario == "early disconnect" and len(requests) == 1:
+            advance(3)
+            return CommandResult(1, "")
+        if scenario == "no answer" or budget < 6:
+            advance(budget)
+            return CommandResult(1, "")
+        advance(6)
+        return CommandResult(0, "200")
+
+    monkeypatch.setattr(host, "run_in", answer)
+    proxy = TraefikProxy(host, sleep=advance, clock=lambda: now)
+    if scenario == "no answer":
+        with pytest.raises(CheckFailed, match="own page"):
+            proxy.check_instance("candidate", "/static/health")
+        assert now == pytest.approx(proxy.check_deadline_seconds)
+    else:
+        proxy.check_instance("candidate", "/static/health")
+    assert len(requests) == (2 if scenario == "early disconnect" else 1)
+    for started, budget in requests:
+        assert started + budget == pytest.approx(proxy.check_deadline_seconds)
+
+
+@pytest.mark.parametrize(
+    ("health", "status", "body", "accepted"),
+    [
+        ("/health", 200, "Welcome", True),
+        ("/health", 200, "  ", False),
+        ("/health", 200, "<title>Welcome to nginx!</title>", False),
+        ("/health", 502, "Bad gateway", False),
+        ("/health", 403, "", True),
+        ("/", 401, "", False),
+    ],
+)
+def test_a_homepage_response_is_checked_without_fetching_another(
+    monkeypatch: pytest.MonkeyPatch, health: str, status: int, body: str, *, accepted: bool
+) -> None:
+    host = ProxyHost({})
+    pages = 0
+
+    def answer(_container: str, command: list[str]) -> CommandResult:
+        nonlocal pages
+        if command[0] == "wget":
+            return CommandResult(0, "")
+        pages += 1
+        stub = """
+timeout() { shift; "$@"; }
+wget() { echo "  HTTP/1.1 $STATUS" >&2; printf '%s' "$BODY"; test "$STATUS" = 200; }
+"""
+        response = subprocess.run(  # noqa: S603
+            ["/bin/bash", "-ec", stub + command[2], *command[3:]],
+            env=os.environ | {"STATUS": str(status), "BODY": body},
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        return CommandResult(response.returncode, response.stdout)
+
+    monkeypatch.setattr(host, "run_in", answer)
+    proxy = ticking(host)
+    if accepted:
+        proxy.check_instance("candidate", health)
+    else:
+        with pytest.raises(CheckFailed):
+            proxy.check_instance("candidate", health)
+    assert pages == 1
+
+
 def test_an_updated_copy_must_pass_its_kind_check_even_when_http_is_steady(monkeypatch: pytest.MonkeyPatch) -> None:
     host = ProxyHost({}, answers=[True, True, True])
     http_checked = threading.Event()
