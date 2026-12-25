@@ -46,8 +46,8 @@ from launchplane.instance import (
     OnHost,
     ProxySeen,
     Reading,
-    RunningBackgroundService,
     Unread,
+    live_network,
     odoo_private_mount,
 )
 from launchplane.job_egress import EGRESS_STAMP, egress_name, egress_revision
@@ -1478,7 +1478,6 @@ def test_production_jobs_use_their_pair_and_private_settings_only(tmp_path: Path
     monkeypatch.setenv("LAUNCHPLANE_PRODUCTION_SETTINGS_DIR", str(tmp_path))
     product = TK.model_dump(mode="json")
     product["odoo"]["production_jobs"] = {
-        "connections": {"mail": {"hostname": "relay.example", "address": "10.0.0.2", "private": True, "port": 2525}},
         "settings": {"FIXTURE_TOKEN": "feed-v1"},
     }
     description = Product.model_validate(product)
@@ -1487,7 +1486,10 @@ def test_production_jobs_use_their_pair_and_private_settings_only(tmp_path: Path
     host = ContainerHost(RecordingDocker().as_client(), "test")
     run = Mock()
     monkeypatch.setattr(host, "run_part", run)
-    egress = Mock(return_value="jobs-egress")
+    uplink = live_network("shop-web")
+    website = Mock(attrs={"NetworkSettings": {"Networks": {uplink: {}}}})
+    monkeypatch.setattr(host.client.containers, "get", Mock(return_value=website))
+    egress = Mock()
     monkeypatch.setattr(host, "ensure_egress", egress)
 
     host.start_background_service(target, "shop-web", use, list(JOBS_COMMAND))
@@ -1495,41 +1497,51 @@ def test_production_jobs_use_their_pair_and_private_settings_only(tmp_path: Path
     options = run.call_args.args[0]
     jobs = target.run.jobs
     assert jobs is not None
-    egress.assert_called_once_with(options.container, jobs.endpoints, verify_routes=True)
+    egress.assert_not_called()
     assert options.volumes == {use.files: FILES_PATH}
-    assert set(options.networks) == {use.network, "jobs-egress"}
+    assert set(options.networks) == {use.network, uplink}
     assert options.environment["FIXTURE_TOKEN"] == private_value
     assert "FIXTURE_TOKEN" in options.labels[SECRET_VARIABLES_LABEL]
     for lane in ("production", "testing", "preview-1"):
         web = host.instance_options(target.model_copy(update={"lane": lane, "run": description.run_for(lane)}), "web", use, None)
         assert "FIXTURE_TOKEN" not in web.environment
-        assert "jobs-egress" not in web.networks
+        assert uplink not in web.networks
     with pytest.raises(ContainerHostRefused):
         host.start_background_service(target.model_copy(update={"lane": "testing"}), "shop-test", use, list(JOBS_COMMAND))
 
 
-def test_production_inventory_reports_when_the_jobs_egress_helper_disappears(monkeypatch: pytest.MonkeyPatch) -> None:
-    docker = RecordingDocker()
-    host = ContainerHost(docker.as_client(), "test")
-    name = "shop-production-background-service"
-    egress_network = egress_name(name)
-    job = RunningBackgroundService(
-        product="shop",
-        lane="production",
-        build="shop:a",
-        container=name,
-        state=InstanceState.RUNNING,
-        networks=(DATA_SET_NETWORK, egress_network),
-        running_for_seconds=60,
-        instance="shop-production",
-    )
-    listing = Mock(return_value=[container(egress_network, "egress", [egress_network])])
-    monkeypatch.setattr(docker.api, "containers", listing)
+@pytest.mark.parametrize("problem", ["internal", "no gateway", "none"])
+def test_live_network_is_checked_and_retired_with_its_website(problem: str) -> None:
+    client = Mock()
+    host = ContainerHost(client, "test")
+    name = "shop-production-web"
+    uplink = live_network(name)
+    attached: dict[str, dict[str, str]] = {}
+    labels = host.instance_options(TARGET.model_copy(update={"lane": "production"}), name, None, None).labels
+    web = Mock(labels=labels, attrs={"NetworkSettings": {"Networks": attached}})
+    client.containers.get.return_value = web
+    bridge = client.networks.get.return_value
+    bridge.attrs = {"Internal": problem == "internal"}
 
-    [healthy] = host.read_jobs_egress([job])
-    listing.return_value = []
-    [disconnected] = host.read_jobs_egress([job])
+    def connect(part: object) -> None:
+        assert part is web
+        attached[uplink] = {"Gateway": "" if problem == "no gateway" else "gateway"}
 
-    assert healthy.egress_running is True
-    assert disconnected.egress_running is False
-    assert disconnected.state == healthy.state
+    bridge.connect.side_effect = connect
+    if problem == "none":
+        host.connect_live(name)
+        host.connect_live(name)
+        bridge.connect.assert_called_once_with(web)
+    else:
+        with pytest.raises(ContainerHostRefused, match=r"internal|gateway"):
+            host.connect_live(name)
+
+    def remove_bridge() -> None:
+        web.stop.assert_called_once()
+        web.remove.assert_not_called()
+
+    bridge.remove.side_effect = remove_bridge
+    host.retire_instance(name)
+    web.remove.assert_called_once()
+    bridge.remove.assert_called_once()
+    client.networks.get.assert_called_with(uplink)

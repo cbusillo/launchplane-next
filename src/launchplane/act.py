@@ -106,6 +106,7 @@ class InstanceHost(Protocol):
     def read_for_move(self, lane: Lane | str) -> OnHost: ...
     def inspect_data(self, found: DataSet) -> DataSet: ...
     def database_write_position(self, container: str) -> str: ...
+    def connect_live(self, container: str) -> None: ...
     def connect_testing_website(self, container: str, endpoints: tuple[TestEndpoint, ...], /) -> None: ...
     def start_instance(self, to: LaneBuild, name: str, use: DataSetUse | None, generation: str | None, by: Witness, /) -> None: ...
     def start_background_service(
@@ -160,6 +161,8 @@ class AskedGate(Protocol):
 
 
 class Proxy(Protocol):
+    @property
+    def prelaunch(self) -> bool: ...
     def is_running(self) -> bool: ...
     def has_bridge_listener(self) -> bool: ...
     def start(self) -> None: ...
@@ -1479,6 +1482,12 @@ class Lanes:
                 return steps.CheckRefused(action.to, failure.why)
             if self.gate(witness).verdict(action.web_address, witness.generation) != GateAnswer(Verdict.COMMITTED, action.to):
                 return steps.CheckRefused(action.to, "The gate could not confirm the checked site. The route stays closed.")
+            if refusal := self.connect_live(lane_at_address(action.web_address), action.to, private=action.private):
+                return steps.CheckRefused(action.to, refusal)
+        if isinstance(action, steps.StartBackgroundService) and (
+            refusal := self.connect_live((action.target.product, action.target.lane), action.instance)
+        ):
+            return steps.BackgroundServiceRefused(background_service_container_of(action.instance), refusal)
         return self.take(action, witness, behind_back_soon=True)
 
     def verify_release_writes(
@@ -1845,7 +1854,19 @@ class Lanes:
                 raise
             raise Waiting(f"{error} The site is in maintenance. Launchplane will try again.") from error
 
+    def connect_live(self, lane: Lane | None, container: str, *, private: bool = False) -> str | None:
+        if lane and lane[1] == "production" and lane[0] != CONTROL_PRODUCT and not private and not self.proxy.prelaunch:
+            try:
+                self.host.connect_live(container)
+            except ContainerHostRefused as error:
+                return str(error) or "Docker refused the website connection."
+        return None
+
     def switch_route(self, action: steps.Switch) -> Event:
+        if (action.empty_data or action.write_database) and (
+            refusal := self.connect_live(lane_at_address(action.web_address), action.container, private=action.private)
+        ):
+            return steps.CheckRefused(action.container, refusal)
         try:
             answer = self.proxy.switch(
                 action.web_address,

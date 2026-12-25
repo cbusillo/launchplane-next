@@ -325,16 +325,14 @@ Staff testing follows the product's recorded sandbox qualifications. [Testing ac
 ## Production jobs
 
 Declare `odoo.production_jobs` to run Odoo's active scheduled actions, including its mail queue, on the production lane.
-An empty declaration runs jobs with the lane's database and filestore and keeps outside connections closed.
-A release stops the original jobs part before it freezes the web part and database. After the public route passes its check,
-the release starts the jobs part for the serving build. If the original build returns, its jobs wait for the public check too.
-Docker can restart the previously checked serving jobs part. A part stopped by a release stays stopped.
-Lane status reports a missing or stopped jobs part or its stopped outside connections.
+A Live site and its jobs may reach the public internet, their own database on their own server, and only the local
+machines named by the product. Before going Live, enforce the private-address restrictions on the server and its
+network, including access to the server itself. A Docker bridge alone does not enforce them.
 
-Under `production_jobs.connections`, give each destination a name and a hostname. Set the port for services that
-use a port other than 443. Give public TLS destinations a fixed public IPv4 address and a TLS hostname.
-For a service with changing addresses, use an approved relay with a stable address. A private TCP relay, including SMTP
-with STARTTLS, uses a declared private address and a dedicated port. Only the production jobs part can use these routes.
+The worker connects the checked site to its own bridge just before switching. Its jobs join after the public check.
+Retry checks the connection before reopening the site or restarting jobs. The database stays on its internal network.
+Prelaunch, update copies, Testing and previews get no Live bridge. Testing keeps its approved test services.
+A release stops the original jobs before freezing the site and database. If the original returns, its jobs wait for the public check too.
 
 Under `production_jobs.settings`, map each application environment variable to a file name under the executor's
 production settings directory at `<product>/production` before the first managed key change. The Director can replace
