@@ -1180,6 +1180,7 @@ class TestHome(TransactionCase):
         home.save_public_checks(self.env, home.public_targets(self.env), {outside.ids[0]: Result(Outcome.HEALTHY, at=now)})
         records(self.env, LaneRegistration).create({"product_id": outside.id, "name": "testing"})
         working = self._move(products["rolling-out"], stands="working")
+        answer.requests.append(requests.with_history(working))
         original = self._move(products["failed-update"])
         failed = self._move(products["failed-update"], stands="failed", release_original="failed-update-web")
         self._move(products["failed-update"], stands="cancelled")
