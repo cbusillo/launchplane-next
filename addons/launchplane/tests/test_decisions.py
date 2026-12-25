@@ -245,7 +245,7 @@ class TestDecisions(TransactionCase):
                 ("an empty volume", [], [], "holds 0 of them"),
                 ("the volume of a site that shares its build's files", names[:16], [], "holds 16 of them"),
                 ("three of twenty files lost", names[3:], [], "holds 17 of them"),
-                ("damaged files", names, names[10:], "8 could not be read or do not match"),
+                ("a damaged file at each end of the volume", names, [names[0], names[18]], "2 could not be read or do not match"),
             )
             for label, kept, damaged, refusal in cases:
                 rmtree(volume, ignore_errors=True)

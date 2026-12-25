@@ -167,9 +167,10 @@ Every Odoo lane gets this one check: first start, restore, release, rollback and
 
 The file part catches a files volume that is missing, empty, unreadable, incomplete or paired with other data. It lists the volume's folders and reads no file but the sixteen. In an emulated x86 container on a laptop, with the cache warm, a volume of 1,024,000 empty files took 1.2 s to list and match, and the process peaked at 430 MiB. A cold disk and a real site were not measured.
 
-A site may hold a few rows whose file was lost long ago. A faithful copy of it passes, because one in ten is the line. Three things therefore pass that the check cannot tell from a correct pair:
+A site may hold a few rows whose file was lost long ago. A faithful copy of it passes while no more than one in ten is lost. A site with fewer than ten files may have lost none. Four things therefore pass that the check cannot tell from a correct pair:
 
-- a copy that lost under one in ten of its files. The overlay copy, the verified backup and the takeover's load each prove their own copy.
+- a copy that lost no more than one in ten of its files. The overlay copy, the verified backup and the takeover's load each prove their own copy.
+- damage in a file the check did not read.
 - the volume of another site that holds nine in ten of the same files, as two new sites of one build do.
 - any volume, when the database names no file, as when its attachments are kept in the database.
 
