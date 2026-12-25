@@ -3,7 +3,6 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, call
 
 import pytest
-from pydantic import ValidationError
 
 from launchplane.act import Lanes, ReleaseWriteCheck, Stopped
 from launchplane.container_host import ContainerHost, data_set_labels
@@ -18,20 +17,12 @@ from launchplane.telling import NOBODY, Witness
 from launchplane.worker import Worker
 from tests.bed_odoo import ADMIN_PASSWORD
 from tests.given_secrets import GivenSecrets
-from tests.odoo_product import ATTACHMENT, ATTACHMENT_BYTES, TK, first_start_product
+from tests.odoo_product import TK, first_start_product
 from tests.pretend_host import D1, EARLIER, GENERATION, SINCE, Given, lanes_on
 from tests.recorded_git_host import RUN
 from tests.recording_docker import RecordingContainer, RecordingDocker
 from tests.test_container_host import read
 from tests.test_odoo_kind import BUILD_A, D1_WITH_FILES, OLD_WITH_FILES, SERVING
-
-
-def test_a_description_can_supply_the_bytes_its_unattended_first_start_checks() -> None:
-    product = first_start_product()
-    assert product.odoo is not None and product.odoo.first_start is not None
-    assert product.odoo.first_start.attachment == ATTACHMENT_BYTES
-    with pytest.raises(ValidationError, match="SHA-256"):
-        first_start_product(b"other bytes")
 
 
 @pytest.mark.parametrize("product", [first_start_product(), TK, Product()], ids=["opt-in", "legacy", "website"])
@@ -50,19 +41,18 @@ def test_only_an_opted_in_first_move_initializes_before_web_and_repeats_leave_it
     assert not actions
 
 
-def test_factory_password_is_gone_when_the_attachment_and_completion_row_commit() -> None:
+def test_factory_password_is_gone_when_the_completion_row_commits() -> None:
     odoo = first_start_product().odoo
     assert odoo is not None
     transaction = odoo.initialize("one")[-1].split("<<'ODOO'\n")[1].removesuffix("ODOO\n")
     env = MagicMock()
     factory = SimpleNamespace(password=ADMIN_PASSWORD)
-    attachment, parameters = Mock(), Mock()
+    parameters = Mock()
     env.ref.return_value = factory
-    env.__getitem__.side_effect = {"ir.attachment": attachment, "ir.config_parameter": parameters}.__getitem__
+    env.__getitem__.side_effect = {"ir.config_parameter": parameters}.__getitem__
 
     def commit() -> None:
         assert factory.password != ADMIN_PASSWORD
-        attachment.create.assert_called_once_with({"name": ATTACHMENT, "raw": ATTACHMENT_BYTES})
         parameters.set_str.assert_called_once_with("launchplane.first_start", "one")
 
     env.cr.commit.side_effect = commit

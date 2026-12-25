@@ -3669,10 +3669,8 @@ class TestReleaseReviews(HttpCase):
                 "holder_name": "Private fixture holder",
             }
         )
-        payload = b"Public fixture attachment"
         attachments = self.env["ir.attachment"]
         with TemporaryDirectory() as folder, patch.object(type(attachments), "_filestore", return_value=folder):
-            marker = attachments.create({"name": "import-marker", "raw": payload})
             private = attachments.create({"name": "private-note", "raw": b"Private fixture data"})
             picture = (Path(__file__).parents[1] / "static/description/icon.png").read_bytes()
             attrs = {"name": "fixture picture", "raw": picture, "public": True}
@@ -3684,8 +3682,6 @@ class TestReleaseReviews(HttpCase):
             self.assertTrue(private_file.is_file())
             context: dict[str, object] = {
                 "env": self.env,
-                "marker_name": str(marker["name"]),
-                "marker_digest": sha256(payload).hexdigest(),
                 "declared": {"res.partner": {"function": "Fixture role"}},
                 "photo_rules": {},
                 "image_detail": "/fixture/1",
@@ -3711,7 +3707,6 @@ class TestReleaseReviews(HttpCase):
             self.assertFalse(field_file.exists())
             self.assertFalse(message_photo.exists())
             self.assertFalse(private_file.exists())
-            self.assertEqual(bytes(marker["raw"]), payload)
             self.assertEqual(partner["function"], "Fixture role")
             self.assertTrue(bank.exists())
             self.assertEqual(bank["account_number"], f"fixture-{bank.id}")

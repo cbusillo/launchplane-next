@@ -807,8 +807,6 @@ def move_check(move: Move, candidate: RunningInstance) -> Check:
         address = move.public_address if production else f"https://{move.target.public_host or move.lane.web_address}"
         url = urlsplit(address)._replace(path=odoo.website_path).geturl() if address else None
         check = replace(check, website_url=url, match_origin=production)
-    if move.first_production and move.placed_data and odoo:
-        check = replace(check, command=odoo.check_data([], schema=True, stable=True))
     return check
 
 
