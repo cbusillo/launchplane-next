@@ -15,8 +15,12 @@ def proposed_rule(
     selected_events: bool = True,
     other: str | None = None,
     options: dict[str, object] | None = None,
+    repeated: dict[str, object] | None = None,
+    events_path: str = "PathPrefix(`/websocket`)",
 ) -> dict[str, object]:
     names = ("web@file", "events@file") if selected_events else ("web@file",)
+    if repeated is not None:
+        names = (*names, "again@file")
     site = Site(
         product="fixture",
         docker_id="fixture",
@@ -31,7 +35,9 @@ def proposed_rule(
     web: dict[str, object] = {"rule": host_rule, "entryPoints": ["websecure"], "status": "enabled", "service": "web"}
     routers: dict[str, dict[str, object]] = {"web@file": web}
     if selected_events:
-        routers["events@file"] = web | {"rule": f"{host_rule} && PathPrefix(`/websocket`)", "service": "events"}
+        routers["events@file"] = web | {"rule": f"{host_rule} && {events_path}", "service": "events"}
+    if repeated is not None:
+        routers["again@file"] = web | repeated
     if other is not None:
         routers["custom@file"] = web | {"rule": other, "priority": 700}
     services = {
@@ -59,10 +65,33 @@ def test_the_override_refuses_to_overtake_an_unknown_ingress_rule() -> None:
     with pytest.raises(PreparationError, match="overlapping router custom"):
         proposed_rule(other="HostRegexp(`.+`) && PathPrefix(`/web/database`)")
 
+    with pytest.raises(PreparationError, match="overlapping router custom"):
+        proposed_rule(other="Host(`another.example.invalid`) && Path(`/a`) || PathPrefix(`/`)")
+
     assert proposed_rule(other="Host(`another.example.invalid`)")
+    assert proposed_rule(other="Host(`another.example.invalid`) && (Path(`/websocket`) || PathPrefix(`/websocket/`))")
 
 
 @pytest.mark.parametrize("options", [{"passHostHeader": False}, {"serversTransport": "custom@file"}])
 def test_the_override_does_not_drop_a_legacy_transport_policy(options: dict[str, object]) -> None:
     with pytest.raises(PreparationError, match="custom load balancer options"):
         proposed_rule(options=options)
+
+
+def test_two_legacy_routers_to_the_same_page_do_not_stop_the_move() -> None:
+    events = "(Path(`/websocket`) || PathPrefix(`/websocket/`))"
+
+    assert proposed_rule(repeated={}, events_path=events) == proposed_rule(events_path=events)
+
+
+@pytest.mark.parametrize(
+    ("difference", "reason"),
+    [
+        ({"service": "events"}, "intended Compose listener"),
+        ({"middlewares": ["private"]}, "differing path, TLS or middleware policy"),
+        ({"tls": {"options": "strict"}}, "differing path, TLS or middleware policy"),
+    ],
+)
+def test_a_second_legacy_router_with_its_own_policy_is_not_dropped(difference: dict[str, object], reason: str) -> None:
+    with pytest.raises(PreparationError, match=reason):
+        proposed_rule(repeated=difference)

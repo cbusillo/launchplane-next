@@ -78,6 +78,11 @@ class Site(BaseModel):
     def rule_name(self) -> str:
         return f"launchplane-{self.product}"
 
+    @property
+    def web_rules(self) -> tuple[str, ...]:
+        host = f"Host(`{self.hostname}`)"
+        return host, f"{host} && PathPrefix(`/`)"
+
 
 class Router(LoadedRouter):
     priority: int = 0
@@ -100,6 +105,11 @@ class LegacyService(BaseModel):
 class Ingress(BaseModel):
     routers: dict[str, Router]
     services: dict[str, LegacyService | dict[str, object]]
+
+
+def events_rules(hostname: str) -> tuple[str, ...]:
+    host = f"Host(`{hostname}`)"
+    return f"{host} && PathPrefix(`/websocket`)", f"{host} && (Path(`/websocket`) || PathPrefix(`/websocket/`))"
 
 
 def qualify(value: str, name: str) -> str:
@@ -147,11 +157,11 @@ def ingress_rule(host: ContainerHost, site: Site, web_ip: IPv4Address, *, cut: b
     ingress = Ingress.model_validate_json(answer.output)
     match = f"Host(`{site.hostname}`)"
     selected = {name: router for name, router in ingress.routers.items() if name in site.routers and "@" in name}
-    web_router = next((row for row in selected.values() if row.rule in (match, f"{match} && PathPrefix(`/`)")), None)
+    web_router = next((row for row in selected.values() if row.rule in site.web_rules), None)
     if web_router is None or len(selected) != len(site.routers):
-        refuse("Select the existing full-host ingress router and its events router if present.")
-    if len(selected) != 1 + site.events:
-        refuse("Select one dedicated legacy events router when events are enabled, or disable the separate events listener.")
+        refuse("Select the existing full-host ingress routers and any events routers.")
+    if site.events != any(row.rule in events_rules(site.hostname) for row in selected.values()):
+        refuse("Select a dedicated legacy events router when events are enabled, or disable the separate events listener.")
     installed = ingress.routers.get(f"{site.rule_name}@file")
     if cut != (installed is not None) or (installed and (installed.rule != match or installed.status != RouteStatus.ENABLED)):
         refuse("The ingress override is missing, inactive, or already installed. Use stage before and check after the cut.")
@@ -199,7 +209,11 @@ def check_competing(site: Site, ingress: Ingress, selected: dict[str, Router], w
             and set(other.listeners).intersection(web_router.listeners)
         ):
             literal = re.match(r"^Host\(`([a-zA-Z0-9.-]+)`\)(?:$| && )", other.rule)
-            if literal is None or literal[1].lower() == site.hostname or "||" in other.rule:
+            if (
+                literal is None
+                or literal[1].lower() == site.hostname
+                or ("||" in other.rule and other.rule not in events_rules(literal[1]))
+            ):
                 refuse(f"The ingress operator must account for overlapping router {name}.")
 
 
@@ -228,7 +242,7 @@ def router_policy(
         ):
             refuse(f"The ingress operator must preserve the custom load balancer options for {name}.")
         target = urlsplit(service.load_balancer.servers[0].url)
-        port = site.web_port if router is web_router else events_port_for(site.web_port)
+        port = site.web_port if router.rule in site.web_rules else events_port_for(site.web_port)
         if (
             router.status != RouteStatus.ENABLED
             or target.scheme != "http"
@@ -245,10 +259,7 @@ def router_policy(
             or router.listeners != web_router.listeners
             or router.tls != web_router.tls
             or [qualify(each, name) for each in router.middlewares] != middleware
-            or (
-                router is not web_router
-                and (not site.events or router.rule != f"Host(`{site.hostname}`) && PathPrefix(`/websocket`)")
-            )
+            or router.rule not in (*site.web_rules, *events_rules(site.hostname))
         ):
             refuse("The ingress operator must preserve this site's differing path, TLS or middleware policy.")
     tls = web_router.tls
