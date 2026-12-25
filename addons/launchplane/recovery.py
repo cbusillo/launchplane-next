@@ -161,7 +161,8 @@ def retry_pending(row: MoveRequest) -> bool:
 
 
 def maintenance_request(owner: MoveRequest, latest: MoveRequest) -> MoveRequest:
-    replacement: MoveRequest = owner["replaced_by_id"]
+    closed: MoveRequest = owner if owner["replaced_by_id"] else owner["release_review_id"]["baseline_id"]
+    replacement: MoveRequest = closed["replaced_by_id"]
     if replacement.stands in ACTIVE and RequestStore.owns_closed_site(replacement):
         return replacement
     if (

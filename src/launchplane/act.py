@@ -900,7 +900,7 @@ class Lanes:
                 judged_work=Work.END_MAINTENANCE if placed_data else None,
             )
             self.finish_control_barrier(write_barrier, result, original_instance)
-        self.wait_after_release_recovery(target, generation, attempt, witness, result, deferred)
+        self.wait_after_release_recovery(target, generation, attempt, witness, result, None if source_stays_closed else deferred)
         return result
 
     def control_barrier(self, target: LaneBuild, generation: str, *, backed: bool) -> ControlWriteBarrier | None:

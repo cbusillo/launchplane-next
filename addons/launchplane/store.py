@@ -748,14 +748,14 @@ class RequestStore:
 
     @classmethod
     def checked_acceptance(
-        cls, previous: MoveRequest, *, missing_acceptance: str = NO_EARLIER_ACCEPTANCE, to_run_again: bool = False
+        cls, previous: MoveRequest, *, missing_acceptance: str = NO_EARLIER_ACCEPTANCE, leaving: str = ""
     ) -> MoveRequest:
         product = previous["product_id"]
         client = product["client_id"]
-        replaced: set[str] = set()
+        unusable: set[str] = set()
         while previous:
-            if to_run_again and cls.production_switch(previous, Stands.REPLACED):
-                replaced.add(str(previous.build))
+            if leaving and cls.production_switch(previous, Stands.REPLACED):
+                unusable.update((str(previous.build), leaving))
             previous = cls.settings_origin(previous)
             target = previous["rollback_to_id"] or previous
             if not target["release_review_id"]:
@@ -770,7 +770,7 @@ class RequestStore:
                 break
             if review["client_id"] != client:
                 break
-            if target.stands == Stands.DONE and review.decision == "accept" and target.build not in replaced:
+            if target.stands == Stands.DONE and review.decision == "accept" and target.build not in unusable:
                 return target
             previous = cls.release_baseline(previous, review, missing_acceptance)
         raise Refused(missing_acceptance)
@@ -794,7 +794,8 @@ class RequestStore:
         original = cls.build_origin(original)
         review = cls.review_binding(original)
         missing = KEEPS_HOTFIX if rejected_hotfix else NO_EARLIER_ACCEPTANCE
-        return cls.checked_acceptance(cls.release_baseline(original, review, missing), missing_acceptance=missing, to_run_again=True)
+        baseline = cls.release_baseline(original, review, missing)
+        return cls.checked_acceptance(baseline, missing_acceptance=missing, leaving=str(original.build))
 
     @staticmethod
     def address_only(review: ReleaseReview) -> bool:

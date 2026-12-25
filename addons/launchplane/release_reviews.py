@@ -80,7 +80,7 @@ from .reviews import (
     uses_standing_acceptance,
 )
 from .self_move import BedLanes, InvitationRefresh
-from .store import RequestStore, lock_lane, lock_requests, try_lane_turn, was_review_testing_replaced
+from .store import KEEPS_HOTFIX, RequestStore, lock_lane, lock_requests, try_lane_turn, was_review_testing_replaced
 
 REVIEW_LIMIT = 4000
 REVIEW_WINDOW = timedelta(hours=24)
@@ -1473,6 +1473,7 @@ def client_release_message(reason: JsonValue, actor: JsonValue, *, decision_stat
         ),
         "Production changed. Check the current release and retry.": "Your live site changed. Reload and look again.",
         HOTFIX_LIVE: "This fix is already live. Choose Keep this fix or Reject.",
+        KEEPS_HOTFIX: "There is no earlier release to go back to, so your live site keeps this fix.",
         RELEASE_NOW_ENDED: RELEASE_NOW_ENDED,
         RELEASE_RESCHEDULED: RELEASE_RESCHEDULED,
         "This temporary hotfix has already been reviewed or replaced.": "This fix was already decided or replaced.",

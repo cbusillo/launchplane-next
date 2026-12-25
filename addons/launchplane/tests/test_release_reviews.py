@@ -6678,10 +6678,14 @@ class TestReleaseReviews(HttpCase):
     def test_a_rejected_hotfix_never_goes_back_to_a_build_its_replaced_request_failed_with(self) -> None:
         fixture = self._rollback_fixture()
         replaced = fixture.original
-        replaced.write({"build": fixture.target.build, "settings_source_id": fixture.target.id, "stands": Stands.REPLACED})
+        replaced.stands = Stands.REPLACED
         self.assertEqual(self.store.checked_acceptance(replaced), fixture.target)
+        earlier_build = str(fixture.target.build)
         with cast(TestCase, self).assertRaisesRegex(Refused, escape(KEEPS_HOTFIX)):
-            self.store.checked_acceptance(replaced, missing_acceptance=KEEPS_HOTFIX, to_run_again=True)
+            self.store.checked_acceptance(replaced, missing_acceptance=KEEPS_HOTFIX, leaving=earlier_build)
+        replaced.write({"build": earlier_build, "settings_source_id": fixture.target.id})
+        with cast(TestCase, self).assertRaisesRegex(Refused, escape(KEEPS_HOTFIX)):
+            self.store.checked_acceptance(replaced, missing_acceptance=KEEPS_HOTFIX, leaving="another build")
 
     def _first_live_rollback_fixture(self, director: models.BaseModel) -> RollbackFixture:
         fixture = self._rollback_fixture()

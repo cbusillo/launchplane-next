@@ -1465,7 +1465,8 @@ def test_only_the_instance_holding_the_data_stays_before_a_closed_site_is_copied
     assert updating.stale_sibling(replace(lane, instances=(winner,), background_services=()), "winner") is None
 
 
-def test_a_failed_replacement_never_reopens_the_site_it_replaces(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("backup_waits", [False, True], ids=["check fails after the merge", "backup cannot be read"])
+def test_a_failed_replacement_never_reopens_the_site_it_replaces(monkeypatch: pytest.MonkeyPatch, backup_waits: bool) -> None:
     target = BUILD_A.model_copy(update={"lane": "production"})
     lanes, proxy, old = serving(target)
     mount_release_overlays(monkeypatch, proxy)
@@ -1501,8 +1502,12 @@ def test_a_failed_replacement_never_reopens_the_site_it_replaces(monkeypatch: py
 
     def fail_after_the_merge(container: str) -> None:
         checks.append(container)
-        if len(checks) == 2:
+        if len(checks) == 2 and not backup_waits:
             proxy.failing.add(container)
+
+    def verify(_action: steps.VerifyReleaseBackup) -> None:
+        if backup_waits:
+            raise HostBackupWaiting(BackupRefusal.UNREAD)
 
     proxy.while_checking = fail_after_the_merge
     fix = candidate.model_copy(update={"build": "fixture@sha256:" + "c" * 64})
@@ -1512,7 +1517,7 @@ def test_a_failed_replacement_never_reopens_the_site_it_replaces(monkeypatch: py
         LATER,
         2,
         Witness(generation=LATER, attempt=2),
-        backup=(11, Mock()),
+        backup=(11, verify),
         original=TK,
         original_instance=replaced,
         writes=writes,
@@ -1520,7 +1525,7 @@ def test_a_failed_replacement_never_reopens_the_site_it_replaces(monkeypatch: py
         source_stays_closed=True,
     )
 
-    assert result.outcome is Outcome.CHECK_FAILED
+    assert result.outcome is (Outcome.NOT_UPDATED if backup_waits else Outcome.CHECK_FAILED)
     assert updating.STAYS_CLOSED in str(result.error)
     assert proxy.loaded_to(public_address) == BACK_SOON
     assert proxy.host.instances[old].state is InstanceState.STOPPED
