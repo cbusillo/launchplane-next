@@ -990,7 +990,7 @@ class RequestStore:
             addresses=addresses,
             temporary_hotfix=not original and bool(review.temporary_hotfix),
             switch_recorded=row.release_verdict == Verdict.COMMITTED,
-            replaces_switched=cls.production_switch(review["baseline_id"], Stands.REPLACED),
+            owns_closed_site=cls.owns_closed_site(row),
         )
 
     @classmethod
@@ -1078,11 +1078,19 @@ class RequestStore:
             return RELEASE_HELD
         return None if hold_revision == release_hold_revision(product) else RELEASE_HOLD_CHANGED
 
+    # A hotfix owns the closed site from the moment the switched release it replaces names it. A hold cannot stop it then.
+    @classmethod
+    def owns_closed_site(cls, row: MoveRequest) -> bool:
+        review = row["release_review_id"]
+        closed = review["baseline_id"]
+        replaces = review.temporary_hotfix and not row["rollback_of_id"] and cls.production_switch(closed, Stands.REPLACED)
+        return bool(replaces and closed["replaced_by_id"] == row)
+
     def release_permission(self, generation: str, *, starting: bool = True) -> str | None:
         with self.transaction() as env:
             row = records(env, MoveRequest).search([("generation", "=", generation)], limit=1)
             refusal = self.check_release(row)
-            if refusal or not starting:
+            if refusal or not starting or self.owns_closed_site(row):
                 return refusal
             hotfix = not row["rollback_of_id"] and row["release_review_id"].temporary_hotfix
             return self.hold_refusal(row["product_id"], row["hotfix_hold_revision"] if hotfix else "")
@@ -1803,6 +1811,7 @@ class RequestStore:
             or not (row["release_review_id"] or row["rollback_to_id"] or row["settings_source_id"])
             or row["hotfix_hold_revision"]
             or not row["product_id"].releases_held
+            or RequestStore.owns_closed_site(row)
         ):
             return False
         row.write(

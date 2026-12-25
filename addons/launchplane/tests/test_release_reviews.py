@@ -146,9 +146,9 @@ from ..boundary import process_secrets
 from ..controllers import current
 from ..home import LaneCheck, Observed, request_problem
 from ..hosts import Host
-from ..moves import cancellation_permission
+from ..moves import can_park_held_release, cancellation_permission
 from ..operations import Call, Operation, Reply, perform_for_actor
-from ..recovery import HotfixTarget, LaneRecovery, hotfix_target, progress
+from ..recovery import HotfixTarget, LaneRecovery, hotfix_target, maintenance_request, progress
 from ..release_reviews import ReleaseReading, ReviewNotReady
 from ..reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
 from ..requests import AttemptRecord, EventRecord, MoveRequest, client_time, records
@@ -5826,8 +5826,16 @@ class TestReleaseReviews(HttpCase):
             source.database_write_position.return_value = "postgres 7|1.5|12"
             opened = hotfix.hotfix_from_session(actor, values)
             self.assertEqual(opened.status, 202, opened.body)
+            self.assertEqual(hotfix.hotfix_from_session(actor, values | {"key": "pressed-again"}).status, 409)
 
         replacement = records(self.env, MoveRequest).browse(cast(int, cast(dict[str, JsonValue], opened.body)["request"]))
+        self.assertEqual(maintenance_request(parked, parked), replacement)
+        self.assertFalse(can_park_held_release(replacement))
+        self.product.sudo().releases_held = True
+        generation = str(replacement.generation)
+        self.assertEqual(self.store.release_permission(generation), self.store.release_permission(generation, starting=False))
+        self.assertFalse(self.store.wait_for_release_hold(replacement, datetime.now(UTC).replace(tzinfo=None)))
+        self.product.sudo().releases_held = False
         self.assertEqual(parked.stands, Stands.REPLACED)
         self.assertEqual(parked["replaced_by_id"], replacement)
         self.assertEqual(replacement["release_review_id"]["baseline_id"], parked)
@@ -5838,7 +5846,7 @@ class TestReleaseReviews(HttpCase):
         worker = object.__new__(BedLanes)
         worker.store = self.store
         witness = Witness(generation=str(replacement.generation), attempt=1)
-        self.assertTrue(accepted.replaces_switched)
+        self.assertTrue(accepted.owns_closed_site)
         copied_from, _, closed = worker.release_source(accepted, lane, Verdict.NONE, witness)
         self.assertEqual((copied_from, closed), (winner, parked.generation))
         self.assertFalse(self.store.replaced_an_accepted_release(replacement))
