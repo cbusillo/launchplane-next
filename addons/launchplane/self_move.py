@@ -616,7 +616,7 @@ class BedLanes(Lanes):
                     check_website=not accepted.rollback,
                     requested_rollback=accepted.rollback,
                     closed_generation=closed_generation,
-                    source_stays_closed=self.replaces_switched_release(accepted, witness.generation),
+                    source_stays_closed=accepted.temporary_hotfix and accepted.replaces_switched,
                     replacing_unhealthy=accepted.rollback or accepted.temporary_hotfix,
                     first_live_release=accepted.first_live_release,
                     check_host_backup=check_host_backup,
@@ -1209,14 +1209,6 @@ class BedLanes(Lanes):
     @staticmethod
     def owns_maintenance(route: LaneRoute, witness: Witness) -> bool:
         return route.in_maintenance and route.installed_by.partition(" ")[0] == witness.generation
-
-    # Read from the record on every pass, so a restarted worker still knows what it must leave closed.
-    def replaces_switched_release(self, accepted: AcceptedRelease, generation: str) -> bool:
-        if not accepted.temporary_hotfix:
-            return False
-        with self.store.transaction() as env:
-            row = records(env, MoveRequest).search([("generation", "=", generation)], limit=1)
-            return RequestStore.production_switch(row["release_review_id"]["baseline_id"], Stands.REPLACED)
 
     def release_source(self, accepted: AcceptedRelease, lane: LaneReading, verdict: Verdict, witness: Witness) -> ReleaseSource:
         original = accepted.temporary_hotfix and lane.route.in_maintenance and not self.owns_maintenance(lane.route, witness)

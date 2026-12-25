@@ -159,7 +159,7 @@ def admit_rollback(env: api.Environment, name: str, number: int, digest: str, ac
     )
     if finished and rejection is None:
         return rollback_reply(finished)
-    target = RequestStore.rollback_target(original)
+    target = RequestStore.rollback_target(original, rejected_hotfix=rejection is not None)
     observed_after = last_switch(product)
     reading = read_production(env, product)
     store = RequestStore(env.registry, Gate(process_secrets), host_id=reading.host_id or None)
@@ -201,7 +201,7 @@ def keep_rollback(
         previous = replay(env, product, original, digest, actor)
         if previous and (rejection is None or not retryable_rejection(previous)):
             return previous.ids[0]
-        target = store.rollback_target(original)
+        target = store.rollback_target(original, rejected_hotfix=rejection is not None)
         review = store.review_binding(target)
         if not try_lane_turn(env, name, "production"):
             raise ReviewNotReady("Waiting for the production lane worker to finish.", "Lane worker")

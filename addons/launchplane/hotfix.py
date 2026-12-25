@@ -43,7 +43,7 @@ from .reports import Product, release_hold_revision
 from .requests import MoveRequest, RequestKey, records
 from .reviews import REVIEW_REPLACED, ReleaseReview, existing_decision, review_lock
 from .rollback import admit_rollback, observe_hotfix, rejection_key, signed_in_director
-from .store import NO_EARLIER_ACCEPTANCE, RequestStore, lock_lane, lock_request_key, lock_requests, try_lane_turn
+from .store import RequestStore, lock_lane, lock_request_key, lock_requests, try_lane_turn
 
 
 def hotfix_reply(row: MoveRequest, *, replayed: bool = False) -> Reply:
@@ -108,7 +108,9 @@ def keep_hotfix(reading: ReleaseReading, reason: str, digest: str, actor: int, h
         row = admit_accepted(store, review, proof, actor, hold_revision=hold_revision, closed_handover=bool(source))
         if source:
             row.release_original = source
-            review["baseline_id"].filtered(lambda closed: closed.stands == Stands.REPLACED).replaced_by_id = row
+            closed: MoveRequest = review["baseline_id"]
+            if closed.stands == Stands.REPLACED:
+                closed.replaced_by_id = row
         records(env, RequestKey).create({"digest": digest, "request_id": row.id})
         return hotfix_reply(row)
 
@@ -152,9 +154,6 @@ def require_unchanged_writer(source: ContainerHost, failed: MoveRequest, pair: D
         raise Refused("Could not confirm the database that took production writes. Open the request.")
 
 
-KEEPS_HOTFIX = "No earlier release accepted by this Client exists to go back to, so the live site keeps this hotfix."
-
-
 def check_client_decision(review: ReleaseReview) -> MoveRequest:
     if not review.temporary_hotfix or not review._is_current():  # pyright: ignore[reportPrivateUsage]
         raise Refused(REVIEW_REPLACED)
@@ -165,12 +164,7 @@ def decide_hotfix(env: api.Environment, review: ReleaseReview, decision: str, re
     product = str(review["product_id"].name)
     row = check_client_decision(review)
     if decision == "reject":
-        try:
-            return admit_rollback(env, product, row.ids[0], rejection_key(review), env.uid, rejection=reason)
-        except Refused as error:
-            if str(error) != NO_EARLIER_ACCEPTANCE:
-                raise
-            raise Refused(KEEPS_HOTFIX) from error
+        return admit_rollback(env, product, row.ids[0], rejection_key(review), env.uid, rejection=reason)
     actor, number = env.uid, review.ids[0]
     observed_after = last_switch(review["product_id"])
     store, active = observe_hotfix(env, review)

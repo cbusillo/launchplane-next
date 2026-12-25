@@ -155,7 +155,15 @@ from ..requests import AttemptRecord, EventRecord, MoveRequest, client_time, rec
 from ..reviews import RELEASE_REJECTED, ReleaseReview
 from ..self_move import BedLanes, InvitationRefresh, release_backup_check
 from ..snapshot_retention import prune_snapshots
-from ..store import NO_EARLIER_ACCEPTANCE, RequestStore, is_testing_held, lock_requests, set_testing_hold, try_lane_turn
+from ..store import (
+    KEEPS_HOTFIX,
+    NO_EARLIER_ACCEPTANCE,
+    RequestStore,
+    is_testing_held,
+    lock_requests,
+    set_testing_hold,
+    try_lane_turn,
+)
 from .test_boundary import reader_key
 
 BUILD = f"fixture@sha256:{'a' * 64}"
@@ -5761,7 +5769,7 @@ class TestReleaseReviews(HttpCase):
         worker = object.__new__(BedLanes)
         worker.store = self.store
         witness = Witness(generation=str(replacement.generation), attempt=1)
-        self.assertTrue(worker.replaces_switched_release(accepted, witness.generation))
+        self.assertTrue(accepted.replaces_switched)
         copied_from, _, closed = worker.release_source(accepted, lane, Verdict.NONE, witness)
         self.assertEqual((copied_from, closed), (winner, parked.generation))
         self.assertFalse(self.store.replaced_an_accepted_release(replacement))
@@ -6589,6 +6597,14 @@ class TestReleaseReviews(HttpCase):
         )
         self.assertEqual(self.store.rollback_target(row), fixture.target)
         self.assertFalse(review._is_current())  # pyright: ignore[reportPrivateUsage]
+
+    def test_a_rejected_hotfix_never_goes_back_to_a_build_its_replaced_request_failed_with(self) -> None:
+        fixture = self._rollback_fixture()
+        replaced = fixture.original
+        replaced.write({"build": fixture.target.build, "settings_source_id": fixture.target.id, "stands": Stands.REPLACED})
+        self.assertEqual(self.store.checked_acceptance(replaced), fixture.target)
+        with cast(TestCase, self).assertRaisesRegex(Refused, escape(KEEPS_HOTFIX)):
+            self.store.checked_acceptance(replaced, missing_acceptance=KEEPS_HOTFIX, to_run_again=True)
 
     def _first_live_rollback_fixture(self, director: models.BaseModel) -> RollbackFixture:
         fixture = self._rollback_fixture()

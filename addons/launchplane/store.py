@@ -113,6 +113,7 @@ from .reviews import RELEASE_REJECTED, ReleaseReview, current_review, review_loc
 from .status import lane_owners
 
 NO_EARLIER_ACCEPTANCE = "There is no earlier verified release accepted by the current Client."
+KEEPS_HOTFIX = "No earlier release accepted by this Client is left to go back to, so the live site keeps this hotfix."
 
 
 def lock_request_key(env: api.Environment, digest: str) -> None:
@@ -746,10 +747,15 @@ class RequestStore:
         return review
 
     @classmethod
-    def checked_acceptance(cls, previous: MoveRequest, *, missing_acceptance: str = NO_EARLIER_ACCEPTANCE) -> MoveRequest:
+    def checked_acceptance(
+        cls, previous: MoveRequest, *, missing_acceptance: str = NO_EARLIER_ACCEPTANCE, to_run_again: bool = False
+    ) -> MoveRequest:
         product = previous["product_id"]
         client = product["client_id"]
+        replaced: set[str] = set()
         while previous:
+            if to_run_again and cls.production_switch(previous, Stands.REPLACED):
+                replaced.add(str(previous.build))
             previous = cls.settings_origin(previous)
             target = previous["rollback_to_id"] or previous
             if not target["release_review_id"]:
@@ -764,13 +770,13 @@ class RequestStore:
                 break
             if review["client_id"] != client:
                 break
-            if target.stands == Stands.DONE and review.decision == "accept":
+            if target.stands == Stands.DONE and review.decision == "accept" and target.build not in replaced:
                 return target
-            previous = cls.release_baseline(previous, review)
+            previous = cls.release_baseline(previous, review, missing_acceptance)
         raise Refused(missing_acceptance)
 
     @staticmethod
-    def release_baseline(row: MoveRequest, review: ReleaseReview) -> MoveRequest:
+    def release_baseline(row: MoveRequest, review: ReleaseReview, missing_acceptance: str = NO_EARLIER_ACCEPTANCE) -> MoveRequest:
         previous: MoveRequest = review["baseline_id"]
         if (
             not previous
@@ -779,15 +785,16 @@ class RequestStore:
             or previous.build != review.baseline
             or previous.ids[0] >= row.ids[0]
         ):
-            raise Refused(NO_EARLIER_ACCEPTANCE)
+            raise Refused(missing_acceptance)
         return previous
 
     @classmethod
-    def rollback_target(cls, original: MoveRequest) -> MoveRequest:
+    def rollback_target(cls, original: MoveRequest, *, rejected_hotfix: bool = False) -> MoveRequest:
         cls.check_source(original)
         original = cls.build_origin(original)
         review = cls.review_binding(original)
-        return cls.checked_acceptance(cls.release_baseline(original, review))
+        missing = KEEPS_HOTFIX if rejected_hotfix else NO_EARLIER_ACCEPTANCE
+        return cls.checked_acceptance(cls.release_baseline(original, review, missing), missing_acceptance=missing, to_run_again=True)
 
     @staticmethod
     def address_only(review: ReleaseReview) -> bool:
@@ -983,6 +990,7 @@ class RequestStore:
             addresses=addresses,
             temporary_hotfix=not original and bool(review.temporary_hotfix),
             switch_recorded=row.release_verdict == Verdict.COMMITTED,
+            replaces_switched=cls.production_switch(review["baseline_id"], Stands.REPLACED),
         )
 
     @classmethod
