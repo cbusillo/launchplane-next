@@ -115,10 +115,10 @@ as_postgres=$(command -v gosu || command -v su-exec)
 exec "$as_postgres" postgres bash -e -o pipefail -c "$1" dump "$2" "$3"
 """
 # Run by the serving database's own image inside that database's network, where its stock rules trust a replication client.
-# Its room check counts the practice's peak, four database folders and two filestores, and one more database folder left free.
+# The dump is gone before the files arrive. Keep one extra database folder free for the serving site.
 COPY_SERVING: Final = f"""
 read -r database files <<< "$(du -sk /old /files | cut -f1 | tr '\\n' ' ')"
-needed=$(( 5 * database + 2 * files ))
+needed=$(( 4 * database + (database > files ? database : files) ))
 free=$(df -Pk /practice | awk 'NR == 2 {{print $4}}')
 test "$free" -ge "$needed" || {{ echo $(( (needed - free) / 1024 + 1 )); exit {NO_ROOM}; }}
 pg_basebackup -h 127.0.0.1 -U "$1" -w -D /practice/serving/database -X stream -c fast || exit 23
@@ -130,7 +130,6 @@ export PGDATA=/copy/database
 as_postgres=$(command -v gosu || command -v su-exec)
 "$as_postgres" postgres pg_ctl -o "-c listen_addresses= -c unix_socket_directories=/tmp -c archive_mode=off" -w start >/dev/null
 "$as_postgres" postgres pg_ctl -m fast -w stop >/dev/null
-cp -a /files /copy/files
 """
 # Run by the product's declared image. A dump loads into the same PostgreSQL or a newer one, never an older one.
 PREPARE_COPY: Final = f"""
@@ -229,8 +228,8 @@ def copy_serving_pair(host: ContainerHost, live: StoppedPair, database: str, wor
     copy, files_mount = work.parent / "serving", legacy_mount(live.filestore_path, "/files")
     practice = [Mount("/practice", str(work.parent), type="bind"), legacy_mount(live.database_path, "/old"), files_mount]
     run_loader(host, live.image, ["bash", "-ec", COPY_SERVING, "copy", live.login], practice, work, network=f"container:{database}")
-    run_loader(host, live.image, ["bash", "-ec", SETTLE_COPY], [Mount("/copy", str(copy), type="bind"), files_mount], work)
-    return replace(live, database_path=copy / "database", filestore_path=copy / "files")
+    run_loader(host, live.image, ["bash", "-ec", SETTLE_COPY], [Mount("/copy", str(copy), type="bind")], work)
+    return replace(live, database_path=copy / "database")
 
 
 def load_stopped_pair(

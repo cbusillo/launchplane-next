@@ -1,3 +1,4 @@
+import subprocess
 from pathlib import PurePosixPath
 from unittest.mock import Mock
 
@@ -5,7 +6,7 @@ import pytest
 from docker.errors import DockerException
 
 from launchplane.docker_answers import ContainerHostRefused
-from launchplane.legacy_load import NO_ROOM, StoppedPair, copy_serving_pair, load_stopped_pair
+from launchplane.legacy_load import COPY_SERVING, NO_ROOM, StoppedPair, copy_serving_pair, load_stopped_pair
 from launchplane.storage import DATA, OVERLAY_IMAGE
 
 OLD_IMAGE, DECLARED = "sha256:" + "a" * 64, "postgres:18"
@@ -55,7 +56,9 @@ def test_the_practice_copy_only_reads_the_serving_site_and_only_its_first_step_j
     load_stopped_pair(host, copy, DECLARED, WORK)
     assert host.joined == [f"container:{SERVING_DATABASE}", "none", "none", "none", "none"]
     assert started[2] == (OLD_IMAGE, [str(WORK), str(WORK.parent / "serving" / "database")])
-    assert started[4] == (OVERLAY_IMAGE, [str(WORK), str(WORK.parent / "serving" / "files")])
+    assert started[1] == (OLD_IMAGE, [str(WORK.parent / "serving")])
+    assert started[4] == (OVERLAY_IMAGE, [str(WORK), str(SOURCE.filestore_path)])
+    assert host.writable[4] == [str(WORK)]
 
 
 def test_a_serving_database_that_gives_no_replication_copy_is_named_and_nothing_more_starts() -> None:
@@ -70,3 +73,18 @@ def test_too_little_room_for_the_practice_says_how_much_is_missing() -> None:
     with pytest.raises(ContainerHostRefused, match="needs 331 MB more free room"):
         copy_serving_pair(host, SOURCE, SERVING_DATABASE, WORK)
     assert len(started) == 1
+
+
+@pytest.mark.parametrize(("database", "files"), [(400, 100), (100, 400)])
+def test_only_the_larger_of_dump_and_filestore_overlaps_the_three_databases(database: int, files: int) -> None:
+    peak = max(4 * database, 3 * database + files)
+    room = peak + database
+    probe = """
+du() { printf '%s\\t/old\\n%s\\t/files\\n' "$db" "$file_size"; }
+df() { printf 'header\\ndisk 0 0 %s\\n' "$free"; }
+pg_basebackup() { exit 0; }
+"""
+    for free, expected in ((room - 1, NO_ROOM), (room, 0)):
+        command = f"db={database} file_size={files} free={free}\n" + probe + COPY_SERVING
+        result = subprocess.run(["/bin/bash", "-e"], input=command, text=True, check=False)
+        assert result.returncode == expected

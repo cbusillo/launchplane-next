@@ -146,19 +146,20 @@ data for the throwaway proof. The profile holds no credential values.
 
 Deploy the exact verified build in Testing and request its ordinary release
 review. The worker copies the serving database with `pg_basebackup`, run by
-that database's own image inside its network, and then the filestore. It
-changes none of the site's data. The backup makes the serving database run a
-checkpoint and start a new write-ahead log file, as any base backup does, and
-a database that archives its log also archives the backup's small history
-file. The database must allow a replication connection from 127.0.0.1, as the
-stock image does.
+that database's own image inside its network. The isolated loader reads the
+serving filestore once, through a read-only mount, after loading the database.
+It checks every file listed by that copy of the database. A missing or changed
+file stops the practice without changing the serving site. A base backup
+requests a checkpoint and switches the write-ahead log. Archiving also saves
+its small history file. The database must allow a replication connection
+from 127.0.0.1, as the stock image does.
 
-The guest needs free room for five copies of the serving database folder and
-two of its files. Four and two are the most the practice holds at once: its
-copy, the loader's source, the dump and the loaded result. The fifth is left
-free so the serving database can keep writing. The worker refuses before
-copying otherwise, and says how much is missing. It counts what the site
-occupies on its own disk, so keep Launchplane's data folder on that disk.
+The practice needs room for the backup, the loader's source and the loaded
+database. The dump is removed before the files are copied, so allow the larger
+of one more database folder or the filestore. Keep one additional database
+folder free for serving writes. The worker estimates this from the space used
+on disk and refuses before copying if there is too little room. Keep
+Launchplane's data folder on the site's disk.
 
 The worker loads the copy in isolation, checks its paired data, measures the
 load while the original site keeps serving, and deletes the copy. The review
