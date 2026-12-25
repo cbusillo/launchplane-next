@@ -27,7 +27,7 @@ from launchplane.proxy import TraefikProxy
 from launchplane.record import Asked, Attempt, Event, Kept, Stands
 from launchplane.steps import Command, MaintenanceOutcome, Outcome, Retire, RetireOutcome
 from launchplane.telling import NOBODY, Witness
-from launchplane.worker import Worker
+from launchplane.worker import Worker, previous_commands
 from tests.pretend_host import (
     EARLIER,
     GENERATION,
@@ -743,16 +743,17 @@ def test_a_second_failed_heartbeat_stops_recovery_on_current_state() -> None:
     assert all(part.state is InstanceState.STOPPED for part in proxy.host.instances.values())
 
 
+def retry_after_stopping(*parts: str) -> Witness:
+    events = [Mock(command=Command(verb="stop", container=name), is_own=True) for name in parts]
+    return Witness(generation=GENERATION, attempt=2, previous_commands=previous_commands(Mock(events=events)))
+
+
 def test_a_retry_never_restarts_an_earlier_bot_that_already_failed_its_heartbeat_in_this_request() -> None:
     _, proxy = lanes_serving(BUILD_A, "a")
     lanes = lanes_on(proxy, Product(single_instance=True, health_path="/health"))
     proxy.failing.add("site-testing-0")
-    retry = Witness(
-        generation=GENERATION,
-        attempt=2,
-        previous_commands=((Command(verb="stop", container="a"), True),),
-        failed_bot_restarts=frozenset({"a"}),
-    )
+    retry = retry_after_stopping("a")
+    retry.failed_bot_restarts = frozenset({"a"})
     with pytest.raises(Stopped, match="earlier restart"):
         lanes.move(BUILD_B, GENERATION, 2, retry)
     assert "start a" not in proxy.host.actions
@@ -818,11 +819,7 @@ def test_a_retry_after_an_early_return_recovers_the_earlier_bot_not_its_own_stop
             proxy.failing.add(container)
 
     proxy.while_checking = fails_unless_earlier
-    retry = Witness(
-        generation=GENERATION,
-        attempt=2,
-        previous_commands=tuple((Command(verb="stop", container=name), True) for name in ("a", "site-testing-0")),
-    )
+    retry = retry_after_stopping("a", "site-testing-0")
     result = lanes.move(BUILD_B, GENERATION, 2, retry)
     assert result.outcome == Outcome.CHECK_FAILED
     assert proxy.host.instances["a"].state is InstanceState.RUNNING

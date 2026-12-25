@@ -1240,8 +1240,9 @@ class Lanes:
     def resuming_bot(writer: RunningInstance | None, by: Witness) -> bool:
         if writer and writer.state != InstanceState.STOPPED:
             return writer.generation == by.generation
+        # A stopped writer confirms a stop with a missing reply. A sent start cannot prove it came back.
         for command, confirmed in reversed(by.previous_commands):
-            if confirmed:
+            if confirmed or command.verb == "stop":
                 return writer is None or command.verb != "start" or command.container != writer.container
         return bool(by.previous_commands or by.outside_ready)
 

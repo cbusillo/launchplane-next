@@ -24,7 +24,7 @@ from launchplane.act import (
     Stopped,
     Waiting,
 )
-from launchplane.bot_handoff import take_outside_state
+from launchplane.bot_handoff import contents, take_outside_state
 from launchplane.container_host import ContainerHost
 from launchplane.control_barrier import BarrierReceipt, BarrierUnproven
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
@@ -221,7 +221,7 @@ def test_a_hold_after_the_writer_stops_lets_the_switch_finish(live_release: Live
     assert result.outcome is Outcome.SWITCHED
 
 
-def interrupted_bot(old: str, *, returned: bool, interrupted_again: bool = False) -> Witness:
+def interrupted_bot(old: str, *, interrupted_again: bool = False, lost_reply: bool = False) -> Witness:
     commands = [
         steps.Command(verb="stop", container=old),
         steps.Command(verb="start", container="candidate"),
@@ -238,7 +238,7 @@ def interrupted_bot(old: str, *, returned: bool, interrupted_again: bool = False
             did=command.line,
             error=None,
             command=command,
-            outcome=Reply(made=True) if command.container != old or command.verb != "start" or returned else None,
+            outcome=None if lost_reply and index == len(commands) - 1 else Reply(made=True),
         )
         for index, command in enumerate(commands)
     ]
@@ -252,17 +252,21 @@ def test_a_returned_bot_cannot_be_replaced_under_a_hold_even_if_it_exits(state: 
     target = RELEASE.model_copy(update={"build": "bot:replacement", "settings_revision": BOT.settings_revision})
     lanes.release_start = Mock(return_value=RELEASE_HELD)
     with pytest.raises(RefreshWaiting):
-        lanes.move_with_backup(target, GENERATION, 2, interrupted_bot(old, returned=True), backup=(1, Mock()))
+        lanes.move_with_backup(target, GENERATION, 2, interrupted_bot(old), backup=(1, Mock()))
     assert proxy.loaded_to(web_address_of(target.product, target.lane)) == old
 
 
-@pytest.mark.parametrize("returned", [False, True], ids=["unanswered-restart", "second-stop"])
-def test_a_hold_allows_finishing_an_unresolved_bot_handoff(*, returned: bool) -> None:
+@pytest.mark.parametrize(
+    ("interrupted_again", "lost_reply"),
+    [(False, True), (True, False), (True, True)],
+    ids=["unanswered-restart", "second-stop", "unanswered-second-stop"],
+)
+def test_a_hold_allows_finishing_an_unresolved_bot_handoff(*, interrupted_again: bool, lost_reply: bool) -> None:
     lanes, proxy, old = serving(RELEASE, product=BOT)
     proxy.host.change_part(old, STOPPED)
     target = RELEASE.model_copy(update={"build": "bot:replacement", "settings_revision": BOT.settings_revision})
     lanes.release_start = Mock(return_value=RELEASE_HELD)
-    by = interrupted_bot(old, returned=returned, interrupted_again=returned)
+    by = interrupted_bot(old, interrupted_again=interrupted_again, lost_reply=lost_reply)
     result = lanes.move_with_backup(target, GENERATION, 2, by, backup=(1, Mock()))
     assert result.outcome is Outcome.SWITCHED
 
@@ -281,7 +285,8 @@ def test_a_hold_cannot_strand_a_started_replacement_when_the_old_bot_was_down() 
 
 
 def test_a_hold_after_the_ready_notice_allows_only_a_verified_outside_handoff(tmp_path: Path) -> None:
-    host, files = outside_host([tar_with({})])
+    volume = [tar_with({})]
+    host, _ = outside_host(volume)
     proxy = PretendProxy(PretendHost())
     lanes = lanes_on(proxy, BOT)
     lanes.outside = partial(take_outside_state, tmp_path, host)
@@ -292,7 +297,7 @@ def test_a_hold_after_the_ready_notice_allows_only_a_verified_outside_handoff(tm
     outside_bundle(tmp_path, OUTSIDE_FILES)
     result = lanes.move(RELEASE, GENERATION, 3, first(3, outside_ready=True))
     assert result.outcome is Outcome.SWITCHED
-    files.put_archive.assert_called_once()
+    assert contents(volume[0]) == OUTSIDE_FILES
 
 
 def test_successive_overlay_releases_use_distinct_logins_on_the_plain_database(monkeypatch: pytest.MonkeyPatch) -> None:
