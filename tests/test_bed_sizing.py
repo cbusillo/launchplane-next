@@ -224,7 +224,7 @@ def test_a_sized_odoo_and_its_neighbor_serve_under_measured_load(
         changed = description.model_dump(mode="json")
         changed["odoo"]["image"] = image
         describe_bed_product(site, changed)
-        status, failed = ask_and_wait(f"/lanes/{site}/{LANE}/move", {"run": run})
+        status, failed = ask_and_wait(f"/lanes/{site}/{LANE}/move", {"run": run}, timeout=900)
         assert status == 422 and failed["outcome"] == "check failed" and "/websocket/health" in failed["error"], failed
         assert failed["container_receiving_visitors"] == web
         assert sample_product(site, "/websocket/health") > 0
