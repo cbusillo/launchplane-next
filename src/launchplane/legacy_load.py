@@ -114,12 +114,12 @@ as_postgres=$(command -v gosu || command -v su-exec)
 exec "$as_postgres" postgres bash -e -o pipefail -c "$1" dump "$2" "$3"
 """
 # Run by the serving database's own image inside that database's network, where its stock rules trust a replication client.
+# Its room check counts the practice's peak, four database folders and two filestores, and one more database folder left free.
 COPY_SERVING: Final = """
-needed=$(du -sk /old /files | awk '{size += $1} END {print size}')
+needed=$(du -sk /old /files | awk 'NR == 1 {size = 5 * $1} NR == 2 {size += 2 * $1} END {print size}')
 free=$(df -Pk /practice | awk 'NR == 2 {print $4}')
 test "$free" -ge "$needed" || { echo $(( (needed - free) / 1024 + 1 )); exit 24; }
-psql "host=127.0.0.1 user=$1 replication=true" -w -c IDENTIFY_SYSTEM >/dev/null || exit 23
-pg_basebackup -h 127.0.0.1 -U "$1" -w -D /practice/serving/database -X stream -c fast
+pg_basebackup -h 127.0.0.1 -U "$1" -w -D /practice/serving/database -X stream -c fast || exit 23
 chown -R postgres:postgres /practice/serving
 """
 # Run with no network. The loader takes only a cleanly stopped cluster, so PostgreSQL finishes the copy's recovery first.
@@ -203,9 +203,9 @@ def run_loader(
                     20: "The legacy database uses an unsupported collation provider.",
                     21: "The database encoding, collation or database settings would change.",
                     22: "The declared database image is an older PostgreSQL than the site's. A dump cannot load into an older one.",
-                    23: "The serving database refused the practice's replication connection. It needs wal_level replica, a free "
-                    "WAL sender and a trusted replication line for 127.0.0.1 in pg_hba.conf. The site was not changed.",
-                    24: f"The practice copy needs {said} MB more free room on the site's server. Nothing was copied.",
+                    23: "The serving database did not give the practice a replication copy. It needs wal_level replica, two free "
+                    "WAL senders, a free replication slot and a trusted replication line for 127.0.0.1 in pg_hba.conf.",
+                    24: f"The practice needs {said} MB more free room on the site's server. Nothing was copied.",
                 }.get(status, "The isolated loader could not verify the legacy database and paired files.")
                 raise ContainerHostRefused(reason)
         finally:

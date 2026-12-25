@@ -146,12 +146,21 @@ data for the throwaway proof. The profile holds no credential values.
 
 Deploy the exact verified build in Testing and request its ordinary release
 review. The worker copies the serving database with `pg_basebackup`, run by
-that database's own image inside its network, and then the filestore. It only
-reads the site. The database must allow a replication connection from
-127.0.0.1, as the stock image does, and the guest needs free room for one more
-copy of the database and files. The worker refuses with the reason otherwise.
-It loads the copy in isolation, checks its paired data, measures the load
-while the original site keeps serving, and deletes the copy. The review
+that database's own image inside its network, and then the filestore. It
+changes none of the site's data. The backup makes the serving database run a
+checkpoint and start a new write-ahead log file, as any base backup does, and
+a database that archives its log also archives the backup's small history
+file. The database must allow a replication connection from 127.0.0.1, as the
+stock image does.
+
+The guest needs free room for five copies of the serving database folder and
+two of its files. Four and two are the most the practice holds at once: its
+copy, the loader's source, the dump and the loaded result. The fifth is left
+free so the serving database can keep writing. The worker refuses before
+copying otherwise, and says how much is missing.
+
+The worker loads the copy in isolation, checks its paired data, measures the
+load while the original site keeps serving, and deletes the copy. The review
 shows the measured time and explains why the actual pause includes more work. It binds
 the exact image, settings, visitor route, destination and rehearsal. New leads
 can arrive on the old site after acceptance.

@@ -286,6 +286,12 @@ def prepare_rehearsal(
     except ContainerHostRefused:
         if lane.route.in_maintenance or lane.instances or lane.data_sets:
             raise
+    name = f"rehearsal-{lane.product}"
+    owner = f"{lane.product}/production"
+    work = storage.directory(name) / "incoming"
+    hold()
+    fence_loader(host, work)
+    storage.overlay("remove", name, "record", owner)
     profile = AdoptionProfile.model_validate_json(raw)
     group = profile.serving
     route = lane.route
@@ -312,14 +318,7 @@ def prepare_rehearsal(
             host.client.images.get(str(web["Image"])).attrs.get("RepoDigests") or ()
         ):
             raise ContainerHostRefused("The visitor route and verified build do not match the legacy site.")
-    generation = new_generation()
-    name = f"rehearsal-{lane.product}"
-    owner = f"{lane.product}/production"
-    work = storage.directory(name) / "incoming"
-    hold()
-    fence_loader(host, work)
-    storage.overlay("remove", name, "record", owner)
-    storage.overlay("adoption-reset", name, "record", owner, generation)
+    storage.overlay("adoption-reset", name, "record", owner, new_generation())
     try:
         copy = copy_serving_pair(host, source_layout(parts[group.database], web), group.database, work)
         started = monotonic()

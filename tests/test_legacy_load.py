@@ -54,16 +54,17 @@ def test_the_practice_copy_only_reads_the_serving_site_and_only_its_first_step_j
     load_stopped_pair(host, copy, DECLARED, WORK)
     assert host.joined == [f"container:{SERVING_DATABASE}", "none", "none", "none", "none"]
     assert started[2] == (OLD_IMAGE, [str(WORK), str(WORK.parent / "serving" / "database")])
+    assert started[4] == (OVERLAY_IMAGE, [str(WORK), str(WORK.parent / "serving" / "files")])
 
 
-def test_a_serving_database_that_refuses_replication_is_named_and_nothing_more_starts() -> None:
+def test_a_serving_database_that_gives_no_replication_copy_is_named_and_nothing_more_starts() -> None:
     host, started = host_whose_loaders_end(23)
-    with pytest.raises(ContainerHostRefused, match="refused the practice's replication connection"):
+    with pytest.raises(ContainerHostRefused, match="did not give the practice a replication copy"):
         copy_serving_pair(host, SOURCE, SERVING_DATABASE, WORK)
     assert len(started) == 1
 
 
-def test_too_little_room_for_the_practice_copy_says_how_much_is_missing() -> None:
+def test_too_little_room_for_the_practice_says_how_much_is_missing() -> None:
     host, started = host_whose_loaders_end(24)
     with pytest.raises(ContainerHostRefused, match="needs 331 MB more free room"):
         copy_serving_pair(host, SOURCE, SERVING_DATABASE, WORK)
