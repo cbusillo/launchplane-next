@@ -33,7 +33,7 @@ from launchplane.judge import Condition, Kind, Standing, Work
 from launchplane.proxy import public_lane_url
 from launchplane.public_check import SITE_UNREACHABLE, Outcome, Result, Target, check_products
 from launchplane.record import ATTEMPTED, COMMAND_HISTORY_PREFIX, Stands
-from launchplane.running import InstanceAnswer, LaneAnswer, RunningAnswer, WebAddressJudged
+from launchplane.running import InstanceAnswer, LaneAnswer, WebAddressJudged
 from launchplane.steps import PREVIOUS_CHECK_PROBLEM
 from launchplane.steps import Outcome as MoveOutcome
 from launchplane.updating import FAILED_TO_REOPEN
@@ -486,9 +486,8 @@ class Observed:
 def observe(snapshot: inventory.Snapshot | None) -> Observed:
     if snapshot is None:
         return Observed(unavailable=True)
-    body = json.loads(snapshot.body)
-    answer = RunningAnswer.model_validate(body)
-    result = Observed(failed_hosts=set(body.get("host_errors", {})), production_subjects=snapshot.production_subjects)
+    answer = inventory.LaneInventory.model_validate_json(snapshot.body)
+    result = Observed(failed_hosts=set(answer.host_errors), production_subjects=snapshot.production_subjects)
     addresses = {row.web_address: row for row in answer.web_addresses}
     instances = {row.container: row for row in answer.instances}
     for lane in answer.lanes:
