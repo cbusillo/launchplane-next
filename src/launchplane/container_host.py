@@ -312,7 +312,7 @@ def part_options(target: LaneBuild, container: str, part: Part, networks: list[s
 
 
 def on_data_set(options: RunOptions, use: DataSetUse, login: dict[str, str]) -> RunOptions:
-    variables = {CLIENT_PASSWORD_VARIABLE, *options.labels.get(SECRET_VARIABLES_LABEL, "").split(",")} - {""}
+    variables = {CLIENT_PASSWORD_VARIABLE, *options.labels.get(SECRET_VARIABLES_LABEL, "").split(",")} - {"", SITE_LANE_VARIABLE}
     labels = options.labels | {DATA_SET_LABEL: use.data_set, SECRET_VARIABLES_LABEL: ",".join(sorted(variables))}
     connection = login | ({"PGHOST": use.database_address} if use.database_address else {})
     return replace(options, labels=labels, environment=options.environment | connection)

@@ -123,7 +123,9 @@ def test_a_private_job_setting_cannot_replace_the_lane_a_site_says(tmp_path: Pat
     host.logins = Mock(make=Mock(return_value={}), given_to=Mock(return_value={}))
     host.start_instance(target, WEB, LINK)
     host.start_background_service(target, WEB, replace(LINK, files="files"), ["work"], GENERATION)
-    assert given_to(docker, BACKGROUND_SERVICE)[SITE_LANE_VARIABLE] == "prod"
+    word = given_to(docker, BACKGROUND_SERVICE)[SITE_LANE_VARIABLE]
+    assert word == "prod"
+    assert word not in host.read_secrets()
 
 
 def test_a_bundle_selection_without_files_does_not_mount_a_volume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
