@@ -4,7 +4,7 @@ import os
 import socket
 import subprocess
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
 from email.message import Message
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -56,42 +56,102 @@ def test_request_progress_recovers_after_a_dropped_connection(monkeypatch: pytes
     assert [called.args for called in read.call_args_list] == [("/requests/41",)] * 2
 
 
-def test_request_progress_deadline_reports_the_connection_error(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.fixture
+def elapsed(monkeypatch: pytest.MonkeyPatch) -> Callable[[], float]:
     now = 0.0
 
     def sleep(seconds: float) -> None:
         nonlocal now
         now += seconds
+        if now > bed.REQUEST_LIMIT_SECONDS + 1:
+            pytest.fail("Polling outlived the request limit.")
 
+    def clock() -> float:
+        return now
+
+    monkeypatch.setattr(bed, "time", SimpleNamespace(monotonic=clock, sleep=sleep))
+    return clock
+
+
+def test_request_progress_deadline_reports_the_connection_error(
+    monkeypatch: pytest.MonkeyPatch, elapsed: Callable[[], float]
+) -> None:
     failure = URLError(OSError(errno.EHOSTUNREACH, "No route to host"))
     read = Mock(side_effect=failure)
-    monkeypatch.setattr(bed, "time", SimpleNamespace(monotonic=lambda: now, sleep=sleep))
     monkeypatch.setattr(bed, "ask", read)
 
     with pytest.raises(URLError, match="No route to host") as expired:
         bed.request_ended(41, seconds=0.2)
 
+    assert elapsed() == pytest.approx(0.2)
     assert expired.value is failure
     assert "request 41" in " ".join(expired.value.__notes__)
     assert [called.kwargs["timeout"] for called in read.call_args_list] == pytest.approx([0.2, 0.1])
 
 
-def test_request_timeout_shows_the_last_step_and_earlier_events(monkeypatch: pytest.MonkeyPatch) -> None:
-    asked = "2026-01-01T00:00:00"
-    events = [
-        {"attempt": 1, "at": asked, "did": "prepare volume"},
-        {"attempt": 1, "at": "2026-01-01T00:00:12", "did": "check candidate"},
-    ]
-    progress = {"id": 41, "stands": "working", "asked_at": asked, "events": events}
-    monkeypatch.setattr(bed, "ask", Mock(side_effect=[(200, progress)]))
-    monkeypatch.setattr(bed, "time", SimpleNamespace(monotonic=Mock(side_effect=[0, 0, 1, 1]), sleep=Mock()))
+STAMP = "2026-01-01T00:00:00"
+STEP = {"attempt": 1, "at": STAMP, "did": "start original"}
+WORKING = {"id": 41, "stands": "working", "asked_at": STAMP, "events": [STEP]}
 
+
+@pytest.mark.parametrize(
+    "progress",
+    [
+        {"events": [STEP, STEP]},
+        {"events": [STEP | {"outcome": {"at": STAMP}}]},
+        {"events": [STEP | {"outcome": {"read_back_at": STAMP}}]},
+        {"attempts": [{"number": 1}]},
+    ],
+)
+def test_request_can_finish_after_the_original_deadline(
+    monkeypatch: pytest.MonkeyPatch, elapsed: Callable[[], float], progress: dict[str, object]
+) -> None:
+    def poll(path: str, *_args: object, **_kwargs: object) -> tuple[int, Mapping[str, object]]:
+        if path == "/move":
+            return 202, {"id": 41}
+        if elapsed() > bed.REQUEST_WAIT_SECONDS:
+            return 200, WORKING | {"stands": "done", "answer": {"outcome": "switched"}}
+        return 200, WORKING | progress if elapsed() > bed.REQUEST_WAIT_SECONDS / 2 else WORKING
+
+    monkeypatch.setattr(bed, "ask", poll)
+    assert bed.ask_and_wait("/move", {}) == (200, {"outcome": "switched"})
+
+
+@pytest.mark.parametrize("state", ["working", "waiting"], ids=["worker-died", "waiting-for-person"])
+def test_a_stalled_request_reports_its_last_step_and_history(
+    monkeypatch: pytest.MonkeyPatch, elapsed: Callable[[], float], state: str
+) -> None:
+    events = [STEP | {"did": "prepare volume"}, STEP]
+    actor = "Director" if state == "waiting" else "Lane worker"
+    stalled = WORKING | {"events": events, "stands": state, "next_actor": actor}
+
+    def poll(_path: str, *, timeout: float) -> tuple[int, Mapping[str, object]]:
+        assert 0 < timeout <= bed.REQUEST_WAIT_SECONDS - elapsed()
+        return 200, stalled | {"retry_at": elapsed()}
+
+    monkeypatch.setattr(bed, "ask", poll)
     with pytest.raises(AssertionError) as expired:
-        bed.request_ended(41, seconds=1)
+        bed.request_ended(41)
+    assert elapsed() == pytest.approx(bed.REQUEST_WAIT_SECONDS)
+    assert "start original" in str(expired.value).splitlines()[0]
+    assert bed.event_timeline(stalled) in str(expired.value)
 
-    message = str(expired.value)
-    assert "check candidate" in message.splitlines()[0]
-    assert bed.event_timeline(progress) in message
+
+@pytest.mark.parametrize("limit", [None, 1.0, 600.0], ids=["repeating-step", "short-caller-budget", "update-budget"])
+def test_even_repeated_progress_has_a_deadline(
+    monkeypatch: pytest.MonkeyPatch, elapsed: Callable[[], float], limit: float | None
+) -> None:
+    cap = limit or bed.REQUEST_LIMIT_SECONDS
+    interval = min(bed.REQUEST_WAIT_SECONDS, cap) / 2
+
+    def poll(_path: str, *, timeout: float) -> tuple[int, Mapping[str, object]]:
+        assert 0 < timeout <= cap - elapsed()
+        return 200, WORKING | {"events": [STEP] * (1 + int(elapsed() / interval))}
+
+    monkeypatch.setattr(bed, "ask", poll)
+    with pytest.raises(AssertionError, match="start original"):
+        bed.request_ended(41, seconds=limit)
+    assert elapsed() == pytest.approx(cap)
 
 
 @pytest.mark.parametrize("status", [404, 503])
