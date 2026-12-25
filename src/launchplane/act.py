@@ -19,6 +19,7 @@ from launchplane.host_backup import BackupRefusal
 from launchplane.instance import (
     BACK_SOON,
     DEFAULT_HTTP_PORT,
+    SITE_LANE_VARIABLE,
     Conflicting,
     DataSet,
     DataSetUse,
@@ -39,6 +40,7 @@ from launchplane.instance import (
     lane_at_address,
     new_container_name,
     new_data_set_name,
+    site_lane,
     web_address_of,
 )
 from launchplane.judge import (
@@ -146,6 +148,7 @@ class InstanceHost(Protocol):
     def remove_unheld_logins(self, database: str, by: Witness, *, release_copy_of: str | None = None) -> Unread | None: ...
     def read_log_tail(self, container: str) -> str: ...
     def restarts(self, container: str) -> int: ...
+    def site_lane_said_by(self, container: str) -> str | None: ...
     def initialize(self, step: steps.Initialize, by: Witness, /) -> None: ...
     def run_once(self, update: steps.Update, by: Witness, /) -> CommandResult: ...
 
@@ -325,6 +328,13 @@ NOT_THE_FIRST: Final = (
     "{container} answers and passed its check, but its first process ended and Docker has started it again {restarts} "
     "time(s) since it was started, so what answers is not what was started and it is not switched to."
 )
+
+
+def wrong_site_lane(container: str, lane: str, says: str | None) -> str:
+    return (
+        f"{container} is on the {lane} lane, but its {SITE_LANE_VARIABLE} says {says or 'nothing'}, so the site would not "
+        "know which lane it is on. It is not switched to."
+    )
 
 
 def fresh_names(target: LaneBuild) -> FreshNames:
@@ -1912,6 +1922,8 @@ class Lanes:
         try:
             if check.match_origin and not check.website_url:
                 raise CheckFailed(steps.PUBLIC_ADDRESS_REQUIRED)
+            if check.lane and (says := self.host.site_lane_said_by(check.container)) != site_lane(check.lane):
+                raise CheckFailed(wrong_site_lane(check.container, check.lane, says))
             if check.heartbeat:
                 self.proxy.heartbeat(check.container, check.health_path, check.port, wait=True)
             else:

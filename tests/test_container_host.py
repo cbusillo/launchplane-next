@@ -35,6 +35,7 @@ from launchplane.docker_answers import (
 from launchplane.host_secrets import SECRET_VARIABLES_LABEL, logins_held
 from launchplane.instance import (
     LANE_NETWORK,
+    SITE_LANE_VARIABLE,
     DataSet,
     DataSetDatabase,
     DataSetUse,
@@ -87,6 +88,36 @@ def test_a_testing_credential_is_scoped_to_its_lane_and_registered_for_redaction
     (private / "other").symlink_to(private.parent / "other" / "credential")
     with pytest.raises(ContainerHostRefused, match="outside"):
         host.read_testing_secrets(TARGET, {"SETTING": "other"})
+
+
+@pytest.mark.parametrize(
+    ("lane", "says"),
+    [("production", "prod"), ("testing", "testing"), ("preview-7", "preview"), ("prod", "preview"), ("PRODUCTION", "preview")],
+)
+def test_every_part_of_a_site_says_its_own_lane_and_only_the_production_lane_says_it_is_live(lane: str, says: str) -> None:
+    docker = RecordingDocker()
+    host = database_made(docker)
+    host.logins = Mock(make=Mock(return_value={}), given_to=Mock(return_value={}))
+    target = TARGET.model_copy(update={"lane": lane, "run": replace(TARGET.run, environment={SITE_LANE_VARIABLE: "prod"})})
+    host.start_instance(target, WEB, None)
+    host.start_background_service(target, WEB, None, ["work"])
+    update = f"{WEB}-update"
+    host.run_once(Update(target, update, LINK, ("update",)))
+
+    parts = (WEB, f"{WEB}-background-service", update)
+    assert {given_to(docker, part)[SITE_LANE_VARIABLE] for part in parts} == {says}
+    assert host.site_lane_said_by(WEB) == says
+
+
+def test_a_private_job_setting_cannot_replace_the_lane_a_site_says(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LAUNCHPLANE_PRODUCTION_SETTINGS_DIR", str(tmp_path))
+    folder = tmp_path / TARGET.product / "production"
+    folder.mkdir(parents=True)
+    (folder / "lane").write_text("testing")
+    jobs = OdooJobs(lane="production", settings={SITE_LANE_VARIABLE: "lane"})
+    target = TARGET.model_copy(update={"lane": "production", "run": replace(TARGET.run, jobs=jobs)})
+    host = ContainerHost(RecordingDocker().as_client(), "test")
+    assert host.options_for_odoo_jobs(target, "jobs", LINK, GENERATION, [], jobs).environment[SITE_LANE_VARIABLE] == "prod"
 
 
 def test_a_bundle_selection_without_files_does_not_mount_a_volume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

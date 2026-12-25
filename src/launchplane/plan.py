@@ -792,6 +792,7 @@ def resolve_first_start(
 def move_check(move: Move, candidate: RunningInstance) -> Check:
     odoo = move.product.odoo
     check = move.product.check(candidate.container, events=move.target.run.events or candidate.events)
+    check = replace(check, lane=move.target.lane)
     if (
         move.check_website
         and not move.settings_only

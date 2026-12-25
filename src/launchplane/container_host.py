@@ -102,6 +102,7 @@ from launchplane.instance import (
     INITIAL_BOT_SETTINGS,
     LANE_NETWORK,
     ODOO_PRIVATE_FILES,
+    SITE_LANE_VARIABLE,
     DataSet,
     DataSetDatabase,
     DataSetUse,
@@ -120,6 +121,7 @@ from launchplane.instance import (
     new_password,
     odoo_private_mount,
     production_bot_volume,
+    site_lane,
 )
 from launchplane.job_egress import (
     EGRESS_OUTSIDE,
@@ -289,7 +291,8 @@ def part_options(target: LaneBuild, container: str, part: Part, networks: list[s
     labels = {PRODUCT_LABEL: target.product, LANE_LABEL: target.lane, BUILD_LABEL: target.build, PART_LABEL: part}
     if target.settings_revision is not None:
         labels[SETTINGS_LABEL] = target.settings_revision
-    return RunOptions(target.build, container, labels, {network: [] for network in networks}, command)
+    says = {SITE_LANE_VARIABLE: site_lane(target.lane)}
+    return RunOptions(target.build, container, labels, {network: [] for network in networks}, command, says)
 
 
 def on_data_set(options: RunOptions, use: DataSetUse, login: dict[str, str]) -> RunOptions:
@@ -912,7 +915,7 @@ class ContainerHost:
         stamped = replace(options, labels=labels, volumes=files, user=run.user)
         if part == "web" and run.limit and run.size_mark:
             stamped = replace(stamped, limit=run.limit, labels=stamped.labels | {SIZE_LABEL: run.size_mark})
-        return replace(stamped, environment=dict(run.environment))
+        return replace(stamped, environment={**run.environment, **stamped.environment})
 
     def prepare_build(self, target: LaneBuild) -> None:
         self.images.ensure(target.build, published=target.published)
@@ -1399,7 +1402,7 @@ class ContainerHost:
             labels=labels,
             networks=networks,
             command=command,
-            environment=options.environment | private | {"ODOO_MAX_CRON_THREADS": "1"},
+            environment=private | options.environment | {"ODOO_MAX_CRON_THREADS": "1"},
         )
 
     def odoo_jobs_inputs(self, target: LaneBuild, jobs: OdooJobs) -> dict[str, str]:
@@ -1914,6 +1917,11 @@ class ContainerHost:
     def restarts(self, container: str) -> int:
         with attempting(f"Reading how often Docker started {container} again", self.address):
             return checked(DOCKER_CONTAINER_DETAILS, self.describe(container), f"description of {container}").restart_count
+
+    def site_lane_said_by(self, container: str) -> str | None:
+        with attempting(f"Reading which lane {container} says it is on", self.address):
+            details = checked(DOCKER_CONTAINER_DETAILS, self.describe(container), f"description of {container}")
+        return variable_value(details.config.environment or [], SITE_LANE_VARIABLE)
 
     def read_log_tail(self, container: str, *, lines: int = LOG_TAIL_LINES) -> str:
         with attempting(f"Reading the log of {container}", self.address):

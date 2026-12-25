@@ -48,6 +48,7 @@ from launchplane.instance import (
     bot_testing_volume,
     odoo_private_mount,
     production_bot_volume,
+    site_lane,
 )
 from launchplane.job_egress import egress_name
 from launchplane.judge import Judgement, Work, judge
@@ -106,6 +107,7 @@ class PretendHost:
         self.odoo_update_modules: tuple[str, ...] = ("tk_website",)
         # How often Docker has started each container again by itself.
         self.restarted: dict[str, int] = {}
+        self.says_lane: dict[str, str | None] = {}
         # Each login a database server was sent the making or the removing of.
         self.logins_sent: list[str] = []
 
@@ -454,6 +456,10 @@ class PretendHost:
             del self.instances[container]
         failed = target.build in self.updates_that_fail
         return CommandResult(exit_code=1, output="module not found") if failed else CommandResult(0, "")
+
+    def site_lane_said_by(self, container: str) -> str | None:
+        lane = self.instances[container].lane
+        return self.says_lane.get(container, None if lane is None else site_lane(lane))
 
     def restarts(self, container: str) -> int:
         return self.restarted.get(container, 0)

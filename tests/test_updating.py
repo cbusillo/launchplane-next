@@ -4,6 +4,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 from unittest.mock import Mock, call, patch
 
 import pytest
@@ -1784,6 +1785,22 @@ def test_a_candidate_docker_started_again_after_its_first_process_ended_fails_it
     assert outcome is Outcome.CHECK_FAILED
     assert f"its first process ended and Docker has started it again {restarts} time(s) since it was started" in error
     assert [each for each in proxy.host.actions if each.startswith("route ")] == [f"route {old}"]
+
+
+@pytest.mark.parametrize("says", [None, "prod", "preview"])
+def test_a_candidate_that_does_not_say_its_own_lane_is_refused_and_an_original_that_says_none_reopens(says: str | None) -> None:
+    lanes, proxy, old = serving()
+    proxy.host.says_lane[old] = None
+    start_instance = proxy.host.start_instance
+
+    def start_and_lose(target: LaneBuild, container: str, *rest: Any) -> None:
+        start_instance(target, container, *rest)
+        proxy.host.says_lane[container] = says
+
+    with patch.object(proxy.host, "start_instance", start_and_lose):
+        outcome, error = given_up(lanes, proxy, old)
+    assert outcome is Outcome.CHECK_FAILED
+    assert f"says {says or 'nothing'}, so the site would not know which lane it is on" in error
 
 
 def test_the_original_docker_started_again_once_still_comes_back_and_serves_after_an_update_that_failed() -> None:
