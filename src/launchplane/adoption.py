@@ -298,7 +298,8 @@ def prepare_rehearsal(
         or lane.background_services
         or lane.data_sets
     ):
-        raise ContainerHostRefused("The rehearsal needs the serving legacy route.")
+        needs_route = "The rehearsal needs the serving legacy route."
+        raise ContainerHostRefused(needs_route)
     with attempting("Reading the serving site for adoption rehearsal", host.address):
         worker_id = OBJECT.validate_python(host.system_information()).get("ID")
         if not isinstance(worker_id, str) or project_parts(host, group.project, worker_id) != set(group.containers):

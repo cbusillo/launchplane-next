@@ -180,7 +180,7 @@ def legacy_mount(path: PurePosixPath, destination: str) -> Mount:
 
 
 def run_loader(
-    host: ContainerHost, image: str, command: list[str], mounts: list[Mount], work: PurePosixPath, network: str = "none"
+    host: ContainerHost, image: str, command: list[str], mounts: list[Mount], work: PurePosixPath, *, network: str = "none"
 ) -> None:
     with attempting("Loading the fenced Odoo pair", host.address):
         container = host.client.containers.create(
@@ -197,7 +197,7 @@ def run_loader(
                 container.reload()
             status = container.wait()["StatusCode"]
             if status:
-                missing = container.logs(tail=1).decode().strip() if status == 24 else ""
+                said = container.logs(tail=1).decode().strip()
                 reason = {
                     19: "The database image places PostgreSQL outside the delegated bind.",
                     20: "The legacy database uses an unsupported collation provider.",
@@ -205,7 +205,7 @@ def run_loader(
                     22: "The declared database image is an older PostgreSQL than the site's. A dump cannot load into an older one.",
                     23: "The serving database refused the practice's replication connection. It needs wal_level replica, a free "
                     "WAL sender and a trusted replication line for 127.0.0.1 in pg_hba.conf. The site was not changed.",
-                    24: f"The practice copy needs {missing} MB more free room on the site's server. Nothing was copied.",
+                    24: f"The practice copy needs {said} MB more free room on the site's server. Nothing was copied.",
                 }.get(status, "The isolated loader could not verify the legacy database and paired files.")
                 raise ContainerHostRefused(reason)
         finally:
@@ -224,7 +224,7 @@ def fence_loader(host: ContainerHost, work: PurePosixPath) -> None:
 def copy_serving_pair(host: ContainerHost, live: StoppedPair, database: str, work: PurePosixPath) -> StoppedPair:
     copy, files_mount = work.parent / "serving", legacy_mount(live.filestore_path, "/files")
     practice = [Mount("/practice", str(work.parent), type="bind"), legacy_mount(live.database_path, "/old"), files_mount]
-    run_loader(host, live.image, ["bash", "-ec", COPY_SERVING, "copy", live.login], practice, work, f"container:{database}")
+    run_loader(host, live.image, ["bash", "-ec", COPY_SERVING, "copy", live.login], practice, work, network=f"container:{database}")
     run_loader(host, live.image, ["bash", "-ec", SETTLE_COPY], [Mount("/copy", str(copy), type="bind"), files_mount], work)
     return replace(live, database_path=copy / "database", filestore_path=copy / "files")
 
