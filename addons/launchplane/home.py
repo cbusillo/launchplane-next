@@ -587,7 +587,11 @@ def read_managed_checks(env: api.Environment, host_id: int, lanes: Collection[in
         else:
             continue
         number = move["product_id"].id
-        results[number] = ManagedCheck(Outcome.STUCK, reason, results[number].at)
+        check = observed.checks.get((number, "production"))
+        if check and fresh_observation(check.at, now) and address_down(check):
+            results[number] = ManagedCheck(Outcome.DOWN, at=check.at)
+        else:
+            results[number] = ManagedCheck(Outcome.STUCK, reason, results[number].at)
     return results
 
 

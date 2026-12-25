@@ -1035,7 +1035,7 @@ class TestHome(TransactionCase):
                 self.assertEqual(post.call_count, 3)
             self.assertEqual(post.call_args.args[-1], Outcome.HEALTHY)
 
-            self._check_release_waits(move, lane, post, at, sweep)
+            self._check_release_waits(move, lane, post, at, sweep, address=address)
         self.assertFalse(records(self.env, home.PublicCheck).search([("product_id", "=", product.ids[0]), ("latest", "=", False)]))
 
     def _check_release_waits(
@@ -1045,6 +1045,8 @@ class TestHome(TransactionCase):
         post: MagicMock,
         at: datetime,
         sweep: Callable[[datetime], None],
+        *,
+        address: WebAddressJudged,
     ) -> None:
         for actor in ("Director", OutsideWriterWaiting.operator):
             move.write(
@@ -1068,6 +1070,12 @@ class TestHome(TransactionCase):
             saved = home.latest_public_checks(self.env, [number])[number]
             self.assertTrue(saved.reason)
             self.assertIn(saved.reason, post.call_args.kwargs["message"])
+            address.answers, address.standing = False, Standing.WRONG
+            for _ in range(2):
+                sweep(at)
+                at += timedelta(seconds=home.PUBLIC_CHECK_INTERVAL)
+            self.assertEqual(post.call_args.args[-1], Outcome.DOWN)
+            address.answers, address.standing = True, Standing.GOOD
             move.write({"stands": "done", "waiting_for": False, "needs_operator": False})
             lane.a_move_is_at_work = False
             sweep(at)

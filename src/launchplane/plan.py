@@ -563,8 +563,10 @@ def jobs_require_service(move: Move, serving: RunningInstance) -> bool:
     # Adoption can only reopen the same site. Its jobs stop with it even after an interrupted start.
     if (move.first_production and move.placed_data) or not move.product.has_production_jobs(move.lane.lane):
         return False
+    name = background_service_container_of(serving.container)
     return (
-        background_service_container_of(serving.container) in move.previous_starts
+        name in move.previous_starts
+        or any(isinstance(event, BackgroundServiceRefused) and event.container == name for event in move.done)
         or any(part.instance == serving.container for part in move.lane.background_services)
         or any(isinstance(event, StartBackgroundService) and event.instance == serving.container for event in move.done)
     )
@@ -573,7 +575,9 @@ def jobs_require_service(move: Move, serving: RunningInstance) -> bool:
 def public_failure(move: Move, serving: RunningInstance) -> Step[MoveResult] | None:
     if failure := move.lane.web_address_failure:
         jobs_started = jobs_require_service(move, serving)
-        if failure.unconfirmed or (jobs_started and move.backup_registration is not None):
+        # Cleanup can retire the old web instance before the last public read.
+        only_winner = move.lane.instances == (serving,) and not (move.first_production or move.placed_data)
+        if failure.unconfirmed or ((jobs_started or only_winner) and move.backup_registration is not None):
             return ReadPageAgain(failure.why, once=move.backup_registration is not None)
         if (jobs_started or move.placed_data) and not any(isinstance(event, ReadPageAgain) for event in move.done):
             return ReadPageAgain(failure.why, once=True)

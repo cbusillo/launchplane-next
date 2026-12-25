@@ -2983,6 +2983,48 @@ def test_a_jobs_failure_keeps_the_site_open_and_leaves_the_next_move_possible(
     start.assert_called_once()
 
 
+@pytest.mark.parametrize("jobs", [True, False])
+def test_public_failure_after_retiring_the_predecessor_keeps_the_only_site(monkeypatch: pytest.MonkeyPatch, jobs: bool) -> None:
+    facts = TK.model_dump(mode="json")
+    if jobs:
+        facts["odoo"]["production_jobs"] = {}
+    product = Product.model_validate(facts)
+    lanes, proxy, old = serving(BUILD_A.model_copy(update={"lane": "production"}), product=product)
+    mount_release_overlays(monkeypatch, proxy)
+    host = proxy.host
+    previous = host.instances[old]
+    target = BUILD_B.model_copy(update={"lane": "production", "settings_revision": product.settings_revision})
+    address = web_address_of(target.product, "production")
+    public = proxy.why_web_address_fails
+
+    def late(site: str, container: str, port: int = 80, health_path: str = "/") -> PageFailure | None:
+        if old not in host.instances and container != BACK_SOON:
+            return PageFailure(PageState.DOWN, "Site stopped answering after cleanup")
+        return public(site, container, port, health_path)
+
+    monkeypatch.setattr("launchplane.act.time.sleep", Mock())
+    monkeypatch.setattr(proxy, "why_web_address_fails", late)
+    with patch.object(host, "start_background_service", side_effect=ContainerHostRefused), pytest.raises(ReleaseRecoveryWaiting):
+        lanes.move_with_backup(
+            target,
+            GENERATION,
+            1,
+            first(),
+            backup=(1, Mock()),
+            original=product,
+            original_instance=previous,
+            writes=ReleaseWriteCheck(lambda _: None, lambda _: pytest.fail("There is no predecessor to return to.")),
+        )
+    [winner] = host.instances.values()
+    assert winner.container == proxy.loaded_to(address)
+    assert winner.generation == GENERATION
+    assert winner.state == InstanceState.RUNNING
+    monkeypatch.setattr(proxy, "why_web_address_fails", public)
+    resumed = lanes.move_with_backup(target, GENERATION, 2, first(2), backup=(1, Mock()), placed_data=str(winner.data_set))
+    assert resumed.outcome == Outcome.SWITCHED
+    assert resumed.container_receiving_visitors == winner.container
+
+
 def test_public_failure_cannot_start_candidate_jobs_and_reopens_the_original_jobs(monkeypatch: pytest.MonkeyPatch) -> None:
     facts = TK.model_dump(mode="json")
     facts["odoo"]["production_jobs"] = {}
