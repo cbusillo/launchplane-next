@@ -129,7 +129,7 @@ from .. import (
 )
 from .. import inventory as monitor
 from .. import models as lane_models
-from ..backup_work import ProductionStorage, holds_current_data
+from ..backup_work import ProductionStorage, holds_current_data, never_switched
 from ..backups import (
     AcceptedRelease,
     AdoptionInvitation,
@@ -5765,6 +5765,10 @@ class TestReleaseReviews(HttpCase):
         copied_from, _, closed = worker.release_source(accepted, lane, Verdict.NONE, witness)
         self.assertEqual((copied_from, closed), (winner, parked.generation))
         self.assertFalse(self.store.replaced_an_accepted_release(replacement))
+        replacement.write({"release_switch_sent": True, "release_verdict": Verdict.ABANDONED})
+        self.assertTrue(never_switched(replacement))
+        replacement.release_verdict = False
+        self.assertFalse(never_switched(replacement))
         replacement.write({"release_switch_sent": True, "release_verdict": Verdict.COMMITTED})
         replacement.record_end(Stands.REPLACED)
         self.assertTrue(self.store.replaced_an_accepted_release(replacement))

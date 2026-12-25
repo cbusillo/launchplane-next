@@ -105,11 +105,18 @@ def failed_to_reopen(row: MoveRequest, *, reason: str | None = None) -> bool:
     return bool(row and (reason if reason is not None else row.error) in REOPEN_FAILURES and database_recovery(row))
 
 
+# The gate's own answer outranks the mark that a switch was asked for. A hotfix asks the gate again before it takes over.
+def never_switched(row: MoveRequest) -> bool:
+    if row.release_verdict in (Verdict.NONE, Verdict.ABANDONED):
+        return True
+    return not row.release_switch_sent and row.release_verdict != Verdict.COMMITTED
+
+
 def can_hand_over_closed_release(row: MoveRequest) -> bool:
     returned_to_original = bool(
         database_recovery(row)
         and row.release_original
-        and (row.release_rollback_verified or (not row.release_switch_sent and row.release_verdict != Verdict.COMMITTED))
+        and (row.release_rollback_verified or never_switched(row))
         and (
             row.stands in (Stands.FAILED, Stands.CANCELLED)
             or (row.stands == Stands.WORKING and row.needs_operator and failed_to_reopen(row))
