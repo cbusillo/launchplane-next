@@ -85,34 +85,28 @@ class Product(models.Model):
             raise UserError(problem if isinstance(problem, str) else "Could not assign the lane host.")
 
     def _lane_hosts(self) -> set[str]:
-        hosts: set[str] = set()
-        for field in ("public_address", "testing_address"):
-            host = lane_public_host(self[field] or None)
-            if host is not None:
-                hosts.add(host)
-        return hosts
+        production = lane_public_host(self.public_address or None)
+        testing = lane_public_host(self.testing_address or None)
+        alias = self["description"].get("production_alias") if self["description"] else None
+        if (self.testing_address and (not testing or testing == production)) or (alias and alias in (production, testing)):
+            raise ValueError
+        return {host for host in (production, testing, alias) if host}
 
-    @api.constrains("public_address", "testing_address")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
+    @api.constrains("public_address", "testing_address", "description")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
     def _check_public_addresses(self) -> None:
         for product in self:
             product._reserve_lane_hosts()
 
     def _reserve_lane_hosts(self) -> None:
         try:
-            production = lane_public_host(self.public_address or None)
-            testing = lane_public_host(self.testing_address or None)
-            if self.testing_address and (not testing or testing == production):
-                raise ValueError
-            hosts = {host for host in (production, testing) if host is not None}
+            hosts = self.sudo()._lane_hosts()
         except ValueError:
             # noinspection PyProtectedMember
             raise ValidationError(
                 self.env._("Enter a different HTTPS DNS name for each lane, outside the internal .test domain.")  # pyright: ignore[reportUnknownMemberType]
             ) from None
         if hosts:
-            other_products = self.sudo().search(
-                [("id", "!=", self.id), "|", ("public_address", "!=", False), ("testing_address", "!=", False)]
-            )
+            other_products = self.sudo().search([("id", "!=", self.id)])
             if any(hosts & product._lane_hosts() for product in other_products):
                 # noinspection PyProtectedMember
                 raise ValidationError(self.env._("Another lane already uses this hostname."))  # pyright: ignore[reportUnknownMemberType]

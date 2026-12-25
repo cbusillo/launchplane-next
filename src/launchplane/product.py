@@ -6,7 +6,7 @@ from typing import Self
 
 from pydantic import BaseModel, Field, model_validator
 
-from launchplane.instance import BOT_SETTINGS_NAME, BOT_STATE, DEFAULT_HTTP_PORT, OdooJobs, Run, events_port_for
+from launchplane.instance import BOT_SETTINGS_NAME, BOT_STATE, DEFAULT_HTTP_PORT, OdooJobs, Run, WebAlias, events_port_for
 from launchplane.odoo import JOBS_COMMAND, Odoo
 from launchplane.sizing import MIB, ODOO_BASE_MIB, ODOO_WORKER_MIB, SIZE_SETTING, Limit, OdooSize, Size
 from launchplane.steps import Check, Stop
@@ -33,6 +33,7 @@ class BackgroundService(BaseModel, extra="forbid", frozen=True):
 
 class Product(BaseModel, extra="forbid", frozen=True):
     publisher: Publisher | None = None
+    production_alias: WebAlias | None = Field(default=None, exclude_if=lambda name: name is None)
     health_path: str = Field(default="/", pattern=r"^/[^\s]*$")
     port: int = Field(default=DEFAULT_HTTP_PORT, strict=True, ge=1, le=65535)
     single_instance: bool = Field(default=False, strict=True, exclude_if=lambda value: not value)
@@ -104,7 +105,9 @@ class Product(BaseModel, extra="forbid", frozen=True):
         )
 
     def revision(self, *, exclude_unset: bool, lane: str = "production") -> str:
-        facts = self.model_dump(mode="json", exclude={"publisher", "bridge", SIZE_SETTING}, exclude_unset=exclude_unset)
+        facts = self.model_dump(
+            mode="json", exclude={"publisher", "bridge", "production_alias", SIZE_SETTING}, exclude_unset=exclude_unset
+        )
         if self.jobs_for("testing") is not None:
             facts["background_service"] = {"command": list(JOBS_COMMAND)}
         if self.odoo is not None and (not exclude_unset or "earlier_update" in self.odoo.model_fields_set):
@@ -117,6 +120,8 @@ class Product(BaseModel, extra="forbid", frozen=True):
     def check_odoo_description(self) -> Self:
         if self.single_instance and (self.database or self.background_service or self.health_path == "/"):
             raise ValueError("A single instance needs a private heartbeat path and no database or background service.")
+        if self.production_alias and self.single_instance:
+            raise ValueError("Only a website can have a production alias.")
         if self.bridge and not self.single_instance:
             raise ValueError("Only a single-instance product has a bridge port; remove bridge or declare single_instance.")
         if self.publisher is not None and self.odoo is not None:

@@ -91,7 +91,7 @@ check_public_host() {{
         [ -e "$other" ] && [ "$other" != "$route" ] || continue
         found=0
         grep -Fq -- "$rule" "$other" || found=$?
-        [ "$found" -ne 0 ] || exit {ADDRESS_TAKEN}
+        [ "$found" -ne 0 ] || {{ echo "$1"; exit {ADDRESS_TAKEN}; }}
         [ "$found" -eq 1 ] || exit {UNREADABLE}
     done
 }}
@@ -110,6 +110,7 @@ switch)
             [ "$current" = "${{10}}" ] || exit {ROUTE_CHANGED}
         fi
         check_public_host "${{9-}}"
+        check_public_host "${{11-}}"
         [ -z "$armed_candidate" ] || [ "$armed_candidate" = "$candidate" ] || revoke "$armed_candidate"
         keep "$base.$candidate.next" "$text"
         keep "$base.armed" "$attempt $candidate"
@@ -136,7 +137,8 @@ edit)
     if [ "$installed" = "$text" ]; then echo {ALREADY}
     elif fenced "$attempt" || [ "$installed" != "$read" ]; then echo {LOST}
     elif [ -z "$text" ]; then rm "$route"; sync "${{route%/*}}"; echo {DONE}
-    else check_public_host "${{9-}}"; keep "$base.edit" "$text"; mv "$base.edit" "$route"; sync "$route"; echo {DONE}
+    else check_public_host "${{9-}}"; check_public_host "${{10-}}"
+        keep "$base.edit" "$text"; mv "$base.edit" "$route"; sync "$route"; echo {DONE}
     fi
     exit ;;
 fence)
@@ -201,7 +203,6 @@ class Gate:
         web_address: str,
         generation: str,
         *asked: str | int | PurePosixPath,
-        public_host: str | None = None,
     ) -> T:
         passed = [str(self.folder), web_address, generation, *map(str, asked)]
         with self.reading:
@@ -209,7 +210,7 @@ class Gate:
         if result.exit_code == ROUTE_CHANGED:
             raise GateRouteChanged("The staged maintenance route changed before the switch.")
         if result.exit_code == ADDRESS_TAKEN:
-            raise GateAddressTaken(f"Another route on this host still serves {public_host}. Move or retire that lane first.")
+            raise GateAddressTaken(f"Another route still serves {result.output.strip()}. Move or retire that lane first.")
         answer = told(result.output) if result.succeeded else None
         if answer is None:
             raise GateError(
@@ -236,6 +237,7 @@ class Gate:
         public_host: str | None = None,
         *,
         expected_route: str = "",
+        alias: str | None = None,
     ) -> Answer:
         return self.ask(
             answer_from,
@@ -248,7 +250,7 @@ class Gate:
             route,
             public_host or "",
             expected_route,
-            public_host=public_host,
+            alias or "",
         )
 
     def abandon(self, web_address: str, generation: str) -> Answer:
@@ -274,6 +276,7 @@ class Gate:
         text: str,
         route: PurePosixPath,
         public_host: str | None = None,
+        alias: str | None = None,
     ) -> str:
         return self.ask(
             lambda said: said if said in EDITS else None,
@@ -285,5 +288,5 @@ class Gate:
             text,
             route,
             public_host or "",
-            public_host=public_host,
+            alias or "",
         )

@@ -166,6 +166,8 @@ class AskedGate(Protocol):
 class Proxy(Protocol):
     @property
     def prelaunch(self) -> bool: ...
+    @property
+    def production_alias(self) -> str | None: ...
     def is_running(self) -> bool: ...
     def has_bridge_listener(self) -> bool: ...
     def start(self) -> None: ...
@@ -1097,12 +1099,18 @@ class Lanes:
         host = move.public_host
         if not host or move.done or cancel or move.gate.verdict is not Verdict.NONE or move.lane.route.in_maintenance:
             return
+        names = {host}
+        if alias := self.proxy.production_alias:
+            if alias == host:
+                raise Stopped("The production alias must differ from the public hostname.")
+            names.add(alias)
         seen = self.proxy.read()
         for address in sorted((seen.written.keys() | seen.loaded.keys()) - {move.lane.web_address}):
             route = seen.route_of(address)
             loaded = route.loaded.seen if isinstance(route.loaded, Conflicting) else (route.loaded,)
-            if route.public_host == host or any(isinstance(each, LoadedRoute) and each.public_host == host for each in loaded):
-                raise Stopped(f"{address} still routes {host}. Move or retire that lane first.")
+            for part in (route.file, *loaded):
+                if isinstance(part, (WrittenRoute, LoadedRoute)) and (shared := names.intersection((part.public_host, part.alias))):
+                    raise Stopped(f"{address} still routes {shared.pop()}. Move or retire that lane first.")
 
     # The bridge port carries one bot's web part, so a second declaration on a host would let callers reach either.
     # A stopped proxy is started first, as the move would, so its listener and every loaded bridge can be read.

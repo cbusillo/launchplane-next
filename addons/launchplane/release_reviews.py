@@ -567,6 +567,8 @@ def rehearse_if_needed(env: api.Environment, product: Product, build: str) -> No
             return
         if not host.lane_storage().overlay("adoption-profile", f"adopt-{name}", "record"):
             return
+        if lane.route.file.alias != description.production_alias:
+            raise ReviewNotReady("Stage the production alias on the serving route before rehearsal.", "Production operator")
         store = RequestStore(registry, Gate(host), host_id=storage.attached.id)
         rehearse_on_host(
             store,

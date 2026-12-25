@@ -22,7 +22,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import ContainerHostError
 from launchplane.gate import LOST
-from launchplane.instance import LaneRoute, RouteStatus, WrittenRoute, events_port_for, new_generation, web_address_of
+from launchplane.instance import LaneRoute, RouteStatus, WebAlias, WrittenRoute, events_port_for, new_generation, web_address_of
 from launchplane.judge import is_loaded_as_written
 from launchplane.proxy import (
     INSTANCE_HEADER,
@@ -56,6 +56,7 @@ class Site(BaseModel):
     product: Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9-]{0,62}$")]
     docker_id: str
     address: str
+    production_alias: WebAlias | None = None
     web: Name
     ingress: Name
     routers: Annotated[tuple[str, ...], Field(min_length=1)]
@@ -69,6 +70,8 @@ class Site(BaseModel):
     def hostname(self) -> str:
         if not (host := lane_public_host(self.address)) or public_url(self.address).path not in ("", "/"):
             refuse("Use the public HTTPS site root.")
+        if host == self.production_alias:
+            refuse("Use a different production alias from the public hostname.")
         return host
 
     @property
@@ -312,6 +315,7 @@ def read_route(proxy: TraefikProxy, lane: str) -> LaneRoute:
 
 
 def stage_route(proxy: TraefikProxy, site: Site, started: datetime, *, cut: bool) -> None:
+    proxy = replace(proxy, production_alias=site.production_alias)
     lane = web_address_of(site.product, "production")
     route = read_route(proxy, lane)
     file = route.file
@@ -321,6 +325,7 @@ def stage_route(proxy: TraefikProxy, site: Site, started: datetime, *, cut: bool
         or not file.identified
         or file.private
         or file.bridge
+        or file.alias != site.production_alias
         or (file.container, file.port, file.events, file.public_host) != (site.web, site.web_port, site.events, site.hostname)
     ):
         refuse("The installed route differs from the legacy route. It was left in place.")

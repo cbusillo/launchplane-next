@@ -41,6 +41,7 @@ def production_backup_host(product: Product) -> HostRecord:
 @dataclass(frozen=True)
 class ProductionStorage:
     attached: Host
+    production_alias: str | None = None
 
     @property
     def address(self) -> str:
@@ -56,7 +57,7 @@ class ProductionStorage:
         from .hosts import host_connection
 
         assigned = production_backup_host(product)
-        return cls(host_connection(assigned)) if assigned else None
+        return cls(host_connection(assigned), product_description(product["description"]).production_alias) if assigned else None
 
     @contextmanager
     def open(self, target: ContainerHost, *, reading: bool = False) -> Generator[ContainerHost]:
@@ -70,7 +71,7 @@ class ProductionStorage:
         address = urlsplit(self.address).hostname
         if address is None:
             raise ContainerHostRefused("The production backup source has no host name.")
-        return TraefikProxy(host, direct_origin=urlunsplit(("https", address, "", "", "")))
+        return TraefikProxy(host, direct_origin=urlunsplit(("https", address, "", "", "")), production_alias=self.production_alias)
 
 
 def current_production(lane: LaneReading) -> RunningInstance:

@@ -35,6 +35,7 @@ from launchplane.running import InstanceAnswer, LaneAnswer, RunningAnswer
 
 from .. import decisions, event_intake, home, inventory, preview_idle, release_reviews, reports, requests, snapshot_retention
 from .. import models as lane_models
+from ..backup_work import ProductionStorage
 from ..backups import Backup, BackupHealth, BackupReading
 from ..boundary import process_secrets
 from ..hosts import Host
@@ -1114,6 +1115,38 @@ class TestHome(TransactionCase):
         second.testing_address = "https://shop.example.com/"
         with cast(TestCase, self).assertRaises(ValidationError), self.env.cr.savepoint():
             first.public_address = "https://shop.example.com"
+
+    def test_the_production_proxy_takes_the_exact_alias_from_the_registered_site(self) -> None:
+        product = self._product("catalog")
+        alias = "staff.example.net"
+        product.write({"public_address": "https://shop.example.org", "description": {"production_alias": alias}})
+        host = self._external_host()
+        records(self.env, LaneRegistration).create({"product_id": product.id, "name": "production", "host_id": host.id})
+        attached = Host(host.ids[0], "guest", "tcp://guest.test:2376", Path("fixture"))
+        with patch("odoo.addons.launchplane.hosts.host_connection", return_value=attached):
+            storage = ProductionStorage.for_registration(product)
+        if storage is None:
+            self.fail("The registered production host is missing.")
+        proxy = storage.proxy(MagicMock())
+        self.assertEqual(proxy.production_alias, alias)
+        self.assertEqual(proxy.direct_origin, "https://guest.test")
+
+    def test_an_alias_and_a_lane_cannot_claim_the_same_name_in_either_order(self) -> None:
+        site, neighbor = self._product("catalog"), self._product("another")
+        alias = "staff.example.org"
+        address = f"https://{alias}/"
+        description = {"production_alias": alias}
+        site.description = description
+        for record in (site, neighbor):
+            for field in ("public_address", "testing_address"):
+                with cast(TestCase, self).assertRaises(ValidationError), self.env.cr.savepoint():
+                    record.write({field: address})
+        with cast(TestCase, self).assertRaises(ValidationError), self.env.cr.savepoint():
+            neighbor.description = description
+        site.description = {}
+        neighbor.testing_address = address
+        with cast(TestCase, self).assertRaises(ValidationError), self.env.cr.savepoint():
+            site.description = description
 
     def _director(self) -> models.BaseModel:
         admin = self.env.ref("base.user_admin")
