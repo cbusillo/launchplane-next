@@ -110,7 +110,7 @@ from launchplane.steps import (
     Switched,
 )
 from launchplane.telling import NOBODY, PREVIOUS_RESTART_EXHAUSTED, Witness
-from launchplane.updating import FAILED_TO_REOPEN
+from launchplane.updating import FAILED_TO_REOPEN, NOT_FINISHED
 from launchplane.worker import Worker, of_every_attempt
 
 from .. import (
@@ -561,8 +561,8 @@ class TestReleaseReviews(HttpCase):
             self.store.end(
                 taken.attempt,
                 Stands.FAILED,
-                {"outcome": Outcome.NOT_UPDATED, "container_receiving_visitors": original, "error": RELEASE_HELD},
-                RELEASE_HELD,
+                {"outcome": Outcome.NOT_UPDATED, "container_receiving_visitors": original, "error": NOT_FINISHED},
+                NOT_FINISHED,
                 decided=Verdict.NONE,
             )
             retry: MoveRequest = row["replaced_by_id"]
@@ -1186,7 +1186,12 @@ class TestReleaseReviews(HttpCase):
         self._sign_in(director)
         self._retry_jobs(self._odoo_settings_change(director))
 
-    def _retry_jobs(self, row: MoveRequest) -> None:
+    def test_a_hold_allows_retrying_jobs_on_the_release_still_serving(self) -> None:
+        row = self._accept_release()
+        self._sign_in(self._director())
+        self._retry_jobs(row, held=True)
+
+    def _retry_jobs(self, row: MoveRequest, *, held: bool = False) -> None:
         _, writes = self.store.release_recovery(str(row.generation))
         self.assertIsNone(writes.save("production 42|1.0|99"))
 
@@ -1199,6 +1204,8 @@ class TestReleaseReviews(HttpCase):
             self.assertIsNone(self.store.take_up(row.ids[0]))
 
         fail_jobs()
+        if held:
+            self.product.releases_held = True
         url = f"/requests/{row.ids[0]}/release/retry"
         description = ProductDescription.model_validate(row["accepted_description"])
         serving = self.production_source.model_copy(
@@ -1223,6 +1230,68 @@ class TestReleaseReviews(HttpCase):
             stale = self.url_open(url, data={"csrf_token": self.csrf_token()})  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
             self.assertEqual(stale.status_code, 409)
         self.assertIsNone(self.store.take_up(row.ids[0]))
+
+    def _working_release(self) -> tuple[MoveRequest, AcceptedRelease]:
+        row = self._accept_release()
+        self.assertIsNotNone(self.store.take_up(row.ids[0]))
+        accepted = self.store.resolve_release(row)
+        if accepted is None:
+            self.fail("The accepted release is missing.")
+        return row, accepted
+
+    def test_a_hold_blocks_new_work_but_allows_recording_the_current_switch(self) -> None:
+        row, accepted = self._working_release()
+        generation = str(row.generation)
+        route = WrittenRoute(instance.BACK_SOON, datetime.now(UTC), by=f"{generation} 1")
+        lane = LaneReading(str(row.product), "production", LaneRoute(None, route))
+        lanes = BedLanes(Mock(), Mock(), self.store)
+        production = lanes.release_lanes(str(row.product), accepted.description, lanes.scratch, Mock())
+        _, permission = lanes.release_permission(lanes.scratch, lane, accepted, Witness(generation=generation), Verdict.NONE)
+        _, writes = self.store.release_recovery(generation)
+        self.product.releases_held = True
+        self.assertEqual(production.release_start(generation), RELEASE_HELD)
+        self.assertIsNone(permission())
+        self.assertIsNone(writes.save("production 42|1.0|99"))
+        self.assertEqual(row.release_write_position, "production 42|1.0|99")
+
+    def test_a_hold_prevents_repeating_a_backup_before_maintenance(self) -> None:
+        row, accepted = self._working_release()
+        self.product.releases_held = True
+        lanes = BedLanes(Mock(), Mock(), self.store)
+        verify = Mock()
+        with cast(TestCase, self).assertRaises(RefreshWaiting):
+            lanes.require_release_start(accepted, self.production_source, str(row.generation), verify)
+        verify.assert_not_called()
+
+    def test_a_hold_allows_rechecking_an_interrupted_release_before_the_old_jobs_resume(self) -> None:
+        row, accepted = self._working_release()
+        self.product.releases_held = True
+        lanes = BedLanes(Mock(), Mock(), self.store)
+        verify = Mock()
+        with patch.object(lanes, "require_tested_release", return_value=accepted.invitation):
+            lanes.require_release_start(accepted, self.production_source, str(row.generation), verify, resuming=True)
+        verify.assert_called_once()
+
+    def test_a_changed_client_still_blocks_the_switch_after_maintenance(self) -> None:
+        row = self._accept_release()
+        self.assertIsNotNone(self.store.take_up(row.ids[0]))
+        _, writes = self.store.release_recovery(str(row.generation))
+        self.product["client_id"] = self.other["partner_id"]
+        self.assertTrue(writes.save("production 42|1.0|100"))
+        self.assertFalse(row.release_switch_sent)
+
+    def test_held_settings_wait_before_the_first_attempt(self) -> None:
+        row = self._odoo_settings_change(self._director())
+        self.product.releases_held = True
+        self.assertIsNone(self.store.take_up(row.ids[0]))
+        self.assertFalse(row["attempt_ids"])
+
+    def test_a_late_hold_allows_recording_the_settings_switch(self) -> None:
+        row = self._odoo_settings_change(self._director())
+        self.assertIsNotNone(self.store.take_up(row.ids[0]))
+        self.product.releases_held = True
+        _, writes = self.store.release_recovery(str(row.generation))
+        self.assertIsNone(writes.save("production 42|1.0|99"))
 
     def test_changed_position_keeps_an_ordinary_release_available_for_director_retry(self) -> None:
         self._retry_after_write(self._accept_release(), self._director())
@@ -6741,8 +6810,8 @@ class TestReleaseReviews(HttpCase):
             self.store.end(
                 taken.attempt,
                 Stands.FAILED,
-                {"outcome": Outcome.NOT_UPDATED, "container_receiving_visitors": current_container, "error": RELEASE_HELD},
-                RELEASE_HELD,
+                {"outcome": Outcome.NOT_UPDATED, "container_receiving_visitors": current_container, "error": NOT_FINISHED},
+                NOT_FINISHED,
                 decided=Verdict.NONE,
             )
             request.invalidate_recordset()

@@ -46,6 +46,7 @@ from launchplane.instance import (
     WrittenRoute,
     background_service_container_of,
     bot_testing_volume,
+    live_network,
     odoo_private_mount,
     production_bot_volume,
 )
@@ -167,6 +168,10 @@ class PretendHost:
     def database_write_position(container: str) -> str:
         return f"{container} 0/0"
 
+    def connect_live(self, container: str) -> None:
+        if live_network(container) not in self.instances[container].networks:
+            self.attach(container, live_network(container), quiet=False)
+
     def connect_testing_website(self, container: str, endpoints: tuple[TestEndpoint, ...]) -> None:
         if endpoints:
             self.attach(container, egress_name(container), quiet=True)
@@ -253,6 +258,8 @@ class PretendHost:
                 network = egress_name(container)
                 self.networks[network] = True
                 networks += (network,)
+        if live_network(instance) in self.instances[instance].networks:
+            networks += (live_network(instance),)
         made = RunningBackgroundService(
             product=target.product,
             lane=target.lane,
@@ -436,6 +443,7 @@ class PretendHost:
                 del self.background_services[container]
             else:
                 del self.instances[container]
+                self.networks.pop(live_network(container), None)
             self.record(f"retire {container}")
 
     # What runs once is on the host as an instance of its build for as long as it runs, and is removed once it answered.
@@ -533,6 +541,8 @@ class PretendGate:
 
 
 class PretendProxy:
+    prelaunch = False
+
     def __init__(self, host: PretendHost, running: bool = True, starts: bool = True) -> None:
         self.host = host
         self.running = running
