@@ -6,11 +6,13 @@ import pytest
 
 from launchplane.adoption import (
     Adoption,
+    LegacyGroup,
     backing_path,
     check_destination,
     digest,
     local_source_mount,
     observed_part,
+    rehearsal_group,
     source_parts,
     stopped_pair,
 )
@@ -92,6 +94,41 @@ def test_the_database_cannot_be_loaded_before_every_legacy_writer_is_fenced(
     legacy[WEB]["State"] = {"Status": "running", "StartedAt": "2025-12-31T00:00:00Z"}
     with pytest.raises(ContainerHostRefused, match="writer could still run"):
         stopped_pair(legacy, proof)
+
+
+def with_data(legacy: dict[str, dict[str, object]], database_image: str) -> dict[str, dict[str, object]]:
+    settings = ["PGDATA=/var/lib/postgresql/data", "POSTGRES_USER=odoo", "POSTGRES_DB=site"]
+    legacy[DATABASE] |= {
+        "Image": database_image,
+        "Config": {"Labels": {"com.docker.compose.project": PROJECT}, "Env": settings},
+        "Mounts": [{"Type": "bind", "Source": "/srv/legacy/database", "Destination": "/var/lib/postgresql/data"}],
+    }
+    legacy[WEB]["Mounts"] = [{"Type": "bind", "Source": "/srv/legacy/files", "Destination": "/var/lib/odoo"}]
+    return legacy
+
+
+def test_the_old_cluster_is_loaded_by_the_image_its_own_database_ran(legacy: dict[str, dict[str, object]], proof: Adoption) -> None:
+    ran = "sha256:" + "f" * 64
+    pair = stopped_pair(with_data(legacy, ran), proof)
+    assert (pair.image, pair.database_path, pair.login, pair.database) == (
+        ran,
+        PurePosixPath("/srv/legacy/database"),
+        "odoo",
+        "site",
+    )
+    del legacy[DATABASE]["Image"]
+    with pytest.raises(ContainerHostRefused, match="cluster, image and filestore"):
+        stopped_pair(legacy, proof)
+
+
+def test_the_practice_starts_its_copy_with_the_image_the_serving_database_runs(legacy: dict[str, dict[str, object]]) -> None:
+    serving, copied_with = "sha256:" + "f" * 64, "sha256:" + "9" * 64
+    host = Mock()
+    host.system_information.return_value = {"ID": "old-host"}
+    host.client.containers.list.return_value = [Mock(id=DATABASE), Mock(id=WEB)]
+    host.describe.side_effect = with_data(legacy, copied_with).__getitem__
+    copy = rehearsal_group(host, LegacyGroup(project=PROJECT, database=DATABASE, web=WEB), "old-host", serving)
+    assert copy.image == serving
 
 
 def test_docker_mount_order_does_not_change_the_source_identity(legacy: dict[str, dict[str, object]]) -> None:

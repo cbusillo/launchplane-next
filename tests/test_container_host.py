@@ -258,6 +258,29 @@ def test_inventory_keeps_private_mounts_without_counting_them_as_data_set_volume
         read([web], volumes=[volume | {"Name": "unowned-private"}])
 
 
+def test_reopening_keeps_the_cluster_and_progress_across_a_restart() -> None:
+    saved = "database 42|1.0|99"
+    assert container_host.can_reopen_database(saved, "database 42|2.0|100")
+    assert container_host.can_reopen_database(saved, "database 42|2.0|99")
+    assert not container_host.can_reopen_database(saved, "database 42|2.0|98")
+    assert not container_host.can_reopen_database(saved, "database 43|2.0|100")
+    assert not container_host.can_reopen_database(saved, "another 42|2.0|100")
+    assert not container_host.can_reopen_database("database 1.0|0/63", "database 42|2.0|100")
+
+
+def test_control_upgrade_can_resume_an_old_position_only_on_the_same_database_process() -> None:
+    saved = "database 1.0|1/63"
+    offset = 2**32 + 99
+    unchanged = f"database 42|1.0|{offset}"
+    written = f"database 42|1.0|{offset + 1}"
+    assert container_host.position_at_switch(saved, unchanged) == unchanged
+    assert container_host.position_at_switch(saved, written) != written
+    assert container_host.can_reopen_database(saved, written)
+    assert not container_host.can_reopen_database(saved, f"database 42|1.0|{offset - 1}")
+    assert not container_host.can_reopen_database(saved, f"other 42|1.0|{offset}")
+    assert not container_host.can_reopen_database(saved, f"database 42|2.0|{offset}")
+
+
 def test_a_stopped_database_is_read_with_how_it_exited_so_a_killed_one_is_told_from_a_clean_stop() -> None:
     listed: list[object] = [
         stopped(container("database-clean", "database", [])),

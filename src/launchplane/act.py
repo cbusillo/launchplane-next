@@ -89,6 +89,7 @@ from launchplane.telling import (
 from launchplane.test_settings import TestEndpoint
 
 MOST_STEPS: Final = 50
+PUBLIC_REREADS: Final = 4
 LOG_TAIL_LINES: Final = 20
 DATA_UPDATE_EXIT: Final = "The update of the data, run in "
 INVENTORY_SECONDS: Final = 15
@@ -253,7 +254,7 @@ class NeedsOperator(Waiting):
     pass
 
 
-class AdoptionRecoveryWaiting(NeedsOperator):
+class ReleaseRecoveryWaiting(NeedsOperator):
     pass
 
 
@@ -738,7 +739,7 @@ class Lanes:
         recover_first: bool = False,
         backup: tuple[int, Callable[[steps.VerifyReleaseBackup], None]] | None = None,
         first_production: bool = False,
-        adoption_data: str = "",
+        placed_data: str = "",
         first_live_release: bool = False,
         check_host_backup: Callable[[], None] | None = None,
         recover_backup: BackupRefusal | None = None,
@@ -819,7 +820,7 @@ class Lanes:
                 backup_registration=backup[0] if backup else None,
                 backup_capture=backup_capture,
                 first_production=first_production,
-                adoption_data=adoption_data,
+                placed_data=placed_data,
                 first_live_release=first_live_release,
                 original=original,
                 testing_settings_change=testing_settings_change,
@@ -836,12 +837,13 @@ class Lanes:
                 closed_generation=closed_generation,
             )
             step = self.protect_first_start(updating.decide(protected, cancel, self.host.inspect_data), witness)
+            self.require_public_confirmation(protected, step)
             taking_closed = closed_generation and move.lane.route.installed_by.partition(" ")[0] == closed_generation
             if (
                 not done
                 and cancel is None
                 and move.gate.verdict is Verdict.NONE
-                and (taking_closed or adoption_data or not move.lane.route.in_maintenance)
+                and (taking_closed or placed_data or not move.lane.route.in_maintenance)
             ):
                 if not target.published and isinstance(literal := product.named_build(target.product, target.build), Stop):
                     return literal
@@ -861,7 +863,7 @@ class Lanes:
             check_host_backup=check_host_backup,
             first_production=first_production,
             write_barrier=write_barrier,
-            adoption=bool(adoption_data),
+            placed_data=placed_data,
         )
         deferred = next(iter(recovery), None)
 
@@ -892,7 +894,7 @@ class Lanes:
                 if (replacing_unhealthy or requested_rollback) and original_instance and original
                 else None,
                 requested_rollback=requested_rollback,
-                judged_work=Work.END_MAINTENANCE if adoption_data else None,
+                judged_work=Work.END_MAINTENANCE if placed_data else None,
             )
             self.finish_control_barrier(write_barrier, result, original_instance)
         self.wait_after_release_recovery(target, generation, attempt, witness, result, deferred)
@@ -1281,6 +1283,19 @@ class Lanes:
     def first_start_recorded(self, _step: steps.Initialize) -> bool:
         return False
 
+    @staticmethod
+    def require_public_confirmation(move: plan.Move, step: updating.Decided) -> None:
+        if (
+            isinstance(step, steps.ReadPageAgain)
+            and move.gate.verdict is Verdict.COMMITTED
+            and move.target.lane == "production"
+            and move.target.product != CONTROL_PRODUCT
+            and move.backup_registration is not None
+            and sum(isinstance(event, steps.ReadPageAgain) for event in move.done) >= PUBLIC_REREADS
+        ):
+            reason = f"{step.reason} The route stayed open."
+            raise ReleaseRecoveryWaiting(reason)
+
     def protect_first_start(self, step: updating.Decided, witness: Witness) -> updating.Decided:
         if isinstance(step, steps.Initialize) and step.unopened and self.first_start_was_used(step, witness):
             return Stop(f"The data set {step.found.data_set} was initialized or served before. Its database needs the operator.")
@@ -1418,7 +1433,7 @@ class Lanes:
         check_host_backup: Callable[[], None] | None = None,
         first_production: bool = False,
         write_barrier: ControlWriteBarrier | None = None,
-        adoption: bool = False,
+        placed_data: str = "",
     ) -> Event:
         self.require_overlay_maintenance(action, target, witness)
         if isinstance(action, steps.OverlayStep) and action.operation == "seal":
@@ -1440,19 +1455,20 @@ class Lanes:
             return action
         if isinstance(action, steps.Switch) and verify_backup is not None:
             return self.take_release_switch(action, witness, writes, write_barrier, forward, check_host_backup, first_production)
-        if adoption:
-            return self.take_adoption(action, witness, forward)
+        if placed_data:
+            return self.take_placed_release(action, witness, forward)
         return self.take_behind_back_soon(web_address_of(target.product, target.lane), action, witness, with_logs=True)
 
-    def take_adoption(self, action: Action, witness: Witness, forward: Callable[[], str | None] | None) -> Event:
+    def take_placed_release(self, action: Action, witness: Witness, forward: Callable[[], str | None] | None) -> Event:
         if isinstance(action, steps.EditRoute) and action.was == BACK_SOON and action.to not in (None, BACK_SOON):
-            if self.gate(witness).verdict(action.web_address, witness.generation) != GateAnswer(Verdict.COMMITTED, action.to):
-                raise NeedsOperator("The release gate could not confirm the checked new site. The route stays closed.")
-            if forward is not None:
-                self.require_release_close(forward())
-            host = action.public_host or action.web_address
+            if forward is not None and (refusal := forward()):
+                return steps.CheckRefused(action.to, refusal)
+            closed = self.proxy.read().route_of(action.web_address)
+            host = closed.public_host or action.web_address
             if failure := self.proxy.why_web_address_fails(host, BACK_SOON):
                 return steps.CheckRefused(action.to, failure.why)
+            if self.gate(witness).verdict(action.web_address, witness.generation) != GateAnswer(Verdict.COMMITTED, action.to):
+                return steps.CheckRefused(action.to, "The gate could not confirm the checked site. The route stays closed.")
         return self.take(action, witness, behind_back_soon=True)
 
     def verify_release_writes(
