@@ -116,6 +116,12 @@ def qualify(value: str, name: str) -> str:
     return value if "@" in value else f"{value}@{name.rpartition('@')[2]}"
 
 
+def qualified_tls(tls: dict[str, object] | None, name: str) -> dict[str, object] | None:
+    if tls and isinstance(options := tls.get("options"), str) and options not in ("", "default"):
+        return {**tls, "options": qualify(options, name)}
+    return tls
+
+
 def invoke(command: list[str]) -> str:
     if not (path := shutil.which(command[0])):
         refuse(f"The operator host needs {command[0]}.")
@@ -226,6 +232,7 @@ def router_policy(
 ) -> tuple[list[str], dict[str, object] | None]:
     primary = next(name for name, row in selected.items() if row is web_router)
     middleware = [qualify(each, primary) for each in web_router.middlewares]
+    tls = qualified_tls(web_router.tls, primary)
     defaults: dict[str, object] = {
         "passHostHeader": True,
         "serversTransport": "",
@@ -257,14 +264,11 @@ def router_policy(
         if (
             not router.listeners
             or router.listeners != web_router.listeners
-            or router.tls != web_router.tls
+            or qualified_tls(router.tls, name) != tls
             or [qualify(each, name) for each in router.middlewares] != middleware
             or router.rule not in (*site.web_rules, *events_rules(site.hostname))
         ):
             refuse("The ingress operator must preserve this site's differing path, TLS or middleware policy.")
-    tls = web_router.tls
-    if tls and isinstance(options := tls.get("options"), str) and options not in ("", "default"):
-        tls = {**tls, "options": qualify(options, primary)}
     return middleware, tls
 
 
