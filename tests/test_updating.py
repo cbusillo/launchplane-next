@@ -59,7 +59,7 @@ from launchplane.product import BackgroundService, Database, Product
 from launchplane.proxy import CheckFailed, kind_check_failure
 from launchplane.record import RELEASE_HELD, RELEASE_HOLD_CHANGED, Event, Kept, Reply, Stands
 from launchplane.steps import CloneDataSet, Outcome, Stop, Update
-from launchplane.telling import BOT_RESTART_REFUSED, EARLIER_CHECK, EARLIER_PROBLEM, NOBODY, Witness
+from launchplane.telling import BOT_RESTART_REFUSED, CHECK_SAVED_FIELDS, EARLIER_CHECK, EARLIER_PROBLEM, NOBODY, Witness
 from launchplane.test_settings import TestingPolicy as Policy
 from launchplane.worker import Worker, failed_bot_restarts
 from tests.odoo_product import BUILD_A, BUILD_B, TK
@@ -1595,7 +1595,7 @@ def test_a_failed_replacement_never_reopens_the_site_it_replaces(monkeypatch: py
         result = replace_it()
         assert result.outcome is (Outcome.CHECK_FAILED if "check" in how else Outcome.NOT_UPDATED)
         assert updating.STAYS_CLOSED in str(result.error)
-        assert ("Amount" in str(result.storage_problem)) == losing_data
+        assert ("Amount" in str(result.error)) == losing_data
     assert proxy.loaded_to(public_address) == BACK_SOON
     assert proxy.host.instances[old].state is InstanceState.STOPPED
     assert [part.generation for part in proxy.host.instances.values()] == [replaced.generation]
@@ -2519,11 +2519,12 @@ def test_recovery_keeps_populated_storage_while_an_accepted_release_can_remove_i
 
     monkeypatch.setattr(proxy.host, "run_in", fields)
     monkeypatch.setattr(proxy.host, "run_once", update)
+    tell = Mock()
     answer = lanes.move_with_backup(
         target,
         GENERATION,
         1,
-        first(),
+        first(tell=tell),
         backup=(11, Mock()),
         original=TK,
         original_instance=original,
@@ -2543,12 +2544,13 @@ def test_recovery_keeps_populated_storage_while_an_accepted_release_can_remove_i
     assert answer.container_receiving_visitors == proxy.loaded_to(answer.web_address) == old
     assert proxy.host.instances[old].data_set == original.data_set
     assert proxy.gate.verdict(answer.web_address, GENERATION).verdict is Verdict.NONE
-    assert answer.storage_problem
-    assert "private failure" not in answer.storage_problem
+    [problem] = [event.args[1] for event in tell.call_args_list if event.args[0] == CHECK_SAVED_FIELDS]
+    assert problem in str(answer.error)
+    assert "private failure" not in problem
     if lost in {"table", "field"}:
-        assert target.build.rsplit(":", 1)[-1][:12] in answer.storage_problem
-        assert "Order" in answer.storage_problem
-        assert ("Amount" in answer.storage_problem) == (lost == "field")
+        assert target.build.rsplit(":", 1)[-1][:12] in problem
+        assert "Order" in problem
+        assert ("Amount" in problem) == (lost == "field")
 
 
 @pytest.mark.parametrize("live_readable", [True, False])

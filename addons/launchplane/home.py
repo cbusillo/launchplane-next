@@ -36,6 +36,7 @@ from launchplane.record import ATTEMPTED, COMMAND_HISTORY_PREFIX, Stands
 from launchplane.running import InstanceAnswer, LaneAnswer, WebAddressJudged
 from launchplane.steps import PREVIOUS_CHECK_PROBLEM
 from launchplane.steps import Outcome as MoveOutcome
+from launchplane.telling import CHECK_SAVED_FIELDS
 from launchplane.updating import FAILED_TO_REOPEN
 
 from . import inventory
@@ -631,12 +632,14 @@ def missing_installed_addon(move: MoveRequest, error: str) -> bool:
 
 def recovery_failure_reason(move: MoveRequest, target: str, previous: str) -> str:
     error = str(move.error or "")
+    # A failed restart can leave the request waiting with no final answer.
+    problem = next((event.error for event in move["attempt_ids"]["event_ids"] if event.did == CHECK_SAVED_FIELDS), None)
     if error in REOPEN_FAILURES:
-        return f"{previous} couldn't run on today's data." if previous else FAILED_TO_REOPEN
+        reason = f"{previous} couldn't run on today's data." if previous else FAILED_TO_REOPEN
+        return f"{problem} {reason}" if problem else reason
     if error in RESTART_FAILURES:
         return f"{previous or 'The previous version'} couldn't restart."
     answer: dict[str, Any] = move["answer"] or {}
-    problem = answer.get("storage_problem")
     if answer.get("reopened_with_previous_problem") is True:
         attempted = target or "The requested version"
         failed = (

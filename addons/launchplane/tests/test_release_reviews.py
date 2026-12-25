@@ -109,7 +109,7 @@ from launchplane.steps import (
     Switch,
     Switched,
 )
-from launchplane.telling import NOBODY, PREVIOUS_RESTART_EXHAUSTED, Witness
+from launchplane.telling import CHECK_SAVED_FIELDS, NOBODY, PREVIOUS_RESTART_EXHAUSTED, Witness
 from launchplane.updating import FAILED_TO_REOPEN, NOT_FINISHED
 from launchplane.worker import Worker, of_every_attempt
 
@@ -6165,11 +6165,6 @@ class TestReleaseReviews(HttpCase):
         review.temporary_hotfix = True
         private_error = "Could not reach private-postgres.example for Customer Blue. Password: fixture-only."
         now = datetime.now(UTC)
-        loss = "Version 42 would erase Quantity on Order records."
-        rollback.write({"answer": {"outcome": Outcome.NOT_UPDATED, "storage_problem": loss, "error": private_error}})
-        line = progress(rollback, active, now, maintenance=False)
-        self.assertIn(loss, line)
-        self.assertNotIn("private-postgres", line)
         for failed in (rollback, active):
             for maintenance in (False, True):
                 with self.subTest(rollback=failed == rollback, maintenance=maintenance):
@@ -6267,6 +6262,13 @@ class TestReleaseReviews(HttpCase):
         self.assertTrue(line.endswith(f"{recovery.version(active)} couldn't restart."), line)
         self.assertNotIn("Trying", line)
 
+        loss = "Version 42 would erase Quantity on Order records."
+        records(self.env, EventRecord).create({"attempt_id": attempt.id, "did": CHECK_SAVED_FIELDS, "error": loss})
+        rollback.write({"stands": Stands.FAILED, "error": private_error, "answer": {"outcome": Outcome.NOT_UPDATED}})
+        line = progress(rollback, active, now, maintenance=False)
+        self.assertIn(loss, line)
+        self.assertNotIn("private-postgres", line)
+
     def test_refusing_a_hotfix_that_would_erase_data_keeps_start_hotfix_on_an_open_or_closed_site(self) -> None:
         original, reading = self._tested_hotfix(records(self.env, ReleaseReview).browse(self.number))
         actor = self.env(user=self._director().ids[0], su=False)
@@ -6278,13 +6280,12 @@ class TestReleaseReviews(HttpCase):
         number = cast(int, cast(dict[str, JsonValue], reply.body)["request"])
         taken = self.store.take_up(number)
         if taken is None:
-            raise AssertionError("The hotfix did not start.")
+            self.fail("The hotfix did not start.")
         failed = records(self.env, MoveRequest).browse(number)
         self.store.release_recovery(str(failed.generation), original.container)
         problem = "Version 41 would erase Amount on Order records."
-        self.store.end(
-            taken.attempt, Stands.FAILED, {"outcome": Outcome.NOT_UPDATED, "storage_problem": problem}, problem, decided=Verdict.NONE
-        )
+        self.store.note(taken.attempt, CHECK_SAVED_FIELDS, problem)
+        self.store.end(taken.attempt, Stands.FAILED, {"outcome": Outcome.NOT_UPDATED}, problem, decided=Verdict.NONE)
         failed.invalidate_recordset()
         lane = cast(
             LaneRecovery, self.env["launchplane.lane"].new({"product_id": self.product.id, "product": name, "lane": "production"})
@@ -6308,6 +6309,11 @@ class TestReleaseReviews(HttpCase):
             screen = self._production_recovery(lane, address, None if closed else live, tested=tested)
             self.assertEqual(screen.hotfix, tested)
             self.assertIn(problem, progress(screen.latest, screen.live, screen.confirmed, screen.maintenance))
+            if closed:
+                failed.write({"stands": Stands.WORKING, "error": FAILED_TO_REOPEN, "needs_operator": True, "answer": False})
+                waiting = self._production_recovery(lane, address, tested=tested)
+                self.assertEqual(waiting.hotfix, tested)
+                self.assertIn(problem, progress(waiting.latest, waiting.live, waiting.confirmed, waiting.maintenance))
 
     def test_every_offline_recovery_failure_offers_an_action_or_a_next_step(self) -> None:
         fixture = self._rollback_fixture()
