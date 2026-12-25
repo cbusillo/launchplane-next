@@ -109,7 +109,7 @@ def back_step(move: Move, of: Copying) -> Decided:
         else None
     )
     if move.source_stays_closed:
-        return closed_answer(move)
+        return maintenance.next_to_stop(move.lane) or closed_answer(move)
     return bring_back_for_release(
         restore,
         require_director_after_failure=move.replacing_unhealthy or (copy is not None and copy.overlay_state == "merged"),
@@ -501,7 +501,7 @@ def reopen_original(move: Move) -> Decided:
         if running is not None:
             return steps.StopDatabase(running.container)
     if move.source_stays_closed:
-        return closed_answer(move)
+        return maintenance.next_to_stop(move.lane) or closed_answer(move)
     return bring_back_for_release(
         frozen, require_director_after_failure=move.replacing_unhealthy or move.target.product == CONTROL_PRODUCT
     )

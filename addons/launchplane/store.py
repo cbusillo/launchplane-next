@@ -689,11 +689,15 @@ class RequestStore:
     def ended_after_switching(cls, row: MoveRequest) -> bool:
         return cls.production_switch(row, Stands.FAILED) or cls.production_switch(row, Stands.REPLACED)
 
+    # A hotfix that replaced such a release and was replaced in its turn still stands on that acceptance.
     @classmethod
-    def accepted_and_switched(cls, row: MoveRequest) -> bool:
-        review = row["release_review_id"]
-        accepted = review.decision == "accept" and review["client_id"] == row["product_id"]["client_id"]
-        return bool(accepted and cls.ended_after_switching(row))
+    def replaced_an_accepted_release(cls, row: MoveRequest) -> bool:
+        while cls.production_switch(row, Stands.REPLACED):
+            review = row["release_review_id"]
+            if review.decision == "accept" and review["client_id"] == row["product_id"]["client_id"]:
+                return True
+            row = review["baseline_id"] if review.temporary_hotfix else row.browse()
+        return False
 
     @classmethod
     def check_source(cls, row: MoveRequest) -> None:

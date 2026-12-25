@@ -5764,6 +5764,10 @@ class TestReleaseReviews(HttpCase):
         self.assertTrue(worker.replaces_switched_release(accepted, witness.generation))
         copied_from, _, closed = worker.release_source(accepted, lane, Verdict.NONE, witness)
         self.assertEqual((copied_from, closed), (winner, parked.generation))
+        self.assertFalse(self.store.replaced_an_accepted_release(replacement))
+        replacement.write({"release_switch_sent": True, "release_verdict": Verdict.COMMITTED})
+        replacement.record_end(Stands.REPLACED)
+        self.assertTrue(self.store.replaced_an_accepted_release(replacement))
 
     def test_a_queued_testing_move_does_not_displace_or_block_the_tested_hotfix(self) -> None:
         _, reading = self._tested_hotfix(records(self.env, ReleaseReview).browse(self.number))

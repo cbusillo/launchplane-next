@@ -361,7 +361,7 @@ def publish_review(
     reviews = records(env, ReleaseReview)
     production_use = product["production_use"]
     pending = current_review(reviews, product, product["client_id"])
-    if hotfix_actor is not None and not RequestStore.accepted_and_switched(baseline):
+    if hotfix_actor is not None and not RequestStore.replaced_an_accepted_release(baseline):
         reading.store.checked_acceptance(
             baseline, missing_acceptance="A temporary hotfix needs an earlier verified Client-accepted release."
         )

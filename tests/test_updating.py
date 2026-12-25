@@ -1255,11 +1255,14 @@ def test_a_failed_replacement_never_reopens_the_site_it_replaces(monkeypatch: py
     monkeypatch.setattr(proxy, "why_web_address_fails", check)
     proxy.failing.clear()
 
-    def fail_the_fix(container: str) -> None:
-        if container != old:
+    checks: list[str] = []
+
+    def fail_after_the_merge(container: str) -> None:
+        checks.append(container)
+        if len(checks) == 2:
             proxy.failing.add(container)
 
-    proxy.while_checking = fail_the_fix
+    proxy.while_checking = fail_after_the_merge
     fix = candidate.model_copy(update={"build": "fixture@sha256:" + "c" * 64})
 
     result = lanes.move_with_backup(
@@ -1281,6 +1284,7 @@ def test_a_failed_replacement_never_reopens_the_site_it_replaces(monkeypatch: py
     assert proxy.host.instances[old].state is InstanceState.STOPPED
     assert [part.generation for part in proxy.host.instances.values()] == [replaced.generation]
     assert not any(part.state is InstanceState.RUNNING for part in proxy.host.background_services.values())
+    assert all(pair.writers_stopped for pair in proxy.host.data_sets.values())
 
 
 @pytest.mark.parametrize("original_events", [False, True], ids=["legacy-threaded", "worker-mode"])
