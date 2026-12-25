@@ -27,7 +27,7 @@ from launchplane.control_release import PRODUCT
 from launchplane.host_backup import BackupStatus
 from launchplane.host_tls import RENEW_BEFORE, ServerCertificate
 from launchplane.instance import DataSet, InstanceState, Verdict, web_address_of
-from launchplane.judge import Condition, Standing, WebAddressJudged, Work
+from launchplane.judge import Condition, Finding, Kind, Shown, Standing, WebAddressJudged, Work
 from launchplane.proxy import public_lane_url
 from launchplane.public_check import Outcome, Result
 from launchplane.record import Gate
@@ -850,6 +850,41 @@ class TestHome(TransactionCase):
             self._send_alert_samples(samples, post)
         post.assert_called_once()
         self.assertEqual(post.call_args.args, ("test-sender", "External site", Outcome.DOWN))
+
+    def test_a_serving_site_without_jobs_sends_one_notice_until_the_jobs_return(self) -> None:
+        product = self._product("job-site")
+        number = product.ids[0]
+        host = self._external_host()
+        records(self.env, LaneRegistration).sudo().create([{"product_id": number, "name": "production", "host_id": host.id}])
+        targets = home.production_targets(self.env)
+        registry = MagicMock(spec=Registry)
+        registry.cursor.side_effect = lambda: nullcontext(self.env.cr)
+        missing = Finding(kind=Kind.NO_BACKGROUND_SERVICE, subject="site", sentence="Missing", shown=Shown.LEFT_UNFINISHED)
+        lane = MagicMock(a_move_is_at_work=False, in_maintenance=False, findings=[missing])
+        check = home.LaneCheck(lane, None, None, datetime.now(UTC), serving=True, paused=False)
+        with (
+            patch.object(self.env.cr, "commit"),
+            patch.object(home, "read_alert_webhook", return_value="fixture-sender"),
+            patch.object(home, "post_notice", return_value=True) as post,
+        ):
+
+            def sample() -> None:
+                result = home.managed_check(MagicMock(), check, number, check.at)
+                home.record_production_checks(registry, targets, {number: result}, Event())
+
+            sample()
+            post.assert_not_called()
+            until = check.at + 2 * home.UNREAD_NOTICE_AFTER
+            while check.at < until:
+                check = replace(check, at=check.at + timedelta(seconds=home.PUBLIC_CHECK_INTERVAL))
+                sample()
+            post.assert_called_once()
+            self.assertEqual(post.call_args.args[-1], Outcome.STUCK)
+            self.assertIn("scheduled jobs", post.call_args.kwargs["message"])
+            lane.findings.clear()
+            check = replace(check, at=check.at + timedelta(seconds=home.PUBLIC_CHECK_INTERVAL))
+            sample()
+            self.assertEqual(post.call_args.args[-1], Outcome.HEALTHY)
 
     def test_live_production_notices_distinguish_down_unread_and_recovery(self) -> None:
         product = self._product("managed-bot")

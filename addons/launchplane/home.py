@@ -28,7 +28,7 @@ from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.docker_answers import ContainerHostError
 from launchplane.down_alert import confirm_outcome, post_notice, production_notice
 from launchplane.host_backup import control_backup_subject, read_status
-from launchplane.instance import InstanceState, web_address_of
+from launchplane.instance import InstanceState, background_service_container_of, web_address_of
 from launchplane.judge import Condition, Kind, Standing, Work
 from launchplane.proxy import public_lane_url
 from launchplane.public_check import SITE_UNREACHABLE, Outcome, Result, Target, check_products
@@ -63,6 +63,7 @@ CHECK_GAP_GRACE = timedelta(seconds=10 * PUBLIC_CHECK_INTERVAL)
 UNREAD_NOTICE_AFTER = timedelta(minutes=2)
 PAUSED_CHECK = "Production is intentionally paused."
 HOST_UNREAD = "Launchplane could not read the production host."
+JOBS_OFF = "The website is answering, but scheduled jobs are off."
 LANE_UNVERIFIED = "The host answered, but Launchplane could not verify the production lane."
 RELEASE_IDENTIFIER = re.compile(
     r"(?i)\b(?:sha256:[a-f0-9]+|[a-f0-9]{7,64}|(?:request|PR|commit)\s+#?\d+|\d{4}-\d{2}-\d{2}T\d{2}:\d{2})\b"
@@ -362,6 +363,8 @@ def deliver_production_notice(
     message = production_notice(
         product.display_name, result.outcome, since, datetime.now(UTC), reason=reason, title=title, down_for=down_for
     )
+    if managed and result.reason == JOBS_OFF:
+        message = f"{product.display_name}. {JOBS_OFF} Open production to try again or choose another release."
     return post_notice(webhook, product.display_name, result.outcome, link=urljoin(origin, path) if origin else "", message=message)
 
 
@@ -517,6 +520,15 @@ def observe(snapshot: inventory.Snapshot | None) -> Observed:
     return result
 
 
+def jobs_off(check: LaneCheck) -> bool:
+    jobs = background_service_container_of(check.active.container) if check.active else None
+    return any(
+        finding.kind == Kind.NO_BACKGROUND_SERVICE
+        or (finding.subject == jobs and finding.kind in {Kind.STOPPED, Kind.NOT_RUNNING, Kind.UNSTEADY})
+        for finding in check.lane.findings
+    )
+
+
 def managed_check(snapshot: inventory.Snapshot, check: LaneCheck | None, number: int, now: datetime) -> ManagedCheck:
     if check is None or not fresh_observation(check.at, now):
         return ManagedCheck(Outcome.STUCK, LANE_UNVERIFIED, at=now)
@@ -532,6 +544,8 @@ def managed_check(snapshot: inventory.Snapshot, check: LaneCheck | None, number:
     if address_down(check):
         return ManagedCheck(Outcome.DOWN, at=check.at, generation=generation)
     if check.serving:
+        if jobs_off(check):
+            return ManagedCheck(Outcome.STUCK, JOBS_OFF, check.at, generation)
         return ManagedCheck(Outcome.HEALTHY, at=check.at, generation=generation)
     return ManagedCheck(Outcome.STUCK, LANE_UNVERIFIED, check.at, generation)
 

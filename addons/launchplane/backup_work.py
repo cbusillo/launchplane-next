@@ -15,7 +15,7 @@ from launchplane.instance import LaneReading, RunningInstance, Verdict
 from launchplane.judge import is_loaded_as_written
 from launchplane.proxy import TraefikProxy
 from launchplane.record import Stands
-from launchplane.steps import Stop
+from launchplane.steps import Outcome, Stop
 from launchplane.telling import PREVIOUS_RESTART_EXHAUSTED, PREVIOUS_RESTART_FAILED
 from launchplane.updating import FAILED_TO_REOPEN
 
@@ -134,7 +134,12 @@ def committed_release(row: MoveRequest) -> bool:
 
 
 def release_can_retry(row: MoveRequest) -> bool:
-    return row.stands == Stands.WORKING and row.needs_operator and row.waiting_for == "Director" and committed_release(row)
+    if not committed_release(row):
+        return False
+    if row.stands == Stands.FAILED:
+        answer: dict[str, object] = row["answer"] or {}
+        return answer.get("outcome") == Outcome.BACKGROUND_SERVICE_FAILED
+    return row.stands == Stands.WORKING and row.needs_operator and row.waiting_for == "Director"
 
 
 def closed_release(product: Product, lane: LaneReading) -> tuple[MoveRequest, RunningInstance]:

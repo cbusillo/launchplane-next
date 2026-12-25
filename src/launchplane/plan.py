@@ -541,15 +541,14 @@ def in_service(move: Move) -> Action | Stop | None:
 # and replaced when it is anything else that is wrong.
 def background_service_step(judged: Judgement, start: StartBackgroundService, done: tuple[Event, ...]) -> Action | Stop | None:
     own = next((part for part in judged.lane.background_services if part.instance == start.instance), None)
-    if start.target.run.jobs is not None and start.target.run.jobs.lane == "production":
-        name = background_service_container_of(start.instance)
-        refusals: tuple[BackgroundServiceRefused, ...] = tuple(
-            event for event in done if isinstance(event, BackgroundServiceRefused) and event.container == name
-        )
-        if len(refusals) > 1:
-            return Stop(f"Production scheduled jobs could not start. {refusals[-1].report}")
-        if refusals and own and own.state != InstanceState.RUNNING:
+    name = background_service_container_of(start.instance)
+    refused = next((event.report for event in done if isinstance(event, BackgroundServiceRefused) and event.container == name), None)
+    if refused is not None:
+        if start.target.run.jobs is None or start.target.run.jobs.lane != "production":
+            return Stop(refused)
+        if own and own.state != InstanceState.RUNNING:
             return Retire(own.container)
+        return Stop(f"Production scheduled jobs could not start. {refused}")
     if own is None:
         return start if start.command else None
     kinds = {finding.kind for finding in judged.about({own.container})}
@@ -616,19 +615,17 @@ def finish(move: Move, serving: RunningInstance) -> Step[MoveResult] | CannotPut
     use = prepared(judged, serving.data_set, None, move.product, done)
     if not (use is None or isinstance(use, DataSetUse)):
         return use
-    refused = (
-        None
-        if move.product.has_production_jobs(move.lane.lane)
-        else next((event for event in done if isinstance(event, BackgroundServiceRefused)), None)
-    )
-    if refused is not None and move.gate.verdict is Verdict.COMMITTED:
-        return Stop(f"The background service did not stay up: {refused.report}")
-    if refused is not None:
-        return Done(move.answer(outcome=Outcome.BACKGROUND_SERVICE_FAILED, error=refused.report))
     start = StartBackgroundService(
         move.target, serving.container, use, move.product.background_command(move.target.lane), move.generation
     )
-    step = background_service_step(judged, start, done) or old_part_step(move, serving.container)
+    step = background_service_step(judged, start, done)
+    if isinstance(step, Stop):
+        if move.gate.verdict is Verdict.COMMITTED and not move.product.has_production_jobs(move.lane.lane):
+            return Stop(f"The background service did not stay up: {step.reason}")
+        return old_part_step(move, serving.container) or Done(
+            move.answer(outcome=Outcome.BACKGROUND_SERVICE_FAILED, error=step.reason)
+        )
+    step = step or old_part_step(move, serving.container)
     if step is not None:
         return step
     left = left_for_a_move(judged, serving)

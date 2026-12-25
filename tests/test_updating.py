@@ -2922,6 +2922,67 @@ def test_only_the_committed_web_can_reopen_on_the_database_that_took_a_write(
     assert not any(action.startswith(("clone ", "update ", "start database ")) for action in host.actions)
 
 
+@pytest.mark.parametrize("failure", ["refusal", "early exit"])
+@pytest.mark.parametrize("follow_up", ["retry", "new build", "rollback"])
+def test_a_jobs_failure_keeps_the_site_open_and_leaves_the_next_move_possible(
+    monkeypatch: pytest.MonkeyPatch, failure: str, follow_up: str
+) -> None:
+    facts = TK.model_dump(mode="json")
+    facts["odoo"]["production_jobs"] = {}
+    product = Product.model_validate(facts)
+    current = BUILD_A.model_copy(update={"lane": "production", "settings_revision": product.settings_revision})
+    target = current.model_copy(update={"build": BUILD_B.build})
+    lanes, proxy, old = serving(current, product=product)
+    mount_release_overlays(monkeypatch, proxy)
+    host = proxy.host
+    previous = host.instances[old]
+    start = Mock(wraps=host.start_background_service)
+    monkeypatch.setattr(host, "start_background_service", start)
+    if failure == "refusal":
+        start.side_effect = ContainerHostRefused
+    else:
+        host.background_services_that_stop.add(target.build)
+    writes = ReleaseWriteCheck(lambda _: None, lambda _: pytest.fail("The current data must stay in use."))
+    checks = Mock()
+    failed = lanes.move_with_backup(
+        target, GENERATION, 1, first(), backup=(1, checks), original=product, original_instance=previous, writes=writes
+    )
+    winner = proxy.loaded_to(failed.web_address)
+    assert failed.outcome is Outcome.BACKGROUND_SERVICE_FAILED
+    assert host.instances[winner].state == InstanceState.RUNNING
+    assert list(host.instances) == [winner]
+    assert not host.background_services
+    start.assert_called_once()
+    assert previous.data_set
+    start.reset_mock()
+    checks.reset_mock()
+    start.side_effect = None
+    host.background_services_that_stop.clear()
+    retry = follow_up == "retry"
+    generation = GENERATION if retry else "next-release"
+    build = target if retry else current
+    answer = lanes.move_with_backup(
+        build,
+        generation,
+        2,
+        replace(first(2), generation=generation),
+        backup=(1, checks),
+        original=product,
+        original_instance=None if retry else host.instances[winner],
+        placed_data=previous.data_set if retry else "",
+        requested_rollback=follow_up == "rollback",
+        writes=writes,
+    )
+    assert answer.outcome is Outcome.SWITCHED
+    assert answer.data_set == previous.data_set
+    assert (proxy.loaded_to(failed.web_address) == winner) == retry
+    assert checks.called != retry
+    [jobs] = host.background_services.values()
+    assert jobs.instance == answer.container_receiving_visitors
+    assert jobs.state == InstanceState.RUNNING
+    start.assert_called_once()
+
+
 def test_public_failure_cannot_start_candidate_jobs_and_reopens_the_original_jobs(monkeypatch: pytest.MonkeyPatch) -> None:
     facts = TK.model_dump(mode="json")
     facts["odoo"]["production_jobs"] = {}

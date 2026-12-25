@@ -1155,6 +1155,40 @@ class TestReleaseReviews(HttpCase):
         self._finish_production(next_request, data_set="adopted-fixture")
         self.assertEqual(self.store.rollback_target(next_request), request)
 
+    def test_an_ended_jobs_failure_can_retry_once_only_while_its_build_still_serves(self) -> None:
+        self._sign_in(self.client)
+        with (
+            patch.object(release_reviews, "call_operation", self._socket),
+            patch.object(release_reviews, "observe", return_value=self.reading),
+        ):
+            reply = self._post("accept")
+        self.assertEqual(reply.status_code, 202)
+        row = records(self.env, MoveRequest).browse(reply.json()["request"])
+        _, writes = self.store.release_recovery(str(row.generation))
+        self.assertIsNone(writes.save("production 42|1.0|99"))
+
+        def fail_jobs() -> None:
+            taken = self.store.take_up(row.ids[0])
+            if taken is None:
+                self.fail("The accepted release did not start.")
+            answer = {"outcome": Outcome.BACKGROUND_SERVICE_FAILED, "build": row.build, "data_set": "production"}
+            self.store.end(taken.attempt, Stands.FAILED, answer, "Stopped", decided=Verdict.COMMITTED)
+            self.assertIsNone(self.store.take_up(row.ids[0]))
+
+        fail_jobs()
+        self._sign_in(self._director())
+        url = f"/requests/{row.ids[0]}/release/retry"
+        with patch.object(operations, "call_operation", self._socket):
+            for _ in range(2):
+                retry = self.url_open(url, data={"csrf_token": self.csrf_token()})  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+                self.assertEqual(retry.status_code, 202, retry.text)
+            fail_jobs()
+            self.assertEqual(len(row["attempt_ids"]), 2)
+            with patch.object(release_reviews, "last_switch", return_value=row.ids[0] + 1):
+                stale = self.url_open(url, data={"csrf_token": self.csrf_token()})  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+            self.assertEqual(stale.status_code, 409)
+        self.assertIsNone(self.store.take_up(row.ids[0]))
+
     def test_changed_position_keeps_an_ordinary_release_available_for_director_retry(self) -> None:
         self._sign_in(self.client)
         with (

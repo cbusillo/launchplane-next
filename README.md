@@ -319,6 +319,8 @@ If Launchplane cannot confirm the public page after the switch, it reads the pag
 
 If the public check confirms a failure after switching and before jobs start, production goes back into maintenance. The earlier build can return automatically only if its checks pass and the database position is unchanged. If the position changed, repair the fault and choose **Try this release again** on the production lane. This retries the same accepted build on its current data. A PostgreSQL restart is safe for this retry when the same database and storage are verified and the log has not gone backwards. Missing evidence keeps the site closed.
 
+If scheduled jobs fail to start, the serving site stays open. On production choose **Try scheduled jobs again** after repair. You can also request another release, hotfix or rollback. The jobs retry only applies to the current release.
+
 The optional `database.address` sets a DNS alias on the new data set's isolated network. An accepted release that changes the alias follows the same backup and check path. The [confirmed settings decision](#decisions-for-the-rebuild) covers same-build changes separately.
 
 ## Upgrade the installed control site

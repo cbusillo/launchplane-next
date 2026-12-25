@@ -23,6 +23,7 @@ from .home import (
     address_down,
     cancelled_with_earlier_problem,
     fresh_observation,
+    jobs_off,
     observe,
     recovery_failed,
     release_title,
@@ -337,6 +338,8 @@ class LaneRecovery(models.Model):
             retry_label = "this release"
         elif closed and closed.ids == pending.ids and rollback_can_retry(pending):
             retry_label = version(pending["rollback_of_id"])
+        elif not pending and live and fresh and fresh.serving and jobs_off(fresh) and release_can_retry(live):
+            retry_label = "scheduled jobs"
         guidance, open_testing = (
             offline_guidance(latest, handover=handover)
             if maintenance and not (hotfix or retry_label or retry_pending(latest))
@@ -495,6 +498,7 @@ class LaneRecovery(models.Model):
         elif action == "stop" and reading.can_stop:
             params.update(url=f"/requests/{pending.id}/rollback/cancel", target=version(pending))
         elif action == "retry" and reading.retry_label:
+            pending = pending or live
             kind = "release" if release_can_retry(pending) else "rollback"
             params.update(url=f"/requests/{pending.id}/{kind}/retry", target=reading.retry_label)
         else:
