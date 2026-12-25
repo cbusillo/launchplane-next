@@ -96,6 +96,7 @@ class AcceptedRelease:
     temporary_hotfix: bool = False
     addresses: ReleaseAddresses | None = None
     switch_recorded: bool = False
+    owns_closed_site: bool = False
 
     @property
     def rollback(self) -> bool:

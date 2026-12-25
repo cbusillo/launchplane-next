@@ -630,6 +630,7 @@ class BedLanes(Lanes):
                     check_website=not accepted.rollback,
                     requested_rollback=accepted.rollback,
                     closed_generation=closed_generation,
+                    source_stays_closed=accepted.owns_closed_site,
                     replacing_unhealthy=accepted.rollback or accepted.temporary_hotfix,
                     first_live_release=accepted.first_live_release,
                     check_host_backup=check_host_backup,
@@ -1233,7 +1234,7 @@ class BedLanes(Lanes):
         with self.store.transaction() as env:
             registration = self.store.registration(env, lane.product, accepted.invitation.registration)
             failed, instance = closed_release(registration, lane)
-            if failed.stands != Stands.FAILED:
+            if failed.stands not in (Stands.FAILED, Stands.CANCELLED, Stands.REPLACED):
                 raise NeedsOperator("The failed release still owns production. Open its request.")
             previous = str(failed.generation)
         _, writes = self.store.release_recovery(witness.generation, instance.container)

@@ -15,7 +15,14 @@ from launchplane.steps import Outcome
 from launchplane.telling import PREVIOUS_RESTART_EXHAUSTED
 
 from . import inventory
-from .backup_work import can_hand_over_closed_release, committed_release, failed_to_reopen, release_can_retry, rollback_can_retry
+from .backup_work import (
+    can_hand_over_closed_release,
+    committed_release,
+    failed_to_reopen,
+    holds_current_data,
+    release_can_retry,
+    rollback_can_retry,
+)
 from .controllers import current
 from .description import product_description
 from .home import (
@@ -154,6 +161,10 @@ def retry_pending(row: MoveRequest) -> bool:
 
 
 def maintenance_request(owner: MoveRequest, latest: MoveRequest) -> MoveRequest:
+    closed: MoveRequest = owner if owner["replaced_by_id"] else owner["release_review_id"]["baseline_id"]
+    replacement: MoveRequest = closed["replaced_by_id"]
+    if replacement.stands in ACTIVE and RequestStore.owns_closed_site(replacement):
+        return replacement
     if (
         owner
         and is_recovery_request(owner)
@@ -166,6 +177,11 @@ def maintenance_request(owner: MoveRequest, latest: MoveRequest) -> MoveRequest:
     ):
         return latest
     return owner
+
+
+REPLACE_THIS_BUILD = (
+    "To replace this build, put a fixed build or the earlier build on Testing and let it pass its checks. Then start a hotfix."
+)
 
 
 def offline_guidance(row: MoveRequest, *, handover: bool) -> tuple[str, bool]:
@@ -325,14 +341,15 @@ class LaneRecovery(models.Model):
         handover = (
             product.production_use == LIVE
             and fresh is not None
-            and fresh.lane.in_maintenance
+            and (fresh.lane.in_maintenance or holds_current_data(closed))
             and not any(finding.kind == Kind.NOT_QUIET for finding in fresh.lane.findings)
             and can_hand_over_closed_release(closed)
             and (not pending or pending.ids == closed.ids)
         )
         if handover:
             previous = closed["rollback_of_id"] or closed["release_review_id"]["baseline_id"]
-            hotfix = tested if tested and tested.build not in (closed.build, previous.build) else None
+            unusable = (closed.build,) if holds_current_data(closed) else (closed.build, previous.build)
+            hotfix = tested if tested and tested.build not in unusable else None
         retry_label = ""
         if pending and release_can_retry(pending):
             retry_label = "this release"
@@ -345,6 +362,8 @@ class LaneRecovery(models.Model):
             if maintenance and not (hotfix or retry_label or retry_pending(latest))
             else ("", False)
         )
+        if handover and holds_current_data(closed) and not hotfix:
+            guidance, open_testing = REPLACE_THIS_BUILD, True
         return Recovery(
             live,
             rollback,

@@ -113,6 +113,7 @@ from .reviews import RELEASE_REJECTED, ReleaseReview, current_review, review_loc
 from .status import lane_owners
 
 NO_EARLIER_ACCEPTANCE = "There is no earlier verified release accepted by the current Client."
+KEEPS_HOTFIX = "No earlier release accepted by this Client is left to go back to, so the live site keeps this hotfix."
 
 
 def lock_request_key(env: api.Environment, digest: str) -> None:
@@ -686,8 +687,22 @@ class RequestStore:
         return (row.lane, row.work, row.stands, row.release_verdict) == ("production", Work.MOVE, stands, Verdict.COMMITTED)
 
     @classmethod
+    def ended_after_switching(cls, row: MoveRequest) -> bool:
+        return cls.production_switch(row, Stands.FAILED) or cls.production_switch(row, Stands.REPLACED)
+
+    # A hotfix that replaced such a release and was replaced in its turn still stands on that acceptance.
+    @classmethod
+    def replaced_an_accepted_release(cls, row: MoveRequest) -> bool:
+        while cls.production_switch(row, Stands.REPLACED):
+            review = row["release_review_id"]
+            if review.decision == "accept" and review["client_id"] == row["product_id"]["client_id"]:
+                return True
+            row = review["baseline_id"] if review.temporary_hotfix else row.browse()
+        return False
+
+    @classmethod
     def check_source(cls, row: MoveRequest) -> None:
-        if not cls.production_switch(row, Stands.FAILED):
+        if not cls.ended_after_switching(row):
             cls.checked_data(row)
 
     @classmethod
@@ -732,10 +747,15 @@ class RequestStore:
         return review
 
     @classmethod
-    def checked_acceptance(cls, previous: MoveRequest, *, missing_acceptance: str = NO_EARLIER_ACCEPTANCE) -> MoveRequest:
+    def checked_acceptance(
+        cls, previous: MoveRequest, *, missing_acceptance: str = NO_EARLIER_ACCEPTANCE, leaving: str = ""
+    ) -> MoveRequest:
         product = previous["product_id"]
         client = product["client_id"]
+        unusable: set[str] = set()
         while previous:
+            if leaving and cls.production_switch(previous, Stands.REPLACED):
+                unusable.update((str(previous.build), leaving))
             previous = cls.settings_origin(previous)
             target = previous["rollback_to_id"] or previous
             if not target["release_review_id"]:
@@ -750,13 +770,13 @@ class RequestStore:
                 break
             if review["client_id"] != client:
                 break
-            if target.stands == Stands.DONE and review.decision == "accept":
+            if target.stands == Stands.DONE and review.decision == "accept" and target.build not in unusable:
                 return target
-            previous = cls.release_baseline(previous, review)
+            previous = cls.release_baseline(previous, review, missing_acceptance)
         raise Refused(missing_acceptance)
 
     @staticmethod
-    def release_baseline(row: MoveRequest, review: ReleaseReview) -> MoveRequest:
+    def release_baseline(row: MoveRequest, review: ReleaseReview, missing_acceptance: str = NO_EARLIER_ACCEPTANCE) -> MoveRequest:
         previous: MoveRequest = review["baseline_id"]
         if (
             not previous
@@ -765,15 +785,17 @@ class RequestStore:
             or previous.build != review.baseline
             or previous.ids[0] >= row.ids[0]
         ):
-            raise Refused(NO_EARLIER_ACCEPTANCE)
+            raise Refused(missing_acceptance)
         return previous
 
     @classmethod
-    def rollback_target(cls, original: MoveRequest) -> MoveRequest:
+    def rollback_target(cls, original: MoveRequest, *, rejected_hotfix: bool = False) -> MoveRequest:
         cls.check_source(original)
         original = cls.build_origin(original)
         review = cls.review_binding(original)
-        return cls.checked_acceptance(cls.release_baseline(original, review))
+        missing = KEEPS_HOTFIX if rejected_hotfix else NO_EARLIER_ACCEPTANCE
+        baseline = cls.release_baseline(original, review, missing)
+        return cls.checked_acceptance(baseline, missing_acceptance=missing, leaving=str(original.build))
 
     @staticmethod
     def address_only(review: ReleaseReview) -> bool:
@@ -969,6 +991,7 @@ class RequestStore:
             addresses=addresses,
             temporary_hotfix=not original and bool(review.temporary_hotfix),
             switch_recorded=row.release_verdict == Verdict.COMMITTED,
+            owns_closed_site=cls.owns_closed_site(row),
         )
 
     @classmethod
@@ -1056,11 +1079,19 @@ class RequestStore:
             return RELEASE_HELD
         return None if hold_revision == release_hold_revision(product) else RELEASE_HOLD_CHANGED
 
+    # A hotfix owns the closed site from the moment the switched release it replaces names it. A hold cannot stop it then.
+    @classmethod
+    def owns_closed_site(cls, row: MoveRequest) -> bool:
+        review = row["release_review_id"]
+        closed = review["baseline_id"]
+        replaces = review.temporary_hotfix and not row["rollback_of_id"] and cls.production_switch(closed, Stands.REPLACED)
+        return bool(replaces and closed["replaced_by_id"] == row)
+
     def release_permission(self, generation: str, *, starting: bool = True) -> str | None:
         with self.transaction() as env:
             row = records(env, MoveRequest).search([("generation", "=", generation)], limit=1)
             refusal = self.check_release(row)
-            if refusal or not starting:
+            if refusal or not starting or self.owns_closed_site(row):
                 return refusal
             hotfix = not row["rollback_of_id"] and row["release_review_id"].temporary_hotfix
             return self.hold_refusal(row["product_id"], row["hotfix_hold_revision"] if hotfix else "")
@@ -1782,6 +1813,7 @@ class RequestStore:
             or not (row["release_review_id"] or row["rollback_to_id"] or row["settings_source_id"])
             or row["hotfix_hold_revision"]
             or not row["product_id"].releases_held
+            or RequestStore.owns_closed_site(row)
         ):
             return False
         row.write(

@@ -28,6 +28,7 @@ MOST_DELETIONS: Final = 2
 COPIED_FROM: Final = "Kept: the lane's data was copied from it by an earlier release."
 MODULE_UPDATE_SUFFIX: Final = "-update"
 FAILED_TO_REOPEN: Final = "The previous version couldn't run on today's data."
+STAYS_CLOSED: Final = "The site stays closed on its current data. Start a hotfix with another tested build."
 type Decided = plan.Step[MoveResult] | plan.StepBack | steps.CannotPutBack
 
 
@@ -89,7 +90,7 @@ def candidate_step(move: Move, copy: DataSet) -> steps.Action | Stop:
 
 # What the release started on the copy goes first, through the gate, and the copy's server stops. Then the lane comes
 # back as it does after a copy, and what the candidate refused is not taken for a refusal of the instance that comes back.
-def back_step(move: Move, of: Copying) -> steps.Action | Stop:
+def back_step(move: Move, of: Copying) -> Decided:
     copy = of.copy
     own = sorted((each for each in move.lane.instances if each.generation == move.generation), key=lambda each: each.container)
     if own:
@@ -107,11 +108,24 @@ def back_step(move: Move, of: Copying) -> steps.Action | Stop:
         if copy and copy.release_copy and copy.overlay_state == "absent" and not copy.storage_error and copy.writers_stopped
         else None
     )
+    if move.source_stays_closed:
+        return maintenance.next_to_stop(move.lane) or closed_answer(move)
     return bring_back_for_release(
         restore,
         require_director_after_failure=move.replacing_unhealthy or (copy is not None and copy.overlay_state == "merged"),
         unchanged_data=unchanged_data,
     )
+
+
+# The instance behind Back soon is the one this request replaces, so it is never opened again. A cancel ends as one.
+def closed_answer(move: Move) -> Decided:
+    if move.gate.verdict is Verdict.ABANDONED:
+        return plan.put_back_or_what_is_left(move.judged, move.generation)
+    refused = next((each for each in move.done if isinstance(each, steps.CheckRefused | steps.StartRefused)), None)
+    why = given_up(move) or (refused.report if refused else None)
+    switched = move.gate.verdict is Verdict.COMMITTED
+    outcome = Outcome.PUBLIC_CHECK_FAILED if switched else Outcome.CHECK_FAILED if refused else Outcome.NOT_UPDATED
+    return Done(move.answer(outcome=outcome, error=f"{why or 'The public check failed.'} {STAYS_CLOSED}"))
 
 
 def bring_back_for_release(
@@ -282,9 +296,11 @@ def merge_step(move: Move, of: Copying, copy: DataSet, cancel: steps.Cancel | No
     refused = any(
         isinstance(event, steps.CheckRefused | steps.StartRefused) and event.container in own_parts(move) for event in move.done
     )
-    if refused or move.destination_refusal or (applying_testing_settings(move) and given_up(move)):
+    can_go_back = applying_testing_settings(move) or move.source_stays_closed
+    if refused or move.destination_refusal or (can_go_back and given_up(move)):
         return back_step(move, of)
-    return on_plain_data(move, of, copy, source)
+    step = on_plain_data(move, of, copy, source)
+    return GiveUp(step.reason) if type(step) is Stop and move.source_stays_closed else step
 
 
 def on_plain_data(move: Move, of: Copying, copy: DataSet, source: DataSet) -> Decided:
@@ -486,6 +502,8 @@ def reopen_original(move: Move) -> Decided:
         running = next((part for part in copy.databases if part.state is not InstanceState.STOPPED), None)
         if running is not None:
             return steps.StopDatabase(running.container)
+    if move.source_stays_closed:
+        return maintenance.next_to_stop(move.lane) or closed_answer(move)
     return bring_back_for_release(
         frozen, require_director_after_failure=move.replacing_unhealthy or move.target.product == CONTROL_PRODUCT
     )
@@ -774,6 +792,14 @@ def check_source_attachment(move: Move, active: RunningInstance | None) -> steps
     return None
 
 
+# A closed release can leave its stopped predecessor beside the instance that holds the data. Only that instance is copied.
+def stale_sibling(lane: LaneReading, source: str) -> steps.Retire | None:
+    siblings = [part.container for part in lane.instances if part.container != source]
+    services = [part.container for part in lane.background_services if part.instance in siblings]
+    stale = (services or siblings)[:1]
+    return steps.Retire(stale[0]) if stale else None
+
+
 def begin_update(move: Move, of: Copying, protected: bool, settings_move: bool, cancel: steps.Cancel | None) -> Decided:
     receiving = move.instance(move.lane.route.written)
     if move.closed_generation:
@@ -783,7 +809,12 @@ def begin_update(move: Move, of: Copying, protected: bool, settings_move: bool, 
             or move.lane.route.installed_by.partition(" ")[0] != move.closed_generation
         ):
             return Stop("Production changed before the hotfix could take over. Check the lane and try again.")
-        return copying.begin_closed(on_original(of, move), move.original_instance.container)
+        source = move.original_instance.container
+        return (
+            maintenance.next_to_stop(move.lane)
+            or stale_sibling(move.lane, source)
+            or copying.begin_closed(on_original(of, move), source)
+        )
     if protected and receiving is None:
         return Stop("Production has no serving data to back up before this release.")
     if settings_move:

@@ -80,7 +80,7 @@ from .reviews import (
     uses_standing_acceptance,
 )
 from .self_move import BedLanes, InvitationRefresh
-from .store import RequestStore, lock_lane, lock_requests, try_lane_turn, was_review_testing_replaced
+from .store import KEEPS_HOTFIX, RequestStore, lock_lane, lock_requests, try_lane_turn, was_review_testing_replaced
 
 REVIEW_LIMIT = 4000
 REVIEW_WINDOW = timedelta(hours=24)
@@ -324,9 +324,10 @@ def review_baseline(env: api.Environment, product: Product, reading: ReleaseRead
             raise ReviewNotReady("Production already has a release. Confirm the serving build.", "Production operator")
         return model.browse()
     baseline = completed(model, product, "production", reading.original)
-    check_original(
-        baseline, reading.original, reading.baseline, reading.observed_after, "Director" if hotfix else "Release requester"
-    )
+    # A handover ends the closed request first, and that can record its switch. The Director has seen that request.
+    closed = model.search([("product_id", "=", product.id), ("generation", "=", reading.closed_generation or False)], limit=1)
+    seen = max([reading.observed_after, *closed.ids])
+    check_original(baseline, reading.original, reading.baseline, seen, "Director" if hotfix else "Release requester")
     return baseline
 
 
@@ -369,7 +370,7 @@ def publish_review(
     reviews = records(env, ReleaseReview)
     production_use = product["production_use"]
     pending = current_review(reviews, product, product["client_id"])
-    if hotfix_actor is not None:
+    if hotfix_actor is not None and not RequestStore.replaced_an_accepted_release(baseline):
         reading.store.checked_acceptance(
             baseline, missing_acceptance="A temporary hotfix needs an earlier verified Client-accepted release."
         )
@@ -845,7 +846,7 @@ def completed(model: MoveRequest, product: Product, lane: str, generation: str) 
         ],
         limit=1,
     )
-    if not row or (row.stands != Stands.DONE and not RequestStore.production_switch(row, Stands.FAILED)):
+    if not row or (row.stands != Stands.DONE and not RequestStore.ended_after_switching(row)):
         raise Refused(f"The serving {lane} build has no completed move record.")
     return row
 
@@ -1481,6 +1482,7 @@ def client_release_message(reason: JsonValue, actor: JsonValue, *, decision_stat
         ),
         "Production changed. Check the current release and retry.": "Your live site changed. Reload and look again.",
         HOTFIX_LIVE: "This fix is already live. Choose Keep this fix or Reject.",
+        KEEPS_HOTFIX: "There is no earlier release to go back to, so your live site keeps this fix.",
         RELEASE_NOW_ENDED: RELEASE_NOW_ENDED,
         RELEASE_RESCHEDULED: RELEASE_RESCHEDULED,
         "This temporary hotfix has already been reviewed or replaced.": "This fix was already decided or replaced.",

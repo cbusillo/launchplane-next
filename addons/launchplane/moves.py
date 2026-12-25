@@ -300,6 +300,7 @@ def can_park_held_release(row: MoveRequest) -> bool:
         row.lane == "production"
         and row["release_review_id"]
         and not row["hotfix_hold_revision"]
+        and not RequestStore.owns_closed_site(row)
         and not row.cancel_asked_at
         and not row.release_switch_sent
         and not row["release_backup_task"]
