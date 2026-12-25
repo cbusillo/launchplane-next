@@ -374,12 +374,14 @@ class BedLanes(Lanes):
             if first and description.single_instance
             else None
         )
-        return Lanes(
+        production = Lanes(
             source,
             proxy,
             lambda _product: description,
             outside=None if folder is None else partial(take_outside_state, folder, source, keep=self.keeping(source, moved)),
         )
+        production.release_start = self.store.release_permission
+        return production
 
     @staticmethod
     def keeping(source: ContainerHost, moved: BackupFacts | None) -> Callable[[], None]:
@@ -423,9 +425,8 @@ class BedLanes(Lanes):
         )
 
     # After the ready notice only the operator's folder can change. Its backup check already passed in this request.
-    # A refused or held release takes the full path, which decides whether it ends or waits.
     def check_outside_folder(self, name: str, witness: Witness) -> None:
-        if self.store.release_permission(witness.generation) is not None:
+        if self.store.release_permission(witness.generation, starting=False) is not None:
             return
         if (folder := self.outside_folder(self.scratch, name, announced=True)) is not None:
             stopped_files(folder / "stopped", witness, earlier=False)
@@ -487,16 +488,18 @@ class BedLanes(Lanes):
     def release_permission(
         self, source: ContainerHost, lane: LaneReading, accepted: AcceptedRelease, witness: Witness, verdict: Verdict
     ) -> tuple[str, Callable[[], str | None]]:
+        recheck = partial(self.store.release_permission, witness.generation, starting=False)
         if not accepted.switch_recorded:
-            return "", partial(self.store.release_permission, witness.generation)
+            if (accepted.first_production or accepted.description.guest_backup_only) and not accepted.description.single_instance:
+                return "", partial(self.store.release_permission, witness.generation)
+            return "", recheck
         if verdict is not Verdict.COMMITTED:
             reason = "The gate could not confirm the release. The route stays closed."
             raise ReleaseRecoveryWaiting(reason)
         if accepted.description.guest_backup_only:
-            check = partial(self.store.release_permission, witness.generation)
-            if not lane.route.in_maintenance and (refusal := check()):
+            if not lane.route.in_maintenance and (refusal := recheck()):
                 raise ReleaseRecoveryWaiting(refusal)
-            return "", check
+            return "", recheck
         with self.store.transaction() as env:
             row = records(env, MoveRequest).search([("generation", "=", witness.generation)], limit=1).ensure_one()
             saved = str(row.release_write_position)
@@ -509,7 +512,7 @@ class BedLanes(Lanes):
         def permission() -> str | None:
             if not can_reopen_database(saved, source.database_write_position(database)):
                 return "Could not confirm the database that took production writes. The route stays closed."
-            return self.store.release_permission(witness.generation)
+            return recheck()
 
         if refusal := permission():
             raise ReleaseRecoveryWaiting(refusal)
@@ -594,7 +597,12 @@ class BedLanes(Lanes):
                 if accepted.addresses and accepted.addresses.previous_host != route.public_host:
                     raise Stopped("The serving production address changed. Request a new release review.")
                 proof = self.require_release_start(
-                    accepted, serving, witness.generation, partial(check_host_backup, before_close=True)
+                    accepted,
+                    serving,
+                    witness.generation,
+                    partial(check_host_backup, before_close=True),
+                    resuming=(not reopened and route.installed_by.partition(" ")[0] == witness.generation)
+                    or (description.single_instance and production.resuming_bot(serving, witness)),
                 )
 
             def verify(action: VerifyReleaseBackup) -> None:
@@ -687,7 +695,7 @@ class BedLanes(Lanes):
             current = production.read(scope).lane(target.product, "production")
             self.check_adoption(source, current, proof, witness)
             stopped_pair(source_parts(source, proof, paused=True), proof)
-            return self.store.release_permission(witness.generation)
+            return self.store.release_permission(witness.generation, starting=False)
 
         check_legacy_backup = partial(self.check_legacy_backup, source, candidate, lane, accepted.invitation, proof, witness)
         save_wait = partial(self.store.record_release_backup_wait, witness.attempt)
@@ -864,8 +872,8 @@ class BedLanes(Lanes):
         if not isinstance(source, ContainerHost):
             raise NeedsOperator("The adoption needs the assigned Docker executor.")
         route = lane.route
-        self.require_release_close(self.store.release_permission(witness.generation))
         if not self.owns_maintenance(route, witness):
+            self.require_release_close(self.store.release_permission(witness.generation))
             action = EditRoute(lane.web_address, BACK_SOON, route.installed, was=route.written, public_host=route.public_host)
             taken_and_told(action, production.take, witness, back=False)
         paused = production.read(ROUTES_ONLY).proxy.route_of(lane.web_address)
@@ -953,7 +961,7 @@ class BedLanes(Lanes):
             if not reopened and not self.owns_maintenance(route, witness):
                 check_serving_route(lane, proof)
                 return
-            parts = source_parts(source, proof, paused=True, returning=witness.previous_starts)
+            parts = source_parts(source, proof, paused=True, returning=witness.commanded("start"))
             self.stop_adoption_candidate(production, lane, witness)
             source.start_part(proof.database.container, witness)
             legacy = source_layout(parts[proof.database.container], parts[proof.web.container])
@@ -1287,7 +1295,13 @@ class BedLanes(Lanes):
         return production.gate(witness).verdict(address, witness.generation).verdict
 
     def require_release_start(
-        self, accepted: AcceptedRelease, serving: RunningInstance | None, generation: str, check_host_backup: Callable[[], None]
+        self,
+        accepted: AcceptedRelease,
+        serving: RunningInstance | None,
+        generation: str,
+        check_host_backup: Callable[[], None],
+        *,
+        resuming: bool = False,
     ) -> ReleaseInvitation:
         invitation = accepted.invitation
         if (
@@ -1307,7 +1321,7 @@ class BedLanes(Lanes):
             )
         ):
             raise Stopped("Production changed since the release was reviewed.")
-        self.require_release_close(self.store.release_permission(generation))
+        self.require_release_close(self.store.release_permission(generation, starting=not resuming))
         stateless = isinstance(invitation, WebsiteInvitation) or (accepted.rollback and accepted.description.guest_backup_only)
         if stateless and not (accepted.settings_change and accepted.description.odoo):
             if serving is None or serving.data_set is not None:
@@ -1932,7 +1946,7 @@ class BedLanes(Lanes):
                 if (
                     accepted
                     and accepted.description.single_instance
-                    and by.previous_stops
+                    and by.commanded("stop")
                     and (problem := self.restore_stopped_bot(production, product, generation, by, keep_closed=accepted.rollback))
                 ):
                     left.append(problem)
@@ -1947,13 +1961,13 @@ class BedLanes(Lanes):
         self, production: Lanes, name: str, generation: str, by: Witness, *, keep_closed: bool = False
     ) -> str | None:
         original, _ = self.store.release_recovery(generation)
-        if original not in by.previous_stops:
+        if original not in by.commanded("stop"):
             return None
         lane = production.read(Scope(lane=(name, "production"), storage=False)).lane(name, "production")
         if keep_closed and lane.route.in_maintenance:
             return None
         previous = current_production(lane)
-        if previous.container != original or (previous.state is InstanceState.RUNNING and original not in by.previous_starts):
+        if previous.container != original or (previous.state is InstanceState.RUNNING and original not in by.commanded("start")):
             return None
         if original in by.failed_bot_restarts:
             if previous.state is not InstanceState.STOPPED:
