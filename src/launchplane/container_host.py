@@ -1880,6 +1880,9 @@ class ContainerHost:
             return
         with sent(by, "stop", container, already=found.status in STOPPED):
             found.stop(timeout=BOT_GRACE_SECONDS if TESTING_STATE in found.labels else RETIRE_GRACE_SECONDS)
+        if found.labels.get(PART_LABEL) == "web" and found.labels.get(LANE_LABEL) == "production":
+            with suppress(NotFound):
+                self.client.networks.get(live_network(container)).remove()
         private = found.labels.get(ODOO_PRIVATE_VOLUME)
         with sent(by, "remove", container):
             found.remove()
@@ -1894,8 +1897,6 @@ class ContainerHost:
         with attempting(f"Stopping and removing {container}", self.address):
             helper = self.find_container(egress_name(container))
             self.retire_container(container, by)
-            with suppress(NotFound):
-                self.client.networks.get(live_network(container)).remove()
             if helper is not None and helper.labels.get(EGRESS_STAMP):
                 with suppress(NotFound):
                     helper.remove(force=True)

@@ -730,7 +730,7 @@ def test_same_website_build_switches_only_for_first_live_release(first_live_rele
         assert proxy.loaded_to(initial.web_address) == old
 
 
-@pytest.mark.parametrize("mode", ["release", "first live", "rollback", "hotfix", "prelaunch", "refused", "bot"])
+@pytest.mark.parametrize("mode", ["release", "first live", "rollback", "hotfix", "prelaunch", "refused", "bot", "docker refused"])
 def test_only_the_checked_live_website_can_reach_out_at_switch(mode: str, monkeypatch: pytest.MonkeyPatch) -> None:
     site = Product(single_instance=mode == "bot", health_path="/health")
     current = BUILD_A.model_copy(update={"lane": "production", "build": "website:one", "run": site.run})
@@ -758,6 +758,14 @@ def test_only_the_checked_live_website_can_reach_out_at_switch(mode: str, monkey
         return switch(address, generation, attempt, container)
 
     monkeypatch.setattr(proxy.gate, "switch", at_gate)
+    if mode == "docker refused":
+        connect = host.connect_live
+
+        def refuse(container: str) -> None:
+            connect(container)
+            raise ContainerHostRefused
+
+        monkeypatch.setattr(host, "connect_live", refuse)
     result = lanes.move_with_backup(
         candidate,
         GENERATION,
@@ -771,7 +779,7 @@ def test_only_the_checked_live_website_can_reach_out_at_switch(mode: str, monkey
         replacing_unhealthy=mode == "hotfix",
         writes=ReleaseWriteCheck(lambda _: None, lambda _: None),
     )
-    if mode == "refused":
+    if mode in {"refused", "docker refused"}:
         assert result.outcome is Outcome.CHECK_FAILED
         assert list(host.instances) == [old]
         assert proxy.loaded_to(result.web_address) == old

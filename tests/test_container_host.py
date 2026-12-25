@@ -1494,7 +1494,8 @@ def test_live_network_is_checked_and_retired_with_its_website(problem: str) -> N
     name = "shop-production-web"
     uplink = live_network(name)
     attached: dict[str, dict[str, str]] = {}
-    web = Mock(labels={}, attrs={"NetworkSettings": {"Networks": attached}})
+    labels = host.instance_options(TARGET.model_copy(update={"lane": "production"}), name, None, None).labels
+    web = Mock(labels=labels, attrs={"NetworkSettings": {"Networks": attached}})
     client.containers.get.return_value = web
     bridge = client.networks.get.return_value
     bridge.attrs = {"Internal": problem == "internal"}
@@ -1511,6 +1512,13 @@ def test_live_network_is_checked_and_retired_with_its_website(problem: str) -> N
     else:
         with pytest.raises(ContainerHostRefused, match=r"internal|gateway"):
             host.connect_live(name)
+
+    def remove_bridge() -> None:
+        web.stop.assert_called_once()
+        web.remove.assert_not_called()
+
+    bridge.remove.side_effect = remove_bridge
     host.retire_instance(name)
+    web.remove.assert_called_once()
     bridge.remove.assert_called_once()
     client.networks.get.assert_called_with(uplink)
