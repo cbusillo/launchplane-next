@@ -19,6 +19,7 @@ import launchplane.git_host as git_host
 from launchplane.act import DATA_UPDATE_EXIT, NeedsOperator, ReleaseRecoveryWaiting, ReleaseWriteCheck, Stopped
 from launchplane.adoption import Adoption
 from launchplane.backup import BackupFacts, Snapshot
+from launchplane.container_host import position_at_switch
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.control_release import is_control
 from launchplane.docker_answers import inventory_time_left
@@ -1295,7 +1296,7 @@ class RequestStore:
                     raise NeedsOperator(
                         "Production is in maintenance on the candidate data. No write position was saved at the switch."
                     )
-                if release.release_write_position != position:
+                if position_at_switch(release.release_write_position, position) != position:
                     reason = "Production is in maintenance on the candidate data. Its write position changed after the switch."
                     if release["release_review_id"] or release["rollback_to_id"]:
                         raise ReleaseRecoveryWaiting(reason)
