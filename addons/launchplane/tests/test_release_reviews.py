@@ -93,6 +93,7 @@ from launchplane.record import (
     key_digest,
     put_back_told,
 )
+from launchplane.running import InstanceAnswer
 from launchplane.secret_boundary import JsonValue
 from launchplane.sizing import SIZE_SETTING
 from launchplane.steps import (
@@ -5957,24 +5958,7 @@ class TestReleaseReviews(HttpCase):
                                 says="",
                                 standing=Standing.ON_PURPOSE,
                             )
-                            observed = Observed(
-                                checks={
-                                    (self.product.ids[0], "production"): LaneCheck(
-                                        Mock(in_maintenance=True, findings=[]),
-                                        address,
-                                        None,
-                                        now,
-                                        False,
-                                        False,
-                                    ),
-                                }
-                            )
-                            with (
-                                patch.object(recovery.inventory, "read_snapshot", return_value=None),
-                                patch.object(recovery, "observe", return_value=observed),
-                                patch.object(recovery, "hotfix_target", return_value=tested),
-                            ):
-                                screen = lane._recovery()  # pyright: ignore[reportPrivateUsage]
+                            screen = self._production_recovery(lane, address, tested=tested)
                             self.assertTrue(screen.hotfix or screen.retry_label or screen.maintenance_next_step)
                             eligible = (
                                 has_route
@@ -6026,19 +6010,7 @@ class TestReleaseReviews(HttpCase):
                 says="",
                 standing=Standing.ON_PURPOSE,
             )
-            observed = Observed(
-                checks={
-                    (self.product.ids[0], "production"): LaneCheck(
-                        Mock(in_maintenance=True, findings=[]), address, None, now, False, False
-                    ),
-                }
-            )
-            with (
-                patch.object(recovery.inventory, "read_snapshot", return_value=None),
-                patch.object(recovery, "observe", return_value=observed),
-                patch.object(recovery, "hotfix_target", return_value=None),
-            ):
-                return lane._recovery()  # pyright: ignore[reportPrivateUsage]
+            return self._production_recovery(lane, address)
 
         ordinary_progress = screen(ordinary)
         self.assertEqual(ordinary_progress.latest, ordinary)
@@ -6060,6 +6032,63 @@ class TestReleaseReviews(HttpCase):
         review.temporary_hotfix = True
         ordinary.write({"stands": Stands.WORKING, "release_review_id": review.id, "error": RELEASE_HELD, "needs_operator": False})
         self.assertIn("Open View details", screen(ordinary).maintenance_next_step)
+
+    def _production_recovery(
+        self,
+        lane: LaneRecovery,
+        address: WebAddressJudged,
+        routed: InstanceAnswer | None = None,
+        *,
+        tested: HotfixTarget | None = None,
+    ) -> recovery.Recovery:
+        check = LaneCheck(
+            Mock(in_maintenance=address.shows_back_soon_page, findings=[]),
+            address,
+            routed,
+            datetime.now(UTC),
+            serving=False,
+            paused=False,
+        )
+        with (
+            patch.object(recovery.inventory, "read_snapshot", return_value=None),
+            patch.object(recovery, "observe", return_value=Observed(checks={(self.product.ids[0], "production"): check})),
+            patch.object(recovery, "hotfix_target", return_value=tested),
+        ):
+            return lane._recovery()  # pyright: ignore[reportPrivateUsage]
+
+    def test_rollback_is_offered_for_a_routed_site_that_is_down_and_never_shown_live(self) -> None:
+        fixture = self._rollback_fixture()
+        lane = cast(
+            LaneRecovery,
+            self.env["launchplane.lane"].new({"product_id": self.product.id, "product": self.product.name, "lane": "production"}),
+        )
+        key = str(self.product.name), "production"
+        site = instance.web_address_of(*key)
+
+        def screen(routed: InstanceAnswer | None, *, answers: bool | None) -> recovery.Recovery:
+            address = WebAddressJudged(
+                web_address=site,
+                product=key[0],
+                lane=key[1],
+                sends_to_container=routed.container if routed else None,
+                answers=answers,
+                shows_back_soon_page=False,
+                error="Production is unavailable.",
+                says="",
+                standing=Standing.UNREAD if answers is None else Standing.WRONG,
+            )
+            return self._production_recovery(lane, address, routed)
+
+        for outage, answered in ((InstanceState.RUNNING, False), (InstanceState.STOPPED, None), (InstanceState.RESTARTING, None)):
+            with self.subTest(outage=outage):
+                down = fixture.active.model_dump() | {"state": outage, "receives_visitors_for": site}
+                offered = screen(InstanceAnswer.model_validate(down), answers=answered)
+                self.assertEqual(offered.rollback, fixture.target)
+                self.assertEqual(offered.down, answered is False)
+                self.assertIsNone(offered.confirmed)
+        unclear_route = screen(None, answers=False)
+        self.assertFalse(unclear_route.rollback)
+        self.assertIsNone(unclear_route.confirmed)
 
     def test_try_again_names_the_version_and_allows_another_checked_recovery(self) -> None:
         fixture = self._rollback_fixture()
