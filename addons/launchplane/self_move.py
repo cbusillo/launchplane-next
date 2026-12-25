@@ -597,7 +597,15 @@ class BedLanes(Lanes):
                 if accepted.addresses and accepted.addresses.previous_host != route.public_host:
                     raise Stopped("The serving production address changed. Request a new release review.")
                 proof = self.require_release_start(
-                    accepted, serving, witness.generation, partial(check_host_backup, before_close=True)
+                    accepted,
+                    serving,
+                    witness.generation,
+                    partial(check_host_backup, before_close=True),
+                    resuming=(not reopened and route.installed_by.partition(" ")[0] == witness.generation)
+                    or (
+                        description.single_instance
+                        and bool(witness.outside_ready or witness.previous_stops or witness.previous_starts)
+                    ),
                 )
 
             def verify(action: VerifyReleaseBackup) -> None:
@@ -1289,7 +1297,13 @@ class BedLanes(Lanes):
         return production.gate(witness).verdict(address, witness.generation).verdict
 
     def require_release_start(
-        self, accepted: AcceptedRelease, serving: RunningInstance | None, generation: str, check_host_backup: Callable[[], None]
+        self,
+        accepted: AcceptedRelease,
+        serving: RunningInstance | None,
+        generation: str,
+        check_host_backup: Callable[[], None],
+        *,
+        resuming: bool = False,
     ) -> ReleaseInvitation:
         invitation = accepted.invitation
         if (
@@ -1309,7 +1323,7 @@ class BedLanes(Lanes):
             )
         ):
             raise Stopped("Production changed since the release was reviewed.")
-        self.require_release_close(self.store.release_permission(generation, starting=False))
+        self.require_release_close(self.store.release_permission(generation, starting=not resuming))
         stateless = isinstance(invitation, WebsiteInvitation) or (accepted.rollback and accepted.description.guest_backup_only)
         if stateless and not (accepted.settings_change and accepted.description.odoo):
             if serving is None or serving.data_set is not None:

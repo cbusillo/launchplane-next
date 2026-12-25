@@ -1231,13 +1231,17 @@ class TestReleaseReviews(HttpCase):
             self.assertEqual(stale.status_code, 409)
         self.assertIsNone(self.store.take_up(row.ids[0]))
 
-    def test_a_hold_blocks_new_work_but_allows_recording_the_current_switch(self) -> None:
+    def _working_release(self) -> tuple[MoveRequest, AcceptedRelease]:
         row = self._accept_release()
-        generation = str(row.generation)
         self.assertIsNotNone(self.store.take_up(row.ids[0]))
         accepted = self.store.resolve_release(row)
         if accepted is None:
             self.fail("The accepted release is missing.")
+        return row, accepted
+
+    def test_a_hold_blocks_new_work_but_allows_recording_the_current_switch(self) -> None:
+        row, accepted = self._working_release()
+        generation = str(row.generation)
         route = WrittenRoute(instance.BACK_SOON, datetime.now(UTC), by=f"{generation} 1")
         lane = LaneReading(str(row.product), "production", LaneRoute(None, route))
         lanes = BedLanes(Mock(), Mock(), self.store)
@@ -1250,17 +1254,22 @@ class TestReleaseReviews(HttpCase):
         self.assertIsNone(writes.save("production 42|1.0|99"))
         self.assertEqual(row.release_write_position, "production 42|1.0|99")
 
+    def test_a_hold_prevents_repeating_a_backup_before_maintenance(self) -> None:
+        row, accepted = self._working_release()
+        self.product.releases_held = True
+        lanes = BedLanes(Mock(), Mock(), self.store)
+        verify = Mock()
+        with cast(TestCase, self).assertRaises(RefreshWaiting):
+            lanes.require_release_start(accepted, self.production_source, str(row.generation), verify)
+        verify.assert_not_called()
+
     def test_a_hold_allows_rechecking_an_interrupted_release_before_the_old_jobs_resume(self) -> None:
-        row = self._accept_release()
-        self.assertIsNotNone(self.store.take_up(row.ids[0]))
-        accepted = self.store.resolve_release(row)
-        if accepted is None:
-            self.fail("The accepted release is missing.")
+        row, accepted = self._working_release()
         self.product.releases_held = True
         lanes = BedLanes(Mock(), Mock(), self.store)
         verify = Mock()
         with patch.object(lanes, "require_tested_release", return_value=accepted.invitation):
-            lanes.require_release_start(accepted, self.production_source, str(row.generation), verify)
+            lanes.require_release_start(accepted, self.production_source, str(row.generation), verify, resuming=True)
         verify.assert_called_once()
 
     def test_a_changed_client_still_blocks_the_switch_after_maintenance(self) -> None:
