@@ -1049,7 +1049,7 @@ class BedLanes(Lanes):
         try:
             if isinstance(proof, InvitationBackup) and source.address == self.scratch.address:
                 raise RefreshWaiting("Testing and production need separate writable LXC storage.", "Storage operator")
-            if isinstance(proof, InvitationBackup) or (first and not shared_bot_host) or (serving and serving.data_set):
+            if isinstance(proof, InvitationBackup) or (first and not shared_bot_host):
                 self.require_separate_production(source)
             guest = source.open_guest_backup()
             if guest is not None and (first_database or (serving is not None and serving.data_set is not None)):

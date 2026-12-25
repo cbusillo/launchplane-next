@@ -40,7 +40,7 @@ from .. import hosts, inventory, merges, preview_idle, store
 from ..event_intake import pending_wakes
 from ..preview_idle import PreviewReading, preview_link
 from ..reports import FIRST_LIVE_RELEASE, PRELAUNCH, Product
-from ..requests import AttemptRecord, EventRecord, LaneRegistration, MoveRequest, records
+from ..requests import AttemptRecord, EventRecord, LaneRegistration, MoveRequest, records, with_history
 
 BASE = "a" * 40
 HEAD = "b" * 40
@@ -310,6 +310,11 @@ class TestMerges(TransactionCase):
             approval = self._decide(client, review)
             self.assertEqual(approval.status, HTTPStatus.CONFLICT)
             self.assertFalse(review["approved_by_id"] or review["declined_by_id"] or review.finished)
+            wake = preview_idle.pending_preview_move(self.env, self.product.ids[0], lane).ensure_one()
+            records(self.env, AttemptRecord).create([{"request_id": wake.id}])
+            observation.requests.append(with_history(wake))
+            waking = replace(snapshot, body=observation.model_dump_json().encode())
+            self.assertTrue(preview_idle.describe_preview(self.env, self.product, lane, waking).paused)
             self.assertEqual(self._decide(client, review, approve=False).outcome, "declined")
         self.assertEqual(moves.search_count(wakes), 1)
         self.assertFalse(review["approved_by_id"])

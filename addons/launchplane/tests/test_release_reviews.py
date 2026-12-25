@@ -2398,6 +2398,31 @@ class TestReleaseReviews(HttpCase):
             lanes.check_release_backup(production, target, lane, self.production_source, self.proof, NOBODY)
         production.open_guest_backup.assert_not_called()
 
+    def test_production_only_database_moves_check_the_backup_without_a_testing_engine(self) -> None:
+        product = self.proof.product
+        rollback_proof = RollbackProof(self.proof.registration, product, BUILD, self.proof.invited_at)
+        settings = WebsiteInvitation(self.proof.registration, product, BUILD, self.proof.invited_at)
+        target = LaneBuild(product=product, lane="production", build=BUILD)
+        lane = LaneReading(product, "production", LaneRoute(None, None))
+
+        for proof in (rollback_proof, settings):
+            with self.subTest(proof=type(proof).__name__):
+                directory = "/srv/fixture-data"
+                storage = Mock(filesystem=Mock(return_value=directory))
+                guest = Mock(spec=GuestBackup)
+                production = Mock(
+                    spec=ContainerHost,
+                    system_information=Mock(return_value={"ID": "production"}),
+                    open_guest_backup=Mock(return_value=guest),
+                    lane_storage=Mock(return_value=storage),
+                )
+                lanes = BedLanes(production, Mock(), self.store)
+                with patch.object(lanes, "require_guest_release_backup") as backup:
+                    lanes.check_release_backup(production, target, lane, self.production_source, proof, NOBODY)
+                production.system_information.assert_not_called()
+                guest.bind_data_volume.assert_called_once_with(directory)
+                backup.assert_called_once()
+
     def test_an_announced_release_looks_only_at_the_outside_writer_folder_until_it_is_usable(self) -> None:
         from tempfile import TemporaryDirectory
 
