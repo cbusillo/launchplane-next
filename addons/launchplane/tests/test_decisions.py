@@ -24,7 +24,7 @@ from odoo.tools import SQL
 from psycopg2 import errorcodes, errors
 from werkzeug.datastructures import Headers
 
-from launchplane.odoo import CURRENT_SCHEMA, DATABASE_SCAN, MODEL_CREDENTIALS, SCRUB_URLS
+from launchplane.odoo import CURRENT_SCHEMA, DATABASE_SCAN, MODEL_CREDENTIALS, SCRUB_URLS, Odoo
 from launchplane.record import CarriesASecret
 from launchplane.secret_scan import CONFIG, GITLEAKS, LineCounter, SecretScanUnavailable, scan_fields
 
@@ -210,12 +210,37 @@ class TestDecisions(TransactionCase):
             ],
         )
 
+    def _run_check_script(self, script: str) -> None:
+        with TemporaryDirectory() as folder:
+            saved = Path(folder) / "check.py"
+            saved.write_text(script)
+            run_path(str(saved), init_globals={"env": self.env})
+
+    def test_a_takeover_check_passes_data_without_the_declared_attachment_that_a_release_check_refuses(self) -> None:
+        odoo = Odoo(
+            repository="owner/site",
+            workflow=".github/workflows/build.yml",
+            image="ghcr.io/owner/site",
+            addons_path=["/odoo/addons"],
+            modules=["base"],
+            attachment="launchplane-check",
+            sha256="0" * 64,
+        )
+
+        def run(command: tuple[str, ...]) -> None:
+            self._run_check_script(command[2].split("<<'CHECK'\n")[1].removesuffix("CHECK\n"))
+
+        self.assertFalse(self.env["ir.attachment"].search([("name", "=", odoo.attachment)]))
+        run(odoo.schema_check)
+        with TestCase.assertRaisesRegex(self, SystemExit, odoo.attachment):
+            run(odoo.check)
+        self.env["ir.module.module"].create({"name": "launchplane_newer_build_fixture", "state": "installed"})
+        with TestCase.assertRaisesRegex(self, SystemExit, "launchplane_newer_build_fixture"):
+            run(odoo.schema_check)
+
     def test_a_build_check_refuses_data_with_a_module_or_column_the_build_cannot_load(self) -> None:
         def check() -> None:
-            with TemporaryDirectory() as folder:
-                script = Path(folder) / "schema.py"
-                script.write_text(CURRENT_SCHEMA)
-                run_path(str(script), init_globals={"env": self.env})
+            self._run_check_script(CURRENT_SCHEMA)
 
         check()
         changes: tuple[tuple[LiteralString, str], ...] = (

@@ -34,7 +34,7 @@ from launchplane.instance import (
 )
 from launchplane.judge import Condition, Work
 from launchplane.legacy_import import LEGACY_SOURCE
-from launchplane.odoo import DestinationCheck, Odoo
+from launchplane.odoo import CURRENT_SCHEMA, DestinationCheck, Odoo
 from launchplane.plan import FreshNames, Move, lane_data_set
 from launchplane.product import BackgroundService, Database, Product
 from launchplane.proxy import CheckFailed, kind_check_failure
@@ -2731,16 +2731,24 @@ def test_an_earlier_bot_that_came_back_healthy_can_still_be_reopened_after_a_lat
     assert proxy.host.instances[old].state is InstanceState.RUNNING
 
 
-def test_adoption_public_refusal_stops_candidate_on_its_current_pair(monkeypatch: pytest.MonkeyPatch) -> None:
+ADOPTED_PAIR = "adopted-fixture"
+
+
+# A production lane behind the back soon page that holds one loaded pair, as a takeover leaves it before its site starts.
+def loaded_takeover() -> tuple[Lanes, PretendProxy, LaneBuild]:
     target = BUILD_A.model_copy(update={"lane": "production", "settings_revision": TK.settings_revision})
     proxy = PretendProxy(PretendHost())
-    lanes = lanes_on(proxy, TK)
-    address = web_address_of(target.product, target.lane)
-    proxy.route(address, BACK_SOON)
-    pair = "adopted-fixture"
-    proxy.host.create_data_set_network(target.product, target.lane, pair, GENERATION)
+    proxy.route(web_address_of(target.product, target.lane), BACK_SOON)
+    proxy.host.create_data_set_network(target.product, target.lane, ADOPTED_PAIR, GENERATION)
     for files in (False, True):
-        proxy.host.create_data_set_volume(target.product, target.lane, pair, files, generation=GENERATION)
+        proxy.host.create_data_set_volume(target.product, target.lane, ADOPTED_PAIR, files, generation=GENERATION)
+    return lanes_on(proxy, TK), proxy, target
+
+
+def test_adoption_public_refusal_stops_candidate_on_its_current_pair(monkeypatch: pytest.MonkeyPatch) -> None:
+    lanes, proxy, target = loaded_takeover()
+    address = web_address_of(target.product, target.lane)
+    pair = ADOPTED_PAIR
     prepared = proxy.host.start_instance
     lead_rows: list[str] = ["last legacy lead"]
     repaired = False
@@ -2794,6 +2802,46 @@ def test_adoption_public_refusal_stops_candidate_on_its_current_pair(monkeypatch
     assert proxy.loaded_to(address) == result.container_receiving_visitors
     assert len(positions) == 1
     assert lead_rows == ["last legacy lead", "lead written just before public failure"]
+
+
+@pytest.mark.parametrize("unloadable", [None, "The installed modules could not be loaded: fixture_addon."])
+def test_a_takeover_opens_data_without_the_declared_attachment_unless_its_build_cannot_load_it(
+    monkeypatch: pytest.MonkeyPatch, unloadable: str | None
+) -> None:
+    odoo = TK.odoo
+    assert odoo is not None
+    missing = f"The attachment {odoo.attachment} of the database app must be there once. It has: none."
+    lanes, proxy, target = loaded_takeover()
+    address = web_address_of(target.product, target.lane)
+    reach = proxy.check_instance
+
+    def check_live_data(
+        container: str, health_path: str, command: Sequence[str] = (), port: int = 80, *, updated_copy: bool = False
+    ) -> None:
+        reach(container, health_path, command, port, updated_copy=updated_copy)
+        script = " ".join(command)
+        if odoo.attachment in script:
+            raise CheckFailed(missing)
+        if unloadable and CURRENT_SCHEMA in script:
+            raise CheckFailed(unloadable)
+
+    monkeypatch.setattr(proxy, "check_instance", check_live_data)
+    result = lanes.move_with_backup(
+        target,
+        GENERATION,
+        1,
+        first(),
+        backup=(1, lambda _: None),
+        first_production=True,
+        adoption_data=ADOPTED_PAIR,
+        writes=ReleaseWriteCheck(lambda _position: None, lambda _: pytest.fail("The old site cannot resume.")),
+    )
+    if unloadable:
+        assert result.outcome is Outcome.CHECK_FAILED
+        assert proxy.loaded_to(address) == BACK_SOON
+    else:
+        assert result.outcome is Outcome.SWITCHED
+        assert proxy.loaded_to(address) == result.container_receiving_visitors
 
 
 def test_public_failure_cannot_start_candidate_jobs_and_reopens_the_original_jobs(monkeypatch: pytest.MonkeyPatch) -> None:

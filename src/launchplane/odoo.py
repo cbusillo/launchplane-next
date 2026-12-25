@@ -896,9 +896,15 @@ ODOO
     def check(self) -> tuple[str, ...]:
         return self.check_data(self.modules, schema=True)
 
+    @property
+    def schema_check(self) -> tuple[str, ...]:
+        return self.shell_check(CURRENT_SCHEMA, stable=True)
+
     def check_data(self, modules: list[str], *, schema: bool = False, stable: bool = False) -> tuple[str, ...]:
         expected = {"modules": modules, "attachment": self.attachment, "sha256": self.sha256}
-        script = (CURRENT_SCHEMA if schema else "") + CHECK.format(want=json.dumps(expected))
+        return self.shell_check((CURRENT_SCHEMA if schema else "") + CHECK.format(want=json.dumps(expected)), stable=stable)
+
+    def shell_check(self, script: str, *, stable: bool) -> tuple[str, ...]:
         logging = " --logfile=/dev/null" if stable else ""
         return "sh", "-c", f"exec {self.shell}{logging} <<'CHECK'\n{script}CHECK\n"
 

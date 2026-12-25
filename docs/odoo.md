@@ -163,6 +163,8 @@ A candidate must answer `health_path` with success for 3 s, as any instance. On 
 - every declared module is installed
 - the declared attachment is there exactly once, and its bytes, read through Odoo from the files volume, have the declared SHA-256
 
+The check of a site [taken over from elsewhere](copying.md#rehearse-and-request-adoption) asks for neither. It asks only that the build can load the data.
+
 A failure answers `check failed` with what the check read, the candidate is removed, and the lane keeps what it served. It fails this way on a database that has only `base` installed, although `/web/login` answers `200` there, and on an attachment whose file is gone, which Odoo reads as no bytes.
 
 ## A release that updates
