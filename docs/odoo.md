@@ -21,9 +21,7 @@ The product page shows which running parts are capped. A reused database and an 
     "workflow": ".github/workflows/build.yml",
     "image": "ghcr.io/cbusillo/odoo-tenant-tk",
     "addons_path": ["/opt/project/addons", "/opt/project/addons/shared", "/opt/launchplane/addons", "/odoo/addons", "/odoo/odoo/addons"],
-    "modules": ["launchplane_settings", "disable_odoo_online", "crm", "contacts", "website_crm", "website_livechat", "crm_livechat", "base_automation", "auth_passkey", "tk_website", "tk_listings"],
-    "attachment": "launchplane-check",
-    "sha256": "5b8e2378c01c9392fc415eb0d02888d76f0a04ea8dec78a3860b07181260ffb4"
+    "modules": ["launchplane_settings", "disable_odoo_online", "crm", "contacts", "website_crm", "website_livechat", "crm_livechat", "base_automation", "auth_passkey", "tk_website", "tk_listings"]
   }
 }
 ```
@@ -33,8 +31,9 @@ The product page shows which running parts are capped. A reused database and an 
 | `repository`, `workflow`, `image` | Where a build comes from: a run of this workflow in this repository, which publishes to this image repository. |
 | `addons_path` | Where the build keeps its modules. The path in TK's image leaves out its shared modules, so it is declared. |
 | `modules` | The modules the check requires installed. TK's are those its build manifest lists as `odoo_install_modules`. |
-| `attachment`, `sha256` | The name of one attachment in the lane's data, and the SHA-256 of its bytes. The check reads it. |
-| `first_start.attachment` | Optional. Supply the initial attachment bytes in base64 to have an ordinary first move install the modules and lock the factory login. The bytes must match `sha256`. |
+| `first_start` | Optional. Give `{}` to have an ordinary first move install the modules and lock the factory login. |
+
+A description may still name `attachment`, `sha256` and `first_start.attachment`. Launchplane ignores them, and a description that keeps them keeps its settings revision.
 
 On a build change, Launchplane reads installed addon names from the database and resolves their manifests in the candidate image with Odoo's own resolver. It updates every installed addon from the build's configured addon folders outside Odoo's core folders. The recorded build and addon version strings do not exclude an addon, so a later build catches up an installed shared addon that an earlier move skipped. A normal move refuses a missing installed addon. Restore its code, or uninstall it in a release that still contains the code.
 
@@ -48,7 +47,7 @@ For an Odoo product that serves a public website, set `odoo.website_path` to one
 
 ## First start
 
-On an empty lane, a description with `first_start` installs its declared modules before the web part starts. The build runs with its own restricted database login, its files volume and no network access outside the pair. HTTP and scheduled jobs are off. One final Odoo transaction creates the attachment, replaces the factory administrator password with a random value that nobody keeps, and records completion for that pair. The regular checks then read the modules and attachment. No seeded account is created.
+On an empty lane, a description with `first_start` installs its declared modules before the web part starts. The build runs with its own restricted database login, its files volume and no network access outside the pair. HTTP and scheduled jobs are off. One final Odoo transaction replaces the factory administrator password with a random value that nobody keeps, and records completion for that pair. The regular checks then read the modules and the files Odoo wrote. No seeded account is created.
 
 First start allows the PostgreSQL databases `template0`, `template1`, `postgres` and `app`. The three connectable databases must have the fresh schema (the built-in `pg_catalog`, `pg_toast`, `information_schema` and empty `public`) and contain no large objects. The files volume must be empty, including hidden entries. A restored or copied data set and data kept by retiring a lane go through the regular checks.
 
@@ -62,7 +61,7 @@ A set-aside pair stays on the host, including when the lane serves from a fresh 
 
 Install the test addon in `tests/odoo_probe` as `launchplane_probe` alongside Launchplane. Set `LAUNCHPLANE_FIRST_START_PROBE=1` in web, worker and the test runner. Mount the control directory `/opt/launchplane-odoo/deploy/odoo/first-start-holds` into both containers and set their `LAUNCHPLANE_HOLDS` to that mount. The ordinary deployment leaves the probe out.
 
-With the bed URL, both bed shells, scratch address, web container name and scoped bed bearer set, run `uv run pytest -vs tests/test_bed_odoo.py -k first_start`. Each case registers a fresh product through the ORM. The description case reads the attachment at the lane address and tries the factory login. The interruption cases kill the worker or initializer, cancel at the final commit, and restart PostgreSQL during setup.
+With the bed URL, both bed shells, scratch address, web container name and scoped bed bearer set, run `uv run pytest -vs tests/test_bed_odoo.py -k first_start`. Each case registers a fresh product through the ORM. The description case tries the factory login at the lane address. The interruption cases kill the worker or initializer, cancel at the final commit, and restart PostgreSQL during setup.
 
 The runner accepts an invented Odoo product description as JSON in `LAUNCHPLANE_FIRST_START_DESCRIPTION`. Its configured publisher must answer the fixture run and its image must be available to scratch. This lets the first-start watch run independently of the private-registry cold-fetch watch.
 
@@ -158,14 +157,19 @@ Defined once for the kind, in `src/launchplane/odoo.py`. The product declares on
 
 ## The check
 
-A candidate must answer `health_path` with success for 3 s, as any instance. On an updated copy, the update has already completed, so Odoo’s own shell can check the registry and attachment while the proxy checks HTTP. Both must pass on the candidate’s first process. On other moves the shell runs after the steady HTTP check. The shell loads the registry for the lane's database as the server does, and the check fails unless:
+A candidate must answer `health_path` with success for 3 s, as any instance. On an updated copy, the update has already completed, so Odoo’s own shell can check the registry and files while the proxy checks HTTP. Both must pass on the candidate’s first process. On other moves the shell runs after the steady HTTP check. The shell loads the registry for the lane's database as the server does, and the check fails unless:
 
 - every declared module is installed
-- the declared attachment is there exactly once, and its bytes, read through Odoo from the files volume, have the declared SHA-256
+- at least half of the files the database's attachment rows name are in the files volume, where Odoo keeps them
+- at least half of up to sixteen of those files, spread across the volume, hold the bytes their rows' checksums describe
 
-The check of a site [taken over from elsewhere](copying.md#rehearse-and-request-adoption) asks for neither. It asks only that the build can load the data.
+Every Odoo lane gets this one check: first start, restore, release, rollback and a site [taken over from elsewhere](copying.md#rehearse-and-request-adoption). It asks for nothing a person made up.
 
-A failure answers `check failed` with what the check read, the candidate is removed, and the lane keeps what it served. It fails this way on a database that has only `base` installed, although `/web/login` answers `200` there, and on an attachment whose file is gone, which Odoo reads as no bytes.
+The file part catches a files volume that is missing, empty, unreadable or paired with other data. It lists the volume's folders and reads no file but the sixteen. In an emulated x86 container on a laptop, with the cache warm, a volume of 1,024,000 empty files took 1.2 s to list and match, and the process peaked at 430 MiB. A cold disk and a real site were not measured.
+
+A site may hold a few rows whose file was lost long ago. A faithful copy of it passes, because half is the line. The check therefore does not catch a copy that lost a minority of its files. The overlay copy, the verified backup and the takeover's load each prove their own copy.
+
+A failure answers `check failed` with what the check read, the candidate is removed, and the lane keeps what it served. It fails this way on a database that has only `base` installed, although `/web/login` answers `200` there, and on a files volume that holds none of the database's files.
 
 ## A release that updates
 
@@ -181,7 +185,7 @@ It reads the host and the proxy before every step, asks [the gate](the-move.md#t
 2. **Give the copy a network and a database server.** Verify the mounted clone’s origin, generation and both volume bindings before starting a server on it.
 3. **Update, once, before anything of the new build serves.** The new build is run once, to its end, on the copy: `timeout 600 /odoo/odoo-bin --update <modules> --stop-after-init --no-http`, in a container of its own named `<product>-<lane>-<12 hex digits>-update` and marked `launchplane.part=update`. It runs as an instance of the build does, with the kind's settings, a login of its own to the copy's database server and the copy's files volume, and no scheduled job. It is on the copy's network alone, which has no way out and where the proxy sends nobody, and Docker never starts it again. Neither volume of the data set that was copied is mounted in it or reachable from it. Launchplane waits for it to end, reads its exit code and its last 20 lines, and removes it. It is sent once by a request and never again.
 4. **Start the candidate,** once, and only after the update has ended with code 0: the new build's own start, `/odoo/odoo-bin`, on the copy's database server through a login of its own, the copy's files volume, the copy's network and the lane's. Whatever that start does before it answers, it does on data the build has updated. Until here the host has had no web process of the new build.
-5. **Check the candidate,** with [the check](#the-check) whole: it answers `health_path` for 3 s, every declared module is installed, the declared attachment is there once with its bytes, and Docker has not started it again since it was started. A candidate whose first process ended fails, also when what Docker started in its place passes everything else. This is asked of this candidate alone: the original coming back, and the instance of a first move or of a release that does not update, are checked as on any move, however often Docker has started them again.
+5. **Check the candidate,** with [the check](#the-check) whole: it answers `health_path` for 3 s, every declared module is installed, the database's files are in the files volume, and Docker has not started it again since it was started. A candidate whose first process ended fails, also when what Docker started in its place passes everything else. This is asked of this candidate alone: the original coming back, and the instance of a first move or of a release that does not update, are checked as on any move, however often Docker has started them again.
 6. **Switch,** by asking the gate, once. With the earlier per-volume copier, the replaced instance was removed and its data set kept with both volumes and its stopped database server. The page showed the server as `exited`, the note `Kept: the last release replaced it.`, and the lane as `good`. The release then [deleted older copies of the lane][earlier-copy-removal].
 
 **Giving up.** If the copy is given up, the update ends with an error or runs out of time, the check fails, or a cancel wins at the gate, what the release started on the copy is taken through the gate and removed, the copy's database server is stopped, and the lane is brought back as [ending maintenance](maintenance.md#out-of-maintenance) does: the original database server, the original instance, its check, and last the route. Only then does the request end. After an update that did not end with code 0, no candidate was ever started. The copy is kept, with its network and its stopped server, and is never used again. The next release of the lane that switches deletes it.
@@ -202,13 +206,13 @@ A clone with its network and no database server can still be prepared. The worke
 
 The data set of an Odoo lane has a files volume beside the database's: `launchplane-data-<data set>-files`, labelled like the database volume and with `launchplane.part=files`. It is made after the database volume and before the server, shows in `GET /running` as the data set's `files`, and is deleted with the data set. An instance that does not have it mounted shows as wrong.
 
-**A description without `first_start` uses the manual bed fixture.** Launchplane makes its data set and installs nothing in it. The first move of a new lane therefore answers `check failed` with Odoo's `Database app not initialized`, and leaves the data set. `python -m tests.bed_odoo seed <product> <lane>` then installs the declared modules with Odoo's own `--init` and makes the attachment, with invented data only, from a container on the data set's network that holds a login Launchplane removes at the next move.
+**A description without `first_start` uses the manual bed fixture.** Launchplane makes its data set and installs nothing in it. The first move of a new lane therefore answers `check failed` with Odoo's `Database app not initialized`, and leaves the data set. `python -m tests.bed_odoo seed <product> <lane>` then installs the declared modules with Odoo's own `--init`, with invented data only, from a container on the data set's network that holds a login Launchplane removes at the next move.
 
 ## Known and not fixed
 
 - **The shared Odoo tools cannot start Odoo on a lane's login.** `run_odoo_startup.py` of `odoo-devkit` connects to the database `postgres`, which a lane's login is refused. It waited there until stopped, with 66 refusals in the server's log. So an instance runs Odoo's server directly, and none of that script's work is done: no install of missing modules, no website settings, no admin password. Its module update will meet the same refusal.
 - **Without `first_start`, the seed above is a person's work.** The update of a release updates modules that are installed, and installs none.
-- **The check knows nothing of a product's records.** It requires the declared modules and the declared attachment's bytes. That a lead became an opportunity on its team is read by `tests/test_bed_tk_update.py`, on the updated copy before the switch and at the web address after it, and by nothing in Launchplane.
+- **The check knows nothing of a product's records.** It requires the declared modules and the database's files. That a lead became an opportunity on its team is read by `tests/test_bed_tk_update.py`, on the updated copy before the switch and at the web address after it, and by nothing in Launchplane.
 - **The earlier per-volume copier kept the data set the release replaced,** including both volumes, its network and its stopped database server. While the lane served from the copy, the original could not be retired. A release that gave up kept its copy. The next release that switched [deleted it][earlier-copy-removal].
 - **The update has 600 s,** chosen with nothing measured at real size, and the back soon page shows for that long. When it runs out the request ends `not updated`. Only the last 20 lines it wrote are kept.
 - **What runs the update is among the lane's `instances` in `GET /running`,** with `is_update`, and has a row `Update` on the card for as long as it is on the host. It is held to its data set's network alone and is no finding while it runs. Its lines in the request are `make`, `start`, `stop` and `remove` of the name that ends `-update`.

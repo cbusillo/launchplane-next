@@ -1,4 +1,3 @@
-import hashlib
 import json
 import shlex
 from typing import Annotated, Final, Self
@@ -84,17 +83,36 @@ for name in json.loads(sys.argv[2]):
 print(json.dumps({'updates': updates, 'missing': missing}))
 """
 # Run by Odoo's own shell in the instance, so with the registry Odoo loads for its database: each declared module's
-# state, and the declared attachment read through Odoo from its file.
+# state, and the files its attachment rows name, looked for where Odoo keeps them. A site may hold a few rows whose
+# file was lost long ago, and a faithful copy of it must pass. So the check refuses only when most of what it looked
+# at is wrong: over half the named files absent, or over half of the sixteen it reads unlike their rows.
 CHECK: Final = """\
-import hashlib, json
+import hashlib, json, os
 want = json.loads({want!r})
 installed = set(env["ir.module.module"].search([("state", "=", "installed")]).mapped("name"))
 if missing := sorted(set(want["modules"]) - installed):
     raise SystemExit(f"The database {{env.cr.dbname}} does not have these modules installed: {{', '.join(missing)}}.")
-read = [hashlib.sha256(bytes(each.raw)).hexdigest() for each in env["ir.attachment"].search([("name", "=", want["attachment"])])]
-if read != [want["sha256"]]:
-    raise SystemExit(f"The attachment {{want['attachment']}} of the database {{env.cr.dbname}} must be there once with the "
-                     f"SHA-256 {{want['sha256']}}. Read through Odoo from its file, it has: {{', '.join(read) or 'none'}}.")
+env.cr.execute("SELECT store_fname, max(checksum) FROM ir_attachment WHERE store_fname <> '' GROUP BY store_fname")
+listed = dict(env.cr.fetchall())
+store = env["ir.attachment"]._filestore()
+kept = set()
+for folder in os.scandir(store) if os.path.isdir(store) else ():
+    if folder.is_dir(follow_symlinks=False):
+        kept.update(f"{{folder.name}}/{{entry.name}}" for entry in os.scandir(folder.path) if entry.is_file(follow_symlinks=False))
+found = sorted(listed.keys() & kept)
+if len(found) * 2 < len(listed):
+    raise SystemExit(f"The database {{env.cr.dbname}} lists {{len(listed)}} attachment files and its files volume holds "
+                     f"{{len(found)}} of them. The volume is empty or belongs to other data.")
+def unlike(name):
+    try:
+        with open(os.path.join(store, name), "rb") as stream:
+            return listed[name] not in (None, hashlib.file_digest(stream, "sha1").hexdigest())
+    except OSError:
+        return True
+read = found[:: len(found) // 16 or 1][:16]
+if (damaged := sum(map(unlike, read))) * 2 > len(read):
+    raise SystemExit(f"The check read {{len(read)}} attachment files of the database {{env.cr.dbname}} from its files "
+                     f"volume. {{damaged}} could not be read or do not match their rows, so the volume's files are damaged.")
 """
 
 CHECK_REGISTRY: Final = """\
@@ -593,10 +611,8 @@ def paired_file(name):
         if not (path.parent.is_symlink() or path.is_symlink()) and path.is_file():
             return path
 
-marker = attachments.search([("name", "=", marker_name)])
-expected = paired_file(marker.store_fname) if len(marker) == 1 and not store.is_symlink() else None
-if not expected or hashlib.sha256(expected.read_bytes()).hexdigest() != marker_digest:
-    raise SystemExit("The legacy database and its attachment file do not match.")
+if store.is_symlink():
+    raise SystemExit("The legacy filestore is a link, so the import left its files alone.")
 """
 
 PUBLIC_PICTURES: Final = """\
@@ -710,7 +726,7 @@ else:
     if any(digest != original["names"][number] for number, digest in names.items()):
         raise SystemExit("A preserved website company name changed during the import.")
 keep_names = [int(number) for number in names]
-retained = attachments.browse([int(number) for number in observed]) | marker
+retained = attachments.browse([int(number) for number in observed])
 kept_files = {store / filename for filename in retained.mapped("store_fname") if filename}
 """
 
@@ -806,8 +822,9 @@ class DestinationCheck(BaseModel, extra="forbid", frozen=True):
     endpoint: TestEndpoint | None = None
 
 
+# Nothing reads `attachment`. A stored description that names it keeps its settings revision.
 class FirstStart(BaseModel, extra="forbid", frozen=True):
-    attachment: Base64Bytes
+    attachment: Base64Bytes | None = Field(default=None, exclude_if=lambda content: content is None)
 
 
 class ProductionJobs(BaseModel, extra="forbid", frozen=True):
@@ -831,8 +848,9 @@ class ProductionJobs(BaseModel, extra="forbid", frozen=True):
 class Odoo(BaseModel, Publisher, extra="forbid", frozen=True):
     addons_path: list[str] = Field(min_length=1)
     modules: list[str] = Field(min_length=1)
-    attachment: str
-    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    # Nothing reads these two. A stored description that names them keeps its settings revision.
+    attachment: str | None = Field(default=None, exclude_if=lambda name: name is None)
+    sha256: str | None = Field(default=None, exclude_if=lambda digest: digest is None)
     website_path: str | None = Field(default=None, pattern=r"^/(?:[^/\\\s?#][^\\\s?#]*)?$", exclude_if=lambda path: path is None)
     production_secrets: tuple[SecretName, ...] = Field(default=(), exclude_if=lambda names: not names)
     production_destinations: dict[SecretName, DestinationCheck | None] = Field(
@@ -849,9 +867,7 @@ class Odoo(BaseModel, Publisher, extra="forbid", frozen=True):
         return frozenset(self.production_secrets) | (frozenset[str](jobs.settings.values()) if jobs else frozenset[str]())
 
     @model_validator(mode="after")
-    def check_attachment_digest(self) -> Self:
-        if self.first_start and hashlib.sha256(self.first_start.attachment).hexdigest() != self.sha256:
-            raise ValueError("The first-start attachment must have the declared SHA-256.")
+    def check_destinations(self) -> Self:
         if self.production_destinations.keys() - self.production_key_names:
             raise ValueError("Every production destination must name a declared private field.")
         return self
@@ -867,7 +883,6 @@ if [ -n "$entry" ]; then echo 'The files volume contains an entry. First start l
 {install}
 exec {self.shell} <<'ODOO'
 import secrets
-env["ir.attachment"].create({{"name": {self.attachment!r}, "raw": {self.first_start.attachment!r}}})
 env.ref("base.user_admin").password = secrets.token_urlsafe(48)
 env["ir.config_parameter"].set_str("launchplane.first_start", {pair!r})
 env.cr.commit()
@@ -896,15 +911,8 @@ ODOO
     def check(self) -> tuple[str, ...]:
         return self.check_data(self.modules, schema=True)
 
-    @property
-    def schema_check(self) -> tuple[str, ...]:
-        return self.shell_check(CURRENT_SCHEMA, stable=True)
-
     def check_data(self, modules: list[str], *, schema: bool = False, stable: bool = False) -> tuple[str, ...]:
-        expected = {"modules": modules, "attachment": self.attachment, "sha256": self.sha256}
-        return self.shell_check((CURRENT_SCHEMA if schema else "") + CHECK.format(want=json.dumps(expected)), stable=stable)
-
-    def shell_check(self, script: str, *, stable: bool) -> tuple[str, ...]:
+        script = (CURRENT_SCHEMA if schema else "") + CHECK.format(want=json.dumps({"modules": modules}))
         logging = " --logfile=/dev/null" if stable else ""
         return "sh", "-c", f"exec {self.shell}{logging} <<'CHECK'\n{script}CHECK\n"
 
@@ -923,11 +931,10 @@ ODOO
         )
 
     def legacy_records(self, *, check: bool = False, check_pair: bool = False) -> tuple[str, ...]:
-        marker = f"marker_name = {self.attachment!r}\nmarker_digest = {self.sha256!r}\n"
         rules = f"declared = {self.testing.anonymize!r}\n"
         photos = {model: rule.model_dump() for model, rule in self.testing.public_photos.items()}
         assets = f"photo_rules = {photos!r}\nimage_detail = {self.testing.image_detail!r}\ninitial_picture_scrub = {check_pair!r}\n"
-        script = marker + rules + ANONYMIZATION + LEGACY_RECORDS
+        script = rules + ANONYMIZATION + LEGACY_RECORDS
         if check_pair:
             script += """\
 if any(not paired_file(item.store_fname) for item in attachments.search([("store_fname", "!=", False)])):

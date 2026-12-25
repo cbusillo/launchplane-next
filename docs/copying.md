@@ -73,7 +73,7 @@ uv run scripts/stage-legacy-import.py --catalog "$CATALOG" --volume "$VOLUME" \
 Send `{"legacy_import":"<receipt digest>"}` as a Seat holding the product or as an administrator to
 `POST /lanes/<product>/testing/refresh` with a fresh idempotency key. The worker
 checks the receipt and package before the restored database has a listener.
-Use a known synthetic attachment as the paired data check. Import keeps it and the local pictures a signed-out visitor can fetch.
+Import requires every attachment file the database names and keeps the local pictures a signed-out visitor can fetch.
 It keeps each served website’s company name because signed-out visitors can see it.
 Name replacement still applies when the company contact is a person’s contact or a user.
 The scrub clears company contact details and other private records, aliases accounts, and disables outgoing payments.
@@ -161,14 +161,9 @@ The worker copies the final stopped PostgreSQL cluster locally and runs only
 that copy in isolation for the dump. It restores into the managed PostgreSQL
 cluster and copies the matching filestore locally. It checks the database
 settings, sequence values, ownership and attachment bytes before opening the
-lane. The new site's check, and its recheck after **Try this release again**,
-ask for no [declared attachment](odoo.md#the-check): live data need not hold
-one, and the load has compared every attachment's file with its row. Every
-other check of the product still asks for it: a release or rollback candidate,
-a testing or preview move, and a testing restore. Each refuses data that lacks
-it. For a product taken over without it, that is every later release and
-rollback of production and every testing restore from it. The checked backup
-and snapshot remain available for recovery.
+lane. The new site then passes [the check](odoo.md#the-check) every later
+release passes, declared modules included. The checked backup and snapshot
+remain available for recovery.
 
 If the public check fails after the switch, the worker puts up Back soon and
 keeps the new data. Once the public address works again, the Director opens

@@ -9,6 +9,7 @@ Every move is asked through the API as any caller asks it. Faults are made on th
 held only to be looked at where a point must be read between two of its steps. With `-s` each observation is printed.
 """
 
+import hashlib
 import subprocess
 import time
 from collections.abc import Callable, Iterator
@@ -36,7 +37,7 @@ from tests.bed import (
 )
 from tests.bed_fixture import FIELD, FIXTURE, NEW_RUN, OLD_RUN, publish_builds, remove_builds
 from tests.bed_odoo import (
-    LEAD_FILE,
+    LEAD_BYTES,
     UPDATING,
     WRITTEN,
     SignedIn,
@@ -60,7 +61,7 @@ WEB_ADDRESS = f"{LANE}.{PRODUCT}.test"
 MOVE = f"/lanes/{PRODUCT}/{LANE}/move"
 NEXT = {"run": LATER_RUN}
 SAMPLED_EVERY = 0.05
-SHA256 = UPDATING.odoo.sha256 if UPDATING.odoo else ""
+SHA256 = hashlib.sha256(LEAD_BYTES).hexdigest()
 # What the points before left for the points after: the witness as first read, and each write made after it.
 kept: dict[str, Any] = {"written": []}
 PSQL = "psql --username=postgres --dbname=app --quiet --tuples-only --no-align --set=ON_ERROR_STOP=1"
@@ -212,7 +213,6 @@ def test_1_the_original_serves_the_lead_on_its_team_with_its_attachment_s_bytes(
     serving, witness = read_lane(PRODUCT, LANE), SignedIn(PRODUCT, LANE).witness()
     kept["serving"] = {name: serving[name] for name in ("instance", "build", "volumes")}
     kept["witness"] = witness
-    kept["stored_as"] = SignedIn(PRODUCT, LANE).stored_as()
     said("1. Original", state=lane_state(), **kept["serving"], witness=witness)
     assert (lane_state()["condition"], lane_state()["route"], lane_state()["instances"]) == (
         "good",
@@ -290,17 +290,17 @@ def test_4_a_check_that_fails_on_the_updated_copy_leaves_no_switch_and_the_origi
         )
         assert updated == kept["witness"] | {"type": "opportunity"}
         assert checking["maintenance"] and not lines_of(checking, "check ")
-        damage = f"printf damaged > /files/filestore/app/{kept['stored_as']}"
+        damage = "rm -rf /files/filestore/app"
         on_scratch(f"docker run --rm --network none --volume {copy['files'][0]}:/files busybox:1.37 sh -c '{damage}'")
         # noinspection HttpUrlsUsage
         answers = on_scratch(f"docker exec launchplane-proxy wget -q -O /dev/null http://{candidate}/web/login && echo 200")
-        said("4. Check fails: the attachment's file damaged on the copy alone", candidate_at_web_login=answers.strip())
+        said("4. Check fails: the files removed from the copy alone", candidate_at_web_login=answers.strip())
         assert answers.strip() == "200"
         let_go()
         ended = failed_with_no_switch(asked["id"], "check failed")
     restored = lane_state(ended["id"])
     said("4. Check fails: restored", request=ended["stands"], error=ended["error"].splitlines()[0], state=restored)
-    assert f"The attachment {LEAD_FILE} of the database app must be there once with the SHA-256 {SHA256}" in ended["error"]
+    assert "attachment files and its files volume holds 0 of them" in ended["error"]
     assert (restored["condition"], restored["route"], restored["request"]) == ("good", "answering", "failed")
     original_serves_everything_written()
     write("after the check failed")

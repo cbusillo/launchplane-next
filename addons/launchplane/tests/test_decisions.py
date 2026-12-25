@@ -8,6 +8,7 @@ from pathlib import Path
 from random import SystemRandom
 from runpy import run_path
 from secrets import choice, token_hex
+from shutil import rmtree
 from string import ascii_letters, digits
 from tempfile import TemporaryDirectory
 from time import monotonic
@@ -216,27 +217,47 @@ class TestDecisions(TransactionCase):
             saved.write_text(script)
             run_path(str(saved), init_globals={"env": self.env})
 
-    def test_a_takeover_check_passes_data_without_the_declared_attachment_that_a_release_check_refuses(self) -> None:
+    def test_the_data_check_refuses_files_that_are_not_the_databases_and_passes_a_copy_with_a_few_lost(self) -> None:
         odoo = Odoo(
             repository="owner/site",
             workflow=".github/workflows/build.yml",
             image="ghcr.io/owner/site",
             addons_path=["/odoo/addons"],
             modules=["base"],
-            attachment="launchplane-check",
-            sha256="0" * 64,
         )
-
-        def run(command: tuple[str, ...]) -> None:
-            self._run_check_script(command[2].split("<<'CHECK'\n")[1].removesuffix("CHECK\n"))
-
-        self.assertFalse(self.env["ir.attachment"].search([("name", "=", odoo.attachment)]))
-        run(odoo.schema_check)
-        with TestCase.assertRaisesRegex(self, SystemExit, odoo.attachment):
-            run(odoo.check)
-        self.env["ir.module.module"].create({"name": "launchplane_newer_build_fixture", "state": "installed"})
-        with TestCase.assertRaisesRegex(self, SystemExit, "launchplane_newer_build_fixture"):
-            run(odoo.schema_check)
+        script = odoo.check[2].split("<<'CHECK'\n")[1].removesuffix("CHECK\n")
+        attachments = self.env["ir.attachment"]
+        self.env.cr.execute("UPDATE ir_attachment SET store_fname = NULL WHERE store_fname <> ''")  # pyright: ignore[reportUnknownMemberType]
+        with TemporaryDirectory() as folder, patch.object(type(attachments), "_filestore", return_value=f"{folder}/own") as store:
+            own, volume = Path(folder) / "own", Path(folder) / "volume"
+            files = attachments.create(
+                [{"name": f"Fixture {number}", "raw": f"fixture file {number}".encode()} for number in range(20)]
+            )
+            self.env.flush_all()
+            names = sorted(str(name) for name in files.mapped("store_fname"))
+            store.return_value = str(volume)
+            with TestCase.assertRaisesRegex(self, SystemExit, "holds 0 of them"):
+                self._run_check_script(script)
+            cases: tuple[tuple[str, list[str], list[str], str | None], ...] = (
+                ("its own files", names, [], None),
+                ("a few files lost long ago", names[3:], [], None),
+                ("one damaged file", names, names[:1], None),
+                ("an empty volume", [], [], "holds 0 of them"),
+                ("the files of other data", names[:5], [], "holds 5 of them"),
+                ("damaged files", names, names[:9], "9 could not be read or do not match"),
+            )
+            for label, kept, damaged, refusal in cases:
+                rmtree(volume, ignore_errors=True)
+                volume.mkdir()
+                for name in kept:
+                    (volume / name).parent.mkdir(exist_ok=True)
+                    (volume / name).write_bytes(b"other bytes" if name in damaged else (own / name).read_bytes())
+                with self.subTest(label):
+                    if refusal is None:
+                        self._run_check_script(script)
+                    else:
+                        with TestCase.assertRaisesRegex(self, SystemExit, refusal):
+                            self._run_check_script(script)
 
     def test_a_build_check_refuses_data_with_a_module_or_column_the_build_cannot_load(self) -> None:
         def check() -> None:

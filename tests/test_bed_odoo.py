@@ -1,5 +1,4 @@
 import base64
-import hashlib
 import http.client
 import os
 import shlex
@@ -41,7 +40,7 @@ from tests.bed_odoo import (
     serve_recorded_git_host,
     stop_recorded_git_host,
 )
-from tests.odoo_product import ATTACHMENT_SHA256, MODULES, first_start_product
+from tests.odoo_product import MODULES, first_start_product
 from tests.recorded_git_host import LATER_RUN, RUN, build_of
 from tests.watch import forward
 from tests.website_builds import WEBSITE_A, WEBSITE_B, WEBSITE_PAGE
@@ -51,11 +50,8 @@ pytestmark = [needs_test_bed, pytest.mark.usefixtures("website_builds")]
 PRODUCT, LANE = "test-bed-tk", "testing"
 WEB_ADDRESS = f"{LANE}.{PRODUCT}.test"
 OUTSIDE_ADDRESS = "1.1.1.1"
-NO_BYTES = hashlib.sha256(b"").hexdigest()
 # noinspection SqlResolve
 JOBS_RUN = "select count(*) from ir_cron where lastcall is not null"
-# noinspection SqlResolve
-STORED_FILE = "select store_fname from ir_attachment where name = 'launchplane-check'"
 
 
 def move_to(run: int) -> dict[str, Any]:
@@ -100,7 +96,7 @@ def prepare_story() -> Generator[Story]:
         clear_the_lane()
         try:
             never_installed = move_to(RUN)
-            seed(PRODUCT, LANE, ["base"], attachment=False)
+            seed(PRODUCT, LANE, ["base"])
             base_alone = move_to(RUN)
             seed(PRODUCT, LANE)
             seeded = move_to(RUN)
@@ -194,30 +190,27 @@ def test_a_build_given_as_text_is_refused_for_the_odoo_product_and_nothing_is_ke
     assert [each for each in ask("/requests")[1]["unfinished"] if each["product"] == PRODUCT] == []
 
 
-def test_a_missing_attachment_file_fails_the_check_of_the_next_build_and_the_lane_keeps_serving_the_old_one(story: Story) -> None:
-    stored = in_the_lanes_database(STORED_FILE)
-    file, held = f"{FILES_PATH}/filestore/app/{stored}", f"{FILES_PATH}/held-by-the-test"
-    on_scratch(f"docker exec {story.serving} mv {file} {held}")
+def test_a_missing_filestore_fails_the_check_of_the_next_build_and_the_lane_keeps_serving_the_old_one(story: Story) -> None:
+    store, held = f"{FILES_PATH}/filestore/app", f"{FILES_PATH}/held-by-the-test"
+    on_scratch(f"docker exec {story.serving} mv {store} {held}")
     try:
         answer = move_to(LATER_RUN)
         assert "Coastal Towne Realty" in site_answer()
         [instance] = [each for each in ask("/running")[1]["instances"] if each["product"] == PRODUCT]
         assert (instance["container"], instance["build"]) == (story.serving, build_of(RUN))
     finally:
-        on_scratch(f"docker exec {story.serving} mv {held} {file}")
+        on_scratch(f"docker exec {story.serving} sh -c 'rm -rf {store} && mv {held} {store}'")
     assert (answer["outcome"], answer["container_receiving_visitors"]) == ("check failed", story.serving)
-    assert f"must be there once with the SHA-256 {ATTACHMENT_SHA256}" in answer["error"]
-    assert f"it has: {NO_BYTES}" in answer["error"]
-    with_the_file_back = move_to(LATER_RUN)
-    assert with_the_file_back.get("outcome") == "switched", with_the_file_back.get("error", with_the_file_back)
-    assert with_the_file_back["build"] == build_of(LATER_RUN)
+    assert "attachment files and its files volume holds" in answer["error"]
+    with_the_files_back = move_to(LATER_RUN)
+    assert with_the_files_back.get("outcome") == "switched", with_the_files_back.get("error", with_the_files_back)
+    assert with_the_files_back["build"] == build_of(LATER_RUN)
 
 
 @pytest.mark.usefixtures("story")
 def test_a_refused_update_reopens_the_serving_build_with_its_previous_schema_fault() -> None:
     [original] = [each for each in ask("/running")[1]["instances"] if each["product"] == PRODUCT]
     old_data = original["data_set"]
-    stored = in_the_lanes_database(STORED_FILE)
     database = f"{PRODUCT}-{LANE}-database-{old_data}"
     column = "crm_lead.probability"
 
@@ -281,13 +274,13 @@ def test_a_refused_update_reopens_the_serving_build_with_its_previous_schema_fau
                     ]
                 )
             )
-            on_scratch(shlex.join(["docker", "exec", candidate["container"], "rm", f"{FILES_PATH}/filestore/app/{stored}"]))
+            on_scratch(shlex.join(["docker", "exec", candidate["container"], "rm", "-rf", f"{FILES_PATH}/filestore/app"]))
             bed.let_go()
             ended = request_ended(requested["id"], seconds=180)
         answer = ended["answer"]
         assert ended["release_verdict"] == "none" and answer["container_receiving_visitors"] == original["container"]
         assert answer["reopened_with_previous_problem"] and column in answer["error"]
-        assert any("Read through Odoo from its file" in (event["error"] or "") for event in ended["events"])
+        assert any("its files volume holds 0 of them" in (event["error"] or "") for event in ended["events"])
         running = ask("/running")[1]
         [serving] = [each for each in running["instances"] if each["product"] == PRODUCT]
         [route] = [each for each in running["web_addresses"] if each["web_address"] == WEB_ADDRESS]
@@ -373,33 +366,6 @@ def odoo(request: pytest.FixtureRequest) -> Iterator[str]:
     finally:
         retire_first_start(product)
         stop_recorded_git_host()
-
-
-def visit_attachment(product: str, container: str, build: str, attachment: str) -> bytes:
-    lookup = f"""attachment = env["ir.attachment"].search([("name", "=", {attachment!r})])
-print(attachment.id, attachment._get_raw_access_token())
-"""
-    # Only the visitor gets the file authorization, over stdin and then in the HTTPS form body on loopback.
-    visit = f"""import base64, sys
-import requests
-from lxml import html
-record, authorization = sys.stdin.read().strip().splitlines()[-1].split()
-with requests.Session() as visitor:
-    visitor.trust_env = False
-    visitor.verify = False
-    visitor.headers["Host"] = "{LANE}.{product}.test"
-    page = visitor.get("https://127.0.0.1/web/login", timeout=30)
-    page.raise_for_status()
-    [csrf] = html.fromstring(page.content).xpath("//form[.//input[@name='password']]//input[@name='csrf_token']/@value")
-    form = {{"csrf_token": csrf, "access_token": authorization}}
-    download = visitor.post(f"https://127.0.0.1/web/content/{{int(record)}}", data=form, allow_redirects=False, timeout=30)
-    if download.status_code != 200:
-        raise SystemExit(f"Odoo answered the attachment download with HTTP {{download.status_code}}.")
-    print(base64.b64encode(download.content).decode())
-"""
-    reader = shlex.join(["docker", "run", "--rm", "-i", "--network", "host", "--entrypoint", "python3", build, "-c", visit])
-    content = on_scratch(f"docker exec -i {container} {SERVER} shell --no-http --log-level=error | {reader}", given=lookup)
-    return base64.b64decode(content.strip(), validate=True)
 
 
 @contextmanager
@@ -558,17 +524,10 @@ def test_first_start_from_descriptions(odoo: str, request: pytest.FixtureRequest
     command = shlex.join(["docker", "inspect", "--format", '{{join .Config.Cmd " "}}', container])
     assert any(int(word.split("=")[1]) > 0 for word in on_scratch(command).split() if word.startswith("--workers="))
     assert bed.read_page(f"testing.{odoo}.test", "/websocket/health")[0] == 200
-    kind = watch_description().odoo
-    assert kind and kind.first_start
-    downloaded = visit_attachment(odoo, container, admitted["build"], kind.attachment)
-    assert downloaded == kind.first_start.attachment
     prove_product_door(site, odoo, container)
     with pytest.raises(SystemExit, match="Access Denied"):
         SignedIn(odoo, LANE)
-    print(  # noqa: T201
-        f"Odoo served all {len(downloaded)} bytes of {kind.attachment} through testing.{odoo}.test. Factory login refused.",
-        flush=True,
-    )
+    print(f"Odoo answers at testing.{odoo}.test. Factory login refused.", flush=True)  # noqa: T201
     status, replay = ask(move, {"run": RUN}, headers=headers)
     assert status == 202 and replay["id"] == admitted["id"], replay
     status, fresh = ask(move, {"run": RUN})

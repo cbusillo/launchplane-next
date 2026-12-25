@@ -34,7 +34,7 @@ from launchplane.instance import (
 )
 from launchplane.judge import Condition, Work
 from launchplane.legacy_import import LEGACY_SOURCE
-from launchplane.odoo import CURRENT_SCHEMA, DestinationCheck, Odoo
+from launchplane.odoo import DestinationCheck, Odoo
 from launchplane.plan import FreshNames, Move, lane_data_set
 from launchplane.product import BackgroundService, Database, Product
 from launchplane.proxy import CheckFailed, kind_check_failure
@@ -1724,12 +1724,12 @@ def test_an_unreadable_serving_attachment_refuses_the_update_before_pausing_test
     assert not proxy.host.actions
 
 
-def test_an_update_can_supply_a_new_attachment_when_the_check_changed(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_changed_settings_do_not_run_their_check_in_the_serving_build(monkeypatch: pytest.MonkeyPatch) -> None:
     lanes, proxy, _old = serving()
     assert TK.odoo is not None
-    changed = TK.model_copy(update={"odoo": TK.odoo.model_copy(update={"attachment": "new-witness"})})
+    changed = TK.model_copy(update={"odoo": TK.odoo.model_copy(update={"addons_path": [*TK.odoo.addons_path, "/opt/new"]})})
     monkeypatch.setattr(lanes, "read_product", Mock(return_value=changed))
-    source_check = Mock(return_value=CommandResult(1, "Only the new build can supply this attachment."))
+    source_check = Mock(return_value=CommandResult(1, "Only the new build has this addon folder."))
     monkeypatch.setattr(proxy.host, "run_in", source_check)
 
     assert lanes.move(BUILD_B, GENERATION, 1, first()).outcome is Outcome.SWITCHED
@@ -2804,28 +2804,20 @@ def test_adoption_public_refusal_stops_candidate_on_its_current_pair(monkeypatch
     assert lead_rows == ["last legacy lead", "lead written just before public failure"]
 
 
-@pytest.mark.parametrize("unloadable", [None, "The installed modules could not be loaded: fixture_addon."])
-def test_a_takeover_opens_data_without_the_declared_attachment_unless_its_build_cannot_load_it(
-    monkeypatch: pytest.MonkeyPatch, unloadable: str | None
-) -> None:
+def test_a_takeover_cannot_pass_a_check_weaker_than_its_next_release(monkeypatch: pytest.MonkeyPatch) -> None:
     odoo = TK.odoo
     assert odoo is not None
-    missing = f"The attachment {odoo.attachment} of the database app must be there once. It has: none."
     lanes, proxy, target = loaded_takeover()
-    address = web_address_of(target.product, target.lane)
     reach = proxy.check_instance
+    asked: list[tuple[str, ...]] = []
 
-    def check_live_data(
+    def record_check(
         container: str, health_path: str, command: Sequence[str] = (), port: int = 80, *, updated_copy: bool = False
     ) -> None:
+        asked.append(tuple(command))
         reach(container, health_path, command, port, updated_copy=updated_copy)
-        script = " ".join(command)
-        if odoo.attachment in script:
-            raise CheckFailed(missing)
-        if unloadable and CURRENT_SCHEMA in script:
-            raise CheckFailed(unloadable)
 
-    monkeypatch.setattr(proxy, "check_instance", check_live_data)
+    monkeypatch.setattr(proxy, "check_instance", record_check)
     result = lanes.move_with_backup(
         target,
         GENERATION,
@@ -2836,12 +2828,8 @@ def test_a_takeover_opens_data_without_the_declared_attachment_unless_its_build_
         adoption_data=ADOPTED_PAIR,
         writes=ReleaseWriteCheck(lambda _position: None, lambda _: pytest.fail("The old site cannot resume.")),
     )
-    if unloadable:
-        assert result.outcome is Outcome.CHECK_FAILED
-        assert proxy.loaded_to(address) == BACK_SOON
-    else:
-        assert result.outcome is Outcome.SWITCHED
-        assert proxy.loaded_to(address) == result.container_receiving_visitors
+    assert result.outcome is Outcome.SWITCHED
+    assert set(asked) == {odoo.check}
 
 
 def test_public_failure_cannot_start_candidate_jobs_and_reopens_the_original_jobs(monkeypatch: pytest.MonkeyPatch) -> None:
