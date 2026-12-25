@@ -66,6 +66,7 @@ class RecordingContainer:
             "Mounts": self.mounts,
             "Name": f"/{self.name}",
             "Config": {"Env": self.environment, "Entrypoint": self.entrypoint},
+            "NetworkSettings": self.listed["NetworkSettings"],
             "State": state,
             "RestartCount": self.restart_count,
         }

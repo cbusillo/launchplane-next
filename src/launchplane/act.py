@@ -19,6 +19,7 @@ from launchplane.host_backup import BackupRefusal
 from launchplane.instance import (
     BACK_SOON,
     DEFAULT_HTTP_PORT,
+    SITE_LANE_VARIABLE,
     Conflicting,
     DataSet,
     DataSetUse,
@@ -39,6 +40,7 @@ from launchplane.instance import (
     lane_at_address,
     new_container_name,
     new_data_set_name,
+    site_lane,
     web_address_of,
 )
 from launchplane.judge import (
@@ -148,6 +150,7 @@ class InstanceHost(Protocol):
     def remove_unheld_logins(self, database: str, by: Witness, *, release_copy_of: str | None = None) -> Unread | None: ...
     def read_log_tail(self, container: str) -> str: ...
     def restarts(self, container: str) -> int: ...
+    def site_lane_said_by(self, container: str) -> str | None: ...
     def initialize(self, step: steps.Initialize, by: Witness, /) -> None: ...
     def run_once(self, update: steps.Update, by: Witness, /) -> CommandResult: ...
 
@@ -1959,6 +1962,11 @@ class Lanes:
         if check.source_attachment:
             result = self.host.run_in(check.container, list(check.command))
             return check if result.succeeded else steps.CheckRefused(check.container, result.output)
+        if check.lane is not None:
+            expected = site_lane(check.lane)
+            if self.host.site_lane_said_by(check.container) != expected:
+                reason = f"Cannot open {check.container}. It needs {SITE_LANE_VARIABLE} set to {expected} for {check.lane}."
+                return steps.CheckRefused(check.container, reason)
         try:
             if check.match_origin and not check.website_url:
                 raise CheckFailed(steps.PUBLIC_ADDRESS_REQUIRED)

@@ -922,6 +922,7 @@ def test_only_the_checked_live_website_can_reach_out_at_switch(mode: str, monkey
 
     def at_gate(address: str, generation: str, attempt: int, container: str) -> GateAnswer:
         assert checked[-1] == container
+        assert container in host.lane_reads
         assert bool(outside(container)) == (mode not in {"prelaunch", "bot"})
         if mode == "refused":
             raise GateAddressTaken
@@ -1196,6 +1197,7 @@ def test_same_build_settings_require_the_private_check_and_restore_the_old_bundl
     assert all(each.build == target.build for each in candidate_starts)
     if destination == "accepted":
         assert result.outcome == Outcome.SWITCHED
+        assert result.container_receiving_visitors in proxy.host.lane_reads
         assert [each.run.odoo_bundle for each in candidate_starts] == ["next", "next"]
         assert sealed
     else:
@@ -1445,6 +1447,7 @@ def test_a_second_hotfix_can_reopen_after_both_builds_fail_unless_a_writer_is_un
         result = retry()
         assert result.outcome is Outcome.SWITCHED
         assert result.build == fresh.build
+        assert result.container_receiving_visitors in proxy.host.lane_reads
         assert proxy.loaded_to(public_address) == result.container_receiving_visitors
         archive.assert_called()
         assert all(call.args[0].facts.data_set == original.data_set for call in copies.call_args_list)
@@ -2069,6 +2072,16 @@ def test_a_candidate_docker_started_again_after_its_first_process_ended_fails_it
     assert outcome is Outcome.CHECK_FAILED
     assert f"its first process ended and Docker has started it again {restarts} time(s) since it was started" in error
     assert [each for each in proxy.host.actions if each.startswith("route ")] == [f"route {old}"]
+
+
+@pytest.mark.parametrize("says", [None, "prod", "preview"])
+def test_a_candidate_that_does_not_say_its_own_lane_is_refused_and_an_original_that_says_none_reopens(says: str | None) -> None:
+    lanes, proxy, old = serving()
+    with patch.object(proxy.host, "site_lane_said_by", return_value=says) as read:
+        outcome, _ = given_up(lanes, proxy, old)
+    assert outcome is Outcome.CHECK_FAILED
+    assert read.called
+    assert all(each.args[0] != old for each in read.call_args_list)
 
 
 def test_the_original_docker_started_again_once_still_comes_back_and_serves_after_an_update_that_failed() -> None:
@@ -3228,7 +3241,8 @@ def test_only_the_committed_web_can_reopen_on_the_database_that_took_a_write(
     assert host.instances[winner.container].state == STOPPED
     assert f"start {winner.container}" in host.actions
     monkeypatch.setattr(proxy, "why_web_address_fails", before)
-    assert release(3).outcome == Outcome.SWITCHED
+    with patch.object(host, "site_lane_said_by", return_value=None):
+        assert release(3).outcome == Outcome.SWITCHED
     assert proxy.loaded_to(address) == winner.container
     assert proxy.read().route_of(address).public_host == target.public_host
     assert host.instances[winner.container].data_set == previous.data_set
@@ -3386,6 +3400,7 @@ def test_a_takeover_cannot_pass_a_check_weaker_than_its_next_release(monkeypatch
         writes=ReleaseWriteCheck(lambda _position: None, lambda _: pytest.fail("The old site cannot resume.")),
     )
     assert result.outcome is Outcome.SWITCHED
+    assert result.container_receiving_visitors in proxy.host.lane_reads
     assert asked == {odoo.check[2].partition("<<'CHECK'\n")[2]}
 
 

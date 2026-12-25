@@ -19,6 +19,11 @@ BACK_SOON: Final = "launchplane-back-soon"
 DEFAULT_HTTP_PORT: Final = 80
 DEFAULT_EVENTS_PORT: Final = 8072
 PREVIEW: Final = re.compile(r"preview-([1-9][0-9]*)")
+SITE_LANE_VARIABLE: Final = "PLATFORM_INSTANCE"
+
+
+def site_lane(lane: str) -> str:
+    return {"production": "prod", "testing": "testing"}.get(lane, "preview")
 
 
 def events_port_for(http_port: int) -> int:

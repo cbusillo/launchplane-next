@@ -826,7 +826,7 @@ def switch_or_check(
         }
         if proofs - completed:
             return Stop("The candidate has unchecked services. Refresh testing to verify the test accounts before switching.")
-    check = move_check(move, candidate)
+    check = replace(move_check(move, candidate), lane=move.target.lane)
     if not is_checked(candidate, check, move.done):
         return check
     if legacy and odoo and (detail := odoo.testing.image_detail):
