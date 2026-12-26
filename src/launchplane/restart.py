@@ -16,7 +16,7 @@ from launchplane.instance import BACK_SOON, DEFAULT_HTTP_PORT, InstanceState, La
 from launchplane.judge import is_loaded_as_written
 from launchplane.maintenance import earlier_check
 from launchplane.product import Product
-from launchplane.sizing import ODOO_BASE_MIB, SIZE_LABEL, WebSize
+from launchplane.sizing import ODOO_BASE_MIB, SIZE_LABEL, Limit, WebSize
 from launchplane.steps import Check, CheckRefused, MaintenanceOutcome, MaintenanceResult
 from launchplane.telling import Witness
 
@@ -113,13 +113,16 @@ class WebRestart:
         self.by.observe_pause(closed, datetime.now(UTC))
         return seen
 
-    def start_checked(self, web: Container, check: Check) -> None:
+    def start_checked(self, web: Container, check: Check, limit: Limit | None = None) -> None:
         self.by.hold()
         if web.status != "running":
             web.start()
         result = Lanes(self.host, self.proxy).check_for_move(check, self.by, with_log=False)
         if isinstance(result, CheckRefused):
             raise ContainerHostRefused(result.report)
+        if limit and self.host.observe_limit(web.attrs["Id"]) != limit:
+            reason = "Docker did not confirm the web limits."
+            raise ContainerHostRefused(reason)
 
     def replace_closed_web(
         self, old: Container, earlier: Check, web: Container | None, plan: Restart, save: Callable[[Restart], None]
@@ -137,10 +140,7 @@ class WebRestart:
                 if not web:
                     self.by.hold()
                     web = self.host.create(replacement(old, plan.name, sized))
-                self.start_checked(web, sized.check(plan.name, events=sized.run.events))
-                if plan.workers and self.host.observe_limit(web.attrs["Id"]) != sized.run.limit:
-                    reason = "Docker did not confirm the web limits."
-                    raise ContainerHostRefused(reason)
+                self.start_checked(web, sized.check(plan.name, events=sized.run.events), sized.run.limit if plan.workers else None)
             except (APIError, ContainerHostRefused) as error:
                 self.by.tell("The new web container could not start or pass its check.", str(error))
                 plan = plan.model_copy(update={"failure": "The replacement web container could not start or pass its check."})

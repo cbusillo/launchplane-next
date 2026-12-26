@@ -147,7 +147,7 @@ from ..backups import (
 )
 from ..boundary import process_secrets
 from ..controllers import current
-from ..home import LaneCheck, Observed, request_problem
+from ..home import HomeProduct, LaneCheck, Observed, request_problem
 from ..hosts import Host
 from ..moves import can_park_held_release, cancellation_permission
 from ..operations import Call, Operation, Reply, perform_for_actor
@@ -1185,9 +1185,10 @@ class TestReleaseReviews(HttpCase):
     def test_web_restart_is_the_directors_and_serial_with_a_production_change(self) -> None:
         self.product["description"] = ODOO_DESCRIPTION
         serving = self._checked_release(records(self.env, ReleaseReview).browse(self.number), self.proof, "production")
+        site = records(self.env, HomeProduct).browse(self.product.ids)
         with cast(TestCase, self).assertRaises(AccessError):
-            self.product.with_user(self.client).restart_web()
-        product = self.product.with_user(self._director())
+            site.with_user(self.client).restart_web()
+        product = site.with_user(self._director())
         with cast(TestCase, self).assertRaises(UserError):
             product.restart_web(workers=0, memory_mib=2048)
         number = product.restart_web(workers=3, memory_mib=2048)

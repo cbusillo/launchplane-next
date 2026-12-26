@@ -141,12 +141,6 @@ class Product(models.Model):
                     reply.status == 200 and isinstance(reply.body, dict) and reply.body.get("pending") is True
                 )
 
-    def restart_web(self, workers: int | None = None, memory_mib: int | None = None) -> int:
-        from .sizing_status import request_restart
-
-        self.ensure_one()
-        return request_restart(self, workers, memory_mib)
-
     def action_production_secrets(self) -> dict[str, object]:
         from .people import is_director
 

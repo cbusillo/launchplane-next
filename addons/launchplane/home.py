@@ -56,6 +56,7 @@ from .reports import LIVE, PRODUCTION_USES, Product
 from .requests import PREVIEW, LaneRegistration, MoveRequest, records
 from .reviews import open_rejection_incidents
 from .signin import HOME
+from .sizing_status import request_restart
 
 type LaneKey = tuple[int, str]
 PUBLIC_CHECK_INTERVAL = 30
@@ -1029,6 +1030,10 @@ def _changes_since(env: api.Environment, products: list[int], since: datetime | 
 
 class HomeProduct(models.Model):
     _inherit = "launchplane.product"
+
+    def restart_web(self, workers: int | None = None, memory_mib: int | None = None) -> int:
+        self.ensure_one()
+        return request_restart(records(self.env, Product).browse(self.ids), workers, memory_mib)
 
     def _check_home_access(self) -> None:
         if not (has_group(self.env, "base.group_system") or is_watch_viewer(self.env)):
