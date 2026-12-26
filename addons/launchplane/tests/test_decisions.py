@@ -18,7 +18,7 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from markupsafe import Markup
-from odoo import fields, models
+from odoo import api, fields, models, sql_db
 from odoo.exceptions import AccessError, UserError, ValidationError
 from odoo.tests import HttpCase, TransactionCase, new_test_user  # pyright: ignore[reportUnknownVariableType]
 from odoo.tools import SQL
@@ -611,6 +611,66 @@ class TestDecisions(TransactionCase):
         with TestCase.assertRaises(self, duplicate), self.env.cr.savepoint():
             self.env.cr.execute("UPDATE launchplane_decision SET predecessor_id = NULL WHERE id = %s", (second.id,))  # pyright: ignore[reportUnknownMemberType]
 
+    def test_a_withdrawn_question_leaves_needs_you_without_an_answer(self) -> None:
+        for wrote_first in (False, True):
+            with self.subTest(wrote_first=wrote_first):
+                question = self.questions.create(self._question_values())
+                if wrote_first:
+                    self._write(question, "Settled in chat, thanks.")
+                question.withdraw("  Settled in chat on Thursday.  ")
+                self.assertEqual(self._waiting_on(question), "withdrawn")
+                self.assertEqual((question["withdrawn"], question["answer"]), ("Settled in chat on Thursday.", False))
+                self.assertFalse(self.decisions.search([("question_id", "=", question.id)]))
+                page = str(question.with_user(self.director)["conversation"])
+                self.assertIn("Withdrawn: Settled in chat on Thursday.\ndecisions-test-agent", page)
+                lines = len(question.sudo()["message_ids"])
+                question.withdraw("Settled in chat on Thursday.")
+                self.assertEqual(len(question.sudo()["message_ids"]), lines)
+                self._write(question, "I still want this one.")
+                question.withdraw("Settled in chat on Thursday.")
+                self.assertEqual(self._waiting_on(question), "seat")
+
+    def test_only_the_asking_seat_withdraws_and_never_an_answered_question(self) -> None:
+        other = self._user("other-seat", "launchplane.group_agent")
+        for user in (other, self.director, self.env.ref("base.user_admin")):
+            with self.subTest(user=user["name"]), self._session(user.ids[0]), TestCase.assertRaises(self, AccessError):
+                self.question.with_user(user).withdraw("Not mine.")
+        for reason in ("  ", None):
+            with self.subTest(reason=reason), TestCase.assertRaises(self, UserError):
+                self.question.withdraw(reason)
+        with TestCase.assertRaisesRegex(self, UserError, "looks like it contains a secret"):
+            self.question.withdraw(f"Authorization: Bearer {invented_token(42)}")
+        self.assertEqual(self._waiting_on(self.question), "you")
+        self._press(self.question, "action_choose", 0)
+        with TestCase.assertRaises(self, UserError):
+            self.question.withdraw("Too late.")
+        self.assertEqual(self._waiting_on(self.question), "answered")
+        self.assertEqual((self.question["answer"], self.question["withdrawn"]), ("Use the short name", False))
+
+    def test_a_page_opened_before_the_withdrawal_cannot_record_an_answer(self) -> None:
+        self.question.withdraw("Settled in chat.")
+        with TestCase.assertRaisesRegex(self, UserError, "withdrew this question"):
+            self._press(self.question, "action_choose", 0)
+        self.assertEqual(self._waiting_on(self.question), "withdrawn")
+        self.assertFalse(self.question["current_id"])
+
+    def test_his_words_from_chat_still_become_his_decision_after_a_withdrawal(self) -> None:
+        self.question.withdraw("Settled in chat.")
+        turn, _ = self._capture("Neither, archive the bucket.")
+        self.decisions.create({"question_id": self.question.id, "reading": "Archive the bucket.", "turn_id": turn.id})
+        self.assertEqual(self._waiting_on(self.question), "you")
+        self._press(self.question, "action_confirm_reading")
+        self.question.withdraw("Settled in chat.")
+        self.assertEqual(self._waiting_on(self.question), "answered")
+        self.assertEqual(self.question["answer"], "Archive the bucket.")
+
+    def test_writing_back_on_a_withdrawn_question_reaches_the_seat(self) -> None:
+        self.question.withdraw("Settled in chat.")
+        self._write(self.question, "I still want this one.")
+        self.assertEqual(self._waiting_on(self.question), "seat")
+        self._write(self.question, "Understood, I will ask again.", self.agent)
+        self.assertEqual(self._waiting_on(self.question), "withdrawn")
+
     def test_clients_cannot_read_questions_or_decisions(self) -> None:
         client = self._user("client", "launchplane.group_client")
         product = self.env["launchplane.product"].create(
@@ -631,6 +691,43 @@ class TestDecisions(TransactionCase):
         with TestCase.assertRaises(self, immutable), self.env.cr.savepoint():
             self.env.cr.execute("DELETE FROM launchplane_turn WHERE id = %s", (turn.id,))  # pyright: ignore[reportUnknownMemberType]
         self.assertEqual(turn["text"], "Original source")
+
+
+class TestAnswerRace(TransactionCase):
+    def test_a_withdrawal_that_started_before_an_answer_committed_is_retried(self) -> None:
+        connection = sql_db.db_connect(self.env.cr.dbname)
+        with connection.cursor() as cr:
+            env = api.Environment(cr, api.SUPERUSER_ID, {"no_reset_password": True})
+            seat, director = (
+                env["res.users"]
+                .create({"name": login, "login": login, "group_ids": [fields.Command.set(env.ref(group).ids)]})
+                .ids[0]
+                for login, group in (("race-seat", "launchplane.group_agent"), ("race-director", "launchplane.group_director"))
+            )
+            values = TestDecisions._question_values()  # pyright: ignore[reportPrivateUsage]
+            number = env["launchplane.question"].with_user(seat).create(values).ids[0]
+        try:
+            with connection.cursor() as slow, connection.cursor() as quick:
+                late = records(api.Environment(slow, seat, {}), decisions.Question).browse(number)
+                self.assertEqual(late["waiting_on"], "you")
+                context = {"current_id": False, "reading_id": False}
+                question = records(api.Environment(quick, director, context), decisions.Question).browse(number)
+                with TestDecisions._session(director):  # pyright: ignore[reportPrivateUsage]
+                    question.action_choose(0)
+                quick.commit()
+                with TestCase.assertRaises(self, errors.lookup(errorcodes.SERIALIZATION_FAILURE)):
+                    late.withdraw("Settled in chat.")
+                    late.env.flush_all()
+                slow.rollback()
+        finally:
+            with connection.cursor() as cr:
+                env = api.Environment(cr, api.SUPERUSER_ID, {})
+                env["launchplane.decision"].search([("question_id", "=", number)]).unlink()
+                env["launchplane.question"].browse(number).unlink()
+                users = env["res.users"].browse([seat, director])
+                partners = users["partner_id"]
+                users.unlink()
+                partners.unlink()
 
 
 class TestSeatApi(HttpCase):
@@ -680,3 +777,6 @@ class TestSeatApi(HttpCase):
         with TestDecisions._session(director.ids[0]):  # pyright: ignore[reportPrivateUsage]
             question.with_context(context).action_confirm_reading()  # pyright: ignore[reportUnknownMemberType]
         self.assertEqual(waiting_on(), {"id": number, "waiting_on": "answered", "answer": "Use the short name."})
+        number = cast(list[int], call("launchplane.question", "create", vals_list=[values]))[0]
+        call("launchplane.question", "withdraw", ids=[number], reason="Settled in chat.")
+        self.assertEqual(waiting_on(), {"id": number, "waiting_on": "withdrawn", "answer": False})

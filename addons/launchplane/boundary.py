@@ -421,6 +421,7 @@ SEAT_RPC_WRITE = {
     ("launchplane.product", "assign_lane_host"),
     ("launchplane.question", "create"),
     ("launchplane.question", "message_post"),
+    ("launchplane.question", "withdraw"),
     ("launchplane.decision", "create"),
 }
 

@@ -24,7 +24,7 @@ DIRECTOR = "launchplane.group_director"
 CAPTURE = "launchplane.group_turn_capture"
 QUESTION_FIELDS = {"subject", "why", "choices", "senior", "you_do", "due", "checked", "product_id", "step"}
 PROPOSAL_FIELDS = {"question_id", "reading", "turn_id"}
-TURNS = [("you", "Needs you"), ("seat", "With a seat"), ("answered", "Answered")]
+TURNS = [("you", "Needs you"), ("seat", "With a seat"), ("answered", "Answered"), ("withdrawn", "Withdrawn")]
 REFUSED_MESSAGE = "This message looks like it contains a secret. Send it again without the secret."
 POST_FIELDS = {"body", "message_type", "subtype_xmlid"}
 
@@ -135,14 +135,15 @@ class Turns(NamedTuple):
     floor: int
 
 
-def whose_turn(director: int | None, reply: int | None, reading: int | None, answered: int | None) -> Turns:
+def whose_turn(director: int | None, reply: int | None, reading: int | None, answered: int | None, withdrawn: int | None) -> Turns:
     director, reply, reading = director or 0, reply or 0, reading or 0
-    if answered:
-        if director > max(answered, reply, reading):
+    settled = answered or withdrawn
+    if settled:
+        if director > max(settled, reply, reading):
             return Turns("seat", director, director)
-        if reading > max(answered, director):
-            return Turns("you", reading, max(answered, director))
-        return Turns("answered", answered, max(answered, director))
+        if reading > max(settled, director):
+            return Turns("you", reading, max(settled, director))
+        return Turns("answered" if answered else "withdrawn", settled, max(settled, director))
     if director > max(reply, reading):
         return Turns("seat", director, director)
     return Turns("you", max(reply, reading), director)
@@ -158,7 +159,8 @@ SELECT q.id,
          WHERE m.model = 'launchplane.question' AND m.res_id = q.id AND m.message_type = 'comment'
            AND m.author_id = u.partner_id),
        (SELECT max(d.message_id) FROM launchplane_decision d WHERE d.question_id = q.id AND d.state = 'proposed'),
-       (SELECT max(d.message_id) FROM launchplane_decision d WHERE d.question_id = q.id AND d.state = 'decided')
+       (SELECT max(d.message_id) FROM launchplane_decision d WHERE d.question_id = q.id AND d.state = 'decided'),
+       q.withdrawn_message_id
   FROM launchplane_question q
   JOIN res_users u ON u.id = q.create_uid
  WHERE %s IS NULL OR q.id = ANY(%s)
@@ -228,6 +230,8 @@ class Question(models.Model):
     decision_ids = fields.One2many("launchplane.decision", "question_id")
     current_id = fields.Many2one("launchplane.decision", compute="_compute_current", ondelete="restrict")
     answer = fields.Text(related="current_id.reading")
+    withdrawn = fields.Text("Why the seat withdrew it", readonly=True)
+    withdrawn_message_id = fields.Many2one("mail.message", readonly=True, ondelete="restrict")
     waiting_on = fields.Selection(TURNS, compute="_compute_turn", search="_search_waiting_on")  # pyright: ignore[reportArgumentType]
     since = fields.Datetime(compute="_compute_turn")
     reading_id = fields.Many2one("launchplane.decision", compute="_compute_turn", ondelete="restrict")
@@ -262,20 +266,20 @@ class Question(models.Model):
             self.env[model].flush_model()
         query = SQL(LATEST_MESSAGES, ids, ids)
         # noinspection PyUnnecessaryCast
-        rows = cast(list[tuple[int, int | None, int | None, int | None, int | None]], self.env.execute_query(query))  # pyright: ignore[reportUnknownMemberType]
+        rows = cast(list[tuple[int, int | None, int | None, int | None, int | None, int | None]], self.env.execute_query(query))  # pyright: ignore[reportUnknownMemberType]
         return {row[0]: whose_turn(*row[1:]) for row in rows}
 
     def _decisions(self, state: str) -> list[Decision]:
         rows = records(self.env, Decision).sudo().browse(self["decision_ids"].ids)
         return sorted((row for row in rows if row.state == state), key=lambda row: row["message_id"].id)
 
-    @api.depends("message_ids", "decision_ids.state", "decision_ids.message_id")  # pyright: ignore[reportUntypedFunctionDecorator, reportUnknownMemberType]
+    @api.depends("message_ids", "decision_ids.state", "decision_ids.message_id", "withdrawn_message_id")  # pyright: ignore[reportUntypedFunctionDecorator, reportUnknownMemberType]
     def _compute_turn(self) -> None:
         turns = self._turns([row_id for row_id in self.ids if row_id])
         clocks = [turn.clock for turn in turns.values() if turn.clock]
         dates = {message.id: message["date"] for message in self.env["mail.message"].sudo().browse(clocks)}
         for question in self:
-            turn = turns.get(question.ids[0]) or whose_turn(None, None, None, None)
+            turn = turns.get(question.ids[0]) or whose_turn(None, None, None, None, None)
             readings = [row for row in question._decisions("proposed") if row["message_id"].id > turn.floor]
             question.waiting_on = turn.waiting_on
             question.since = dates[turn.clock] if turn.clock else question["create_date"]
@@ -430,6 +434,27 @@ class Question(models.Model):
         thread: Any = self.sudo()
         return thread._message_log(body=plaintext2html(line), author_id=self.env.user["partner_id"].id).id
 
+    def withdraw(self, reason: object) -> bool:
+        self.ensure_one()
+        self.check_access("read")
+        if self.env.uid != self.sudo()["create_uid"].id:
+            # noinspection PyProtectedMember
+            raise AccessError(self.env._("Only the seat that asked can withdraw a question."))  # pyright: ignore[reportUnknownMemberType]
+        if self["withdrawn"]:
+            return True
+        if self["current_id"]:
+            # noinspection PyProtectedMember
+            raise UserError(self.env._("This question already has an answer, so it cannot be withdrawn."))  # pyright: ignore[reportUnknownMemberType]
+        text = reason.strip() if isinstance(reason, str) else ""
+        if not text:
+            # noinspection PyProtectedMember
+            raise UserError(self.env._("Say in plain words why the question no longer needs an answer."))  # pyright: ignore[reportUnknownMemberType]
+        refuse_secrets(self.env, text)
+        # noinspection PyProtectedMember
+        message = self._log(self.env._("Withdrawn: %s", text))  # pyright: ignore[reportUnknownMemberType]
+        self.sudo().write({"withdrawn": text, "withdrawn_message_id": message})
+        return True
+
     def _notify_thread(self, message: models.BaseModel, **kwargs: object) -> list[dict[str, object]]:
         # A question is answered in Launchplane; no message on it sends an email or an inbox notice.
         return []
@@ -446,8 +471,9 @@ class Question(models.Model):
         _director_session(self.env)
         self.ensure_one()
         self.check_access("read")
-        self.env.cr.execute("SELECT id FROM launchplane_question WHERE id = %s FOR NO KEY UPDATE", (self.ids[0],))  # pyright: ignore[reportUnknownMemberType]
-        self.invalidate_recordset(["decision_ids", "current_id", "reading_id", "waiting_on"])
+        # Writing the row, not only locking it, makes a withdrawal that started earlier retry and see the answer.
+        self.env.cr.execute("UPDATE launchplane_question SET write_date = write_date WHERE id = %s", (self.ids[0],))  # pyright: ignore[reportUnknownMemberType]
+        self.invalidate_recordset(["decision_ids", "current_id", "reading_id", "waiting_on", "withdrawn"])
         if (self["current_id"].id or False) != self._from_page("current_id"):
             # noinspection PyProtectedMember
             raise UserError(self.env._("The answer changed while this page was open. Reopen the question."))  # pyright: ignore[reportUnknownMemberType]
@@ -460,6 +486,9 @@ class Question(models.Model):
         if self["current_id"] and not self._from_page("changing"):
             # noinspection PyProtectedMember
             raise UserError(self.env._("This question already has an answer. Choose Change answer to replace it."))  # pyright: ignore[reportUnknownMemberType]
+        if self["withdrawn"] and not self["current_id"]:
+            # noinspection PyProtectedMember
+            raise UserError(self.env._("The seat withdrew this question. Write back if it still needs an answer."))  # pyright: ignore[reportUnknownMemberType]
 
     def action_choose(self, choice: object) -> bool:
         self._lock_for_answer()
