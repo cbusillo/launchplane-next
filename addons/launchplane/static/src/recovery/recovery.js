@@ -153,11 +153,20 @@ const LOOK_AGAIN_AFTER = 30 * 60_000;
 
 class WorkForm extends FormController {
     async onPagerUpdate(params) {
+        this.buttonWorking = false;
         await super.onPagerUpdate(params);
         this.reloadSite();
     }
 
+    // Odoo turns the buttons back on after its own reload. A refresh in between would replace that reload and leave them off.
+    async beforeExecuteActionButton(clickParams) {
+        const proceed = await super.beforeExecuteActionButton(clickParams);
+        this.buttonWorking = proceed !== false;
+        return proceed;
+    }
+
     async afterExecuteActionButton(clickParams) {
+        this.buttonWorking = false;
         await super.afterExecuteActionButton(clickParams);
         this.reloadSite();
     }
@@ -201,7 +210,7 @@ class WorkForm extends FormController {
                     const [{ site_check }] = await orm.silent.read("launchplane.product", [id], ["site_check"]);
                     show(id, { site_check, site_unread: false });
                 }
-                if (this.model.root !== asked) {
+                if (this.model.root !== asked || this.buttonWorking) {
                     return;
                 }
                 if (document.querySelector(".o_dialog")) {
@@ -228,7 +237,7 @@ class WorkForm extends FormController {
         };
         const refresh = useDebounced(async () => {
             const record = this.model.root;
-            if (document.hidden) {
+            if (document.hidden || this.buttonWorking) {
                 return;
             }
             if (record.resModel === "launchplane.product") {
