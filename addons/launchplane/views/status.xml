@@ -33,14 +33,14 @@
                         <p>Production <span class="badge text-bg-secondary ms-2" invisible="not recovery_held">Releases on hold</span></p>
                     </div>
                     <field name="recovery_health_good" invisible="1"/>
-                    <field name="recovery_closed" invisible="1"/>
+                    <field name="recovery_hide_version" invisible="1"/>
                     <div role="status" class="alert alert-success" invisible="not recovery_health or not recovery_health_good">
                         <field name="recovery_health"/>
                     </div>
                     <div role="status" class="alert alert-danger" invisible="not recovery_health or recovery_health_good">
                         <field name="recovery_health"/>
                     </div>
-                    <p class="mb-2" invisible="not recovery_live or recovery_closed">
+                    <p class="mb-2" invisible="not recovery_live or recovery_hide_version">
                         <strong><field name="recovery_live"/></strong>
                     </p>
                     <field name="recovery_secrets_waiting" groups="base.group_system" invisible="1"/>
@@ -123,7 +123,7 @@
         <field name="name">launchplane.request.form</field>
         <field name="model">launchplane.request</field>
         <field name="arch" type="xml">
-            <form create="0" edit="0" delete="0">
+            <form create="0" edit="0" delete="0" js_class="launchplane_recovery_lane">
                 <header>
                     <button name="action_file_issue" string="Report a problem" type="object" invisible="not product_id"
                             groups="launchplane.group_client"/>
@@ -138,7 +138,11 @@
                 <field name="waiting_for" invisible="1"/>
                 <a href="/release-reviews" groups="launchplane.group_client"
                    invisible="next_actor != 'Client' and (next_actor or waiting_for != 'Client')">Open Releases</a>
-                <group groups="launchplane.group_staff,base.group_system,launchplane.group_director,launchplane.group_agent"
+                <p role="status" groups="base.group_system">
+                    <!--suppress XmlUnresolvedReference -->
+                    <field name="work_progress"/>
+                </p>
+                <group groups="launchplane.group_staff,launchplane.group_director,launchplane.group_agent,!base.group_system"
                        invisible="not wait_reason">
                     <field name="wait_reason"/><field name="next_actor"/>
                 </group>
