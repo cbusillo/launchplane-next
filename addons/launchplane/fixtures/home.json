@@ -33,7 +33,12 @@
             "kind": "Odoo",
             "client": "OPW",
             "preview": { "label": "Healthy", "what": "PR #840 · Shopify API 2026-10", "age": "2 hours ago" },
-            "testing": { "label": "Staff testing", "what": "Odoo 20", "age": "Since Nov 24" },
+            "testing": { "label": "Healthy", "what": "Odoo 20", "age": "9 hours ago" },
+            "holds": [{
+                "lane": "testing",
+                "text": "On hold since Nov 24 at 9:12 AM ET by Example Tester. It keeps its version and data, so new updates wait.",
+                "end": "End practice copy hold"
+            }],
             "production": { "label": "Healthy", "what": "Release 31 · Odoo 18", "age": "12 days ago" },
             "spark": "0.0,2.0 5.5,2.0 11.1,2.0 16.6,2.0 22.2,3.8 27.7,2.0 33.2,2.0 38.8,2.0 44.3,2.0 49.8,2.0 55.4,15.2 60.9,2.0 66.5,2.0 72.0,2.0",
             "sparkLabel": "One short dip this week"

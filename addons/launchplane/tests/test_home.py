@@ -27,6 +27,7 @@ from werkzeug.datastructures import Headers
 import launchplane.host_backup as host_backup
 from launchplane.act import HOST_OPERATOR
 from launchplane.control_release import PRODUCT
+from launchplane.down_alert import eastern_time
 from launchplane.host_backup import BackupStatus
 from launchplane.host_tls import RENEW_BEFORE, ServerCertificate
 from launchplane.instance import DataSet, InstanceState, Verdict, web_address_of
@@ -40,6 +41,7 @@ from .. import (
     boundary,
     decisions,
     event_intake,
+    holds,
     home,
     inventory,
     moves,
@@ -49,6 +51,7 @@ from .. import (
     reports,
     requests,
     snapshot_retention,
+    store,
 )
 from .. import models as lane_models
 from ..backups import Backup, BackupHealth, BackupReading
@@ -194,6 +197,45 @@ class TestHome(TransactionCase):
         self.assertEqual((problem["label"], problem["request"]["id"]), ("Stuck", failed.id))
         self.assertNotIn("private-host-detail", str(rows))
         self.assertIn(host.id, dashboard["hosts"])
+
+    def test_home_names_each_hold_until_someone_ends_it_and_leaves_the_state_alone(self) -> None:
+        site = self._product("held")
+        site.public_address = "https://example.com"
+        director, tester = (
+            self.env["res.users"].create({"name": name, "login": name, "group_ids": [fields.Command.link(self.env.ref(group).id)]})
+            for name, group in (("Pat Pauser", "base.group_system"), ("Sam Tester", "launchplane.group_staff"))
+        )
+        at = datetime.now(UTC).replace(microsecond=0)
+        home.save_public_checks(self.env, home.public_targets(self.env), {site.ids[0]: Result(Outcome.HEALTHY, at=at)})
+
+        def row() -> dict[str, Any]:
+            return next(row for row in self._dashboard()["rows"] if row["id"] == site.id)
+
+        self.assertFalse(row()["holds"])
+        site.with_user(director).write({"releases_held": True})
+        store.set_testing_hold(self.env(user=tester.id), site.with_user(tester), True)
+        long_ago = at - timedelta(days=400)
+        site.sudo()["release_hold_since"] = long_ago.replace(tzinfo=None)
+        held = row()
+        texts = {hold["lane"]: hold["text"] for hold in held["holds"]}
+        self.assertEqual(held["production"]["label"], Outcome.HEALTHY)
+        self.assertIn("Pat Pauser", texts["production"])
+        self.assertIn(eastern_time(long_ago, at), texts["production"])
+        self.assertIn("Sam Tester", texts["testing"])
+
+        site.with_user(director).write({"label": "Renamed", "releases_held": True})
+        self.assertEqual(site.sudo()["release_hold_since"], long_ago.replace(tzinfo=None))
+        site.with_user(director).write({"releases_held": False})
+        store.set_testing_hold(self.env, site, False)
+        self.assertFalse(row()["holds"])
+
+    def test_a_hold_from_before_people_were_recorded_still_shows(self) -> None:
+        site = self._product("held-earlier")
+        site.write({"releases_held": True})
+        site.sudo().write({"release_hold_since": False, "release_hold_by_id": False})
+        [hold] = holds.product_holds(site)[site.ids[0]]
+        self.assertTrue(hold.text)
+        self.assertNotIn("False", hold.text)
 
     def test_a_dead_server_leaves_another_servers_sites_alone(self) -> None:
         dead, answering = self._external_host("dead-host"), self._external_host("answering-host")

@@ -19,7 +19,6 @@ const statuses = {
     Waiting: { rank: 3, tone: "waiting" },
     Scheduled: { rank: 2, tone: "info" },
     "Awaiting approval": { rank: 3, tone: "waiting" },
-    "Staff testing": { rank: 4, tone: "waiting" },
     "Not live": { rank: 5, tone: "idle" },
     Paused: { rank: 5, tone: "idle" },
     Healthy: { rank: 6, tone: "healthy", text: "Up" },
@@ -229,6 +228,21 @@ class Home extends Component {
         }
     }
 
+    // The dashboard read failed, or it has been waiting so long that nothing new is coming.
+    get outOfTouch() {
+        return this.state.failed || (this.refreshing && performance.now() - this.lastAttempt >= DASHBOARD_INTERVAL);
+    }
+
+    // Once a refresh is late, answers are judged as of the last one: Home's own silence says nothing about a site.
+    get judgedAt() {
+        const { failed, now, received } = this.state;
+        return failed || now - received > DASHBOARD_INTERVAL ? received : now;
+    }
+
+    expired(value, limit = MINUTE) {
+        return this.age(value, this.judgedAt) >= limit;
+    }
+
     get warnings() {
         return Object.values(this.state.hosts).filter((host) => host.warning);
     }
@@ -237,7 +251,7 @@ class Home extends Component {
     fresher(id, saved, answers) {
         const counted = answers.filter(({ asked, card }) => card && asked >= (this.changes.get(`${id}/${card.lane}`) || 0));
         const good = counted.find(({ read }) => read);
-        const recent = ({ at, card }) => this.state.now - at < MINUTE && !(card["observed"] && this.age(card["observed"]) >= MINUTE);
+        const recent = ({ at, card }) => this.judgedAt - at < MINUTE && !(card["observed"] && this.expired(card["observed"]));
         const fresh = good && recent(good);
         const card = (fresh ? good : counted.find(({ read }) => !read) || good)?.card;
         const checked = saved?.["observed"] && !(fresh && card["observed"]);
@@ -263,6 +277,10 @@ class Home extends Component {
         };
     }
 
+    get lastRead() {
+        return humanAge(this.state.now - this.state.received);
+    }
+
     get sinceTitle() {
         if (this.state.watch) {
             return "Since 8:15 AM";
@@ -276,13 +294,14 @@ class Home extends Component {
         return `Since ${date.toLocaleString(undefined, format)}`;
     }
 
-    age(value) {
-        return this.state.at - Date.parse(value) + (this.state.now - this.state.received);
+    age(value, now = this.state.now) {
+        return this.state.at - Date.parse(value) + (now - this.state.received);
     }
 
     cell(value, column) {
-        const stale = value["observed"] && this.age(value["observed"]) >= MINUTE;
+        const stale = value["observed"] && this.expired(value["observed"]);
         const label = stale ? "Unknown" : value.label;
+        const chip = rank({ label }) <= 3;
         const serving = label === "Release failed" && value.serving ? `Site is still up on ${value.serving}` : value.serving;
         return {
             ...value,
@@ -290,15 +309,15 @@ class Home extends Component {
             label,
             text: statuses[label]?.text || label,
             reason: stale ? `Check ${humanAge(this.age(value["observed"]))}` : value.reason,
-            tone: statuses[label]?.tone,
-            chip: rank({ label }) <= 4,
+            tone: this.outOfTouch ? (chip ? "waiting" : "idle") : statuses[label]?.tone,
+            chip,
             what: value.what ?? (column === "Preview" ? value.name : serving),
             age: value.age ?? (value.checked ? humanAge(this.age(value.checked)) : ""),
         };
     }
 
     backup(row) {
-        if (row["backup_valid_until"] && this.age(row["backup_valid_until"]) >= 0) {
+        if (row["backup_valid_until"] && this.expired(row["backup_valid_until"], 0)) {
             return { label: "Backup unread", reason: "Site is up. The server has no current backup report." };
         }
         const reason = row["backup_reason"] || (row.backup ? `Last backup ${row.backup}.` : "No backup is recorded.");
@@ -308,12 +327,13 @@ class Home extends Component {
     get rows() {
         const questions = this.state.questions;
         return this.state.rows.map((saved) => {
-            const { incidents = [], ...row } = this.withReadings(saved);
+            const { incidents = [], holds = [], ...row } = this.withReadings(saved);
+            const held = (lane) => holds.some((hold) => hold.lane === lane);
             const previews = (row.previews || []).map((lane) => this.cell(lane, "Preview"));
             const preview = previews.length ? worst(previews) : this.cell(row.preview, "Preview");
-            const testing = this.cell(row.testing, "Practice copy");
+            const testing = { ...this.cell(row.testing, "Practice copy"), held: held("testing") };
             const live = row.production.label === "Healthy" ? { ...row.production, ...this.backup({ ...row, ...row.production }) } : row.production;
-            const production = this.cell(live, LIVE);
+            const production = { ...this.cell(live, LIVE), held: held("production") };
             const lanes = [preview, testing, production];
             const state = worst(lanes);
             const openQuestions = questions?.by_product[row.id];
@@ -321,6 +341,7 @@ class Home extends Component {
             return {
                 ...row,
                 incidents,
+                holds: holds.map((hold) => ({ ...hold, place: hold.lane === "testing" ? testing.column : LIVE })),
                 previews,
                 testing,
                 production,
@@ -369,6 +390,7 @@ class Home extends Component {
                 { title: this.sinceTitle, value: releases, className: "lp_home_release_count" },
                 { title: "Awaiting approval", value: watching ? awaiting : null },
             ].filter((tile) => tile.value !== null),
+            holds: rows.reduce((total, row) => total + row.holds.length, 0),
             summaryLive: watching ? `${liveValue} up · ${notLive} not live` : "",
             summarySince: watching || look ? `${this.sinceTitle} · ${releases}` : "",
         };

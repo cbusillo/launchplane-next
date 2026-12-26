@@ -5,7 +5,7 @@ import re
 from ast import literal_eval
 from collections import defaultdict
 from collections.abc import Collection, Mapping
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from os import environ
 from pathlib import Path
@@ -47,6 +47,7 @@ from .decisions import Question, is_director_session
 from .description import product_description
 from .event_intake import oldest_wake
 from .executor import executor_running
+from .holds import Hold, product_holds
 from .hosts import HostRecord, default_host_record, host_connection
 from .merges import note_title
 from .models import DataHealth, data_health, human_age, latest_moves
@@ -731,12 +732,12 @@ def move_surface(move: MoveRequest) -> Surface | None:
     return None
 
 
-def saved_surface(move: MoveRequest, *, registered: bool, held: bool) -> Surface:
+def saved_surface(move: MoveRequest, *, registered: bool) -> Surface:
     # Reading saved error text as the viewer asks the host which secrets to mask.
     surface = move_surface(move.sudo())
     if surface and surface.request_id and surface.label != "Scheduled":
         return replace(surface, reason="See what happened")
-    return surface or Surface("Staff testing" if held else CHECKING if registered else "")
+    return surface or Surface(CHECKING if registered else "")
 
 
 def address_down(check: LaneCheck | None) -> bool:
@@ -767,8 +768,6 @@ def lane_surface(check: LaneCheck | None, unread: bool, move: MoveRequest, data:
         return Surface(UNKNOWN, "Could not confirm which version is running.")
     if check and check.lane.condition != Condition.GOOD:
         return Surface("Stuck", "A server check failed.")
-    if data.held:
-        return Surface("Staff testing")
     return surface or Surface("Healthy" if check else "")
 
 
@@ -859,6 +858,7 @@ def product_row(
     data: DataHealth,
     public: PublicCheck | None,
     saved_target: Target | None = None,
+    holds: Collection[Hold] = (),
 ) -> dict[str, Any]:
     product_id = product.ids[0]
     description = product_description(product["description"])
@@ -879,7 +879,7 @@ def product_row(
         failed = last if failed_over_previous(check, last, serving) else None
         move = moves.get(key, fallback)
         surface = (
-            saved_surface(move, registered=name in registered, held=lane_data.held)
+            saved_surface(move, registered=name in registered)
             if observed.pending
             else lane_surface(check, unread, move, lane_data, failed)
         )
@@ -937,6 +937,7 @@ def product_row(
         "production": production,
         "previews": list(cards.values()),
         "preview": preview,
+        "holds": [asdict(hold) for hold in holds],
         **backup,
     }
 
@@ -949,6 +950,7 @@ def home_rows(
     public = latest_public_checks(env, products.ids) if signed_in else {}
     targets = production_targets(env(su=True)) if observed.pending and signed_in else {}
     backups = data_health(products, snapshot)
+    holds = product_holds(products)
     default_host = default_host_record(env).name or ""
     registered: dict[int, dict[str, str]] = defaultdict(dict)
     for lane in records(env, LaneRegistration).search([("product_id", "in", products.ids)]):
@@ -983,6 +985,7 @@ def home_rows(
             backups[product.ids[0]],
             public.get(product.ids[0]),
             targets.get(product.ids[0]),
+            holds[product.ids[0]],
         )
         for product in products
     ]

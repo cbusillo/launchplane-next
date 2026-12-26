@@ -50,6 +50,8 @@ class Product(models.Model):
     production_use = fields.Selection(PRODUCTION_USES, default=LIVE, required=True, copy=False, groups="base.group_system")  # pyright: ignore[reportArgumentType]
     releases_held = fields.Boolean(string="Hold releases", groups="base.group_system", copy=False)
     release_hold_marker = fields.Char(readonly=True, copy=False, groups=fields.NO_ACCESS)
+    release_hold_since = fields.Datetime(readonly=True, copy=False, groups="base.group_system")
+    release_hold_by_id = fields.Many2one("res.users", readonly=True, copy=False, ondelete="set null", groups="base.group_system")
     backup_binding = fields.Char(string="Host backup binding", groups="base.group_system", copy=False)
     host_id = fields.Many2one("launchplane.host", ondelete="restrict", groups="base.group_system")
     seat_user_ids = fields.Many2many(
@@ -180,7 +182,13 @@ class Product(models.Model):
             newly_held = self.filtered(lambda product: not product.releases_held)
         saved = super().write(vals)
         if newly_held:
-            super(Product, newly_held.sudo()).write({"release_hold_marker": uuid4().hex})
+            super(Product, newly_held.sudo()).write(
+                {
+                    "release_hold_marker": uuid4().hex,
+                    "release_hold_since": fields.Datetime.now(),  # pyright: ignore[reportUnknownMemberType]
+                    "release_hold_by_id": self.env.uid,
+                }
+            )
         if vals.get("production_use", LIVE) != LIVE:
             self.sudo().filtered("check_gap_notified").check_gap_notified = False
         return saved

@@ -144,6 +144,9 @@
         .lp_home_muted { flex: none; white-space: nowrap; }
     }
 
+    .lp_home_holds { margin: 0; color: var(--lp-strong); font-weight: 600; }
+    .lp_home_hold_chip { margin-inline-start: 6px; }
+
     .lp_home_status {
         display: inline-flex;
         align-items: center;
