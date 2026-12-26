@@ -132,7 +132,7 @@ class Pool:
 
     def tell(self, guest: Guest, command: str, given: str | None = None) -> None:
         subprocess.run(  # noqa: S603
-            [*self.shell(guest), command], input=given, stdout=sys.stderr, text=True, check=True, timeout=GUEST_SECONDS
+            [*self.shell(guest), command], input=given, stdout=subprocess.DEVNULL, text=True, check=True, timeout=GUEST_SECONDS
         )
 
     def address(self, guest: int) -> str:
