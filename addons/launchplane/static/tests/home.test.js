@@ -8,7 +8,7 @@ import "@launchplane/home/home";
 
 defineMailModels();
 
-test("an open Home tab shows Backup unread when the host reading expires", async () => {
+test("an open Home tab stops trusting the backup report when the host reading expires", async () => {
     const at = new Date("2026-12-04T18:00:00Z");
     const lane = { label: "Healthy" };
     let clock = 0;
@@ -55,7 +55,7 @@ test("an open Home tab follows new, aging and processed source wakes", async () 
         at: at.toISOString(),
         rows: [],
         questions: null,
-        oldestWake: "",
+        oldestWake: wake,
     }));
     onRpc("launchplane.product", "home_wake", () => wake);
     await mountWithCleanup(registry.category("actions").get("launchplane.home"));
@@ -66,12 +66,12 @@ test("an open Home tab follows new, aging and processed source wakes", async () 
     clock = 1000;
     await advanceTime(1000);
     await advanceFrame();
-    expect(".lp_home_wake").toHaveText("Oldest source event: just now");
+    expect(".lp_home_wake").toHaveText("Oldest change waiting to be read: just now");
 
     clock = 61000;
     await advanceTime(1000);
     await advanceFrame();
-    expect(".lp_home_wake").toHaveText("Oldest source event: 1 min ago");
+    expect(".lp_home_wake").toHaveText("Oldest change waiting to be read: 1 min ago");
 
     wake = "";
     await advanceTime(1000);
@@ -162,5 +162,67 @@ test("Home records another look when a tab is visible again for ten seconds", as
     expect(looks).toBe(1);
     await tick(66_000);
     expect(looks).toBe(2);
-    expect(".lp_home_release_count").toHaveText("3 releases · 1 failed");
+    expect(".lp_home_release_count").toHaveText("3 updates · 1 failed");
+});
+
+function twoServers(at) {
+    const site = (id, name) => ({
+        id, name, previews: [], preview: { label: "" }, testing: { lane: "testing", label: "Checking" },
+        production: { lane: "production", label: "Healthy", observed: at },
+    });
+    return { at, rows: [site(1, "Quick"), site(2, "Slow")], hosts: [10, 20], questions: null };
+}
+
+function reading(id, at, testing) {
+    return {
+        read: true, name: `host-${id}`, warning: "",
+        rows: [{ id, previews: [], testing: { lane: "testing", observed: at, ...testing } }],
+    };
+}
+
+test("Home draws saved checks at once and one slow server holds up nobody else", async () => {
+    const at = "2026-12-04T18:00:00Z";
+    let answer;
+    patch(performance, { now: () => 0 });
+    onRpc("launchplane.product", "home_wake", () => "");
+    onRpc("launchplane.product", "home_dashboard", () => twoServers(at));
+    onRpc("launchplane.product", "home_host", ({ args: [id] }) =>
+        id === 10 ? reading(1, at, { label: "Healthy" }) : new Promise((resolve) => { answer = resolve; })
+    );
+    await mountWithCleanup(registry.category("actions").get("launchplane.home"));
+    await advanceFrame();
+    const cell = (name, column) => `.lp_home_product[data-product="${name}"] [data-column="${column}"] .lp_home_status`;
+    expect(cell("Slow", "Live site")).toHaveText("Up");
+    expect(cell("Slow", "Practice copy")).toHaveText("Checking…");
+    expect(cell("Quick", "Practice copy")).toHaveText("Up");
+
+    answer(reading(2, at, { label: "Down" }));
+    await advanceFrame();
+    expect(cell("Slow", "Practice copy")).toHaveText("Down");
+});
+
+test("a server that stops answering leaves its last answer on screen until it is too old to trust", async () => {
+    const start = Date.parse("2026-12-04T18:00:00Z");
+    let clock = 0;
+    let dead = false;
+    patch(performance, { now: () => clock });
+    onRpc("launchplane.product", "home_wake", () => "");
+    onRpc("launchplane.product", "home_dashboard", () => twoServers(new Date(start + clock).toISOString()));
+    onRpc("launchplane.product", "home_host", ({ args: [id] }) => dead
+        ? { read: false, name: `host-${id}`, warning: "", rows: [{ id: id / 10, previews: [], testing: { label: "Unknown" } }] }
+        : reading(id / 10, new Date(start + clock).toISOString(), { label: "Healthy", serving: "Spring prices" })
+    );
+    await mountWithCleanup(registry.category("actions").get("launchplane.home"));
+    await advanceFrame();
+    const copy = '.lp_home_product[data-product="Quick"] [data-column="Practice copy"]';
+    dead = true;
+    clock = 31_000;
+    await advanceTime(1000);
+    await advanceFrame();
+    expect(`${copy} .lp_home_status`).toHaveText("Up");
+    clock = 62_000;
+    await advanceTime(1000);
+    await advanceFrame();
+    expect(`${copy} .lp_home_status`).toHaveText("Unknown");
+    expect(copy).toHaveText(/Spring prices/);
 });

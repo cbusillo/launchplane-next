@@ -1,5 +1,4 @@
 import json
-from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -156,24 +155,13 @@ def describe_host(env: api.Environment, row: HostRecord) -> Card:
     return summarize_host(snapshot, certificates.problem, certificates.expiry, certificates.issuer_expiry)
 
 
-def certificate_warnings(env: api.Environment) -> list[dict[str, str]]:
+def certificate_warning(env: api.Environment, row: HostRecord) -> str:
     if not can_read_host(env):
-        return []
-    warnings: list[dict[str, str]] = []
-    now = datetime.now(UTC)
-    with ThreadPoolExecutor(max_workers=4) as readers:
-        pending: list[tuple[str, Future[Certificates]]] = []
-        for row in attached_hosts(env, visible_products(env)):
-            try:
-                target = host_connection(row)
-            except ContainerHostError as failure:
-                warnings.append({"host": str(row.name), "problem": str(failure)})
-            else:
-                pending.append((target.name, readers.submit(read_certificates, target, now)))
-        for name, result in pending:
-            if problem := result.result().problem:
-                warnings.append({"host": name, "problem": problem})
-    return warnings
+        return ""
+    try:
+        return read_certificates(host_connection(row), datetime.now(UTC)).problem
+    except ContainerHostError as failure:
+        return str(failure)
 
 
 def read_certificates(target: Host, now: datetime, *, details: bool = True) -> Certificates:

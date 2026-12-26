@@ -36,11 +36,24 @@ from launchplane.public_check import REFERENCE, Outcome, Result
 from launchplane.record import Gate
 from launchplane.running import InstanceAnswer, LaneAnswer, RunningAnswer
 
-from .. import decisions, event_intake, home, inventory, preview_idle, release_reviews, reports, requests, snapshot_retention
+from .. import (
+    boundary,
+    decisions,
+    event_intake,
+    home,
+    inventory,
+    moves,
+    operations,
+    preview_idle,
+    release_reviews,
+    reports,
+    requests,
+    snapshot_retention,
+)
 from .. import models as lane_models
 from ..backups import Backup, BackupHealth, BackupReading
 from ..boundary import process_secrets
-from ..hosts import Host
+from ..hosts import Host, HostRecord
 from ..inventory import InventoryAnswer, InventoryUnavailable, Snapshot
 from ..moves import Moves
 from ..reports import Product
@@ -73,25 +86,26 @@ class TestHome(TransactionCase):
             host = Host(row.ids[0], "release-host", "tcp://release-host.test:2376", credentials)
             with (
                 patch.object(inventory, "host_connection", return_value=host),
+                patch.object(home, "host_connection", return_value=host),
                 patch.object(x509, "load_pem_x509_certificate", return_value=SimpleNamespace(not_valid_after_utc=expires_later)),
                 patch.object(x509, "load_der_x509_certificate", return_value=SimpleNamespace(not_valid_after_utc=expires_later)),
                 patch.object(inventory, "server_certificate", return_value=ServerCertificate("", expires_soon, b"issuer")) as server,
-                patch.object(inventory, "read_snapshot", side_effect=InventoryUnavailable("Inventory offline")),
+                patch.object(inventory, "read_from_host", side_effect=InventoryUnavailable("Inventory offline")),
             ):
-                warnings = self._dashboard().get("certificateWarnings", [])
-                self.assertEqual([warning["host"] for warning in warnings], [host.name])
-                self.assertIn("expires", warnings[0]["problem"])
+                answer = self._host(row)
+                self.assertEqual(answer["name"], host.name)
+                self.assertIn("expires", answer["warning"])
                 server.return_value = ServerCertificate("", now + timedelta(days=2, hours=12), b"issuer")
-                self.assertIn("expires", self._dashboard()["certificateWarnings"][0]["problem"])
+                self.assertIn("expires", self._host(row)["warning"])
                 server.return_value = ServerCertificate("", now + timedelta(days=5), b"issuer")
-                self.assertFalse(self._dashboard()["certificateWarnings"])
+                self.assertFalse(self._host(row)["warning"])
                 server.return_value = ServerCertificate("", expires_later, b"issuer")
                 (credentials.parent / "renewal.json").write_text(
                     json.dumps({"checked": now.isoformat(), "error": "Renewal failed.", "due": expires_soon.isoformat()})
                 )
-                self.assertIn("Renewal failed.", self._dashboard()["certificateWarnings"][0]["problem"])
+                self.assertIn("Renewal failed.", self._host(row)["warning"])
                 (credentials.parent / "renewal.json").write_text(json.dumps({"checked": now.isoformat()}))
-                self.assertFalse(self._dashboard()["certificateWarnings"])
+                self.assertFalse(self._host(row)["warning"])
 
     def test_watch_fixtures_show_both_days_without_overriding_production_home(self) -> None:
         with TemporaryDirectory() as temporary:
@@ -114,7 +128,7 @@ class TestHome(TransactionCase):
         admin = self.env.ref("base.user_admin")
         return records(self.env, Product).create({"name": name, "client_id": admin["partner_id"].id, "responsible_id": admin.id})
 
-    def _move(self, product: Product, **values: str | datetime) -> MoveRequest:
+    def _move(self, product: Product, **values: str | datetime | bool) -> MoveRequest:
         return records(self.env, MoveRequest).create(
             {
                 "product_id": product.id,
@@ -131,6 +145,85 @@ class TestHome(TransactionCase):
     def _dashboard(self) -> dict[str, Any]:
         admin = self.env.ref("base.user_admin")
         return records(self.env, home.HomeProduct).with_user(admin).home_dashboard()
+
+    def _host(self, host: models.BaseModel) -> dict[str, Any]:
+        admin = self.env.ref("base.user_admin")
+        return records(self.env, home.HomeProduct).with_user(admin).home_host(host.ids[0])
+
+    def _read_rows(self) -> list[dict[str, Any]]:
+        products = records(self.env, Product).with_user(self.env.ref("base.user_admin")).search([])
+        try:
+            snapshot = inventory.read_snapshot(products.env)
+        except InventoryUnavailable:
+            snapshot = None
+        return home.home_rows(products, snapshot, home.observe(snapshot))
+
+    def test_home_draws_saved_facts_without_asking_a_server(self) -> None:
+        host = self._external_host()
+        site, broken = self._product("answering"), self._product("needs-help")
+        site.public_address = "https://example.com"
+        lanes = records(self.env, LaneRegistration)
+        lanes.create(
+            [
+                {"product_id": row.id, "name": name, "host_id": host.id}
+                for row in (site, broken)
+                for name in ("testing", "production")
+            ]
+        )
+        at = datetime.now(UTC).replace(microsecond=0)
+        targets = home.production_targets(self.env)
+        home.save_public_checks(self.env, targets, {site.ids[0]: home.ManagedCheck(Outcome.HEALTHY, at=at)})
+        failed = self._move(broken, stands="working", waiting_for="Director", needs_operator=True, error="private-host-detail")
+        target = Host(host.ids[0], "external-host", "tcp://external-host.test:2376", Path("/unused"))
+        with (
+            patch.object(moves, "request_host", return_value=target),
+            patch.object(boundary, "call_operation") as history,
+            patch.object(operations, "call_operation") as backups,
+            patch.object(inventory, "call_operation") as reader,
+            patch.object(inventory, "server_certificate") as certificate,
+        ):
+            dashboard = self._dashboard()
+            for asked in (history, backups, reader, certificate):
+                asked.assert_not_called()
+        rows = {row["id"]: row for row in dashboard["rows"]}
+        live = rows[site.id]["production"]
+        self.assertEqual((live["label"], live["observed"]), (Outcome.HEALTHY, at.isoformat()))
+        self.assertEqual(rows[site.id]["testing"]["label"], home.CHECKING)
+        self.assertFalse(rows[site.id]["backup_status"])
+        problem = rows[broken.id]["production"]
+        self.assertEqual((problem["label"], problem["request"]["id"]), ("Stuck", failed.id))
+        self.assertNotIn("private-host-detail", str(rows))
+        self.assertIn(host.id, dashboard["hosts"])
+
+    def test_a_dead_server_leaves_another_servers_sites_alone(self) -> None:
+        dead, answering = self._external_host("dead-host"), self._external_host("answering-host")
+        site = self._product("split")
+        lanes = records(self.env, LaneRegistration)
+        lanes.create({"product_id": site.id, "name": "testing", "host_id": dead.id})
+        lanes.create({"product_id": site.id, "name": "production", "host_id": answering.id})
+        empty = inventory.read_hosts(self.env, set())
+
+        def read(_env: object, _products: object, target: SimpleNamespace) -> Snapshot:
+            if target.name == "dead-host":
+                raise InventoryUnavailable
+            return empty
+
+        def connection(row: HostRecord) -> SimpleNamespace:
+            return SimpleNamespace(name=row.name)
+
+        with (
+            patch.object(home, "host_connection", side_effect=connection),
+            patch.object(inventory, "certificate_warning", return_value=""),
+            patch.object(inventory, "read_from_host", side_effect=read),
+        ):
+            unread, answered = self._host(dead), self._host(answering)
+        self.assertEqual((unread["read"], answered["read"]), (False, True))
+        [part] = unread["rows"]
+        self.assertEqual(part["testing"]["label"], home.UNKNOWN)
+        self.assertNotIn("production", part)
+        [part] = answered["rows"]
+        self.assertNotIn("testing", part)
+        self.assertNotEqual(part["production"]["label"], home.UNKNOWN)
 
     def test_home_names_the_operator_while_a_bridge_port_is_missing(self) -> None:
         reason = "The host's proxy has no port for bridge callers."
@@ -162,7 +255,7 @@ class TestHome(TransactionCase):
             self.assertIn(requests.client_time(product["client_id"], after_hours), surface.reason)
             self.assertEqual((surface.label, surface.request_id, surface.next_actor), ("Scheduled", move.ids[0], ""))
             unavailable = home.lane_surface(None, True, move, home.DataHealth(False, "", ""), move.browse())
-            self.assertEqual(unavailable.label, "Stuck")
+            self.assertEqual(unavailable.label, home.UNKNOWN)
 
     def test_last_look_follows_the_signed_in_person_and_keeps_the_open_views_baseline(self) -> None:
         product = self._product("released")
@@ -220,7 +313,7 @@ class TestHome(TransactionCase):
                 (status.model_copy(update={"valid_until": now}), ("Backup unread", "", None)),
             ):
                 path.write_text(publication.model_dump_json())
-                row = next(row for row in self._dashboard()["rows"] if row["id"] == product.id)
+                row = next(row for row in self._read_rows() if row["id"] == product.id)
                 self.assertEqual((row["backup_status"], row["backup"], row.get("backup_valid_until")), expected)
 
     def test_a_switch_makes_the_previous_production_subject_unread_until_republished(self) -> None:
@@ -243,15 +336,15 @@ class TestHome(TransactionCase):
         ):
             publication = Path(folder) / "switching.json"
             publication.write_text(status.model_dump_json())
-            row = next(row for row in self._dashboard()["rows"] if row["id"] == product.id)
+            row = next(row for row in self._read_rows() if row["id"] == product.id)
             self.assertEqual(row["backup_status"], "")
             observed.production_subjects[product.ids[0]] = "tank/next"
-            row = next(row for row in self._dashboard()["rows"] if row["id"] == product.id)
+            row = next(row for row in self._read_rows() if row["id"] == product.id)
             self.assertEqual(row["backup_status"], "Backup unread")
             self.assertEqual(row["backup"], "")
-            self.assertIn("different production data set", row["backup_reason"])
+            self.assertIn("different data", row["backup_reason"])
             publication.write_text(status.model_copy(update={"subject": "tank/next"}).model_dump_json())
-            row = next(row for row in self._dashboard()["rows"] if row["id"] == product.id)
+            row = next(row for row in self._read_rows() if row["id"] == product.id)
             self.assertEqual(row["backup_status"], "")
 
     def test_empty_prelaunch_has_no_backup_warning_until_production_exists(self) -> None:
@@ -260,19 +353,19 @@ class TestHome(TransactionCase):
         records(self.env, LaneRegistration).create({"product_id": product.id, "name": "testing"})
         empty = inventory.read_hosts(self.env, set())
         with patch.object(inventory, "read_snapshot", return_value=empty):
-            row = next(row for row in self._dashboard()["rows"] if row["id"] == product.id)
+            row = next(row for row in self._read_rows() if row["id"] == product.id)
             self.assertFalse(row["backup_status"])
             self.assertFalse(row["testing"]["label"])
             empty.production_subjects[product.ids[0]] = "serving"
-            row = next(row for row in self._dashboard()["rows"] if row["id"] == product.id)
+            row = next(row for row in self._read_rows() if row["id"] == product.id)
             self.assertTrue(row["backup_status"])
             empty.production_subjects.clear()
             lane = records(self.env, LaneRegistration).create({"product_id": product.id, "name": "production"})
-            row = next(row for row in self._dashboard()["rows"] if row["id"] == product.id)
+            row = next(row for row in self._read_rows() if row["id"] == product.id)
             self.assertTrue(row["backup_status"])
             lane.unlink()
             self._move(product)
-            row = next(row for row in self._dashboard()["rows"] if row["id"] == product.id)
+            row = next(row for row in self._read_rows() if row["id"] == product.id)
             self.assertEqual(row["backup_status"], "Backup unread")
             self.assertEqual(row["testing"]["label"], "Backup overdue")
 
@@ -324,7 +417,7 @@ class TestHome(TransactionCase):
         empty.testing[host.ids[0]] = checked
 
         def warning() -> str:
-            return next(row["backup_status"] for row in self._dashboard()["rows"] if row["id"] == product.id)
+            return next(row["backup_status"] for row in self._read_rows() if row["id"] == product.id)
 
         with patch.object(inventory, "read_snapshot", return_value=empty):
             self.assertFalse(warning())
@@ -365,7 +458,7 @@ class TestHome(TransactionCase):
             patch.object(inventory, "read_snapshot", side_effect=InventoryUnavailable("Fixture inventory")),
             patch.object(home, "data_health", return_value={product.id: home.DataHealth(False, "", "3 min ago")}),
         ):
-            row = next(row for row in self._dashboard()["rows"] if row["id"] == product.id)
+            row = next(row for row in self._read_rows() if row["id"] == product.id)
         self.assertEqual((row["backup_status"], row["backup"]), ("Backup unread", ""))
 
     def test_testing_copy_status_is_only_shown_for_testing(self) -> None:
@@ -394,7 +487,7 @@ class TestHome(TransactionCase):
         with patch.object(inventory, "read_snapshot", side_effect=InventoryUnavailable("Offline")):
             for use in (PRELAUNCH, FIRST_LIVE_RELEASE, LIVE):
                 product.production_use = use
-                row = next(row for row in self._dashboard()["rows"] if row["id"] == product.id)
+                row = next(row for row in self._read_rows() if row["id"] == product.id)
                 self.assertEqual(row["stage"], labels[use] if use != LIVE else "")
                 self.assertEqual(row["production"]["label"], Outcome.HEALTHY)
             product.production_use = PRELAUNCH
@@ -405,7 +498,7 @@ class TestHome(TransactionCase):
         product = self._product(PRODUCT)
         product.label = "Control room"
         with patch.object(inventory, "read_snapshot", side_effect=InventoryUnavailable("No configured host")):
-            rows = self._dashboard()["rows"]
+            rows = self._read_rows()
         row = next(row for row in rows if row["id"] == product.id)
         self.assertEqual(row["name"], product.label)
         self.assertEqual(product.name, PRODUCT)
@@ -484,25 +577,25 @@ class TestHome(TransactionCase):
         at = datetime.now(UTC).replace(microsecond=0)
         home.save_public_checks(self.env, home.public_targets(self.env), {product.ids[0]: Result(Outcome.HEALTHY, at=at)})
         with patch.object(inventory, "read_snapshot", side_effect=InventoryUnavailable("No configured host")):
-            cell = next(row["production"] for row in self._dashboard()["rows"] if row["id"] == product.id)
+            cell = next(row["production"] for row in self._read_rows() if row["id"] == product.id)
             self.assertEqual(cell["label"], "Healthy")
             self.assertEqual(cell["observed"], at.isoformat())
             self.assertEqual(cell["checked"], cell["observed"])
             self.assertEqual(cell["url"], product.public_address)
             product.public_address = "https://example.org"
-            cell = next(row["production"] for row in self._dashboard()["rows"] if row["id"] == product.id)
+            cell = next(row["production"] for row in self._read_rows() if row["id"] == product.id)
             self.assertEqual(cell["label"], "")
             product.public_address = "https://example.com"
             host = self._external_host()
             product.host_id = host
             registrations = records(self.env, LaneRegistration)
             registrations.create({"product_id": product.id, "name": "testing", "host_id": host.id})
-            row = next(row for row in self._dashboard()["rows"] if row["id"] == product.id)
+            row = next(row for row in self._read_rows() if row["id"] == product.id)
             self.assertEqual((row["production"]["label"], row["production"]["url"]), ("Healthy", product.public_address))
-            self.assertEqual(row["testing"]["label"], "Stuck")
+            self.assertEqual(row["testing"]["label"], home.UNKNOWN)
 
             registrations.create({"product_id": product.id, "name": "preview-7", "host_id": host.id})
-            row = next(row for row in self._dashboard()["rows"] if row["id"] == product.id)
+            row = next(row for row in self._read_rows() if row["id"] == product.id)
             self.assertEqual((row["production"]["label"], row["production"]["url"]), ("Healthy", product.public_address))
             [preview] = row["previews"]
             self.assertEqual((preview["name"], preview["url"]), ("PR #7", ""))
@@ -510,8 +603,8 @@ class TestHome(TransactionCase):
             registrations.create({"product_id": product.id, "name": "production", "host_id": host.id})
             number = product.ids[0]
             self.assertIn(number, home.public_targets(self.env))
-            cell = next(row["production"] for row in self._dashboard()["rows"] if row["id"] == product.id)
-            self.assertEqual((cell["label"], cell["url"]), ("Stuck", ""))
+            cell = next(row["production"] for row in self._read_rows() if row["id"] == product.id)
+            self.assertEqual((cell["label"], cell["url"]), (home.UNKNOWN, ""))
 
     def test_both_routes_must_recover_before_the_director_gets_one_recovery(self) -> None:
         product = self._product("moved")
@@ -541,7 +634,7 @@ class TestHome(TransactionCase):
             return page
 
         def production_label() -> str:
-            return next(row["production"]["label"] for row in self._dashboard()["rows"] if row["id"] == number)
+            return next(row["production"]["label"] for row in self._read_rows() if row["id"] == number)
 
         def sweep(answer: int | OSError) -> str:
             nonlocal response
@@ -564,7 +657,7 @@ class TestHome(TransactionCase):
             patch.object(home, "observe", return_value=observed),
             patch.object(ClientSession, "get", side_effect=visit) as probe,
         ):
-            self.assertEqual(production_label(), Outcome.STUCK)
+            self.assertEqual(production_label(), home.UNKNOWN)
             for guard in ("release", "maintenance", "pause"):
                 lane.a_move_is_at_work = address.shows_back_soon_page = guard == "release"
                 lane.in_maintenance = guard == "maintenance"
@@ -665,8 +758,8 @@ class TestHome(TransactionCase):
             ],
         )
         with patch.object(inventory, "read_snapshot", side_effect=InventoryUnavailable("No configured host")):
-            cell = next(row["production"] for row in self._dashboard()["rows"] if row["id"] == product.id)
-        self.assertEqual(cell["label"], "Stuck")
+            cell = next(row["production"] for row in self._read_rows() if row["id"] == product.id)
+        self.assertEqual(cell["label"], home.UNKNOWN)
         self.assertEqual(cell["observed"], (start + timedelta(seconds=30)).isoformat())
         self.assertEqual(cell["checked"], (start + timedelta(seconds=10)).isoformat())
 
@@ -852,15 +945,15 @@ class TestHome(TransactionCase):
         self.assertEqual(post.call_count, 2)
         self.assertEqual([call.args[2] for call in post.call_args_list], [Outcome.STUCK, Outcome.STUCK])
 
-    def test_raw_home_shows_stuck_when_a_healthy_public_sample_ages_out(self) -> None:
+    def test_raw_home_shows_unknown_when_a_healthy_public_sample_ages_out(self) -> None:
         product = self._product("Old public fixture")
         product.public_address = "https://example.com"
         now = datetime.now(UTC).replace(microsecond=0)
         old = now - 2 * home.CHECK_FRESHNESS
         home.save_public_checks(self.env, home.public_targets(self.env), {product.ids[0]: Result(Outcome.HEALTHY, at=old)})
         with patch.object(inventory, "read_snapshot", return_value=None):
-            card = next(row["production"] for row in self._dashboard()["rows"] if row["id"] == product.id)
-        self.assertEqual((card["label"], card["observed"]), (Outcome.STUCK, old.isoformat()))
+            card = next(row["production"] for row in self._read_rows() if row["id"] == product.id)
+        self.assertEqual((card["label"], card["observed"]), (home.UNKNOWN, old.isoformat()))
 
     def test_public_checks_have_no_direct_admin_model_access(self) -> None:
         with cast(TestCase, self).assertRaises(AccessError):
@@ -1452,17 +1545,18 @@ class TestHome(TransactionCase):
         encoded = InventoryAnswer.from_snapshot(snapshot)
         encoded.body = answer.model_dump_json()
         with patch.object(inventory, "read_snapshot", return_value=encoded.snapshot()) as read:
-            rows = {row["name"]: row for row in self._dashboard()["rows"]}
+            rows = {row["name"]: row for row in self._read_rows()}
         read.assert_called_once()
         self.assertEqual(rows["outage"]["production"]["label"], "Down")
         self.assertEqual(rows["testing-first"]["testing"]["label"], "Down")
         card = rows["testing-first"]["production"]
         self.assertEqual((card["label"], card["url"]), ("Healthy", outside.public_address))
         self.assertEqual(rows["failed-update"]["production"]["label"], "Release failed")
-        self.assertEqual(rows["failed-update"]["production"]["serving"], original.display_name)
+        self.assertEqual(rows["failed-update"]["production"]["serving"], original["site_title"])
+        self.assertNotIn(original.display_name, str(rows))
         self.assertEqual(rows["failed-update"]["production"]["url"], public_lane_url(web_address_of("failed-update", "production")))
         self.assertEqual(rows["failed-update"]["production"]["request"]["id"], failed.id)
-        self.assertEqual(rows["stale-check"]["production"]["label"], Outcome.STUCK)
+        self.assertEqual(rows["stale-check"]["production"]["label"], home.UNKNOWN)
         self.assertEqual(rows["stale-check"]["production"]["checked"], (now - timedelta(minutes=4)).isoformat())
         self.assertEqual(rows["rolling-out"]["production"]["label"], "Deploying")
         self.assertNotIn("private-image-hash", str(rows))

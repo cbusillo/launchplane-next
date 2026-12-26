@@ -1,24 +1,29 @@
-import { Component, onMounted, onPatched, onWillDestroy, proxy, useListener } from "@odoo/owl";
+import { BusPlugin } from "@bus/services/bus_plugin";
+import { Component, onMounted, onPatched, onWillDestroy, proxy, useListener, usePlugin } from "@odoo/owl";
 import { registry } from "@web/core/registry";
 import { useService } from "@web/core/utils/hooks";
 
 const MINUTE = 60_000;
 const DASHBOARD_INTERVAL = 30_000;
 const LOOK_DELAY = 10_000;
+const LIVE = "Live site";
 const statuses = {
     Down: { rank: 0, tone: "danger" },
-    "Release failed": { rank: 1, tone: "warning" },
+    "Release failed": { rank: 1, tone: "warning", text: "Update failed" },
+    "Check problem": { rank: 1, tone: "warning" },
     Stuck: { rank: 1, tone: "warning" },
-    "Backup overdue": { rank: 1, tone: "warning" },
-    "Backup unread": { rank: 1, tone: "warning" },
-    Deploying: { rank: 2, tone: "info" },
+    "Backup overdue": { rank: 1, tone: "warning", text: "Backup problem" },
+    "Backup unread": { rank: 3, tone: "waiting", text: "Backup unknown" },
+    Unknown: { rank: 3, tone: "waiting" },
+    Deploying: { rank: 2, tone: "info", text: "Updating" },
     Waiting: { rank: 3, tone: "waiting" },
     Scheduled: { rank: 2, tone: "info" },
     "Awaiting approval": { rank: 3, tone: "waiting" },
     "Staff testing": { rank: 4, tone: "waiting" },
     "Not live": { rank: 5, tone: "idle" },
     Paused: { rank: 5, tone: "idle" },
-    Healthy: { rank: 6, tone: "healthy" },
+    Healthy: { rank: 6, tone: "healthy", text: "Up" },
+    Checking: { rank: 7, text: "Checking…" },
 };
 
 function rank(cell) {
@@ -51,9 +56,9 @@ class Home extends Component {
         this.ui = useService("ui");
         this.state = proxy({
             rows: [], at: 0, received: 0, now: 0, loading: true, failed: false,
-            questions: null, oldestWake: "", watch: null, look: null,
-            certificateWarnings: [],
+            questions: null, oldestWake: "", watch: null, look: null, hosts: {},
         });
+        this.reading = new Map();
         useListener(document, "visibilitychange", () => {
             this.visibleSince = undefined;
             this.lookSaved = false;
@@ -67,7 +72,12 @@ class Home extends Component {
             }
         });
         const timer = window.setInterval(() => this.update(), 1000);
-        onWillDestroy(() => window.clearInterval(timer));
+        // The next tick refreshes, so a burst of progress costs one read.
+        const unsubscribe = usePlugin(BusPlugin).subscribe("launchplane.progress", () => { this.lastAttempt = -Infinity; });
+        onWillDestroy(() => {
+            window.clearInterval(timer);
+            unsubscribe();
+        });
         onMounted(() => this.refresh());
     }
 
@@ -150,13 +160,13 @@ class Home extends Component {
             this.state.look = data.look || null;
             this.state.rows = data.rows;
             this.state.questions = data.questions;
-            this.state.certificateWarnings = data.certificateWarnings || [];
             this.state.oldestWake = data.oldestWake || "";
             this.state.watch = data.watch || null;
             this.state.at = Date.parse(data.at);
             this.state.received = performance.now();
             this.state.failed = false;
             this.tick();
+            this.readHosts(data.hosts || []);
         } catch {
             this.state.failed = true;
             this.visibleSince = undefined;
@@ -167,12 +177,76 @@ class Home extends Component {
         }
     }
 
+    readHosts(hosts) {
+        for (const id of Object.keys(this.state.hosts)) {
+            if (!hosts.includes(Number(id))) {
+                delete this.state.hosts[id];
+            }
+        }
+        hosts.forEach((id) => void this.readHost(id));
+    }
+
+    async readHost(id) {
+        if (this.reading.has(id)) {
+            this.reading.set(id, true);
+            return;
+        }
+        this.reading.set(id, false);
+        try {
+            const answer = await this.orm.silent.call("launchplane.product", "home_host", [id]);
+            const known = this.state.hosts[id];
+            this.state.hosts[id] = answer.read || !known ? answer : { ...known, warning: answer.warning };
+        } catch {
+            // The last answer stays on screen and ages until this host answers again.
+        } finally {
+            const again = this.reading.get(id);
+            this.reading.delete(id);
+            if (again) {
+                void this.readHost(id);
+            }
+        }
+    }
+
+    get warnings() {
+        return Object.values(this.state.hosts).filter((host) => host.warning);
+    }
+
+    fresher(saved, read) {
+        if (!saved || !read) {
+            return read || saved;
+        }
+        const known = saved.label && saved.label !== "Checking";
+        const aged = read["observed"] ? known && this.age(read["observed"]) >= MINUTE : saved["observed"];
+        const wentDown = saved.label === "Down" && Date.parse(saved["observed"]) > Date.parse(read["observed"]);
+        return aged || wentDown ? { ...saved, serving: read.serving } : read;
+    }
+
+    withReadings(saved) {
+        const row = { ...saved };
+        for (const host of Object.values(this.state.hosts)) {
+            const read = host.rows.find(({ id }) => id === row.id);
+            if (!read) {
+                continue;
+            }
+            const previews = new Map((row.previews || []).map((card) => [card.lane, card]));
+            for (const card of read.previews) {
+                previews.set(card.lane, this.fresher(previews.get(card.lane), card));
+            }
+            Object.assign(row, read, {
+                previews: [...previews.values()],
+                testing: this.fresher(row.testing, read.testing),
+                production: this.fresher(row.production, read.production),
+            });
+        }
+        return row;
+    }
+
     get sinceTitle() {
         if (this.state.watch) {
             return "Since 8:15 AM";
         }
         if (!this.state.look) {
-            return "Releases since last look";
+            return "Updates since last look";
         }
         const date = new Date(this.state.look.at);
         const today = date.toDateString() === new Date().toDateString();
@@ -186,12 +260,13 @@ class Home extends Component {
 
     cell(value, column) {
         const stale = value["observed"] && this.age(value["observed"]) >= MINUTE;
-        const label = stale ? "Stuck" : value.label;
-        const serving = label === "Release failed" && value.serving ? `${value.serving} still live` : value.serving;
+        const label = stale ? "Unknown" : value.label;
+        const serving = label === "Release failed" && value.serving ? `Site is still up on ${value.serving}` : value.serving;
         return {
             ...value,
             column,
             label,
+            text: statuses[label]?.text || label,
             reason: stale ? `Check ${humanAge(this.age(value["observed"]))}` : value.reason,
             tone: statuses[label]?.tone,
             chip: rank({ label }) <= 4,
@@ -200,20 +275,23 @@ class Home extends Component {
         };
     }
 
+    backup(row) {
+        if (row["backup_valid_until"] && this.age(row["backup_valid_until"]) >= 0) {
+            return { label: "Backup unread", reason: "Site is up. The server has no current backup report." };
+        }
+        const reason = row["backup_reason"] || (row.backup ? `Last backup ${row.backup}.` : "No backup is recorded.");
+        return row["backup_status"] ? { label: row["backup_status"], reason: `Site is up. ${reason}` } : {};
+    }
+
     get rows() {
         const questions = this.state.questions;
-        return this.state.rows.map(({ incidents = [], ...row }) => {
+        return this.state.rows.map((saved) => {
+            const { incidents = [], ...row } = this.withReadings(saved);
             const previews = (row.previews || []).map((lane) => this.cell(lane, "Preview"));
             const preview = previews.length ? worst(previews) : this.cell(row.preview, "Preview");
-            const testing = this.cell(row.testing, "Testing");
-            const backupExpired = row["backup_valid_until"] && this.age(row["backup_valid_until"]) >= 0;
-            const backupStatus = backupExpired ? "Backup unread" : row["backup_status"];
-            const production = this.cell(
-                row.production.label === "Healthy" && backupStatus
-                    ? { ...row.production, label: backupStatus }
-                    : row.production,
-                "Production"
-            );
+            const testing = this.cell(row.testing, "Practice copy");
+            const live = row.production.label === "Healthy" ? { ...row.production, ...this.backup(row) } : row.production;
+            const production = this.cell(live, LIVE);
             const lanes = [preview, testing, production];
             const state = worst(lanes);
             const openQuestions = questions?.by_product[row.id];
@@ -239,8 +317,12 @@ class Home extends Component {
         const attention = rows.filter((row) => rank(row.state) <= 1 || rank(row.state) === 3 || row.questionCount > 0 || row.incidents.length);
         attention.sort((a, b) => rank(a.state) - rank(b.state));
         const production = rows.map((row) => row.production);
-        const checked = production.filter((cell) => cell.label && cell.label !== "Not live");
-        const down = checked.filter((cell) => cell.label === "Down").length;
+        const checked = production.filter((cell) => cell.label && !["Not live", "Checking"].includes(cell.label));
+        const count = (label, word) => {
+            const found = checked.filter((cell) => cell.label === label).length;
+            return found ? [`${found} ${word}`] : [];
+        };
+        const trouble = [...count("Down", "down"), ...count("Unknown", "unknown")].join(" · ");
         const state = checked.length ? worst(checked) : null;
         const watching = this.state.watch;
         const live = watching ? checked : rows.filter((row) => !row.stage).map((row) => row.production);
@@ -248,11 +330,11 @@ class Home extends Component {
         const serving = live.filter((cell) => watching ? !["Down", "Stuck"].includes(cell.label) : cell.label === "Healthy").length;
         const notLive = production.length - checked.length;
         const allHealthy = checked.length && production.every((cell) => ["Healthy", "Not live"].includes(cell.label));
-        const productionValue = down ? `${down} Down` : allHealthy ? "All healthy" :
-            state?.label === "Healthy" ? `${checked.length} Healthy` : state?.label || "No production check yet";
+        const productionValue = trouble || (allHealthy ? "All up" :
+            state?.label === "Healthy" ? `${checked.length} up` : state?.text || "No check yet");
         const liveValue = counted && live.length ? `${serving} of ${live.length}` : null;
         const look = this.state.look;
-        const total = look ? `${look.releases} ${look.releases === 1 ? "release" : "releases"}` : null;
+        const total = look ? `${look.releases} ${look.releases === 1 ? "update" : "updates"}` : null;
         const releases = watching?.releases || (look?.failed ? `${total} · ${look.failed} failed` : total);
         const awaiting = rows.filter((row) => row.testing.label === "Awaiting approval").length;
         return {
@@ -260,12 +342,12 @@ class Home extends Component {
             attention,
             calm: rows.filter((row) => !attention.includes(row)),
             tiles: [
-                { title: "Production", value: productionValue, tone: state?.tone },
-                { title: "Live and serving", value: liveValue },
+                { title: "Live sites", value: productionValue, tone: state?.tone },
+                { title: "Up now", value: liveValue },
                 { title: this.sinceTitle, value: releases, className: "lp_home_release_count" },
                 { title: "Awaiting approval", value: watching ? awaiting : null },
             ].filter((tile) => tile.value !== null),
-            summaryLive: watching ? `${liveValue} live and serving · ${notLive} not live` : "",
+            summaryLive: watching ? `${liveValue} up · ${notLive} not live` : "",
             summarySince: watching || look ? `${this.sinceTitle} · ${releases}` : "",
         };
     }
