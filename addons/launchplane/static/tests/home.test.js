@@ -4,10 +4,22 @@ import { Component, proxy, xml } from "@odoo/owl";
 import { defineMailModels } from "@mail/../tests/mail_test_helpers";
 import { registry } from "@web/core/registry";
 import { patch } from "@web/core/utils/patch";
-import { mountWithCleanup, onRpc } from "@web/../tests/web_test_helpers";
+import { defineModels, fields, models, mountWithCleanup, onRpc } from "@web/../tests/web_test_helpers";
 import "@launchplane/home/home";
+import "@launchplane/recovery/recovery";
+
+class Site extends models.Model {
+    _name = "launchplane.product";
+    site_hold = fields.Char();
+    _records = [{ id: 1, site_hold: "On hold · Pat" }, { id: 2, site_hold: "" }];
+    _views = {
+        "form,50": `<form js_class="launchplane_work" edit="0"><field name="site_hold"/>
+            <button name="action_resume" type="object" string="Resume" invisible="not site_hold"/></form>`,
+    };
+}
 
 defineMailModels();
+defineModels([Site]);
 
 test("an open Home tab stops trusting the backup report when the host reading expires", async () => {
     const at = new Date("2026-12-04T18:00:00Z");
@@ -467,4 +479,57 @@ test("Home says nothing about holds when there are none", async () => {
     await advanceFrame();
     expect(".lp_home_product").toHaveCount(2);
     expect(":is(.lp_home_held, .lp_home_hold)").toHaveCount(0);
+});
+
+test("rows open side by side, ask their server only while open, and a button there updates Home at once", async () => {
+    const at = "2026-12-04T18:00:00Z";
+    const asked = [];
+    let held = true;
+    patch(performance, { now: () => 0 });
+    onRpc("launchplane.product", "home_wake", () => "");
+    onRpc("launchplane.product", "home_dashboard", () => {
+        const data = twoServers(at);
+        data.rows[0].holds = held ? { production: "On hold · Pat" } : {};
+        return { ...data, hosts: [], quickLook: 50 };
+    });
+    onRpc("launchplane.product", "web_read", ({ args, kwargs }) => {
+        if (kwargs.context["site_reading"]) {
+            asked.push(args[0][0]);
+        }
+    });
+    onRpc("launchplane.product", "action_resume", () => {
+        held = false;
+        return false;
+    });
+    const settle = async () => {
+        await advanceFrame(2);
+        await advanceTime(1000);
+        await advanceFrame(3);
+    };
+    await mountWithCleanup(registry.category("actions").get("launchplane.home"));
+    await settle();
+    const row = (name) => `.lp_home_product[data-product="${name}"]`;
+    await advanceTime(60_000);
+    expect(asked).toEqual([]);
+    expect(".lp_home_look:visible").toHaveCount(0);
+    expect(`${row("Quick")} .lp_home_hold`).toHaveCount(1);
+
+    await click(`${row("Quick")} .lp_home_open`);
+    await click(`${row("Slow")} .lp_home_cell`);
+    await settle();
+    expect(asked.toSorted()).toEqual([1, 2]);
+    expect(".lp_home_look:visible").toHaveCount(2);
+    expect(`${row("Quick")} .lp_home_hold`).toHaveCount(0);
+
+    await click(`${row("Quick")} button[name=action_resume]`);
+    await settle();
+    await settle();
+    expect(".lp_home_held").toHaveCount(0);
+
+    await click(`${row("Quick")} .lp_home_open`);
+    await click(`${row("Slow")} .lp_home_open`);
+    await settle();
+    asked.length = 0;
+    await advanceTime(60_000);
+    expect(asked).toEqual([]);
 });

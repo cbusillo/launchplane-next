@@ -1,7 +1,9 @@
-import { expect, test } from "@odoo/hoot";
+import { beforeEach, expect, test } from "@odoo/hoot";
 import { advanceTime, animationFrame, click, waitFor } from "@odoo/hoot-dom";
 import { defineMailModels } from "@mail/../tests/mail_test_helpers";
 import { AlertDialog } from "@web/core/confirmation_dialog/confirmation_dialog";
+import { registry } from "@web/core/registry";
+import { patch } from "@web/core/utils/patch";
 import { defineModels, fields, getService, MockServer, models, mountView, onRpc } from "@web/../tests/web_test_helpers";
 import "@launchplane/recovery/recovery";
 
@@ -20,6 +22,7 @@ class Site extends models.Model {
 
 defineMailModels();
 defineModels([Site]);
+beforeEach(() => registry.category("views").get("launchplane_work").Controller.updates.clear());
 
 const arch = /* language=XML */ `<form js_class="launchplane_work" edit="0">
     <field name="site_check"/><field name="site_unread"/><field name="site_running"/><field name="site_now"/><field name="site_work"/><field name="site_update_request"/>
@@ -118,4 +121,35 @@ test("buttons come back on when the page refreshes while one is working", async 
     await advanceTime(1_000);
     await animationFrame();
     expect("button[name=start]:disabled").toHaveCount(0);
+});
+
+test("the answer about a new version survives a form reload and opening the site again", async () => {
+    let asked = 0;
+    let now = Date.now();
+    patch(Date, { now: () => now });
+    answerReads({
+        check: () => "Up · Checked 3:00 PM ET",
+        update: () => {
+            asked++;
+            return { site_update: "An update is ready", site_update_seen: "3", site_update_request: 0 };
+        },
+    });
+    onRpc("launchplane.product", "start", () => false);
+    const open = async () => {
+        const view = await mountView({ type: "form", resModel: "launchplane.product", resId: 1, arch });
+        await advanceTime(1_000);
+        await animationFrame();
+        return view;
+    };
+    await open();
+    await click("button[name=start]");
+    await animationFrame();
+    await animationFrame();
+    expect("button[name=start]").toHaveCount(1);
+    await open();
+    expect("button[name=start]").toHaveCount(2);
+    expect(asked).toBe(1);
+    now += 6 * 60_000;
+    await open();
+    expect(asked).toBe(2);
 });

@@ -10,7 +10,8 @@ The home screen is a dashboard, not a to-do list.
 - Home shows whether the live sites are up and, after the first visit, changes since the previous look. Only the watch fixture supplies an approval count.
 - Below them, one row per site, in a fixed order. Columns: Preview, Testing, Live site (the widest), and Needs you on the right edge. Each row shows the site's kind and Client under its name, and a week of production uptime as a small line.
 - Under the product name, Prelaunch and Going live identify sites still preparing for real use. The production check shows whether the site answers independently.
-- A row opens its site. The issue, failed update and question links stay on Home.
+- A row opens in place, and several can be open. It shows the top of the site's own page: the same Odoo form without its tabs, so a change to the page changes both. The name and **Full page** open the site. The issue, failed update and question links stay on Home.
+- Home loads each closed row's recorded facts so it opens at once. An open row reads its server and GitHub the way the page does. A closed one asks nothing. Open rows stay open in that browser tab.
 - On a phone, products needing a look come first, worst first, as cards. Everything else is one line each under Calm.
 - Odoo’s app menu opens Sites, Releases, Helpdesk and Administration. Administration holds registration, people, placement, lanes, instances, data sets and hosts.
 
@@ -18,7 +19,7 @@ The home screen is a dashboard, not a to-do list.
 
 A site opens on the last check with its clock time. The version running now and the recovery actions appear after a fresh reading of the server. The second address is listed without a separate health claim.
 
-The line under it says whether a new version is ready and what's new in it, that the site is up to date, or why Launchplane can't tell. It arrives by itself after the page is drawn. The page asks the git host once when it opens, again when the running version or the pause changes, and otherwise every 30 minutes, because GitHub allows 60 reads an hour without a key. When a version is ready, a box lists what's new with **Release**. The window then says what happens next and asks once. It says the site goes offline only for a bot or a site with a database; a plain website switches while it stays up. If the build, the running version or what's new changed after the page read them, the window says so and starts nothing.
+The line under it says whether a new version is ready and what's new in it, that the site is up to date, or why Launchplane can't tell. It arrives by itself after the page is drawn. The page asks the git host when it opens unless this tab asked in the last five minutes, again when the running version or the pause changes, and otherwise every 30 minutes, because GitHub allows 60 reads an hour without a key. When a version is ready, a box lists what's new with **Release**. The window then says what happens next and asks once. It says the site goes offline only for a bot or a site with a database; a plain website switches while it stays up. If the build, the running version or what's new changed after the page read them, the window says so and starts nothing.
 
 While the page is open it reads the recorded check every 30 seconds, also behind a window. If the page itself cannot refresh, the last check stays in gray with its time. **Checks stopped** appears only when the server's newest check is more than a minute old.
 

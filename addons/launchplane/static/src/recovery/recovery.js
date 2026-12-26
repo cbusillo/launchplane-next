@@ -4,7 +4,7 @@ import { AlertDialog, ConfirmationDialog } from "@web/core/confirmation_dialog/c
 import { Dialog } from "@web/core/dialog/dialog";
 import { _t } from "@web/core/l10n/translation";
 import { registry } from "@web/core/registry";
-import { useService } from "@web/core/utils/hooks";
+import { useBus, useService } from "@web/core/utils/hooks";
 import { useDebounced } from "@web/core/utils/timing";
 import { usePager } from "@web/search/pager_hook";
 import { FormController } from "@web/views/form/form_controller";
@@ -125,12 +125,42 @@ function recoveryAction(env, { params }) {
 
 const REFRESH_EVERY = 30_000;
 const LOOK_AGAIN_AFTER = 30 * 60_000;
+const ANSWER_KEPT = 5 * 60_000;
+
+function siteState({ site_running, site_review, site_work }) {
+    return [site_running, site_review, site_work].join();
+}
 
 class WorkForm extends FormController {
+    // GitHub allows few reads an hour, so opening a site again uses the answer it just gave.
+    static updates = new Map();
+
     async onPagerUpdate(params) {
         this.buttonWorking = false;
         await super.onPagerUpdate(params);
         this.reloadSite();
+    }
+
+    show(id, values) {
+        const record = this.model.root;
+        if (record.resId === id && Object.keys(values).every((name) => name in record.data)) {
+            record._applyValues(values);
+        }
+    }
+
+    // Closing a window makes Odoo read the form again, without the answer about a new version.
+    async onRootLoaded() {
+        await super.onRootLoaded();
+        const { resId, data } = this.model.root;
+        const known = WorkForm.updates.get(resId);
+        if (known?.state === siteState(data)) {
+            this.show(resId, known.values);
+        }
+    }
+
+    // Home keeps closed rows loaded. They ask no server until they open.
+    get isShown() {
+        return !document.hidden && Boolean(this.rootRef()?.checkVisibility());
     }
 
     // Odoo turns the buttons back on after its own reload. A refresh in between would replace that reload and leave them off.
@@ -144,6 +174,7 @@ class WorkForm extends FormController {
         this.buttonWorking = false;
         await super.afterExecuteActionButton(clickParams);
         this.reloadSite();
+        this.env.siteChanged?.();
     }
 
     setup() {
@@ -152,31 +183,34 @@ class WorkForm extends FormController {
             // noinspection JSCheckFunctionSignatures
             usePager(() => null);
         }
+        // Rereading on its own must not flash Odoo's Loading sign.
+        this.model.orm = this.model.orm.silent;
         const bus = usePlugin(BusPlugin);
         const orm = useService("orm");
-        const show = (id, values) => {
-            const record = this.model.root;
-            if (record.resId === id && Object.keys(values).every((name) => name in record.data)) {
-                record._applyValues(values);
+        const show = this.show.bind(this);
+        const { updates } = WorkForm;
+        const askForUpdate = async (id) => {
+            try {
+                const [{ site_update, site_update_seen, site_update_request }] = await orm.silent.read(
+                    "launchplane.product", [id], ["site_update", "site_update_seen", "site_update_request"],
+                    { context: { site_update_reading: id } },
+                );
+                return { site_update, site_update_seen, site_update_request };
+            } catch {
+                return { site_update: _t("Can't check for a new version."), site_update_seen: false, site_update_request: 0 };
             }
         };
-        let update = {};
-        const lookForUpdate = async (id, state = null, shown = {}) => {
-            const asked = { id, state, at: Date.now(), values: shown };
-            update = asked;
-            let values;
-            try {
-                [values] = await orm.silent.read("launchplane.product", [id], ["site_update", "site_update_seen", "site_update_request"], {
-                    context: { site_update_reading: id },
-                });
-            } catch {
-                values = { site_update: _t("Can't check for a new version."), site_update_seen: false, site_update_request: 0 };
+        const showUpdate = async (id) => {
+            const asked = updates.get(id);
+            show(id, asked.values);
+            asked.values = await asked.answer;
+            if (updates.get(id) === asked) {
+                show(id, asked.values);
             }
-            if (update === asked) {
-                delete values.id;
-                asked.values = values;
-                show(id, values);
-            }
+        };
+        const lookForUpdate = (id, state = null, values = {}) => {
+            updates.set(id, { state, at: Date.now(), values, answer: askForUpdate(id) });
+            return showUpdate(id);
         };
         const refreshSite = async (id) => {
             const asked = this.model.root;
@@ -200,10 +234,10 @@ class WorkForm extends FormController {
             if (!("site_update" in this.model.root.data)) {
                 return;
             }
-            const { site_running, site_review, site_work } = this.model.root.data;
-            const state = [site_running, site_review, site_work].join();
+            const state = siteState(this.model.root.data);
+            const update = updates.get(id) || { state: "" };
             update.state ??= state;
-            if (update.id !== id || update.state !== state) {
+            if (update.state !== state) {
                 void lookForUpdate(id, state);
             } else if (Date.now() - update.at > LOOK_AGAIN_AFTER) {
                 void lookForUpdate(id, state, update.values);
@@ -212,7 +246,7 @@ class WorkForm extends FormController {
         };
         const refresh = useDebounced(async () => {
             const record = this.model.root;
-            if (document.hidden || this.buttonWorking) {
+            if (!this.isShown || this.buttonWorking) {
                 return;
             }
             if (record.resModel === "launchplane.product") {
@@ -223,15 +257,19 @@ class WorkForm extends FormController {
         }, 150);
         this.reloadSite = refresh;
         useListener(document, "visibilitychange", refresh);
-        let timer, unsubscribe;
-        onMounted(() => {
+        const openSite = () => {
             const { data, resId, resModel } = this.model.root;
-            if (resModel === "launchplane.product") {
+            if (resModel === "launchplane.product" && this.isShown) {
                 if ("site_update" in data) {
-                    void lookForUpdate(resId);
+                    void (Date.now() - updates.get(resId)?.at < ANSWER_KEPT ? showUpdate(resId) : lookForUpdate(resId));
                 }
                 refresh();
             }
+        };
+        useBus(this.env.bus, "LAUNCHPLANE:SITE-SHOWN", ({ detail }) => detail === this.model.root.resId && openSite());
+        let timer, unsubscribe;
+        onMounted(() => {
+            openSite();
             unsubscribe = bus.subscribe("launchplane.progress", (ids) => {
                 const record = this.model.root;
                 const current = record.resModel === "launchplane.request" ? [record.resId] : record.data["site_updates"]?.resIds || [];

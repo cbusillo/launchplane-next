@@ -1,13 +1,17 @@
 import { BusPlugin } from "@bus/services/bus_plugin";
-import { Component, onMounted, onPatched, onWillDestroy, proxy, useListener, usePlugin } from "@odoo/owl";
+import { Component, onError, onMounted, onPatched, onWillDestroy, proxy, t, useListener, usePlugin, useProps } from "@odoo/owl";
+import { browser } from "@web/core/browser/browser";
 import { ConfirmationDialog } from "@web/core/confirmation_dialog/confirmation_dialog";
 import { registry } from "@web/core/registry";
 import { useService } from "@web/core/utils/hooks";
+import { useSubEnv } from "@web/owl2/utils";
+import { getDefaultConfig, View } from "@web/views/view";
 
 const MINUTE = 60_000;
 const DASHBOARD_INTERVAL = 30_000;
 const LOOK_DELAY = 10_000;
 const LIVE = "Live site";
+const OPEN_ROWS = "launchplane.home.open";
 const statuses = {
     Down: { rank: 0, tone: "danger" },
     "Release failed": { rank: 1, tone: "warning", text: "Update failed" },
@@ -47,8 +51,38 @@ function humanAge(ms) {
     return `${amount} ${unit}${amount === 1 ? "" : "s"} ago`;
 }
 
+class QuickLook extends Component {
+    static template = "launchplane.QuickLook";
+    static components = { View };
+    props = useProps({ id: t.number(), view: t.number(), open: t.boolean(), onChanged: t.function() });
+
+    setup() {
+        // The form names its page after its record. Its own config keeps that off Home's title.
+        useSubEnv({ config: getDefaultConfig(), siteChanged: this.props.onChanged });
+        this.form = {
+            type: "form",
+            resModel: "launchplane.product",
+            resId: this.props.id,
+            viewId: this.props.view,
+            display: { controlPanel: false },
+        };
+        // Home would wait for a form it draws itself, and stop with it if the read fails.
+        this.state = proxy({ mounted: false, failed: false });
+        onMounted(() => { this.state.mounted = true; });
+        onError(() => { this.state.failed = true; });
+        let open = this.props.open;
+        onPatched(() => {
+            if (open !== this.props.open) {
+                open = this.props.open;
+                this.env.bus.trigger("LAUNCHPLANE:SITE-SHOWN", this.props.id);
+            }
+        });
+    }
+}
+
 class Home extends Component {
     static template = "launchplane.Home";
+    static components = { QuickLook };
 
     setup() {
         this.orm = useService("orm");
@@ -58,7 +92,10 @@ class Home extends Component {
         this.state = proxy({
             rows: [], at: 0, received: 0, now: 0, loading: true, failed: false,
             questions: null, oldestWake: "", watch: null, look: null, hosts: {}, canEndHolds: false,
+            quickLook: 0, open: JSON.parse(browser.sessionStorage.getItem(OPEN_ROWS) || "[]"),
         });
+        // The next tick refreshes, so a burst of progress costs one read.
+        this.refreshSoon = () => { this.lastAttempt = -Infinity; };
         this.reading = new Map();
         this.changes = new Map();
         this.refreshes = 0;
@@ -68,6 +105,9 @@ class Home extends Component {
             this.update();
         });
         this.linkedProduct = Number(new URLSearchParams(window.location.search).get("product"));
+        if (this.linkedProduct && !this.state.open.includes(this.linkedProduct)) {
+            this.setOpen([...this.state.open, this.linkedProduct]);
+        }
         onPatched(() => {
             if (this.linkedProduct && this.state.rows.length) {
                 document.getElementById(`lp_home_product_${this.linkedProduct}`)?.scrollIntoView({ block: "nearest" });
@@ -75,8 +115,7 @@ class Home extends Component {
             }
         });
         const timer = window.setInterval(() => this.update(), 1000);
-        // The next tick refreshes, so a burst of progress costs one read.
-        const unsubscribe = usePlugin(BusPlugin).subscribe("launchplane.progress", () => { this.lastAttempt = -Infinity; });
+        const unsubscribe = usePlugin(BusPlugin).subscribe("launchplane.progress", this.refreshSoon);
         onWillDestroy(() => {
             window.clearInterval(timer);
             unsubscribe();
@@ -174,6 +213,7 @@ class Home extends Component {
             this.state.rows = data.rows;
             this.state.questions = data.questions;
             this.state.canEndHolds = data.canEndHolds;
+            this.state.quickLook = data.quickLook || 0;
             this.state.oldestWake = data.oldestWake || "";
             this.state.watch = data.watch || null;
             this.state.at = Date.parse(data.at);
@@ -427,13 +467,39 @@ class Home extends Component {
             cancelLabel: "Cancel",
             confirm: async () => {
                 await this.orm.call("launchplane.product", method, [[id]]);
-                this.lastAttempt = -Infinity;
+                this.refreshSoon();
             },
             cancel: () => {},
         });
     }
 
-    openSite(id) {
+    isOpen(id) {
+        return Boolean(this.state.quickLook) && this.state.open.includes(id);
+    }
+
+    // An open row's form says which work is stuck on Testing or the live site.
+    problems(row, open) {
+        const found = row.lanes.filter((cell) => cell.request);
+        return open && found.length === 1 && found[0].label === "Stuck" && found[0].column !== "Preview" ? [] : found;
+    }
+
+    toggle(id) {
+        if (this.state.quickLook) {
+            this.setOpen(this.isOpen(id) ? this.state.open.filter((open) => open !== id) : [...this.state.open, id]);
+        }
+    }
+
+    // Kept for this tab, so the browser's Back button finds the same rows open.
+    setOpen(ids) {
+        this.state.open = ids;
+        browser.sessionStorage.setItem(OPEN_ROWS, JSON.stringify(ids));
+    }
+
+    openSite(event, id) {
+        if (event.ctrlKey || event.metaKey || event.shiftKey) {
+            return;
+        }
+        event.preventDefault();
         return this.action.doAction("launchplane.action_products", { props: { resId: id }, viewType: "form" });
     }
 }

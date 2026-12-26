@@ -1183,6 +1183,7 @@ class HomeProduct(models.Model):
             ],
             "hosts": [host.ids[0] for host in inventory.inventory_hosts(self.env, visible_products(self.env))],
             "canEndHolds": is_director_session(self.env),
+            "quickLook": self.env.ref("launchplane.product_quick_look").id,
             "look": look,
             "lookAt": read_started.isoformat() if can_record_look else None,
             "at": datetime.now(UTC).isoformat(),

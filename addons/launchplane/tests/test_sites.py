@@ -6,6 +6,7 @@ from typing import Any, cast
 from unittest import TestCase
 from unittest.mock import MagicMock, patch
 
+from lxml import etree
 from odoo import fields, models
 from odoo.exceptions import AccessError, UserError
 from odoo.tests import TransactionCase
@@ -239,6 +240,15 @@ class TestSites(TransactionCase):
             self.assertIn(self.admin["name"], shown()[1])
             site.action_end_testing_hold()
             self.assertEqual(shown(), ("", ""))
+
+    def test_the_quick_look_is_the_top_of_the_site_page(self) -> None:
+        site: Any = self.env["launchplane.product"].with_user(self.admin)
+        quick_look = self.env.ref("launchplane.product_quick_look")
+        page, look = (etree.fromstring(site.get_view(view, "form")["arch"]) for view in (False, quick_look.id))
+        above_tabs = [button for button in page.iter("button") if not any(True for _ in button.iterancestors("notebook"))]
+        self.assertTrue(above_tabs)
+        self.assertEqual([dict(button.attrib) for button in look.iter("button")], [dict(button.attrib) for button in above_tabs])
+        self.assertFalse(look.findall(".//notebook"))
 
     def test_home_does_not_attribute_another_servers_missing_report_to_the_guest(self) -> None:
         home = import_module("odoo.addons.launchplane.home")

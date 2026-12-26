@@ -25,14 +25,18 @@
     <t t-name="launchplane.HomeRow">
         <article class="lp_home_product" t-att-class="{'lp_home_down': row.production.tone === 'danger'}"
                  t-att-id="'lp_home_product_' + row.id" t-att-data-product="row.name" t-att-data-state="row.state.label">
-            <button type="button" class="lp_home_grid lp_home_toggle" t-att-disabled="!!this.state.watch"
-                    t-on-click="() => this.openSite(row.id)">
+            <t t-set="open" t-value="this.isOpen(row.id)"/>
+            <div class="lp_home_grid lp_home_toggle" t-on-click="() => this.toggle(row.id)">
                 <span class="lp_home_changed" t-att-title="row.changed ? this.sinceTitle.replace('Since ', 'Changed since ') : undefined">
                     <span t-if="row.changed" class="lp_home_dot" t-att-aria-label="this.sinceTitle.replace('Since ', 'Changed since ')"/>
                 </span>
                 <span class="lp_home_identity">
                     <span class="overflow-hidden">
-                        <strong class="d-block lp_home_ellipsis" t-out="row.name"/>
+                        <strong class="d-block lp_home_ellipsis">
+                            <t t-if="this.state.watch" t-out="row.name"/>
+                            <a t-else="" t-attf-href="/odoo/launchplane-products/{{row.id}}" t-out="row.name"
+                               t-on-click.stop="(event) => this.openSite(event, row.id)"/>
+                        </strong>
                         <small t-if="row.stage" class="d-block lp_home_muted" t-out="row.stage"/>
                     </span>
                     <span class="lp_home_kind">
@@ -63,8 +67,12 @@
                         <t t-if="group === 'attention'">Needs you · </t><t t-out="row.questionCount"/>
                     </span>
                 </span>
-            </button>
-            <div t-if="row.holds.length" class="lp_home_grid lp_home_holds">
+                <button t-if="this.state.quickLook" type="button" class="lp_home_open" t-att-aria-expanded="open ? 'true' : 'false'"
+                        t-att-aria-label="'Quick look: ' + row.name" t-on-click.stop="() => this.toggle(row.id)">
+                    <i class="oi" t-attf-data-icon="keyboard_arrow_{{open ? 'up' : 'down'}}" aria-hidden="true"/>
+                </button>
+            </div>
+            <div t-if="row.holds.length and !open" class="lp_home_grid lp_home_holds">
                 <div t-foreach="row.holds" t-as="hold" t-key="hold.lane" class="lp_home_hold" t-att-data-lane="hold.lane">
                     <span class="lp_home_mobile_label" t-out="hold.place"/>
                     <span t-out="hold.text"/>
@@ -72,7 +80,7 @@
                             t-on-click="() => this.endHold(row.id, hold.lane)" t-out="hold.lane === 'testing' ? 'End hold' : 'Resume'"/>
                 </div>
             </div>
-            <t t-set="problems" t-value="row.lanes.filter((cell) => cell.request)"/>
+            <t t-set="problems" t-value="this.problems(row, open)"/>
             <p t-foreach="problems" t-as="cell" t-key="cell.column" class="lp_home_request">
                 <span t-if="group === 'desktop' || problems.length > 1" class="lp_home_muted" t-out="cell.column"/>
                 <a t-attf-href="/odoo/launchplane-requests/{{cell.request.id}}" t-out="cell.request.reason"/>
@@ -86,7 +94,16 @@
                     t-on-click="() => this.showQuestions(row.id, row.questionCount === 1 ? row.firstQuestion : null)">
                 Questions
             </button>
+            <section t-if="this.state.quickLook" class="lp_home_look" t-att-hidden="!open" t-att-aria-label="row.name">
+                <QuickLook id="row.id" view="this.state.quickLook" open="open" onChanged="this.refreshSoon"/>
+                <a t-attf-href="/odoo/launchplane-products/{{row.id}}" t-on-click="(event) => this.openSite(event, row.id)">Full page</a>
+            </section>
         </article>
+    </t>
+
+    <t t-name="launchplane.QuickLook">
+        <p t-if="this.state.failed" role="status" class="lp_home_muted">Couldn't open. Reload the page.</p>
+        <View t-elif="this.state.mounted" t-props="this.form"/>
     </t>
 
     <t t-name="launchplane.Home">
@@ -119,7 +136,7 @@
                     <t t-else="">
                         <section t-if="!this.ui.isSmall" class="lp_home_products lp_home_desktop" aria-label="Products">
                             <div class="lp_home_grid lp_home_columns" aria-hidden="true">
-                                <span/><span>Site</span><span>Preview</span><span>Testing</span><span>Live site</span><span>Needs you</span>
+                                <span/><span>Site</span><span>Preview</span><span>Testing</span><span>Live site</span><span>Needs you</span><span/>
                             </div>
                             <t t-set="group" t-value="'desktop'"/>
                             <t t-foreach="dashboard.desktop" t-as="row" t-key="row.id" t-call="launchplane.HomeRow"/>
