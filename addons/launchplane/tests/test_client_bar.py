@@ -53,7 +53,7 @@ class TestClientBar(HttpCase):
                 "baseline_id": cls.baseline.id,
                 "build": BUILD,
                 "baseline": BASELINE,
-                "changes": "Client change: Each part shows which bikes it fits.\n• Search parts by bike.",
+                "changes": "Client change: Each part shows which bikes it fits.\n• Search parts by bike.\n-10% on clearance.",
                 "invited_at": cls._ago(hours=1),
             }
         )
@@ -110,7 +110,7 @@ class TestClientBar(HttpCase):
         self.assertNotIn("Access-Control-Allow-Credentials", answer.headers)
         self.assertEqual(
             [change["text"] for change in answer.json()["changes"]],
-            ["Each part shows which bikes it fits.", "Search parts by bike."],
+            ["Each part shows which bikes it fits.", "Search parts by bike.", "-10% on clearance."],
         )
 
     def test_a_browser_may_send_the_pass_from_another_site(self) -> None:
@@ -175,6 +175,9 @@ class TestClientBar(HttpCase):
         row = self._accept(Stands.WORKING, waiting_for="Release window", retry_at=later, saved_error="Waiting for release hours.")
         shown = self._shown()
         self.assertEqual((shown["stage"], datetime.fromisoformat(shown["at"]).replace(tzinfo=None)), ("scheduled", later))
+        self.product.releases_held = True
+        self.assertEqual(self._shown()["stage"], "waiting")
+        self.product.releases_held = False
         row.retry_at = self._ago(minutes=1)
         self.assertEqual(self._shown()["stage"], "waiting")
         row.write({"waiting_for": "Director", "retry_at": False, "saved_error": "Releases are on hold."})

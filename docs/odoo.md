@@ -380,4 +380,4 @@ The browser asks `GET /client-bar` with `Authorization: Bearer <pass>` and no co
 
 `changes` is empty except while the stage is `ready`, because Testing can move on after that. On `ended`, delete the pass. Any other answer, or none, is a temporary failure: hide the bar and keep the pass.
 
-`live` and `failed` need a public check that saw the site answering after the release finished, so a product without a public address shows `waiting` instead. An urgent fix is already live when its review opens, so it shows `ended`.
+`live` and `failed` need a check that saw the site answering after the release finished. That is the public check, or the server's own check for a product without a public address. Without one, the stage is `waiting`. An urgent fix is already live when its review opens, so it shows `ended`.

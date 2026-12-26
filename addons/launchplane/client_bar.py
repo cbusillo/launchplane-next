@@ -1,5 +1,6 @@
 """What a Client's own Testing site may show about one release. It reads only: every decision stays on Launchplane."""
 
+import re
 from binascii import Error as NotBase64
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
@@ -30,6 +31,7 @@ PASS_LIFE: Final = timedelta(days=16)
 ANSWER_VERSION: Final = 1
 # The public check runs every 30 seconds, so a finished release gets a few chances to be seen answering.
 CONFIRMING: Final = timedelta(minutes=2)
+LIST_MARKER: Final = re.compile(r"^\s*[-*•]\s+")
 ENDED: Final[tuple[str, None]] = ("ended", None)
 SAYS: Final = {
     "ready": "New version ready",
@@ -90,7 +92,8 @@ def accepted_stage(review: ReleaseReview) -> tuple[str, datetime | None]:
     if row.stands not in (Stands.WAITING, Stands.WORKING):
         return ENDED if row else ("waiting", None)
     if row.next_actor == "Release window" and isinstance(row.retry_at, datetime):
-        return ("scheduled", row.retry_at) if row.retry_at.replace(tzinfo=UTC) > datetime.now(UTC) else ("waiting", None)
+        on_time = row.retry_at.replace(tzinfo=UTC) > datetime.now(UTC) and not row["product_id"]["releases_held"]
+        return ("scheduled", row.retry_at) if on_time else ("waiting", None)
     return ("going" if row.stands == Stands.WORKING and not row.wait_reason else "waiting"), None
 
 
@@ -107,7 +110,7 @@ def release_stage(review: ReleaseReview) -> tuple[str, datetime | None]:
 
 
 def list_changes(review: ReleaseReview) -> list[dict[str, str | None]]:
-    lines = (line.strip().lstrip("•-*").strip() for line in without_form_words(str(review.changes)).splitlines())
+    lines = (LIST_MARKER.sub("", line).strip() for line in without_form_words(str(review.changes)).splitlines())
     return [{"text": line, "path": None} for line in lines if line]
 
 
