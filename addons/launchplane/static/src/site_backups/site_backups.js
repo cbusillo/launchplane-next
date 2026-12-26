@@ -46,7 +46,7 @@ class SiteBackups extends Component {
         this.dialogs.add(ConfirmationDialog, {
             title: _t("Open this backup in Testing?"),
             body: _t(
-                "Testing will show the site as it was %s, with private details removed. This replaces what people entered in Testing. The live site stays as it is.",
+                "Testing will show the site as it was %s. Passwords are removed and some customer details may be hidden. This replaces what people entered in Testing. The live site stays as it is.",
                 row.taken
             ),
             confirm: async () => {

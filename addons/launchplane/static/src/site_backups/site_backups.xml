@@ -24,7 +24,7 @@
                                 <t t-elif="row.check !== 'Failed'">
                                     <span t-if="row.state" class="text-danger me-2" role="status" t-out="row.state"/>
                                     <button type="button" class="btn btn-secondary" t-att-aria-label="'Open the backup from ' + row.taken"
-                                            t-att-disabled="this.state.opening" t-on-click="() => this.open(row)">Open</button>
+                                            t-on-click="() => this.open(row)">Open</button>
                                 </t>
                             </td>
                         </tr>

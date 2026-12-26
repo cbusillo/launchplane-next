@@ -89,8 +89,7 @@ def last_backup(site: Product, snapshot: inventory.Snapshot | None) -> str:
             return "No backup found"
         newest = cast(dict[str, Any], answer.body[0])
         taken = datetime.fromtimestamp(newest["at"], UTC)
-        clock = recovery.eastern(taken).removesuffix(" ET")
-        when = clock if " at " in clock else f"today at {clock}"
+        when = recovery.day_taken(taken)
         if newest["check"] == "failed":
             return f"The backup from {when} failed its check"
         return f"{'Last backup' if datetime.now(UTC) - taken > BACKUP_OVERDUE else 'Backed up'} {when}"
