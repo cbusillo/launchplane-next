@@ -119,6 +119,16 @@ def test_the_old_cluster_is_loaded_by_the_image_its_own_database_ran(legacy: dic
         stopped_pair(legacy, proof)
 
 
+def test_the_site_names_its_own_database_when_the_cluster_was_set_up_with_another(
+    legacy: dict[str, dict[str, object]], proof: Adoption
+) -> None:
+    config = legacy[WEB]["Config"]
+    assert isinstance(config, dict)
+    config["Env"] = ["ODOO_DB_NAME=shop"]
+    pair = stopped_pair(with_data(legacy, "sha256:" + "f" * 64), proof)
+    assert (pair.database, pair.filestore_path) == ("shop", PurePosixPath("/srv/legacy/files/filestore/shop"))
+
+
 def test_docker_mount_order_does_not_change_the_source_identity(legacy: dict[str, dict[str, object]]) -> None:
     row = legacy[WEB]
     mounts = [{"Destination": "/data", "Source": "/var/legacy/data"}, {"Destination": "/config", "Source": "/var/legacy/config"}]
