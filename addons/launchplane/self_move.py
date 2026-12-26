@@ -4,7 +4,6 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from hmac import compare_digest
-from pathlib import Path
 from typing import Any, NamedTuple, Never, override
 
 from pydantic import AwareDatetime, TypeAdapter
@@ -16,7 +15,6 @@ from launchplane.act import (
     HostBackupWaiting,
     Lanes,
     NeedsOperator,
-    OutsideWriterWaiting,
     RefreshWaiting,
     ReleaseRecoveryWaiting,
     ReleaseWriteCheck,
@@ -40,15 +38,6 @@ from launchplane.adoption import (
     stopped_pair,
 )
 from launchplane.backup import BackupFacts, Snapshot
-from launchplane.bot_handoff import (
-    await_moved_backup,
-    back_up_moved_state,
-    folder_state,
-    keep_moved_state,
-    moved_state,
-    stopped_files,
-    take_outside_state,
-)
 from launchplane.container_host import ContainerHost, can_reopen_database
 from launchplane.control_release import is_control
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, ReplicaDamaged, attempting
@@ -148,9 +137,8 @@ def unchanged_refresh(testing: LaneReading, witness: Witness, problem: str | Non
     )
 
 
-def release_backup_check(
-    check: Callable[[], None], record_wait: Callable[[BackupRefusal], None], *, checked: bool = False
-) -> Callable[..., None]:
+def release_backup_check(check: Callable[[], None], record_wait: Callable[[BackupRefusal], None]) -> Callable[..., None]:
+    checked = False
 
     def check_once(*, before_close: bool = False) -> None:
         nonlocal checked
@@ -206,8 +194,6 @@ class BedLanes(Lanes):
         read, judge = self.judging(product, lane, description, Work.RETIRE)
         before = read()
         bot = description.single_instance
-        if bot and not before.is_unopened() and not self.scratch.is_returned(product):
-            raise Stopped("Confirm the production bot was returned to its outside writer.")
 
         def decide(judged: Judgement, done: tuple[HostEvent, ...], cancel: Cancel | None) -> Step[RetireResult] | StepBack:
             current = judged.lane
@@ -355,97 +341,12 @@ class BedLanes(Lanes):
                 raise RefreshWaiting("The production data source could not be confirmed.", "Production operator")
             return serving
 
-    def release_lanes(
-        self,
-        name: str,
-        description: Product,
-        source: ContainerHost,
-        proxy: TraefikProxy,
-        *,
-        first: bool = False,
-        announced: bool = False,
-        taking_over: bool = True,
-        moved: BackupFacts | None = None,
-    ) -> Lanes:
+    def release_lanes(self, description: Product, source: ContainerHost, proxy: TraefikProxy) -> Lanes:
         if description.single_instance and source is not self.scratch:
             raise Stopped("A bot's production lane must stay on the host of its testing lane.")
-        folder = (
-            self.outside_folder(source, name, announced=announced, needed=taking_over)
-            if first and description.single_instance
-            else None
-        )
-        production = Lanes(
-            source,
-            proxy,
-            lambda _product: description,
-            outside=None if folder is None else partial(take_outside_state, folder, source, keep=self.keeping(source, moved)),
-        )
+        production = Lanes(source, proxy, lambda _product: description)
         production.release_start = self.store.release_permission
         return production
-
-    @staticmethod
-    def keeping(source: ContainerHost, moved: BackupFacts | None) -> Callable[[], None]:
-        return (lambda: None) if moved is None else partial(keep_moved_state, source, moved)
-
-    # A bot's first production release takes over a writer outside Launchplane, so its state arrives during the release.
-    @staticmethod
-    def moved_state_of(target: LaneBuild, accepted: AcceptedRelease, witness: Witness) -> BackupFacts | None:
-        description = accepted.description
-        if not (accepted.first_production and description.single_instance):
-            return None
-        taken = target.model_copy(update={"settings_revision": description.settings_revision})
-        return moved_state(taken, accepted.invitation.registration, witness.generation)
-
-    # Before the ready notice nothing has started, so a refused release ends here instead of waiting for the folder.
-    def end_refused_takeover(self, accepted: AcceptedRelease, generation: str) -> None:
-        if accepted.first_production and accepted.description.single_instance:
-            self.require_release_close(self.store.release_permission(generation))
-
-    # Without the folder Launchplane cannot know whether a writer outside it still holds the bot's token.
-    # A release that placed its files or is cancelled has no writer left to take over. Both stay true once set; a held
-    # release can be released again at any moment, so it keeps waiting for the folder.
-    @staticmethod
-    def outside_folder(source: ContainerHost, name: str, *, announced: bool, needed: bool = True) -> Path | None:
-        folder = source.outside_writer(name)
-        try:
-            if folder_state(folder):
-                return folder
-        except OutsideWriterWaiting:
-            if needed:
-                raise
-        if not needed:
-            return None
-        if announced:
-            raise OutsideWriterWaiting(
-                "The outside-writer folder is gone after the ready notice. Put it back so the release can continue."
-            )
-        raise OutsideWriterWaiting(
-            "Make the empty outside-writer folder beside production in this product's production settings. "
-            "A single-instance bot's first production release takes over from the writer that runs it now."
-        )
-
-    # After the ready notice only the operator's folder can change. Its backup check already passed in this request.
-    def check_outside_folder(self, name: str, witness: Witness) -> None:
-        if self.store.release_permission(witness.generation, starting=False) is not None:
-            return
-        if (folder := self.outside_folder(self.scratch, name, announced=True)) is not None:
-            stopped_files(folder / "stopped", witness, earlier=False)
-
-    # Once the gate switched to the moved bot, a retry only waits for its state's PBS backup and never runs the move again.
-    def moved_backup_only(self, target: LaneBuild, accepted: AcceptedRelease, witness: Witness) -> MoveResult | None:
-        moved = self.moved_state_of(target, accepted, witness)
-        if moved is None or not witness.outside_placed:
-            return None
-        connection = ProductionStorage.for_product(self.store, target.product)
-        if connection is None:
-            raise Stopped("Connect the production backup source before checking the moved bot's backup.")
-        with connection.open(self.scratch) as source:
-            lanes = Lanes(source, connection.proxy(source), self.store.product)
-            address = web_address_of(target.product, target.lane)
-            if self.release_verdict(lanes, address, witness, first=True) is not Verdict.COMMITTED:
-                return None
-            lane = lanes.read(Scope(lane=(target.product, target.lane), storage=False)).lane(target.product, target.lane)
-            return await_moved_backup(source, moved, lane, witness)
 
     def check_release_proof(self, target: LaneBuild, proof: ReleaseInvitation) -> None:
         if (
@@ -520,30 +421,14 @@ class BedLanes(Lanes):
 
     def move_accepted_release(self, target: LaneBuild, accepted: AcceptedRelease, witness: Witness) -> MoveResult:
         proof = accepted.invitation
-        announced = witness.outside_ready and not witness.outside_placed and not witness.cancel_asked()
-        if announced:
-            self.check_outside_folder(target.product, witness)
         connection = ProductionStorage.for_product(self.store, target.product)
         if connection is None:
             raise Stopped("Connect the production backup source before starting this release.")
         first = accepted.first_production
-        taking_over = not witness.outside_placed and not witness.cancel_asked()
-        if taking_over and not announced:
-            self.end_refused_takeover(accepted, witness.generation)
         with connection.open(self.scratch) as source:
             description = accepted.description
             proxy = replace(connection.proxy(source), prelaunch=accepted.prelaunch, first_live_release=accepted.first_live_release)
-            moved = self.moved_state_of(target, accepted, witness)
-            production = self.release_lanes(
-                target.product,
-                description,
-                source,
-                proxy,
-                first=first,
-                announced=announced,
-                taking_over=taking_over,
-                moved=moved,
-            )
+            production = self.release_lanes(description, source, proxy)
             address = web_address_of(target.product, target.lane)
             verdict = self.release_verdict(production, address, witness, first=first)
             lane = production.read(Scope(lane=(target.product, target.lane), storage=False)).lane(target.product, target.lane)
@@ -593,9 +478,6 @@ class BedLanes(Lanes):
                     in_maintenance=self.owns_maintenance(route, witness),
                 ),
                 save_wait,
-                # The ready notice follows this request's passing check. Checking again after the outside writer stops
-                # would lengthen the gap while no bot runs.
-                checked=witness.outside_ready,
             )
 
             recovering = (wait if not reopened else None) or self.interrupted_backup_wait(route, verdict, witness, check_host_backup)
@@ -660,7 +542,6 @@ class BedLanes(Lanes):
                     clear_unpublished_copy(source, restored, serving.container if serving else "", witness.generation)
                     save_wait(error.refusal, reopened=True)
                 raise
-            back_up_moved_state(source, moved, result, witness)
             return result
 
     def move_adoption(self, target: LaneBuild, accepted: AcceptedRelease, proof: Adoption, witness: Witness) -> MoveResult:
@@ -1416,7 +1297,7 @@ class BedLanes(Lanes):
             accepted = self.store.accepted_release(generation)
             if accepted is None:
                 raise Stopped("Production needs a recorded Client decision bound to its verified backup.")
-            return self.moved_backup_only(target, accepted, witness) or self.accepted_move(target, accepted, witness)
+            return self.accepted_move(target, accepted, witness)
         original = self.store.settings_before_testing_move(generation) if target.lane == "testing" else None
         if target.lane == "testing":
             target = target.model_copy(update={"public_host": self.store.configured_testing_host(target.product)})

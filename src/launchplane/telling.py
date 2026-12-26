@@ -18,11 +18,6 @@ PREVIOUS_RESTART_FAILED: Final = "The previous version couldn't restart. You can
 PREVIOUS_RESTART_EXHAUSTED: Final = "The previous version couldn't restart after a retry."
 
 
-OUTSIDE_READY: Final = "wait for the outside writer to stop: the release backup is checked"
-OUTSIDE_PLACED: Final = "Placed the outside writer's files and matched them with its snapshot"
-MOVED_BACKUP: Final = "wait for the PBS backup of the moved bot state, task "
-
-
 # What the gate answered a change of the route, or Docker a command. Only `changed` is a change the sender made.
 class Said(StrEnum):
     CHANGED = "changed"
@@ -57,9 +52,6 @@ class Witness:
     capacity_checks: frozenset[str] = frozenset()
     previous_commands: tuple[tuple[Command, bool], ...] = ()
     failed_bot_restarts: frozenset[str] = frozenset[str]()
-    outside_ready: bool = False
-    outside_placed: bool = False
-    moved_backup_task: str | None = None
     observe_pause: Callable[[bool, datetime], None] = lambda _paused, _at: None
     earlier_checks: dict[str, str | None] = field(default_factory=dict[str, str | None])
     earlier_problems: dict[str, str | None] = field(default_factory=dict[str, str | None])

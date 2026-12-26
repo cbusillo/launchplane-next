@@ -45,10 +45,7 @@ from launchplane.telling import (
     EARLIER_CHECK,
     EARLIER_PROBLEM,
     LOOKS,
-    MOVED_BACKUP,
     NOBODY,
-    OUTSIDE_PLACED,
-    OUTSIDE_READY,
     Answered,
     Said,
     Witness,
@@ -222,18 +219,6 @@ def failed_bot_restarts(kept: Kept | None) -> frozenset[str]:
     )
 
 
-# The PBS task of the moved state's backup this request started last. Only that task's success counts the backup.
-def moved_backup_task(kept: Kept | None) -> str | None:
-    events = kept.events if kept else []
-    tasks = [event.did.removeprefix(MOVED_BACKUP) for event in events if not event.error and event.did.startswith(MOVED_BACKUP)]
-    return tasks[-1] if tasks else None
-
-
-def outside_handoff(kept: Kept | None) -> tuple[bool, bool]:
-    told: set[str] = {event.did for event in kept.events if not event.error} if kept else set()
-    return OUTSIDE_READY in told, OUTSIDE_PLACED in told
-
-
 # Several threads each take the oldest request of a lane none of them is on, so a lane has one worker and its requests
 # run in the order they came, while different lanes are worked at once.
 class Worker:
@@ -382,15 +367,11 @@ class Worker:
         kept = self.record.read(request)
         if kept is None:
             return witness
-        outside_ready, outside_placed = outside_handoff(kept)
         return replace(
             witness,
             look=self.reading_back(kept, witness.attempt),
             previous_commands=previous_commands(kept),
             failed_bot_restarts=failed_bot_restarts(kept),
-            outside_ready=outside_ready,
-            outside_placed=outside_placed,
-            moved_backup_task=moved_backup_task(kept),
             earlier_checks={
                 event.did.removeprefix(EARLIER_CHECK): event.error for event in kept.events if event.did.startswith(EARLIER_CHECK)
             },

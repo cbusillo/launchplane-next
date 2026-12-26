@@ -93,6 +93,7 @@ from launchplane.telling import (
 )
 from launchplane.test_settings import TestEndpoint
 
+HOST_OPERATOR: Final = "Host operator"
 MOST_STEPS: Final = 50
 PUBLIC_REREADS: Final = 4
 LOG_TAIL_LINES: Final = 20
@@ -270,13 +271,6 @@ class RefreshWaiting(Waiting):
     def __init__(self, why: str, actor: str) -> None:
         super().__init__(why)
         self.actor = actor
-
-
-class OutsideWriterWaiting(RefreshWaiting):
-    operator = "Host operator"
-
-    def __init__(self, why: str = "Waiting for the outside writer to stop and for the host operator to place its files.") -> None:
-        super().__init__(why, self.operator)
 
 
 class HostBackupWaiting(RefreshWaiting):
@@ -620,12 +614,10 @@ class Lanes:
         read_cancels: Callable[[], list[Request]] = lambda: [],
         read_working: Callable[[], dict[Lane, Work]] = lambda: {},
         read_move_product: Callable[[str], Product] | None = None,
-        outside: Callable[[LaneBuild, Witness], None] | None = None,
         control_door: ControlDoor | None = None,
     ) -> None:
         self.host = host
         self.release_start: Callable[[str], str | None] = lambda _generation: None
-        self.outside = outside
         self.control_door = control_door
         self.proxy = proxy
         self.read_product = read_product
@@ -1173,7 +1165,7 @@ class Lanes:
             raise RefreshWaiting(
                 "The host's proxy has no port 8787 for bridge callers. Remove the launchplane-proxy container so Launchplane "
                 "starts it again; that briefly interrupts every lane on the host. Nothing was started.",
-                "Host operator",
+                HOST_OPERATOR,
             )
 
     # A recovered bot is checked as its own accepted release described it, not as the failed candidate does.
@@ -1203,8 +1195,6 @@ class Lanes:
                 current = self.writer(target.product, target.lane, previous=previous_release[0] if previous_release else None)
                 previous = previous or current
                 self.pause_writer(current, previous, action, by)
-                if self.outside is not None and isinstance(action, steps.StartInstance):
-                    self.outside(action.target, by)
             event = take(action, by)
             if isinstance(event, steps.CheckRefused) and self.is_earlier_part(target, event.container, ran[0]):
                 by.tell(f"{BOT_RESTART_REFUSED}{event.container}", event.report)
@@ -1226,8 +1216,6 @@ class Lanes:
                 handoff if product.single_instance else take,
                 witness,
             )
-        except OutsideWriterWaiting:
-            raise
         except Cancelled, CouldNotPutBack, Stopped, ContainerHostError, ProxyError:
             if previous is not None and (
                 not requested_rollback or not self.proxy.read().route_of(web_address_of(target.product, target.lane)).in_maintenance
@@ -1304,7 +1292,7 @@ class Lanes:
         for command, confirmed in reversed(by.previous_commands):
             if confirmed or command.verb == "stop":
                 return writer is None or command.verb != "start" or command.container != writer.container
-        return bool(by.previous_commands or by.outside_ready)
+        return bool(by.previous_commands)
 
     def pause_writer(self, current: RunningInstance | None, previous: RunningInstance | None, action: Action, by: Witness) -> None:
         if isinstance(action, steps.StartInstance) and not self.resuming_bot(current or previous, by):

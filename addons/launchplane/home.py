@@ -23,7 +23,7 @@ from odoo.orm.utils import SUPERUSER_ID
 from psycopg2 import ProgrammingError
 from psycopg2.errors import QueryCanceled
 
-from launchplane.act import OutsideWriterWaiting
+from launchplane.act import HOST_OPERATOR
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.docker_answers import ContainerHostError
 from launchplane.down_alert import confirm_outcome, post_notice, production_notice
@@ -576,13 +576,13 @@ def read_managed_checks(env: api.Environment, host_id: int, lanes: Collection[in
             ("product_id", "in", list(lanes)),
             ("lane", "=", "production"),
             ("stands", "=", Stands.WORKING),
-            ("waiting_for", "in", ["Director", OutsideWriterWaiting.operator]),
+            ("waiting_for", "in", ["Director", HOST_OPERATOR]),
         ]
     )
     for move in waiting:
         if release_can_retry(move):
             reason = "The release is waiting for you. Open production and choose Try this release again."
-        elif move.waiting_for == OutsideWriterWaiting.operator:
+        elif move.waiting_for == HOST_OPERATOR:
             reason = "The release is waiting for the host operator. Open the request for the next step."
         else:
             reason = "Production is waiting for you. Open production for the next step."
@@ -691,8 +691,8 @@ def move_surface(move: MoveRequest) -> Surface | None:
 
     if not move:
         return None
-    if move.waiting_for == OutsideWriterWaiting.operator and executor_running():
-        return Surface("Waiting", move.error or str(OutsideWriterWaiting()), move.ids[0], OutsideWriterWaiting.operator)
+    if move.waiting_for == HOST_OPERATOR and executor_running():
+        return Surface("Waiting", move.error or "", move.ids[0], HOST_OPERATOR)
     if move.overdue or move.needs_operator:
         return request_problem("Stuck", move)
     if waits_for_release_window(move) and isinstance(move.retry_at, datetime):

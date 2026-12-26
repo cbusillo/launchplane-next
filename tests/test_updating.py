@@ -17,14 +17,12 @@ from launchplane.act import (
     HostBackupWaiting,
     Lanes,
     NeedsOperator,
-    OutsideWriterWaiting,
     RefreshWaiting,
     ReleaseRecoveryWaiting,
     ReleaseWriteCheck,
     Stopped,
     Waiting,
 )
-from launchplane.bot_handoff import contents, take_outside_state
 from launchplane.container_host import ContainerHost
 from launchplane.control_barrier import BarrierReceipt, BarrierUnproven
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
@@ -77,9 +75,10 @@ from tests.pretend_host import (
     lanes_on,
 )
 from tests.recording_docker import as_docker_client
-from tests.test_bot_handoff import BOT, OUTSIDE_FILES, RELEASE, outside_bundle, outside_host, tar_with
 from tests.test_copying import DATABASE, SOURCE, brought_back, copy_of_d1, copy_on, first, frozen
 
+BOT = Product(single_instance=True, health_path="/health")
+RELEASE = LaneBuild(product="bot", lane="production", build="image-b", run=BOT.run)
 STOPPED = InstanceState.STOPPED
 LATER = "01900000-0000-7000-8000-00000000000c"
 UPDATE = " ".join(Odoo.update_command(("tk_website",)))
@@ -312,22 +311,6 @@ def test_a_hold_cannot_strand_a_started_replacement_when_the_old_bot_was_down() 
     result = lanes.move_with_backup(target, GENERATION, 2, next_attempt([], started_part=replacement.container), backup=(1, Mock()))
     assert result.outcome is Outcome.SWITCHED
     assert proxy.loaded_to(web_address_of(target.product, target.lane)) == result.container_receiving_visitors
-
-
-def test_a_hold_after_the_ready_notice_allows_only_a_verified_outside_handoff(tmp_path: Path) -> None:
-    volume = [tar_with({})]
-    host, _ = outside_host(volume)
-    proxy = PretendProxy(PretendHost())
-    lanes = lanes_on(proxy, BOT)
-    lanes.outside = partial(take_outside_state, tmp_path, host)
-    lanes.release_start = Mock(return_value=RELEASE_HELD)
-    with pytest.raises(OutsideWriterWaiting):
-        lanes.move(RELEASE, GENERATION, 2, first(2, outside_ready=True))
-    assert not proxy.host.instances
-    outside_bundle(tmp_path, OUTSIDE_FILES)
-    result = lanes.move(RELEASE, GENERATION, 3, first(3, outside_ready=True))
-    assert result.outcome is Outcome.SWITCHED
-    assert contents(volume[0]) == OUTSIDE_FILES
 
 
 def test_successive_overlay_releases_use_distinct_logins_on_the_plain_database(monkeypatch: pytest.MonkeyPatch) -> None:
