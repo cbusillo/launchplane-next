@@ -6,9 +6,11 @@ import sys
 import zipfile
 from collections.abc import Generator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import datetime
 from difflib import SequenceMatcher
 from enum import StrEnum
+from http import HTTPStatus
 from pathlib import Path
 from typing import Any, Final, Literal, cast
 from urllib.parse import quote
@@ -186,13 +188,16 @@ def verify_run(client: GitHub[Any], source: Publisher, run: int, *, preview: int
     return f"{source.image}@{verified_manifest(client, source, run, preview=preview).digest}"
 
 
+def has_reader() -> bool:
+    try:
+        return any(reader_directory().iterdir())
+    except OSError:
+        raise GitHostError("Could not check the reader directory. Check the control guest's reader mount.") from None
+
+
 def published_build(source: Publisher, run: int, *, preview: int | None = None) -> str:
-    if preview is None:
-        try:
-            if not any(reader_directory().iterdir()):
-                return public_build(source, run)
-        except OSError:
-            raise GitHostError("Could not check the reader directory. Check the control guest's reader mount.") from None
+    if preview is None and not has_reader():
+        return public_build(source, run)
     with reader(source.repository) as client:
         return verify_run(client, source, run, preview=preview)
 
@@ -282,6 +287,85 @@ def production_build(client: GitHub[Any], source: Publisher, commit: str, run: W
         raise NotABuild(f"Run {run.id} does not identify its publishing attempt.")
     digest = production_digest(client, source.repository, commit, run.id, attempt)
     return ProductionBuild(run.id, attempt, f"{source.image}@{digest}")
+
+
+TRAIN_BRANCHES: Final = "launchplane/train/"
+
+
+@dataclass(frozen=True)
+class MergedChange:
+    title: str
+    body: str
+
+
+@dataclass(frozen=True)
+class Update:
+    run: int
+    build: str
+    ready_at: datetime
+    newer: bool = True
+    changes: tuple[MergedChange, ...] = ()
+
+
+def newest_update(source: Publisher, live_run: int | None) -> Update | None:
+    owner, name = source.repository.split("/")
+    signed_in = has_reader()
+    try:
+        with reader(source.repository, events=True) if signed_in else public_reader() as client:
+            branch = client.rest.repos.get(owner, name).parsed_data.default_branch
+            runs = client.rest.actions.list_workflow_runs(
+                owner, name, source.workflow.rsplit("/", 1)[-1], branch=branch, event="push", status="success", per_page=20
+            ).parsed_data.workflow_runs
+            for run in runs:
+                try:
+                    build = (
+                        verify_run(client, source, run.id)
+                        if signed_in
+                        else production_build(client, source, run.head_sha, run).image
+                    )
+                except NotABuild:
+                    continue
+                update = Update(run.id, build, run.updated_at)
+                if live_run is None:
+                    return update
+                try:
+                    return compare_with_live(client, source, update, run.head_sha, branch, live_run)
+                except RequestFailed as error:
+                    if error.response.status_code != HTTPStatus.NOT_FOUND:
+                        raise
+                    return update
+    except (GitHubException, ValidationError) as error:
+        reason = f"HTTP {error.response.status_code}" if isinstance(error, RequestFailed) else type(error).__name__
+        raise GitHostError(f"Could not read the newest build of {source.repository} ({reason}). Try again in a minute.") from None
+    return None
+
+
+def compare_with_live(client: GitHub[Any], source: Publisher, update: Update, commit: str, branch: str, live_run: int) -> Update:
+    owner, name = source.repository.split("/")
+    live = client.rest.actions.get_workflow_run(owner, name, live_run).parsed_data
+    # noinspection PyTypeChecker
+    added = client.rest.paginate(
+        client.rest.repos.compare_commits,
+        lambda response: response.parsed_data.commits,
+        owner,
+        name,
+        f"{live.head_sha}...{commit}",
+        per_page=100,
+    )
+    commits = {each.sha for each in added}
+    if not commits:
+        return replace(update, newer=False)
+    merged: list[tuple[datetime, MergedChange]] = []
+    # noinspection PyTypeChecker
+    for change in client.rest.paginate(
+        client.rest.pulls.list, None, owner, name, state="closed", base=branch, sort="updated", direction="desc", per_page=100
+    ):
+        if change.updated_at < live.created_at:
+            break
+        if change.merged_at and change.head.sha in commits and not change.head.ref.startswith(TRAIN_BRANCHES):
+            merged.append((change.merged_at, MergedChange(change.title, change.body or "")))
+    merged.sort(key=lambda entry: entry[0], reverse=True)
+    return replace(update, changes=tuple(change for _, change in merged))
 
 
 def public_reader(*, base_url: str | None = None) -> GitHub[Any]:

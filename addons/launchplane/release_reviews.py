@@ -83,6 +83,7 @@ from .self_move import BedLanes, InvitationRefresh
 from .store import KEEPS_HOTFIX, RequestStore, lock_lane, lock_requests, try_lane_turn, was_review_testing_replaced
 
 REVIEW_LIMIT = 4000
+CHECKING_REVIEW = "Checking the release review."
 REVIEW_WINDOW = timedelta(hours=24)
 REVIEW_EXPIRED = "This release review expired. Ask the person who requested the release to send it again."
 RELEASE_UNAVAILABLE = "Could not confirm the release."
@@ -1259,7 +1260,7 @@ def live_invitation(row: MoveRequest, saved: dict[str, JsonValue]) -> dict[str, 
         return decision_state(review, row.env)
     if wait := review_wait(review, row.env):
         return {"review": number, "waiting": wait["error"], "next_actor": wait["next_actor"]}
-    return {"review": number, "waiting": "Checking the release review.", "next_actor": "Testing operator"}
+    return {"review": number, "waiting": CHECKING_REVIEW, "next_actor": "Testing operator"}
 
 
 def decision_state(review: ReleaseReview, env: api.Environment) -> dict[str, JsonValue]:
@@ -1290,7 +1291,7 @@ def project_review_answer(env: api.Environment, number: int, answer: dict[str, J
     if (
         not isinstance(saved, dict)
         or type(review_number := saved.get("review")) is not int
-        or saved.get("waiting") not in (None, "Checking the release review.", "Awaiting approval")
+        or saved.get("waiting") not in (None, CHECKING_REVIEW, "Awaiting approval")
     ):
         return answer
     if saved.get("decision"):

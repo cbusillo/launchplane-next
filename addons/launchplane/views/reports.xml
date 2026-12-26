@@ -39,6 +39,7 @@
                         <page class="px-1 px-md-3 text-wrap" string="Activity" name="activity">
                             <field name="site_steps" invisible="not site_steps"/>
                             <div groups="base.group_system" class="d-flex align-items-center gap-2 flex-wrap mb-2" invisible="not site_director">
+                                <button name="action_release_update" type="object" string="Release an update" class="btn-primary"/>
                                 <button name="action_pause" type="object" string="Pause updates" invisible="releases_held"
                                         confirm="Pause updates for this site? You can resume them here." confirm-label="Pause updates" cancel-label="Cancel"/>
                                 <button name="action_resume" type="object" string="Resume updates" invisible="not releases_held"/>

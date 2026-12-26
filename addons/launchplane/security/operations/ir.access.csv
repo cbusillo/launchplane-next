@@ -26,6 +26,7 @@ access_client_registered_lanes,Client reads product lanes,launchplane.lane.regis
 access_agent_registered_lanes,Seat reads registered lanes,launchplane.lane.registration,launchplane.group_agent,r,"[('product_id', 'access', 'read')]"
 access_admin_attach_host,Administrator attaches prepared hosts,launchplane.host,base.group_system,cr,
 access_admin_site_power,Administrator gives a site more power,launchplane.site.power,base.group_system,cr,
+access_admin_release_start,Administrator releases an update,launchplane.release.start,base.group_system,cru,
 access_staff_hosts,Staff reads hosts,launchplane.host,launchplane.group_staff,r,
 access_agent_hosts,Seat reads hosts,launchplane.host,launchplane.group_agent,r,
 access_client_hosts,Client reads hosts with visible products,launchplane.host,launchplane.group_client,r,
