@@ -135,7 +135,6 @@ def planned(row: MoveRequest) -> bool:
         and row.lane == "production"
         and not row.needs_operator
         and (not row.cancel_asked_at or bool(row.cancel_refused))
-        and row.error != RELEASE_HELD
         and row.next_actor in (False, "Launchplane")
     )
 
@@ -147,7 +146,8 @@ def work_line(row: MoveRequest, *, serving: bool = False) -> str:
         if isinstance(row.cancel_asked_at, datetime) and not row.cancel_refused and row.stands in ACTIVE:
             return f"Asked to stop at {eastern(row.cancel_asked_at)}. The request has not stopped yet."
         visible = row.sudo(flag=False)
-        return "Releases are on hold." if row.error == RELEASE_HELD else str(visible.wait_reason or visible.client_progress)
+        reason = "Releases are on hold." if visible.wait_reason == RELEASE_HELD else visible.wait_reason or visible.client_progress
+        return f"{reason} ({visible.next_actor})" if visible.next_actor else str(reason)
     if not serving and isinstance(row.release_pause_observed_at, datetime):
         return f"Visitors have seen “Back soon” since {eastern(row.release_pause_observed_at)} while the site updates."
     if row.release_switch_sent:
@@ -156,22 +156,22 @@ def work_line(row: MoveRequest, *, serving: bool = False) -> str:
     return backup if row.release_backup_task else "Preparing the update."
 
 
-PROGRESS_FIELDS = (
-    "stands",
-    "waiting_for",
-    "release_pause_observed_at",
-    "release_backup_task",
-    "release_switch_sent",
-    "cancel_asked_at",
-    "needs_operator",
-    "release_verdict",
-    "cancel_refused",
-    "error",
-)
+RELEASE_STEPS = ("release_pause_observed_at", "release_backup_task", "release_switch_sent", "release_verdict")
+WORK_STEPS = ("stands", "waiting_for", "needs_operator", "retry_at", "error", "ended_at")
+PROGRESS_FIELDS = (*RELEASE_STEPS, *WORK_STEPS, "cancel_asked_at", "cancel_refused")
 
 
 class RequestProgress(models.Model):
     _inherit = "launchplane.request"
+
+    def _retry_reason(self) -> tuple[str, str]:
+        active = self["stands"] == Stands.WORKING and self["lane"] == "production" and self["work"] == Work.MOVE
+        if active and not self["retry_at"] and not self["needs_operator"] and self["waiting_for"]:
+            attempt = self.sudo()["attempt_ids"][-1:]
+            if attempt and not attempt["ended_at"] and not self["release_backup_reopened"]:
+                return "", ""
+        # noinspection PyProtectedMember,PyUnresolvedReferences
+        return super()._retry_reason()  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
 
     def _compute_work_progress(self) -> None:
         for row in self:
@@ -415,6 +415,9 @@ class LaneRecovery(models.Model):
         )
         if handover and holds_current_data(closed) and not hotfix:
             guidance, open_testing = REPLACE_THIS_BUILD, True
+        if not pending and not maintenance:
+            working = fields.Domain([*production_scope, ("work", "=", Work.MOVE), ("stands", "=", Stands.WORKING)])
+            latest = model.search(working, limit=1) or latest
         return Recovery(
             live,
             rollback,
@@ -436,15 +439,13 @@ class LaneRecovery(models.Model):
             if request and signed_in_director() and lane["lane"] == "production" and lane["product_id"]:
                 reading = lane._recovery()
                 live, latest = reading.live, reading.latest
-                if not reading.pending and not reading.maintenance and lane["last_move_id"].stands == Stands.WORKING:
-                    latest = lane["last_move_id"].sudo()
                 confirmed = reading.confirmed
                 route = f"Live now: {production_version(live)}" if live and confirmed else LIVE_UNKNOWN
                 recovered = bool(confirmed and reading.recently_finished)
                 health = ""
                 if recovered and confirmed:
                     health = f"Back online. Checked at {eastern(confirmed)}."
-                elif reading.maintenance and not planned(latest):
+                elif reading.maintenance and not (planned(latest) and latest.release_pause_observed_at):
                     health = SITE_OFFLINE
                 elif reading.down:
                     health = "Down. The site is not answering."

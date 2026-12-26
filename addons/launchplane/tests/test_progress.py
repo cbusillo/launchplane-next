@@ -1,3 +1,4 @@
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from importlib import import_module
 from typing import Any
@@ -50,7 +51,7 @@ class TestReleaseProgress(TransactionCase):
         backup = progress(job, source, now, maintenance=False)
         self.assertNotIn(job.rollback_to_id.saved_release_changes, backup)
         self.assertNotIn(self.wait, backup)
-        self.assertTrue(job.overdue)
+        self.assertFalse(job.overdue)
         self.assertNotEqual(backup, progress(job, source, None, maintenance=False))
         job.release_pause_observed_at = self.started
         updating = progress(job, source, None, maintenance=True)
@@ -69,7 +70,46 @@ class TestReleaseProgress(TransactionCase):
         self.assertTrue(job.work_progress)
         self.assertEqual(job.saved_error, self.wait)
 
+    def test_attempt_after_a_storage_error_or_lifted_hold_uses_its_own_step(self) -> None:
+        job = self.job
+        for actor, reason in (("Storage operator", self.wait), ("Control administrator", RELEASE_HELD)):
+            with self.subTest(actor=actor):
+                job.attempt_ids[-1].ended_at = self.started
+                job.write({"waiting_for": actor, "retry_at": self.started, "error": reason, "release_pause_observed_at": False})
+                self.assertTrue(job.wait_reason)
+                self.assertFalse(self.recovery.planned(job))
+                job.write({"retry_at": False, "attempt_ids": [fields.Command.create({})]})
+                job.release_pause_observed_at = self.started
+                self.assertFalse(job.wait_reason)
+                self.assertIn(self.recovery.eastern(self.started), job.work_progress)
+                self.assertEqual(job.waiting_for, actor)
+                self.assertEqual(job.saved_error, reason)
+
+    def test_an_ordinary_update_and_an_inherited_closure_are_visible_without_changing_actions(self) -> None:
+        job = self.job
+        job.write({"rollback_to_id": False, "rollback_of_id": False})
+        lane: Any = self.env["launchplane.lane"].new({"product_id": job.product_id.id, "lane": "production", "product": job.product})
+        with (
+            patch.multiple(self.recovery, request=True, signed_in_director=lambda: True),
+            patch.object(self.recovery.inventory, "read_snapshot", return_value=None),
+        ):
+            reading = lane._recovery()
+            self.assertFalse(reading.pending)
+            self.assertEqual(lane.recovery_request_id, job)
+            self.assertTrue(lane.recovery_refresh)
+            self.assertFalse(lane.recovery_can_stop)
+            self.assertEqual(lane.recovery_progress, job.work_progress)
+            closed = replace(reading, maintenance=True, pending=job, latest=job)
+            with patch.object(type(lane), "_recovery", return_value=closed):
+                lane._compute_recovery()
+                self.assertTrue(lane.recovery_health)
+                job.release_pause_observed_at = self.started
+                lane._compute_recovery()
+                self.assertFalse(lane.recovery_health)
+                self.assertIn(self.recovery.eastern(self.started), lane.recovery_progress)
+
     def test_an_operator_wait_beats_the_last_observed_stage(self) -> None:
+        self.job.attempt_ids[-1].ended_at = self.started
         self.job.write({"release_pause_observed_at": self.started, "needs_operator": True, "waiting_for": "Director"})
         self.assertIn(self.wait, self.job.work_progress)
         self.assertFalse(self.recovery.planned(self.job))
@@ -78,10 +118,11 @@ class TestReleaseProgress(TransactionCase):
     def test_cancel_hold_and_stopped_worker_keep_their_own_explanations(self) -> None:
         job = self.job
         self.executor.return_value = False
-        self.assertEqual(job.work_progress, job.wait_reason)
+        self.assertIn(job.wait_reason, job.work_progress)
         self.assertNotEqual(job.work_progress, self.wait)
         self.executor.return_value = True
-        job.write({"error": RELEASE_HELD, "waiting_for": "Director"})
+        job.attempt_ids[-1].ended_at = self.started
+        job.write({"error": RELEASE_HELD, "waiting_for": "Control administrator", "retry_at": self.started})
         held = job.work_progress
         self.assertTrue(held)
         self.assertFalse(self.recovery.planned(job))
@@ -108,9 +149,7 @@ class TestReleaseProgress(TransactionCase):
     def test_bus_notifies_after_stage_changes_without_sending_work_or_diagnostics(self) -> None:
         with patch.object(type(self.env["bus.bus"]), "_sendone") as send:
             self.job.release_pause_observed_at = self.started
-            self.assertTrue(
-                any(
-                    call.args[0] == self.env.ref("base.group_system") and call.args[-1] == self.job.ids
-                    for call in send.call_args_list
-                )
-            )
+            messages = [call.args for call in send.call_args_list if call.args[1] == "launchplane.progress"]
+            self.assertIn(self.env.ref("base.group_system"), [recipient for recipient, _, _ in messages])
+            for _, _, payload in messages:
+                self.assertEqual(payload, self.job.ids)
