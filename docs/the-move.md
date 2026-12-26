@@ -177,7 +177,7 @@ release, made while the old site's route already serves.
 2. Put the lane proxy in front of the old site, as above, with `web_port`, `health` and `"events": false`
    for its own listener. Rerun `stage` if someone changes the staged route.
 3. Register the site as **Live**, the default for a site already in use. Put the build the old site runs on
-   Testing and request the release.
+   Testing and request the release. Testing needs another server: `stage` refuses one that already has a lane.
 
 Compare the old container's variable names with `production_settings` first. Launchplane refuses a declared file that is
 missing. It cannot know about a variable nobody declared, and the page can pass its check while the forms fail.
