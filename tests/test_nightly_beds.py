@@ -184,11 +184,12 @@ def test_a_new_run_removes_a_dead_runs_pairs_before_their_template_and_leaves_ev
     pool, late = PretendPool(), bed_host.Pair(412)
     pool.hold(bed_host.Pair(410), template=1)
 
+    cloning = iter([[GuestTask(id="410", type="vzclone")]])
+
     def active_tasks() -> list[GuestTask]:
-        if 412 in pool.guests:
-            return []
-        pool.hold(late)
-        return [GuestTask(id="410", type="vzclone")]
+        if running := next(cloning, list[GuestTask]()):
+            pool.hold(late)
+        return running
 
     pool.host = Mock(active_tasks=active_tasks)
     monkeypatch.setattr(bed_host.time, "sleep", Mock())
