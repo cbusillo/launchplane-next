@@ -707,6 +707,13 @@ def note_line(parts: list[Token]) -> str:
     return "".join(text)
 
 
+CLIENT_CHANGE = re.compile(r"(?im)^(?:[-*+] )?client change:\s*(?=\S)")
+
+
+def without_form_words(text: str) -> str:
+    return CLIENT_CHANGE.sub("", text)
+
+
 def client_note(body: str) -> str:
     blocks = iter(MarkdownIt("commonmark", {"store_labels": True}).parse(body))
     reading = False
@@ -722,7 +729,7 @@ def client_note(body: str) -> str:
             text.append(note_line(block.children or []) + "\n")
         elif reading and block.type in ("code_block", "fence"):
             text.append(block.content + "\n")
-    return "".join(text).strip()
+    return without_form_words("".join(text).strip())
 
 
 def review_note(review: MergeReceipt) -> str | None:
@@ -737,7 +744,7 @@ def review_note(review: MergeReceipt) -> str | None:
 
 
 def note_title(note: str | None) -> str:
-    return (note or "").partition("\n")[0].strip()
+    return without_form_words((note or "").strip()).partition("\n")[0].strip()
 
 
 def show_review(review: MergeReceipt, result: Result | None = None) -> http.Response:

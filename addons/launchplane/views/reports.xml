@@ -7,22 +7,44 @@
                 <sheet>
                     <field name="site_read" invisible="1"/>
                     <field name="site_running" invisible="1"/>
+                    <field name="site_work" invisible="1"/>
                     <field name="site_return" invisible="1"/>
                     <field name="site_review" invisible="1"/>
                     <field name="site_decide" invisible="1"/>
                     <div class="d-flex flex-wrap align-items-center gap-2 mb-2">
                         <h1 class="mb-0"><field name="display_name" class="mb-0"/></h1>
-                        <field name="site_check" groups="base.group_system" widget="badge" invisible="not site_check"
-                               decoration-success="site_check and 'Up ·' in site_check" decoration-danger="site_check and ('Down ·' in site_check or site_check == 'Not answering')"/>
+                        <field name="site_now" groups="base.group_system" widget="badge" invisible="not site_now"
+                               decoration-danger="not site_unread and site_now == 'Not answering'"/>
+                        <field name="site_check" groups="base.group_system" widget="badge" invisible="not site_check or site_now"
+                               decoration-success="not site_unread and site_check and 'Up ·' in site_check"
+                               decoration-danger="not site_unread and site_check and 'Down ·' in site_check"
+                               decoration-warning="not site_unread and site_check and 'stopped' in site_check"/>
+                        <field name="site_unread" groups="base.group_system" invisible="not site_unread" class="text-muted" role="status"/>
                     </div>
                     <div groups="base.group_system" class="mb-2">
                         <field name="site_director" invisible="1"/>
-                        <field name="site_expires" invisible="1"/>
                         <div invisible="not public_address">Website · <field name="public_address" widget="url" class="w-auto"/></div>
                         <div invisible="not site_alias">Second address · <field name="site_alias" widget="url" class="w-auto"/></div>
                     </div>
-                    <p invisible="not site_live"><strong>Live version</strong> · <field name="site_live"/></p>
+                    <p invisible="not site_live and not site_backup">
+                        <strong invisible="not site_live"><field name="site_live"/></strong>
+                        <span invisible="not site_live or not site_backup"> · </span>
+                        <field name="site_backup" invisible="not site_backup" groups="base.group_system"
+                               decoration-warning="site_backup and ('Last backup' in site_backup or 'No backup' in site_backup or 'failed' in site_backup)"/>
+                    </p>
                     <p role="status" invisible="not site_progress"><field name="site_progress"/></p>
+                    <div groups="base.group_system" class="mb-3" role="status" invisible="not site_update or site_update_seen or (site_update_request and site_details == site_update_request)">
+                        <field name="site_update" class="mb-2"/>
+                        <field name="site_update_request" invisible="1"/>
+                        <button name="action_update_progress" type="object" string="View progress" invisible="not site_update_request"/>
+                    </div>
+                    <div groups="base.group_system" class="alert alert-info" role="status" invisible="not site_update_seen">
+                        <strong>New version ready</strong>
+                        <field name="site_update" class="mb-2"/>
+                        <field name="site_update_seen" invisible="1"/>
+                        <button name="action_release_update" type="object" string="Release" class="btn-primary"
+                                context="{'seen': site_update_seen}" invisible="releases_held"/>
+                    </div>
                     <div class="d-flex align-items-center gap-2 flex-wrap mb-3"
                          invisible="not (site_hotfix or site_stop or site_retry or site_details or site_requests or site_testing)">
                         <button name="action_hotfix" type="object" string="Start hotfix" class="btn-primary" invisible="not site_hotfix"/>
@@ -39,20 +61,18 @@
                         <page class="px-1 px-md-3 text-wrap" string="Activity" name="activity">
                             <field name="site_steps" invisible="not site_steps"/>
                             <div groups="base.group_system" class="d-flex align-items-center gap-2 flex-wrap mb-2" invisible="not site_director">
-                                <button name="action_release_update" type="object" string="Release an update" class="btn-primary"/>
-                                <button name="action_pause" type="object" string="Pause updates" invisible="releases_held"
-                                        confirm="Pause updates for this site? You can resume them here." confirm-label="Pause updates" cancel-label="Cancel"/>
+                                <button name="action_pause" type="object" string="Pause updates" title="Stop new versions from going live" invisible="releases_held"
+                                        confirm="Nobody, including your agents, can put a new version live, go back or apply a key change until you resume. You can still start an urgent hotfix." confirm-label="Pause updates" cancel-label="Cancel"/>
                                 <button name="action_resume" type="object" string="Resume updates" invisible="not releases_held"/>
                                 <field name="releases_held" invisible="1"/>
-                                <span invisible="not releases_held">Updates are paused until you resume them.</span>
-                                <span class="text-muted" invisible="releases_held">Pausing stops new updates from going live. Resume them here.</span>
+                                <span invisible="not releases_held">Paused. No new versions or going back until you resume.</span>
                             </div>
                             <p invisible="site_read">Checking updates…</p>
                             <field name="site_updates" mode="list,kanban" invisible="not site_read">
                                 <list create="0" edit="0" delete="0">
-                                    <field name="site_title" string="Update"/>
-                                    <field name="site_when" string="When"/>
-                                    <field name="site_state" string="Status" widget="badge" decoration-success="id == parent.site_running"/>
+                                    <field name="site_title" string="Version" width="170px"/>
+                                    <field name="site_note" string="Changes"/>
+                                    <field name="site_state" string="Status" width="170px" widget="badge" decoration-success="site_state == 'Running now'"/>
                                     <button name="action_back" type="object" string="Go back" class="btn-primary" invisible="id != parent.site_return"/>
                                     <button name="action_see_copy" type="object" string="See on practice copy" groups="base.group_system"
                                             invisible="id != parent.site_review or not parent.testing_address"/>
@@ -63,9 +83,9 @@
                                     <templates><t t-name="card">
                                         <div class="d-flex align-items-center justify-content-between gap-2">
                                             <field name="site_title" class="fw-bold"/>
-                                            <field name="site_state" widget="badge" decoration-success="id == parent.site_running"/>
+                                            <field name="site_state" widget="badge" decoration-success="site_state == 'Running now'"/>
                                         </div>
-                                        <field name="site_when" class="text-muted"/>
+                                        <field name="site_note" class="text-muted"/>
                                         <div class="d-flex flex-wrap gap-2">
                                             <button name="action_back" type="object" string="Go back" class="btn-primary" invisible="id != parent.site_return"/>
                                             <button name="action_see_copy" type="object" string="See on practice copy" groups="base.group_system"
@@ -96,11 +116,6 @@
                                 <button name="action_power" type="object" string="More power"/>
                                 <span class="text-muted">Lets the site keep up with more visitors at once.</span>
                             </div>
-                        </page>
-                        <page class="px-1 px-md-3 text-wrap" string="Backups" name="backups" groups="base.group_system" invisible="not site_director">
-                            <p>Going back keeps today’s data. You can’t restore a backup from this page.</p>
-                            <field name="site_backups" invisible="not site_backups"/>
-                            <p invisible="site_backups or not site_read">No checked backups to show.</p>
                         </page>
                         <page class="px-1 px-md-3 text-wrap" string="Passwords and keys" name="keys" groups="base.group_system" invisible="not site_keys">
                             <p invisible="not site_pending_key"><field name="site_pending_key" invisible="1"/>A saved key change is waiting.</p>

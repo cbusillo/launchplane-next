@@ -332,6 +332,10 @@ def notified_outcomes(row: PublicCheck) -> set[str]:
     return set((row.notified_outcome or "").split(",")) & {Outcome.DOWN, Outcome.STUCK}
 
 
+def serving_name(move: MoveRequest) -> str:
+    return move["site_note"] or f"the {move['site_title']} version"
+
+
 def live_release_title(env: api.Environment, number: int, generation: str | None) -> str:
     if generation is None:
         return ""
@@ -662,31 +666,31 @@ def recovery_failure_reason(move: MoveRequest, target: str, previous: str) -> st
     # A failed restart can leave the request waiting with no final answer.
     problem = next((event.error for event in move["attempt_ids"]["event_ids"] if event.did == CHECK_SAVED_FIELDS), None)
     if error in REOPEN_FAILURES:
-        reason = f"{previous} couldn't run on today's data." if previous else FAILED_TO_REOPEN
+        reason = f"The {previous} couldn't run on today's data." if previous else FAILED_TO_REOPEN
         return f"{problem} {reason}" if problem else reason
     if error in RESTART_FAILURES:
-        return f"{previous or 'The previous version'} couldn't restart."
+        return f"The {previous or 'previous version'} couldn't restart."
     answer: dict[str, Any] = move["answer"] or {}
     if answer.get("reopened_with_previous_problem") is True:
-        attempted = target or "The requested version"
+        attempted = target or "requested version"
         failed = (
-            f"{attempted} didn't pass its checks."
+            f"The {attempted} didn't pass its checks."
             if answer.get("outcome") == MoveOutcome.CHECK_FAILED
-            else problem or f"The update to {attempted} did not finish."
+            else problem or f"The update to the {attempted} did not finish."
         )
-        return f"{failed} {previous or 'The previous version'} still has a check problem from before maintenance."
+        return f"{failed} The {previous or 'previous version'} still has a check problem from before maintenance."
     match answer.get("outcome"):
         case MoveOutcome.PUBLIC_CHECK_FAILED:
-            return f"{target or 'The requested version'} didn't pass the public check."
+            return f"The {target or 'requested version'} didn't pass the public check."
         case MoveOutcome.CHECK_FAILED:
             return (
-                f"{target or 'The requested version'} didn't pass its checks."
+                f"The {target or 'requested version'} didn't pass its checks."
                 if move["rollback_to_id"]
                 else "It didn't pass its checks."
             )
         case MoveOutcome.BACKGROUND_SERVICE_FAILED:
             return (
-                f"A background service for {target} didn't start correctly."
+                f"A background service for the {target} didn't start correctly."
                 if target
                 else "A background service didn't start correctly."
             )
@@ -884,7 +888,7 @@ def product_row(
             else lane_surface(check, unread, move, lane_data, failed)
         )
         cards[name] = lane_card(product, name, check, surface, private=description.single_instance)
-        cards[name]["serving"] = serving["site_title"] if serving and check and check.serving else ""
+        cards[name]["serving"] = serving_name(serving) if serving and check and check.serving else ""
 
     testing, production = cards.pop("testing"), cards.pop("production")
     details = product.sudo() if is_watch_viewer(product.env) else product

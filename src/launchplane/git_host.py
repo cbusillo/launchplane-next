@@ -7,7 +7,7 @@ import zipfile
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import UTC, datetime
 from difflib import SequenceMatcher
 from enum import StrEnum
 from http import HTTPStatus
@@ -26,6 +26,7 @@ from githubkit_schemas.v2026_03_10.models import WorkflowRun  # pyright: ignore[
 from jwt.exceptions import InvalidKeyError
 from pydantic import AliasPath, BaseModel, Field, ValidationError
 
+from launchplane.down_alert import eastern_time
 from launchplane.workflow import Publisher
 
 
@@ -302,7 +303,6 @@ class MergedChange:
 class Update:
     run: int
     build: str
-    ready_at: datetime
     newer: bool = True
     changes: tuple[MergedChange, ...] = ()
 
@@ -325,7 +325,7 @@ def newest_update(source: Publisher, live_run: int | None) -> Update | None:
                     )
                 except NotABuild:
                     continue
-                update = Update(run.id, build, run.updated_at)
+                update = Update(run.id, build)
                 if live_run is None:
                     return update
                 try:
@@ -334,10 +334,32 @@ def newest_update(source: Publisher, live_run: int | None) -> Update | None:
                     if error.response.status_code != HTTPStatus.NOT_FOUND:
                         raise
                     return update
-    except (GitHubException, ValidationError) as error:
-        reason = f"HTTP {error.response.status_code}" if isinstance(error, RequestFailed) else type(error).__name__
-        raise GitHostError(f"Could not read the newest build of {source.repository} ({reason}). Try again in a minute.") from None
+    except RequestFailed as error:
+        raise GitHostError(explain_refusal(error, source.repository, signed_in=signed_in)) from None
+    except InvalidKeyError:
+        raise GitHostError("The signing key of Launchplane's GitHub App is not valid.") from None
+    except ValidationError:
+        raise GitHostError(f"GitHub's answer about {source.repository} was not readable.") from None
+    except GitHubException:
+        raise GitHostError("GitHub did not answer.") from None
     return None
+
+
+def explain_refusal(error: RequestFailed, repository: str, *, signed_in: bool) -> str:
+    status, headers = error.response.status_code, error.response.headers
+    if headers.get("x-ratelimit-remaining") == "0":
+        resets = datetime.fromtimestamp(int(headers.get("x-ratelimit-reset", 0)), UTC)
+        return f"GitHub's hourly limit is used up until {eastern_time(resets, datetime.now(UTC))}."
+    if status in (HTTPStatus.FORBIDDEN, HTTPStatus.UNPROCESSABLE_ENTITY) and signed_in:
+        return f"Its GitHub App can't read {repository}. The App needs read access to Actions, Contents and Pull requests."
+    if status == HTTPStatus.UNAUTHORIZED:
+        return "GitHub did not accept the sign-in of Launchplane's GitHub App."
+    if status == HTTPStatus.NOT_FOUND:
+        missing = (
+            "is not shared with Launchplane's GitHub App" if signed_in else "is private, and Launchplane has no GitHub App here"
+        )
+        return f"{repository} {missing}."
+    return f"GitHub answered with error {status}."
 
 
 def compare_with_live(client: GitHub[Any], source: Publisher, update: Update, commit: str, branch: str, live_run: int) -> Update:

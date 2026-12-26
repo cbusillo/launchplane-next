@@ -34,7 +34,6 @@ from .home import (
     jobs_off,
     observe,
     recovery_failed,
-    release_title,
     request_problem,
 )
 from .release_reviews import CHECKING_REVIEW, completed, live_invitation
@@ -48,20 +47,31 @@ ACTIVE = (Stands.WAITING, Stands.WORKING)
 USUAL_RESTART = timedelta(minutes=1)
 LIVE_UNKNOWN = "Launchplane can't tell which version is live."
 SITE_OFFLINE = "Site offline. Visitors see the maintenance page."
+BOT_OFFLINE = "Bot offline."
+
+
+def is_bot(product: models.BaseModel) -> bool:
+    return product_description(product.sudo()["description"]).single_instance
 
 
 def eastern(value: datetime, *, show_date: bool = False) -> str:
     return eastern_time(value.replace(tzinfo=value.tzinfo or UTC), datetime.now(UTC), show_date=show_date)
 
 
-def version(row: MoveRequest, *, observed_build: str = "") -> str:
+def first_release(row: MoveRequest) -> MoveRequest:
+    while earlier := row["rollback_to_id"] or row["settings_source_id"]:
+        row = earlier
+    return row
+
+
+def version_source(row: MoveRequest, *, observed_build: str = "") -> MoveRequest:
     build = observed_build or str(row.build)
-    source = row["rollback_to_id"] or row
+    source = first_release(row)
     review = source["release_review_id"]
     if review.temporary_hotfix:
         source = review["testing_id"]
     if source.lane == "testing" and source.work == Work.REFRESH:
-        source = source.search(
+        deployed = source.search(
             [
                 ("product_id", "=", source["product_id"].id),
                 ("lane", "=", "testing"),
@@ -72,17 +82,41 @@ def version(row: MoveRequest, *, observed_build: str = "") -> str:
             order="ended_at desc, id desc",
             limit=1,
         )
-    return release_title(source) or (
-        f"Update from {eastern(source.ended_at, show_date=True)}"
-        if isinstance(source.ended_at, datetime)
-        else "Update without a title"
+        return deployed or source
+    return source
+
+
+def day_and_time(value: datetime) -> tuple[str, str]:
+    full = eastern(value, show_date=True).removesuffix(" ET")
+    return full.partition(" at ")[0], full.replace(" at ", ", ")
+
+
+def went_live(row: MoveRequest) -> datetime:
+    return cast(datetime, row.ended_at or row["create_date"])
+
+
+def version_date(row: MoveRequest, *, observed_build: str = "") -> str:
+    source = version_source(row, observed_build=observed_build) if row.lane == "testing" else first_release(row)
+    at = went_live(source)
+    day, full = day_and_time(at)
+    near = source.search(
+        [
+            ("product_id", "=", source["product_id"].id),
+            ("lane", "=", "production"),
+            ("work", "=", Work.MOVE),
+            ("stands", "=", Stands.DONE),
+            ("rollback_to_id", "=", False),
+            ("settings_source_id", "=", False),
+            ("id", "!=", source.id),
+            ("ended_at", ">", at - timedelta(days=1)),
+            ("ended_at", "<", at + timedelta(days=1)),
+        ]
     )
+    return full if any(day_and_time(went_live(other))[0] == day for other in near) else day
 
 
-def production_version(row: MoveRequest) -> str:
-    if isinstance(row.ended_at, datetime):
-        return f"{version(row).rstrip('.')} · since {eastern(row.ended_at, show_date=True)}"
-    return version(row)
+def version(row: MoveRequest, *, observed_build: str = "") -> str:
+    return f"{version_date(row, observed_build=observed_build)} version"
 
 
 def observed_move(model: MoveRequest, product: Product, lane: str, check: LaneCheck | None) -> MoveRequest:
@@ -212,11 +246,15 @@ def work_line(row: MoveRequest, *, serving: bool = False) -> str:
         visible = row.sudo(flag=False)
         reason = "Updates are paused." if visible.wait_reason == RELEASE_HELD else visible.wait_reason or visible.client_progress
         return f"{reason} ({visible.next_actor})" if visible.next_actor else str(reason)
+    bot = is_bot(row["product_id"])
     if not serving and isinstance(row.release_pause_observed_at, datetime):
+        if bot:
+            return f"The bot has been offline since {eastern(row.release_pause_observed_at)} while it updates."
         return f"Visitors have seen “Back soon” since {eastern(row.release_pause_observed_at)} while the site updates."
     if row.release_switch_sent:
-        return "Checking that visitors can open the site."
-    backup = "The site is open while the backup runs." if serving else "Backing up before changing versions."
+        return "Checking that the bot answers." if bot else "Checking that visitors can open the site."
+    still_up = "The bot keeps running" if bot else "The site is open"
+    backup = f"{still_up} while the backup runs." if serving else "Backing up before changing versions."
     return backup if row.release_backup_task else "Preparing the update."
 
 
@@ -321,7 +359,7 @@ def offline_guidance(row: MoveRequest, *, handover: bool) -> tuple[str, bool]:
 def progress(row: MoveRequest, live: MoveRequest, confirmed_at: datetime | None, maintenance: bool) -> str:  # noqa: FBT001, RUF100
     rollback = bool(row["rollback_to_id"])
     if maintenance and rollback and retry_pending(row):
-        return f"Trying {version(row['rollback_of_id'])} again."
+        return f"Trying the {version(row['rollback_of_id'])} again."
     if row.stands in ACTIVE and not recovery_failed(row):
         return work_line(row, serving=bool(confirmed_at and not maintenance))
     return outcome_line(row, live, confirmed_at, maintenance=maintenance)
@@ -338,16 +376,16 @@ def outcome_line(row: MoveRequest, live: MoveRequest, confirmed_at: datetime | N
             "Release failed", row, failure_summary=True, target=version(row), previous=version(previous) if previous else ""
         ).reason
         if rollback and not maintenance and confirmed_at and live == previous:
-            return f"Couldn't go back. {reason} {version(live)} is still live."
+            return f"Couldn't go back. {reason} The {version(live)} is still live."
         closed = rollback and maintenance and not row.release_switch_sent and failed_to_reopen(row)
         return (
-            f"Site closed. Retry {version(previous)} or start a tested hotfix. {reason}" if closed else f"{action} failed. {reason}"
+            f"Offline. Retry the {version(previous)} or start a tested hotfix. {reason}" if closed else f"{action} failed. {reason}"
         )
     if row.stands == Stands.CANCELLED:
         stopped = f"{action} stopped."
         return f"{stopped} {request_problem('Check problem', row).reason}" if cancelled_with_earlier_problem(row) else stopped
     if row.stands == Stands.DONE and live.ids == row.ids and not confirmed_at:
-        return f"{action} finished. The site has not passed its public check."
+        return f"{action} finished. It has not passed its public check."
     return ""
 
 
@@ -435,7 +473,7 @@ class LaneRecovery(models.Model):
         if pending and release_can_retry(pending):
             retry_label = "this update"
         elif closed and closed.ids == pending.ids and rollback_can_retry(pending):
-            retry_label = version(pending["rollback_of_id"])
+            retry_label = f"the {version(pending['rollback_of_id'])}"
         elif not pending and live and fresh and fresh.serving and jobs_off(fresh) and release_can_retry(live):
             retry_label = "scheduled jobs"
         guidance, open_testing = (
@@ -513,6 +551,7 @@ class SiteActions(models.Model):
             "csrf": current.csrf_token(),
             "decision": action,
             "live": version(live) if live and (reading.confirmed or action == "rollback") else "",
+            "bot": is_bot(self),
             "maintenance": reading.maintenance,
         }
         if action == "rollback" and (target := reading.rollback) and target.id == previous:
@@ -536,6 +575,6 @@ class SiteActions(models.Model):
             kind = "release" if release_can_retry(pending) else "rollback"
             params.update(url=f"/requests/{pending.id}/{kind}/retry", target=reading.retry_label)
         else:
-            message = "This action is no longer available. Reload the site page."
+            message = "This action is no longer available. Reload this page."
             raise UserError(message)
         return {"type": "ir.actions.client", "tag": "launchplane.recovery", "params": params}
