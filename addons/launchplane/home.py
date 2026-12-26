@@ -757,14 +757,11 @@ def lane_surface(check: LaneCheck | None, unread: bool, move: MoveRequest, data:
     return surface or Surface("Healthy" if check else "")
 
 
-def lane_card(
-    product: Product, name: str, check: LaneCheck | None, surface: Surface, serving: MoveRequest, *, private: bool
-) -> dict[str, Any]:
+def lane_card(product: Product, name: str, check: LaneCheck | None, surface: Surface, *, private: bool) -> dict[str, Any]:
     if check and surface.label == "Healthy" and not fresh_observation(check.at, datetime.now(UTC)):
         surface = Surface("Stuck", "Last check is stale.")
     address = check.address if check else None
     match = PREVIEW.fullmatch(name)
-    server = check.active if check and check.serving else None
     url = (
         public_lane_url(address.public_host or address.web_address) if not private and address and address.sends_to_container else ""
     )
@@ -781,7 +778,6 @@ def lane_card(
         "request": {"id": surface.request_id, "reason": surface.reason, "actor": surface.next_actor} if surface.request_id else None,
         "checked": check.at.isoformat() if address and address.answers is not None and check else None,
         "observed": check.at.isoformat() if check else None,
-        "serving": serving.display_name if serving and server else "",
         "url": url,
     }
 
@@ -855,7 +851,8 @@ def product_row(
         serving = generations.get((product_id, str(active.generation)), fallback) if active else fallback
         failed = last if failed_over_previous(check, last, serving) else None
         surface = lane_surface(check, unread, moves.get(key, fallback), lane_data, failed)
-        cards[name] = lane_card(product, name, check, surface, serving, private=description.single_instance)
+        cards[name] = lane_card(product, name, check, surface, private=description.single_instance)
+        cards[name]["serving"] = serving.display_name if serving and check and check.serving else ""
 
     testing, production = cards.pop("testing"), cards.pop("production")
     details = product.sudo() if is_watch_viewer(product.env) else product
@@ -871,7 +868,9 @@ def product_row(
         )
     ):
         production = public_card(production, target, public)
-    previews_unread = not cards and host and (observed.unavailable or host.name in observed.failed_hosts)
+    preview = {"label": "", "reason": ""}
+    if not cards and host and (observed.unavailable or host.name in observed.failed_hosts):
+        preview = {"label": "Stuck", "reason": "Host check unavailable"}
     backup = (
         describe_backup(
             details.backup_binding or "",
@@ -898,7 +897,7 @@ def product_row(
         "testing": testing,
         "production": production,
         "previews": list(cards.values()),
-        "preview": {"label": "Stuck", "reason": "Host check unavailable"} if previews_unread else {"label": "", "reason": ""},
+        "preview": preview,
         **backup,
     }
 
