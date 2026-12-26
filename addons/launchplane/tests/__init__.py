@@ -18,6 +18,7 @@ from . import (
     test_running,
     test_seats,
     test_signin,
+    test_site_backups,
     test_sites,
     test_views,
 )
@@ -42,6 +43,7 @@ __all__ = [
     "test_running",
     "test_seats",
     "test_signin",
+    "test_site_backups",
     "test_sites",
     "test_views",
 ]

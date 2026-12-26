@@ -22,6 +22,8 @@ class BackupFacts(BaseModel, extra="forbid", frozen=True):
     release_settings: str | None = None
     database_build: str | None = Field(default=None, exclude_if=lambda value: value is None)
     capture: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    # A person chose this backup to look around in Testing. It never proves a release.
+    opened: bool = Field(default=False, exclude_if=lambda value: not value)
 
     @property
     def snapshot_name(self) -> str:
@@ -44,6 +46,8 @@ class Snapshot:
 
     def is_from_production(self, source: RunningInstance | BackupFacts) -> bool:
         facts = self.facts
+        if facts.opened:
+            return False
         return source.lane == facts.lane == "production" and (
             facts.product,
             facts.data_set,

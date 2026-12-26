@@ -446,3 +446,49 @@ def test_existing_release_snapshot_is_checked_even_when_another_guest_starts_a_b
         assert guest.snapshot(facts.snapshot_name, facts) is None
     assert all(call.args[0] == "GET" for call in exchange.call_args_list)
     busy.assert_not_called()
+
+
+def test_a_person_can_open_a_scheduled_backup_that_no_release_may_use(guest: GuestBackup, facts: BackupFacts) -> None:
+    expected = facts.model_copy(update={"registration": 19, "build": "", "release_build": None})
+    noted = facts.model_copy(update={"registration": 19})
+    notes = RELEASE_NOTES + base64.urlsafe_b64encode(noted.model_dump_json().encode()).decode()
+    scheduled = {"vmid": guest.vmid, "volid": f"pbs:backup/ct/{guest.vmid}/scheduled", "ctime": 1700000000, "size": 1024}
+    release = scheduled | {"volid": f"pbs:backup/ct/{guest.vmid}/release", "notes": notes}
+    damaged = scheduled | {"volid": f"pbs:backup/ct/{guest.vmid}/damaged", "verification": {"state": "failed"}}
+    unfinished = scheduled | {"volid": f"pbs:backup/ct/{guest.vmid}/unfinished", "size": 0}
+    with patch.object(guest, "ask", return_value=[scheduled, release, damaged, unfinished]):
+        assert guest.checked_archives(19) == []
+        opened = guest.opened_backup(str(scheduled["volid"]), expected)
+        assert opened is not None
+        assert guest.still_lists(opened)
+        from_release = guest.opened_backup(str(release["volid"]), expected)
+        assert from_release is not None
+        assert guest.still_lists(from_release)
+        for missing in (damaged, unfinished, scheduled | {"volid": "pbs:backup/ct/999/foreign"}):
+            assert guest.opened_backup(str(missing["volid"]), expected) is None
+    assert not from_release.is_from_production(noted)
+    with patch.object(guest, "ask", return_value=[]):
+        assert not guest.still_lists(opened)
+
+
+def test_a_backup_without_the_sites_data_folder_is_not_offered_to_testing(guest: GuestBackup, facts: BackupFacts) -> None:
+    listed = {"vmid": guest.vmid, "volid": f"pbs:backup/ct/{guest.vmid}/scheduled", "ctime": 1700000000, "size": 1024}
+    with patch.object(guest, "ask", return_value=[listed]):
+        opened = guest.opened_backup(str(listed["volid"]), facts)
+    assert opened is not None
+    root = "/root.pxar.didx"
+    tree = {"/": ["root.pxar.didx"], root: ["srv"], f"{root}/srv": ["launchplane"], f"{root}/srv/launchplane": ["data"]}
+
+    def ask(_method: str, _path: str, *, volume: str, filepath: str) -> list[dict[str, object]]:
+        folder = filepath if filepath == "/" else base64.b64decode(filepath).decode()
+        if volume != opened.name or folder not in tree:
+            pytest.fail("Proxmox answers a missing folder with a server error.")
+        return [{"text": name, "leaf": 0} for name in tree[folder]]
+
+    with patch.object(guest, "ask", side_effect=ask):
+        tree[f"{root}/srv/launchplane/data"] = ["original"]
+        assert guest.holds_data(opened)
+        tree[f"{root}/srv/launchplane/data"] = ["another"]
+        assert not guest.holds_data(opened)
+        tree[f"{root}/srv"] = []
+        assert not guest.holds_data(opened)

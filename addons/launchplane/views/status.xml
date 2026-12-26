@@ -97,7 +97,7 @@
                 <summary>Technical details</summary>
                 <group><field name="product_id" invisible="not product_id"/><field name="product" invisible="product_id"/>
                     <field name="lane_id" invisible="not lane_id"/><field name="lane" invisible="lane_id"/>
-                    <field name="work"/><field name="build"/>
+                    <field name="work"/><field name="build"/><field name="backup" invisible="not backup"/>
                     <field name="stands" string="Status"/><field name="asked_by"/>
                     <field name="asked_by_id" groups="base.group_system,launchplane.group_director" invisible="not asked_by_id"/>
                     <field name="override_reason" invisible="not override_reason"/>

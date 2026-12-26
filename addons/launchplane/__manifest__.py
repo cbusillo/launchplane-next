@@ -26,6 +26,7 @@
             "launchplane/static/src/key_reminders/*",
             "launchplane/static/src/lane_placement/*",
             "launchplane/static/src/recovery/*",
+            "launchplane/static/src/site_backups/*",
         ],
         "web.assets_frontend": [
             "launchplane/static/src/preview_entry.scss",

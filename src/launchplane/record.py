@@ -102,6 +102,7 @@ class Asked(BaseModel, frozen=True):
     release_source: str | None = Field(default=None, exclude_if=lambda value: value is None)
     release_asked_by_id: int | None = Field(default=None, exclude_if=lambda value: value is None)
     legacy_import: str | None = Field(default=None, pattern=f"^{DIGEST}$", exclude_if=lambda value: value is None)
+    backup: str | None = Field(default=None, pattern=r"^\S+$", exclude_if=lambda value: value is None)
 
     # What the caller named, which a key is held to: a run names its build.
     def named(self) -> Asked:
@@ -327,7 +328,7 @@ def key_reused(written: Request) -> Refused:
 
 def said(asked: Asked) -> list[JsonValue]:
     values: list[JsonValue] = [asked.product, asked.lane, asked.work.value, asked.build, asked.delete_data_set, asked.run]
-    private = (asked.override_reason, asked.release_changes, asked.release_source, asked.legacy_import)
+    private = (asked.override_reason, asked.release_changes, asked.release_source, asked.legacy_import, asked.backup)
     return [*values, *[value for value in private if value is not None]]
 
 

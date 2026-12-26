@@ -529,7 +529,7 @@ def requested_release(row: MoveRequest, build: str, *, linked: bool = False) -> 
             if row.release_changes and (row["asked_by_id"] or row["release_asked_by_id"]) and row.build == build
             else row.browse()
         )
-    if row.work != Work.REFRESH:
+    if row.work != Work.REFRESH or row.backup or row.legacy_import:
         return row.browse()
     intent = row.search(
         [

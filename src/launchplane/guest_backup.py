@@ -92,6 +92,14 @@ class Archive(BaseModel):
     notes: str | None = None
     verification: Verification | None = None
 
+    @property
+    def created(self) -> datetime:
+        return datetime.fromtimestamp(self.ctime, UTC)
+
+    @property
+    def failed(self) -> bool:
+        return self.verification is not None and self.verification.state == "failed"
+
     def release(self) -> Snapshot | None:
         if self.notes is None or not self.notes.startswith(RELEASE_NOTES):
             return None
@@ -99,7 +107,7 @@ class Archive(BaseModel):
             facts = BackupFacts.model_validate_json(base64.urlsafe_b64decode(self.notes.removeprefix(RELEASE_NOTES)))
         except ValueError:
             return None
-        return Snapshot(self.volid, self.volid, datetime.fromtimestamp(self.ctime, UTC), facts)
+        return Snapshot(self.volid, self.volid, self.created, facts)
 
 
 class ReleaseWindow(NamedTuple):
@@ -179,28 +187,57 @@ class GuestBackup:
                 snapshots.append(replace(snapshot, received=True))
         return sorted(snapshots, key=lambda entry: (entry.created, entry.name), reverse=True)
 
+    def finished_archives(self) -> list[Archive]:
+        finished = [archive for archive in self.archives() if archive.size > 0]
+        return sorted(finished, key=lambda archive: (archive.ctime, archive.volid), reverse=True)
+
+    # The host's scheduled backups carry no release notes, so the caller names the data to look for.
+    def opened_backup(self, volume: str, expected: BackupFacts) -> Snapshot | None:
+        archive = next((each for each in self.finished_archives() if each.volid == volume and not each.failed), None)
+        if archive is None:
+            return None
+        return Snapshot(volume, volume, archive.created, expected.model_copy(update={"opened": True}), received=True)
+
+    # Proxmox answers a missing folder like an outage, so look for each folder in the one above it.
+    def holds_data(self, snapshot: Snapshot) -> bool:
+        folder = f"/{self.archive_root(snapshot.name)}"
+        for name in ("srv", "launchplane", "data", snapshot.facts.data_set):
+            if not any(name == found for found, _ in self.archived_entries(snapshot.name, folder)):
+                return False
+            folder = f"{folder}/{name}"
+        return True
+
+    def archived_entries(self, volume: str, folder: str) -> list[tuple[object, object]]:
+        path = folder if folder == "/" else base64.b64encode(folder.encode()).decode()
+        root = f"{self.node}/storage/{self.storage}/file-restore/list"
+        entries = TypeAdapter(list[dict[str, object]]).validate_python(self.ask("GET", root, volume=volume, filepath=path))
+        return [(entry.get("text"), entry.get("leaf")) for entry in entries]
+
+    def archive_root(self, volume: str) -> str:
+        names = ("root.mpxar.didx", "root.pxar.didx")
+        folders = {name for name, leaf in self.archived_entries(volume, "/") if leaf in (False, 0)}
+        roots = [name for name in names if name in folders]
+        if len(roots) != 1:
+            raise GuestBackupError("PBS did not identify one archived LXC filesystem.")
+        return roots[0]
+
+    def still_lists(self, snapshot: Snapshot) -> bool:
+        facts = snapshot.facts
+        if facts.opened:
+            return self.opened_backup(snapshot.name, facts) == snapshot
+        return facts.registration is not None and any(
+            snapshot.matches(checked) and snapshot.name == checked.name for checked in self.checked_archives(facts.registration)
+        )
+
     @contextmanager
     def restore_data(self, snapshot: Snapshot) -> Generator[Iterator[bytes]]:
         facts = snapshot.facts
         if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", facts.data_set):
             raise GuestBackupError("The checked archive does not identify a data set to restore.")
-        if facts.registration is None or not any(
-            snapshot.matches(checked) and snapshot.name == checked.name for checked in self.checked_archives(facts.registration)
-        ):
+        if not self.still_lists(snapshot):
             raise GuestBackupError("PBS no longer reports the exact checked archive.")
         root = f"{self.node}/storage/{self.storage}/file-restore"
-        entries = TypeAdapter(list[dict[str, object]]).validate_python(
-            self.ask("GET", f"{root}/list", volume=snapshot.name, filepath="/")
-        )
-        roots: set[str] = set()
-        for entry in entries:
-            name = entry.get("text")
-            if isinstance(name, str) and name in ("root.mpxar.didx", "root.pxar.didx") and entry.get("leaf") in (False, 0):
-                roots.add(name)
-        if len(roots) != 1:
-            raise GuestBackupError("PBS did not identify one archived LXC filesystem.")
-        [archive_root] = roots
-        path = f"/{archive_root}/srv/launchplane/data/{facts.data_set}/plain"
+        path = f"/{self.archive_root(snapshot.name)}/srv/launchplane/data/{facts.data_set}/plain"
         try:
             with self.session.get(
                 f"{self.origin}/api2/json{root}/download",
