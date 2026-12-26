@@ -22,6 +22,7 @@ from .release_reviews import browser_session, render_review, review_for, unavail
 from .release_start import is_unchanged
 from .requests import MoveRequest, records
 from .reviews import ReleaseReview
+from .store import RequestStore
 
 BAR_SCOPE: Final = "launchplane-client-bar"
 # A release can wait up to 15 days for a time outside business hours. The review itself ends the pass sooner.
@@ -170,9 +171,10 @@ class ClientBar(http.Controller):
         except NotFound:
             return unavailable_release()
         origin = reader_origin(review)
-        if not origin or release_stage(review)[0] != "ready":
+        is_odoo = bool(RequestStore.description(review["product_id"].sudo()).odoo)
+        if not is_odoo or not origin or release_stage(review)[0] != "ready":
             return http.Response(status=HTTPStatus.SEE_OTHER, headers={"Location": f"/release-reviews/{number}"})
-        landing = next((change["path"] for change in list_changes(review) if change["path"]), "/")
+        landing = next((change["path"] for change in list_changes(review) if change["path"]), "/odoo")
         # The part after # stays in the browser, so the pass reaches no server log.
         passed = urlencode({"pass": sign_pass(review), "to": landing})
         response = http.Response(status=HTTPStatus.SEE_OTHER, headers={"Location": f"{origin}/environment_banner/review#{passed}"})

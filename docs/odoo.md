@@ -353,7 +353,7 @@ read the relay receipt and the Odoo queue before retrying that message. Delivery
 
 A Client's own Testing site can show one release while they try it. The site only shows it: Accept and Reject happen on Launchplane, in the Client's signed-in session.
 
-`GET /release-reviews/<number>/testing` checks that the signed-in person is the Client who was asked. It then sends them to `https://<testing>/environment_banner/review#pass=<pass>&to=<path>`. The pass names one review, can only read, and stops working when the review ends. If the review can no longer be answered, the Client goes to `/release-reviews/<number>`, the page for that one review.
+`GET /release-reviews/<number>/testing` checks that the signed-in person is the Client who was asked. It then sends them to `https://<testing>/environment_banner/review#pass=<pass>&to=<path>`. The pass names one review, can only read, and stops working when the review ends. The path is `/odoo` until a change names its own page, because the banner shows only in the back office. If the product is not Odoo, or the review can no longer be answered, the Client goes to `/release-reviews/<number>`, the page for that one review.
 
 The browser asks `GET /client-bar` with `Authorization: Bearer <pass>` and no cookies. Only a page on that product's Testing address can read the answer.
 

@@ -17,7 +17,7 @@ from .. import client_bar, requests
 from ..reports import Product
 from ..requests import MoveRequest, records
 from ..reviews import ReleaseReview
-from .test_release_reviews import BASELINE, BUILD
+from .test_release_reviews import BASELINE, BUILD, ODOO_DESCRIPTION
 
 TESTING = "https://testing.bikes.example"
 
@@ -40,7 +40,7 @@ class TestClientBar(HttpCase):
                     "responsible_id": cls.env.uid,
                     "public_address": "https://bikes.example",
                     "testing_address": TESTING,
-                    "description": {"database": {"image": "postgres:18"}},
+                    "description": ODOO_DESCRIPTION,
                 }
             ]
         )
@@ -98,7 +98,9 @@ class TestClientBar(HttpCase):
         landing = urlsplit(sent.headers["Location"])
         self.assertEqual(f"{landing.scheme}://{landing.netloc}", TESTING)
         self.assertFalse(landing.query)
-        self.assertEqual(self._ask(parse_qs(landing.fragment)["pass"][0]).json()["stage"], "ready")
+        sent_on = parse_qs(landing.fragment)
+        self.assertEqual(sent_on["to"], ["/odoo"])
+        self.assertEqual(self._ask(sent_on["pass"][0]).json()["stage"], "ready")
         refused = self._open(self.other, f"/release-reviews/{self.review.id}/testing")
         self.assertEqual((refused.status_code, "Location" in refused.headers), (404, False))
 
@@ -187,6 +189,11 @@ class TestClientBar(HttpCase):
         sent = self._open(self.client, f"/release-reviews/{self.review.id}/testing")
         self.assertEqual(urlsplit(sent.headers["Location"]).path, f"/release-reviews/{self.review.id}")
         self.assertNotIn(TESTING, sent.headers["Location"])
+
+    def test_a_site_without_the_odoo_banner_opens_the_release_page(self) -> None:
+        self.product.sudo().description = {"database": {"image": "postgres:18"}}
+        sent = self._open(self.client, f"/release-reviews/{self.review.id}/testing")
+        self.assertEqual(urlsplit(sent.headers["Location"]).path, f"/release-reviews/{self.review.id}")
 
     def test_a_testing_address_with_a_path_still_matches_the_browser(self) -> None:
         self.product.sudo().testing_address = "https://Testing.Bikes.example:443/shop/"
