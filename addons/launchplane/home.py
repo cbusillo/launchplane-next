@@ -126,12 +126,8 @@ class ManagedCheck(Result):
     generation: str | None = None
 
 
-def production_targets(env: api.Environment) -> dict[int, Target]:
-    return with_managed_targets(env, public_targets(env))
-
-
-def with_managed_targets(env: api.Environment, public: dict[int, Target]) -> dict[int, Target]:
-    targets = public.copy()
+def production_targets(env: api.Environment, public: dict[int, Target] | None = None) -> dict[int, Target]:
+    targets = public_targets(env) if public is None else public.copy()
     lanes = records(env, LaneRegistration).search(
         [("name", "=", "production"), ("product_id.production_use", "=", LIVE), ("product_id.name", "!=", CONTROL_PRODUCT)]
     )
@@ -140,7 +136,7 @@ def with_managed_targets(env: api.Environment, public: dict[int, Target]) -> dic
         host: HostRecord = lane["host_id"] or default
         host_id = host.ids[0] if host else 0
         number = lane["product_id"].id
-        site = public.get(number) or Target(f"host:{host_id}", "production")
+        site = targets.get(number) or Target(f"host:{host_id}", "production")
         targets[number] = ManagedTarget(site.address, site.health_path, host_id)
     return targets
 
@@ -224,7 +220,7 @@ def save_public_checks(
             and (since := row.previous_observed)
         ):
             downtime[number] = at - since
-        latest_values = values | alert_values(row if same else None, result, gap, at)
+        latest_values = values | alert_values(row if same or isinstance(target, ManagedTarget) else None, result, gap, at)
         if row:
             row.write(latest_values)
         else:
@@ -433,23 +429,26 @@ def sample_public_checks(registry: Registry, stopped: Event, previous_sweep: dat
     with registry.cursor() as cursor:
         env = api.Environment(cursor, SUPERUSER_ID, {})
         public = public_targets(env)
-        targets = with_managed_targets(env, public)
+        targets = production_targets(env, public)
         last_attempt = {
             number: at.replace(tzinfo=UTC)
             for number, row in latest_public_checks(env, list(targets)).items()
             if (at := row.observed)
         }
-    results: dict[int, Result] = {}
-    if public and not stopped.is_set():
-        order = sorted(public, key=lambda number: last_attempt.get(number, datetime.min.replace(tzinfo=UTC)))
+
+    def probe(numbers: Collection[int]) -> dict[int, Result]:
+        if not numbers or stopped.is_set():
+            return {}
+        order = sorted(numbers, key=lambda number: last_attempt.get(number, datetime.min.replace(tzinfo=UTC)))
         # noinspection PyBroadException
         try:
-            results = asyncio.run(check_products({number: public[number] for number in order}))
+            return asyncio.run(check_products({number: public[number] for number in order}))
         except Exception:
             _logger.exception("The public production sweep failed.")
-            results = {number: Result(Outcome.STUCK, "Public check unavailable") for number in public}
-        external = {n: result for n, result in results.items() if not isinstance(targets[n], ManagedTarget)}
-        record_production_checks(registry, public, external, stopped)
+            return {number: Result(Outcome.STUCK, "Public check unavailable") for number in numbers}
+
+    external = [n for n in public if not isinstance(targets[n], ManagedTarget)]
+    record_production_checks(registry, public, probe(external), stopped)
     by_host: dict[int, dict[int, Target]] = defaultdict(dict)
     for number, target in targets.items():
         if isinstance(target, ManagedTarget):
@@ -457,10 +456,12 @@ def sample_public_checks(registry: Registry, stopped: Event, previous_sweep: dat
     for host_id, lanes in by_host.items():
         if stopped.is_set():
             break
+        sites = lanes.keys() & public.keys()
+        results = probe(sites)
         with registry.cursor() as cursor:
             env = api.Environment(cursor, SUPERUSER_ID, {})
             managed_results = read_managed_checks(env, host_id, lanes)
-        for number in lanes.keys() & public.keys():
+        for number in sites:
             managed_results[number] = combined_check(managed_results[number], results.get(number))
         record_production_checks(registry, lanes, managed_results, stopped, previous_sweep)
 
@@ -871,7 +872,7 @@ def product_row(
         and (
             "production" not in registered
             or production["label"] == Outcome.HEALTHY
-            or (production["label"] == Outcome.STUCK and public and public.outcome == Outcome.DOWN)
+            or (public and public.outcome == Outcome.DOWN and production["label"] not in {"Paused", "Deploying", Outcome.DOWN})
         )
     ):
         production = public_card(production, target, public)

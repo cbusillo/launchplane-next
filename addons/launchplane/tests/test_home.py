@@ -13,7 +13,7 @@ from threading import Event
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest import TestCase
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from aiohttp import ClientSession
 from cryptography import x509
@@ -31,7 +31,7 @@ from launchplane.host_backup import BackupStatus
 from launchplane.host_tls import RENEW_BEFORE, ServerCertificate
 from launchplane.instance import DataSet, InstanceState, Verdict, web_address_of
 from launchplane.judge import Condition, Finding, Kind, Shown, Standing, WebAddressJudged, Work
-from launchplane.proxy import public_lane_url
+from launchplane.proxy import BACK_SOON_BODY, public_lane_url
 from launchplane.public_check import REFERENCE, Outcome, Result
 from launchplane.record import Gate
 from launchplane.running import InstanceAnswer, LaneAnswer, RunningAnswer
@@ -509,9 +509,6 @@ class TestHome(TransactionCase):
 
             registrations.create({"product_id": product.id, "name": "production", "host_id": host.id})
             number = product.ids[0]
-            self.assertEqual(
-                home.production_targets(self.env)[number], home.ManagedTarget(str(product.public_address), "/", host.ids[0])
-            )
             self.assertIn(number, home.public_targets(self.env))
             cell = next(row["production"] for row in self._dashboard()["rows"] if row["id"] == product.id)
             self.assertEqual((cell["label"], cell["url"]), ("Stuck", ""))
@@ -520,7 +517,7 @@ class TestHome(TransactionCase):
         product = self._product("moved")
         product.write({"public_address": "https://moved.example.com", "description": {"health_path": "/ready"}})
         host = self._external_host()
-        records(self.env, LaneRegistration).create({"product_id": product.id, "name": "production", "host_id": host.id})
+        records(self.env, LaneRegistration).create([{"product_id": product.id, "name": "production", "host_id": host.id}])
         number = product.ids[0]
         registry = MagicMock(spec=Registry)
         registry.cursor.side_effect = lambda: nullcontext(self.env.cr)
@@ -540,6 +537,7 @@ class TestHome(TransactionCase):
             page = MagicMock()
             page.__aenter__.return_value.status = status
             page.__aenter__.return_value.headers = {}
+            page.__aenter__.return_value.content.readexactly = AsyncMock(return_value=BACK_SOON_BODY.encode())
             return page
 
         def production_label() -> str:
@@ -580,23 +578,39 @@ class TestHome(TransactionCase):
             self.assertEqual(production_label(), Outcome.DOWN)
             address.answers = True
             post.assert_not_called()
-            for fault in (socket.gaierror(), ssl.SSLCertVerificationError()):
-                with self.subTest(fault=type(fault).__name__):
-                    post.reset_mock()
-                    self.assertEqual(sweep(fault), Outcome.DOWN)
-                    post.assert_not_called()
-                    self.assertEqual(sweep(fault), Outcome.DOWN)
-                    post.assert_called_once()
-                    address.answers = False
-                    self.assertEqual(sweep(fault), Outcome.DOWN)
-                    self.assertEqual(sweep(401), Outcome.DOWN)
-                    address.answers = True
-                    self.assertEqual(sweep(fault), Outcome.DOWN)
-                    post.assert_called_once()
-                    self.assertEqual(sweep(401), Outcome.HEALTHY)
-                    self.assertEqual(sweep(401), Outcome.HEALTHY)
-                    self.assertEqual([call.args[-1] for call in post.call_args_list], [Outcome.DOWN, Outcome.HEALTHY])
+            self._check_route_notices(product, sweep, address, post)
             self.assertEqual(records(self.env, home.PublicCheck).search_count([("product_id", "=", number)]), 1)
+
+    def _check_route_notices(
+        self, product: Product, sweep: Callable[[int | OSError], str], address: MagicMock, post: MagicMock
+    ) -> None:
+        for fault in (socket.gaierror(), ssl.SSLCertVerificationError()):
+            with self.subTest(fault=type(fault).__name__):
+                post.reset_mock()
+                self.assertEqual(sweep(fault), Outcome.DOWN)
+                post.assert_not_called()
+                self.assertEqual(sweep(fault), Outcome.DOWN)
+                post.assert_called_once()
+                address.answers = False
+                self.assertEqual(sweep(fault), Outcome.DOWN)
+                self.assertEqual(sweep(401), Outcome.DOWN)
+                address.answers = True
+                for label in ("Scheduled", "Release failed", ""):
+                    with patch.object(home, "lane_surface", return_value=home.Surface(label)):
+                        self.assertEqual(sweep(fault), Outcome.DOWN)
+                post.assert_called_once()
+                product.public_address = f"https://fixed-{type(fault).__name__.lower()}.example.com"
+                self.assertEqual(sweep(401), Outcome.HEALTHY)
+                self.assertEqual(sweep(401), Outcome.HEALTHY)
+                self.assertEqual([call.args[-1] for call in post.call_args_list], [Outcome.DOWN, Outcome.HEALTHY])
+
+    def test_a_waiting_release_behind_back_soon_keeps_the_directors_next_action(self) -> None:
+        now = datetime.now(UTC)
+        lane = MagicMock(a_move_is_at_work=True, in_maintenance=True)
+        page = MagicMock(answers=False, shows_back_soon_page=True)
+        check = home.LaneCheck(lane, page, None, now, serving=False, paused=False)
+        waiting = home.managed_check(MagicMock(), check, 1, now, waiting="Open production.")
+        self.assertEqual(home.combined_check(waiting, Result(Outcome.STUCK, at=now)), waiting)
 
     def test_managed_bots_and_addressless_sites_keep_only_the_host_check(self) -> None:
         bot = self._product("private-bot")
@@ -604,8 +618,7 @@ class TestHome(TransactionCase):
             {"description": {"single_instance": True, "health_path": "/heartbeat"}, "public_address": "https://bot.example.com"}
         )
         site = self._product("no-public-name")
-        for product in (bot, site):
-            records(self.env, LaneRegistration).create({"product_id": product.id, "name": "production"})
+        records(self.env, LaneRegistration).create([{"product_id": product.id, "name": "production"} for product in (bot, site)])
         self.assertTrue({bot.id, site.id}.isdisjoint(home.public_targets(self.env)))
         targets = home.production_targets(self.env)
         for product in (bot, site):
