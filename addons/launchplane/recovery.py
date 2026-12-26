@@ -37,10 +37,10 @@ from .home import (
     release_title,
     request_problem,
 )
-from .release_reviews import completed
+from .release_reviews import CHECKING_REVIEW, completed, live_invitation
 from .reports import LIVE, Product, release_hold_revision
 from .requests import MoveRequest, records
-from .reviews import ReleaseReview
+from .reviews import RELEASE_REJECTED
 from .rollback import signed_in_director
 from .store import RequestStore
 
@@ -142,14 +142,17 @@ def planned(row: MoveRequest) -> bool:
 
 def opened_release(row: MoveRequest) -> dict[str, Any]:
     answer: dict[str, Any] = row["answer"] or {}
-    return (answer.get("release_review") or {}) if row.lane == "testing" and row.stands == Stands.DONE else {}
+    saved = answer.get("release_review")
+    if not saved or row.lane != "testing" or row.stands != Stands.DONE:
+        return {}
+    step: dict[str, Any] = live_invitation(row, saved)
+    if step.get("waiting") == CHECKING_REVIEW:
+        return step | {name: saved.get(name) for name in ("waiting", "next_actor")}
+    return step
 
 
 def next_release_request(row: MoveRequest) -> MoveRequest:
     step = opened_release(row)
-    review = records(row.env(su=True), ReleaseReview).browse(step.get("review") or []).exists()
-    if review:
-        return review._request().with_env(row.env)  # pyright: ignore[reportPrivateUsage]
     return records(row.env, MoveRequest).browse(step.get("request") or step.get("refresh") or []).exists() - row
 
 
@@ -157,6 +160,8 @@ def release_step(row: MoveRequest) -> str:
     step = opened_release(row)
     if next_release_request(row):
         return "The release continues in the next request."
+    if step.get("decision") == "reject":
+        return RELEASE_REJECTED
     if waiting := step.get("waiting"):
         return f"{waiting} ({step['next_actor']})" if step.get("next_actor") else str(waiting)
     return f"{row['release_client_id'].display_name} has the review." if step.get("review") else ""
@@ -181,7 +186,7 @@ def work_line(row: MoveRequest, *, serving: bool = False) -> str:
 
 RELEASE_STEPS = ("release_pause_observed_at", "release_backup_task", "release_switch_sent", "release_verdict")
 WORK_STEPS = ("stands", "waiting_for", "needs_operator", "retry_at", "error", "ended_at")
-PROGRESS_FIELDS = (*RELEASE_STEPS, *WORK_STEPS, "cancel_asked_at", "cancel_refused")
+PROGRESS_FIELDS = (*RELEASE_STEPS, *WORK_STEPS, "answer", "cancel_asked_at", "cancel_refused")
 
 
 class RequestProgress(models.Model):

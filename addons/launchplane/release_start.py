@@ -19,11 +19,20 @@ from .inventory import InventoryUnavailable, read_from_host
 from .merges import client_note, note_title
 from .moves import admit_request
 from .people import visible_products
-from .recovery import ACTIVE, LIVE_UNKNOWN, eastern, next_release_request, observed_move, open_form, production_version
+from .recovery import (
+    ACTIVE,
+    LIVE_UNKNOWN,
+    eastern,
+    next_release_request,
+    observed_move,
+    open_form,
+    opened_release,
+    production_version,
+)
 from .release_reviews import REVIEW_LIMIT, review_expired
-from .reports import LIVE, PRELAUNCH, Product
+from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
 from .requests import MoveRequest, records
-from .reviews import ReleaseReview, current_review, has_standing_acceptance
+from .reviews import RELEASE_REJECTED, ReleaseReview, current_review, has_standing_acceptance
 from .store import RequestStore
 
 RELEASE_LANES = ("testing", "production")
@@ -72,11 +81,26 @@ def describe_next_step(product: Product) -> str:
     return f"{first} When its checks pass, the site updates {when} and shows Back soon briefly."
 
 
-def open_client_review(product: Product, build: str) -> ReleaseReview:
-    reviews = records(product.env(su=True), ReleaseReview)
-    review = current_review(reviews, product, product["client_id"])
-    waiting = review and not review.decision and review.build == build and not review_expired(review)
-    return review if waiting and not has_standing_acceptance(product) else reviews.browse()
+def client_answer(product: Product, build: str) -> dict[str, object]:
+    client = product["client_id"]
+    review = current_review(records(product.env(su=True), ReleaseReview), product, client)
+    if has_standing_acceptance(product) or review.build != build:
+        return {}
+    if review.decision == "reject":
+        return {"blocked": RELEASE_REJECTED}
+    if review.decision or review_expired(review):
+        return {}
+    asked = records(product.env(su=True), MoveRequest).search(
+        [
+            ("product_id", "=", product.id),
+            ("lane", "=", "testing"),
+            ("build", "=", build),
+            ("saved_release_changes", "!=", False),
+        ],
+        order="id desc",
+        limit=1,
+    )
+    return {"blocked": f"{client.display_name} has the review for this build.", "request_id": asked.id}
 
 
 def latest_request(product: Product, *stands: Stands) -> MoveRequest:
@@ -108,12 +132,10 @@ def newest_release(product: Product, live: LiveVersion) -> dict[str, object]:
     if source is None:
         return {"blocked": "This product names no publishing workflow, so its newest build is unknown."}
     update = newest_update(source, live.run)
-    if update is None or not update.newer or update.build == live.build:
+    first_live = product.production_use == FIRST_LIVE_RELEASE
+    if update is None or not (first_live or (update.newer and update.build != live.build)):
         return {"blocked": "Nothing newer is ready to release."}
-    if review := open_client_review(product, update.build):
-        waiting = f"{review['client_id'].display_name} has the review for this build."
-        return {"blocked": waiting, "request_id": review["testing_id"].id}
-    return offer(product, update)
+    return client_answer(product, update.build) or offer(product, update)
 
 
 def read_release(product: Product) -> dict[str, object]:
@@ -177,9 +199,12 @@ class ReleaseRequest(models.Model):
 
     def _compute_release_next(self) -> None:
         for row in records(self.env, MoveRequest).browse(self.ids):
+            step = opened_release(row)
             row["release_next_id"] = next_release_request(row)
+            row["release_unsettled"] = bool(step) and not step.get("request") and step.get("decision") != "reject"
 
     release_next_id = fields.Many2one("launchplane.request", compute=_compute_release_next, groups="base.group_system")
+    release_unsettled = fields.Boolean(compute=_compute_release_next, groups="base.group_system")
 
     def action_follow_release(self) -> dict[str, Any]:
         self.ensure_one()

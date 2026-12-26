@@ -20,6 +20,7 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
 from githubkit import GitHub
+from githubkit.exception import RequestFailed
 
 from launchplane import git_host
 from launchplane.git_host import (
@@ -635,13 +636,18 @@ def test_an_update_is_the_newest_published_run_and_what_merged_since_the_live_on
     if signed_in:
         (tmp_path / "installation-id").write_text("42")
     monkeypatch.setattr(git_host, "reader" if signed_in else "public_reader", MagicMock(return_value=nullcontext(client)))
-    monkeypatch.setattr(git_host, "verify_run", MagicMock(side_effect=[failure, build_of(RUN)] * 2))
+    monkeypatch.setattr(git_host, "verify_run", MagicMock(side_effect=[failure, build_of(RUN)] * 3))
     image = ProductionBuild(ready.id, 1, build_of(RUN))
-    monkeypatch.setattr(git_host, "production_build", MagicMock(side_effect=[failure, image] * 2))
+    monkeypatch.setattr(git_host, "production_build", MagicMock(side_effect=[failure, image] * 3))
     monkeypatch.setenv("LAUNCHPLANE_READER_DIRECTORY", str(tmp_path))
     found = newest_update(PUBLISHER, live.id)
     assert found is not None and (found.run, found.build, found.newer) == (ready.id, build_of(RUN), True)
     assert [change.title for change in found.changes] == ["Newer change", "Older change"]
+    gone = RequestFailed(MagicMock(status_code=404))
+    client.rest.actions.get_workflow_run.side_effect = gone
+    unknown = newest_update(PUBLISHER, live.id)
+    assert unknown is not None and unknown.newer and not unknown.changes
+    client.rest.actions.get_workflow_run.side_effect = None
     commits.clear()
     current = newest_update(PUBLISHER, live.id)
     assert current is not None and not current.newer

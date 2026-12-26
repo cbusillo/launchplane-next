@@ -10,6 +10,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from difflib import SequenceMatcher
 from enum import StrEnum
+from http import HTTPStatus
 from pathlib import Path
 from typing import Any, Final, Literal, cast
 from urllib.parse import quote
@@ -325,7 +326,14 @@ def newest_update(source: Publisher, live_run: int | None) -> Update | None:
                 except NotABuild:
                     continue
                 update = Update(run.id, build, run.updated_at)
-                return update if live_run is None else compare_with_live(client, source, update, run.head_sha, branch, live_run)
+                if live_run is None:
+                    return update
+                try:
+                    return compare_with_live(client, source, update, run.head_sha, branch, live_run)
+                except RequestFailed as error:
+                    if error.response.status_code != HTTPStatus.NOT_FOUND:
+                        raise
+                    return update
     except (GitHubException, ValidationError) as error:
         reason = f"HTTP {error.response.status_code}" if isinstance(error, RequestFailed) else type(error).__name__
         raise GitHostError(f"Could not read the newest build of {source.repository} ({reason}). Try again in a minute.") from None

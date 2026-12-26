@@ -151,7 +151,7 @@ class RecoveryLane extends FormController {
         const bus = usePlugin(BusPlugin);
         const refresh = useDebounced(async () => {
             const record = this.model.root;
-            const active = record.data["recovery_refresh"] || ["waiting", "working"].includes(record.data["stands"]);
+            const active = record.data["recovery_refresh"] || record.data["release_unsettled"] || ["waiting", "working"].includes(record.data["stands"]);
             if (active && !document.hidden && !document.querySelector(".modal.show")) {
                 await record.safeLoad().catch(() => {});
             }

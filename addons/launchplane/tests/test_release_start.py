@@ -20,6 +20,7 @@ from ..home import Observed
 from ..inventory import InventoryUnavailable
 from ..reports import Product
 from ..requests import MoveRequest, records
+from ..reviews import RELEASE_REJECTED
 from ..store import RequestStore
 from .test_release_reviews import BASELINE, BUILD, ODOO_DESCRIPTION, transaction
 
@@ -190,22 +191,53 @@ class TestReleaseStart(HttpCase):
         self.assertFalse(self._releases(product))
         return dialog
 
-    def test_a_client_already_reviewing_this_build_is_not_asked_again(self) -> None:
+    def _review(self, **values: object) -> models.BaseModel:
+        review = {
+            "product_id": self.site.id,
+            "client_id": self.site["client_id"].id,
+            "testing_id": self._request(self.site, "testing", build=BUILD).id,
+            "build": BUILD,
+            "changes": "Shipping totals",
+            "invited_at": fields.Datetime.now(),  # pyright: ignore[reportUnknownMemberType]
+        }
+        return self.env["launchplane.release.review"].create([review | values])
+
+    def test_a_client_who_has_or_rejected_this_build_is_not_asked_again(self) -> None:
         with self._live(self.site):
-            testing = self._request(self.site, "testing", build=BUILD)
-            self.env["launchplane.release.review"].create(
-                [
-                    {
-                        "product_id": self.site.id,
-                        "client_id": self.site["client_id"].id,
-                        "testing_id": testing.id,
-                        "build": BUILD,
-                        "changes": "Shipping totals",
-                        "invited_at": fields.Datetime.now(),  # pyright: ignore[reportUnknownMemberType]
-                    }
-                ]
-            )
-            self.assertEqual(self._refuses_to_start(self.site)["request_id"], testing)
+            asked = self._request(self.site, "testing", build=BUILD, saved_release_changes="Shipping totals")
+            review = self._review()
+            self.assertEqual(self._refuses_to_start(self.site)["request_id"], asked)
+            review["decision"] = "reject"
+            self.assertEqual(self._refuses_to_start(self.site)["blocked"], RELEASE_REJECTED)
+
+    def test_the_first_live_release_can_send_the_build_prelaunch_already_serves(self) -> None:
+        with self._live(self.site, Update(RUN, BASELINE, UPDATE.ready_at, newer=False)):
+            self.site.sudo().production_use = "first_live_release"
+            self.assertFalse(self._open(self.site)["blocked"])
+
+    def test_progress_follows_a_review_that_the_client_rejects_reopens_and_accepts(self) -> None:
+        review = self._review()
+        testing = self._request(
+            self.site,
+            "testing",
+            build=BUILD,
+            ended_at=fields.Datetime.now(),  # pyright: ignore[reportUnknownMemberType]
+            release_client_id=self.site["client_id"].id,
+            saved_answer={"release_review": {"review": review.id}},
+        )
+        waiting = testing["work_progress"]
+        self.assertIn(self.site["client_id"].display_name, waiting)
+        self.assertTrue(testing["release_unsettled"])
+        review["decision"] = "reject"
+        testing.invalidate_recordset()
+        self.assertIn(RELEASE_REJECTED, testing["work_progress"])
+        self.assertFalse(testing["release_unsettled"])
+        reopened = self._review(decision="accept")
+        review["reopened_review_id"] = reopened.id
+        released = self._request(self.site, "production", build=BUILD, stands="working", release_review_id=reopened.id)
+        testing.invalidate_recordset()
+        self.assertEqual(testing["release_next_id"], released)
+        self.assertNotEqual(testing["work_progress"], waiting)
 
     def test_an_admission_refusal_reaches_the_person_unchanged(self) -> None:
         with self._live(self.bot):
