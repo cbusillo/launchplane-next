@@ -85,9 +85,13 @@ def describe_next_step(product: Product) -> str:
     return f"{first} When its checks pass, the site updates {when} and shows Back soon briefly."
 
 
-def can_still_answer(review: ReleaseReview) -> bool:
+def is_unchanged(review: ReleaseReview) -> bool:
     changed = was_review_testing_replaced(review) or last_switch(review["product_id"]) > (review["baseline_id"].id or 0)
-    return bool(review["notice_id"]) and not review.decision and not review_expired(review) and not changed
+    return not review.decision and not review_expired(review) and not changed
+
+
+def can_still_answer(review: ReleaseReview) -> bool:
+    return bool(review["notice_id"]) and is_unchanged(review)
 
 
 def client_answer(product: Product, build: str) -> dict[str, object]:

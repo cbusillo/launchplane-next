@@ -1,5 +1,6 @@
 from . import (
     test_boundary,
+    test_client_bar,
     test_contacts,
     test_decisions,
     test_event_intake,
@@ -24,6 +25,7 @@ from . import (
 
 __all__ = [
     "test_boundary",
+    "test_client_bar",
     "test_contacts",
     "test_decisions",
     "test_event_intake",
