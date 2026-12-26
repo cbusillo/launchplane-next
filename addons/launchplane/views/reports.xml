@@ -26,6 +26,16 @@
                         <div invisible="not public_address">Website · <field name="public_address" widget="url" class="w-auto"/></div>
                         <div invisible="not site_alias">Second address · <field name="site_alias" widget="url" class="w-auto"/></div>
                     </div>
+                    <div groups="base.group_system" class="alert alert-secondary mb-3" role="status" invisible="not site_hold and not site_practice_hold">
+                        <div class="d-flex align-items-center gap-2 flex-wrap" invisible="not site_hold">
+                            <span><strong>Live site</strong> · <field name="site_hold"/></span>
+                            <button name="action_resume" type="object" string="Resume updates" invisible="not site_director"/>
+                        </div>
+                        <div class="d-flex align-items-center gap-2 flex-wrap" invisible="not site_practice_hold">
+                            <span><strong>Practice copy</strong> · <field name="site_practice_hold"/></span>
+                            <button name="action_end_practice_hold" type="object" string="End practice copy hold" invisible="not site_director"/>
+                        </div>
+                    </div>
                     <p invisible="not site_live"><strong>Running now</strong> · <field name="site_live"/></p>
                     <p role="status" invisible="not site_progress"><field name="site_progress"/></p>
                     <div groups="base.group_system" class="mb-3" role="status" invisible="not site_update">
@@ -51,13 +61,11 @@
                     <notebook>
                         <page class="px-1 px-md-3 text-wrap" string="Activity" name="activity">
                             <field name="site_steps" invisible="not site_steps"/>
-                            <div groups="base.group_system" class="d-flex align-items-center gap-2 flex-wrap mb-2" invisible="not site_director">
-                                <button name="action_pause" type="object" string="Pause updates" invisible="releases_held"
-                                        confirm="Pause updates? You can resume them here." confirm-label="Pause updates" cancel-label="Cancel"/>
-                                <button name="action_resume" type="object" string="Resume updates" invisible="not releases_held"/>
-                                <field name="releases_held" invisible="1"/>
-                                <span invisible="not releases_held">Updates are paused until you resume them.</span>
-                                <span class="text-muted" invisible="releases_held">Stops new updates from going live.</span>
+                            <field name="releases_held" groups="base.group_system" invisible="1"/>
+                            <div groups="base.group_system" class="d-flex align-items-center gap-2 flex-wrap mb-2" invisible="not site_director or releases_held">
+                                <button name="action_pause" type="object" string="Pause updates"
+                                        confirm="Pause updates? Going back and key changes wait too, until you resume updates at the top of this page." confirm-label="Pause updates" cancel-label="Cancel"/>
+                                <span class="text-muted">Stops new updates from going live.</span>
                             </div>
                             <p invisible="site_read">Checking updates…</p>
                             <field name="site_updates" mode="list,kanban" invisible="not site_read">
@@ -120,8 +128,12 @@
                             <field name="site_keys"/>
                             <button name="action_production_secrets" type="object" string="Replace a key" class="btn-primary"/>
                         </page>
-                        <page class="px-1 px-md-3 text-wrap" string="Practice copy" name="practice" groups="base.group_system" invisible="not testing_address and not site_refresh">
+                        <page class="px-1 px-md-3 text-wrap" string="Practice copy" name="practice" groups="base.group_system" invisible="not testing_address and not site_refresh and not site_practice_hold">
                             <field name="testing_address" widget="url" invisible="not testing_address"/>
+                            <div class="d-flex align-items-center gap-2 flex-wrap my-2" invisible="not site_practice_hold">
+                                <field name="site_practice_hold" class="w-auto"/>
+                                <button name="action_end_practice_hold" type="object" string="End practice copy hold" invisible="not site_director"/>
+                            </div>
                             <p invisible="not site_age">Data from <field name="site_age"/></p>
                             <button name="action_refresh" type="object" string="Refresh practice copy" class="btn-primary" invisible="not site_refresh"
                                     confirm="Replace what people entered on the practice copy with a fresh copy of live data?"

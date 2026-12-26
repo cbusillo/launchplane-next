@@ -382,7 +382,7 @@ test("Home keeps its last answers with their age when Home itself cannot refresh
     expectLastAnswers();
 });
 
-test("a hold is counted, explained beside a site that stays Up, and never hidden by a newer server answer", async () => {
+test("a held site is counted once, explained beside a site that stays Up, and never hidden by a newer server answer", async () => {
     const at = "2026-12-04T18:00:00Z";
     patch(performance, { now: () => 0 });
     onRpc("launchplane.product", "home_wake", () => "");
@@ -398,7 +398,7 @@ test("a hold is counted, explained beside a site that stays Up, and never hidden
     await mountWithCleanup(registry.category("actions").get("launchplane.home"));
     await advanceFrame();
     const row = (name) => `.lp_home_product[data-product="${name}"]`;
-    expect(".lp_home_holds").toHaveText("2 on hold");
+    expect(".lp_home_holds").toHaveText("1 on hold");
     for (const column of ["Live site", "Practice copy"]) {
         expect(`${row("Quick")} [data-column="${column}"] .lp_home_status:first`).toHaveText("Up");
         expect(`${row("Quick")} [data-column="${column}"] .lp_home_hold_chip`).toHaveCount(1);

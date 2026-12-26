@@ -101,7 +101,7 @@
                         <span> · <t t-out="host.warning"/></span>
                     </p>
                     <p t-if="this.oldestWake" class="lp_home_muted lp_home_wake">Oldest change waiting to be read: <t t-out="this.oldestWake"/></p>
-                    <p t-if="dashboard.holds" class="lp_home_holds"><t t-out="dashboard.holds"/> on hold</p>
+                    <p t-if="dashboard.held" class="lp_home_holds"><t t-out="dashboard.held"/> on hold</p>
                     <section t-if="!this.ui.isSmall" class="lp_home_tiles" aria-label="Overview">
                         <article t-foreach="dashboard.tiles" t-as="tile" t-key="tile.title" class="lp_home_tile">
                             <h2 t-out="tile.title"/>

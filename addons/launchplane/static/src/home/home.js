@@ -172,6 +172,7 @@ class Home extends Component {
         } catch {
             this.state.failed = true;
             this.visibleSince = undefined;
+            this.tick();
         } finally {
             this.state.loading = false;
             this.refreshing = false;
@@ -390,7 +391,7 @@ class Home extends Component {
                 { title: this.sinceTitle, value: releases, className: "lp_home_release_count" },
                 { title: "Awaiting approval", value: watching ? awaiting : null },
             ].filter((tile) => tile.value !== null),
-            holds: rows.reduce((total, row) => total + row.holds.length, 0),
+            held: rows.filter((row) => row.holds.length).length,
             summaryLive: watching ? `${liveValue} up · ${notLive} not live` : "",
             summarySince: watching || look ? `${this.sinceTitle} · ${releases}` : "",
         };
