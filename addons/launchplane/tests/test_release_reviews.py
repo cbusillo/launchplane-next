@@ -3793,6 +3793,29 @@ class TestReleaseReviews(HttpCase):
                 exec(verify, context)  # noqa: S102 the worker executes this same script
             exec(verify, context)  # noqa: S102 the worker executes this same script
 
+    def test_only_the_icon_from_the_menu_and_the_site_companys_theme_fields_are_presentation(self) -> None:
+        menu = self.env["ir.ui.menu"].create({"name": "Example", "web_icon": "launchplane,static/description/icon.png"})
+        icon = (
+            self.env["ir.attachment"]
+            .search([("res_model", "=", "ir.ui.menu"), ("res_id", "=", menu.id), ("res_field", "=", "web_icon_data")])
+            .ensure_one()
+        )
+        company = self.env.company
+        site = SimpleNamespace(id=1, company_id=company, user_id=self.env.ref("base.public_user"))
+        scope: dict[str, Any] = {"env": self.env, "declared": {}, "photo_rules": {}, "image_detail": "/item"}
+        with TemporaryDirectory() as folder, patch.object(type(icon), "_filestore", return_value=folder):
+            scope["initial_picture_scrub"] = True
+            exec(ANONYMIZATION + LEGACY_RECORDS + PUBLIC_PICTURES, scope)  # noqa: S102
+        allowed = scope["public_binary"]
+        self.assertTrue(allowed(site, icon))
+        icon.write({"raw": b"Private upload"})
+        self.assertFalse(allowed(site, icon))
+        for field in ("favicon", "appbar_image", "background_image"):
+            image = SimpleNamespace(res_model="res.company", res_id=company.id, res_field=field)
+            self.assertTrue(allowed(site, image))
+            image.res_id = -1
+            self.assertFalse(allowed(site, image))
+
     def test_legacy_refresh_replays_its_source_and_switches_without_a_managed_production_lane(self) -> None:
         digest = sha256(b"checked capture receipt").hexdigest()
         intent = Asked(product=self.proof.product, lane="testing", work=Work.REFRESH, legacy_import=digest)
