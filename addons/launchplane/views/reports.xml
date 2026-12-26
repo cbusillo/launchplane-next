@@ -28,8 +28,8 @@
                     </div>
                     <p invisible="not site_live"><strong>Running now</strong> · <field name="site_live"/></p>
                     <p role="status" invisible="not site_progress"><field name="site_progress"/></p>
-                    <div groups="base.group_system" class="d-flex flex-wrap align-items-center gap-2 mb-3" role="status" invisible="not site_update">
-                        <field name="site_update" class="w-auto mb-0"/>
+                    <div groups="base.group_system" class="mb-3" role="status" invisible="not site_update">
+                        <field name="site_update" class="mb-2"/>
                         <field name="site_update_ready" invisible="1"/>
                         <button name="action_release_update" type="object" string="Release an update" class="btn-primary"
                                 invisible="not site_update_ready"/>

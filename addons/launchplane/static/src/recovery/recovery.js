@@ -172,7 +172,7 @@ class WorkForm extends FormController {
             }
         };
         let update = {};
-        const lookForUpdate = async (id, state, shown = {}) => {
+        const lookForUpdate = async (id, state = null, shown = {}) => {
             const asked = { id, state, at: Date.now(), values: shown };
             update = asked;
             let values;
