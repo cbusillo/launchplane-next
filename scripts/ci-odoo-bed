@@ -52,26 +52,9 @@ prepare() {
         -c security.nesting=true -c security.syscalls.intercept.mknod=true -c security.syscalls.intercept.setxattr=true
     sudo lxc exec "$guest" -- bash -ec '
         cloud-init status --wait
-        apt-get update -qq -o APT::Update::Error-Mode=any
-        DEBIAN_FRONTEND=noninteractive apt-get install -yq --no-install-recommends \
-            ca-certificates openssh-server openssl nftables iproute2 curl git
-        install -m 0755 -d /etc/apt/keyrings
-        curl -fsSL https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc
-        chmod 0644 /etc/apt/keyrings/docker.asc
-        arch=$(dpkg --print-architecture)
-        echo "deb [arch=$arch signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian trixie stable" \
-            > /etc/apt/sources.list.d/docker.list
-        apt-get update -qq -o APT::Update::Error-Mode=any
-        DEBIAN_FRONTEND=noninteractive apt-get install -yq --no-install-recommends \
-            docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
-        openssl version
-        openssl x509 -help 2>&1 | grep -F -- -not_after >/dev/null
-        systemctl start docker.service ssh.service
-        docker info --format "{{.Name}} {{.ServerVersion}}"
-        docker compose version
-        docker compose config --help | grep -F -- --environment >/dev/null
         install -d -m 0700 /root/.ssh
     '
+    sudo lxc exec "$guest" -- bash -s < scripts/install-bed-guest
     sudo lxc exec "$guest" -- env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted \
         bash -s -- configure "$mirror_address" < scripts/hosted-image-mirror
     sudo lxc file push --uid=0 --gid=0 --mode=0600 "$scratch_dir/key.pub" "$guest/root/.ssh/authorized_keys"

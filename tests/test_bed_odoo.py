@@ -490,6 +490,7 @@ def prove_website_changes(door: str, site: str) -> None:
     assert visit_door(door, f"testing.{site}.test", "/")[2] == first
 
 
+@pytest.mark.isolated_bed
 @pytest.mark.parametrize("odoo", [(*MODULES, "auth_oauth")], indirect=True)
 def test_first_start_from_descriptions(odoo: str, request: pytest.FixtureRequest) -> None:
     site, failing = f"{odoo}-website", f"{odoo}-refused"

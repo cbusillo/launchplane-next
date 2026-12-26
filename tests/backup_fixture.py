@@ -86,7 +86,7 @@ class Bed:
 
     @property
     def number(self) -> int:
-        found = re.fullmatch(r"lp-tb(3[0-9][02468])\.shiny", urlsplit(self.url).hostname or "")
+        found = re.fullmatch(r"lp-tb([34][0-9][02468])\.shiny", urlsplit(self.url).hostname or "")
         if not found:
             raise ValueError(f"Not an allocated throwaway bed: {self.url}")
         return int(found[1])
