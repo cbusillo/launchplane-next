@@ -85,7 +85,7 @@ def reply(_registry, call):
         return operations.Reply(status=200, body=[])
     return operations.Reply(status=404, body={})
 
-print(json.dumps({"serving": serving["site_note"], "failed": failed.id, "product": product.id}), flush=True)
+print(json.dumps({"serving": f"the {serving['site_title']} version", "failed": failed.id, "product": product.id}), flush=True)
 with patch.object(operations, "perform", reply):
     operations.serve_operations(env.registry)
 """

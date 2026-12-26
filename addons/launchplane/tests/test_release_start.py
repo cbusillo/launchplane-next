@@ -19,7 +19,6 @@ from .. import boundary, moves, release_start, sites
 from ..boundary import process_secrets
 from ..home import Observed
 from ..inventory import InventoryUnavailable
-from ..merges import without_form_words
 from ..recovery import version
 from ..reports import Product
 from ..requests import MoveRequest, records
@@ -122,13 +121,13 @@ class TestReleaseStart(HttpCase):
         ):
             yield newest
 
-    def _call(self, model: str, method: str, number: int, *args: object) -> dict[str, Any]:
-        params: dict[str, Any] = {"model": model, "method": method, "args": [[number], *args], "kwargs": {}}
+    def _call(self, model: str, method: str, number: int, **keywords: object) -> dict[str, Any]:
+        params: dict[str, Any] = {"model": model, "method": method, "args": [[number]], "kwargs": keywords}
         payload: dict[str, Any] = {"jsonrpc": "2.0", "method": "call", "id": 1, "params": params}
         return self.url_open(f"/web/dataset/call_kw/{model}/{method}", json=payload).json()  # pyright: ignore[reportUnknownMemberType]
 
-    def _open(self, product: Product) -> models.BaseModel:
-        action = self._call("launchplane.product", "action_release_update", product.ids[0])
+    def _open(self, product: Product, seen: str = str(RUN)) -> models.BaseModel:
+        action = self._call("launchplane.product", "action_release_update", product.ids[0], context={"seen_run": seen})
         self.assertIn("result", action, action)
         self.env.invalidate_all()
         return self.env[action["result"]["res_model"]].browse(action["result"]["res_id"])
@@ -145,7 +144,7 @@ class TestReleaseStart(HttpCase):
             with self.subTest(product=product.name), self._live(product) as newest:
                 dialog, other_tab = self._open(product), self._open(product)
                 newest.assert_called_with(RequestStore.description(product).publishing_source, 77)
-                self.assertTrue(dialog["live"] and dialog["newest"] and dialog["next_step"])
+                self.assertTrue(dialog["next_step"])
                 self.assertFalse(dialog["blocked"])
                 pressed = [self._press(each)["result"] for each in (dialog, dialog, other_tab)]
                 release = self._releases(product).ensure_one()
@@ -153,12 +152,12 @@ class TestReleaseStart(HttpCase):
                     {(action["res_model"], action["res_id"]) for action in pressed}, {("launchplane.request", release.id)}
                 )
                 self.assertEqual((release.lane, release.work, release.build), ("testing", Work.MOVE, BUILD))
-                self.assertEqual(without_form_words(release.saved_release_changes), dialog["changes"])
+                self.assertEqual(str(release.saved_release_changes).splitlines(), [WHAT_CHANGED, "Faster search"])
                 self.assertEqual(release["asked_by_id"], self.people["admin"])
                 self.assertEqual(release["release_client_id"], product["client_id"])
                 again = self._open(product)
                 self.assertTrue(again["blocked"])
-                self.assertEqual(again["request_id"], release)
+                self.assertEqual(self._top_line(product)["site_update_request"], release.id)
                 self.assertIn("error", self._press(again))
 
     def test_a_failed_release_can_be_started_again(self) -> None:
@@ -168,20 +167,24 @@ class TestReleaseStart(HttpCase):
             self._press(self._open(self.bot))
         self.assertEqual(len(self._releases(self.bot)), 2)
 
-    def test_an_edited_summary_is_what_the_release_says(self) -> None:
-        with self._live(self.site):
-            dialog = self._open(self.site)
-            self.assertEqual(dialog["changes"].splitlines(), [WHAT_CHANGED, "Faster search"])
-            self._call("launchplane.release.start", "write", dialog.ids[0], {"changes": "Shipping totals"})
-            self._press(dialog)
-        release = self._releases(self.site)
-        self.assertEqual(without_form_words(release.saved_release_changes), "Shipping totals")
+    def test_a_version_built_after_the_page_read_is_not_released_unseen(self) -> None:
+        with self._live(self.bot):
+            dialog = self._open(self.bot, seen="1")
+            self.assertTrue(dialog["blocked"])
+            self.assertIn("error", self._press(dialog))
+        self.assertFalse(self._releases(self.bot))
+
+    def test_a_release_whose_changes_cannot_be_read_still_starts(self) -> None:
+        with self._live(self.bot, replace(UPDATE, changes=())):
+            self.assertTrue(self._top_line(self.bot)["site_update"])
+            self._press(self._open(self.bot))
+            self.assertTrue(self._releases(self.bot).saved_release_changes)
 
     def _top_line(self, product: Product) -> dict[str, Any]:
         params: dict[str, Any] = {
             "model": "launchplane.product",
             "method": "read",
-            "args": [product.ids, ["site_update", "site_update_ready", "site_update_request"]],
+            "args": [product.ids, ["site_update", "site_update_run", "site_update_request"]],
             "kwargs": {"context": {"site_update_reading": product.ids[0]}},
         }
         payload: dict[str, Any] = {"jsonrpc": "2.0", "method": "call", "id": 1, "params": params}
@@ -192,11 +195,11 @@ class TestReleaseStart(HttpCase):
         with self._live(self.bot) as newest:
             ready = self._top_line(self.bot)
             self.assertIn(WHAT_CHANGED, ready["site_update"])
-            self.assertTrue(ready["site_update_ready"])
+            self.assertTrue(ready["site_update_run"])
             self.bot.releases_held = True
             held = self._top_line(self.bot)
             self.assertIn(WHAT_CHANGED, held["site_update"])
-            self.assertFalse(held["site_update_ready"])
+            self.assertTrue(self._open(self.bot)["blocked"])
             self.bot.releases_held = False
             newest.return_value = None
             unverified = self._top_line(self.bot)
@@ -207,16 +210,16 @@ class TestReleaseStart(HttpCase):
             unknown = self._top_line(self.bot)
             self.assertIn("owner/bot is not shared with the App.", unknown["site_update"])
             self.assertNotIn(current["site_update"], unknown["site_update"])
-            self.assertFalse(current["site_update_ready"] or unknown["site_update_ready"])
+            self.assertFalse(current["site_update_run"] or unknown["site_update_run"])
 
     def test_an_unknown_running_version_never_reads_as_an_update_that_is_ready(self) -> None:
         with self._live(self.bot):
-            ready = self._top_line(self.bot)["site_update"].split(".")[0]
+            ready = self._top_line(self.bot)["site_update"]
             self.bot.sudo().production_use = "live"
             with patch.object(release_start, "observe", return_value=Observed(checks={})):
                 unknown = self._top_line(self.bot)
                 self.assertNotIn(ready, unknown["site_update"])
-                self.assertFalse(unknown["site_update_ready"])
+                self.assertFalse(unknown["site_update_run"])
                 self._refuses_to_start(self.bot)
 
     def test_testing_work_under_way_keeps_its_progress_one_press_away(self) -> None:
@@ -231,14 +234,6 @@ class TestReleaseStart(HttpCase):
         with self._live(self.bot, replace(UPDATE, changes=many)):
             self._press(self._open(self.bot))
             self.assertTrue(self._releases(self.bot))
-
-    def test_a_long_list_of_changes_says_how_many_it_leaves_out(self) -> None:
-        many = tuple(MergedChange(f"Change {number}", "") for number in range(9))
-        with self._live(self.bot, replace(UPDATE, changes=many)):
-            shown = self._top_line(self.bot)["site_update"]
-            left_out = [change.title for change in many if change.title not in shown]
-            self.assertTrue(left_out)
-            self.assertIn(str(len(left_out)), shown.splitlines()[-1])
 
     def test_a_version_is_named_by_its_date_and_by_its_time_only_beside_another_that_day(self) -> None:
         noon = datetime(2026, 12, 21, 17, tzinfo=UTC).replace(tzinfo=None)
@@ -284,7 +279,8 @@ class TestReleaseStart(HttpCase):
             with patch.object(release_start, "read_from_host", side_effect=InventoryUnavailable("The host did not answer.")):
                 self.assertIn("The host did not answer.", self._refuses_to_start(self.bot)["blocked"])
             working = self._request(self.bot, "production", stands="working")
-            self.assertEqual(self._refuses_to_start(self.bot)["request_id"], working)
+            self._refuses_to_start(self.bot)
+            self.assertEqual(self._top_line(self.bot)["site_update_request"], working.id)
 
     def _refuses_to_start(self, product: Product) -> models.BaseModel:
         dialog = self._open(product)
@@ -312,7 +308,8 @@ class TestReleaseStart(HttpCase):
         with self._live(self.site):
             asked = self._request(self.site, "testing", build=BUILD, saved_release_changes="Shipping totals")
             review = self._review()
-            self.assertEqual(self._refuses_to_start(self.site)["request_id"], asked)
+            self._refuses_to_start(self.site)
+            self.assertEqual(self._top_line(self.site)["site_update_request"], asked.id)
             review["decision"] = "reject"
             self.assertEqual(self._refuses_to_start(self.site)["blocked"], RELEASE_REJECTED)
 
@@ -332,7 +329,7 @@ class TestReleaseStart(HttpCase):
             parked = self._request(self.site, "testing", stands="waiting", agent_move=True)
             self.assertFalse(self._open(self.site)["blocked"])
             parked.saved_release_changes = "A seat asked for this one"
-            self.assertEqual(self._open(self.site)["request_id"], parked)
+            self.assertEqual(self._top_line(self.site)["site_update_request"], parked.id)
 
     def test_the_first_live_release_can_send_the_build_prelaunch_already_serves(self) -> None:
         with self._live(self.site, Update(RUN, BASELINE, UPDATE.ready_at, newer=False)):

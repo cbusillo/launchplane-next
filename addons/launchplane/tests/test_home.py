@@ -1600,7 +1600,7 @@ class TestHome(TransactionCase):
         card = rows["testing-first"]["production"]
         self.assertEqual((card["label"], card["url"]), ("Healthy", outside.public_address))
         self.assertEqual(rows["failed-update"]["production"]["label"], "Release failed")
-        self.assertEqual(rows["failed-update"]["production"]["serving"], original["site_title"])
+        self.assertIn(original["site_title"], rows["failed-update"]["production"]["serving"])
         self.assertNotIn(original.display_name, str(rows))
         self.assertEqual(rows["failed-update"]["production"]["url"], public_lane_url(web_address_of("failed-update", "production")))
         self.assertEqual(rows["failed-update"]["production"]["request"]["id"], failed.id)

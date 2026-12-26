@@ -21,14 +21,11 @@ from .moves import admit_request
 from .people import visible_products
 from .recovery import (
     ACTIVE,
-    LIVE_UNKNOWN,
-    day_and_time,
     is_bot,
     next_release_request,
     observed_move,
     open_form,
     opened_release,
-    version_date,
 )
 from .release_reviews import REVIEW_LIMIT, last_switch, review_expired
 from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
@@ -43,9 +40,9 @@ UNSURE = "Launchplane can't tell if a new version is ready."
 
 @dataclass(frozen=True)
 class LiveVersion:
-    shown: str
     build: str = ""
     run: int | None = None
+    known: bool = True
 
 
 def read_live(product: Product) -> LiveVersion:
@@ -54,23 +51,23 @@ def read_live(product: Product) -> LiveVersion:
     checks = observe(read_from_host(env, visible_products(env), target)).checks if target else {}
     check = checks.get((product.ids[0], "production"))
     if product.production_use != LIVE and not (check and check.active):
-        return LiveVersion("Nothing is live yet.")
+        return LiveVersion()
     model = records(env(su=True), MoveRequest)
     live = observed_move(model, product, "production", check)
     if not live:
-        return LiveVersion(LIVE_UNKNOWN)
+        return LiveVersion(known=False)
     published = model.search(
         [("product_id", "=", product.id), ("lane", "=", "testing"), ("build", "=", live.build), ("run", "!=", False)],
         order="id desc",
         limit=1,
     )
-    return LiveVersion(version_date(live), str(live.build), int(published.run) if published.run else None)
+    return LiveVersion(str(live.build), int(published.run) if published.run else None)
 
 
 def summarize(changes: tuple[MergedChange, ...]) -> str:
     titles = [note_title(client_note(change.body)) or change.title for change in changes]
     seen = [title for title in titles if not title.casefold().startswith(NOTHING_TO_TEST)]
-    text = "\n".join(seen) or ("Behind-the-scenes work only." if titles else "")
+    text = "\n".join(seen) or ("Behind-the-scenes work only." if titles else "No description of what changed.")
     return text if len(text) <= REVIEW_LIMIT else text[:REVIEW_LIMIT].rpartition("\n")[0]
 
 
@@ -127,7 +124,6 @@ def offer(product: Product, update: Update) -> dict[str, object]:
     latest = records(product.env, MoveRequest).search(on_release_lanes(product), order="id desc", limit=1)
     return {
         "run": str(update.run),
-        "newest": f"built {day_and_time(update.ready_at)[0]}",
         "changes": summarize(update.changes),
         "next_step": describe_next_step(product),
         "key": f"release-from-screen:{product.id}:{update.run}:{latest.id or 0}",
@@ -146,7 +142,7 @@ def newest_release(product: Product, live: LiveVersion) -> dict[str, object]:
     source = RequestStore.description(product).publishing_source
     if source is None:
         return {"blocked": f"{UNSURE} No build workflow is set up here."}
-    if live.shown == LIVE_UNKNOWN and product.production_use == LIVE:
+    if not live.known and product.production_use == LIVE:
         return {"blocked": f"{UNSURE} It can't tell which version is running."}
     update = newest_update(source, live.run)
     if update is None:
@@ -156,20 +152,17 @@ def newest_release(product: Product, live: LiveVersion) -> dict[str, object]:
         return {"blocked": f"The {'bot' if is_bot(product) else 'site'} is up to date."}
     if answered := client_answer(product, update.build):
         return answered
-    offered = offer(product, update)
-    return offered | {"run": False, "blocked": "Updates are paused. Resume updates first."} if product.releases_held else offered
+    held = {"blocked": "Updates are paused. Resume updates first."} if product.releases_held else {}
+    return offer(product, update) | held
 
 
 def read_release(product: Product) -> dict[str, Any]:
     if is_control(str(product.name), "testing"):
         return {"blocked": RELEASES_ITSELF}
-    shown: dict[str, Any] = {}
     try:
-        live = read_live(product)
-        shown["live"] = live.shown
-        return shown | (waiting_work(product) or newest_release(product, live))
+        return waiting_work(product) or newest_release(product, read_live(product))
     except (ContainerHostError, GitHostError, InventoryUnavailable, ProductError) as error:
-        return shown | {"blocked": f"{UNSURE} {error}"}
+        return {"blocked": f"{UNSURE} {error}"}
 
 
 class ReleaseProduct(models.Model):
@@ -180,28 +173,29 @@ class ReleaseProduct(models.Model):
         dialogs = self.env["launchplane.release.start"]
         dialogs.check_access("create")
         product = records(self.env, Product).browse(self.ids)
-        dialog = dialogs.create([{"product_id": self.id, **read_release(product)}])
-        return open_form("launchplane.release.start", dialog.ids[0], f"Release an update · {self.display_name}") | {"target": "new"}
+        release = read_release(product)
+        if release.get("run") and release["run"] != self.env.context.get("seen_run"):  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
+            release["blocked"] = "A newer version was just built. Reload this page to see what's new."
+        shown = {name: release.get(name) for name in ("run", "changes", "next_step", "blocked", "key")}
+        dialog = dialogs.create([{"product_id": self.id, **shown}])
+        return open_form("launchplane.release.start", dialog.ids[0], "Release this version?") | {"target": "new"}
 
 
 class ReleaseStart(models.TransientModel):
     _name = "launchplane.release.start"
-    _description = "Release an update"
+    _description = "Release this version"
 
     product_id = fields.Many2one("launchplane.product", required=True, readonly=True, ondelete="cascade")
-    live = fields.Char(string="Current version", readonly=True)
-    newest = fields.Char(string="New version", readonly=True)
     run = fields.Char(readonly=True)
-    changes = fields.Text(string="What's new")
+    changes = fields.Text(readonly=True)
     next_step = fields.Text(readonly=True)
     blocked = fields.Text(readonly=True)
-    request_id = fields.Many2one("launchplane.request", readonly=True, ondelete="cascade")
     key = fields.Char(readonly=True)
 
     def action_start(self) -> dict[str, Any]:
         self.ensure_one()
-        if not self.run or not self.key:
-            raise UserError(self.blocked or self.env._("Open Release an update again."))  # pyright: ignore[reportUnknownMemberType]
+        if self.blocked or not self.run or not self.key:
+            raise UserError(self.blocked or self.env._("Press Release again."))  # pyright: ignore[reportUnknownMemberType]
         asked = Asked(
             product=self["product_id"].name, lane="testing", work=Work.MOVE, run=int(self.run), release_changes=self.changes or ""
         )
@@ -210,10 +204,6 @@ class ReleaseStart(models.TransientModel):
         if reply.status_code != HTTPStatus.ACCEPTED:  # pyright: ignore[reportUnknownMemberType]
             raise UserError(answer["error"])
         return open_form("launchplane.request", answer["id"], "Update progress")
-
-    def action_view_progress(self) -> dict[str, Any]:
-        self.ensure_one()
-        return open_form("launchplane.request", self["request_id"].ids[0], "Update progress")
 
 
 class ReleaseRequest(models.Model):

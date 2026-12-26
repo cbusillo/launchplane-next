@@ -10,22 +10,21 @@ class Site extends models.Model {
     site_check = fields.Char();
     site_unread = fields.Char();
     site_update = fields.Text();
-    site_update_ready = fields.Boolean();
+    site_update_run = fields.Char();
     site_running = fields.Integer();
     site_now = fields.Char();
     site_work = fields.Char();
     site_update_request = fields.Integer();
-    releases_held = fields.Boolean();
-    _records = [{ id: 1, site_check: "Up · Checked 3:00 PM ET", site_unread: false, site_update: "Checking", site_update_ready: false, site_running: 7, site_now: "Not answering", site_work: "7/done", site_update_request: 0, releases_held: false }];
+    _records = [{ id: 1, site_check: "Up · Checked 3:00 PM ET", site_unread: false, site_update: "Checking", site_update_run: false, site_running: 7, site_now: "Not answering", site_work: "7/done", site_update_request: 0 }];
 }
 
 defineMailModels();
 defineModels([Site]);
 
 const arch = /* language=XML */ `<form js_class="launchplane_work" edit="0">
-    <field name="site_check"/><field name="site_unread"/><field name="site_running"/><field name="site_now"/><field name="site_work"/><field name="site_update_request"/><field name="releases_held"/>
-    <field name="site_update"/><button name="start" type="object" string="Start" invisible="not site_update_ready"/>
-    <field name="site_update_ready" invisible="1"/>
+    <field name="site_check"/><field name="site_unread"/><field name="site_running"/><field name="site_now"/><field name="site_work"/><field name="site_update_request"/>
+    <field name="site_update"/><button name="start" type="object" string="Start" invisible="not site_update_run"/>
+    <field name="site_update_run" invisible="1"/>
 </form>`;
 
 function answerReads(answer) {
@@ -44,7 +43,7 @@ test("an open page keeps its check current behind a dialog and never blames the 
             }
             return `Up · Checked 3:0${minute} PM ET`;
         },
-        update: () => ({ site_update: "Up to date", site_update_ready: false, site_update_request: 0 }),
+        update: () => ({ site_update: "Up to date", site_update_run: false, site_update_request: 0 }),
     });
     await mountView({ type: "form", resModel: "launchplane.product", resId: 1, arch });
     getService("dialog").add(AlertDialog, { title: "Open", body: "Typing here" });
@@ -71,7 +70,7 @@ test("the update answer arrives after the page and is not asked for on every ref
         update: async () => {
             asked++;
             await waiting.promise;
-            return { site_update: "An update is ready", site_update_ready: true, site_update_request: 0 };
+            return { site_update: "An update is ready", site_update_run: "3", site_update_request: 0 };
         },
     });
     await mountView({ type: "form", resModel: "launchplane.product", resId: 1, arch });
