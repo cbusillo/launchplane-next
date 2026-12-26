@@ -182,11 +182,11 @@ class WorkForm extends FormController {
             update = asked;
             let values;
             try {
-                [values] = await orm.silent.read("launchplane.product", [id], ["site_update", "site_update_run", "site_update_request"], {
+                [values] = await orm.silent.read("launchplane.product", [id], ["site_update", "site_update_seen", "site_update_request"], {
                     context: { site_update_reading: id },
                 });
             } catch {
-                values = { site_update: _t("Launchplane can't tell if a new version is ready. Reload this page."), site_update_run: false, site_update_request: 0 };
+                values = { site_update: _t("Launchplane can't tell if a new version is ready. Reload this page."), site_update_seen: false, site_update_request: 0 };
             }
             if (update === asked) {
                 delete values.id;

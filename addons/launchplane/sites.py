@@ -1,5 +1,5 @@
 from contextlib import closing, suppress
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
 from typing import Any, cast
 
@@ -42,6 +42,8 @@ from .requests import MoveRequest, records
 from .reviews import ReleaseReview, client_reviews, current_review
 from .rollback import signed_in_director
 
+BACKUP_OVERDUE = timedelta(days=2)
+
 
 def actionable(review: ReleaseReview) -> bool:
     return bool(review and not review.decision and (review.temporary_hotfix or not review_expired(review)))
@@ -60,8 +62,12 @@ def site_backups(env: api.Environment, number: JsonValue) -> Reply:
             guest = host.open_guest_backup()
             if not guest:
                 return Reply(status=503, body=None)
-            newest = max((archive.ctime for archive in guest.archives() if archive.size > 0), default=0)
-            return Reply(status=200, body=newest)
+            finished = [archive for archive in guest.archives() if archive.size > 0]
+            newest = max(finished, key=lambda archive: archive.ctime, default=None)
+            if not newest:
+                return Reply(status=200, body={})
+            failed = bool(newest.verification and newest.verification.state == "failed")
+            return Reply(status=200, body={"at": newest.ctime, "failed": failed})
     except GuestBackupError, OSError:
         return Reply(status=503, body=None)
 
@@ -73,9 +79,16 @@ def last_backup(site: Product, snapshot: inventory.Snapshot | None) -> str:
         return "Could not read its backups"
     if answer.status != HTTPStatus.OK:
         return "Could not read its backups"
-    if isinstance(answer.body, int):
-        when = recovery.eastern(datetime.fromtimestamp(answer.body, UTC)).removesuffix(" ET")
-        return f"Backed up {when if ' at ' in when else f'today at {when}'}" if answer.body else "No backup found"
+    if isinstance(answer.body, dict):
+        at = answer.body.get("at")
+        if not isinstance(at, int):
+            return "No backup found"
+        taken = datetime.fromtimestamp(at, UTC)
+        clock = recovery.eastern(taken).removesuffix(" ET")
+        when = clock if " at " in clock else f"today at {clock}"
+        if answer.body.get("failed"):
+            return f"The backup from {when} failed its check"
+        return f"{'Last backup' if datetime.now(UTC) - taken > BACKUP_OVERDUE else 'Backed up'} {when}"
     if not site.backup_binding:
         return ""
     result = describe_backup(str(site.backup_binding), snapshot.production_subjects.get(site.ids[0]) if snapshot else None)
@@ -146,7 +159,7 @@ class Site(models.Model):
     site_now = fields.Char(compute="_compute_site", groups="base.group_system")
     site_unread = fields.Char(compute="_compute_check", groups="base.group_system")
     site_update = fields.Text(compute="_compute_update", groups="base.group_system")
-    site_update_run = fields.Char(compute="_compute_update", groups="base.group_system")
+    site_update_seen = fields.Text(compute="_compute_update", groups="base.group_system")
     site_update_request = fields.Integer(compute="_compute_update", groups="base.group_system")
     site_alias = fields.Char(compute="_compute_check", groups="base.group_system")
     site_keys = fields.Text(compute="_compute_check", groups="base.group_system")
@@ -250,13 +263,12 @@ class Site(models.Model):
         for site in self:
             director = bool(request and signed_in_director())
             site.site_update = "Checking for a new version…" if director else False
-            site.site_update_run = site.site_update_request = False
+            site.site_update_seen = site.site_update_request = False
             if director and self.env.context.get("site_update_reading") == site.id:  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
                 release = read_release(records(self.env, Product).browse(site.ids))
-                working = records(self.env, MoveRequest).browse(release.get("request_id") or [])
-                site.site_update = False if working.lane == "production" else describe_update(release)
-                site.site_update_run = release.get("run")
-                site.site_update_request = working.id
+                site.site_update = describe_update(release)
+                site.site_update_seen = release.get("seen")
+                site.site_update_request = release.get("request_id")
 
     def _visible_version(self, product: Product, snapshot: inventory.Snapshot) -> dict[str, Any]:
         check = observe(snapshot).checks.get((self.ids[0], "production"))
