@@ -14,7 +14,7 @@
                 <p role="status" invisible="not blocked"><field name="blocked"/></p>
                 <details invisible="not details"><summary>Exact numbers</summary><field name="details"/></details>
                 <footer>
-                    <button name="action_apply" type="object" string="Add this power" class="btn-primary" invisible="not memory_mib"/>
+                    <button name="action_apply" type="object" string="Use the suggested power" class="btn-primary" invisible="not memory_mib"/>
                     <button special="cancel" string="Cancel" class="btn-secondary" invisible="not memory_mib"/>
                     <button special="cancel" string="Close" class="btn-secondary" invisible="memory_mib"/>
                 </footer>

@@ -1,6 +1,6 @@
 from contextlib import suppress
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, cast
 
 from odoo import fields, models
@@ -44,6 +44,7 @@ from .rollback import signed_in_director
 from .store import RequestStore
 
 ACTIVE = (Stands.WAITING, Stands.WORKING)
+USUAL_RESTART = timedelta(minutes=1)
 LIVE_UNKNOWN = "Launchplane can't tell which version is live."
 SITE_OFFLINE = "Site offline. Visitors see the maintenance page."
 
@@ -143,25 +144,37 @@ def planned(row: MoveRequest) -> bool:
     )
 
 
-def is_restarting(row: MoveRequest) -> bool:
-    return row.work == Work.RESTART and row.stands in ACTIVE and not row.needs_operator
+def restart_state(row: MoveRequest) -> str:
+    if row.stands in ACTIVE:
+        return "stuck" if row.needs_operator else "running"
+    return "failed" if row.stands == Stands.FAILED else ""
+
+
+def restart_stage(row: MoveRequest) -> str:
+    if row.wait_reason and (row.overdue or row.next_actor == "Control administrator"):
+        return str(row.wait_reason)
+    since = row.release_pause_observed_at
+    if not isinstance(since, datetime):
+        return "Getting ready."
+    if datetime.now(UTC).replace(tzinfo=None) - since < USUAL_RESTART:
+        return "Visitors see “Back soon” for about 20 seconds."
+    return "Visitors see “Back soon”. This is taking longer than usual."
 
 
 def restart_line(row: MoveRequest) -> str:
-    if row.needs_operator:
-        return "The restart got stuck. Press Restart to try again."
-    if is_restarting(row):
-        visitors = "Visitors see “Back soon” for about 20 seconds." if row.release_pause_observed_at else "The site is still open."
-        return f"Restarting. {visitors}"
+    state = restart_state(row)
     when = eastern(row.ended_at, show_date=True) if isinstance(row.ended_at, datetime) else ""
-    if row.stands == Stands.DONE:
-        return f"Last restarted {when}."
-    return f"The restart on {when} didn't work. Open it under Activity to see why."
+    lines = {
+        "running": f"Restarting. {restart_stage(row)}",
+        "stuck": "The restart got stuck. Press Restart to try again.",
+        "failed": f"The restart on {when} didn't work.",
+    }
+    return lines.get(state, f"Last restarted {when}.")
 
 
 def work_line(row: MoveRequest, *, serving: bool = False) -> str:
     if row.work == Work.RESTART:
-        return restart_line(row.sudo())
+        return restart_line(row)
     if not planned(row):
         if row.stands == Stands.DONE and isinstance(row.ended_at, datetime):
             return f"Finished {eastern(row.ended_at, show_date=True)}."
