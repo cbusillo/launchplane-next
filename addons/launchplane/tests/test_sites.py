@@ -352,7 +352,10 @@ class TestSites(TransactionCase):
         job.release_pause_observed_at = self.now - timedelta(minutes=5)
         self.assertNotEqual(self.recovery.restart_stage(job), closed)
         stopped = MagicMock(wait_reason="The lane worker is stopped.", overdue=False, next_actor="Control administrator")
-        self.assertEqual(self.recovery.restart_stage(stopped), stopped.wait_reason)
+        for paused in (False, self.now):
+            stopped.release_pause_observed_at = paused
+            self.assertIn(stopped.wait_reason, self.recovery.restart_stage(stopped))
+            self.assertEqual(self.recovery.restart_stage(stopped) == stopped.wait_reason, not paused)
 
     def test_restarts_are_listed_for_the_director_and_a_check_from_before_one_is_not_current(self) -> None:
         site: Any = self._live_odoo_site()
@@ -389,6 +392,9 @@ class TestSites(TransactionCase):
             self.assertGreater(dialog["memory_mib"], power["memory_mib"])
             self.assertIn(powered.plain_memory(dialog["memory_mib"]), dialog["suggestion"])
             self.assertIn(powered.plain_pages(dialog["workers"]), dialog["suggestion"])
+            job.sudo().stands = "done"
+            with cast(TestCase, self).assertRaises(UserError):
+                dialog.action_apply()
             for reply in (
                 self.sites.Reply(status=HTTPStatus.OK, body=power | {"room_mib": 1024}),
                 self.sites.Reply(status=HTTPStatus.SERVICE_UNAVAILABLE, body=None),

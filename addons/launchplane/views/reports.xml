@@ -81,7 +81,7 @@
                             <field name="site_can_restart" invisible="1"/>
                             <field name="site_restart_state" invisible="1"/>
                             <p role="status" invisible="not site_restart or site_restart == site_progress"><field name="site_restart"/></p>
-                            <button name="action_restart_details" type="object" string="See why" class="mb-3" invisible="site_restart_state not in ('stuck', 'failed')"/>
+                            <button name="action_restart_details" type="object" string="See why" class="btn-secondary mb-3" invisible="site_restart_state not in ('stuck', 'failed')"/>
                             <div class="d-flex align-items-center gap-2 flex-wrap mb-3" invisible="site_restart_state == 'running'">
                                 <button name="action_slow" type="object" string="Why is it slow?"/>
                                 <span class="text-muted">Shows when it was slow and whether the site was full.</span>

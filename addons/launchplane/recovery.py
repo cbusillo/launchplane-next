@@ -152,9 +152,9 @@ def restart_state(row: MoveRequest) -> str:
 
 
 def restart_stage(row: MoveRequest) -> str:
-    if row.wait_reason and (row.overdue or row.next_actor == "Control administrator"):
-        return str(row.wait_reason)
     since = row.release_pause_observed_at
+    if row.wait_reason and (row.overdue or row.next_actor == "Control administrator"):
+        return f"Visitors see “Back soon”. {row.wait_reason}" if since else str(row.wait_reason)
     if not isinstance(since, datetime):
         return "Getting ready."
     if datetime.now(UTC).replace(tzinfo=None) - since < USUAL_RESTART:

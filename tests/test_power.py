@@ -6,13 +6,13 @@ from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused
 from launchplane.power import WebPower, read_power
 from launchplane.restart import Restart
-from launchplane.sizing import MIB, Limit, OdooSize
+from launchplane.sizing import MIB, ODOO_BASE_MIB, Limit, OdooSize
 from launchplane.telling import Witness
 
 LIMITED = WebPower(workers=1, memory_mib=2048, used_mib=2048, cpu_millis=4000, cpu_count=8, room_mib=32768)
 UNLIMITED = LIMITED.model_copy(update={"memory_mib": 0, "used_mib": 700, "cpu_millis": 0})
 UNEVEN = LIMITED.model_copy(update={"workers": 8, "memory_mib": 4096, "cpu_millis": 16000, "room_mib": 7168})
-TINY = LIMITED.model_copy(update={"memory_mib": 129})
+TINY = LIMITED.model_copy(update={"memory_mib": ODOO_BASE_MIB + 1})
 
 
 @pytest.mark.parametrize("power", [LIMITED, UNEVEN, TINY])
