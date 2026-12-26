@@ -49,7 +49,7 @@ def request_restart(product: Product, workers: int | None, memory_mib: int | Non
         active.write({"needs_operator": False, "waiting_for": False, "retry_at": False})
         return active.ids[0]
     if active or not try_lane_turn(env, name, "production"):
-        raise UserError(_lt("Production is busy. Try again when its request finishes."))
+        raise UserError(_lt("The site is busy with another change. Try again when it finishes."))
     row = requests.create(
         {
             "product": name,
@@ -109,8 +109,14 @@ def line_for(env: api.Environment, product: Product, row: LaneRegistration) -> s
 
 
 def lane_line(host: ContainerHost, proxy: TraefikProxy, product: Product, lane: str, pending: Size | None) -> str:
+    observed = serving_lane(host, proxy, product, lane)
+    parts = lane_parts(observed)
+    return sizing_label(observed, parts, host.observed_sizing(parts) if parts else {}, pending)
+
+
+def serving_lane(host: ContainerHost, proxy: TraefikProxy, product: Product, lane: str) -> LaneReading:
     name = str(product.name)
-    observed = (
+    return (
         Lanes(host, proxy)
         .read(
             Scope(lane=(name, lane), storage=False),
@@ -118,8 +124,6 @@ def lane_line(host: ContainerHost, proxy: TraefikProxy, product: Product, lane: 
         )
         .lane(name, lane)
     )
-    parts = lane_parts(observed)
-    return sizing_label(observed, parts, host.observed_sizing(parts) if parts else {}, pending)
 
 
 def lane_parts(lane: LaneReading) -> dict[str, str]:

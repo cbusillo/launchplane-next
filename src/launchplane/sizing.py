@@ -14,13 +14,14 @@ LEGACY_MEMORY_FLOOR: Final = 32 * MIB
 LEGACY_CPU_FLOOR: Final = 50
 ODOO_BASE_MIB: Final = 128
 ODOO_WORKER_MIB: Final = 256
+MAX_MEMORY_MIB: Final = 1024**2
 SIZE_LABEL: Final = "launchplane.sizing"
 SIZE_SETTING: Final = "sizing"
 
 
 class Size(BaseModel, extra="forbid", frozen=True):
     cpu_millis: int = Field(strict=True, ge=100, le=1_000_000)
-    memory_mib: int = Field(strict=True, ge=64, le=1_048_576)
+    memory_mib: int = Field(strict=True, ge=64, le=MAX_MEMORY_MIB)
 
     @property
     def mark(self) -> str:
@@ -122,6 +123,12 @@ def room_after_reserve(cpu_millis: int, memory: int) -> Limit:
     return Limit(
         cpu_millis - OS_CPU_FLOOR - cpu_millis * HEADROOM_PERCENT // 100,
         memory - OS_MEMORY_FLOOR - memory * HEADROOM_PERCENT // 100,
+    )
+
+
+def unclaimed(room: Limit, observed: list[tuple[Limit, bool]]) -> Limit:
+    return Limit(
+        room.cpu_millis - sum(used.cpu_millis for used, _ in observed), room.memory - sum(used.memory for used, _ in observed)
     )
 
 
