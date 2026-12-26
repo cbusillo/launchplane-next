@@ -1,6 +1,6 @@
 from contextlib import suppress
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, cast
 
 from odoo import fields, models
@@ -45,6 +45,7 @@ from .rollback import signed_in_director
 from .store import RequestStore
 
 ACTIVE = (Stands.WAITING, Stands.WORKING)
+USUAL_RESTART = timedelta(minutes=1)
 LIVE_UNKNOWN = "Launchplane can't tell which version is live."
 SITE_OFFLINE = "Site offline. Visitors see the maintenance page."
 
@@ -144,6 +145,34 @@ def planned(row: MoveRequest) -> bool:
     )
 
 
+def restart_state(row: MoveRequest) -> str:
+    if row.stands in ACTIVE:
+        return "stuck" if row.needs_operator else "running"
+    return "failed" if row.stands == Stands.FAILED else ""
+
+
+def restart_stage(row: MoveRequest) -> str:
+    since = row.release_pause_observed_at
+    if row.wait_reason and (row.overdue or row.next_actor == "Control administrator"):
+        return f"Visitors see “Back soon”. {row.wait_reason}" if since else str(row.wait_reason)
+    if not isinstance(since, datetime):
+        return "Getting ready."
+    if datetime.now(UTC).replace(tzinfo=None) - since < USUAL_RESTART:
+        return "Visitors see “Back soon” for about 20 seconds."
+    return "Visitors see “Back soon”. This is taking longer than usual."
+
+
+def restart_line(row: MoveRequest) -> str:
+    state = restart_state(row)
+    when = eastern(row.ended_at, show_date=True) if isinstance(row.ended_at, datetime) else ""
+    lines = {
+        "running": f"Restarting. {restart_stage(row)}",
+        "stuck": "The restart got stuck. Press Restart to try again.",
+        "failed": f"The restart on {when} didn't work.",
+    }
+    return lines.get(state, f"Last restarted {when}.")
+
+
 def opened_release(row: MoveRequest) -> dict[str, Any]:
     answer: dict[str, Any] = row.sudo()["saved_answer"] or {}
     saved: dict[str, Any] = answer.get("release_review") or {}
@@ -173,6 +202,8 @@ def release_step(row: MoveRequest) -> str:
 
 
 def work_line(row: MoveRequest, *, serving: bool = False) -> str:
+    if row.work == Work.RESTART:
+        return restart_line(row)
     if not planned(row):
         if row.stands == Stands.DONE and isinstance(row.ended_at, datetime):
             return f"Finished {eastern(row.ended_at, show_date=True)}. {release_step(row)}".strip()
@@ -277,7 +308,7 @@ def offline_guidance(row: MoveRequest, *, handover: bool) -> tuple[str, bool]:
         return "No tested fix is ready. Check a fix on the practice copy first.", True
     if not row:
         return "Open Requests to check why production is in maintenance.", False
-    if planned(row) or (committed_release(row) and row.stands in ACTIVE and not row.needs_operator):
+    if planned(row) or (row.stands in ACTIVE and (row.work == Work.RESTART or (committed_release(row) and not row.needs_operator))):
         return "", False
     if not is_recovery_request(row):
         return "Open View details to check the production request.", False

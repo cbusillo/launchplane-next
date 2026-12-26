@@ -21,6 +21,8 @@ from . import (
     requests,
     rollback,
     signin,
+    site_power,
+    site_slow,
     sites,
 )
 from .boundary import install
@@ -49,5 +51,7 @@ __all__ = [
     "requests",
     "rollback",
     "signin",
+    "site_power",
+    "site_slow",
     "sites",
 ]

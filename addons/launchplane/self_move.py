@@ -232,7 +232,7 @@ class BedLanes(Lanes):
 
         def save(current: Restart) -> None:
             with self.store.open_attempt(witness.attempt) as turn:
-                turn["request_id"].write({"applied_settings": current.model_dump()})
+                turn["request_id"].write({"applied_settings": current.model_dump(mode="json")})
 
         connection = ProductionStorage.for_product(self.store, request.product)
         if not connection:

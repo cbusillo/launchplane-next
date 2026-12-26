@@ -1,0 +1,18 @@
+<odoo>
+    <record id="site_slow_form" model="ir.ui.view">
+        <field name="name">launchplane.site.slow.form</field>
+        <field name="model">launchplane.site.slow</field>
+        <field name="arch" type="xml">
+            <form>
+                <p role="status" class="fw-bold"><field name="answer"/></p>
+                <p invisible="not hour"><field name="hour"/></p>
+                <p invisible="not day"><field name="day"/></p>
+                <p invisible="not worst"><field name="worst"/></p>
+                <p invisible="not before"><field name="before"/></p>
+                <p class="text-muted" invisible="not hour"><field name="seen" invisible="not seen"/> A page that is still loading isn’t counted yet.</p>
+                <details invisible="not details"><summary>Exact numbers</summary><field name="details"/></details>
+                <footer><button special="cancel" string="Close" class="btn-secondary"/></footer>
+            </form>
+        </field>
+    </record>
+</odoo>

@@ -3,32 +3,35 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Final
 
-from docker.errors import APIError
+from docker.errors import APIError, DockerException
 from docker.models.containers import Container
 from pydantic import BaseModel, Field
 
 from launchplane.act import Lanes, NeedsOperator, Proxy, Stopped, Waiting
 from launchplane.container_host import ContainerHost, RunOptions
-from launchplane.docker_answers import ODOO_PRIVATE_VOLUME, ContainerHostRefused
+from launchplane.docker_answers import ODOO_PRIVATE_VOLUME, ContainerHostError, ContainerHostRefused
 from launchplane.docker_sizing import configured_limit
 from launchplane.gate import LOST
 from launchplane.instance import BACK_SOON, DEFAULT_HTTP_PORT, InstanceState, LaneReading, LaneRoute, RunningInstance
 from launchplane.judge import is_loaded_as_written
 from launchplane.maintenance import earlier_check
 from launchplane.product import Product
-from launchplane.sizing import ODOO_BASE_MIB, SIZE_LABEL, Limit, WebSize
+from launchplane.sizing import MAX_MEMORY_MIB, ODOO_BASE_MIB, SIZE_LABEL, Limit, WebSize
+from launchplane.slowness import LastHour, read_log, summarize
 from launchplane.steps import Check, CheckRefused, MaintenanceOutcome, MaintenanceResult
 from launchplane.telling import Witness
 
 REPLACES: Final = "launchplane.replaces"
+BEFORE_SECONDS: Final = 3
 
 
 class Restart(BaseModel, frozen=True):
     workers: int | None = Field(default=None, strict=True, gt=0)
-    memory_mib: int | None = Field(default=None, strict=True, gt=ODOO_BASE_MIB, le=1_048_576)
+    memory_mib: int | None = Field(default=None, strict=True, gt=ODOO_BASE_MIB, le=MAX_MEMORY_MIB)
     name: str = ""
     original: str = ""
     failure: str = ""
+    before: LastHour | None = None
 
     def source(self, lane: LaneReading) -> RunningInstance | None:
         if not self.original:
@@ -70,6 +73,13 @@ def replacement(old: Container, name: str, product: Product) -> RunOptions:
         entrypoint=config["Entrypoint"],
         limit=run.limit,
     )
+
+
+def hour_before(web: Container) -> LastHour | None:
+    try:
+        return summarize(read_log(web, seconds=BEFORE_SECONDS), datetime.now(UTC)).last_hour
+    except ContainerHostError, DockerException, OSError:
+        return None
 
 
 @dataclass(frozen=True)
@@ -179,7 +189,7 @@ class WebRestart:
                 raise Stopped(str(error)) from error
         if active.state == InstanceState.RUNNING:
             Lanes(self.host, self.proxy).check_for_move(earlier_check(self.product, active), self.by, with_log=False)
-        return plan
+        return plan.model_copy(update={"before": hour_before(original)})
 
     def run(self, plan: Restart, save: Callable[[Restart], None]) -> MaintenanceResult:
         address, route = self.lane.web_address, self.lane.route

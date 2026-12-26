@@ -139,7 +139,7 @@ from launchplane.legacy_import import LEGACY_SOURCE
 from launchplane.overlay_copy import FolderRead, uses_restore_receipt
 from launchplane.secret_scan import CONFIG as SCANNER_CONFIG
 from launchplane.secret_scan import COPY_CONFIG, COPY_MODULE, COPY_SCANNER, GITLEAKS
-from launchplane.sizing import MIB, MILLICPU, SIZE_LABEL, Limit, room_after_reserve
+from launchplane.sizing import MIB, MILLICPU, SIZE_LABEL, Limit, room_after_reserve, unclaimed
 from launchplane.steps import CloneDataSet, Initialize, OverlayStep, ReadOdooUpdate, RestoreDataSet, Update
 from launchplane.storage import DATA, OVERLAY_IMAGE, SCRUB_PATH, STORAGE_PATHS, Storage, read_snapshot, read_storage_on
 from launchplane.telling import NOBODY, Said, Witness
@@ -505,8 +505,8 @@ class ContainerHost:
                 raise ContainerHostError("Could not read deployment capacity. Retry when the host answers.") from error
             by.tell("check capacity · Host use could not be read for the lane's first deployment.", None)
             return
-        cpu = room.cpu_millis - sum(used.cpu_millis for used, _ in observed)
-        memory = room.memory - sum(used.memory for used, _ in observed)
+        left = unclaimed(room, observed)
+        cpu, memory = left.cpu_millis, left.memory
         if any(estimated for _, estimated in observed):
             by.tell("check capacity · Uncapped containers count at observed use plus headroom.", None)
         by.tell("check capacity · Storage helpers, backup jobs and one-shot updates have no reserved allowance.", None)
@@ -515,11 +515,14 @@ class ContainerHost:
             raise ContainerHostRefused(needed)
         if not replacing and (limit.cpu_millis > cpu or limit.memory > memory):
             needed = f"{limit.cpu_millis / MILLICPU:g} CPU and {limit.memory // MIB} MiB"
-            left = f"{max(0, cpu) / MILLICPU:g} CPU and {max(0, memory) // MIB} MiB"
-            why = f"Deployment needs {needed}. The host has {left} left."
+            available = f"{max(0, cpu) / MILLICPU:g} CPU and {max(0, memory) // MIB} MiB"
+            why = f"Deployment needs {needed}. The host has {available} left."
             if not first:
                 raise ContainerHostRefused(why)
             by.tell(f"check capacity · {why} This is the lane's first deployment.", None)
+
+    def room_left(self, replacing: str) -> Limit:
+        return unclaimed(*self.deployment_capacity(replacing))
 
     def deployment_capacity(self, replacing: str | None = None) -> tuple[Limit, list[tuple[Limit, bool]]]:
         with attempting("Reading deployment capacity", self.address):
@@ -546,6 +549,16 @@ class ContainerHost:
                 return observed_limit(caps, answer.output) if answer.succeeded else None
         except ContainerHostError, ValidationError:
             return None
+
+    def observe_memory(self, name: str) -> tuple[int, int] | None:
+        root = "/sys/fs/cgroup"
+        try:
+            with attempting("Reading container memory", self.address):
+                answer = self.command_result_in(name, ["cat", f"{root}/memory.current", f"{root}/memory.peak"])
+            current, peak = (int(value) // MIB for value in answer.output.split())
+        except ContainerHostError, ValueError:
+            return None
+        return current, peak
 
     # One pass over one lane, or over every lane: each container is listed once and described, and that list says what
     # each one holds.

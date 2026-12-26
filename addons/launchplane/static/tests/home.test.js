@@ -8,7 +8,7 @@ import "@launchplane/home/home";
 
 defineMailModels();
 
-test("an open Home tab shows Backup unread when the host reading expires", async () => {
+test("an open Home tab stops trusting the backup report when the host reading expires", async () => {
     const at = new Date("2026-12-04T18:00:00Z");
     const lane = { label: "Healthy" };
     let clock = 0;
@@ -52,10 +52,10 @@ test("an open Home tab follows new, aging and processed source wakes", async () 
     let wake = "";
     patch(performance, { now: () => clock });
     onRpc("launchplane.product", "home_dashboard", () => ({
-        at: at.toISOString(),
+        at: new Date(at.getTime() + clock).toISOString(),
         rows: [],
         questions: null,
-        oldestWake: "",
+        oldestWake: wake,
     }));
     onRpc("launchplane.product", "home_wake", () => wake);
     await mountWithCleanup(registry.category("actions").get("launchplane.home"));
@@ -66,12 +66,12 @@ test("an open Home tab follows new, aging and processed source wakes", async () 
     clock = 1000;
     await advanceTime(1000);
     await advanceFrame();
-    expect(".lp_home_wake").toHaveText("Oldest source event: just now");
+    expect(".lp_home_wake").toHaveText("Oldest change waiting to be read: just now");
 
     clock = 61000;
     await advanceTime(1000);
     await advanceFrame();
-    expect(".lp_home_wake").toHaveText("Oldest source event: 1 min ago");
+    expect(".lp_home_wake").toHaveText("Oldest change waiting to be read: 1 min ago");
 
     wake = "";
     await advanceTime(1000);
@@ -162,5 +162,172 @@ test("Home records another look when a tab is visible again for ten seconds", as
     expect(looks).toBe(1);
     await tick(66_000);
     expect(looks).toBe(2);
-    expect(".lp_home_release_count").toHaveText("3 releases · 1 failed");
+    expect(".lp_home_release_count").toHaveText("3 updates · 1 failed");
+});
+
+function twoServers(at) {
+    const site = (id, name) => ({
+        id, name, previews: [], preview: { label: "" }, testing: { lane: "testing", label: "Checking" },
+        production: { lane: "production", label: "Healthy", observed: at },
+    });
+    return { at, rows: [site(1, "Quick"), site(2, "Slow")], hosts: [10, 20], questions: null };
+}
+
+function reading(id, at, testing) {
+    return {
+        read: true, name: `host-${id}`, warning: "",
+        rows: [{ id, previews: [], testing: { lane: "testing", observed: at, ...testing } }],
+    };
+}
+
+test("Home draws saved checks at once and one slow server holds up nobody else", async () => {
+    const at = "2026-12-04T18:00:00Z";
+    let answer;
+    patch(performance, { now: () => 0 });
+    onRpc("launchplane.product", "home_wake", () => "");
+    onRpc("launchplane.product", "home_dashboard", () => twoServers(at));
+    onRpc("launchplane.product", "home_host", ({ args: [id] }) =>
+        id === 10 ? reading(1, at, { label: "Healthy" }) : new Promise((resolve) => { answer = resolve; })
+    );
+    await mountWithCleanup(registry.category("actions").get("launchplane.home"));
+    await advanceFrame();
+    const cell = (name, column) => `.lp_home_product[data-product="${name}"] [data-column="${column}"] .lp_home_status`;
+    expect(cell("Slow", "Live site")).toHaveText("Up");
+    expect(cell("Slow", "Practice copy")).toHaveText("Checking…");
+    expect(cell("Quick", "Practice copy")).toHaveText("Up");
+
+    answer(reading(2, at, { label: "Down" }));
+    await advanceFrame();
+    expect(cell("Slow", "Practice copy")).toHaveText("Down");
+});
+
+test("a server that stops answering leaves its last answer on screen until it is too old to trust", async () => {
+    const start = Date.parse("2026-12-04T18:00:00Z");
+    let clock = 0;
+    let dead = false;
+    patch(performance, { now: () => clock });
+    onRpc("launchplane.product", "home_wake", () => "");
+    onRpc("launchplane.product", "home_dashboard", () => twoServers(new Date(start + clock).toISOString()));
+    onRpc("launchplane.product", "home_host", ({ args: [id] }) => dead
+        ? { read: false, name: `host-${id}`, warning: "", rows: [{ id: id / 10, previews: [], testing: { label: "Unknown" } }] }
+        : reading(id / 10, new Date(start + clock).toISOString(), { label: "Healthy", serving: "Spring prices" })
+    );
+    await mountWithCleanup(registry.category("actions").get("launchplane.home"));
+    await advanceFrame();
+    const copy = '.lp_home_product[data-product="Quick"] [data-column="Practice copy"]';
+    dead = true;
+    clock = 31_000;
+    await advanceTime(1000);
+    await advanceFrame();
+    expect(`${copy} .lp_home_status`).toHaveText("Up");
+    clock = 62_000;
+    await advanceTime(1000);
+    await advanceFrame();
+    expect(`${copy} .lp_home_status`).toHaveText("Unknown");
+    expect(copy).toHaveText(/Spring prices/);
+});
+
+test("newer recorded news wins until its server answers again, and a dead server ends as unknown", async () => {
+    const at = "2026-12-04T18:00:00Z";
+    let clock = 0;
+    let copy = "Checking";
+    let held = false;
+    const waiting = [];
+    patch(performance, { now: () => clock });
+    onRpc("launchplane.product", "home_wake", () => "");
+    onRpc("launchplane.product", "home_dashboard", () => {
+        const data = twoServers(at);
+        data.rows[0].testing.label = copy;
+        return data;
+    });
+    onRpc("launchplane.product", "home_host", ({ args: [id] }) =>
+        held ? new Promise((resolve) => waiting.push(resolve)) : reading(id / 10, at, { label: "Healthy" })
+    );
+    await mountWithCleanup(registry.category("actions").get("launchplane.home"));
+    await advanceFrame();
+    const site = '.lp_home_product[data-product="Quick"] [data-column="Practice copy"] .lp_home_status';
+    const refresh = async () => {
+        clock += 31_000;
+        await advanceTime(1000);
+        await advanceFrame();
+    };
+    expect(site).toHaveText("Up");
+
+    held = true;
+    copy = "Deploying";
+    await refresh();
+    expect(site).toHaveText("Updating");
+    copy = "Checking";
+    await refresh();
+    expect(site).toHaveText("Checking…");
+
+    held = false;
+    onRpc("launchplane.product", "home_host", ({ args: [id] }) => ({
+        ...reading(id / 10, at, {}), read: false,
+        rows: [{ id: id / 10, previews: [], testing: { lane: "testing", label: "Unknown" } }],
+    }));
+    waiting.forEach((resolve, index) => resolve(reading(index + 1, at, { label: "Healthy" })));
+    await advanceFrame(3);
+    expect(site).toHaveText("Unknown");
+});
+
+test("a dash, a backup warning and a removed preview do not outlive the answer they came from", async () => {
+    const at = Date.parse("2026-12-04T18:00:00Z");
+    let clock = 0;
+    let live = "Healthy";
+    let previews = [{ lane: "preview-7", name: "PR #7", label: "Checking" }];
+    let answer = {
+        read: true, name: "host-10", warning: "",
+        rows: [{
+            id: 1, previews: [{ lane: "preview-7", name: "PR #7", label: "Healthy" }], testing: { lane: "testing", label: "" },
+            production: {
+                lane: "production", label: "Healthy", observed: new Date(at - 20_000).toISOString(),
+                backup: "2 days ago", backup_status: "Backup overdue",
+            },
+        }],
+    };
+    patch(performance, { now: () => clock });
+    onRpc("launchplane.product", "home_wake", () => "");
+    onRpc("launchplane.product", "home_dashboard", () => {
+        const data = twoServers(new Date(at + clock).toISOString());
+        data.rows = [{ ...data.rows[0], previews, production: { ...data.rows[0].production, label: live } }];
+        data.hosts = [10];
+        return data;
+    });
+    onRpc("launchplane.product", "home_host", () => answer);
+    await mountWithCleanup(registry.category("actions").get("launchplane.home"));
+    await advanceFrame();
+    const cell = (column) => `.lp_home_product [data-column="${column}"]`;
+    const refresh = async () => {
+        clock += 31_000;
+        await advanceTime(1000);
+        await advanceFrame();
+    };
+    expect(`${cell("Live site")} .lp_home_status`).toHaveText("Backup problem");
+    expect(`${cell("Practice copy")} .lp_home_status`).toHaveText("—");
+    expect(cell("Preview")).toHaveText(/PR #7/);
+
+    answer = {
+        ...answer, read: false,
+        rows: [{
+            id: 1, previews: [], testing: { lane: "testing", label: "Unknown" },
+            production: { lane: "production", label: "Unknown", backup_status: "Backup unread" },
+        }],
+    };
+    await refresh();
+    expect(`${cell("Live site")} .lp_home_status`).toHaveText("Backup problem");
+    clock += 10_000;
+    await advanceTime(1000);
+    await advanceFrame();
+    expect(`${cell("Live site")} .lp_home_status`).toHaveText("Backup unknown");
+
+    live = "Deploying";
+    previews = [];
+    await refresh();
+    expect(`${cell("Live site")} .lp_home_status`).toHaveText("Updating");
+    expect(cell("Preview")).not.toHaveText(/PR #7/);
+    live = "Healthy";
+    await refresh();
+    expect(`${cell("Live site")} .lp_home_status`).toHaveText("Backup unknown");
+    expect(`${cell("Practice copy")} .lp_home_status`).toHaveText("Unknown");
 });

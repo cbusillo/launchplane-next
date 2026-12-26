@@ -50,7 +50,7 @@ from .executor import executor_running
 from .hosts import HostRecord, default_host_record, host_connection
 from .merges import note_title
 from .models import DataHealth, data_health, human_age, latest_moves
-from .people import has_group, is_watch_viewer
+from .people import has_group, is_watch_viewer, visible_products
 from .preview_idle import is_idle_pause, latest_preview_move, preview_link
 from .reports import LIVE, PRODUCTION_USES, Product
 from .requests import PREVIEW, LaneRegistration, MoveRequest, records
@@ -64,9 +64,12 @@ CHECK_FRESHNESS = timedelta(seconds=2 * PUBLIC_CHECK_INTERVAL)
 CHECK_GAP_GRACE = timedelta(seconds=10 * PUBLIC_CHECK_INTERVAL)
 UNREAD_NOTICE_AFTER = timedelta(minutes=2)
 PAUSED_CHECK = "Production is intentionally paused."
-HOST_UNREAD = "Launchplane could not read the production host."
+HOST_UNREAD = "The server did not answer."
 JOBS_OFF = "The website is answering, but scheduled jobs are off."
-LANE_UNVERIFIED = "The host answered, but Launchplane could not verify the production lane."
+LANE_UNVERIFIED = "The server answered, but Launchplane could not confirm the live site."
+UNKNOWN = "Unknown"
+CHECKING = "Checking"
+REQUEST_NUMBER = re.compile(r"(?i)\brequest #?\d+")
 RELEASE_IDENTIFIER = re.compile(
     r"(?i)\b(?:sha256:[a-f0-9]+|[a-f0-9]{7,64}|(?:request|PR|commit)\s+#?\d+|\d{4}-\d{2}-\d{2}T\d{2}:\d{2})\b"
 )
@@ -508,8 +511,8 @@ class Surface:
 @dataclass
 class Observed:
     checks: dict[LaneKey, LaneCheck] = field(default_factory=dict[LaneKey, LaneCheck])
-    failed_hosts: set[str] = field(default_factory=set[str])
     unavailable: bool = False
+    pending: bool = False
     production_subjects: dict[int, str] = field(default_factory=dict[int, str])
 
 
@@ -517,7 +520,7 @@ def observe(snapshot: inventory.Snapshot | None) -> Observed:
     if snapshot is None:
         return Observed(unavailable=True)
     answer = inventory.LaneInventory.model_validate_json(snapshot.body)
-    result = Observed(failed_hosts=set(answer.host_errors), production_subjects=snapshot.production_subjects)
+    result = Observed(production_subjects=snapshot.production_subjects)
     addresses = {row.web_address: row for row in answer.web_addresses}
     instances = {row.container: row for row in answer.instances}
     for lane in answer.lanes:
@@ -728,6 +731,14 @@ def move_surface(move: MoveRequest) -> Surface | None:
     return None
 
 
+def saved_surface(move: MoveRequest, *, registered: bool, held: bool) -> Surface:
+    # Reading saved error text as the viewer asks the host which secrets to mask.
+    surface = move_surface(move.sudo())
+    if surface and surface.request_id and surface.label != "Scheduled":
+        return replace(surface, reason="See what happened")
+    return surface or Surface("Staff testing" if held else CHECKING if registered else "")
+
+
 def address_down(check: LaneCheck | None) -> bool:
     return bool(
         check and not check.paused and check.address and check.address.answers is False and not check.address.shows_back_soon_page
@@ -743,16 +754,19 @@ def lane_surface(check: LaneCheck | None, unread: bool, move: MoveRequest, data:
     if surface and surface.label != "Scheduled":
         return surface
     if unread:
-        return Surface("Stuck", "Host check unavailable")
+        return Surface(UNKNOWN, HOST_UNREAD)
     if failed:
         label = (
             "Check problem" if failed.stands == Stands.CANCELLED else "Release failed" if failed.lane == "production" else "Stuck"
         )
         return request_problem(label, failed)
     if data.status:
-        return Surface(data.status)
-    if check and (not check.serving or check.lane.condition != Condition.GOOD):
-        return Surface("Stuck", "Check unconfirmed" if not check.serving else "Lane check failed")
+        unread = data.status == "Backup unread"
+        return Surface(data.status, "Could not check its backup." if unread else "No checked backup is ready for this copy.")
+    if check and not check.serving:
+        return Surface(UNKNOWN, "Could not confirm which version is running.")
+    if check and check.lane.condition != Condition.GOOD:
+        return Surface("Stuck", "A server check failed.")
     if data.held:
         return Surface("Staff testing")
     return surface or Surface("Healthy" if check else "")
@@ -760,7 +774,7 @@ def lane_surface(check: LaneCheck | None, unread: bool, move: MoveRequest, data:
 
 def lane_card(product: Product, name: str, check: LaneCheck | None, surface: Surface, *, private: bool) -> dict[str, Any]:
     if check and surface.label == "Healthy" and not fresh_observation(check.at, datetime.now(UTC)):
-        surface = Surface("Stuck", "Last check is stale.")
+        surface = Surface(UNKNOWN, "Last check is stale.")
     address = check.address if check else None
     match = PREVIEW.fullmatch(name)
     url = (
@@ -772,30 +786,41 @@ def lane_card(product: Product, name: str, check: LaneCheck | None, surface: Sur
             surface = Surface("Paused")
         if url or paused or surface.label == "Paused":
             url = preview_link(str(product.name), int(match[1]))
+    reason = REQUEST_NUMBER.sub("another update", surface.reason)
     return {
+        "lane": name,
         "name": f"PR #{match[1]}" if match else name.capitalize(),
         "label": surface.label,
-        "reason": surface.reason if surface.request_id is None else "",
-        "request": {"id": surface.request_id, "reason": surface.reason, "actor": surface.next_actor} if surface.request_id else None,
+        "reason": reason if surface.request_id is None else "",
+        "request": {"id": surface.request_id, "reason": reason, "actor": surface.next_actor} if surface.request_id else None,
         "checked": check.at.isoformat() if address and address.answers is not None and check else None,
         "observed": check.at.isoformat() if check else None,
         "url": url,
     }
 
 
+def check_surface(check: PublicCheck) -> Surface:
+    if not check.observed or not fresh_observation(check.observed, datetime.now(UTC)):
+        return Surface(UNKNOWN, "Last check is stale.")
+    if check.outcome != Outcome.STUCK:
+        return Surface(str(check.outcome), check.reason or "")
+    if check.reason == PAUSED_CHECK:
+        return Surface("Paused")
+    return Surface("Stuck" if check.reason == JOBS_OFF else UNKNOWN, check.reason or "")
+
+
 def public_card(card: dict[str, Any], target: Target, check: PublicCheck | None) -> dict[str, Any]:
+    card = {**card, "url": "" if target.address.startswith("host:") else target.address}
     if not check or not same_target(check, target):
         if card["label"] == Outcome.HEALTHY:
-            return card | {"label": Outcome.STUCK, "reason": "Public check unavailable", "url": target.address}
-        return card | {"url": target.address}
-    at = check.observed.replace(tzinfo=UTC) if check.observed else None
-    fresh = at is not None and fresh_observation(at, datetime.now(UTC))
+            return card | {"label": UNKNOWN, "reason": "Public check unavailable"}
+        return card
+    surface = check_surface(check)
     return card | {
-        "label": check.outcome if fresh else Outcome.STUCK,
-        "reason": (check.reason or "") if fresh else "Last check is stale.",
+        "label": surface.label,
+        "reason": surface.reason,
         "checked": check.checked.replace(tzinfo=UTC).isoformat() if check.checked else None,
-        "observed": at.isoformat() if at else None,
-        "url": target.address,
+        "observed": check.observed.replace(tzinfo=UTC).isoformat() if check.observed else None,
     }
 
 
@@ -803,18 +828,18 @@ def describe_backup(binding: str, subject: str | None) -> dict[str, str]:
     at = datetime.now(UTC)
     status = read_status(binding, at)
     if status is None:
-        return {"backup_status": "Backup unread", "backup": "", "backup_reason": "Current host status is unavailable."}
+        return {"backup_status": "Backup unread", "backup": "", "backup_reason": "The server has no current backup report."}
     if subject is None:
         return {
             "backup_status": "Backup unread",
             "backup": "",
-            "backup_reason": "Could not identify the serving production data set.",
+            "backup_reason": "Could not tell which data the live site uses.",
         }
     if status.subject != subject:
         return {
             "backup_status": "Backup unread",
             "backup": "",
-            "backup_reason": "Host status covers a different production data set.",
+            "backup_reason": "The backup report covers different data.",
         }
     age = human_age(status.newest_at.astimezone(UTC)) if status.newest_at is not None else ""
     return {
@@ -833,6 +858,7 @@ def product_row(
     generations: dict[tuple[int, str], MoveRequest],
     data: DataHealth,
     public: PublicCheck | None,
+    saved_target: Target | None = None,
 ) -> dict[str, Any]:
     product_id = product.ids[0]
     description = product_description(product["description"])
@@ -847,18 +873,27 @@ def product_row(
         check = checks.get(name)
         active = check.active if check else None
         last = latest.get(key, fallback)
-        unread = name in registered and (observed.unavailable or registered[name] in observed.failed_hosts) and check is None
+        unread = name in registered and observed.unavailable
         lane_data = data if name == "testing" and (check or name in registered) else DataHealth(False, "", "")
         serving = generations.get((product_id, str(active.generation)), fallback) if active else fallback
         failed = last if failed_over_previous(check, last, serving) else None
-        surface = lane_surface(check, unread, moves.get(key, fallback), lane_data, failed)
+        move = moves.get(key, fallback)
+        surface = (
+            saved_surface(move, registered=name in registered, held=lane_data.held)
+            if observed.pending
+            else lane_surface(check, unread, move, lane_data, failed)
+        )
         cards[name] = lane_card(product, name, check, surface, private=description.single_instance)
-        cards[name]["serving"] = serving.display_name if serving and check and check.serving else ""
+        cards[name]["serving"] = serving["site_title"] if serving and check and check.serving else ""
 
     testing, production = cards.pop("testing"), cards.pop("production")
     details = product.sudo() if is_watch_viewer(product.env) else product
     host = details["host_id"]
-    if (
+    if observed.pending:
+        down = public and public.outcome == Outcome.DOWN and production["label"] not in {"Paused", "Deploying"}
+        if saved_target and (down or production["label"] in {"", CHECKING}):
+            production = public_card(production, saved_target, public)
+    elif (
         not description.single_instance
         and (details.production_use == LIVE or not checks)
         and (target := public_target(details, registered))
@@ -869,9 +904,11 @@ def product_row(
         )
     ):
         production = public_card(production, target, public)
-    preview = {"label": "", "reason": ""}
-    if not cards and host and (observed.unavailable or host.name in observed.failed_hosts):
-        preview = {"label": "Stuck", "reason": "Host check unavailable"}
+    preview = {"lane": "preview", "label": "", "reason": ""}
+    if not cards and host and observed.pending:
+        preview["label"] = CHECKING
+    elif not cards and host and observed.unavailable:
+        preview |= {"label": UNKNOWN, "reason": HOST_UNREAD}
     backup = (
         describe_backup(
             details.backup_binding or "",
@@ -880,6 +917,7 @@ def product_row(
         if product.name == CONTROL_PRODUCT
         or (
             not data.before_production
+            and not (observed.pending and "production" in registered)
             and (details.backup_binding or description.database is not None)
             and (
                 details.production_use != LIVE
@@ -901,6 +939,77 @@ def product_row(
         "preview": preview,
         **backup,
     }
+
+
+def home_rows(
+    products: Product, snapshot: inventory.Snapshot | None, observed: Observed, here: Mapping[int, set[str]] | None = None
+) -> list[dict[str, Any]]:
+    env = products.env
+    signed_in = not request or current_request.session.uid == env.uid
+    public = latest_public_checks(env, products.ids) if signed_in else {}
+    targets = production_targets(env(su=True)) if observed.pending and signed_in else {}
+    backups = data_health(products, snapshot)
+    default_host = default_host_record(env).name or ""
+    registered: dict[int, dict[str, str]] = defaultdict(dict)
+    for lane in records(env, LaneRegistration).search([("product_id", "in", products.ids)]):
+        registered[lane["product_id"].id][str(lane.name)] = lane["host_id"].name or default_host
+    requests = records(env, MoveRequest)
+    current = requests.search([("product_id", "in", products.ids), ("stands", "in", ["working", "waiting"])], order="id")
+    if here is not None:
+        # A request on another host would ask that host which secrets to mask.
+        current = current.browse([row.ids[0] for row in current if row.lane in here[row["product_id"].id]])
+    moves = {(row["product_id"].id, str(row.lane)): row for row in current if row.stands == Stands.WORKING}
+    for row in current:
+        moves.setdefault((row["product_id"].id, str(row.lane)), row)
+    lanes = {"production", *(name for _, name in observed.checks)}
+    latest = latest_moves(env, products.ids, sorted(lanes), outcomes_only=True)
+    active_generations: set[str] = set()
+    for check in observed.checks.values():
+        active = check.active
+        if check.serving and active is not None and isinstance(active.generation, str):
+            active_generations.add(active.generation)
+    generations = {
+        (row["product_id"].id, str(row.generation)): row
+        for row in requests.search([("product_id", "in", products.ids), ("generation", "in", list(active_generations))])
+    }
+    return [
+        product_row(
+            product,
+            observed,
+            registered[product.ids[0]],
+            moves,
+            latest,
+            generations,
+            backups[product.ids[0]],
+            public.get(product.ids[0]),
+            targets.get(product.ids[0]),
+        )
+        for product in products
+    ]
+
+
+def host_rows(products: Product, host: HostRecord, snapshot: inventory.Snapshot | None) -> list[dict[str, Any]]:
+    observed = observe(snapshot)
+    default = default_host_record(products.env)
+    here: dict[int, set[str]] = defaultdict(set)
+    for lane in records(products.env, LaneRegistration).search([("product_id", "in", products.ids)]):
+        if (lane["host_id"] or default) == host:
+            here[lane["product_id"].id].add(str(lane.name))
+    for owner, name in observed.checks:
+        here[owner].add(name)
+    placed = products.sudo().filtered(lambda product: product["host_id"] == host).ids
+    rows: list[dict[str, Any]] = []
+    involved = products.filtered(lambda product: product.id in here or product.id in placed)
+    for row in home_rows(involved, snapshot, observed, here):
+        lanes = here[row["id"]]
+        part = {"id": row["id"], "previews": [card for card in row["previews"] if card["lane"] in lanes]}
+        part |= {name: row[name] for name in ("testing", "production") if name in lanes}
+        if "production" in lanes:
+            part["production"] = row["production"] | {name: value for name, value in row.items() if name.startswith("backup")}
+        if row["id"] in placed:
+            part["preview"] = row["preview"]
+        rows.append(part)
+    return rows
 
 
 def _open_questions(env: api.Environment, products: list[int]) -> dict[str, Any] | None:
@@ -1055,64 +1164,44 @@ class HomeProduct(models.Model):
             return fixture
         read_started = datetime.now(UTC)
         products = records(self.env, Product).search([])
-        signed_in = not request or current_request.session.uid == self.env.uid
-        public = latest_public_checks(self.env, products.ids) if signed_in else {}
         can_record_look = self._can_record_look()
         since = _since(last_look, self.env) if can_record_look else None
         look, changed = _changes_since(self.env, products.ids, since)
-        try:
-            snapshot = inventory.read_snapshot(self.env)
-        except inventory.InventoryUnavailable:
-            snapshot = None
-        observed = observe(snapshot)
-        backups = data_health(products, snapshot)
-        default_host = default_host_record(self.env).name or ""
-        registered: dict[int, dict[str, str]] = defaultdict(dict)
-        for lane in records(self.env, LaneRegistration).search([("product_id", "in", products.ids)]):
-            registered[lane["product_id"].id][str(lane.name)] = lane["host_id"].name or default_host
-        requests = records(self.env, MoveRequest)
-        current = requests.search([("product_id", "in", products.ids), ("stands", "in", ["working", "waiting"])], order="id")
-        moves = {(row["product_id"].id, str(row.lane)): row for row in current if row.stands == Stands.WORKING}
-        for row in current:
-            moves.setdefault((row["product_id"].id, str(row.lane)), row)
-        lanes = {"production", *(name for _, name in observed.checks)}
-        latest = latest_moves(self.env, products.ids, sorted(lanes), outcomes_only=True)
-        active_generations: set[str] = set()
-        for check in observed.checks.values():
-            active = check.active
-            if check.serving and active is not None and isinstance(active.generation, str):
-                active_generations.add(active.generation)
-        generations = {
-            (row["product_id"].id, str(row.generation)): row
-            for row in requests.search(
-                [
-                    ("product_id", "in", products.ids),
-                    ("generation", "in", list(active_generations)),
-                ]
-            )
-        }
         incidents = open_incidents(self.env, products.ids)
         return {
             "rows": [
-                product_row(
-                    product,
-                    observed,
-                    registered[product.ids[0]],
-                    moves,
-                    latest,
-                    generations,
-                    backups[product.ids[0]],
-                    public.get(product.ids[0]),
-                )
-                | {"changed": product.id in changed, "incidents": incidents.get(product.ids[0], [])}
-                for product in products
+                row | {"changed": row["id"] in changed, "incidents": incidents.get(row["id"], [])}
+                for row in home_rows(products, None, Observed(pending=True))
             ],
+            "hosts": [host.ids[0] for host in inventory.inventory_hosts(self.env, visible_products(self.env))],
             "look": look,
             "lookAt": read_started.isoformat() if can_record_look else None,
             "at": datetime.now(UTC).isoformat(),
             "questions": _open_questions(self.env, products.ids),
-            "certificateWarnings": inventory.certificate_warnings(self.env),
             "oldestWake": self.home_wake(),
+        }
+
+    @api.model
+    @api.readonly
+    def home_host(self, number: int) -> dict[str, Any]:
+        self._check_home_access()
+        seen = visible_products(self.env)
+        host = next((row for row in inventory.inventory_hosts(self.env, seen) if row.ids[0] == number), None)
+        if host is None:
+            return {"read": True, "name": "", "warning": "", "rows": []}
+        snapshot = None
+        # noinspection PyBroadException
+        try:
+            snapshot = inventory.read_from_host(self.env, seen, host_connection(host))
+        except ContainerHostError, inventory.InventoryUnavailable:
+            pass
+        except Exception:
+            _logger.exception("Could not read host %s for Home.", number)
+        return {
+            "read": snapshot is not None,
+            "name": host.name,
+            "warning": inventory.certificate_warning(self.env, host),
+            "rows": host_rows(records(self.env, Product).search([]), host, snapshot),
         }
 
     @api.model

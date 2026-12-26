@@ -6,8 +6,9 @@ Launchplane is an Odoo app. Every screen follows these rules. They come from the
 
 The home screen is a dashboard, not a to-do list.
 
-- Home shows production status and, after the first visit, changes since the previous look. The serving count appears when every live site has a fresh Healthy or Down result. Only the watch fixture supplies an approval count.
-- Below them, one row per product, in a fixed order. Columns: Preview, Testing, Production (the widest), and Needs you on the right edge. Each row shows the product's kind and Client under its name, and a week of production uptime as a small line.
+- Home opens on the last recorded checks with their age, and asks no server first. Each server is then read on its own and its facts replace the recorded ones, so a slow or dead server holds up only its own sites. Its last answer stays on screen for a minute, then reads Unknown. A failed update shows its reason once its server has answered.
+- Home shows whether the live sites are up and, after the first visit, changes since the previous look. The serving count appears when every live site has a fresh Up or Down result. Only the watch fixture supplies an approval count.
+- Below them, one row per site, in a fixed order. Columns: Preview, Practice copy, Live site (the widest), and Needs you on the right edge. Each row shows the site's kind and Client under its name, and a week of production uptime as a small line.
 - Under the product name, Prelaunch and First live release identify sites still preparing for real use. The production check shows whether the site answers independently.
 - A row opens its site. The issue, failed update and question links stay on Home.
 - On a phone, products needing a look come first, worst first, as cards. Everything else is one line each under Calm.
@@ -18,6 +19,8 @@ The home screen is a dashboard, not a to-do list.
 A site opens on the last check with its age. The current version and recovery actions appear after a fresh reading. If the check has expired, its old success no longer counts. The second address is listed without a separate health claim.
 
 **Activity** brings waiting and past updates together. **Review and accept** opens the existing decision page for the person who can accept. **Go back** appears on the eligible earlier version. Check both versions in the confirmation. Visitors see Back soon during the change. **Pause updates** holds new releases until **Resume updates**.
+
+**Speed and restart** appears for the signed-in Director on a Live Odoo site with a registered production server. **Why is it slow?** reads the running site's log once when it opens, and keeps nothing. It compares the last hour, the last day and the worst five minutes by time beyond two seconds per request. When the log starts later than that, the window names the time it starts from. The site counts as busy when requests took up at least 70% of what the web's workers could serve in that period. This is an estimate: the log does not show who was waiting. Only completed requests are counted. The reading stops at the newest 20,000 lines or 8 MiB, and gives up after eight seconds. It keeps numbers only: no addresses, paths, queries or error text. A restart starts a new log, so the restart's own request keeps the counts from the hour before it. **Restart** asks once and shows progress in place of the buttons. Each restart is also listed under Activity. **More power** reads the server when it opens, then shows what the site has, the room on its server and one suggested size. **Use the suggested power** restarts the site with that size. The suggestion doubles the web memory within the available room and adds page loads at the same time only while each keeps at least the memory it had. The window says when the server has no more room, or when the site can already use all of it. Memory limits and worker counts are under **Exact numbers**.
 
 The **Backups** tab shows verified server copies still listed for the assigned guest or a matching backup report for the main server. A server verification does not prove a successful restore. Home leaves the main server’s backup warning out of other live servers. The **Passwords and keys** tab lists names and opens the existing replacement page. Refreshing the **Practice copy** replaces changes made there.
 
@@ -47,15 +50,15 @@ The page focuses no button when it opens. Odoo's read-only forms otherwise focus
 
 1. **Color only where there is news.** A healthy cell is a small dot and a label; a healthy screen is quiet. Severity colors:
    - red: Down
-   - amber: Stuck, Release failed, Backup overdue, Backup unread
-   - blue: Deploying
-   - gray: waiting on someone (Awaiting approval, Staff testing)
+   - amber: Stuck, Update failed, Check problem, Backup problem
+   - blue: Updating
+   - gray: waiting on someone (Awaiting approval, Staff testing), or not known (Unknown, Backup unknown)
 2. **Show the reason where the problem first appears.** Keep the short status label. On the same screen, say in plain words what went wrong and who acts next, and link to the record.
-3. **One fixed set of states, each with one meaning:** Healthy, Deploying, Down, Release failed, Stuck, Backup overdue, Backup unread, Awaiting approval, Staff testing, Not live, Paused. The production backup on Home is unread when the current host publication cannot be confirmed. Testing-copy status is separate and shown only for testing. Its existing warnings indicate an unavailable or overdue testing copy, not proof of a production backup. Add a state here before using it on a screen.
-4. **Down and Release failed are different.** Down means the site is not answering. Release failed means an update failed and the previous release still serves; say which release is live.
-5. **Never green without a fresh check.** A stale health check shows Stuck with its age.
+3. **One fixed set of states, each with one meaning:** Up, Updating, Down, Update failed, Stuck, Check problem, Backup problem, Unknown, Backup unknown, Checking, Scheduled, Waiting, Awaiting approval, Staff testing, Not live, Paused. A warning means the problem is known now. The live site's backup on Home is unknown when the current host publication cannot be confirmed. Testing-copy status is separate and shown only for testing. Its existing warnings indicate an unavailable or overdue testing copy, not proof of a production backup. Add a state here before using it on a screen.
+4. **Down and Update failed are different.** Down means the site is not answering. Update failed means the previous version still serves; say which version is live.
+5. **Never green without a fresh check.** A stale check shows Unknown with its age.
 6. **No "you", no questions, no narration.** A decision is a one-line fact plus buttons: "Release 15 · No database changes · About 20 sec offline" with **Approve release** and **View changes**.
-7. **Names and numbers, not hashes.** "Release 14", "PR #812 · Fix invoice rounding". A hash appears only in detail views, for whoever needs it.
+7. **Names and numbers, not hashes.** Home names an update by its title and shows no request number. "Release 14", "PR #812 · Fix invoice rounding". A hash appears only in detail views, for whoever needs it.
 8. **Human time, written one way:** 40 min ago, 9 hours ago, 6 days ago, Since Nov 24. Never a raw timestamp on the surface.
 9. **Truncate the title, never the age or the reason.** The end of a line is usually the part that matters.
 10. **Every element says what it is for.** If no one can say what a block is for, or which protection it serves, it goes.
@@ -64,15 +67,15 @@ Home saves each person's look across devices after the dashboard has been visibl
 
 For a Live site, set **Public production address** in Administration under Registration. Use the final HTTPS address if the site redirects to another host. The public check uses DNS and verifies the HTTPS certificate. It never connects directly to the assigned host. Launchplane checks the site every 30 seconds. Home expires the result at 60 seconds. Open Home tabs read fresh results every 30 seconds.
 
-An anonymous access refusal or a redirect to a known sign-in page on the same site counts as answering. For a DNS or certificate failure, Launchplane checks an independent HTTPS site before and after the probe. If it cannot verify that connection, Home shows Stuck. An unrelated HTTP 503 counts as Down. Launchplane recognizes its own Back soon page.
+An anonymous access refusal or a redirect to a known sign-in page on the same site counts as answering. For a DNS or certificate failure, Launchplane checks an independent HTTPS site before and after the probe. If it cannot verify that connection, Home shows Unknown. An unrelated HTTP 503 counts as Down. Launchplane recognizes its own Back soon page.
 
 With the worker's Discord sender configured, two consecutive Down results send one notice to the Director. One fresh Healthy result confirms recovery. After the production lane is registered, Home combines the public result with the host check. Either route can show Down. Both must pass for recovery. A failure on the second route during the same outage sends no second Down notice. Bots keep their private heartbeat and sites without a public address keep their host check. Routine releases and intentional maintenance or pauses stay quiet. When a Live release waits for a person, the existing Cannot tell notice names the next action. If the reason changes before a healthy check, open the site for the current action. A confirmed outage gets its own notice. A waiting release can still be serving. Stale observations cannot count as Down. Launchplane sends one Cannot tell notice after two minutes of consecutive checks that could not verify production from its host. Notices use the product's display name and Eastern time. An outage notice includes the saved release title when the host identifies that release. A recovery notice includes the outage duration when the checks establish it. Managed notices link to the site row on Home. When no check reaches a verdict for a Live product for five minutes, housekeeping sends one Cannot tell notice. It sends another when a fresh verdict returns, even if that verdict is Down. The worker allows five minutes on startup and after the product record changes, including when it becomes Live. Prelaunch stays quiet. If the last check saw production intentionally paused, housekeeping verifies the pause is still in effect before suppressing a gap notice. The outside timer checks Launchplane's own address. It cannot detect a stopped worker or sweep while that address still answers.
 
 ## Known limits
 
-A proxy can return a generic web server page with HTTP 200 while the product is down. The public check rejects the stock nginx page. Other default pages can still read as Healthy.
+A proxy can return a generic web server page with HTTP 200 while the product is down. The public check rejects the stock nginx page. Other default pages can still read as Up.
 
-A sign-in door can return HTTP 401 while the app behind it is down. Home shows Healthy because the door answers.
+A sign-in door can return HTTP 401 while the app behind it is down. Home shows Up because the door answers.
 
 A short checker outage can fall entirely between the two HTTPS reference probes. A product request that fails during that gap can show Down.
 
