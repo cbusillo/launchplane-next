@@ -1,4 +1,5 @@
 import json
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, LiteralString, cast
@@ -22,18 +23,18 @@ from .status import owner
 def read_inventory(env: api.Environment) -> dict[str, Any]:
     try:
         snapshot = inventory.read_snapshot(env)
-        body = json.loads(snapshot.body)
-        for row in body["lanes"]:
-            lane = (row["product"], row["lane"])
-            row["product_id"] = snapshot.lanes.get(lane)
-            row["serving_build"] = snapshot.serving_builds.get(lane)
-        for row in body["data_sets"]:
-            row["product_id"] = snapshot.data_sets.get((row["product"], row["lane"], row["data_set"]))
-        for row in body["instances"]:
-            row["product_id"] = owner(snapshot.owners, row["product"], row["lane"], row.get("generation"))
-        return body
     except inventory.InventoryUnavailable as error:
         raise UserError(str(error)) from error
+    body = json.loads(snapshot.body)
+    for row in body["lanes"]:
+        lane = (row["product"], row["lane"])
+        row["product_id"] = snapshot.lanes.get(lane)
+        row["serving_build"] = snapshot.serving_builds.get(lane)
+    for row in body["data_sets"]:
+        row["product_id"] = snapshot.data_sets.get((row["product"], row["lane"], row["data_set"]))
+    for row in body["instances"]:
+        row["product_id"] = owner(snapshot.owners, row["product"], row["lane"], row.get("generation"))
+    return body
 
 
 def inventory_rows(env: api.Environment, collection: str, columns: LiteralString, identity: LiteralString) -> SQL:
@@ -49,12 +50,12 @@ def inventory_rows(env: api.Environment, collection: str, columns: LiteralString
 
 def human_age(value: datetime) -> str:
     minutes = max(0, int((datetime.now(UTC) - value.replace(tzinfo=UTC)).total_seconds() // 60))
-    if minutes < 60:
+    hours = minutes // 60
+    if not hours:
         return f"{minutes} min ago"
-    if minutes < 1440:
-        hours = minutes // 60
+    days = hours // 24
+    if not days:
         return f"{hours} {'hour' if hours == 1 else 'hours'} ago"
-    days = minutes // 1440
     return f"{days} {'day' if days == 1 else 'days'} ago"
 
 
@@ -147,7 +148,7 @@ def latest_moves(
     latest = cast(
         list[tuple[int, str, int]],
         model.read_group(  # pyright: ignore[reportUnknownMemberType]
-            fields.Domain.AND([*scope, outcome, fields.Domain("attempt_ids", "!=", False)]),  # pyright: ignore[reportUnknownMemberType]
+            fields.Domain.AND([*scope, outcome, fields.Domain([("attempt_ids", "!=", False)])]),  # pyright: ignore[reportUnknownMemberType]
             groupby=["product_id", "lane"],
             aggregates=["id:max"],
         ),
@@ -163,6 +164,21 @@ class Observation(models.AbstractModel):
     product_id = fields.Many2one("launchplane.product", string="Registration", readonly=True)
     product = fields.Char(readonly=True)
     lane = fields.Char(readonly=True)
+
+    @api.model
+    def fields_get(
+        self, allfields: Collection[str] | None = None, attributes: Collection[str] | None = None
+    ) -> dict[str, dict[str, Any]]:
+        # Odoo probes computed fields by building a query. Only columns can be sorted on these inventory views.
+        definitions = cast(Mapping[str, Any], self._fields)  # pyright: ignore[reportUnknownMemberType]
+        if attributes is None:
+            attributes = {key for field in definitions.values() for key, _ in field.description_attrs}
+        result = super().fields_get(allfields, set(attributes) - {"sortable"})
+        if "sortable" in attributes:
+            for name, values in result.items():
+                field = definitions[name]
+                values["sortable"] = bool(field.column_type and (field.store or field.compute_sql))
+        return result
 
     @api.model
     def _access_domain(self, operation: str) -> fields.Domain:
@@ -195,7 +211,7 @@ class Lane(models.Model):
     def _compute_data_health(self) -> None:
         facts = data_health(self["product_id"], inventory.read_snapshot(self.env))
         for lane in self:
-            data = facts.get(lane["product_id"].id, DataHealth(False, "", ""))
+            data = facts.get(lane["product_id"].id, DataHealth(held=False, status="", backup_age=""))
             testing = lane["lane"] == "testing"
             lane.staff_testing = "Staff testing" if data.held and testing else False
             lane.backup_status = (data.status or False) if testing else False
@@ -208,7 +224,7 @@ class Lane(models.Model):
             lane.problems = problems.get((lane["product_id"].id or None, lane["product"], lane["lane"]), "")
 
     def _compute_last_move(self) -> None:
-        move_by_lane = latest_moves(self.env, self["product_id"].ids, cast(list[str], self.mapped("lane")))
+        move_by_lane = latest_moves(self.env, self["product_id"].ids, [str(lane["lane"]) for lane in self])
         for lane in self:
             move = move_by_lane.get((lane["product_id"].id, lane["lane"]))
             lane["last_move_id"] = move.id if move else False

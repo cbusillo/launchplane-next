@@ -5,7 +5,7 @@ import re
 from ast import literal_eval
 from collections import defaultdict
 from collections.abc import Collection, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from os import environ
 from pathlib import Path
@@ -23,23 +23,24 @@ from odoo.orm.utils import SUPERUSER_ID
 from psycopg2 import ProgrammingError
 from psycopg2.errors import QueryCanceled
 
-from launchplane.act import OutsideWriterWaiting
+from launchplane.act import HOST_OPERATOR
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.docker_answers import ContainerHostError
 from launchplane.down_alert import confirm_outcome, post_notice, production_notice
 from launchplane.host_backup import control_backup_subject, read_status
-from launchplane.instance import InstanceState, web_address_of
+from launchplane.instance import InstanceState, background_service_container_of, web_address_of
 from launchplane.judge import Condition, Kind, Standing, Work
 from launchplane.proxy import public_lane_url
 from launchplane.public_check import SITE_UNREACHABLE, Outcome, Result, Target, check_products
 from launchplane.record import ATTEMPTED, COMMAND_HISTORY_PREFIX, Stands
-from launchplane.running import InstanceAnswer, LaneAnswer, RunningAnswer, WebAddressJudged
+from launchplane.running import InstanceAnswer, LaneAnswer, WebAddressJudged
 from launchplane.steps import PREVIOUS_CHECK_PROBLEM
 from launchplane.steps import Outcome as MoveOutcome
+from launchplane.telling import CHECK_SAVED_FIELDS
 from launchplane.updating import FAILED_TO_REOPEN
 
 from . import inventory
-from .backup_work import REOPEN_FAILURES, RESTART_FAILURES
+from .backup_work import REOPEN_FAILURES, RESTART_FAILURES, release_can_retry
 from .controllers import current as current_request
 from .controllers import product_form_path
 from .decisions import Question, is_director_session
@@ -63,6 +64,7 @@ CHECK_GAP_GRACE = timedelta(seconds=10 * PUBLIC_CHECK_INTERVAL)
 UNREAD_NOTICE_AFTER = timedelta(minutes=2)
 PAUSED_CHECK = "Production is intentionally paused."
 HOST_UNREAD = "Launchplane could not read the production host."
+JOBS_OFF = "The website is answering, but scheduled jobs are off."
 LANE_UNVERIFIED = "The host answered, but Launchplane could not verify the production lane."
 RELEASE_IDENTIFIER = re.compile(
     r"(?i)\b(?:sha256:[a-f0-9]+|[a-f0-9]{7,64}|(?:request|PR|commit)\s+#?\d+|\d{4}-\d{2}-\d{2}T\d{2}:\d{2})\b"
@@ -98,10 +100,12 @@ def latest_public_checks(env: api.Environment, products: list[int]) -> dict[int,
 
 
 def public_target(product: Product, registered: Collection[str]) -> Target | None:
-    managed = "production" in registered if product.production_use == LIVE else bool(registered or product["host_id"])
-    if managed or not (address := product.public_address):
+    if not product.public_address or (product.production_use != LIVE and (registered or product["host_id"])):
         return None
-    return Target(address, product_description(product["description"]).health_path)
+    description = product_description(product["description"])
+    if "production" in registered and (description.single_instance or product.name == CONTROL_PRODUCT):
+        return None
+    return Target(product.public_address, description.health_path)
 
 
 def public_targets(env: api.Environment) -> dict[int, Target]:
@@ -122,8 +126,8 @@ class ManagedCheck(Result):
     generation: str | None = None
 
 
-def production_targets(env: api.Environment) -> dict[int, Target]:
-    targets = public_targets(env)
+def production_targets(env: api.Environment, public: dict[int, Target] | None = None) -> dict[int, Target]:
+    targets = public_targets(env) if public is None else public.copy()
     lanes = records(env, LaneRegistration).search(
         [("name", "=", "production"), ("product_id.production_use", "=", LIVE), ("product_id.name", "!=", CONTROL_PRODUCT)]
     )
@@ -131,7 +135,9 @@ def production_targets(env: api.Environment) -> dict[int, Target]:
     for lane in lanes:
         host: HostRecord = lane["host_id"] or default
         host_id = host.ids[0] if host else 0
-        targets[lane["product_id"].id] = ManagedTarget(f"host:{host_id}", "production", host_id)
+        number = lane["product_id"].id
+        site = targets.get(number) or Target(f"host:{host_id}", "production")
+        targets[number] = ManagedTarget(site.address, site.health_path, host_id)
     return targets
 
 
@@ -214,7 +220,7 @@ def save_public_checks(
             and (since := row.previous_observed)
         ):
             downtime[number] = at - since
-        latest_values = values | alert_values(row if same else None, result, gap, at)
+        latest_values = values | alert_values(row if same or isinstance(target, ManagedTarget) else None, result, gap, at)
         if row:
             row.write(latest_values)
         else:
@@ -356,10 +362,14 @@ def deliver_production_notice(
             title = live_release_title(env, number, result.generation)
     elif result.outcome is Outcome.STUCK and result.reason == HOST_UNREAD:
         reason = f"It can't reach the server {product.display_name} runs on."
+    elif managed and result.outcome is Outcome.STUCK:
+        reason = result.reason or ""
     since = (row.previous_observed or result.at).replace(tzinfo=UTC)
     message = production_notice(
         product.display_name, result.outcome, since, datetime.now(UTC), reason=reason, title=title, down_for=down_for
     )
+    if managed and result.reason == JOBS_OFF:
+        message = f"{product.display_name}. {JOBS_OFF} Open production to try again or choose another release."
     return post_notice(webhook, product.display_name, result.outcome, link=urljoin(origin, path) if origin else "", message=message)
 
 
@@ -405,25 +415,40 @@ def record_production_checks(
         send_public_notices(registry, results, stopped, downtime)
 
 
+def combined_check(managed: ManagedCheck, public: Result | None) -> ManagedCheck:
+    if managed.outcome == Outcome.DOWN or (managed.outcome == Outcome.STUCK and not check_unread(managed.reason)):
+        return managed
+    if not public or not fresh_observation(public.at, datetime.now(UTC)):
+        return replace(managed, outcome=Outcome.STUCK, reason=managed.reason or "Public check unavailable")
+    if public.outcome == Outcome.DOWN or managed.outcome == Outcome.HEALTHY:
+        return replace(managed, outcome=public.outcome, reason=public.reason, at=min(public.at, managed.at))
+    return managed
+
+
 def sample_public_checks(registry: Registry, stopped: Event, previous_sweep: datetime | None = None) -> None:
     with registry.cursor() as cursor:
         env = api.Environment(cursor, SUPERUSER_ID, {})
-        targets = production_targets(env)
+        public = public_targets(env)
+        targets = production_targets(env, public)
         last_attempt = {
             number: at.replace(tzinfo=UTC)
             for number, row in latest_public_checks(env, list(targets)).items()
             if (at := row.observed)
         }
-    public: dict[int, Target] = {number: target for number, target in targets.items() if not isinstance(target, ManagedTarget)}
-    if public and not stopped.is_set():
-        order = sorted(public, key=lambda number: last_attempt.get(number, datetime.min.replace(tzinfo=UTC)))
+
+    def probe(numbers: Collection[int]) -> dict[int, Result]:
+        if not numbers or stopped.is_set():
+            return {}
+        order = sorted(numbers, key=lambda number: last_attempt.get(number, datetime.min.replace(tzinfo=UTC)))
         # noinspection PyBroadException
         try:
-            results = asyncio.run(check_products({number: public[number] for number in order}))
+            return asyncio.run(check_products({number: public[number] for number in order}))
         except Exception:
             _logger.exception("The public production sweep failed.")
-            results = {number: Result(Outcome.STUCK, "Public check unavailable") for number in public}
-        record_production_checks(registry, public, results, stopped)
+            return {number: Result(Outcome.STUCK, "Public check unavailable") for number in numbers}
+
+    external = [n for n in public if not isinstance(targets[n], ManagedTarget)]
+    record_production_checks(registry, public, probe(external), stopped)
     by_host: dict[int, dict[int, Target]] = defaultdict(dict)
     for number, target in targets.items():
         if isinstance(target, ManagedTarget):
@@ -431,9 +456,13 @@ def sample_public_checks(registry: Registry, stopped: Event, previous_sweep: dat
     for host_id, lanes in by_host.items():
         if stopped.is_set():
             break
+        sites = lanes.keys() & public.keys()
+        results = probe(sites)
         with registry.cursor() as cursor:
             env = api.Environment(cursor, SUPERUSER_ID, {})
             managed_results = read_managed_checks(env, host_id, lanes)
+        for number in sites:
+            managed_results[number] = combined_check(managed_results[number], results.get(number))
         record_production_checks(registry, lanes, managed_results, stopped, previous_sweep)
 
 
@@ -486,9 +515,8 @@ class Observed:
 def observe(snapshot: inventory.Snapshot | None) -> Observed:
     if snapshot is None:
         return Observed(unavailable=True)
-    body = json.loads(snapshot.body)
-    answer = RunningAnswer.model_validate(body)
-    result = Observed(failed_hosts=set(body.get("host_errors", {})), production_subjects=snapshot.production_subjects)
+    answer = inventory.LaneInventory.model_validate_json(snapshot.body)
+    result = Observed(failed_hosts=set(answer.host_errors), production_subjects=snapshot.production_subjects)
     addresses = {row.web_address: row for row in answer.web_addresses}
     instances = {row.container: row for row in answer.instances}
     for lane in answer.lanes:
@@ -516,13 +544,26 @@ def observe(snapshot: inventory.Snapshot | None) -> Observed:
     return result
 
 
-def managed_check(snapshot: inventory.Snapshot, check: LaneCheck | None, number: int, now: datetime) -> ManagedCheck:
+def jobs_off(check: LaneCheck) -> bool:
+    jobs = background_service_container_of(check.active.container) if check.active else None
+    return any(
+        finding.kind == Kind.NO_BACKGROUND_SERVICE
+        or (finding.subject == jobs and finding.kind in {Kind.STOPPED, Kind.NOT_RUNNING, Kind.UNSTEADY})
+        for finding in check.lane.findings
+    )
+
+
+def managed_check(
+    snapshot: inventory.Snapshot, check: LaneCheck | None, number: int, now: datetime, *, waiting: str = ""
+) -> ManagedCheck:
     if check is None or not fresh_observation(check.at, now):
-        return ManagedCheck(Outcome.STUCK, LANE_UNVERIFIED, at=now)
+        return ManagedCheck(Outcome.STUCK, waiting or LANE_UNVERIFIED, at=now)
     lane, address, active = check.lane, check.address, check.active
     if not lane.a_move_is_at_work and (check.paused or lane.in_maintenance):
         return ManagedCheck(Outcome.STUCK, PAUSED_CHECK, check.at)
-    if lane.a_move_is_at_work or (address and address.shows_back_soon_page):
+    if waiting and not address_down(check):
+        return ManagedCheck(Outcome.STUCK, waiting, check.at)
+    if not waiting and (lane.a_move_is_at_work or (address and address.shows_back_soon_page)):
         return ManagedCheck(Outcome.STUCK, at=check.at)
     owner = snapshot.owners.get((lane.product, lane.lane, str(active.generation))) if active else None
     generation = active.generation if active and owner == number and isinstance(active.generation, str) else None
@@ -531,6 +572,8 @@ def managed_check(snapshot: inventory.Snapshot, check: LaneCheck | None, number:
     if address_down(check):
         return ManagedCheck(Outcome.DOWN, at=check.at, generation=generation)
     if check.serving:
+        if jobs_off(check):
+            return ManagedCheck(Outcome.STUCK, JOBS_OFF, check.at, generation)
         return ManagedCheck(Outcome.HEALTHY, at=check.at, generation=generation)
     return ManagedCheck(Outcome.STUCK, LANE_UNVERIFIED, check.at, generation)
 
@@ -550,9 +593,29 @@ def read_managed_checks(env: api.Environment, host_id: int, lanes: Collection[in
             _logger.exception("The production host check failed for host %s.", host_id)
             snapshot = None
     now = datetime.now(UTC)
+    reasons: dict[int, str] = {}
+    waiting = records(env, MoveRequest).search(
+        [
+            ("product_id", "in", list(lanes)),
+            ("lane", "=", "production"),
+            ("stands", "=", Stands.WORKING),
+            ("waiting_for", "in", ["Director", HOST_OPERATOR]),
+        ]
+    )
+    for move in waiting:
+        if release_can_retry(move):
+            reason = "The release is waiting for you. Open production and choose Try this release again."
+        elif move.waiting_for == HOST_OPERATOR:
+            reason = "The release is waiting for the host operator. Open the request for the next step."
+        else:
+            reason = "Production is waiting for you. Open production for the next step."
+        reasons[move["product_id"].id] = reason
     if snapshot is None:
-        return {number: ManagedCheck(Outcome.STUCK, HOST_UNREAD, now) for number in lanes}
-    return {number: managed_check(snapshot, observed.checks.get((number, "production")), number, now) for number in lanes}
+        return {number: ManagedCheck(Outcome.STUCK, reasons.get(number, HOST_UNREAD), now) for number in lanes}
+    return {
+        number: managed_check(snapshot, observed.checks.get((number, "production")), number, now, waiting=reasons.get(number, ""))
+        for number in lanes
+    }
 
 
 def cancelled_with_earlier_problem(move: MoveRequest) -> bool:
@@ -592,8 +655,11 @@ def missing_installed_addon(move: MoveRequest, error: str) -> bool:
 
 def recovery_failure_reason(move: MoveRequest, target: str, previous: str) -> str:
     error = str(move.error or "")
+    # A failed restart can leave the request waiting with no final answer.
+    problem = next((event.error for event in move["attempt_ids"]["event_ids"] if event.did == CHECK_SAVED_FIELDS), None)
     if error in REOPEN_FAILURES:
-        return f"{previous} couldn't run on today's data." if previous else FAILED_TO_REOPEN
+        reason = f"{previous} couldn't run on today's data." if previous else FAILED_TO_REOPEN
+        return f"{problem} {reason}" if problem else reason
     if error in RESTART_FAILURES:
         return f"{previous or 'The previous version'} couldn't restart."
     answer: dict[str, Any] = move["answer"] or {}
@@ -602,7 +668,7 @@ def recovery_failure_reason(move: MoveRequest, target: str, previous: str) -> st
         failed = (
             f"{attempted} didn't pass its checks."
             if answer.get("outcome") == MoveOutcome.CHECK_FAILED
-            else f"The update to {attempted} did not finish."
+            else problem or f"The update to {attempted} did not finish."
         )
         return f"{failed} {previous or 'The previous version'} still has a check problem from before maintenance."
     match answer.get("outcome"):
@@ -623,6 +689,8 @@ def recovery_failure_reason(move: MoveRequest, target: str, previous: str) -> st
         case _:
             if missing_installed_addon(move, error):
                 return f"{target or 'The earlier version'} is missing an installed add-on."
+            if problem or (move["rollback_to_id"] and answer.get("outcome") == MoveOutcome.NOT_UPDATED):
+                return str(problem or "The earlier version couldn't keep today's data and changes. Test a fix and start a hotfix.")
             return "Launchplane couldn't tell why."
 
 
@@ -646,8 +714,8 @@ def move_surface(move: MoveRequest) -> Surface | None:
 
     if not move:
         return None
-    if move.waiting_for == OutsideWriterWaiting.operator and executor_running():
-        return Surface("Waiting", move.error or str(OutsideWriterWaiting()), move.ids[0], OutsideWriterWaiting.operator)
+    if move.waiting_for == HOST_OPERATOR and executor_running():
+        return Surface("Waiting", move.error or "", move.ids[0], HOST_OPERATOR)
     if move.overdue or move.needs_operator:
         return request_problem("Stuck", move)
     if waits_for_release_window(move) and isinstance(move.retry_at, datetime):
@@ -722,6 +790,8 @@ def lane_card(
 
 def public_card(card: dict[str, Any], target: Target, check: PublicCheck | None) -> dict[str, Any]:
     if not check or not same_target(check, target):
+        if card["label"] == Outcome.HEALTHY:
+            return card | {"label": Outcome.STUCK, "reason": "Public check unavailable", "url": target.address}
         return card | {"url": target.address}
     at = check.observed.replace(tzinfo=UTC) if check.observed else None
     fresh = at is not None and fresh_observation(at, datetime.now(UTC))
@@ -799,6 +869,11 @@ def product_row(
         not description.single_instance
         and (details.production_use == LIVE or not checks)
         and (target := public_target(details, registered))
+        and (
+            "production" not in registered
+            or production["label"] == Outcome.HEALTHY
+            or (public and public.outcome == Outcome.DOWN and production["label"] not in {"Paused", "Deploying", Outcome.DOWN})
+        )
     ):
         production = public_card(production, target, public)
     previews_unread = not cards and host and (observed.unavailable or host.name in observed.failed_hosts)

@@ -46,8 +46,10 @@ from launchplane.instance import (
     WrittenRoute,
     background_service_container_of,
     bot_testing_volume,
+    live_network,
     odoo_private_mount,
     production_bot_volume,
+    site_lane,
 )
 from launchplane.job_egress import egress_name
 from launchplane.judge import Judgement, Work, judge
@@ -106,6 +108,7 @@ class PretendHost:
         self.odoo_update_modules: tuple[str, ...] = ("tk_website",)
         # How often Docker has started each container again by itself.
         self.restarted: dict[str, int] = {}
+        self.lane_reads: list[str] = []
         # Each login a database server was sent the making or the removing of.
         self.logins_sent: list[str] = []
 
@@ -167,6 +170,10 @@ class PretendHost:
     def database_write_position(container: str) -> str:
         return f"{container} 0/0"
 
+    def connect_live(self, container: str) -> None:
+        if live_network(container) not in self.instances[container].networks:
+            self.attach(container, live_network(container), quiet=False)
+
     def connect_testing_website(self, container: str, endpoints: tuple[TestEndpoint, ...]) -> None:
         if endpoints:
             self.attach(container, egress_name(container), quiet=True)
@@ -220,7 +227,10 @@ class PretendHost:
     def read_odoo_update(self, action: ReadOdooUpdate) -> ReadOdooUpdate:
         return replace(action, modules=self.odoo_update_modules)
 
-    def run_in(self, _container: str, _command: list[str]) -> CommandResult:
+    @staticmethod
+    def run_in(_container: str, command: list[str]) -> CommandResult:
+        if "psql" in command:
+            return CommandResult(0, '["sample_order","Order",{"id":"ID"}]')
         return CommandResult(0, "")
 
     def start_instance(
@@ -253,6 +263,8 @@ class PretendHost:
                 network = egress_name(container)
                 self.networks[network] = True
                 networks += (network,)
+        if live_network(instance) in self.instances[instance].networks:
+            networks += (live_network(instance),)
         made = RunningBackgroundService(
             product=target.product,
             lane=target.lane,
@@ -436,6 +448,7 @@ class PretendHost:
                 del self.background_services[container]
             else:
                 del self.instances[container]
+                self.networks.pop(live_network(container), None)
             self.record(f"retire {container}")
 
     # What runs once is on the host as an instance of its build for as long as it runs, and is removed once it answered.
@@ -454,6 +467,11 @@ class PretendHost:
             del self.instances[container]
         failed = target.build in self.updates_that_fail
         return CommandResult(exit_code=1, output="module not found") if failed else CommandResult(0, "")
+
+    def site_lane_said_by(self, container: str) -> str | None:
+        self.lane_reads.append(container)
+        lane = self.instances[container].lane
+        return None if lane is None else site_lane(lane)
 
     def restarts(self, container: str) -> int:
         return self.restarted.get(container, 0)
@@ -533,6 +551,9 @@ class PretendGate:
 
 
 class PretendProxy:
+    prelaunch = False
+    production_alias: str | None = None
+
     def __init__(self, host: PretendHost, running: bool = True, starts: bool = True) -> None:
         self.host = host
         self.running = running

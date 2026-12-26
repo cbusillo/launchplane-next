@@ -19,6 +19,7 @@ from launchplane.guest_backup import (
     ReleaseWindow,
     tar_chunks,
 )
+from launchplane.instance import new_generation
 from launchplane.steps import OverlayStep
 
 CONTROL_BACKUP = Path(__file__).resolve().parents[1] / "deploy/odoo/production/control-backup.py"
@@ -315,9 +316,23 @@ def test_a_final_pbs_task_without_its_exact_archive_requires_a_new_request(
         guest.check_backup("UPID:fixture", facts)
 
 
-def test_pruning_requires_the_recorded_release_and_leaves_other_snapshots_alone(guest: GuestBackup, facts: BackupFacts) -> None:
-    from launchplane.instance import new_generation
+def test_a_saved_bot_snapshot_can_have_a_capture_separate_from_its_release(facts: BackupFacts) -> None:
+    saved = facts.model_copy(
+        update={
+            "generation": new_generation(),
+            "capture": new_generation(),
+            "registration": 7,
+            "data_set": "",
+            "files": False,
+            "release_build": facts.build,
+        }
+    )
+    row: dict[str, object] = {"name": saved.snapshot_name, "description": saved.model_dump_json(exclude_unset=True), "snaptime": 100}
+    window = ReleaseWindow(saved.build, 50, 150)
+    assert GuestBackup.release_snapshot(row, saved.product, 7, {saved.generation: window}) == saved
 
+
+def test_pruning_requires_the_recorded_release_and_leaves_other_snapshots_alone(guest: GuestBackup, facts: BackupFacts) -> None:
     def release() -> BackupFacts:
         return facts.model_copy(update={"registration": 11, "generation": new_generation(), "release_settings": "candidate"})
 

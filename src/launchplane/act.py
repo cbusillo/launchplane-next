@@ -1,16 +1,19 @@
 import time
 from collections.abc import Callable, Generator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import astuple, dataclass, field, replace
 from datetime import UTC, datetime
 from functools import cache, partial
 from time import monotonic
 from typing import Any, Final, Literal, Protocol
 
+from pydantic import TypeAdapter
+
 from launchplane import copying, maintenance, plan, steps, updating
 from launchplane.container_host import ContainerHost, PartStopped
 from launchplane.control_barrier import BarrierBusy, BarrierReceipt, BarrierUnproven, ControlDoor, ControlWriteBarrier, DoorNotOpen
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
+from launchplane.data_set import Ask, psql_command
 from launchplane.docker_answers import CommandResult, ContainerHostError, ContainerHostRefused, observing
 from launchplane.gate import ALREADY, LOST, GateAddressTaken, GateRouteChanged
 from launchplane.gate import Answer as GateAnswer
@@ -19,6 +22,7 @@ from launchplane.host_backup import BackupRefusal
 from launchplane.instance import (
     BACK_SOON,
     DEFAULT_HTTP_PORT,
+    SITE_LANE_VARIABLE,
     Conflicting,
     DataSet,
     DataSetUse,
@@ -39,6 +43,7 @@ from launchplane.instance import (
     lane_at_address,
     new_container_name,
     new_data_set_name,
+    site_lane,
     web_address_of,
 )
 from launchplane.judge import (
@@ -88,7 +93,9 @@ from launchplane.telling import (
 )
 from launchplane.test_settings import TestEndpoint
 
+HOST_OPERATOR: Final = "Host operator"
 MOST_STEPS: Final = 50
+PUBLIC_REREADS: Final = 4
 LOG_TAIL_LINES: Final = 20
 DATA_UPDATE_EXIT: Final = "The update of the data, run in "
 INVENTORY_SECONDS: Final = 15
@@ -105,6 +112,7 @@ class InstanceHost(Protocol):
     def read_for_move(self, lane: Lane | str) -> OnHost: ...
     def inspect_data(self, found: DataSet) -> DataSet: ...
     def database_write_position(self, container: str) -> str: ...
+    def connect_live(self, container: str) -> None: ...
     def connect_testing_website(self, container: str, endpoints: tuple[TestEndpoint, ...], /) -> None: ...
     def start_instance(self, to: LaneBuild, name: str, use: DataSetUse | None, generation: str | None, by: Witness, /) -> None: ...
     def start_background_service(
@@ -146,6 +154,7 @@ class InstanceHost(Protocol):
     def remove_unheld_logins(self, database: str, by: Witness, *, release_copy_of: str | None = None) -> Unread | None: ...
     def read_log_tail(self, container: str) -> str: ...
     def restarts(self, container: str) -> int: ...
+    def site_lane_said_by(self, container: str) -> str | None: ...
     def initialize(self, step: steps.Initialize, by: Witness, /) -> None: ...
     def run_once(self, update: steps.Update, by: Witness, /) -> CommandResult: ...
 
@@ -159,6 +168,10 @@ class AskedGate(Protocol):
 
 
 class Proxy(Protocol):
+    @property
+    def prelaunch(self) -> bool: ...
+    @property
+    def production_alias(self) -> str | None: ...
     def is_running(self) -> bool: ...
     def has_bridge_listener(self) -> bool: ...
     def start(self) -> None: ...
@@ -250,7 +263,7 @@ class NeedsOperator(Waiting):
     pass
 
 
-class AdoptionRecoveryWaiting(NeedsOperator):
+class ReleaseRecoveryWaiting(NeedsOperator):
     pass
 
 
@@ -258,13 +271,6 @@ class RefreshWaiting(Waiting):
     def __init__(self, why: str, actor: str) -> None:
         super().__init__(why)
         self.actor = actor
-
-
-class OutsideWriterWaiting(RefreshWaiting):
-    operator = "Host operator"
-
-    def __init__(self, why: str = "Waiting for the outside writer to stop and for the host operator to place its files.") -> None:
-        super().__init__(why, self.operator)
 
 
 class HostBackupWaiting(RefreshWaiting):
@@ -335,6 +341,33 @@ def private_check_failure(name: str) -> str:
     return f"The private check for {name} did not confirm the production destination."
 
 
+# The stopped source and its fresh copy are identical here. Count all fields in one scan per table, without reading values out.
+STORED_FIELDS: Final = r"""
+SELECT CASE WHEN :before THEN format('SELECT json_build_array(%L, %L, json_strip_nulls(row_to_json(r))) FROM
+    (SELECT %s FROM public.%I HAVING count(*) > 0) r', c.relname, coalesce(m.name->>'en_US', c.relname),
+    string_agg(format('CASE WHEN count(%I)>0 THEN %L END AS %I',
+                      a.attname, coalesce(f.field_description->>'en_US', a.attname), a.attname), ','), c.relname)
+    ELSE format('SELECT %L', json_build_array(c.relname, '', json_object_agg(a.attname, ''))) END
+FROM pg_class c JOIN pg_attribute a ON a.attrelid=c.oid
+LEFT JOIN public.ir_model m ON replace(m.model, '.', '_')=c.relname
+LEFT JOIN public.ir_model_fields f ON f.model_id=m.id AND f.name=a.attname
+WHERE c.relnamespace='public'::regnamespace AND c.relkind IN ('r','p')
+  AND a.attnum>0 AND NOT a.attisdropped AND m.transient IS NOT TRUE
+GROUP BY c.oid, m.id
+\gexec
+"""
+
+
+def stored_fields(host: InstanceHost, database: str, *, before: bool) -> dict[str, tuple[str, dict[str, str]]]:
+    setup = "BEGIN READ ONLY; SET LOCAL ROLE app; SET LOCAL search_path=pg_catalog;"
+    row = TypeAdapter(tuple[str, str, dict[str, str]])
+    with suppress(ContainerHostError, ValueError):
+        read = host.run_in(database, psql_command(Ask(setup + STORED_FIELDS), before=str(before)))
+        if read.succeeded:
+            return {table: (name, fields) for table, name, fields in map(row.validate_json, read.output.splitlines())}
+    return {}
+
+
 # A lost reply is no answer: only what the command itself answered says the update failed.
 def run_update(host: InstanceHost, action: steps.Update, by: Witness) -> steps.UpdateRefused | None:
     if action.private_destination:
@@ -342,10 +375,22 @@ def run_update(host: InstanceHost, action: steps.Update, by: Witness) -> steps.U
             confirmed = host.run_once(action, by).succeeded
         except ContainerHostRefused:
             confirmed = False
-        if confirmed:
-            return None
-        return steps.UpdateRefused(action.container, private_check_failure(action.private_destination))
+        return None if confirmed else steps.UpdateRefused(action.container, private_check_failure(action.private_destination))
+    database = action.use.database_container
+    saved = stored_fields(host, database, before=True) if action.keep_fields else None
+    if saved == {}:
+        return steps.StorageRefused(action.container, "Couldn't check what people saved before the update.")
     ran = host.run_once(action, by)
+    if ran.succeeded and saved:
+        if not (present := stored_fields(host, database, before=False)):
+            return steps.StorageRefused(action.container, "Couldn't check what the requested version kept.")
+        for table, (name, fields) in saved.items():
+            missing = fields.keys() - present.get(table, ("", {}))[1].keys()
+            if table not in present or missing:
+                loss = f"{name} records" if table not in present else f"{fields[min(missing)]} on {name} records"
+                version = action.target.build.rsplit(":", 1)[-1][:12]
+                reason = f"Version {version} would erase {loss}. Test a fix that keeps this data and start a hotfix."
+                return steps.StorageRefused(action.container, reason)
     if ran.succeeded:
         return None
     prefix = "The testing service check, run in " if action.testing_endpoints else DATA_UPDATE_EXIT
@@ -569,11 +614,10 @@ class Lanes:
         read_cancels: Callable[[], list[Request]] = lambda: [],
         read_working: Callable[[], dict[Lane, Work]] = lambda: {},
         read_move_product: Callable[[str], Product] | None = None,
-        outside: Callable[[LaneBuild, Witness], None] | None = None,
         control_door: ControlDoor | None = None,
     ) -> None:
         self.host = host
-        self.outside = outside
+        self.release_start: Callable[[str], str | None] = lambda _generation: None
         self.control_door = control_door
         self.proxy = proxy
         self.read_product = read_product
@@ -735,7 +779,7 @@ class Lanes:
         recover_first: bool = False,
         backup: tuple[int, Callable[[steps.VerifyReleaseBackup], None]] | None = None,
         first_production: bool = False,
-        adoption_data: str = "",
+        placed_data: str = "",
         first_live_release: bool = False,
         check_host_backup: Callable[[], None] | None = None,
         recover_backup: BackupRefusal | None = None,
@@ -757,6 +801,7 @@ class Lanes:
         requested_rollback: bool = False,
         replacing_unhealthy: bool = False,
         closed_generation: str = "",
+        source_stays_closed: bool = False,
     ) -> MoveResult:
         product = self.operation_product(target.product, generation)
         write_barrier = self.control_barrier(target, generation, backed=backup is not None)
@@ -816,7 +861,7 @@ class Lanes:
                 backup_registration=backup[0] if backup else None,
                 backup_capture=backup_capture,
                 first_production=first_production,
-                adoption_data=adoption_data,
+                placed_data=placed_data,
                 first_live_release=first_live_release,
                 original=original,
                 testing_settings_change=testing_settings_change,
@@ -831,14 +876,16 @@ class Lanes:
                 requested_rollback=requested_rollback,
                 replacing_unhealthy=replacing_unhealthy or requested_rollback,
                 closed_generation=closed_generation,
+                source_stays_closed=source_stays_closed,
             )
             step = self.protect_first_start(updating.decide(protected, cancel, self.host.inspect_data), witness)
+            self.require_public_confirmation(protected, step)
             taking_closed = closed_generation and move.lane.route.installed_by.partition(" ")[0] == closed_generation
             if (
                 not done
                 and cancel is None
                 and move.gate.verdict is Verdict.NONE
-                and (taking_closed or adoption_data or not move.lane.route.in_maintenance)
+                and (taking_closed or placed_data or not move.lane.route.in_maintenance)
             ):
                 if not target.published and isinstance(literal := product.named_build(target.product, target.build), Stop):
                     return literal
@@ -858,14 +905,14 @@ class Lanes:
             check_host_backup=check_host_backup,
             first_production=first_production,
             write_barrier=write_barrier,
-            adoption=bool(adoption_data),
+            placed_data=placed_data,
         )
         deferred = next(iter(recovery), None)
 
         def take_step(action: Action, by: Witness) -> Event:
             nonlocal deferred
             if isinstance(action, steps.EditRoute) and action.to == BACK_SOON and action.was is None:
-                return self.take_release_close(take, action, by, forward, check_host_backup, resume_backup)
+                return self.take_release_close(take, action, by, check_host_backup, resume_backup)
             self.invalidate_backup_before_reopening(action, deferred, release_reopening)
             event = self.try_release_step(
                 take, action, by, check_copy_room, record_start_refusal=requested_rollback and product.guest_backup_only
@@ -889,10 +936,10 @@ class Lanes:
                 if (replacing_unhealthy or requested_rollback) and original_instance and original
                 else None,
                 requested_rollback=requested_rollback,
-                judged_work=Work.END_MAINTENANCE if adoption_data else None,
+                judged_work=Work.END_MAINTENANCE if placed_data else None,
             )
             self.finish_control_barrier(write_barrier, result, original_instance)
-        self.wait_after_release_recovery(target, generation, attempt, witness, result, deferred)
+        self.wait_after_release_recovery(target, generation, attempt, witness, result, None if source_stays_closed else deferred)
         return result
 
     def control_barrier(self, target: LaneBuild, generation: str, *, backed: bool) -> ControlWriteBarrier | None:
@@ -1086,14 +1133,22 @@ class Lanes:
 
     def check_public_host(self, move: plan.Move, cancel: Cancel | None) -> None:
         host = move.public_host
-        if not host or move.done or cancel or move.gate.verdict is not Verdict.NONE or move.lane.route.in_maintenance:
+        if move.done or cancel or move.gate.verdict is not Verdict.NONE or move.lane.route.in_maintenance:
             return
+        if self.proxy.production_alias and (not host or host == self.proxy.production_alias):
+            reason = "The production alias needs a separate public hostname."
+            raise Stopped(reason)
+        if not host:
+            return
+        names = {name for name in (host, self.proxy.production_alias) if name}
         seen = self.proxy.read()
         for address in sorted((seen.written.keys() | seen.loaded.keys()) - {move.lane.web_address}):
             route = seen.route_of(address)
             loaded = route.loaded.seen if isinstance(route.loaded, Conflicting) else (route.loaded,)
-            if route.public_host == host or any(isinstance(each, LoadedRoute) and each.public_host == host for each in loaded):
-                raise Stopped(f"{address} still routes {host}. Move or retire that lane first.")
+            for part in (route.file, *loaded):
+                if isinstance(part, (WrittenRoute, LoadedRoute)) and (shared := names.intersection((part.public_host, part.alias))):
+                    reason = f"{address} still routes {shared.pop()}. Move or retire that lane first."
+                    raise Stopped(reason)
 
     # The bridge port carries one bot's web part, so a second declaration on a host would let callers reach either.
     # A stopped proxy is started first, as the move would, so its listener and every loaded bridge can be read.
@@ -1110,7 +1165,7 @@ class Lanes:
             raise RefreshWaiting(
                 "The host's proxy has no port 8787 for bridge callers. Remove the launchplane-proxy container so Launchplane "
                 "starts it again; that briefly interrupts every lane on the host. Nothing was started.",
-                "Host operator",
+                HOST_OPERATOR,
             )
 
     # A recovered bot is checked as its own accepted release described it, not as the failed candidate does.
@@ -1139,9 +1194,7 @@ class Lanes:
             if isinstance(action, steps.StartInstance | steps.StartStopped):
                 current = self.writer(target.product, target.lane, previous=previous_release[0] if previous_release else None)
                 previous = previous or current
-                self.pause_writer(current, by)
-                if self.outside is not None and isinstance(action, steps.StartInstance):
-                    self.outside(action.target, by)
+                self.pause_writer(current, previous, action, by)
             event = take(action, by)
             if isinstance(event, steps.CheckRefused) and self.is_earlier_part(target, event.container, ran[0]):
                 by.tell(f"{BOT_RESTART_REFUSED}{event.container}", event.report)
@@ -1163,8 +1216,6 @@ class Lanes:
                 handoff if product.single_instance else take,
                 witness,
             )
-        except OutsideWriterWaiting:
-            raise
         except Cancelled, CouldNotPutBack, Stopped, ContainerHostError, ProxyError:
             if previous is not None and (
                 not requested_rollback or not self.proxy.read().route_of(web_address_of(target.product, target.lane)).in_maintenance
@@ -1218,7 +1269,8 @@ class Lanes:
 
     # This request's own candidates are stopped too when a move returns early; they are never the earlier writer.
     def previous_writer(self, name: str, lane: str, generation: str, by: Witness) -> RunningInstance | None:
-        if not by.previous_stops:
+        stops = by.commanded("stop")
+        if not stops:
             return None
         candidates = {
             part.container: part
@@ -1230,9 +1282,21 @@ class Lanes:
             and not part.is_update
             and not part.other_image
         }
-        return next((candidates[key] for key in by.previous_stops if key in candidates), None)
+        return next((candidates[key] for key in stops if key in candidates), None)
 
-    def pause_writer(self, current: RunningInstance | None, by: Witness) -> None:
+    @staticmethod
+    def resuming_bot(writer: RunningInstance | None, by: Witness) -> bool:
+        if writer and writer.state != InstanceState.STOPPED:
+            return writer.generation == by.generation
+        # A stopped writer confirms a stop with a missing reply. A sent start cannot prove it came back.
+        for command, confirmed in reversed(by.previous_commands):
+            if confirmed or command.verb == "stop":
+                return writer is None or command.verb != "start" or command.container != writer.container
+        return bool(by.previous_commands)
+
+    def pause_writer(self, current: RunningInstance | None, previous: RunningInstance | None, action: Action, by: Witness) -> None:
+        if isinstance(action, steps.StartInstance) and not self.resuming_bot(current or previous, by):
+            self.require_release_close(self.release_start(by.generation))
         if current is None or current.lane is None:
             return
         by.hold()
@@ -1277,6 +1341,19 @@ class Lanes:
 
     def first_start_recorded(self, _step: steps.Initialize) -> bool:
         return False
+
+    @staticmethod
+    def require_public_confirmation(move: plan.Move, step: updating.Decided) -> None:
+        if (
+            isinstance(step, steps.ReadPageAgain)
+            and move.gate.verdict is Verdict.COMMITTED
+            and move.target.lane == "production"
+            and move.target.product != CONTROL_PRODUCT
+            and move.backup_registration is not None
+            and sum(isinstance(event, steps.ReadPageAgain) for event in move.done) >= PUBLIC_REREADS
+        ):
+            reason = f"{step.reason} The route stayed open."
+            raise ReleaseRecoveryWaiting(reason)
 
     def protect_first_start(self, step: updating.Decided, witness: Witness) -> updating.Decided:
         if isinstance(step, steps.Initialize) and step.unopened and self.first_start_was_used(step, witness):
@@ -1336,16 +1413,15 @@ class Lanes:
         take: Take,
         action: Action,
         by: Witness,
-        forward: Callable[[], str | None] | None,
         check_host_backup: Callable[[], None] | None,
         resume_backup: Callable[[], None] | None,
     ) -> Event:
-        self.require_release_close(forward() if forward else None)
+        self.require_release_close(self.release_start(by.generation))
         if check_host_backup is not None:
             check_host_backup()
         if resume_backup is not None:
             resume_backup()
-        self.require_release_close(forward() if forward else None)
+        self.require_release_close(self.release_start(by.generation))
         return take(action, by)
 
     @staticmethod
@@ -1394,7 +1470,8 @@ class Lanes:
         active = found.active
         app, database = size.parts(database=description.database is not None)
         if active and build is not None:
-            same_build = active.build == build and found.route.public_host == public_host
+            same_name = (found.route.public_host, found.route.alias) == (public_host, self.proxy.production_alias)
+            same_build = active.build == build and same_name
             if same_build and active.settings_revision == description.settings_revision_for(lane) and active.size_mark == size.mark:
                 return
             if active.data_set and not protected:
@@ -1415,7 +1492,7 @@ class Lanes:
         check_host_backup: Callable[[], None] | None = None,
         first_production: bool = False,
         write_barrier: ControlWriteBarrier | None = None,
-        adoption: bool = False,
+        placed_data: str = "",
     ) -> Event:
         self.require_overlay_maintenance(action, target, witness)
         if isinstance(action, steps.OverlayStep) and action.operation == "seal":
@@ -1437,19 +1514,26 @@ class Lanes:
             return action
         if isinstance(action, steps.Switch) and verify_backup is not None:
             return self.take_release_switch(action, witness, writes, write_barrier, forward, check_host_backup, first_production)
-        if adoption:
-            return self.take_adoption(action, witness, forward)
+        if placed_data:
+            return self.take_placed_release(action, witness, forward)
         return self.take_behind_back_soon(web_address_of(target.product, target.lane), action, witness, with_logs=True)
 
-    def take_adoption(self, action: Action, witness: Witness, forward: Callable[[], str | None] | None) -> Event:
+    def take_placed_release(self, action: Action, witness: Witness, forward: Callable[[], str | None] | None) -> Event:
         if isinstance(action, steps.EditRoute) and action.was == BACK_SOON and action.to not in (None, BACK_SOON):
-            if self.gate(witness).verdict(action.web_address, witness.generation) != GateAnswer(Verdict.COMMITTED, action.to):
-                raise NeedsOperator("The release gate could not confirm the checked new site. The route stays closed.")
-            if forward is not None:
-                self.require_release_close(forward())
-            host = action.public_host or action.web_address
+            if forward is not None and (refusal := forward()):
+                return steps.CheckRefused(action.to, refusal)
+            closed = self.proxy.read().route_of(action.web_address)
+            host = closed.public_host or action.web_address
             if failure := self.proxy.why_web_address_fails(host, BACK_SOON):
                 return steps.CheckRefused(action.to, failure.why)
+            if self.gate(witness).verdict(action.web_address, witness.generation) != GateAnswer(Verdict.COMMITTED, action.to):
+                return steps.CheckRefused(action.to, "The gate could not confirm the checked site. The route stays closed.")
+            if refusal := self.connect_live(lane_at_address(action.web_address), action.to, private=action.private):
+                return steps.CheckRefused(action.to, refusal)
+        if isinstance(action, steps.StartBackgroundService) and (
+            refusal := self.connect_live((action.target.product, action.target.lane), action.instance)
+        ):
+            return steps.BackgroundServiceRefused(background_service_container_of(action.instance), refusal)
         return self.take(action, witness, behind_back_soon=True)
 
     def verify_release_writes(
@@ -1523,9 +1607,9 @@ class Lanes:
         first_production: bool = False,
     ) -> Event:
         if action.empty_data:
-            self.require_release_close(forward() if forward else None)
             if check_host_backup is not None:
                 check_host_backup()
+            self.require_release_close(forward() if forward else None)
             if writes:
                 self.require_release_close(writes.save(""))
             elif forward:
@@ -1589,8 +1673,9 @@ class Lanes:
             generation,
             attempt,
             verdict,
+            production_alias=self.proxy.production_alias,
             earlier_problems=by.earlier_problems,
-            previous_starts=by.previous_starts,
+            previous_starts=by.commanded("start"),
         )
 
     def refresh(self, request: Request, attempt: int, witness: Witness = NOBODY) -> MoveResult:
@@ -1816,7 +1901,19 @@ class Lanes:
                 raise
             raise Waiting(f"{error} The site is in maintenance. Launchplane will try again.") from error
 
+    def connect_live(self, lane: Lane | None, container: str, *, private: bool = False) -> str | None:
+        if lane and lane[1] == "production" and lane[0] != CONTROL_PRODUCT and not private and not self.proxy.prelaunch:
+            try:
+                self.host.connect_live(container)
+            except ContainerHostRefused as error:
+                return str(error) or "Docker refused the website connection."
+        return None
+
     def switch_route(self, action: steps.Switch) -> Event:
+        if (action.empty_data or action.write_database) and (
+            refusal := self.connect_live(lane_at_address(action.web_address), action.container, private=action.private)
+        ):
+            return steps.CheckRefused(action.container, refusal)
         try:
             answer = self.proxy.switch(
                 action.web_address,
@@ -1909,6 +2006,11 @@ class Lanes:
         if check.source_attachment:
             result = self.host.run_in(check.container, list(check.command))
             return check if result.succeeded else steps.CheckRefused(check.container, result.output)
+        if check.lane is not None:
+            expected = site_lane(check.lane)
+            if self.host.site_lane_said_by(check.container) != expected:
+                reason = f"Cannot open {check.container}. It needs {SITE_LANE_VARIABLE} set to {expected} for {check.lane}."
+                return steps.CheckRefused(check.container, reason)
         try:
             if check.match_origin and not check.website_url:
                 raise CheckFailed(steps.PUBLIC_ADDRESS_REQUIRED)

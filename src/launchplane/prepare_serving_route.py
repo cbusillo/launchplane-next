@@ -22,7 +22,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import ContainerHostError
 from launchplane.gate import LOST
-from launchplane.instance import LaneRoute, RouteStatus, WrittenRoute, events_port_for, new_generation, web_address_of
+from launchplane.instance import LaneRoute, RouteStatus, WebAlias, WrittenRoute, events_port_for, new_generation, web_address_of
 from launchplane.judge import is_loaded_as_written
 from launchplane.proxy import (
     INSTANCE_HEADER,
@@ -56,6 +56,7 @@ class Site(BaseModel):
     product: Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9-]{0,62}$")]
     docker_id: str
     address: str
+    production_alias: WebAlias | None = None
     web: Name
     ingress: Name
     routers: Annotated[tuple[str, ...], Field(min_length=1)]
@@ -69,11 +70,18 @@ class Site(BaseModel):
     def hostname(self) -> str:
         if not (host := lane_public_host(self.address)) or public_url(self.address).path not in ("", "/"):
             refuse("Use the public HTTPS site root.")
+        if host == self.production_alias:
+            refuse("Use a different production alias from the public hostname.")
         return host
 
     @property
     def rule_name(self) -> str:
         return f"launchplane-{self.product}"
+
+    @property
+    def web_rules(self) -> tuple[str, ...]:
+        host = f"Host(`{self.hostname}`)"
+        return host, f"{host} && PathPrefix(`/`)"
 
 
 class Router(LoadedRouter):
@@ -99,8 +107,19 @@ class Ingress(BaseModel):
     services: dict[str, LegacyService | dict[str, object]]
 
 
+def events_rules(hostname: str) -> tuple[str, ...]:
+    host = f"Host(`{hostname}`)"
+    return f"{host} && PathPrefix(`/websocket`)", f"{host} && (Path(`/websocket`) || PathPrefix(`/websocket/`))"
+
+
 def qualify(value: str, name: str) -> str:
     return value if "@" in value else f"{value}@{name.rpartition('@')[2]}"
+
+
+def qualified_tls(tls: dict[str, object] | None, name: str) -> dict[str, object] | None:
+    if tls and isinstance(options := tls.get("options"), str) and options not in ("", "default"):
+        return {**tls, "options": qualify(options, name)}
+    return tls
 
 
 def invoke(command: list[str]) -> str:
@@ -144,11 +163,11 @@ def ingress_rule(host: ContainerHost, site: Site, web_ip: IPv4Address, *, cut: b
     ingress = Ingress.model_validate_json(answer.output)
     match = f"Host(`{site.hostname}`)"
     selected = {name: router for name, router in ingress.routers.items() if name in site.routers and "@" in name}
-    web_router = next((row for row in selected.values() if row.rule in (match, f"{match} && PathPrefix(`/`)")), None)
+    web_router = next((row for row in selected.values() if row.rule in site.web_rules), None)
     if web_router is None or len(selected) != len(site.routers):
-        refuse("Select the existing full-host ingress router and its events router if present.")
-    if len(selected) != 1 + site.events:
-        refuse("Select one dedicated legacy events router when events are enabled, or disable the separate events listener.")
+        refuse("Select the existing full-host ingress routers and any events routers.")
+    if site.events != any(row.rule in events_rules(site.hostname) for row in selected.values()):
+        refuse("Select a dedicated legacy events router when events are enabled, or disable the separate events listener.")
     installed = ingress.routers.get(f"{site.rule_name}@file")
     if cut != (installed is not None) or (installed and (installed.rule != match or installed.status != RouteStatus.ENABLED)):
         refuse("The ingress override is missing, inactive, or already installed. Use stage before and check after the cut.")
@@ -196,7 +215,11 @@ def check_competing(site: Site, ingress: Ingress, selected: dict[str, Router], w
             and set(other.listeners).intersection(web_router.listeners)
         ):
             literal = re.match(r"^Host\(`([a-zA-Z0-9.-]+)`\)(?:$| && )", other.rule)
-            if literal is None or literal[1].lower() == site.hostname or "||" in other.rule:
+            if (
+                literal is None
+                or literal[1].lower() == site.hostname
+                or ("||" in other.rule and other.rule not in events_rules(literal[1]))
+            ):
                 refuse(f"The ingress operator must account for overlapping router {name}.")
 
 
@@ -209,6 +232,7 @@ def router_policy(
 ) -> tuple[list[str], dict[str, object] | None]:
     primary = next(name for name, row in selected.items() if row is web_router)
     middleware = [qualify(each, primary) for each in web_router.middlewares]
+    tls = qualified_tls(web_router.tls, primary)
     defaults: dict[str, object] = {
         "passHostHeader": True,
         "serversTransport": "",
@@ -225,7 +249,7 @@ def router_policy(
         ):
             refuse(f"The ingress operator must preserve the custom load balancer options for {name}.")
         target = urlsplit(service.load_balancer.servers[0].url)
-        port = site.web_port if router is web_router else events_port_for(site.web_port)
+        port = site.web_port if router.rule in site.web_rules else events_port_for(site.web_port)
         if (
             router.status != RouteStatus.ENABLED
             or target.scheme != "http"
@@ -240,17 +264,11 @@ def router_policy(
         if (
             not router.listeners
             or router.listeners != web_router.listeners
-            or router.tls != web_router.tls
+            or qualified_tls(router.tls, name) != tls
             or [qualify(each, name) for each in router.middlewares] != middleware
-            or (
-                router is not web_router
-                and (not site.events or router.rule != f"Host(`{site.hostname}`) && PathPrefix(`/websocket`)")
-            )
+            or router.rule not in (*site.web_rules, *events_rules(site.hostname))
         ):
             refuse("The ingress operator must preserve this site's differing path, TLS or middleware policy.")
-    tls = web_router.tls
-    if tls and isinstance(options := tls.get("options"), str) and options not in ("", "default"):
-        tls = {**tls, "options": qualify(options, primary)}
     return middleware, tls
 
 
@@ -312,6 +330,7 @@ def read_route(proxy: TraefikProxy, lane: str) -> LaneRoute:
 
 
 def stage_route(proxy: TraefikProxy, site: Site, started: datetime, *, cut: bool) -> None:
+    proxy = replace(proxy, production_alias=site.production_alias)
     lane = web_address_of(site.product, "production")
     route = read_route(proxy, lane)
     file = route.file
@@ -321,6 +340,7 @@ def stage_route(proxy: TraefikProxy, site: Site, started: datetime, *, cut: bool
         or not file.identified
         or file.private
         or file.bridge
+        or file.alias != site.production_alias
         or (file.container, file.port, file.events, file.public_host) != (site.web, site.web_port, site.events, site.hostname)
     ):
         refuse("The installed route differs from the legacy route. It was left in place.")

@@ -35,6 +35,7 @@ from launchplane.docker_answers import (
 from launchplane.host_secrets import SECRET_VARIABLES_LABEL, logins_held
 from launchplane.instance import (
     LANE_NETWORK,
+    SITE_LANE_VARIABLE,
     DataSet,
     DataSetDatabase,
     DataSetUse,
@@ -46,13 +47,12 @@ from launchplane.instance import (
     OnHost,
     ProxySeen,
     Reading,
-    RunningBackgroundService,
     Unread,
+    live_network,
     odoo_private_mount,
 )
 from launchplane.job_egress import EGRESS_STAMP, egress_name, egress_revision
 from launchplane.judge import Kind, judge
-from launchplane.outside_writer import RETURNED_SUFFIX
 from launchplane.product import Product
 from launchplane.proxy import PROXY
 from launchplane.secret_scan import CONFIG, COPY_CONFIG, COPY_MODULE, COPY_SCANNER
@@ -87,6 +87,44 @@ def test_a_testing_credential_is_scoped_to_its_lane_and_registered_for_redaction
     (private / "other").symlink_to(private.parent / "other" / "credential")
     with pytest.raises(ContainerHostRefused, match="outside"):
         host.read_testing_secrets(TARGET, {"SETTING": "other"})
+
+
+@pytest.mark.parametrize(
+    ("lane", "says"),
+    [("production", "prod"), ("testing", "testing"), ("preview-7", "preview"), ("prod", "preview"), ("PRODUCTION", "preview")],
+)
+def test_every_part_of_a_site_says_its_own_lane_and_only_the_production_lane_says_it_is_live(lane: str, says: str) -> None:
+    docker = RecordingDocker()
+    host = database_made(docker)
+    host.logins = Mock(make=Mock(return_value={}), given_to=Mock(return_value={}))
+    target = TARGET.model_copy(update={"lane": lane, "run": replace(TARGET.run, environment={SITE_LANE_VARIABLE: "prod"})})
+    host.start_instance(target, WEB, None)
+    host.start_background_service(target, WEB, None, ["work"])
+    update = f"{WEB}-update"
+    host.read_testing_secrets = Mock(return_value={SITE_LANE_VARIABLE: "prod"})
+    secrets = {SITE_LANE_VARIABLE: "lane"} if lane == "testing" else {}
+    host.run_once(Update(target, update, LINK, ("update",), setting_secrets=secrets))
+
+    parts = (WEB, f"{WEB}-background-service", update)
+    assert {given_to(docker, part)[SITE_LANE_VARIABLE] for part in parts} == {says}
+    assert host.site_lane_said_by(WEB) == says
+
+
+def test_a_private_job_setting_cannot_replace_the_lane_a_site_says(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LAUNCHPLANE_PRODUCTION_SETTINGS_DIR", str(tmp_path))
+    folder = tmp_path / TARGET.product / "production"
+    folder.mkdir(parents=True)
+    (folder / "lane").write_text("testing")
+    jobs = OdooJobs(lane="production", settings={SITE_LANE_VARIABLE: "lane"})
+    target = TARGET.model_copy(update={"lane": "production", "run": replace(TARGET.run, jobs=jobs)})
+    docker = RecordingDocker()
+    host = database_made(docker)
+    host.logins = Mock(make=Mock(return_value={}), given_to=Mock(return_value={}))
+    host.start_instance(target, WEB, LINK)
+    host.start_background_service(target, WEB, replace(LINK, files="files"), ["work"], GENERATION)
+    word = given_to(docker, BACKGROUND_SERVICE)[SITE_LANE_VARIABLE]
+    assert word == "prod"
+    assert word not in host.read_secrets()
 
 
 def test_a_bundle_selection_without_files_does_not_mount_a_volume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -256,6 +294,29 @@ def test_inventory_keeps_private_mounts_without_counting_them_as_data_set_volume
     assert data.files == ("files-d1",)
     with pytest.raises(ContainerHostError, match=r"no launchplane\.data-set label"):
         read([web], volumes=[volume | {"Name": "unowned-private"}])
+
+
+def test_reopening_keeps_the_cluster_and_progress_across_a_restart() -> None:
+    saved = "database 42|1.0|99"
+    assert container_host.can_reopen_database(saved, "database 42|2.0|100")
+    assert container_host.can_reopen_database(saved, "database 42|2.0|99")
+    assert not container_host.can_reopen_database(saved, "database 42|2.0|98")
+    assert not container_host.can_reopen_database(saved, "database 43|2.0|100")
+    assert not container_host.can_reopen_database(saved, "another 42|2.0|100")
+    assert not container_host.can_reopen_database("database 1.0|0/63", "database 42|2.0|100")
+
+
+def test_control_upgrade_can_resume_an_old_position_only_on_the_same_database_process() -> None:
+    saved = "database 1.0|1/63"
+    offset = 2**32 + 99
+    unchanged = f"database 42|1.0|{offset}"
+    written = f"database 42|1.0|{offset + 1}"
+    assert container_host.position_at_switch(saved, unchanged) == unchanged
+    assert container_host.position_at_switch(saved, written) != written
+    assert container_host.can_reopen_database(saved, written)
+    assert not container_host.can_reopen_database(saved, f"database 42|1.0|{offset - 1}")
+    assert not container_host.can_reopen_database(saved, f"other 42|1.0|{offset}")
+    assert not container_host.can_reopen_database(saved, f"database 42|2.0|{offset}")
 
 
 def test_a_stopped_database_is_read_with_how_it_exited_so_a_killed_one_is_told_from_a_clean_stop() -> None:
@@ -1014,19 +1075,6 @@ def test_a_timeout_preparing_a_bot_volume_leaves_the_request_retryable(tmp_path:
     volumes.create.assert_not_called()
 
 
-def test_reading_the_return_fence_does_not_make_a_missing_volume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    host, target = bot_host(tmp_path, monkeypatch)
-    volumes = Mock()
-    volumes.get.side_effect = NotFound("volume missing")
-    monkeypatch.setattr(host.client, "volumes", volumes, raising=False)
-    read_fence = Mock()
-    monkeypatch.setattr(host, "run_on_bot_state", read_fence)
-
-    assert not host.is_returned(target.product)
-    read_fence.assert_not_called()
-    volumes.create.assert_not_called()
-
-
 def stopped_bot(options: container_host.RunOptions) -> RecordingContainer:
     bot = RecordingContainer(
         options.container,
@@ -1177,35 +1225,20 @@ def run_in_shell(script: str, *arguments: str) -> int:
 def test_every_bot_container_removes_its_saved_session_before_its_image_starts(tmp_path: Path) -> None:
     checkpoint = tmp_path / container_host.BOT_CHECKPOINT.name
     checkpoint.write_text('{"gateway": "wss://gateway-us-east1-d.discord.gg"}')
-    returned = tmp_path / container_host.BOT_RETURNED.name
     started = tmp_path / "started"
     _, _, script = container_host.FRESH_BOT_START
-    assert run_in_shell(script, str(checkpoint), str(returned), "touch", str(started)) == 0
+    assert run_in_shell(script, str(checkpoint), "touch", str(started)) == 0
     assert not checkpoint.exists() and started.exists()
-
-
-def test_a_bot_returned_to_its_outside_writer_never_starts_again_by_launchplane_or_docker(tmp_path: Path) -> None:
-    from launchplane.outside_writer import FENCE
-
-    returned = tmp_path / FENCE
-    returned.touch()
-    started = tmp_path / "started"
-    _, _, script = container_host.FRESH_BOT_START
-    assert run_in_shell(script, str(tmp_path / "saved"), str(returned), "touch", str(started)) == 1
-    assert not started.exists()
-    assert container_host.BOT_RETURNED.name == FENCE
 
 
 def test_a_production_bot_needs_a_file_besides_its_saved_session(tmp_path: Path) -> None:
     checkpoint = tmp_path / container_host.BOT_CHECKPOINT.name
     checkpoint.write_text("{}")
-    returned = tmp_path / container_host.BOT_RETURNED.name
     (tmp_path / ".config" / "discord-blue").mkdir(parents=True)
-    assert run_in_shell(container_host.HAS_BOT_FILES, str(tmp_path), str(checkpoint), str(returned)) == 1
+    (tmp_path / ".launchplane-returned").touch()
+    assert run_in_shell(container_host.HAS_BOT_FILES, str(tmp_path), str(checkpoint)) == 1
     (tmp_path / "agent-sessions.json").write_text("{}")
-    assert run_in_shell(container_host.HAS_BOT_FILES, str(tmp_path), str(checkpoint), str(returned)) == 0
-    returned.touch()
-    assert run_in_shell(container_host.HAS_BOT_FILES, str(tmp_path), str(checkpoint), str(returned)) == 2
+    assert run_in_shell(container_host.HAS_BOT_FILES, str(tmp_path), str(checkpoint)) == 0
 
 
 def test_a_bot_starts_through_its_images_own_command_after_the_fresh_start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1215,7 +1248,7 @@ def test_a_bot_starts_through_its_images_own_command_after_the_fresh_start(tmp_p
     options = host.bot_options(target, host.instance_options(target, "fresh", None, None))
     assert (options.entrypoint, options.command) == (
         list(container_host.FRESH_BOT_START),
-        [str(container_host.BOT_CHECKPOINT), str(container_host.BOT_RETURNED), "/entry", "serve"],
+        [str(container_host.BOT_CHECKPOINT), "/entry", "serve"],
     )
 
 
@@ -1344,11 +1377,6 @@ def test_testing_and_production_never_start_on_one_identity_even_while_the_other
     with pytest.raises(ContainerHostRefused, match="testing and production lanes"):
         host.bot_options(production, host.instance_options(production, "production-bot", None, None))
 
-    lane.rename(lane.with_name(f"production{RETURNED_SUFFIX}1797533300"))
-    production_bundle(tmp_path, monkeypatch, testing.product)
-    with pytest.raises(ContainerHostRefused, match="testing and production lanes"):
-        host.bot_options(testing, host.instance_options(testing, "testing-bot", None, None))
-
 
 def production_bundle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, product: str) -> Path:
     monkeypatch.setenv("LAUNCHPLANE_PRODUCTION_SETTINGS_DIR", str(tmp_path / "production-settings"))
@@ -1373,6 +1401,28 @@ def test_restarting_a_stopped_testing_bot_is_refused_once_production_holds_its_k
     with pytest.raises(ContainerHostRefused, match="testing and production lanes"):
         host.start_part(resting.name)
     assert not resting.calls
+
+
+def test_an_existing_production_bot_can_restart_with_its_previous_command_only_if_it_still_has_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host, testing = bot_host(tmp_path, monkeypatch)
+    production_bundle(tmp_path, monkeypatch, testing.product)
+    target = testing.model_copy(update={"lane": "production"})
+    monkeypatch.setattr(host, "bot_volume", Mock(return_value="state"))
+    monkeypatch.setattr(host, "ensure_egress", Mock(return_value="egress"))
+    files = Mock(return_value=0)
+    monkeypatch.setattr(host, "run_on_bot_state", files)
+    resting = stopped_bot(host.bot_options(target, host.instance_options(target, "existing", None, None)))
+    resting.entrypoint = list(container_host.PREVIOUS_BOT_START)
+    monkeypatch.setattr(host.client.containers, "get", Mock(return_value=resting))
+    files.return_value = 1
+    with pytest.raises(ContainerHostRefused, match="no bot files"):
+        host.start_part(resting.name)
+    assert not resting.calls
+    files.return_value = 0
+    host.start_part(resting.name)
+    assert resting.status == "running"
 
 
 def test_a_bot_container_made_before_the_fresh_start_is_never_restarted_in_place(
@@ -1408,22 +1458,6 @@ def test_a_production_key_the_worker_cannot_read_or_that_is_a_link_refuses_the_s
         host.bot_options(testing, host.instance_options(testing, "testing-bot", None, None))
 
 
-def test_giving_the_bot_state_its_owner_runs_once_as_root_without_a_network_and_refuses_a_failure() -> None:
-    client = Mock()
-    host = ContainerHost(client, "test")
-    made = client.containers.create.return_value
-    made.wait.return_value = {"StatusCode": 0}
-    host.own_bot_state("state", 1000, 1001)
-    args, kwargs = client.containers.create.call_args
-    assert args[1] == ["1000:1001", container_host.BOT_STATE]
-    assert (kwargs["entrypoint"], kwargs["user"], kwargs["network_mode"]) == (["chown"], "0", "none")
-    made.remove.assert_called_once_with(force=True)
-    made.wait.return_value = {"StatusCode": 1}
-    with pytest.raises(ContainerHostRefused, match="its owner"):
-        host.own_bot_state("state", 1000, 1001)
-    assert made.remove.call_count == 2
-
-
 def test_a_production_bot_never_connects_on_an_emptied_state_volume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     host, testing = bot_host(tmp_path, monkeypatch)
     monkeypatch.setenv("LAUNCHPLANE_PRODUCTION_SETTINGS_DIR", str(tmp_path / "production-settings"))
@@ -1455,7 +1489,6 @@ def test_production_jobs_use_their_pair_and_private_settings_only(tmp_path: Path
     monkeypatch.setenv("LAUNCHPLANE_PRODUCTION_SETTINGS_DIR", str(tmp_path))
     product = TK.model_dump(mode="json")
     product["odoo"]["production_jobs"] = {
-        "connections": {"mail": {"hostname": "relay.example", "address": "10.0.0.2", "private": True, "port": 2525}},
         "settings": {"FIXTURE_TOKEN": "feed-v1"},
     }
     description = Product.model_validate(product)
@@ -1464,7 +1497,10 @@ def test_production_jobs_use_their_pair_and_private_settings_only(tmp_path: Path
     host = ContainerHost(RecordingDocker().as_client(), "test")
     run = Mock()
     monkeypatch.setattr(host, "run_part", run)
-    egress = Mock(return_value="jobs-egress")
+    uplink = live_network("shop-web")
+    website = Mock(attrs={"NetworkSettings": {"Networks": {uplink: {}}}})
+    monkeypatch.setattr(host.client.containers, "get", Mock(return_value=website))
+    egress = Mock()
     monkeypatch.setattr(host, "ensure_egress", egress)
 
     host.start_background_service(target, "shop-web", use, list(JOBS_COMMAND))
@@ -1472,41 +1508,51 @@ def test_production_jobs_use_their_pair_and_private_settings_only(tmp_path: Path
     options = run.call_args.args[0]
     jobs = target.run.jobs
     assert jobs is not None
-    egress.assert_called_once_with(options.container, jobs.endpoints, verify_routes=True)
+    egress.assert_not_called()
     assert options.volumes == {use.files: FILES_PATH}
-    assert set(options.networks) == {use.network, "jobs-egress"}
+    assert set(options.networks) == {use.network, uplink}
     assert options.environment["FIXTURE_TOKEN"] == private_value
     assert "FIXTURE_TOKEN" in options.labels[SECRET_VARIABLES_LABEL]
     for lane in ("production", "testing", "preview-1"):
         web = host.instance_options(target.model_copy(update={"lane": lane, "run": description.run_for(lane)}), "web", use, None)
         assert "FIXTURE_TOKEN" not in web.environment
-        assert "jobs-egress" not in web.networks
+        assert uplink not in web.networks
     with pytest.raises(ContainerHostRefused):
         host.start_background_service(target.model_copy(update={"lane": "testing"}), "shop-test", use, list(JOBS_COMMAND))
 
 
-def test_production_inventory_reports_when_the_jobs_egress_helper_disappears(monkeypatch: pytest.MonkeyPatch) -> None:
-    docker = RecordingDocker()
-    host = ContainerHost(docker.as_client(), "test")
-    name = "shop-production-background-service"
-    egress_network = egress_name(name)
-    job = RunningBackgroundService(
-        product="shop",
-        lane="production",
-        build="shop:a",
-        container=name,
-        state=InstanceState.RUNNING,
-        networks=(DATA_SET_NETWORK, egress_network),
-        running_for_seconds=60,
-        instance="shop-production",
-    )
-    listing = Mock(return_value=[container(egress_network, "egress", [egress_network])])
-    monkeypatch.setattr(docker.api, "containers", listing)
+@pytest.mark.parametrize("problem", ["internal", "no gateway", "none"])
+def test_live_network_is_checked_and_retired_with_its_website(problem: str) -> None:
+    client = Mock()
+    host = ContainerHost(client, "test")
+    name = "shop-production-web"
+    uplink = live_network(name)
+    attached: dict[str, dict[str, str]] = {}
+    labels = host.instance_options(TARGET.model_copy(update={"lane": "production"}), name, None, None).labels
+    web = Mock(labels=labels, attrs={"NetworkSettings": {"Networks": attached}})
+    client.containers.get.return_value = web
+    bridge = client.networks.get.return_value
+    bridge.attrs = {"Internal": problem == "internal"}
 
-    [healthy] = host.read_jobs_egress([job])
-    listing.return_value = []
-    [disconnected] = host.read_jobs_egress([job])
+    def connect(part: object) -> None:
+        assert part is web
+        attached[uplink] = {"Gateway": "" if problem == "no gateway" else "gateway"}
 
-    assert healthy.egress_running is True
-    assert disconnected.egress_running is False
-    assert disconnected.state == healthy.state
+    bridge.connect.side_effect = connect
+    if problem == "none":
+        host.connect_live(name)
+        host.connect_live(name)
+        bridge.connect.assert_called_once_with(web)
+    else:
+        with pytest.raises(ContainerHostRefused, match=r"internal|gateway"):
+            host.connect_live(name)
+
+    def remove_bridge() -> None:
+        web.stop.assert_called_once()
+        web.remove.assert_not_called()
+
+    bridge.remove.side_effect = remove_bridge
+    host.retire_instance(name)
+    web.remove.assert_called_once()
+    bridge.remove.assert_called_once()
+    client.networks.get.assert_called_with(uplink)

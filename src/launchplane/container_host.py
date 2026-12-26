@@ -102,6 +102,7 @@ from launchplane.instance import (
     INITIAL_BOT_SETTINGS,
     LANE_NETWORK,
     ODOO_PRIVATE_FILES,
+    SITE_LANE_VARIABLE,
     DataSet,
     DataSetDatabase,
     DataSetUse,
@@ -110,16 +111,17 @@ from launchplane.instance import (
     LaneBuild,
     OdooJobs,
     OnHost,
-    RunningBackgroundService,
     RunningInstance,
     Unread,
     background_service_container_of,
     bot_testing_volume,
     data_network_name,
     data_volume_name,
+    live_network,
     new_password,
     odoo_private_mount,
     production_bot_volume,
+    site_lane,
 )
 from launchplane.job_egress import (
     EGRESS_OUTSIDE,
@@ -134,7 +136,6 @@ from launchplane.job_egress import (
     routes_for,
 )
 from launchplane.legacy_import import LEGACY_SOURCE
-from launchplane.outside_writer import RETURNED_SUFFIX
 from launchplane.overlay_copy import FolderRead, uses_restore_receipt
 from launchplane.secret_scan import CONFIG as SCANNER_CONFIG
 from launchplane.secret_scan import COPY_CONFIG, COPY_MODULE, COPY_SCANNER, GITLEAKS
@@ -144,6 +145,7 @@ from launchplane.storage import DATA, OVERLAY_IMAGE, SCRUB_PATH, STORAGE_PATHS, 
 from launchplane.telling import NOBODY, Said, Witness
 from launchplane.test_settings import TestEndpoint
 
+WRITE_POSITION: Final = re.compile(r"(\S+ \d+)\|(\d+\.\d+)\|(\d+)")
 DOCKER_API_VERSION: Final = "1.47"
 ADDRESS_CHECKS_AT_ONCE: Final = 4
 DATABASE_CHECKS_AT_ONCE: Final = 6
@@ -247,6 +249,22 @@ def endpoints(networks: dict[str, list[str]]) -> dict[str, EndpointConfig]:
     return {network: EndpointConfig(DOCKER_API_VERSION, aliases=aliases or None) for network, aliases in networks.items()}
 
 
+def position_at_switch(saved: str, current: str) -> str:
+    # A pre-upgrade position has no cluster ID. Only the same PostgreSQL process can supply it.
+    old = re.fullmatch(r"(\S+) (\d+\.\d+)\|([A-F0-9]{1,8})/([A-F0-9]{1,8})", saved)
+    if old and (now := WRITE_POSITION.fullmatch(current)) and (old[1], old[2]) == (now[1].partition(" ")[0], now[2]):
+        offset = (int(old[3], 16) << 32) + int(old[4], 16)
+        return f"{now[1]}|{old[2]}|{offset}"
+    return saved
+
+
+def can_reopen_database(saved: str, current: str) -> bool:
+    # Returning to the predecessor requires exact equality. The winner can survive a PostgreSQL restart.
+    before = WRITE_POSITION.fullmatch(position_at_switch(saved, current))
+    after = WRITE_POSITION.fullmatch(current)
+    return bool(before and after and before[1] == after[1] and int(after[3]) >= int(before[3]))
+
+
 def data_set_labels(product: str, lane: str, data_set: str) -> dict[str, str]:
     return {PRODUCT_LABEL: product, LANE_LABEL: lane, DATA_SET_LABEL: data_set}
 
@@ -272,17 +290,16 @@ def database_options(
 
 # Discord Blue resumes a session saved less than a minute before, and reports itself unhealthy until restarted when
 # Discord refuses. Every bot starts fresh instead: its container removes the saved session before the image's own start,
-# so a start by Docker after a reboot is fresh too. The same start refuses a state the operator returned to the
-# outside writer, so no copy started late, by Launchplane or by Docker, can connect beside it.
+# so a start by Docker after a reboot is fresh too.
 BOT_CHECKPOINT: Final = PurePosixPath(BOT_STATE) / ".discord-blue-handover.json"
-BOT_RETURNED: Final = PurePosixPath(BOT_STATE) / ".launchplane-returned"
 BOT_ENDPOINTS: Final = (TestEndpoint(hostname="discord.com"), TestEndpoint(hostname="gateway.discord.gg"))
-FRESH_BOT_START: Final = (
+PREVIOUS_BOT_START: Final = (
     "sh",
     "-c",
     '[ ! -e "$1" ] || { echo "This bot was returned to its outside writer." >&2; exit 1; }; rm -f "$0" && shift && exec "$@"',
 )
-HAS_BOT_FILES: Final = '[ ! -e "$2" ] || exit 2; find "$0" -type f ! -path "$1" | grep -q .'
+FRESH_BOT_START: Final = ("sh", "-c", 'rm -f "$0" && exec "$@"')
+HAS_BOT_FILES: Final = 'find "$0" -type f ! -path "$1" ! -path "$0/.launchplane-returned" | grep -q .'
 
 
 def part_options(target: LaneBuild, container: str, part: Part, networks: list[str], command: list[str] | None) -> RunOptions:
@@ -293,7 +310,7 @@ def part_options(target: LaneBuild, container: str, part: Part, networks: list[s
 
 
 def on_data_set(options: RunOptions, use: DataSetUse, login: dict[str, str]) -> RunOptions:
-    variables = {CLIENT_PASSWORD_VARIABLE, *options.labels.get(SECRET_VARIABLES_LABEL, "").split(",")} - {""}
+    variables = {CLIENT_PASSWORD_VARIABLE, *options.labels.get(SECRET_VARIABLES_LABEL, "").split(",")} - {"", SITE_LANE_VARIABLE}
     labels = options.labels | {DATA_SET_LABEL: use.data_set, SECRET_VARIABLES_LABEL: ",".join(sorted(variables))}
     connection = login | ({"PGHOST": use.database_address} if use.database_address else {})
     return replace(options, labels=labels, environment=options.environment | connection)
@@ -559,22 +576,7 @@ class ContainerHost:
             for index, checked_pair in zip(selected, checked_sets, strict=True):
                 data_sets[index] = checked_pair
         self.probe_databases(data_sets, selected, held)
-        jobs = self.read_jobs_egress(on_host.background_services)
-        return replace(on_host, data_sets=data_sets, instances=instances, background_services=jobs)
-
-    def read_jobs_egress(self, parts: list[RunningBackgroundService]) -> list[RunningBackgroundService]:
-        names = {part.container for part in parts if part.lane == "production" and egress_name(part.container) in part.networks}
-        if not names:
-            return parts
-        self.require_inventory_time()
-        listed = container_summaries(
-            self.client.api.containers(filters={"label": EGRESS_STAMP})  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]
-        )
-        running = {summary.name for summary in listed if summary.state == "running"}
-        return [
-            part.model_copy(update={"egress_running": egress_name(part.container) in running}) if part.container in names else part
-            for part in parts
-        ]
+        return replace(on_host, data_sets=data_sets, instances=instances)
 
     def probe_databases(self, pairs: list[DataSet], selected: list[int], held: Mapping[tuple[str | None, str], set[str]]) -> None:
         def holds(data_set: DataSet) -> set[str]:
@@ -824,7 +826,8 @@ class ContainerHost:
         ready = options if use is None else on_data_set(options, use, login_on(use))
         self.client.images.get(ready.image)
         with self.with_odoo_private_mount(ready, target) as mounted, sent(by, "make", ready.container):
-            made = self.create(mounted)
+            environment = mounted.environment | {SITE_LANE_VARIABLE: site_lane(mounted.labels[LANE_LABEL])}
+            made = self.create(replace(mounted, environment=environment))
         if prepare is not None:
             prepare(made)
         with sent(by, "start", ready.container):
@@ -876,7 +879,7 @@ class ContainerHost:
         if volume.attrs.get("Driver") != "local" or volume.attrs.get("Options") or volume.attrs.get("Labels") != labels:
             raise ContainerHostRefused("The Odoo private volume belongs to another operation.")
         try:
-            with self.volume_files(volume.name, ODOO_PRIVATE_FILES, writing=True) as writer:
+            with self.volume_files(volume.name, ODOO_PRIVATE_FILES) as writer:
                 for name, value in values.items():
                     payload = tar_of(name, value, mode=0o444)
                     if not writer.put_archive(ODOO_PRIVATE_FILES, payload):  # pyright: ignore[reportUnknownMemberType]
@@ -1013,29 +1016,10 @@ class ContainerHost:
             self.require_bot_files(volume)
         return self.ensure_egress(container, BOT_ENDPOINTS, stopped_bot=True)
 
-    def is_returned(self, product: str) -> bool:
-        name = production_bot_volume(product)
-        with attempting(f"Reading the returned bot state {name}", self.address):
-            try:
-                volume = self.client.volumes.get(name)
-            except NotFound:
-                return False
-            found = checked(TypeAdapter(DockerVolumeSummary), volume.attrs, "returned bot volume")
-            if found.labels.get(TESTING_STATE) != product or found.driver != "local" or found.options:
-                return False
-        fenced = ["sh", "-c", '[ -f "$0" ] && [ ! -L "$0" ] && [ -O "$0" ]', str(BOT_RETURNED)]
-        return self.run_on_bot_state(name, fenced, writing=False) == 0
-
-    # A production bot on an emptied volume would serve the live identity without the state it moved with.
+    # A production bot on an emptied volume would serve the live identity without its state.
     def require_bot_files(self, volume: str) -> None:
-        script = ["sh", "-c", HAS_BOT_FILES, BOT_STATE, str(BOT_CHECKPOINT), str(BOT_RETURNED)]
-        status = self.run_on_bot_state(volume, script, writing=False)
-        if status == 2:
-            raise ContainerHostRefused(
-                f"The production bot state {volume} was returned to its outside writer. Remove that volume on the host "
-                "before moving the bot again. Nothing was started."
-            )
-        if status:
+        script = ["sh", "-c", HAS_BOT_FILES, BOT_STATE, str(BOT_CHECKPOINT)]
+        if self.run_on_bot_state(volume, script):
             raise ContainerHostRefused(
                 f"The production bot state {volume} holds no bot files Launchplane could read. Put the bot's state back "
                 "before starting it. Nothing was started."
@@ -1085,16 +1069,14 @@ class ContainerHost:
 
     @staticmethod
     def production_identity_folders(folder: Path) -> Iterator[Path]:
+        delivery = folder / "production"
+        if delivery.resolve() != delivery:
+            reason = "Production settings must be a plain folder. Nothing was started."
+            raise ContainerHostRefused(reason)
         try:
-            deliveries = sorted(folder.iterdir())
+            yield from delivery.iterdir()
         except FileNotFoundError:
             return
-        for delivery in deliveries:
-            if delivery.name != "production" and not delivery.name.startswith(f"production{RETURNED_SUFFIX}"):
-                continue
-            if delivery.resolve() != delivery:
-                raise ContainerHostRefused(f"Production settings {delivery.name} must be a plain folder. Nothing was started.")
-            yield from sorted(delivery.iterdir())
 
     def identity_in(self, folder: Path) -> dict[str, str]:
         values: dict[str, str] = {}
@@ -1110,29 +1092,19 @@ class ContainerHost:
         return values
 
     @contextmanager
-    def bot_files(self, volume: str, *, writing: bool = False) -> Generator[Container]:
-        with self.volume_files(volume, BOT_STATE, writing=writing) as reader:
-            yield reader
-
-    @contextmanager
-    def volume_files(self, volume: str, path: str, *, writing: bool) -> Generator[Container]:
+    def volume_files(self, volume: str, path: str) -> Generator[Container]:
         reader = self.client.containers.create(
             TRAEFIK_IMAGE,
             network_mode="none",
             read_only=True,
-            mounts=[DockerMount(path, volume, type="volume", read_only=not writing, no_copy=True)],
+            mounts=[DockerMount(path, volume, type="volume", read_only=False, no_copy=True)],
         )
         try:
             yield reader
         finally:
             reader.remove()
 
-    def own_bot_state(self, volume: str, uid: int, gid: int) -> None:
-        with attempting(f"Giving the bot state {volume} its owner", self.address):
-            if self.run_on_bot_state(volume, ["chown", f"{uid}:{gid}", BOT_STATE], writing=True):
-                raise ContainerHostRefused(f"Could not give the bot state {volume} its owner. Nothing was started.")
-
-    def run_on_bot_state(self, volume: str, command: list[str], *, writing: bool) -> int:
+    def run_on_bot_state(self, volume: str, command: list[str]) -> int:
         with attempting(f"Preparing the bot state {volume}", self.address):
             helper = self.client.containers.create(
                 TRAEFIK_IMAGE,
@@ -1141,7 +1113,7 @@ class ContainerHost:
                 user="0",
                 network_mode="none",
                 read_only=True,
-                mounts=[DockerMount(BOT_STATE, volume, type="volume", read_only=not writing, no_copy=True)],
+                mounts=[DockerMount(BOT_STATE, volume, type="volume", read_only=True, no_copy=True)],
             )
             try:
                 helper.start()
@@ -1164,7 +1136,7 @@ class ContainerHost:
         return replace(
             options,
             entrypoint=list(FRESH_BOT_START),
-            command=[str(BOT_CHECKPOINT), str(BOT_RETURNED), *start],
+            command=[str(BOT_CHECKPOINT), *start],
             labels=options.labels | settings | {SECRET_VARIABLES_LABEL: ",".join(sorted(private)), TESTING_STATE: target.product},
             volumes={volume: BOT_STATE},
             environment=options.environment | private | {"DISCORD_BLUE_STATE_DIR": BOT_STATE},
@@ -1269,13 +1241,6 @@ class ContainerHost:
             values[variable] = value
             self.secrets.note([value])
         return values
-
-    # The host operator hands a writer outside Launchplane over through this folder on the first production release.
-    @staticmethod
-    def outside_writer(product: str) -> Path:
-        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,30}", product):
-            raise ContainerHostRefused("Invalid product for an outside writer.")
-        return private_files("production") / product / "outside-writer"
 
     def initialize(self, step: Initialize, by: Witness) -> None:
         found, pair = step.found, step.found.data_set
@@ -1382,6 +1347,11 @@ class ContainerHost:
                     raise ContainerHostRefused(f"Odoo scheduled jobs need paired data in their {jobs.lane} lane.")
                 options = self.options_for_odoo_jobs(target, name, use, generation, command, jobs)
                 target = target.model_copy(update={"run": replace(target.run, odoo_secret_names=tuple(jobs.settings.values()))})
+            if target.lane == "production":
+                web = self.client.containers.get(instance)
+                network = live_network(instance)
+                if network in web.attrs["NetworkSettings"]["Networks"]:
+                    options = replace(options, networks=options.networks | {network: []})
             marked = replace(options, labels=options.labels | {INSTANCE_LABEL: instance} | stamp_of(generation))
             self.run_part(marked, use, lambda _on: self.logins.given_to(instance), by, target=target)
 
@@ -1392,7 +1362,7 @@ class ContainerHost:
         private = self.odoo_jobs_inputs(target, jobs)
         networks: dict[str, list[str]] = {use.network: []}
         if jobs.endpoints:
-            networks[self.ensure_egress(name, jobs.endpoints, verify_routes=jobs.lane == "production")] = []
+            networks[self.ensure_egress(name, jobs.endpoints)] = []
         labels = options.labels | {SECRET_VARIABLES_LABEL: ",".join(sorted(private))}
         return replace(
             options,
@@ -1408,11 +1378,9 @@ class ContainerHost:
             return {variable: values[name].decode() for variable, name in jobs.settings.items()}
         return self.read_private_inputs(target.product, jobs.lane, dict(jobs.settings))
 
-    def ensure_egress(
-        self, service: str, approved: tuple[TestEndpoint, ...], *, stopped_bot: bool = False, verify_routes: bool = False
-    ) -> str:
+    def ensure_egress(self, service: str, approved: tuple[TestEndpoint, ...], *, stopped_bot: bool = False) -> str:
         name = egress_name(service)
-        revision = egress_revision(approved, verify_routes=verify_routes)
+        revision = egress_revision(approved)
         found = self.find_container(name)
         stale = found is not None and found.labels.get(EGRESS_STAMP) != revision
         if stale and not (stopped_bot and found and found.labels.get(EGRESS_STAMP)):
@@ -1421,10 +1389,10 @@ class ContainerHost:
             )
         if not stale and found is not None and found.status == "running":
             self.ensure_network(name, quiet=True)
-            self.await_egress(name, approved, verify_routes=verify_routes)
+            self.await_egress(name, approved)
             return name
         try:
-            config = routes_for(approved, verify_routes=verify_routes)
+            config = routes_for(approved)
         except DestinationUnavailable as error:
             raise ContainerHostRefused(str(error)) from error
         self.images.ensure(TRAEFIK_IMAGE)
@@ -1435,18 +1403,16 @@ class ContainerHost:
             found = None
         if found is None:
             networks = {EGRESS_OUTSIDE: [], name: [each.hostname for each in approved]}
-            options = RunOptions(
-                TRAEFIK_IMAGE, name, {EGRESS_STAMP: revision}, networks, command_for(approved, verify_routes=verify_routes)
-            )
+            options = RunOptions(TRAEFIK_IMAGE, name, {EGRESS_STAMP: revision}, networks, command_for(approved))
             found = self.create(options)
         path = PurePosixPath(EGRESS_RULES)
         found.put_archive(str(path.parent), tar_of(path.name, config))  # pyright: ignore[reportUnknownMemberType]
         found.start()
-        self.await_egress(name, approved, verify_routes=verify_routes)
+        self.await_egress(name, approved)
         return name
 
-    def await_egress(self, name: str, approved: tuple[TestEndpoint, ...], *, verify_routes: bool = False) -> None:
-        flags = readiness_flags(approved, verify_routes=verify_routes)
+    def await_egress(self, name: str, approved: tuple[TestEndpoint, ...]) -> None:
+        flags = readiness_flags(approved)
         if not flags:
             return
         deadline = self.clock() + EGRESS_READY_SECONDS
@@ -1454,6 +1420,22 @@ class ContainerHost:
             if self.clock() >= deadline:
                 raise ContainerHostRefused(f"The outside routes in {name} did not load. Check its proxy log before retrying.")
             self.sleep(POLL_SECONDS)
+
+    def connect_live(self, container: str) -> None:
+        with attempting(f"Connecting the production website {container}", self.address):
+            web = self.client.containers.get(container)
+            name = live_network(container)
+            self.ensure_network(name, quiet=False)
+            network = self.client.networks.get(name)
+            if network.attrs["Internal"]:
+                reason = f"The website network {name} is internal."
+                raise ContainerHostRefused(reason)
+            if name not in web.attrs["NetworkSettings"]["Networks"]:
+                network.connect(web)  # pyright: ignore[reportUnknownMemberType]
+                web.reload()
+            if not web.attrs["NetworkSettings"]["Networks"].get(name, {}).get("Gateway"):
+                reason = f"Docker did not give {container} a gateway on {name}."
+                raise ContainerHostRefused(reason)
 
     def connect_testing_website(self, container: str, approved: tuple[TestEndpoint, ...], /) -> None:
         with attempting(f"Connecting the approved testing services to {container}", self.address):
@@ -1721,15 +1703,18 @@ class ContainerHost:
                 "-d",
                 DATABASE_NAME,
                 "-c",
-                "SELECT extract(epoch FROM pg_postmaster_start_time()), pg_current_wal_insert_lsn() "
-                "WHERE NOT EXISTS (SELECT FROM pg_class WHERE relpersistence = 'u') "
-                "AND NOT EXISTS (SELECT FROM pg_prepared_xacts)",
+                (
+                    "SELECT system_identifier, extract(epoch FROM pg_postmaster_start_time()), "
+                    "pg_wal_lsn_diff(pg_current_wal_insert_lsn(), '0/0') FROM pg_control_system() "
+                    "WHERE NOT EXISTS (SELECT FROM pg_class WHERE relpersistence = 'u') "
+                    "AND NOT EXISTS (SELECT FROM pg_prepared_xacts)"
+                ),
             ],
         )
-        position = result.output.strip()
-        if not result.succeeded or not re.fullmatch(r"\d+\.\d+\|[A-F0-9]+/[A-F0-9]+", position):
+        position = f"{container} {result.output.strip()}"
+        if not result.succeeded or not WRITE_POSITION.fullmatch(position):
             raise ContainerHostError("The candidate database cannot establish a write position for safe rollback.")
-        return f"{container} {position}"
+        return position
 
     def create_database(
         self,
@@ -1819,7 +1804,7 @@ class ContainerHost:
                         key in delivered and key not in private for key in BOT_OPTIONAL_INPUTS
                     ):
                         raise ContainerHostRefused(f"{container} has stale bot settings. Replace it with the approved build.")
-                    if found.attrs.get("Config", {}).get("Entrypoint") != list(FRESH_BOT_START):
+                    if found.attrs.get("Config", {}).get("Entrypoint") not in (list(FRESH_BOT_START), list(PREVIOUS_BOT_START)):
                         raise ContainerHostRefused(f"{container} would not start fresh. Replace it with a new move of its build.")
                     if found.status in STOPPED:
                         self.refuse_shared_lane_identity(product, lane, private)
@@ -1878,6 +1863,9 @@ class ContainerHost:
             return
         with sent(by, "stop", container, already=found.status in STOPPED):
             found.stop(timeout=BOT_GRACE_SECONDS if TESTING_STATE in found.labels else RETIRE_GRACE_SECONDS)
+        if found.labels.get(PART_LABEL) == "web" and found.labels.get(LANE_LABEL) == "production":
+            with suppress(NotFound):
+                self.client.networks.get(live_network(container)).remove()
         private = found.labels.get(ODOO_PRIVATE_VOLUME)
         with sent(by, "remove", container):
             found.remove()
@@ -1914,6 +1902,11 @@ class ContainerHost:
     def restarts(self, container: str) -> int:
         with attempting(f"Reading how often Docker started {container} again", self.address):
             return checked(DOCKER_CONTAINER_DETAILS, self.describe(container), f"description of {container}").restart_count
+
+    def site_lane_said_by(self, container: str) -> str | None:
+        with attempting(f"Reading which lane {container} says it is on", self.address):
+            details = checked(DOCKER_CONTAINER_DETAILS, self.describe(container), f"description of {container}")
+        return variable_value(details.config.environment or [], SITE_LANE_VARIABLE)
 
     def read_log_tail(self, container: str, *, lines: int = LOG_TAIL_LINES) -> str:
         with attempting(f"Reading the log of {container}", self.address):

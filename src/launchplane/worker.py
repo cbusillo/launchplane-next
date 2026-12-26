@@ -12,11 +12,11 @@ from pydantic import BaseModel
 
 from launchplane import steps
 from launchplane.act import (
-    AdoptionRecoveryWaiting,
     Cancelled,
     CouldNotPutBack,
     NeedsOperator,
     RefreshWaiting,
+    ReleaseRecoveryWaiting,
     ReturnedToLegacy,
     Stopped,
     Waiting,
@@ -38,7 +38,6 @@ from launchplane.steps import (
     RetireOutcome,
     RetireResult,
     Sent,
-    Verb,
 )
 from launchplane.telling import (
     BOT_RESTART_REFUSED,
@@ -46,10 +45,7 @@ from launchplane.telling import (
     EARLIER_CHECK,
     EARLIER_PROBLEM,
     LOOKS,
-    MOVED_BACKUP,
     NOBODY,
-    OUTSIDE_PLACED,
-    OUTSIDE_READY,
     Answered,
     Said,
     Witness,
@@ -196,17 +192,15 @@ def retirement_ending(answer: RetireResult, named: str | None, kept: Kept | None
     return Ending(Stands.FAILED, error=why)
 
 
-def parts_commanded(kept: Kept | None, verb: Verb) -> tuple[str, ...]:
+def previous_commands(kept: Kept | None) -> tuple[tuple[Command, bool], ...]:
     if kept is None:
         return ()
-    parts: list[str] = []
+    commands: list[tuple[Command, bool]] = []
     for event in kept.events:
         command = event.command
-        if command is None or command.verb != verb:
-            continue
-        if event.is_own or event.has_no_answer:
-            parts.append(command.container)
-    return tuple(parts)
+        if command is not None and command.verb in ("start", "stop") and (event.is_own or event.has_no_answer):
+            commands.append((command, event.is_own))
+    return tuple(commands)
 
 
 def failed_bot_restarts(kept: Kept | None) -> frozenset[str]:
@@ -223,18 +217,6 @@ def failed_bot_restarts(kept: Kept | None) -> frozenset[str]:
         for event in events
         if event.error is not None and event.did.startswith(BOT_RESTART_REFUSED)
     )
-
-
-# The PBS task of the moved state's backup this request started last. Only that task's success counts the backup.
-def moved_backup_task(kept: Kept | None) -> str | None:
-    events = kept.events if kept else []
-    tasks = [event.did.removeprefix(MOVED_BACKUP) for event in events if not event.error and event.did.startswith(MOVED_BACKUP)]
-    return tasks[-1] if tasks else None
-
-
-def outside_handoff(kept: Kept | None) -> tuple[bool, bool]:
-    told: set[str] = {event.did for event in kept.events if not event.error} if kept else set()
-    return OUTSIDE_READY in told, OUTSIDE_PLACED in told
 
 
 # Several threads each take the oldest request of a lane none of them is on, so a lane has one worker and its requests
@@ -385,16 +367,11 @@ class Worker:
         kept = self.record.read(request)
         if kept is None:
             return witness
-        outside_ready, outside_placed = outside_handoff(kept)
         return replace(
             witness,
             look=self.reading_back(kept, witness.attempt),
-            previous_stops=parts_commanded(kept, "stop"),
-            previous_starts=parts_commanded(kept, "start"),
+            previous_commands=previous_commands(kept),
             failed_bot_restarts=failed_bot_restarts(kept),
-            outside_ready=outside_ready,
-            outside_placed=outside_placed,
-            moved_backup_task=moved_backup_task(kept),
             earlier_checks={
                 event.did.removeprefix(EARLIER_CHECK): event.error for event in kept.events if event.did.startswith(EARLIER_CHECK)
             },
@@ -441,7 +418,7 @@ class Worker:
                 came_to.error or "",
                 needs_operator=isinstance(wait, NeedsOperator),
                 waiting_for=wait.actor if isinstance(wait, RefreshWaiting) else None,
-                park_committed=isinstance(wait, AdoptionRecoveryWaiting),
+                park_committed=isinstance(wait, ReleaseRecoveryWaiting),
             )
             return True
         kept = self.record.read(request.id) if (came_to.stands, came_to.answer) == (Stands.FAILED, None) else None
@@ -462,8 +439,7 @@ class Worker:
             kept = self.record.read(request)
             witness = replace(
                 witness,
-                previous_stops=parts_commanded(kept, "stop"),
-                previous_starts=parts_commanded(kept, "start"),
+                previous_commands=previous_commands(kept),
                 failed_bot_restarts=failed_bot_restarts(kept),
             )
         try:

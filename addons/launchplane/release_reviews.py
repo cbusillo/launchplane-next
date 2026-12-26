@@ -43,7 +43,7 @@ from launchplane.secret_boundary import JsonValue
 from launchplane.worker import SECONDS_BEFORE_TAKING_UP_AGAIN
 
 from . import store as request_store
-from .backup_work import ProductionStorage, closed_release, current_production
+from .backup_work import ProductionStorage, can_replace_with, closed_release, current_production
 from .backups import (
     AdoptionInvitation,
     Backup,
@@ -80,7 +80,7 @@ from .reviews import (
     uses_standing_acceptance,
 )
 from .self_move import BedLanes, InvitationRefresh
-from .store import RequestStore, lock_lane, lock_requests, try_lane_turn, was_review_testing_replaced
+from .store import KEEPS_HOTFIX, RequestStore, lock_lane, lock_requests, try_lane_turn, was_review_testing_replaced
 
 REVIEW_LIMIT = 4000
 REVIEW_WINDOW = timedelta(hours=24)
@@ -168,12 +168,16 @@ def observe(
             lane = production.lane(name, "production")
             host.read_secrets()
             source.read_secrets()
-            adoption = observe_adoption(source, lane, registration, build, address, adopted_settings)
+            addresses = ReleaseAddresses(
+                url=address,
+                previous_host=lane.route.public_host,
+                alias=description.production_alias,
+                previous_alias=lane.route.alias,
+            )
+            adoption = observe_adoption(source, lane, registration, build, addresses, adopted_settings)
             if adoption is not None:
                 proof = AdoptionInvitation(registration, name, build, invited_at or datetime.now(UTC), adoption)
-                addresses = ReleaseAddresses(url=address, previous_host=lane.route.public_host)
                 return ReleaseReading(store, proof, str(active.generation), "", "", hosts, addresses=addresses)
-        addresses = ReleaseAddresses(url=address, previous_host=lane.route.public_host)
         if first_production and lane.is_unopened():
             check_prelaunch_testing(lanes, description.odoo, serving)
             proof = FirstProductionInvitation(registration, name, build, datetime.now(UTC))
@@ -214,21 +218,25 @@ def adoption_settings(env: api.Environment, product: Product, description: Produ
 
 
 def observe_adoption(
-    source: ContainerHost, lane: LaneReading, registration: int, build: str, address: str | None, settings: str
+    source: ContainerHost, lane: LaneReading, registration: int, build: str, addresses: ReleaseAddresses, settings: str
 ) -> Adoption | None:
     if not settings or lane.route.in_maintenance or lane.instances:
         return None
     try:
-        return read_adoption(source, lane, registration=registration, build=build, address=address, settings=settings)
+        proof = read_adoption(source, lane, registration=registration, build=build, address=addresses.url, settings=settings)
     except ContainerHostError as error:
         raise ReviewNotReady(str(error), "Production operator") from error
+    if proof and addresses.alias != addresses.previous_alias:
+        reason = "Stage the production alias before takeover."
+        raise ReviewNotReady(reason, "Production operator")
+    return proof
 
 
 def release_origin(product: Product, lane: LaneReading, build: str, *, hotfix: bool) -> tuple[RunningInstance, str]:
     if not hotfix or not lane.route.in_maintenance:
         return current_production(lane), ""
     failed, original = closed_release(product, lane)
-    if failed.build == build:
+    if not can_replace_with(failed, build):
         raise ReviewNotReady("Put a different fix on Testing and let it pass its checks.", "Testing operator")
     return original, str(failed.generation)
 
@@ -316,9 +324,10 @@ def review_baseline(env: api.Environment, product: Product, reading: ReleaseRead
             raise ReviewNotReady("Production already has a release. Confirm the serving build.", "Production operator")
         return model.browse()
     baseline = completed(model, product, "production", reading.original)
-    check_original(
-        baseline, reading.original, reading.baseline, reading.observed_after, "Director" if hotfix else "Release requester"
-    )
+    # A handover ends the closed request first, and that can record its switch. The Director has seen that request.
+    closed = model.search([("product_id", "=", product.id), ("generation", "=", reading.closed_generation or False)], limit=1)
+    seen = max([reading.observed_after, *closed.ids])
+    check_original(baseline, reading.original, reading.baseline, seen, "Director" if hotfix else "Release requester")
     return baseline
 
 
@@ -361,7 +370,7 @@ def publish_review(
     reviews = records(env, ReleaseReview)
     production_use = product["production_use"]
     pending = current_review(reviews, product, product["client_id"])
-    if hotfix_actor is not None:
+    if hotfix_actor is not None and not RequestStore.replaced_an_accepted_release(baseline):
         reading.store.checked_acceptance(
             baseline, missing_acceptance="A temporary hotfix needs an earlier verified Client-accepted release."
         )
@@ -837,7 +846,7 @@ def completed(model: MoveRequest, product: Product, lane: str, generation: str) 
         ],
         limit=1,
     )
-    if not row or (row.stands != Stands.DONE and not RequestStore.production_switch(row, Stands.FAILED)):
+    if not row or (row.stands != Stands.DONE and not RequestStore.ended_after_switching(row)):
         raise Refused(f"The serving {lane} build has no completed move record.")
     return row
 
@@ -1473,6 +1482,7 @@ def client_release_message(reason: JsonValue, actor: JsonValue, *, decision_stat
         ),
         "Production changed. Check the current release and retry.": "Your live site changed. Reload and look again.",
         HOTFIX_LIVE: "This fix is already live. Choose Keep this fix or Reject.",
+        KEEPS_HOTFIX: "There is no earlier release to go back to, so your live site keeps this fix.",
         RELEASE_NOW_ENDED: RELEASE_NOW_ENDED,
         RELEASE_RESCHEDULED: RELEASE_RESCHEDULED,
         "This temporary hotfix has already been reviewed or replaced.": "This fix was already decided or replaced.",

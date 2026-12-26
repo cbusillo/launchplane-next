@@ -18,11 +18,6 @@ PREVIOUS_RESTART_FAILED: Final = "The previous version couldn't restart. You can
 PREVIOUS_RESTART_EXHAUSTED: Final = "The previous version couldn't restart after a retry."
 
 
-OUTSIDE_READY: Final = "wait for the outside writer to stop: the release backup is checked"
-OUTSIDE_PLACED: Final = "Placed the outside writer's files and matched them with its snapshot"
-MOVED_BACKUP: Final = "wait for the PBS backup of the moved bot state, task "
-
-
 # What the gate answered a change of the route, or Docker a command. Only `changed` is a change the sender made.
 class Said(StrEnum):
     CHANGED = "changed"
@@ -55,15 +50,14 @@ class Witness:
     unmade: bool = False
     wait_for_read: Callable[[], None] | None = None
     capacity_checks: frozenset[str] = frozenset()
-    previous_stops: tuple[str, ...] = ()
-    previous_starts: tuple[str, ...] = ()
+    previous_commands: tuple[tuple[Command, bool], ...] = ()
     failed_bot_restarts: frozenset[str] = frozenset[str]()
-    outside_ready: bool = False
-    outside_placed: bool = False
-    moved_backup_task: str | None = None
     observe_pause: Callable[[bool, datetime], None] = lambda _paused, _at: None
     earlier_checks: dict[str, str | None] = field(default_factory=dict[str, str | None])
     earlier_problems: dict[str, str | None] = field(default_factory=dict[str, str | None])
+
+    def commanded(self, verb: Verb) -> tuple[str, ...]:
+        return tuple(command.container for command, _ in self.previous_commands if command.verb == verb)
 
     def __repr__(self) -> str:
         return f"the witness of attempt {self.attempt} of {self.generation or 'no request'}"
@@ -93,6 +87,7 @@ NOBODY: Final = Witness()
 
 # Ends the line of a change that puts a lane back. What a cancel put back is told from these lines.
 TO_PUT_BACK: Final = ", to put the lane back"
+CHECK_SAVED_FIELDS: Final = "check that the update keeps the saved fields"
 EARLIER_CHECK: Final = "read the earlier version before maintenance "
 EARLIER_PROBLEM: Final = "check the earlier version for an already reported problem "
 
@@ -174,6 +169,8 @@ def told(action: Action, event: Event) -> tuple[str, str | None]:
     match event:
         case steps.GiveUp(why=why) if isinstance(action, steps.VerifyReleaseBackup | steps.Switch):
             return named(action), why
+        case steps.StorageRefused(report=report):
+            return CHECK_SAVED_FIELDS, report
         case steps.Refused(report=report):
             return named(action), report
         case steps.LogRead(unreadable=unreadable):

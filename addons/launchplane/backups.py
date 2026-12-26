@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from odoo import api, fields, models
-from pydantic import BaseModel, TypeAdapter, ValidationError
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
 from launchplane.adoption import Adoption
 from launchplane.backup import BackupFacts, Snapshot
@@ -69,6 +69,8 @@ type ReleaseInvitation = InvitationBackup | WebsiteInvitation | FirstProductionI
 class ReleaseAddresses(BaseModel, frozen=True):
     url: str | None
     previous_host: str | None
+    alias: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    previous_alias: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @property
     def host(self) -> str | None:
@@ -76,7 +78,7 @@ class ReleaseAddresses(BaseModel, frozen=True):
 
     @property
     def changed(self) -> bool:
-        return self.host != self.previous_host
+        return (self.host, self.alias) != (self.previous_host, self.previous_alias)
 
 
 @dataclass(frozen=True)
@@ -94,6 +96,7 @@ class AcceptedRelease:
     temporary_hotfix: bool = False
     addresses: ReleaseAddresses | None = None
     switch_recorded: bool = False
+    owns_closed_site: bool = False
 
     @property
     def rollback(self) -> bool:

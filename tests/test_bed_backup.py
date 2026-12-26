@@ -175,8 +175,17 @@ def test_the_private_fixture_answers_through_its_route_and_its_direct_address_st
 
 @pytest.mark.isolated_bed
 def test_production_jobs_and_mail_run_once_through_release_restart_and_rollback() -> None:
-    probe = Path(__file__).with_name("bed_production_jobs.py").read_text()
-    description = first_start_product(modules=("mail",)).model_dump(mode="json")
+    production_case("main()", "mail")
+
+
+@pytest.mark.isolated_bed
+def test_reopen_the_committed_release_after_a_form_write_and_database_restart() -> None:
+    production_case("exercise_reopen()", "website_crm")
+
+
+def production_case(case: str, module: str) -> None:
+    probe = Path(__file__).with_name("bed_production_jobs.py").read_text() + "\n" + case + "\n"
+    description = first_start_product(modules=(module,)).model_dump(mode="json")
     fixture = json.dumps([description, build_of(RUN), build_of(LATER_RUN)])
     try:
         proof = odoo_exec("worker", "/venv/bin/python", "-", fixture, given=probe)

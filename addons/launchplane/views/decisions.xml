@@ -6,6 +6,7 @@
                 <field name="product_id"/>
                 <field name="subject"/>
                 <field name="answer" optional="hide"/>
+                <field name="waiting_on" string="Status" column_invisible="not context.get('launchplane_settled')"/>
                 <field name="since" options="{'show_time': false}"/>
             </list>
         </field>
@@ -21,7 +22,8 @@
                             <field name="since" options="{'show_time': false}"/>
                         </div>
                         <field name="subject" class="fw-bold"/>
-                        <field name="answer" class="text-muted"/>
+                        <div t-if="record.answer.raw_value" class="text-muted">Answered: <field name="answer"/></div>
+                        <div t-if="record.withdrawn.raw_value and !record.answer.raw_value" class="text-muted">Withdrawn: <field name="withdrawn"/></div>
                     </t>
                 </templates>
             </kanban>
@@ -35,6 +37,7 @@
                 <field name="reading_id" invisible="1"/>
                 <field name="answer" invisible="1"/>
                 <field name="choices" invisible="1"/>
+                <field name="withdrawn" invisible="1"/>
                 <sheet>
                     <div class="lp_question">
                         <div class="lp_question_side">
@@ -81,10 +84,11 @@
         <field name="path">launchplane-with-a-seat</field>
     </record>
     <record id="action_answered" model="ir.actions.act_window">
-        <field name="name">Answered</field>
+        <field name="name">Settled</field>
         <field name="res_model">launchplane.question</field>
         <field name="view_mode">list,kanban,form</field>
-        <field name="domain">[('waiting_on', '=', 'answered')]</field>
+        <field name="domain">[('waiting_on', 'in', ['answered', 'withdrawn'])]</field>
+        <field name="context">{"launchplane_settled": True}</field>
         <field name="path">launchplane-answered</field>
     </record>
     <menuitem id="menu_questions" name="Questions" parent="menu_launchplane" groups="group_director" sequence="2">

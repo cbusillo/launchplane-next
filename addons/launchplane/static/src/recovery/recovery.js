@@ -1,9 +1,11 @@
-import { Component, onMounted, onWillDestroy, signal, t, useProps } from "@odoo/owl";
+import { Component, onMounted, onWillDestroy, signal, t, usePlugin, useProps } from "@odoo/owl";
+import { BusPlugin } from "@bus/services/bus_plugin";
 import { AlertDialog, ConfirmationDialog } from "@web/core/confirmation_dialog/confirmation_dialog";
 import { Dialog } from "@web/core/dialog/dialog";
 import { _t } from "@web/core/l10n/translation";
 import { registry } from "@web/core/registry";
 import { useService } from "@web/core/utils/hooks";
+import { useDebounced } from "@web/core/utils/timing";
 import { FormController } from "@web/views/form/form_controller";
 import { formView } from "@web/views/form/form_view";
 
@@ -60,8 +62,8 @@ function recoveryAction(env, { params }) {
         if (params.build) {
             fields.set("build", params.build);
             fields.set("reason", reason);
-            if (params.hold_revision) {
-                fields.set("hold_revision", params.hold_revision);
+            if (params["hold_revision"]) {
+                fields.set("hold_revision", params["hold_revision"]);
             }
         }
         let reply, result;
@@ -104,7 +106,7 @@ function recoveryAction(env, { params }) {
         dialogs.add(HotfixDialog, {
             title: _t("Start hotfix?"),
             body: params.maintenance ? `${current} ${propose}\n\n${check}` : `${current} ${propose}`,
-            held: Boolean(params.hold_revision),
+            held: Boolean(params["hold_revision"]),
             submit,
         });
     } else if (params.decision === "rollback") {
@@ -123,7 +125,7 @@ function recoveryAction(env, { params }) {
     } else if (params.decision === "retry") {
         dialogs.add(ConfirmationDialog, {
             title: _t("Try %s again?", params.target),
-            body: _t("Launchplane will check %s and bring it back if it passes. Until then visitors see the maintenance page.", params.target),
+            body: _t("Launchplane will check %s again and keep the current data.", params.target),
             confirm: submit,
             confirmLabel: _t("Try %s again", params.target),
             cancel: () => {},
@@ -146,26 +148,30 @@ function recoveryAction(env, { params }) {
 class RecoveryLane extends FormController {
     setup() {
         super.setup();
-        let reading = false;
-        const refresh = async () => {
+        const bus = usePlugin(BusPlugin);
+        const refresh = useDebounced(async () => {
             const record = this.model.root;
-            if (!record.data.recovery_refresh || reading || document.hidden || document.querySelector(".modal.show")) {
-                return;
+            const active = record.data["recovery_refresh"] || ["waiting", "working"].includes(record.data["stands"]);
+            if (active && !document.hidden && !document.querySelector(".modal.show")) {
+                await record.safeLoad().catch(() => {});
             }
-            reading = true;
-            try {
-                await record.load();
-            } catch {
-                // A missed read leaves the previous result on the lane until the next check.
-            } finally {
-                reading = false;
-            }
-        };
-        let timer;
+        }, 150);
+        let timer, unsubscribe;
         onMounted(() => {
-            timer = setInterval(refresh, 5_000);
+            unsubscribe = bus.subscribe("launchplane.progress", (ids) => {
+                const record = this.model.root;
+                const id = record.resModel === "launchplane.request" ? record.resId : record.data["recovery_request_id"]?.id;
+                if (ids.includes(id)) {
+                    refresh();
+                }
+            });
+            // Catch a missed notification or a route change made outside Odoo.
+            timer = setInterval(refresh, 30_000);
         });
-        onWillDestroy(() => clearInterval(timer));
+        onWillDestroy(() => {
+            unsubscribe?.();
+            clearInterval(timer);
+        });
     }
 }
 

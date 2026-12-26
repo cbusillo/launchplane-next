@@ -11,11 +11,11 @@ from launchplane.container_host import ContainerHost
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.copying import stopped_release_source
 from launchplane.docker_answers import ContainerHostRefused
-from launchplane.instance import LaneReading, RunningInstance, Verdict
+from launchplane.instance import BACK_SOON, DataSet, InstanceState, LaneReading, RunningInstance, Verdict
 from launchplane.judge import is_loaded_as_written
 from launchplane.proxy import TraefikProxy
 from launchplane.record import Stands
-from launchplane.steps import Stop
+from launchplane.steps import Outcome, Stop
 from launchplane.telling import PREVIOUS_RESTART_EXHAUSTED, PREVIOUS_RESTART_FAILED
 from launchplane.updating import FAILED_TO_REOPEN
 
@@ -96,7 +96,7 @@ def database_recovery(row: MoveRequest) -> bool:
         row
         and row.lane == "production"
         and row.product != CONTROL_PRODUCT
-        and (row["rollback_to_id"] or row["release_review_id"].temporary_hotfix)
+        and (row["rollback_to_id"] or row["release_review_id"])
         and product_description(row["accepted_description"]).database is not None
     )
 
@@ -105,14 +105,24 @@ def failed_to_reopen(row: MoveRequest, *, reason: str | None = None) -> bool:
     return bool(row and (reason if reason is not None else row.error) in REOPEN_FAILURES and database_recovery(row))
 
 
+# The gate's own answer outranks the mark that a switch was asked for. A hotfix asks the gate again before it takes over.
+def never_switched(row: MoveRequest) -> bool:
+    if row.release_verdict in (Verdict.NONE, Verdict.ABANDONED):
+        return True
+    return not row.release_switch_sent and row.release_verdict != Verdict.COMMITTED
+
+
 def can_hand_over_closed_release(row: MoveRequest) -> bool:
-    return bool(
+    returned_to_original = bool(
         database_recovery(row)
         and row.release_original
-        and (row.release_rollback_verified or (not row.release_switch_sent and row.release_verdict != Verdict.COMMITTED))
-        and (row.stands == Stands.FAILED or (row.stands == Stands.WORKING and row.needs_operator and failed_to_reopen(row)))
-        and row["attempt_ids"][-1:].ended_at
+        and (row.release_rollback_verified or never_switched(row))
+        and (
+            row.stands in (Stands.FAILED, Stands.CANCELLED)
+            or (row.stands == Stands.WORKING and row.needs_operator and failed_to_reopen(row))
+        )
     )
+    return bool((returned_to_original or holds_current_data(row)) and row["attempt_ids"][-1:].ended_at)
 
 
 def rollback_can_retry(row: MoveRequest) -> bool:
@@ -123,21 +133,41 @@ def rollback_can_retry(row: MoveRequest) -> bool:
     return not row.cancel_asked_at and row.error in RESTART_FAILURES
 
 
-def committed_adoption(row: MoveRequest) -> bool:
+def committed_release(row: MoveRequest) -> bool:
     return bool(
         row.lane == "production"
         and row.release_switch_sent
         and row.release_verdict == Verdict.COMMITTED
-        and row["release_review_id"].sudo()["adoption"]
+        and (row["release_review_id"] or row["rollback_to_id"] or row["settings_source_id"])
+        and not row.release_rollback_verified
     )
 
 
-def adoption_can_retry(row: MoveRequest) -> bool:
-    return row.stands == Stands.WORKING and row.needs_operator and row.waiting_for == "Director" and committed_adoption(row)
+def holds_current_data(row: MoveRequest) -> bool:
+    waits_for_director = row.stands == Stands.WORKING and row.needs_operator and row.waiting_for == "Director"
+    return bool(
+        committed_release(row)
+        and row.product != CONTROL_PRODUCT
+        and (waits_for_director or row.stands == Stands.REPLACED)
+        and product_description(row["accepted_description"]).database is not None
+    )
+
+
+def can_replace_with(closed: MoveRequest, build: str) -> bool:
+    previous = closed["rollback_of_id"] or closed["release_review_id"]["baseline_id"]
+    return (build != closed.build or never_switched(closed)) and (build != previous.build or holds_current_data(closed))
+
+
+def release_can_retry(row: MoveRequest) -> bool:
+    if not committed_release(row):
+        return False
+    if row.stands == Stands.FAILED:
+        answer: dict[str, object] = row["answer"] or {}
+        return answer.get("outcome") == Outcome.BACKGROUND_SERVICE_FAILED
+    return row.stands == Stands.WORKING and row.needs_operator and row.waiting_for == "Director"
 
 
 def closed_release(product: Product, lane: LaneReading) -> tuple[MoveRequest, RunningInstance]:
-    from .store import RequestStore
 
     generation = lane.route.installed_by.partition(" ")[0]
     row = records(product.env, MoveRequest).search(
@@ -146,11 +176,14 @@ def closed_release(product: Product, lane: LaneReading) -> tuple[MoveRequest, Ru
     )
     if not can_hand_over_closed_release(row):
         raise NeedsOperator("Launchplane could not verify the failed release and its production data. Open its request.")
-    original = stopped_release_source(lane, str(row.release_original))
+    current = holds_current_data(row)
+    original = stopped_winner(lane, row) if current else stopped_release_source(lane, str(row.release_original))
     if isinstance(original, Stop):
         raise NeedsOperator(original.reason)
     if any(not data.overlay_offline for data in lane.data_sets):
         raise NeedsOperator("Production storage has an unfinished copy. Open the failed release request.")
+    if current:
+        return row, original
     baseline = records(product.env, MoveRequest).search(
         [("product_id", "=", product.id), ("lane", "=", "production"), ("generation", "=", original.generation)],
         limit=1,
@@ -160,10 +193,40 @@ def closed_release(product: Product, lane: LaneReading) -> tuple[MoveRequest, Ru
         not baseline
         or baseline != expected
         or baseline.build != original.build
-        or RequestStore.checked_data(baseline) != original.data_set
+        or not serves_data_of(baseline, lane.data_set(original.data_set))
     ):
         raise NeedsOperator("The earlier release could not be matched to today's production data.")
     return row, original
+
+
+def took_writes_of(row: MoveRequest, pair: DataSet | None) -> bool:
+    database = str(row.release_write_position or "").partition(" ")[0]
+    return bool(database and pair and [each.container for each in pair.databases] == [database])
+
+
+# The instance that took production writes waits stopped behind Back soon. Its database server may still run.
+def stopped_winner(lane: LaneReading, row: MoveRequest) -> RunningInstance | Stop:
+    route = lane.route
+    winners = [part for part in lane.instances if part.generation == row.generation]
+    pair = lane.data_set(winners[0].data_set) if len(winners) == 1 else None
+    if (
+        not is_loaded_as_written(route)
+        or route.sends_visitors_to != BACK_SOON
+        or pair is None
+        or not took_writes_of(row, pair)
+        or any(part.is_update or part.data_set != pair.data_set for part in lane.instances)
+        or any(part.state != InstanceState.STOPPED for part in (*lane.instances, *lane.background_services))
+    ):
+        return Stop("Launchplane could not identify the stopped site and the database that took production writes.")
+    return winners[0]
+
+
+def serves_data_of(baseline: MoveRequest, pair: DataSet | None) -> bool:
+    from .store import RequestStore
+
+    if RequestStore.production_switch(baseline, Stands.REPLACED):
+        return took_writes_of(baseline, pair)
+    return pair is not None and RequestStore.checked_data(baseline) == pair.data_set
 
 
 def clear_unpublished_copy(host: ContainerHost, lane: LaneReading, original: str, generation: str) -> None:
