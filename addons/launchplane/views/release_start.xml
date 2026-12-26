@@ -4,7 +4,7 @@
         <field name="model">launchplane.release.start</field>
         <field name="arch" type="xml">
             <form>
-                <p invisible="blocked"><field name="next_step"/></p>
+                <p invisible="blocked or not next_step"><field name="next_step"/></p>
                 <p role="status" invisible="not blocked"><field name="blocked"/></p>
                 <footer>
                     <button name="action_start" type="object" string="Release" class="btn-primary" invisible="blocked"/>

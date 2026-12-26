@@ -125,6 +125,7 @@ function recoveryAction(env, { params }) {
 
 const REFRESH_EVERY = 30_000;
 const LOOK_AGAIN_AFTER = 30 * 60_000;
+const RELEASE_FIELDS = ["site_release", "site_release_line", "site_release_changes", "site_release_request", "site_release_busy"];
 
 class WorkForm extends FormController {
     async onPagerUpdate(params) {
@@ -177,6 +178,19 @@ class WorkForm extends FormController {
                 asked.values = values;
                 show(id, values);
             }
+        };
+        // The records answer at once. The rest of the page waits for the servers.
+        const showRelease = async (id) => {
+            if (!RELEASE_FIELDS.every((name) => name in this.model.root.data)) {
+                return;
+            }
+            const [release] = await orm.silent.read("launchplane.product", [id], RELEASE_FIELDS);
+            delete release.id;
+            if (release.site_release_request !== this.model.root.data.site_release_request) {
+                update.values = {};
+                show(id, { site_update: "", site_update_seen: false, site_update_request: 0 });
+            }
+            show(id, release);
         };
         const refreshSite = async (id) => {
             const asked = this.model.root;
@@ -234,8 +248,14 @@ class WorkForm extends FormController {
             }
             unsubscribe = bus.subscribe("launchplane.progress", (ids) => {
                 const record = this.model.root;
-                const current = record.resModel === "launchplane.request" ? [record.resId] : record.data["site_updates"]?.resIds || [];
+                const site = record.resModel === "launchplane.product";
+                const current = site
+                    ? [...(record.data["site_updates"]?.resIds || []), record.data["site_release_request"]]
+                    : [record.resId];
                 if (current.some((id) => ids.includes(id))) {
+                    if (site && !document.hidden) {
+                        void showRelease(record.resId).catch(() => {});
+                    }
                     refresh();
                 }
             });

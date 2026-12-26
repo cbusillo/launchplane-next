@@ -11,6 +11,9 @@
                     <field name="site_return" invisible="1"/>
                     <field name="site_review" invisible="1"/>
                     <field name="site_decide" invisible="1"/>
+                    <field name="site_release" invisible="1"/>
+                    <field name="site_release_busy" invisible="1"/>
+                    <field name="site_release_request" invisible="1"/>
                     <div class="d-flex flex-wrap align-items-center gap-2 mb-2">
                         <h1 class="mb-0"><field name="display_name" class="mb-0"/></h1>
                         <field name="site_now" groups="base.group_system" widget="badge" invisible="not site_now"
@@ -42,28 +45,35 @@
                         <field name="site_backup" invisible="not site_backup" groups="base.group_system"
                                decoration-warning="site_backup and ('Last backup' in site_backup or 'No backup' in site_backup or 'failed' in site_backup)"/>
                     </p>
-                    <p role="status" invisible="not site_progress"><field name="site_progress"/></p>
-                    <div groups="base.group_system" class="mb-3" role="status" invisible="not site_update or site_update_seen or (site_update_request and site_details == site_update_request)">
+                    <field name="site_release_line" invisible="1"/>
+                    <p role="status" invisible="not site_progress or site_progress == site_release_line or (site_details == site_release_request and site_release in ('testing', 'going', 'live'))"><field name="site_progress"/></p>
+                    <div groups="base.group_system" class="mb-3" role="status" invisible="not site_update or site_update_seen or site_release_busy or site_release == 'live' or (site_update_request and site_details == site_update_request)">
                         <field name="site_update" class="mb-2"/>
                         <field name="site_update_request" invisible="1"/>
-                        <button name="action_update_progress" type="object" string="Progress" invisible="not site_update_request"/>
+                        <button name="action_update_progress" type="object" string="Progress" invisible="not site_update_request or site_update_request == site_release_request"/>
                     </div>
-                    <div groups="base.group_system" class="border rounded overflow-hidden mb-3" role="status" invisible="not site_update_seen">
+                    <div groups="base.group_system" class="border rounded overflow-hidden mb-3" role="status" invisible="not site_release and not site_update_seen">
                         <div class="border-start border-3 border-primary p-3">
-                            <strong>New version ready</strong>
-                            <field name="site_update" class="mb-2"/>
+                            <div class="fw-bold" invisible="not site_release or (site_release == 'live' and site_update_seen)"><field name="site_release_line"/></div>
+                            <field name="site_release_changes" class="mb-2" invisible="not site_release_changes or (site_update_seen and not site_release_busy)"/>
+                            <div invisible="not site_update_seen or site_release_busy">
+                                <strong>New version ready</strong>
+                                <field name="site_update" class="mb-2"/>
+                            </div>
                             <field name="site_update_seen" invisible="1"/>
                             <button name="action_release_update" type="object" string="Release" class="btn-primary"
-                                    context="{'seen': site_update_seen}" invisible="releases_held"/>
+                                    context="{'seen': site_update_seen}" invisible="not site_update_seen or site_release_busy or releases_held"/>
+                            <button name="action_release_details" type="object" string="Details" class="btn-link"
+                                    invisible="not site_release or (site_release == 'live' and site_update_seen)"/>
                         </div>
                     </div>
                     <div class="d-flex align-items-center gap-2 flex-wrap mb-3"
-                         invisible="not (site_hotfix or site_stop or site_retry or site_details or site_requests or site_testing)">
+                         invisible="not (site_hotfix or site_stop or site_retry or (site_details and site_details != site_release_request) or site_requests or site_testing)">
                         <button name="action_hotfix" type="object" string="Start hotfix" class="btn-primary" invisible="not site_hotfix"/>
                         <button name="action_cancel_rollback" type="object" string="Stop update" invisible="not site_stop"/>
                         <button name="action_retry_rollback" type="object" class="btn-primary" string="Try again" invisible="not site_retry"/>
                         <button name="action_testing" type="object" string="Testing" invisible="not site_testing"/>
-                        <button name="action_details" type="object" string="Details" class="btn-link" invisible="not site_details"/>
+                        <button name="action_details" type="object" string="Details" class="btn-link" invisible="not site_details or site_details == site_release_request"/>
                         <button name="action_details" type="object" string="Requests" invisible="not site_requests"/>
                         <field name="site_details" invisible="1"/>
                     </div>
