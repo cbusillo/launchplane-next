@@ -46,6 +46,7 @@ class Product(models.Model):
     sizing_lines = fields.Text(compute="_compute_sizing_lines", groups="base.group_system")
     public_address = fields.Char(string="Website", groups="base.group_system", copy=False)
     testing_address = fields.Char(string="Testing", groups="base.group_system", copy=False)
+    testing_follows_main = fields.Boolean(string="New versions go to Testing", groups="base.group_system", copy=False)
     check_gap_notified = fields.Boolean(readonly=True, groups=".", copy=False)
     production_use = fields.Selection(
         PRODUCTION_USES,  # pyright: ignore[reportArgumentType]

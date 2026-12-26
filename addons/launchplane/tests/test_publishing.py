@@ -395,7 +395,6 @@ class TestPublishing(TransactionCase):
         git.source = Publisher(**self.source)
         git.previews.return_value = PreviewChanges([PreviewChange(7, "head", True)], set(), set())
         git.publication.return_value = None
-        git.testing.return_value = None
         wake = event_intake.Wake(self.source["repository"], 1, "wake")
         with (
             patch.object(self.env.registry, "cursor", return_value=nullcontext(self.env.cr)),
@@ -451,7 +450,6 @@ class TestPublishing(TransactionCase):
             records(self.env, store.MoveRequest).browse(move.id).record_end(Stands.FAILED, {"release_verdict": "none"})
         git = MagicMock()
         git.source = Publisher(**self.source)
-        git.testing.return_value = None
         opened = [git_host.PreviewChange(number, "head", True) for number in (*numbers, 100)]
         git.previews.return_value = git_host.PreviewChanges(opened, set(), set())
         git.publication.return_value = git_host.Publication(7, 1, self.image)
@@ -500,7 +498,7 @@ class TestPublishing(TransactionCase):
         records(self.env, MoveRequest).browse(retired.id).write({"stands": "done"})
         self.assertEqual(self.event_move("preview-100").lane, "preview-100")
 
-    def test_repository_wake_reconciles_testing_and_all_open_or_registered_previews(self) -> None:
+    def test_repository_wake_reconciles_all_open_or_registered_previews(self) -> None:
         from threading import Event
         from unittest.mock import MagicMock
 
@@ -519,7 +517,6 @@ class TestPublishing(TransactionCase):
             set(),
         )
         git.publication.side_effect = [GitHostError("Expired artifact"), publication]
-        git.testing.return_value = publication
         with (
             patch.object(self.env.registry, "cursor", return_value=nullcontext(self.env.cr)),
             patch.object(git_host, "reader", return_value=nullcontext(client)),
@@ -531,17 +528,88 @@ class TestPublishing(TransactionCase):
         git.previews.assert_called_once_with({5})
         self.assertEqual(
             [(call.args[-2], call.args[-1]) for call in admit.call_args_list],
-            [("preview-5", None), ("preview-7", publication), ("testing", publication)],
+            [("preview-5", None), ("preview-7", publication)],
         )
         git.previews.side_effect = GitHostError("Preview list unavailable")
         with patch.object(event_intake, "admit_event") as admit:
             retry = event_intake.reconcile_publications(self.env.registry, git, "site", self.site.ids[0], {5}, Event())
         self.assertTrue(retry)
         self.assertNotEqual(retry, event_intake.SLEEPING_PREVIEW)
-        self.assertEqual([(call.args[-2], call.args[-1]) for call in admit.call_args_list], [("testing", publication)])
+        admit.assert_not_called()
         git.previews.side_effect = None
-        git.previews.return_value = PreviewChanges([], {5}, set())
+        git.previews.return_value = PreviewChanges([], {5, 6}, set())
         with patch.object(event_intake, "admit_event", side_effect=[OSError(), None]) as admit:
             retry = event_intake.reconcile_publications(self.env.registry, git, "site", self.site.ids[0], {5}, Event())
         self.assertTrue(retry)
-        self.assertEqual([call.args[-2] for call in admit.call_args_list], ["preview-5", "testing"])
+        self.assertEqual([call.args[-2] for call in admit.call_args_list], ["preview-5", "preview-6"])
+
+    def _follow(self, newest: git_host.Update | None) -> None:
+        from .. import event_intake
+
+        def deliver(_registry: object, _name: str, _number: int, _source: Publisher, lane: str, build: git_host.Update) -> None:
+            self.event_move(lane, run=build.run, build=build.build)
+
+        with (
+            patch.object(self.env.registry, "cursor", return_value=nullcontext(self.env.cr)),
+            patch.object(git_host, "newest_update", return_value=newest),
+            patch.object(event_intake, "admit_event", side_effect=deliver),
+        ):
+            event_intake.follow_main(self.env.registry, self.site.ids[0])
+
+    def _testing_moves(self) -> store.MoveRequest:
+        return records(self.env, store.MoveRequest).search([("product_id", "=", self.site.id), ("lane", "=", "testing")], order="id")
+
+    def test_each_new_build_goes_to_testing_once_even_after_it_failed_or_a_person_moved_testing_back(self) -> None:
+        self._follow(None)
+        self.assertFalse(self._testing_moves())
+        first = git_host.Update(7, self.image)
+        self._follow(first)
+        self._follow(first)
+        moved = self._testing_moves().ensure_one()
+        self.assertEqual((moved.build, moved["asked_by_id"].id), (self.image, False))
+        moved.record_end(Stands.FAILED)
+        self._follow(first)
+        self.assertEqual(self._testing_moves(), moved)
+        second = git_host.Update(8, self.image[:-64] + "b" * 64)
+        self._follow(second)
+        self.assertEqual(self._testing_moves()[-1:].build, second.build)
+        self._testing_moves()[-1:].record_end(Stands.DONE)
+        with patch.object(git_host, "published_build", return_value=self.image):
+            chosen = self.store.admit(self.asked, self.env.uid, "back-to-the-first")
+        records(self.env, store.MoveRequest).browse(chosen.id).record_end(Stands.DONE)
+        self._follow(second)
+        self.assertEqual(self._testing_moves()[-1:].id, chosen.id)
+
+    def test_a_new_build_leaves_a_waiting_refresh_and_held_testing_alone(self) -> None:
+        refresh = self.store.admit(Asked(product="site", lane="testing", work=Work.REFRESH), self.env.uid, "refresh")
+        with self.raises(Refused):
+            self._follow(git_host.Update(7, self.image))
+        waiting = self._testing_moves().ensure_one()
+        self.assertEqual((waiting.id, waiting.stands), (refresh.id, "waiting"))
+        waiting.record_end(Stands.DONE)
+        store.set_testing_hold(self.env, self.site, True)
+        with self.raises(Refused):
+            self._follow(git_host.Update(7, self.image))
+        self.assertEqual(self._testing_moves(), waiting)
+
+    def test_one_unreadable_repository_does_not_keep_the_next_product_off_testing(self) -> None:
+        from threading import Event
+
+        from .. import event_intake
+
+        other, ignored = self.site.copy({"name": "other"}), self.site.copy({"name": "ignored"})
+        (self.site | other).testing_follows_main = True
+        looked: list[int] = []
+
+        def look(_registry: object, number: int) -> None:
+            looked.append(number)
+            if len(looked) == 1:
+                raise GitHostError("GitHub did not answer.")
+
+        with (
+            patch.object(self.env.registry, "cursor", return_value=nullcontext(self.env.cr)),
+            patch.object(event_intake, "follow_main", side_effect=look),
+        ):
+            event_intake.keep_testing_newest(self.env.registry, Event(), {})
+        self.assertEqual(set(looked), {self.site.id, other.id})
+        self.assertNotIn(ignored.id, looked)

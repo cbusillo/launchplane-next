@@ -15,7 +15,7 @@ from launchplane.git_host import GitHostError, MergedChange, NotABuild, Update
 from launchplane.judge import Work
 from launchplane.record import Gate, Stands
 
-from .. import boundary, moves, release_start, sites
+from .. import boundary, moves, release_start, sites, store
 from ..boundary import process_secrets
 from ..home import Observed
 from ..inventory import InventoryUnavailable
@@ -23,7 +23,7 @@ from ..recovery import version
 from ..reports import Product
 from ..requests import MoveRequest, records
 from ..reviews import RELEASE_REJECTED
-from ..store import RequestStore
+from ..store import EVENT_ACTOR, RequestStore
 from .test_release_reviews import BASELINE, BUILD, ODOO_DESCRIPTION, transaction
 
 BOT_DESCRIPTION = {
@@ -102,13 +102,20 @@ class TestReleaseStart(HttpCase):
         )
 
     @contextmanager
-    def _live(self, product: Product, update: Update | None = UPDATE) -> Generator[Mock]:
+    def _live(self, product: Product, update: Update | None = UPDATE, *, tested: str = BUILD) -> Generator[Mock]:
         live = self._request(product, "production", release_verdict="committed", ended_at=fields.Datetime.now())  # pyright: ignore[reportUnknownMemberType]
         self._request(product, "testing", run="77")
-        active = SimpleNamespace(
-            product=product.name, lane="production", is_update=False, generation=live.generation, build=live.build
-        )
-        observed = Observed(checks=cast(Any, {(product.ids[0], "production"): SimpleNamespace(active=active)}))
+        testing = self._request(product, "testing", build=tested)
+        checks = {
+            (product.ids[0], row.lane): SimpleNamespace(
+                serving=True,
+                active=SimpleNamespace(
+                    product=product.name, lane=row.lane, is_update=False, generation=row.generation, build=row.build
+                ),
+            )
+            for row in (live, testing)
+        }
+        observed = Observed(checks=cast(Any, checks))
         with (
             patch.object(release_start, "lane_host", return_value=Mock()),
             patch.object(release_start, "read_from_host"),
@@ -347,8 +354,38 @@ class TestReleaseStart(HttpCase):
             parked.saved_release_changes = "A seat asked for this one"
             self.assertEqual(self._top_line(self.site)["site_update_request"], parked.id)
 
+    def test_a_version_is_ready_only_when_testing_runs_that_build_and_passed(self) -> None:
+        earlier = "fixture@sha256:" + "e" * 64
+        with self._live(self.site, tested=earlier):
+            shown = {"not on Testing": self._not_ready(self.site)}
+            self.site.sudo().testing_follows_main = True
+            coming = self._not_ready(self.site)
+            automatic = {"build": BUILD, "asked_by": EVENT_ACTOR, "agent_move": True}
+            move = self._request(self.site, "testing", stands="waiting", **automatic)
+            self.assertEqual(self._not_ready(self.site)["site_update"], coming["site_update"])
+            move.stands = "working"
+            shown["being tested"] = self._not_ready(self.site)
+            self.assertEqual(shown["being tested"], coming | {"site_update_request": move.id})
+            move.stands = "waiting"
+            store.set_testing_hold(self.env, self.site, True)
+            shown["on hold"] = self._not_ready(self.site)
+            store.set_testing_hold(self.env, self.site, False)
+            move.record_end(Stands.FAILED)
+            shown["failed"] = self._not_ready(self.site)
+            self.assertEqual(shown["failed"]["site_update_request"], move.id)
+        self.assertEqual(len({each["site_update"] for each in shown.values()}), len(shown))
+        with self._live(self.site):
+            self.assertTrue(self._top_line(self.site)["site_update_seen"])
+
+    def _not_ready(self, product: Product) -> dict[str, Any]:
+        self.env.invalidate_all()
+        line = self._top_line(product)
+        self.assertFalse(line["site_update_seen"])
+        self._refuses_to_start(product)
+        return line
+
     def test_the_first_live_release_can_send_the_build_prelaunch_already_serves(self) -> None:
-        with self._live(self.site, Update(RUN, BASELINE, newer=False)):
+        with self._live(self.site, Update(RUN, BASELINE, newer=False), tested=BASELINE):
             self.site.sudo().production_use = "first_live_release"
             self.assertFalse(self._open(self.site)["blocked"])
 

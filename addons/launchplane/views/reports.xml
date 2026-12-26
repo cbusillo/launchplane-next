@@ -150,6 +150,7 @@
                 <field name="production_use"/>
                 <field name="public_address" groups="base.group_system" placeholder="https://example.com"/>
                 <field name="testing_address" groups="base.group_system" placeholder="https://testing.example.com"/>
+                <field name="testing_follows_main" groups="base.group_system"/>
                 <field name="backup_binding" groups="base.group_system"/>
                 <field name="host_id" groups="base.group_system" options="{'no_create': True}"/>
             </group><group string="Placement" groups="base.group_system" invisible="not id">

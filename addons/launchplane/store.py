@@ -310,6 +310,7 @@ def next_on_lane(lane: MoveRequest) -> MoveRequest:
 
 
 EVENT_ACTOR = "Git host"
+Published = git_host.Publication | git_host.Update
 PREVIEW_LIMIT = 5
 
 
@@ -339,7 +340,7 @@ def check_preview(env: api.Environment, product: ProductRecord, asked: Asked, de
 
 @dataclass(frozen=True)
 class EventAdmission:
-    publication: git_host.Publication | None
+    publication: Published | None
     read_lane: Callable[[], LaneReading]
 
 
@@ -397,6 +398,11 @@ def lane_request_domain(product_id: int, lane: str) -> fields.Domain:
     return fields.Domain([("product_id", "=", product_id), ("lane", "=", lane)])
 
 
+def last_testing_move(env: api.Environment, product: int, build: str) -> MoveRequest:
+    domain = lane_request_domain(product, "testing") & fields.Domain([("work", "=", Work.MOVE), ("build", "=", build)])
+    return records(env, MoveRequest).search(domain, order="id desc", limit=1)
+
+
 def preview_update_failed(env: api.Environment, product: int, change: int, build: str) -> bool:
     events = records(env, EventRecord).sudo()
     outcome = fields.Domain("saved_error", "=", False) | fields.Domain("saved_error", "=like", f"{DATA_UPDATE_EXIT}%")
@@ -430,7 +436,7 @@ def check_event(
     env: api.Environment,
     product: ProductRecord,
     asked: Asked,
-    publication: git_host.Publication | None,
+    publication: Published | None,
     observed: LaneReading,
     active: MoveRequest,
 ) -> None:
@@ -1591,7 +1597,7 @@ class RequestStore:
 
     def observe_event(
         self, asked: Asked, product_id: int | None, event: EventAdmission
-    ) -> tuple[git_host.Publication | None, LaneReading, tuple[int, str]]:
+    ) -> tuple[Published | None, LaneReading, tuple[int, str]]:
         if not event_lane_allowed(asked):
             raise Refused("Source events can only move testing or numbered previews, or retire a numbered preview.")
         with self.transaction() as env:
