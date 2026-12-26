@@ -8,7 +8,7 @@ from pydantic import BaseModel, Field, model_validator
 
 from launchplane.instance import BOT_SETTINGS_NAME, BOT_STATE, DEFAULT_HTTP_PORT, OdooJobs, Run, WebAlias, events_port_for
 from launchplane.odoo import JOBS_COMMAND, Odoo
-from launchplane.sizing import MIB, ODOO_BASE_MIB, ODOO_WORKER_MIB, SIZE_SETTING, Limit, OdooSize, Size
+from launchplane.sizing import MIB, ODOO_BASE_MIB, ODOO_WORKER_MIB, SIZE_SETTING, Limit, OdooSize, Size, WebSize
 from launchplane.steps import Check, Stop
 from launchplane.test_settings import SCHEDULED_JOBS
 from launchplane.workflow import Publisher
@@ -40,7 +40,7 @@ class Product(BaseModel, extra="forbid", frozen=True):
     database: Database | None = None
     background_service: BackgroundService | None = None
     odoo: Odoo | None = None
-    sizing: Size | None = Field(default=None, exclude_if=lambda size: size is None)
+    sizing: Size | WebSize | None = Field(default=None, exclude_if=lambda size: size is None)
     testing_settings: dict[str, object] = Field(default_factory=dict, exclude=True)
     bot_settings: str | None = Field(default=None, pattern=f"^{BOT_SETTINGS_NAME}$", exclude_if=lambda value: value is None)
     odoo_bundle: str | None = Field(default=None, pattern=f"^{BOT_SETTINGS_NAME}$", exclude_if=lambda value: value is None)
@@ -137,7 +137,7 @@ class Product(BaseModel, extra="forbid", frozen=True):
         return self.check_size()
 
     def check_size(self) -> Self:
-        if self.odoo and self.sizing:
+        if self.odoo and isinstance(self.sizing, Size):
             app, _ = self.sizing.parts(database=True)
             if app.memory < (ODOO_BASE_MIB + 2 * ODOO_WORKER_MIB) * MIB:
                 raise ValueError("Increase the memory budget to leave room for Odoo's master, workers and database.")
@@ -168,7 +168,7 @@ class Product(BaseModel, extra="forbid", frozen=True):
 
     @property
     def run(self) -> Run:
-        app = self.sizing.parts(database=self.database is not None)[0] if self.sizing else None
+        app: Limit | None = self.sizing.parts(database=self.database is not None)[0] if self.sizing else None
         mark = self.sizing.mark if self.sizing else None
         if self.single_instance:
             return Run(
@@ -182,7 +182,8 @@ class Product(BaseModel, extra="forbid", frozen=True):
         run = self.odoo.run
         policy, settings = self.odoo.testing, self.testing_settings
         database = self.database_limit
-        arguments = OdooSize.within(app, database).arguments() if app is not None and database is not None else ("--workers=1",)
+        workers = self.sizing.workers if isinstance(self.sizing, WebSize) else None
+        arguments = OdooSize.within(app, database, workers).arguments() if app is not None else ("--workers=1",)
         arguments += (f"--gevent-port={events_port_for(self.port)}",)
         return replace(
             run,

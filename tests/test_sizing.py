@@ -114,3 +114,11 @@ def test_same_shortage_refuses_a_redeploy_and_warns_on_first_deploy() -> None:
     assert any("first deployment" in note for note in notes)
     assert any("observed use" in note for note in notes)
     assert any("one-shot updates" in note for note in notes)
+
+
+def test_a_web_replacement_only_needs_its_own_memory_after_other_reservations() -> None:
+    host = ContainerHost(RecordingDocker().as_client(), "sizing-test")
+    with patch.object(host, "deployment_capacity", return_value=(Limit(500, 4096 * MIB), [(Limit(500, 1024 * MIB), False)])):
+        host.deployment_room(Limit(1000, 3072 * MIB), Witness(), first=False, replacing="old")
+        with pytest.raises(ContainerHostRefused, match="3072 MiB"):
+            host.deployment_room(Limit(1000, 4096 * MIB), Witness(), first=False, replacing="old")

@@ -2,7 +2,7 @@ from contextlib import closing, suppress
 
 from docker.errors import DockerException
 from odoo import api
-from odoo.exceptions import AccessError
+from odoo.exceptions import AccessError, UserError
 from odoo.http import request
 from odoo.tools.translate import LazyTranslate
 
@@ -10,21 +10,60 @@ from launchplane.act import Lanes, Scope
 from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import ContainerHostError
 from launchplane.instance import InstanceState, LaneReading, Unread
+from launchplane.judge import Work
 from launchplane.proxy import ProxyError, TraefikProxy
 from launchplane.record import Gate
-from launchplane.sizing import SIZE_SETTING, Limit, Size
+from launchplane.restart import Restart
+from launchplane.sizing import SIZE_SETTING, Limit, OdooSize, Size, WebSize
 
 from .backup_work import ProductionStorage
 from .boundary import process_secrets
 from .hosts import lane_host
 from .operations import OperationsUnavailable, call_operation
-from .people import can_operate
+from .people import can_operate, is_director
 from .provenance import resolve
-from .reports import Product
-from .requests import LaneRegistration, records
-from .store import RequestStore
+from .reports import LIVE, Product
+from .requests import LaneRegistration, MoveRequest, records
+from .store import RequestStore, active_lane_request_domain, lock_lane, try_lane_turn
 
 _lt = LazyTranslate(__name__)
+
+
+def request_restart(product: Product, workers: int | None, memory_mib: int | None) -> int:
+    env, name = product.env, str(product.name)
+    if not is_director(env):
+        raise AccessError(_lt("Only the Director can restart the production website."))
+    if (workers is None) != (memory_mib is None):
+        raise UserError(_lt("Choose both the HTTP worker count and web memory in MiB, or leave both unchanged."))
+    try:
+        plan = Restart(workers=workers, memory_mib=memory_mib)
+    except ValueError as error:
+        raise UserError(_lt("Choose whole numbers for workers and memory above the Odoo master reserve.")) from error
+    lock_lane(env, name, "production")
+    lane = records(env, LaneRegistration).search([("product_id", "=", product.id), ("name", "=", "production")], limit=1)
+    if product.production_use != LIVE or not lane or not RequestStore.description(product).odoo:
+        raise UserError(_lt("Restart needs a Live Odoo website."))
+    requests = records(env, MoveRequest).sudo()
+    active = requests.search(active_lane_request_domain(name, "production"))
+    if len(active) == 1 and active.work == Work.RESTART and active.needs_operator and workers is None:
+        active.write({"needs_operator": False, "waiting_for": False, "retry_at": False})
+        return active.ids[0]
+    if active or not try_lane_turn(env, name, "production"):
+        raise UserError(_lt("Production is busy. Try again when its request finishes."))
+    row = requests.create(
+        {
+            "product": name,
+            "product_id": product.id,
+            "lane": "production",
+            "lane_id": lane.id,
+            "host_id": lane["host_id"].id,
+            "work": Work.RESTART,
+            "asked_by_id": env.uid,
+            "asked_by": env.user["name"],
+            "applied_settings": plan.model_dump(),
+        }
+    )
+    return row.ids[0]
 
 
 def sizing_lines(env: api.Environment, product: Product) -> str:
@@ -118,7 +157,7 @@ def sizing_label(lane: LaneReading, parts: dict[str, str], limits: dict[str, Lim
     active = lane.active
     applied = Size.from_mark(active.size_mark) if active else None
     uncapped = Limit(0, 0)
-    if applied and len(limits) == len(actual) and actual == expected_limits(applied, actual):
+    if isinstance(applied, Size) and len(limits) == len(actual) and actual == expected_limits(applied, actual):
         status = applied.label
     elif limits and all(value == uncapped for value in limits.values()) and None not in actual:
         status = "Uncapped"
@@ -132,11 +171,15 @@ def sizing_label(lane: LaneReading, parts: dict[str, str], limits: dict[str, Lim
         status += " | PostgreSQL Not enforced"
     if isinstance(lane.route.file, Unread) or (lane.route.names and active is None):
         status += " | Serving container unverified"
+    if lane.lane == "production":
+        if isinstance(applied, WebSize) and actual and (web := actual[0]):
+            suggested = OdooSize.within(web, applied.database).workers
+            status += f" | HTTP workers {applied.workers} (suggested {suggested})"
+        return f"{lane.lane} · {status}"
     pending = (
         actual != expected_limits(saved, actual)
         if saved
         else applied is not None or any(value is not None and value != uncapped for value in actual)
     )
-    when = "Pending until an accepted release changes the build ·" if lane.lane == "production" else "Next deploy"
-    suffix = f" · {when} {saved.label if saved else 'Uncapped'}" if pending else ""
+    suffix = f" · Next deploy {saved.label if saved else 'Uncapped'}" if pending else ""
     return f"{lane.lane} · {status}{suffix}"
