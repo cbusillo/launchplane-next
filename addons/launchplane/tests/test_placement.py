@@ -8,7 +8,8 @@ from typing import cast
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
-from odoo import SUPERUSER_ID, api, fields, models
+from odoo import api, fields, models
+from odoo.orm.utils import SUPERUSER_ID
 from odoo.tests import HttpCase
 from odoo.tests.common import new_test_user  # pyright: ignore[reportUnknownVariableType]
 from requests import Response
@@ -127,7 +128,7 @@ class TestPlacement(HttpCase):
             yield api.Environment(cr, SUPERUSER_ID, {})
 
     def test_saving_production_settings_records_its_server_before_testing_goes_elsewhere(self) -> None:
-        admin = reader_key(self.env, self.env["res.users"].search([("login", "=", "placement-admin")]).id)
+        admin = reader_key(self.env, self.env["res.users"].search([("login", "=", "placement-admin")]).ids[0])
         self.assertFalse(production_backup_host(self.product))
         with (
             patch.object(moves, "read_admission_gate", return_value=Gate(process_secrets)),
