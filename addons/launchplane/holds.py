@@ -30,11 +30,11 @@ def product_holds(products: Product) -> dict[int, list[Hold]]:
     )
     holds: dict[int, list[Hold]] = {number: [] for number in products.ids}
     for site in sites.filtered("releases_held"):
-        stops = "New updates, Go back and key changes wait. A hotfix can still go live."
+        stops = "No new versions, going back, or applying password and key changes. An urgent hotfix can still start."
         text = describe(site.release_hold_since, site.release_hold_by_id, stops)
         holds[site.id].append(Hold("production", text, "Resume updates"))
     for copy in copies:
-        stops = "It keeps its version and data, so new updates wait."
+        stops = "New versions from agents and data refreshes wait. An administrator can still put a version on it."
         text = describe(copy.hold_since, copy.hold_by_id, stops)
         holds[copy.product_id.id].append(Hold("testing", text, "End practice copy hold"))
     return holds

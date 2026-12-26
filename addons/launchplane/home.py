@@ -47,7 +47,7 @@ from .decisions import Question, is_director_session
 from .description import product_description
 from .event_intake import oldest_wake
 from .executor import executor_running
-from .holds import Hold, product_holds
+from .holds import product_holds
 from .hosts import HostRecord, default_host_record, host_connection
 from .merges import CLIENT_CHANGE, note_title
 from .models import DataHealth, data_health, human_age, latest_moves
@@ -860,7 +860,6 @@ def product_row(
     data: DataHealth,
     public: PublicCheck | None,
     saved_target: Target | None = None,
-    holds: Collection[Hold] = (),
 ) -> dict[str, Any]:
     product_id = product.ids[0]
     description = product_description(product["description"])
@@ -939,7 +938,6 @@ def product_row(
         "production": production,
         "previews": list(cards.values()),
         "preview": preview,
-        "holds": [asdict(hold) for hold in holds],
         **backup,
     }
 
@@ -952,7 +950,6 @@ def home_rows(
     public = latest_public_checks(env, products.ids) if signed_in else {}
     targets = production_targets(env(su=True)) if observed.pending and signed_in else {}
     backups = data_health(products, snapshot)
-    holds = product_holds(products)
     default_host = default_host_record(env).name or ""
     registered: dict[int, dict[str, str]] = defaultdict(dict)
     for lane in records(env, LaneRegistration).search([("product_id", "in", products.ids)]):
@@ -987,7 +984,6 @@ def home_rows(
             backups[product.ids[0]],
             public.get(product.ids[0]),
             targets.get(product.ids[0]),
-            holds[product.ids[0]],
         )
         for product in products
     ]
@@ -1173,9 +1169,14 @@ class HomeProduct(models.Model):
         since = _since(last_look, self.env) if can_record_look else None
         look, changed = _changes_since(self.env, products.ids, since)
         incidents = open_incidents(self.env, products.ids)
+        director = is_director_session(self.env)
+        holds = {
+            number: [asdict(hold if director else replace(hold, end="")) for hold in found]
+            for number, found in product_holds(products).items()
+        }
         return {
             "rows": [
-                row | {"changed": row["id"] in changed, "incidents": incidents.get(row["id"], [])}
+                row | {"changed": row["id"] in changed, "incidents": incidents.get(row["id"], []), "holds": holds[row["id"]]}
                 for row in home_rows(products, None, Observed(pending=True))
             ],
             "hosts": [host.ids[0] for host in inventory.inventory_hosts(self.env, visible_products(self.env))],

@@ -41,7 +41,7 @@
                     </span>
                     <span class="lp_home_client" t-out="row.client"/>
                 </span>
-                <span t-foreach="group === 'attention' ? [...row.lanes].reverse().filter((lane) => lane.chip) : row.lanes"
+                <span t-foreach="group === 'attention' ? [...row.lanes].reverse().filter((lane) => lane.chip or lane.held) : row.lanes"
                       t-as="cell" t-key="cell.column" class="lp_home_cell" t-att-data-column="cell.column">
                     <span class="lp_home_reading_stack">
                         <span class="lp_home_cell_top">
@@ -69,7 +69,8 @@
             <p t-foreach="row.holds" t-as="hold" t-key="hold.lane" class="lp_home_request lp_home_hold">
                 <span class="lp_home_muted" t-out="hold.place"/>
                 <span t-out="hold.text"/>
-                <a t-attf-href="/odoo/launchplane-products/{{row.id}}">To end it, open this site and press <t t-out="hold.end"/></a>
+                <a t-if="hold.end" t-attf-href="/odoo/launchplane-products/{{row.id}}">To end it, open this site and press <t t-out="hold.end"/></a>
+                <span t-else="" class="lp_home_muted">The Director can end it.</span>
             </p>
             <t t-set="problems" t-value="row.lanes.filter((cell) => cell.request)"/>
             <p t-foreach="problems" t-as="cell" t-key="cell.column" class="lp_home_request">
@@ -92,7 +93,7 @@
         <main class="lp_home" t-att-class="{lp_home_watch: this.state.watch}">
             <div class="lp_home_page">
                 <p t-if="this.state.loading" role="status" class="lp_home_muted">Checking status…</p>
-                <p t-elif="this.outOfTouch" role="status" class="lp_home_muted">This page could not refresh. It keeps trying.<t t-if="this.state.rows.length"> Showing what it last read, <t t-out="this.lastRead"/>.</t></p>
+                <p t-elif="this.state.failed" role="status" class="lp_home_muted">This page could not refresh. It keeps trying.<t t-if="this.state.rows.length"> Showing what it last read, <t t-out="this.lastRead"/>.</t></p>
                 <t t-if="!this.state.loading and (!this.state.failed or this.state.rows.length)">
                     <t t-set="dashboard" t-value="this.dashboard"/>
                     <p t-foreach="this.warnings" t-as="host" t-key="host.name"

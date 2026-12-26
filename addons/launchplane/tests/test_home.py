@@ -208,15 +208,15 @@ class TestHome(TransactionCase):
         at = datetime.now(UTC).replace(microsecond=0)
         home.save_public_checks(self.env, home.public_targets(self.env), {site.ids[0]: Result(Outcome.HEALTHY, at=at)})
 
-        def row() -> dict[str, Any]:
+        def shown() -> dict[str, Any]:
             return next(row for row in self._dashboard()["rows"] if row["id"] == site.id)
 
-        self.assertFalse(row()["holds"])
+        self.assertFalse(shown()["holds"])
         site.with_user(director).write({"releases_held": True})
         store.set_testing_hold(self.env(user=tester.id), site.with_user(tester), True)
         long_ago = at - timedelta(days=400)
         site.sudo()["release_hold_since"] = long_ago.replace(tzinfo=None)
-        held = row()
+        held = shown()
         texts = {hold["lane"]: hold["text"] for hold in held["holds"]}
         self.assertEqual(held["production"]["label"], Outcome.HEALTHY)
         self.assertIn("Pat Pauser", texts["production"])
@@ -227,7 +227,7 @@ class TestHome(TransactionCase):
         self.assertEqual(site.sudo()["release_hold_since"], long_ago.replace(tzinfo=None))
         site.with_user(director).write({"releases_held": False})
         store.set_testing_hold(self.env, site, False)
-        self.assertFalse(row()["holds"])
+        self.assertFalse(shown()["holds"])
 
     def test_a_hold_from_before_people_were_recorded_still_shows(self) -> None:
         site = self._product("held-earlier")

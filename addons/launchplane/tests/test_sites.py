@@ -212,22 +212,22 @@ class TestSites(TransactionCase):
         set_testing_hold = import_module("odoo.addons.launchplane.store").set_testing_hold
         site = self.site.with_user(self.admin)
 
-        def shown() -> tuple[object, object]:
+        def shown() -> tuple[str, str]:
             site.invalidate_recordset(["site_hold", "site_practice_hold"])
             row = site.read(["site_hold", "site_practice_hold"])[0]
-            return row["site_hold"], row["site_practice_hold"]
+            return row["site_hold"] or "", row["site_practice_hold"] or ""
 
         with patch.multiple(self.recovery, request=True, signed_in_director=lambda: True):
-            self.assertEqual(shown(), (False, False))
+            self.assertEqual(shown(), ("", ""))
             site.action_pause()
-            self.assertIn(self.admin.name, str(shown()[0]))
+            self.assertIn(self.admin.name, shown()[0])
             self.assertFalse(shown()[1])
             set_testing_hold(self.env(user=self.admin.id), site, True)
             site.action_resume()
             self.assertFalse(shown()[0])
-            self.assertIn(self.admin.name, str(shown()[1]))
+            self.assertIn(self.admin.name, shown()[1])
             site.action_end_practice_hold()
-            self.assertEqual(shown(), (False, False))
+            self.assertEqual(shown(), ("", ""))
 
     def test_home_does_not_attribute_another_servers_missing_report_to_the_guest(self) -> None:
         home = import_module("odoo.addons.launchplane.home")

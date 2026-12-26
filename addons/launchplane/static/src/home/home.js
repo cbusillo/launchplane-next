@@ -87,7 +87,12 @@ class Home extends Component {
             return;
         }
         this.checkLook();
-        if (!this.refreshing && performance.now() - this.lastAttempt >= DASHBOARD_INTERVAL) {
+        const waited = performance.now() - this.lastAttempt;
+        if (this.refreshing && performance.now() - this.refreshing.at >= DASHBOARD_INTERVAL) {
+            this.missRefresh();
+            this.refreshing = null;
+        }
+        if (!this.refreshing && waited >= DASHBOARD_INTERVAL) {
             void this.refresh();
             return;
         }
@@ -151,11 +156,15 @@ class Home extends Component {
         if (this.refreshing) {
             return;
         }
-        this.refreshing = true;
-        this.lastAttempt = performance.now();
+        const attempt = this.refreshing = { at: performance.now() };
+        this.lastAttempt = attempt.at;
         try {
             const args = this.lookBaseline === undefined ? [] : [this.lookBaseline];
             const data = await this.orm.call("launchplane.product", "home_dashboard", args);
+            if (attempt.at < this.answeredAttempt) {
+                return;
+            }
+            this.answeredAttempt = attempt.at;
             this.lookBaseline ??= data.look?.at || false;
             this.lookAt = data.lookAt;
             this.state.look = data.look || null;
@@ -167,17 +176,26 @@ class Home extends Component {
             this.state.at = Date.parse(data.at);
             this.state.received = performance.now();
             this.state.failed = false;
+            this.state.loading = false;
             this.tick();
             this.readHosts(data.hosts || []);
         } catch {
-            this.state.failed = true;
-            this.visibleSince = undefined;
-            this.tick();
+            if (this.refreshing === attempt) {
+                this.missRefresh();
+            }
         } finally {
-            this.state.loading = false;
-            this.refreshing = false;
+            if (this.refreshing === attempt) {
+                this.refreshing = null;
+            }
             this.checkLook();
         }
+    }
+
+    missRefresh() {
+        this.state.failed = true;
+        this.state.loading = false;
+        this.visibleSince = undefined;
+        this.tick();
     }
 
     noteChanges(rows) {
@@ -229,30 +247,16 @@ class Home extends Component {
         }
     }
 
-    // The dashboard read failed, or it has been waiting so long that nothing new is coming.
-    get outOfTouch() {
-        return this.state.failed || (this.refreshing && performance.now() - this.lastAttempt >= DASHBOARD_INTERVAL);
-    }
-
-    // Once a refresh is late, answers are judged as of the last one: Home's own silence says nothing about a site.
-    get judgedAt() {
-        const { failed, now, received } = this.state;
-        return failed || now - received > DASHBOARD_INTERVAL ? received : now;
-    }
-
-    expired(value, limit = MINUTE) {
-        return this.age(value, this.judgedAt) >= limit;
-    }
-
     get warnings() {
         return Object.values(this.state.hosts).filter((host) => host.warning);
     }
 
     // A server's answer counts for a minute, unless the recorded state changed after it was asked for.
+    // Answers are judged as of the last refresh, so Home's own silence never becomes a site's problem.
     fresher(id, saved, answers) {
         const counted = answers.filter(({ asked, card }) => card && asked >= (this.changes.get(`${id}/${card.lane}`) || 0));
         const good = counted.find(({ read }) => read);
-        const recent = ({ at, card }) => this.judgedAt - at < MINUTE && !(card["observed"] && this.expired(card["observed"]));
+        const recent = ({ at, card }) => this.state.received - at < MINUTE && !(card["observed"] && this.expired(card["observed"]));
         const fresh = good && recent(good);
         const card = (fresh ? good : counted.find(({ read }) => !read) || good)?.card;
         const checked = saved?.["observed"] && !(fresh && card["observed"]);
@@ -278,6 +282,10 @@ class Home extends Component {
         };
     }
 
+    expired(value, limit = MINUTE) {
+        return this.state.at - Date.parse(value) >= limit;
+    }
+
     get lastRead() {
         return humanAge(this.state.now - this.state.received);
     }
@@ -295,8 +303,8 @@ class Home extends Component {
         return `Since ${date.toLocaleString(undefined, format)}`;
     }
 
-    age(value, now = this.state.now) {
-        return this.state.at - Date.parse(value) + (now - this.state.received);
+    age(value) {
+        return this.state.at - Date.parse(value) + (this.state.now - this.state.received);
     }
 
     cell(value, column) {
@@ -310,7 +318,7 @@ class Home extends Component {
             label,
             text: statuses[label]?.text || label,
             reason: stale ? `Check ${humanAge(this.age(value["observed"]))}` : value.reason,
-            tone: this.outOfTouch ? (chip ? "waiting" : "idle") : statuses[label]?.tone,
+            tone: this.state.failed && statuses[label] ? (chip ? "waiting" : "idle") : statuses[label]?.tone,
             chip,
             what: value.what ?? (column === "Preview" ? value.name : serving),
             age: value.age ?? (value.checked ? humanAge(this.age(value.checked)) : ""),
@@ -376,7 +384,7 @@ class Home extends Component {
         const allHealthy = checked.length && production.every((cell) => ["Healthy", "Not live"].includes(cell.label));
         const productionValue = trouble || (allHealthy ? "All up" :
             state?.label === "Healthy" ? `${checked.length} up` : state?.text || "No check yet");
-        const liveValue = counted && live.length ? `${serving} of ${live.length}` : null;
+        const liveValue = counted && live.length && !this.state.failed ? `${serving} of ${live.length}` : null;
         const look = this.state.look;
         const total = look ? `${look.releases} ${look.releases === 1 ? "update" : "updates"}` : null;
         const releases = watching?.releases || (look?.failed ? `${total} · ${look.failed} failed` : total);

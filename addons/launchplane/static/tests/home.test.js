@@ -18,7 +18,7 @@ test("an open Home tab stops trusting the backup report when the host reading ex
     onRpc("launchplane.product", "home_dashboard", () => {
         reads++;
         return {
-            at: at.toISOString(),
+            at: new Date(at.getTime() + clock).toISOString(),
             rows: [
                 {
                     id: 1,
@@ -39,11 +39,11 @@ test("an open Home tab stops trusting the backup report when the host reading ex
     await advanceFrame();
     expect('.lp_home_product[data-state="Healthy"]').toHaveCount(1);
 
-    clock = 2000;
+    clock = 31_000;
     await advanceTime(1000);
     await advanceFrame();
     expect('.lp_home_product[data-state="Backup unread"]').toHaveCount(1);
-    expect(reads).toBe(1);
+    expect(reads).toBe(2);
 });
 
 test("an open Home tab follows new, aging and processed source wakes", async () => {
@@ -316,9 +316,7 @@ test("a dash, a backup warning and a removed preview do not outlive the answer t
     };
     await refresh();
     expect(`${cell("Live site")} .lp_home_status`).toHaveText("Backup problem");
-    clock += 10_000;
-    await advanceTime(1000);
-    await advanceFrame();
+    await refresh();
     expect(`${cell("Live site")} .lp_home_status`).toHaveText("Backup unknown");
 
     live = "Deploying";
@@ -366,7 +364,9 @@ test("Home keeps its last answers with their age when Home itself cannot refresh
     expect(`${cell("Live site")} .lp_home_status[data-tone="healthy"]`).toHaveCount(1);
 
     answer = "error";
-    await wait(31_000);
+    await wait(25_000);
+    expect(`${cell("Live site")} .lp_home_status[data-tone="healthy"]`).toHaveCount(1);
+    await wait(6_000);
     await wait(300_000);
     expectLastAnswers();
     expect(`${cell("Live site")} .lp_home_reading`).toHaveText(/6 min ago/);
@@ -380,6 +380,11 @@ test("Home keeps its last answers with their age when Home itself cannot refresh
     await wait(31_000);
     await wait(120_000);
     expectLastAnswers();
+
+    answer = "good";
+    await wait(31_000);
+    expect(`${cell("Live site")} .lp_home_status[data-tone="healthy"]`).toHaveCount(1);
+    expect(".lp_home_page > [role=status]").toHaveCount(0);
 });
 
 test("a held site is counted once, explained beside a site that stays Up, and never hidden by a newer server answer", async () => {
