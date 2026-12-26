@@ -38,7 +38,7 @@ def cause(reading: Slowness, worst: Traffic) -> str:
         why = "a few pages were slow because they look up a lot of records."
     else:
         why = "a few pages were slow on their own."
-    return f"{at} the site wasn't full: {why} More power may not help. Show the exact numbers to whoever builds the site."
+    return f"{at} the site wasn't busy: {why} More power may not help. Show the exact numbers to whoever builds the site."
 
 
 def answer(reading: Slowness) -> str:
