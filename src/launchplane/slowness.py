@@ -22,9 +22,12 @@ MAX_LINES: Final = 20_000
 MAX_BYTES: Final = 8 * MIB
 LOG_SECONDS: Final = 8
 SLOW_MS: Final = 2000
-CROWDED_SHARE: Final = 0.7
+FULL_SHARE: Final = 0.7
+SHORTEST_PERIOD: Final = 60
 # Only the numeric tail is parsed. The rest of the line can hold a session identifier and private request data.
-RESPONSE: Final = re.compile(rb' HTTP/[0-9.?]+" ([1-5][0-9]{2}) (?:[0-9]+|stream|-) [0-9]+ ([0-9.]+) ([0-9.]+) (?:ro|rw|ro->rw|-)$')
+RESPONSE: Final = re.compile(
+    rb' HTTP/[0-9.?]+" ([1-5][0-9]{2}) (?:[0-9]+|stream|-) [0-9]+ ([0-9]+(?:\.[0-9]+)?) ([0-9]+(?:\.[0-9]+)?) (?:ro|rw|ro->rw|-)$'
+)
 LOGGED_ERROR: Final = re.compile(rb"^\d{4}-\d\d-\d\d \S+ \d+ (?:ERROR|CRITICAL) ")
 
 
@@ -78,6 +81,7 @@ class Slowness(BaseModel, frozen=True):
     day: Traffic
     worst_at: datetime | None = None
     worst: Traffic | None = None
+    worst_seconds: int = PERIOD
     workers: int = 1
     memory_mib: int | None = None
     peak_mib: int | None = None
@@ -86,8 +90,9 @@ class Slowness(BaseModel, frozen=True):
         return self.since is not None and self.since <= self.read_at - span
 
     @property
-    def crowded(self) -> bool:
-        return self.worst is not None and self.worst.elapsed >= CROWDED_SHARE * self.workers * PERIOD * 1000
+    def was_full(self) -> bool:
+        seconds = max(self.worst_seconds, SHORTEST_PERIOD)
+        return self.worst is not None and self.worst.elapsed >= FULL_SHARE * self.workers * seconds * 1000
 
     @property
     def last_hour(self) -> LastHour | None:
@@ -116,18 +121,21 @@ def summarize(log: bytes, now: datetime) -> Slowness:
         period = periods.setdefault(int(at.timestamp()) // PERIOD * PERIOD, Traffic())
         for window in (day, period, *([hour] if at > now - HOUR else [])):
             window.count(line)
+    found = Slowness(read_at=now, since=since, hour=hour, day=day)
     start = max(periods, key=lambda each: periods[each].severity, default=0)
     worst = periods.get(start)
-    if not worst or not any(worst.severity):
-        return Slowness(read_at=now, since=since, hour=hour, day=day)
-    return Slowness(read_at=now, since=since, hour=hour, day=day, worst_at=datetime.fromtimestamp(start, UTC), worst=worst)
+    if not since or not worst or not any(worst.severity):
+        return found
+    opened = max(datetime.fromtimestamp(start, UTC), since, now - DAY)
+    closed = min(datetime.fromtimestamp(start + PERIOD, UTC), now)
+    return found.model_copy(update={"worst_at": opened, "worst": worst, "worst_seconds": round((closed - opened).total_seconds())})
 
 
-def read_log(web: Container) -> bytes:
+def read_log(web: Container, seconds: float = LOG_SECONDS) -> bytes:
     log = bytearray()
     with closing(web.logs(tail=MAX_LINES, timestamps=True, stream=True, follow=False)) as stream:
-        deadline = monotonic() + LOG_SECONDS
-        timeout = Timer(LOG_SECONDS, stream.close)
+        deadline = monotonic() + seconds
+        timeout = Timer(seconds, stream.close)
         timeout.start()
         try:
             for block in stream:
@@ -144,10 +152,6 @@ def read_log(web: Container) -> bytes:
 
 def read_slowness(host: ContainerHost, name: str) -> Slowness:
     web = host.client.containers.get(name)
-    found = summarize(read_log(web), datetime.now(UTC)).model_copy(update={"workers": serving_workers(web)})
-    answer = host.command_result_in(name, ["cat", "/sys/fs/cgroup/memory.current", "/sys/fs/cgroup/memory.peak"])
-    used = answer.output.split()
-    if not answer.succeeded or len(used) != 2 or not all(value.isdecimal() for value in used):
-        return found
-    current, peak = (int(value) // MIB for value in used)
-    return found.model_copy(update={"memory_mib": current, "peak_mib": peak})
+    found = summarize(read_log(web), datetime.now(UTC))
+    current, peak = host.observe_memory(name) or (None, None)
+    return found.model_copy(update={"workers": serving_workers(web), "memory_mib": current, "peak_mib": peak})

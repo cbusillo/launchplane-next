@@ -23,6 +23,7 @@ from launchplane.steps import Check, CheckRefused, MaintenanceOutcome, Maintenan
 from launchplane.telling import Witness
 
 REPLACES: Final = "launchplane.replaces"
+BEFORE_SECONDS: Final = 3
 
 
 class Restart(BaseModel, frozen=True):
@@ -77,7 +78,7 @@ def replacement(old: Container, name: str, product: Product) -> RunOptions:
 
 def hour_before(web: Container) -> LastHour | None:
     with suppress(ContainerHostError, DockerException, OSError):
-        return summarize(read_log(web), datetime.now(UTC)).last_hour
+        return summarize(read_log(web, seconds=BEFORE_SECONDS), datetime.now(UTC)).last_hour
     return None
 
 

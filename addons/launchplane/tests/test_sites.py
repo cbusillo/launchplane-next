@@ -422,26 +422,46 @@ class TestSites(TransactionCase):
             ]
         )
         reader = MagicMock(return_value=self.sites.Reply(status=HTTPStatus.OK, body=reading.model_dump(mode="json")))
-        dialogs: Any = self.env["launchplane.site.slow"].with_user(self.admin)
-        with (
-            patch.multiple(self.recovery, request=True, signed_in_director=lambda: True),
-            patch.multiple(slow, call_operation=reader),
-        ):
-            shown = dialogs.browse(site.action_slow()["res_id"])
-            self.assertIn(self.recovery.eastern(started, show_date=True), shown.hour)
-            self.assertFalse(shown.day)
-            self.assertTrue(shown.worst and shown.before)
-            whole = reading.model_copy(update={"since": now - timedelta(days=2)})
-            reader.return_value = self.sites.Reply(status=HTTPStatus.OK, body=whole.model_dump(mode="json"))
-            longer = dialogs.browse(site.action_slow()["res_id"])
-            self.assertTrue(longer.day)
-            self.assertNotEqual(longer.hour, shown.hour)
-            reader.return_value = self.sites.Reply(status=HTTPStatus.SERVICE_UNAVAILABLE, body=None)
-            unread = dialogs.browse(site.action_slow()["res_id"])
-            self.assertFalse(unread.hour)
-            self.assertTrue(unread.answer and unread.before)
-        records_heavy = slow.Traffic(slow=1, elapsed=3000, slow_elapsed=3000, slow_sql=2500)
-        page_heavy = records_heavy.model_copy(update={"slow_sql": 100})
-        packed = records_heavy.model_copy(update={"elapsed": 290_000})
-        causes = {slow.cause(reading.model_copy(update={"worst": each}), each) for each in (records_heavy, page_heavy, packed)}
-        self.assertEqual(len(causes), 3)
+
+        def opened(body: object, status: HTTPStatus = HTTPStatus.OK) -> dict[str, str]:
+            reader = MagicMock(return_value=self.sites.Reply(status=status, body=body))
+            with (
+                patch.multiple(self.recovery, request=True, signed_in_director=lambda: True),
+                patch.multiple(slow, call_operation=reader),
+            ):
+                context = site.action_slow()["context"]
+            return {name.removeprefix("default_"): text for name, text in context.items()}
+
+        shown = opened(reading.model_dump(mode="json"))
+        self.assertIn(self.recovery.eastern(started, show_date=True), shown["hour"])
+        self.assertNotIn("day", shown)
+        self.assertTrue(shown["worst"] and shown["before"])
+        whole = opened(reading.model_copy(update={"since": now - timedelta(days=2)}).model_dump(mode="json"))
+        self.assertTrue(whole["day"])
+        self.assertNotIn("seen", whole)
+        self._restart(site, stands="failed")
+        unread = opened(None, HTTPStatus.SERVICE_UNAVAILABLE)
+        self.assertEqual(unread["before"], shown["before"])
+        self.assertNotIn("hour", unread)
+        self.assertFalse(self.env["launchplane.site.slow"].search_count([]))
+
+    def test_the_answer_offers_power_only_to_a_full_site_and_never_calls_errors_fine(self) -> None:
+        slow = import_module("odoo.addons.launchplane.site_slow")
+        now = datetime.now(UTC)
+
+        def answer(**counts: int) -> str:
+            traffic = slow.Traffic(**counts)
+            worst = traffic if traffic.slow else None
+            return slow.answer(
+                slow.Slowness(read_at=now, since=now - timedelta(days=2), hour=traffic, day=traffic, worst_at=now, worst=worst)
+            )
+
+        full = answer(requests=80, slow=80, elapsed=290_000, slow_elapsed=290_000)
+        heavy = answer(requests=80, slow=1, elapsed=9_000, slow_elapsed=5_000)
+        self.assertIn("More power can help", full)
+        self.assertNotIn("More power can help", heavy)
+        calm = answer(requests=80)
+        self.assertIn("fine", calm)
+        self.assertNotIn("fine", answer(requests=80, server_errors=80))
+        self.assertIn("Restart", answer())
+        self.assertNotIn("Restart", answer(unreadable=80))
