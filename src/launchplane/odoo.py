@@ -324,16 +324,15 @@ def check_model_credentials(credential, declarations=None, *, restored=True, par
         text = kind in scannable_kinds
         named = credential.search(name) and mapped.get(pair) not in ("boolean", "selection")
         unclassified = text and pair not in mapped
-        visitor = not restored and pair == ("website_visitor", "access_token")
-        if pair == ("mail_guest", "access_token") and (restored or pair not in approved):
+        if pair == ("mail_guest", "access_token"):
             database_uuid = env["ir.config_parameter"].sudo().get_str("database.uuid")
-            patterns = [rf"{re.escape(database_uuid)}:[0-9a-f]{{32}}"] if database_uuid else []
-            if not restored:
-                patterns.append(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
-            pattern = "^(" + "|".join(patterns) + ")$"
-            check = SQL("(%s ~ %s) IS NOT TRUE", column, pattern) if patterns else SQL("TRUE")
-            tests.setdefault(table, []).append(check)
-        elif pair not in approved and not visitor and (unclassified or (named and (table, name, kind) not in nonsecret_columns)):
+            pattern = rf"^{re.escape(database_uuid)}:[0-9a-f]{{32}}$" if database_uuid else None
+            tests.setdefault(table, []).append(SQL("(%s ~ %s) IS NOT TRUE", column, pattern))
+        elif not restored and pair == ("website_visitor", "access_token"):
+            tests.setdefault(table, []).append(SQL(
+                "access_token IS DISTINCT FROM coalesce(partner_id::text, substring(access_token from '^[0-9a-f]{32}$'))"
+            ))
+        elif pair not in approved and (unclassified or (named and (table, name, kind) not in nonsecret_columns)):
             nonempty = "octet_length(%s) > 0" if kind == "bytea" else "%s::text NOT IN ('', 'null', '{}', '[]')"
             check = SQL(nonempty, column)
             if table == env["ir.actions.server"]._table and name == "webhook_url":
@@ -485,35 +484,47 @@ if retired_columns:
     remove_retired_columns(retired_columns, stored)
     stored = stored_columns()
 columns = {(table, name) for table, name, _kind in stored}
-env.cr.execute("UPDATE res_users SET password = NULL WHERE password IS NOT NULL")
-for name in ("totp_secret", "oauth_access_token"):
-    if ("res_users", name) in columns:
-        column = SQL.identifier(name)
-        env.cr.execute(SQL("UPDATE res_users SET %s = NULL WHERE %s IS NOT NULL", column, column))
-if ("auth_totp_device", "key") in columns:
-    env.cr.execute("DELETE FROM auth_totp_device")
 if "iap.account" in env:
     env["iap.account"].sudo().search([]).unlink()
-if ("ir_attachment", "access_token") in columns:
-    env.cr.execute("UPDATE ir_attachment SET access_token = NULL WHERE access_token IS NOT NULL")
 if ("website", "website_slide_google_app_key") in columns:
     env.cr.execute("UPDATE website SET website_slide_google_app_key = NULL WHERE website_slide_google_app_key IS NOT NULL")
 if ("payment_provider", "is_published") in columns:
     env.cr.execute("UPDATE payment_provider SET is_published = FALSE WHERE is_published")
 if "auth.oauth.provider" in env:
     env["auth.oauth.provider"].sudo().search([]).enabled = False
+scrub_credential_urls(stored)
+if "website.visitor" in env:
+    env["website.visitor"].sudo().search([]).unlink()
+"""
+
+# Only credentials and transient delivery data are disposable on an existing testing copy.
+CLEAR_TEST_ACCESS: Final = """\
+env["res.users.apikeys"].sudo().search([])._remove()
+if "auth.passkey.key" in env:
+    env["auth.passkey.key"].sudo().search([]).unlink()
+if "mail.push.device" in env:
+    env["mail.push.device"].sudo().search([]).unlink()
+    parameters.search([("key", "in", ["mail.web_push_vapid_private_key", "mail.web_push_vapid_public_key"])]).unlink()
+env.cr.flush()
+env.cr.execute("UPDATE res_users SET password = NULL WHERE password IS NOT NULL")
+for name in ("totp_secret", "oauth_access_token", "authentik_session_key"):
+    if ("res_users", name) in columns:
+        column = SQL.identifier(name)
+        env.cr.execute(SQL("UPDATE res_users SET %s = NULL WHERE %s IS NOT NULL", column, column))
+if ("auth_totp_device", "key") in columns:
+    env.cr.execute("DELETE FROM auth_totp_device")
+if ("auth_totp_wizard", "secret") in columns:
+    env.cr.execute("DELETE FROM auth_totp_wizard")
+if ("website_visitor", "access_token") in columns:
+    env.cr.execute("UPDATE website_visitor SET access_token = coalesce(partner_id::text, replace(gen_random_uuid()::text, '-', ''))")
 portal = {env[name]._table for name in env if {"access_url", "access_token"} <= env[name]._fields.keys()}
-for table in portal:
+for table in portal | {"ir_attachment", "calendar_event", "calendar_attendee"}:
     if (table, "access_token") in columns:
         env.cr.execute(SQL("UPDATE %s SET access_token = NULL WHERE access_token IS NOT NULL", SQL.identifier(table)))
 if ("bus_bus", "message") in columns:
     env.cr.execute("DELETE FROM bus_bus")
 if ("mail_guest", "access_token") in columns:
     env.cr.execute("UPDATE mail_guest SET access_token = %s || ':' || replace(gen_random_uuid()::text, '-', '')", (database_uuid,))
-scrub_credential_urls(stored)
-if "website.visitor" in env:
-    env["website.visitor"].sudo().search([]).unlink()
-env["res.users.apikeys"].sudo().search([])._remove()
 env.cr.commit()
 """
 
@@ -531,10 +542,10 @@ if "auth.oauth.provider" in env:
     (others - provider if provider else others).write({
         "enabled": False, "auth_endpoint": disabled_sign_in, "validation_endpoint": disabled_sign_in, "data_endpoint": False,
     })
-    env.cr.execute("UPDATE res_users SET oauth_access_token = NULL WHERE oauth_access_token IS NOT NULL")
 if provider:
     provider.write(sign_in | {"enabled": True})
-env.cr.commit()
+database_uuid = parameters.get_str("database.uuid")
+columns = {(table, name) for table, name, _kind in stored_columns()}
 """
 
 VERIFY_TEST_SERVICE: Final = """\
@@ -955,7 +966,7 @@ ODOO
             "-ec",
             f"{neutralize}\nexec {self.shell} <<'ODOO'\n{CHECK_REGISTRY}pattern = {CREDENTIAL!r}\n"
             f"rules = {self.testing.anonymize!r}\nretired_columns = {self.testing.retired_columns!r}\n"
-            f"{ANONYMIZATION}{MODEL_CREDENTIALS}{SCRUB_URLS}{SCRUB_CREDENTIALS}anonymize(rules)\nenv.cr.commit()\nODOO\n",
+            f"{ANONYMIZATION}{MODEL_CREDENTIALS}{SCRUB_URLS}{SCRUB_CREDENTIALS}{CLEAR_TEST_ACCESS}anonymize(rules)\nenv.cr.commit()\nODOO\n",
         )
 
     def legacy_records(self, *, check: bool = False, check_pair: bool = False) -> tuple[str, ...]:
@@ -973,7 +984,7 @@ if any(not paired_file(item.store_fname) for item in attachments.search([("store
         return "sh", "-ec", f"exec {self.shell} <<'ODOO'\n{script}{commit}ODOO\n"
 
     def apply_testing(self, decisions: dict[str, object]) -> tuple[str, ...]:
-        return self.shell_for_testing(decisions, APPLY_TEST_SETTINGS)
+        return self.shell_for_testing(decisions, MODEL_CREDENTIALS + APPLY_TEST_SETTINGS + CLEAR_TEST_ACCESS)
 
     def verify_test_service(self, name: str, service: TestService) -> tuple[str, ...]:
         proof = json.dumps((name, service.check_model, service.check_method, service.account, service.required_records))
