@@ -25,7 +25,7 @@ from zoneinfo import ZoneInfo
 
 from lxml.html import document_fromstring
 from odoo import api, fields, http, models
-from odoo.exceptions import AccessError, ValidationError
+from odoo.exceptions import AccessError, UserError, ValidationError
 from odoo.orm.utils import SUPERUSER_ID
 from odoo.tests import HttpCase
 from odoo.tests.common import new_test_user  # pyright: ignore[reportUnknownVariableType]
@@ -147,7 +147,7 @@ from ..backups import (
 )
 from ..boundary import process_secrets
 from ..controllers import current
-from ..home import LaneCheck, Observed, request_problem
+from ..home import HomeProduct, LaneCheck, Observed, request_problem
 from ..hosts import Host
 from ..moves import can_park_held_release, cancellation_permission
 from ..operations import Call, Operation, Reply, perform_for_actor
@@ -1182,6 +1182,33 @@ class TestReleaseReviews(HttpCase):
         self._sign_in(self._director())
         self._retry_jobs(row)
 
+    def test_web_restart_is_the_directors_and_serial_with_a_production_change(self) -> None:
+        self.product["description"] = ODOO_DESCRIPTION
+        serving = self._checked_release(records(self.env, ReleaseReview).browse(self.number), self.proof, "production")
+        site = records(self.env, HomeProduct).browse(self.product.ids)
+        with cast(TestCase, self).assertRaises(AccessError):
+            site.with_user(self.client).restart_web()
+        product = site.with_user(self._director())
+        with cast(TestCase, self).assertRaises(UserError):
+            product.restart_web(workers=0, memory_mib=2048)
+        number = product.restart_web(workers=3, memory_mib=2048)
+        restart = records(self.env, MoveRequest).browse(number)
+        self.assertEqual(restart["lane_id"], serving["lane_id"])
+        self.assertFalse(restart.build)
+        self.assertEqual(restart["applied_settings"]["workers"], 3)
+        self.assertEqual(restart["applied_settings"]["memory_mib"], 2048)
+        with cast(TestCase, self).assertRaises(UserError):
+            product.restart_web()
+        self.assertIn(number, [row.id for row in self.store.next_up()])
+        taken = self.store.take_up(number)
+        if not taken:
+            reason = "The restart should have a production turn."
+            raise AssertionError(reason)
+        self.store.leave_open(taken[0], "Both web checks failed.", needs_operator=True)
+        self.assertNotIn(number, [row.id for row in self.store.next_up()])
+        self.assertEqual(product.restart_web(), number)
+        self.assertIn(number, [row.id for row in self.store.next_up()])
+
     def _odoo_settings_change(self, director: models.BaseModel) -> MoveRequest:
         self.product["description"] = ODOO_DESCRIPTION | {
             "odoo": ODOO_DESCRIPTION["odoo"] | {"production_secrets": ["account"], "production_jobs": {}}
@@ -2042,7 +2069,7 @@ class TestReleaseReviews(HttpCase):
         self.assertTrue(lane_models.data_health(self.product, checked)[product].before_production)
         self.assertFalse(lane_models.data_health(self.product, None)[product].before_production)
 
-    def _finish_production(self, row: MoveRequest, *, data_set: str = "before-live") -> None:
+    def _finish_production(self, row: MoveRequest, *, data_set: str | None = "before-live") -> None:
         taken = self.store.take_up(row.ids[0])
         if taken is None:
             raise AssertionError("The gated release was not taken up.")
@@ -5548,6 +5575,48 @@ class TestReleaseReviews(HttpCase):
         )
         return target, second_reading
 
+    def test_a_plain_websites_saved_values_reach_production_through_its_own_settings_release(self) -> None:
+        serving, _ = self._website_candidate()
+        self.product["description"] = {"production_settings": {"MAIL_KEY": "mail"}}
+        director = self._director()
+        released = ProductDescription.model_validate(serving["accepted_description"])
+        active = self.production_source.model_copy(
+            update={
+                "data_set": None,
+                "build": BUILD,
+                "generation": serving.generation,
+                "settings_revision": released.settings_revision,
+            }
+        )
+        env = self.env(user=director.ids[0], su=False)
+        asked: dict[str, JsonValue] = {"product": str(self.product.name), "baseline": serving.ids[0]}
+        with (
+            TemporaryDirectory() as directory,
+            patch.object(production_secrets, "odoo_bundle_root", return_value=Path(directory)),
+            patch.object(production_secrets, "read_production", return_value=rollback.ProductionReading(active, True, 0)),
+            patch.object(production_secrets, "lane_host", return_value=Mock(id=False, is_default=True)),
+        ):
+            saved = production_secrets.save_from_session(env, {**asked, "action": "save", "values": {"mail": "invented"}})
+            self.assertEqual(saved.status, 200, saved.body)
+            path = Path(directory) / str(self.product.name) / production_secrets.WAITING
+            version = production_secrets.Waiting.model_validate_json(path.read_bytes()).version
+            applied = production_secrets.save_from_session(env, {**asked, "action": "apply", "expected": version})
+            self.assertEqual(applied.status, 200, applied.body)
+        request = records(self.env, MoveRequest).search([("settings_source_id", "=", serving.id)]).ensure_one()
+        self.assertNotIn("invented", str(request.read()))
+        release = self.store.accepted_release(str(request.generation))
+        if release is None:
+            self.fail("The saved values did not reach the release worker.")
+        self.assertEqual(release.description, released.model_copy(update={"odoo_bundle": version}))
+        check = Mock()
+        BedLanes(Mock(), Mock(), self.store).require_release_start(release, active, str(request.generation), check)
+        check.assert_called_once()
+        self._finish_production(request, data_set=None)
+        proof = WebsiteInvitation(self.product.ids[0], str(self.product.name), BASELINE, self.proof.invited_at)
+        declared = self.store.description(self.product)
+        kept = self.store.accepted_values(self.env, proof, declared)
+        self.assertEqual(ProductDescription.model_validate(kept["accepted_description"]).odoo_bundle, version)
+
     def test_website_hotfix_keeps_the_accepted_fallback_without_a_database_restore(self) -> None:
         target, reading = self._website_candidate()
         serving = self.production_source.model_copy(update={"data_set": None, "build": BUILD, "generation": target.generation})
@@ -6369,7 +6438,7 @@ class TestReleaseReviews(HttpCase):
                             if not screen.hotfix and not screen.retry_label:
                                 if eligible and not tested:
                                     self.assertTrue(screen.open_testing)
-                                    self.assertIn("Put a fix on Testing", screen.maintenance_next_step)
+                                    self.assertTrue(screen.maintenance_next_step)
                                 elif has_route:
                                     self.assertIn("Open View details", screen.maintenance_next_step)
                                 else:

@@ -6,11 +6,20 @@ from typing import Self
 
 from pydantic import BaseModel, Field, model_validator
 
-from launchplane.instance import BOT_SETTINGS_NAME, BOT_STATE, DEFAULT_HTTP_PORT, OdooJobs, Run, WebAlias, events_port_for
+from launchplane.instance import (
+    BOT_SETTINGS_NAME,
+    BOT_STATE,
+    DEFAULT_HTTP_PORT,
+    SITE_LANE_VARIABLE,
+    OdooJobs,
+    Run,
+    WebAlias,
+    events_port_for,
+)
 from launchplane.odoo import JOBS_COMMAND, Odoo
-from launchplane.sizing import MIB, ODOO_BASE_MIB, ODOO_WORKER_MIB, SIZE_SETTING, Limit, OdooSize, Size
+from launchplane.sizing import MIB, ODOO_BASE_MIB, ODOO_WORKER_MIB, SIZE_SETTING, Limit, OdooSize, Size, WebSize
 from launchplane.steps import Check, Stop
-from launchplane.test_settings import SCHEDULED_JOBS
+from launchplane.test_settings import SCHEDULED_JOBS, PrivateVariables
 from launchplane.workflow import Publisher
 
 
@@ -40,9 +49,12 @@ class Product(BaseModel, extra="forbid", frozen=True):
     database: Database | None = None
     background_service: BackgroundService | None = None
     odoo: Odoo | None = None
-    sizing: Size | None = Field(default=None, exclude_if=lambda size: size is None)
+    sizing: Size | WebSize | None = Field(default=None, exclude_if=lambda size: size is None)
     testing_settings: dict[str, object] = Field(default_factory=dict, exclude=True)
     bot_settings: str | None = Field(default=None, pattern=f"^{BOT_SETTINGS_NAME}$", exclude_if=lambda value: value is None)
+    # A plain website's environment variables on production, each filled from the private file it names.
+    production_settings: PrivateVariables = Field(default_factory=dict[str, str], exclude_if=lambda settings: not settings)
+    # The saved version of the production private files, for a plain website too. Released descriptions carry this name.
     odoo_bundle: str | None = Field(default=None, pattern=f"^{BOT_SETTINGS_NAME}$", exclude_if=lambda value: value is None)
     # The callers that may reach a bot's production lane on the proxy's bridge port, by exact IPv4 address: Docker hands
     # IPv6 and host-local callers to the proxy from its own network's gateway, which a range could take in.
@@ -87,7 +99,19 @@ class Product(BaseModel, extra="forbid", frozen=True):
         return () if self.background_service is None else tuple(self.background_service.command)
 
     def run_for(self, lane: str) -> Run:
-        return replace(self.run, jobs=self.jobs_for(lane))
+        return replace(
+            self.run, jobs=self.jobs_for(lane), private_variables=self.production_settings if lane == "production" else {}
+        )
+
+    @property
+    def private_variables(self) -> dict[str, str]:
+        if self.odoo is None:
+            return self.production_settings
+        return self.odoo.production_jobs.settings if self.odoo.production_jobs else {}
+
+    @property
+    def private_names(self) -> frozenset[str]:
+        return self.odoo.production_key_names if self.odoo else frozenset(self.production_settings.values())
 
     def lane_settings(self) -> dict[str, object]:
         return self.testing_settings | ({SIZE_SETTING: self.sizing.model_dump()} if self.sizing else {})
@@ -112,9 +136,24 @@ class Product(BaseModel, extra="forbid", frozen=True):
             facts["background_service"] = {"command": list(JOBS_COMMAND)}
         if self.odoo is not None and (not exclude_unset or "earlier_update" in self.odoo.model_fields_set):
             facts["odoo"]["update"] = self.odoo.earlier_update
+        if lane != "production":
+            facts.pop("production_settings", None)
         if lane != "production" and "odoo" in facts and facts["odoo"] is not None:
             facts["odoo"].pop("production_jobs", None)
         return sha256(json.dumps([facts, self.testing_settings], sort_keys=True).encode()).hexdigest()
+
+    @model_validator(mode="after")
+    def check_private_settings(self) -> Self:
+        if self.production_settings and (self.single_instance or self.database):
+            reason = "Declare production_settings only for a website with no database."
+            raise ValueError(reason)
+        if SITE_LANE_VARIABLE in self.production_settings:
+            reason = f"Launchplane sets {SITE_LANE_VARIABLE} itself. Leave it out of production_settings."
+            raise ValueError(reason)
+        if self.odoo_bundle and self.single_instance:
+            reason = "A bot keeps its private files in bot_settings."
+            raise ValueError(reason)
+        return self
 
     @model_validator(mode="after")
     def check_odoo_description(self) -> Self:
@@ -132,12 +171,10 @@ class Product(BaseModel, extra="forbid", frozen=True):
                 raise ValueError("Declare the database image for the Odoo product.")
             if self.odoo.production_jobs is not None and self.background_service is not None:
                 raise ValueError("Declare one production background service. Use production_jobs for Odoo.")
-        if self.odoo_bundle and self.odoo is None:
-            raise ValueError("A private Odoo bundle requires an Odoo description.")
         return self.check_size()
 
     def check_size(self) -> Self:
-        if self.odoo and self.sizing:
+        if self.odoo and isinstance(self.sizing, Size):
             app, _ = self.sizing.parts(database=True)
             if app.memory < (ODOO_BASE_MIB + 2 * ODOO_WORKER_MIB) * MIB:
                 raise ValueError("Increase the memory budget to leave room for Odoo's master, workers and database.")
@@ -168,7 +205,7 @@ class Product(BaseModel, extra="forbid", frozen=True):
 
     @property
     def run(self) -> Run:
-        app = self.sizing.parts(database=self.database is not None)[0] if self.sizing else None
+        app: Limit | None = self.sizing.parts(database=self.database is not None)[0] if self.sizing else None
         mark = self.sizing.mark if self.sizing else None
         if self.single_instance:
             return Run(
@@ -178,11 +215,12 @@ class Product(BaseModel, extra="forbid", frozen=True):
                 bot_settings=self.bot_settings,
             )
         if self.odoo is None:
-            return Run(limit=app, size_mark=mark)
+            return Run(limit=app, size_mark=mark, odoo_bundle=self.odoo_bundle)
         run = self.odoo.run
         policy, settings = self.odoo.testing, self.testing_settings
         database = self.database_limit
-        arguments = OdooSize.within(app, database).arguments() if app is not None and database is not None else ("--workers=1",)
+        workers = self.sizing.workers if isinstance(self.sizing, WebSize) else None
+        arguments = OdooSize.within(app, database, workers).arguments() if app is not None else ("--workers=1",)
         arguments += (f"--gevent-port={events_port_for(self.port)}",)
         return replace(
             run,

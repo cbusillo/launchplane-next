@@ -47,6 +47,7 @@ class Work(StrEnum):
     RETIRE = "retiring"
     BEGIN_MAINTENANCE = "beginning maintenance"
     END_MAINTENANCE = "ending maintenance"
+    RESTART = "restarting web"
     COPY = "copying"
 
     @property

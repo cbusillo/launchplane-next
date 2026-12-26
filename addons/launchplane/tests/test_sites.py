@@ -1,0 +1,473 @@
+from datetime import UTC, datetime, timedelta
+from http import HTTPStatus
+from importlib import import_module
+from types import SimpleNamespace
+from typing import Any, cast
+from unittest import TestCase
+from unittest.mock import MagicMock, patch
+
+from odoo import fields, models
+from odoo.exceptions import AccessError, UserError
+from odoo.tests import TransactionCase
+
+from launchplane.down_alert import Outcome
+from launchplane.guest_backup import Archive, Verification
+from launchplane.instance import BACK_SOON
+from launchplane.judge import Work
+
+
+class TestSites(TransactionCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.sites = import_module("odoo.addons.launchplane.sites")
+        self.recovery = import_module("odoo.addons.launchplane.recovery")
+        self.admin = self.env.ref("base.user_admin")
+        group = self.env.ref("launchplane.group_client")
+        self.client = self.env["res.users"].create(
+            {"name": "Client", "login": "site-client", "group_ids": [fields.Command.set(group.ids)]}
+        )
+        self.site: Any = self.env["launchplane.product"].create(
+            [
+                {
+                    "name": "example",
+                    "client_id": self.client["partner_id"].id,
+                    "responsible_id": self.admin.id,
+                    "public_address": "https://site.example.com",
+                    "description": {"health_path": "/", "production_settings": {"MAIL_KEY": "mail-key"}},
+                }
+            ]
+        )
+        self.now = datetime.now(UTC).replace(tzinfo=None, microsecond=0)
+
+    def test_initial_read_is_local_and_does_not_present_old_success_as_current(self) -> None:
+        site = self.site.with_user(self.admin)
+        check: Any = self.env["launchplane.public.check"].create(
+            [
+                {
+                    "product_id": site.id,
+                    "address": site.public_address,
+                    "health_path": "/",
+                    "observed": self.now,
+                    "checked": self.now,
+                    "latest": True,
+                    "outcome": Outcome.HEALTHY,
+                }
+            ]
+        )
+        worker = MagicMock()
+        with (
+            patch.multiple(self.sites, request=True, signed_in_director=lambda: True, call_operation=worker),
+            patch.object(self.sites.inventory, "read_snapshot") as read,
+        ):
+            row = site.read(["site_read", "site_check", "site_keys", "site_updates", "site_live"])[0]
+            self.assertTrue(row["site_check"])
+            self.assertEqual(row["site_keys"], "mail-key")
+            self.assertFalse(row["site_read"])
+            self.assertFalse(row["site_live"])
+            check.observed = self.now - timedelta(days=1)
+            self.assertNotEqual(self.sites.visitor(site)[0].split(" · ")[0], row["site_check"].split(" · ")[0])
+            check.observed = self.now
+            check.address = "https://former.example.com"
+            self.assertNotEqual(self.sites.visitor(site)[0].split(" · ")[0], row["site_check"].split(" · ")[0])
+            read.assert_not_called()
+            worker.assert_not_called()
+
+    def test_client_reads_own_activity_without_getting_the_directors_operations(self) -> None:
+        site = self.site.with_user(self.client).with_context(site_reading=self.site.id)
+        job: Any = self.env["launchplane.request"].create(
+            {"product_id": site.id, "product": site.name, "work": Work.MOVE, "lane": "production"}
+        )
+        self.assertEqual(site.site_updates.ids, job.ids)
+        self.assertTrue({"site_check", "site_keys", "public_address", "testing_address"}.isdisjoint(site.fields_get()))
+        self.assertFalse(site.site_return or site.site_retry or site.site_refresh or site.site_backups)
+        for action in (site.action_pause, site.action_resume, site.action_refresh, job.with_user(self.client).action_back):
+            with cast(TestCase, self).assertRaises(AccessError):
+                action()
+
+    def test_only_the_existing_signed_in_decision_belongs_to_the_client(self) -> None:
+        tested: Any = self.env["launchplane.request"].create(
+            {
+                "product_id": self.site.id,
+                "product": self.site.name,
+                "work": Work.MOVE,
+                "lane": "testing",
+                "stands": "done",
+                "build": "candidate",
+            }
+        )
+        review: Any = self.env["launchplane.release.review"].create(
+            [
+                {
+                    "product_id": self.site.id,
+                    "client_id": self.client["partner_id"].id,
+                    "testing_id": tested.id,
+                    "changes": "Open on Saturdays",
+                    "build": tested.build,
+                    "invited_at": self.now,
+                }
+            ]
+        )
+        site = self.site.with_user(self.client).with_context(site_reading=self.site.id)
+        self.assertTrue(site.site_decide)
+        self.assertEqual(site.site_updates.site_title, review.changes)
+        with patch.multiple(self.sites, request=True, signed_in_director=lambda: True):
+            state = tested.with_user(self.admin).site_state
+            self.assertIn(self.client["partner_id"]["name"], state)
+            self.assertNotEqual(state, site.site_updates.site_state)
+        self.assertEqual(site.site_updates.ids, tested.ids)
+        self.assertIn(str(review.id), tested.with_user(self.client).action_review()["url"])
+        self.assertFalse(review.decision)
+        review.invited_at = self.now - timedelta(days=7)
+        with cast(TestCase, self).assertRaises(UserError):
+            tested.with_user(self.client).action_review()
+        review.invited_at = self.now
+        review.decision = "accept"
+        with cast(TestCase, self).assertRaises(UserError):
+            tested.with_user(self.client).action_review()
+
+    def test_go_back_rechecks_the_row_and_only_opens_a_confirmation(self) -> None:
+        jobs: Any = self.env["launchplane.request"].create(
+            [
+                {
+                    "product_id": self.site.id,
+                    "product": self.site.name,
+                    "work": Work.MOVE,
+                    "lane": "production",
+                    "stands": "done",
+                    "saved_release_changes": title,
+                    "build": title,
+                }
+                for title in ("First release", "Current release")
+            ]
+        )
+        old, live = jobs
+        reading = SimpleNamespace(live=live, pending=jobs.browse(), rollback=old, confirmed=self.now, maintenance=False)
+        with (
+            patch.multiple(self.recovery, request=True, signed_in_director=lambda: True, current=MagicMock()),
+            patch.object(type(self.env["launchplane.lane"]), "_recovery", return_value=reading),
+        ):
+            dialog = old.action_back()["params"]
+            self.assertEqual(dialog["number"], live.id)
+            self.assertEqual(dialog["target"], self.recovery.version(old))
+            self.assertEqual(dialog["live"], self.recovery.version(live))
+            reading.rollback = jobs.browse()
+            with cast(TestCase, self).assertRaises(UserError):
+                old.action_back()
+        self.assertEqual(self.env["launchplane.request"].search_count([("product_id", "=", self.site.id)]), len(jobs))
+
+    def test_guest_backups_are_read_from_the_bound_guest_and_require_verification(self) -> None:
+        source = MagicMock()
+        guest = source.attached.connect.return_value.open_guest_backup.return_value
+        source.attached.guest.storage = "example-store"
+        good = Archive(vmid=1, volid="example", ctime=1720000000, size=12, verification=Verification(state="ok"))
+        guest.archives.return_value = [good, good.model_copy(update={"verification": None}), good.model_copy(update={"size": 0})]
+        with patch.object(self.sites.ProductionStorage, "for_registration", return_value=source) as binding:
+            self.assertEqual(self.sites.site_backups(self.env(user=self.client.ids[0]), self.site.id).status, HTTPStatus.FORBIDDEN)
+            binding.assert_not_called()
+            with patch.multiple(self.sites, is_director=MagicMock(return_value=True)):
+                result = self.sites.site_backups(self.env, self.site.id)
+                self.assertEqual(result.status, HTTPStatus.OK)
+                self.assertEqual(
+                    result.body.count(self.recovery.eastern(datetime.fromtimestamp(good.ctime, UTC), show_date=True)), 1
+                )
+                self.assertNotIn(source.attached.guest.storage, result.body)
+                guest.archives.return_value = []
+                self.assertFalse(self.sites.site_backups(self.env, self.site.id).body)
+                source.attached.connect.return_value.close.assert_called()
+
+    def test_practice_refresh_uses_normal_admission_and_preserves_the_hold(self) -> None:
+        job = self.env["launchplane.request"].create(
+            {"product": self.site.name, "product_id": self.site.id, "work": Work.REFRESH, "lane": "testing"}
+        )
+        response = MagicMock(status_code=HTTPStatus.ACCEPTED)
+        response.get_json.return_value = {"id": job.id}
+        with (
+            patch.multiple(self.recovery, request=True, signed_in_director=lambda: True),
+            patch.object(self.sites.Moves, "_admit", return_value=response) as admit,
+        ):
+            self.site.action_pause()
+            self.assertTrue(self.site.releases_held)
+            result = self.site.action_refresh()
+            self.assertEqual(result["res_id"], job.id)
+            asked = admit.call_args.args[0]
+            self.assertEqual((asked.product, asked.lane, asked.work), (self.site.name, "testing", Work.REFRESH))
+            self.assertFalse(asked.override_reason)
+            self.assertTrue(self.site.releases_held)
+            self.site.action_resume()
+            self.assertFalse(self.site.releases_held)
+            response.status_code = HTTPStatus.CONFLICT
+            response.get_json.return_value = {"error": "held"}
+            with cast(TestCase, self).assertRaises(UserError):
+                self.site.action_refresh()
+
+    def test_home_does_not_attribute_another_servers_missing_report_to_the_guest(self) -> None:
+        home = import_module("odoo.addons.launchplane.home")
+        self.site.backup_binding = "example"
+        empty = home.observe(None)
+        health = home.DataHealth(held=False, status="", backup_age="")
+
+        def card(server: str) -> dict[str, Any]:
+            return home.product_row(self.site, empty, {"production": server}, {}, {}, {}, health, None)
+
+        with (
+            patch.dict("os.environ", {"LAUNCHPLANE_DEFAULT_HOST": "local"}),
+            patch.multiple(home, read_status=MagicMock(return_value=None)),
+        ):
+            self.assertTrue(card("local")["backup_status"])
+            self.assertFalse(card("elsewhere")["backup_status"])
+
+    def test_missing_inventory_does_not_hide_a_guest_backup_or_claim_to_know_the_version(self) -> None:
+        site = self.site.with_user(self.admin).with_context(site_reading=self.site.id)
+        unavailable = self.sites.inventory.InventoryUnavailable("Read failed")
+        with (
+            patch.multiple(
+                self.sites,
+                request=True,
+                signed_in_director=lambda: True,
+                call_operation=MagicMock(return_value=self.sites.Reply(status=HTTPStatus.OK, body="Verified backup")),
+            ),
+            patch.object(self.sites.inventory, "read_snapshot", side_effect=unavailable),
+        ):
+            self.assertFalse(site.site_live)
+            self.assertEqual(site.site_progress, self.recovery.LIVE_UNKNOWN)
+            self.assertEqual(site.site_backups, "Verified backup")
+
+    def test_rollback_row_survives_a_run_of_newer_failed_attempts(self) -> None:
+        jobs: Any = self.env["launchplane.request"].create(
+            [
+                {"product_id": self.site.id, "product": self.site.name, "work": Work.MOVE, "lane": "production", "stands": state}
+                for state in ("done", *["failed"] * 41)
+            ]
+        )
+        target = jobs[0]
+        reading = MagicMock(return_value={"site_return": target.id})
+        site = self.site.with_user(self.admin).with_context(site_reading=self.site.id)
+        with (
+            patch.multiple(self.sites, request=True, signed_in_director=lambda: True, backups=MagicMock(return_value="")),
+            patch.object(self.sites.inventory, "read_snapshot", return_value=None),
+            patch.object(type(site), "_director_reading", reading),
+        ):
+            self.assertIn(target.id, site.site_updates.ids)
+            self.assertEqual(site.site_return, target.id)
+
+    def test_a_resumed_update_cannot_show_an_earlier_or_unanswered_opening(self) -> None:
+        job: Any = self.env["launchplane.request"].create(
+            {
+                "product_id": self.site.id,
+                "product": self.site.name,
+                "work": Work.MOVE,
+                "stands": "working",
+                "lane": "production",
+                "attempt_ids": [fields.Command.create({"ended_at": self.now}), fields.Command.create({})],
+                "release_switch_sent": True,
+            }
+        )
+        first, current = job.attempt_ids
+
+        def sent(attempt: models.BaseModel, destination: str, *, confirmed: bool) -> models.BaseModel:
+            return self.env["launchplane.event"].create(
+                [
+                    {
+                        "attempt_id": attempt.id,
+                        "did": "Route change",
+                        "action": {"web_address": "example", "to": destination},
+                        "outcome": {"made": True} if confirmed else {},
+                    }
+                ]
+            )
+
+        with patch.multiple(self.recovery, planned=MagicMock(return_value=True)):
+            baseline = self.sites.steps(job)
+            sent(first, BACK_SOON, confirmed=True)
+            sent(first, "earlier", confirmed=True)
+            self.assertEqual(self.sites.steps(job), baseline)
+            sent(current, BACK_SOON, confirmed=True)
+            closed = self.sites.steps(job)
+            self.assertNotEqual(closed, baseline)
+            opening = sent(current, "new", confirmed=False)
+            self.assertEqual(self.sites.steps(job), closed)
+            opening.write({"outcome": {"made": True}})
+            self.assertNotEqual(self.sites.steps(job), closed)
+
+    def _live_odoo_site(self) -> models.BaseModel:
+        odoo = {
+            "repository": "example/site",
+            "workflow": ".github/workflows/build.yml",
+            "image": "ghcr.io/example/site",
+            "addons_path": ["/odoo/addons"],
+            "modules": ["web"],
+        }
+        self.site.write(
+            {"production_use": "live", "description": {"health_path": "/", "database": {"image": "postgres:18"}, "odoo": odoo}}
+        )
+        self.env["launchplane.lane.registration"].create([{"product_id": self.site.id, "name": "production"}])
+        parameters: Any = self.env["ir.config_parameter"].sudo()
+        parameters.set_int("launchplane.production_admin", self.admin.id)
+        attached = patch.multiple(self.sites, production_backup_host=MagicMock(return_value=True))
+        attached.start()
+        requests = import_module("odoo.addons.launchplane.requests")
+        working = patch.multiple(requests, executor_running=MagicMock(return_value=True))
+        working.start()
+        self.addCleanup(working.stop)  # pyright: ignore[reportUnknownMemberType]
+        self.addCleanup(attached.stop)  # pyright: ignore[reportUnknownMemberType]
+        return self.site.with_user(self.admin)
+
+    def _restart(self, site: models.BaseModel, **values: object) -> Any:  # noqa: ANN401
+        common = {"product_id": site.ids[0], "product": site["name"], "work": Work.RESTART, "lane": "production"}
+        return self.env["launchplane.request"].create([common | values])
+
+    def test_each_restart_outcome_offers_only_what_can_be_done_next(self) -> None:
+        site: Any = self._live_odoo_site()
+        with (
+            patch.multiple(self.sites, request=True, signed_in_director=lambda: True),
+            patch.multiple(self.recovery, request=True, signed_in_director=lambda: True),
+        ):
+            self.assertTrue(site.site_can_restart)
+            self.assertFalse(site.site_restart or site.site_restart_state)
+            site.action_restart()
+            job: Any = site._last_restart().sudo()
+            for change, state in (
+                ({}, "running"),
+                ({"stands": "working", "needs_operator": True}, "stuck"),
+                ({"stands": "failed", "needs_operator": False, "ended_at": self.now}, "failed"),
+                ({"stands": "done"}, ""),
+            ):
+                job.write(change)
+                site.invalidate_recordset()
+                self.assertEqual(site.site_restart_state, state)
+                self.assertTrue(site.site_restart)
+            self.assertEqual(site.action_restart_details()["res_id"], job.id)
+            self.site.production_use = "prelaunch"
+            site.invalidate_recordset()
+            self.assertFalse(site.site_can_restart)
+
+    def test_a_restart_never_hides_that_the_site_is_closed_or_the_worker_is_stopped(self) -> None:
+        site: Any = self._live_odoo_site()
+        job = self._restart(site, stands="working")
+        reading = MagicMock(latest=job, maintenance=True, maintenance_next_step="", retry_label="", confirmed=None)
+        reading.live = reading.rollback = job.browse()
+        self.assertIn(self.recovery.SITE_OFFLINE, self.sites.recovery_values(reading)["site_progress"])
+        job.release_pause_observed_at = self.now
+        closed = self.recovery.restart_stage(job)
+        self.assertNotIn(self.recovery.SITE_OFFLINE, self.sites.recovery_values(reading)["site_progress"])
+        job.release_pause_observed_at = self.now - timedelta(minutes=5)
+        self.assertNotEqual(self.recovery.restart_stage(job), closed)
+        stopped = MagicMock(wait_reason="The lane worker is stopped.", overdue=False, next_actor="Control administrator")
+        for paused in (False, self.now):
+            stopped.release_pause_observed_at = paused
+            self.assertIn(stopped.wait_reason, self.recovery.restart_stage(stopped))
+            self.assertEqual(self.recovery.restart_stage(stopped) == stopped.wait_reason, not paused)
+
+    def test_restarts_are_listed_for_the_director_and_a_check_from_before_one_is_not_current(self) -> None:
+        site: Any = self._live_odoo_site()
+        job = self._restart(site, stands="done", ended_at=self.now)
+        client = self.site.with_user(self.client).with_context(site_reading=self.site.id)
+        self.assertNotIn(job.id, client.site_updates.ids)
+        checked = self.now - timedelta(seconds=10)
+        seen = MagicMock(return_value=("Up", checked + self.sites.CHECK_FRESHNESS))
+        with (
+            patch.multiple(self.sites, request=True, signed_in_director=lambda: True),
+            patch.multiple(self.sites, visitor=seen),
+        ):
+            self.assertIn(job.id, site._activity()["site_updates"].ids)
+            self.assertNotEqual(site.site_check, "Up")
+            seen.return_value = ("Up", self.now + timedelta(seconds=10) + self.sites.CHECK_FRESHNESS)
+            site.invalidate_recordset()
+            self.assertEqual(site.site_check, "Up")
+
+    def test_more_power_applies_the_size_it_showed_and_offers_nothing_when_the_server_is_full(self) -> None:
+        site: Any = self._live_odoo_site()
+        powered = import_module("odoo.addons.launchplane.site_power")
+        power = {"workers": 1, "memory_mib": 2048, "used_mib": 900, "cpu_millis": 4000, "cpu_count": 4, "room_mib": 8192}
+        reader = MagicMock(return_value=self.sites.Reply(status=HTTPStatus.OK, body=power))
+        with (
+            patch.multiple(self.recovery, request=True, signed_in_director=lambda: True),
+            patch.multiple(powered, call_operation=reader),
+        ):
+            dialogs: Any = self.env["launchplane.site.power"].with_user(self.admin)
+            dialog = dialogs.browse(site.action_power()["res_id"])
+            dialog.action_apply()
+            job: Any = self.env["launchplane.request"].search([("product_id", "=", site.id), ("work", "=", Work.RESTART)])
+            self.assertEqual(job.applied_settings["memory_mib"], dialog["memory_mib"])
+            self.assertEqual(job.applied_settings["workers"], dialog["workers"])
+            self.assertGreater(dialog["memory_mib"], power["memory_mib"])
+            self.assertIn(powered.plain_memory(dialog["memory_mib"]), dialog["suggestion"])
+            self.assertIn(powered.plain_pages(dialog["workers"]), dialog["suggestion"])
+            job.sudo().stands = "done"
+            with cast(TestCase, self).assertRaises(UserError):
+                dialog.action_apply()
+            for reply in (
+                self.sites.Reply(status=HTTPStatus.OK, body=power | {"room_mib": 1024}),
+                self.sites.Reply(status=HTTPStatus.SERVICE_UNAVAILABLE, body=None),
+            ):
+                reader.return_value = reply
+                refused = dialogs.browse(site.action_power()["res_id"])
+                self.assertTrue(refused["blocked"])
+                with cast(TestCase, self).assertRaises(UserError):
+                    refused.action_apply()
+        reads = powered.read_serving_web(self.env(user=self.client.ids[0]), site.id, MagicMock())
+        self.assertEqual(reads.status, HTTPStatus.FORBIDDEN)
+
+    def test_why_is_it_slow_names_the_period_it_saw_and_keeps_the_hour_before_a_restart(self) -> None:
+        site: Any = self._live_odoo_site()
+        slow = import_module("odoo.addons.launchplane.site_slow")
+        now = datetime.now(UTC)
+        traffic = slow.Traffic(requests=10, slow=4, slow_elapsed=20_000, slow_sql=18_000)
+        started = now - timedelta(minutes=20)
+        reading = slow.Slowness(read_at=now, since=started, hour=traffic, day=traffic, worst_at=started, worst=traffic)
+        before = slow.Restart(before={"since": now - timedelta(hours=1), "traffic": traffic})
+        self.env["launchplane.request"].create(
+            [
+                {
+                    "product_id": site.id,
+                    "product": site.name,
+                    "work": Work.RESTART,
+                    "lane": "production",
+                    "stands": "done",
+                    "applied_settings": before.model_dump(mode="json"),
+                }
+            ]
+        )
+
+        def opened(body: object, status: HTTPStatus = HTTPStatus.OK) -> dict[str, str]:
+            reader = MagicMock(return_value=self.sites.Reply(status=status, body=body))
+            with (
+                patch.multiple(self.recovery, request=True, signed_in_director=lambda: True),
+                patch.multiple(slow, call_operation=reader),
+            ):
+                context = site.action_slow()["context"]
+            return {name.removeprefix("default_"): text for name, text in context.items()}
+
+        shown = opened(reading.model_dump(mode="json"))
+        self.assertIn(self.recovery.eastern(started, show_date=True), shown["hour"])
+        self.assertNotIn("day", shown)
+        self.assertTrue(shown["worst"] and shown["before"])
+        whole = opened(reading.model_copy(update={"since": now - timedelta(days=2)}).model_dump(mode="json"))
+        self.assertTrue(whole["day"])
+        self.assertNotIn("seen", whole)
+        self._restart(site, stands="failed")
+        unread = opened(None, HTTPStatus.SERVICE_UNAVAILABLE)
+        self.assertEqual(unread["before"], shown["before"])
+        self.assertNotIn("hour", unread)
+        self.assertFalse(self.env["launchplane.site.slow"].search_count([]))
+
+    def test_the_answer_offers_power_only_to_a_full_site_and_never_calls_errors_fine(self) -> None:
+        slow = import_module("odoo.addons.launchplane.site_slow")
+        now = datetime.now(UTC)
+
+        def answer(**counts: int) -> str:
+            traffic = slow.Traffic(**counts)
+            worst = traffic if traffic.slow else None
+            return slow.answer(
+                slow.Slowness(read_at=now, since=now - timedelta(days=2), hour=traffic, day=traffic, worst_at=now, worst=worst)
+            )
+
+        full = answer(requests=80, slow=80, elapsed=290_000, slow_elapsed=290_000)
+        heavy = answer(requests=80, slow=1, elapsed=9_000, slow_elapsed=5_000)
+        self.assertIn("More power can help", full)
+        self.assertNotIn("More power can help", heavy)
+        calm = answer(requests=80)
+        self.assertIn("fine", calm)
+        self.assertNotIn("fine", answer(requests=80, server_errors=80))
+        self.assertIn("Restart", answer())
+        self.assertNotIn("Restart", answer(unreadable=80))

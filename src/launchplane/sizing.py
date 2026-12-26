@@ -14,22 +14,27 @@ LEGACY_MEMORY_FLOOR: Final = 32 * MIB
 LEGACY_CPU_FLOOR: Final = 50
 ODOO_BASE_MIB: Final = 128
 ODOO_WORKER_MIB: Final = 256
+MAX_MEMORY_MIB: Final = 1024**2
 SIZE_LABEL: Final = "launchplane.sizing"
 SIZE_SETTING: Final = "sizing"
 
 
 class Size(BaseModel, extra="forbid", frozen=True):
     cpu_millis: int = Field(strict=True, ge=100, le=1_000_000)
-    memory_mib: int = Field(strict=True, ge=64, le=1_048_576)
+    memory_mib: int = Field(strict=True, ge=64, le=MAX_MEMORY_MIB)
 
     @property
     def mark(self) -> str:
         return f"{self.cpu_millis}/{self.memory_mib}"
 
     @classmethod
-    def from_mark(cls, mark: str | None) -> Size | None:
+    def from_mark(cls, mark: str | None) -> Size | WebSize | None:
         if mark is None:
             return None
+        if mark.startswith("web/"):
+            _, workers, memory, cpu, database_cpu, database_memory = mark.split("/")
+            database = Limit(int(database_cpu), int(database_memory)) if int(database_memory) else None
+            return WebSize(workers=int(workers), memory_mib=int(memory), cpu_millis=int(cpu), database=database)
         cpu, memory = mark.split("/", 1)
         return cls(cpu_millis=int(cpu), memory_mib=int(memory))
 
@@ -71,6 +76,25 @@ class Limit:
         return ["postgres", "-c", f"max_connections={self.connections}", "-c", f"shared_buffers={self.memory // (4 * MIB)}MB"]
 
 
+class WebSize(BaseModel, extra="forbid", frozen=True):
+    workers: int = Field(strict=True, gt=0)
+    memory_mib: int = Field(strict=True, gt=ODOO_BASE_MIB)
+    cpu_millis: int = 0
+    database: Limit | None = None
+
+    @property
+    def mark(self) -> str:
+        db = self.database or Limit(0, 0)
+        return f"web/{self.workers}/{self.memory_mib}/{self.cpu_millis}/{db.cpu_millis}/{db.memory}"
+
+    def parts(self, *, database: bool) -> tuple[Limit, Limit | None]:
+        return Limit(self.cpu_millis, self.memory_mib * MIB), self.database if database else None
+
+    @property
+    def label(self) -> str:
+        return f"{self.workers} HTTP workers · Web {self.parts(database=False)[0].label}"
+
+
 @dataclass(frozen=True)
 class OdooSize:
     workers: int
@@ -79,11 +103,12 @@ class OdooSize:
     connections: int
 
     @classmethod
-    def within(cls, app: Limit, database: Limit) -> OdooSize:
+    def within(cls, app: Limit, database: Limit | None, workers: int | None = None) -> OdooSize:
         available = app.memory - ODOO_BASE_MIB * MIB
-        workers = max(1, min(app.cpu_millis // MILLICPU, available // (ODOO_WORKER_MIB * MIB) - 1))
+        workers = workers or max(1, min(app.cpu_millis // MILLICPU, available // (ODOO_WORKER_MIB * MIB) - 1))
         hard = available // (workers + 1)
-        return cls(workers, hard, hard * 4 // 5, max(1, (database.connections - 5) // (workers + 2)))
+        connections = database.connections if database else 100
+        return cls(workers, hard, hard * 4 // 5, max(1, (connections - 5) // (workers + 2)))
 
     def arguments(self) -> tuple[str, ...]:
         return (
@@ -98,6 +123,12 @@ def room_after_reserve(cpu_millis: int, memory: int) -> Limit:
     return Limit(
         cpu_millis - OS_CPU_FLOOR - cpu_millis * HEADROOM_PERCENT // 100,
         memory - OS_MEMORY_FLOOR - memory * HEADROOM_PERCENT // 100,
+    )
+
+
+def unclaimed(room: Limit, observed: list[tuple[Limit, bool]]) -> Limit:
+    return Limit(
+        room.cpu_millis - sum(used.cpu_millis for used, _ in observed), room.memory - sum(used.memory for used, _ in observed)
     )
 
 

@@ -13,7 +13,7 @@ from pydantic import BaseModel
 from launchplane.act import ROUTES_ONLY, Cancelled, Lanes, Scope, Stopped
 from launchplane.container_host import ContainerHost
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
-from launchplane.control_release import is_control
+from launchplane.control_release import RELEASES_ITSELF, is_control
 from launchplane.docker_answers import ContainerHostError
 from launchplane.git_host import GitHostError, NotABuild
 from launchplane.instance import BACK_SOON, BOT_SETTINGS_NAME, Unread, Verdict, web_address_of
@@ -180,7 +180,7 @@ def admit_request(env: api.Environment, asked: Asked, key: str) -> http.Response
     if not can_work_on(env, asked.product):
         return error_response("No visible product has this name.", HTTPStatus.NOT_FOUND)
     if is_control(asked.product, asked.lane):
-        return error_response("Launchplane releases through the nightly-qualified production release.", HTTPStatus.FORBIDDEN)
+        return error_response(RELEASES_ITSELF, HTTPStatus.FORBIDDEN)
     if not SLUG.fullmatch(asked.product) or not SLUG.fullmatch(asked.lane):
         return error_response("Name a valid product and lane.", HTTPStatus.UNPROCESSABLE_CONTENT)
     if asked.lane == "production" and asked.work == Work.RETIRE and asked.delete_data_set is None:

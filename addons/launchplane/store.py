@@ -21,7 +21,7 @@ from launchplane.adoption import Adoption
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.container_host import position_at_switch
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
-from launchplane.control_release import is_control
+from launchplane.control_release import RELEASES_ITSELF, is_control
 from launchplane.docker_answers import inventory_time_left
 from launchplane.git_host import GitHostError, NotABuild
 from launchplane.host_backup import BackupRefusal
@@ -668,9 +668,7 @@ class RequestStore:
     def with_production_private_settings(description: Product, settings: dict[str, object]) -> Product:
         if description.single_instance:
             return description.model_copy(update={"bot_settings": settings.get("bot_settings")})
-        if description.odoo:
-            return description.model_copy(update={"odoo_bundle": settings.get("odoo_bundle")})
-        return description
+        return description.model_copy(update={"odoo_bundle": settings.get("odoo_bundle")})
 
     @staticmethod
     def matches_testing(row: Backup, proof: InvitationBackup) -> bool:
@@ -883,12 +881,9 @@ class RequestStore:
             if not description.single_instance or not declared.single_instance:
                 raise Refused("These private settings require a single-instance bot.")
             return description.bot_settings or INITIAL_BOT_SETTINGS
-        if (
-            not description.odoo
-            or not declared.odoo
-            or not (description.odoo.production_key_names or declared.odoo.production_key_names)
-        ):
-            raise Refused("Declare the Odoo product's private fields before selecting a bundle.")
+        if bool(description.odoo) != bool(declared.odoo) or not (description.private_names or declared.private_names):
+            reason = "Declare the product's private fields before selecting a bundle."
+            raise Refused(reason)
         return description.odoo_bundle
 
     @classmethod
@@ -1396,7 +1391,7 @@ class RequestStore:
         self, asked: Asked, by: int, key: str, *, release_scope: tuple[int, int] | None = None, agent: bool = False
     ) -> Request:
         if is_control(asked.product, asked.lane):
-            raise Refused("Launchplane releases through the nightly-qualified production release.")
+            raise Refused(RELEASES_ITSELF)
         self.gate.refuse(*said(asked))
         digest = key_digest(key)
         source: Publisher | None = None
@@ -1715,7 +1710,7 @@ class RequestStore:
 
     @staticmethod
     def ready_for_turn(row: MoveRequest, now: datetime) -> bool:
-        if row.needs_operator and (row.error == PREVIOUS_RESTART_EXHAUSTED or release_can_retry(row)):
+        if row.needs_operator and (row.work == Work.RESTART or row.error == PREVIOUS_RESTART_EXHAUSTED or release_can_retry(row)):
             return False
         if row.needs_operator and failed_to_reopen(row):
             return bool(row.cancel_asked_at and not row.retry_at and row.waiting_for != "Director")
@@ -1905,7 +1900,7 @@ class RequestStore:
             if park_committed:
                 request.release_verdict = Verdict.COMMITTED
                 park_committed = needs_operator = committed_release(request)
-            if park_committed or (needs_operator and error == PREVIOUS_RESTART_EXHAUSTED):
+            if park_committed or (needs_operator and (request.work == Work.RESTART or error == PREVIOUS_RESTART_EXHAUSTED)):
                 retry, waiting_for = False, "Director"
             elif needs_operator and isinstance(error, str) and failed_to_reopen(request, reason=error):
                 after_start = isinstance(request.cancel_asked_at, datetime) and request.cancel_asked_at > row["create_date"]
@@ -1987,6 +1982,14 @@ class RequestStore:
             settings: dict[str, object] = lane["settings"] or {}
             actual = {key: value for key, value in (settings | changes).items() if value is not None}
             description = self.description(product)
+            if (
+                lane_name == "production"
+                and product.production_use == LIVE
+                and description.odoo
+                and changes.get(SIZE_SETTING) is not None
+            ):
+                reason = "Use the site's Restart action to change web workers and memory now."
+                raise ProductError(reason)
             if lane_name != "production":
                 description = description.with_testing_settings(actual)
             description.with_lane_size(actual)

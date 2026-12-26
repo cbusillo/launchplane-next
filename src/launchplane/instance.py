@@ -240,6 +240,7 @@ class Run:
     events: bool = False
     odoo_bundle: str | None = None
     odoo_secret_names: tuple[str, ...] = ()
+    private_variables: Mapping[str, str] = field(default_factory=dict[str, str])
 
 
 # `run` is filled in from the product's description by the call that moves the lane.

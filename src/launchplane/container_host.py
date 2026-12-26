@@ -139,7 +139,7 @@ from launchplane.legacy_import import LEGACY_SOURCE
 from launchplane.overlay_copy import FolderRead, uses_restore_receipt
 from launchplane.secret_scan import CONFIG as SCANNER_CONFIG
 from launchplane.secret_scan import COPY_CONFIG, COPY_MODULE, COPY_SCANNER, GITLEAKS
-from launchplane.sizing import MIB, MILLICPU, SIZE_LABEL, Limit, room_after_reserve
+from launchplane.sizing import MIB, MILLICPU, SIZE_LABEL, Limit, room_after_reserve, unclaimed
 from launchplane.steps import CloneDataSet, Initialize, OverlayStep, ReadOdooUpdate, RestoreDataSet, Update
 from launchplane.storage import DATA, OVERLAY_IMAGE, SCRUB_PATH, STORAGE_PATHS, Storage, read_snapshot, read_storage_on
 from launchplane.telling import NOBODY, Said, Witness
@@ -394,6 +394,13 @@ def visible_log_tail(container: Container, *, lines: int = LOG_TAIL_LINES) -> st
     return container.logs(tail=lines).decode(errors="replace")
 
 
+def with_private_variables(options: RunOptions, private: dict[str, str]) -> RunOptions:
+    if not private:
+        return options
+    labels = options.labels | {SECRET_VARIABLES_LABEL: ",".join(sorted(private))}
+    return replace(options, environment=options.environment | private, labels=labels)
+
+
 class ContainerHost:
     def __init__(
         self,
@@ -490,34 +497,40 @@ class ContainerHost:
             raise ContainerHostError("Docker did not say where it keeps its data. Nothing was started.")
         return str(PurePosixPath(root) / "volumes" / production_bot_volume(product) / "_data")
 
-    def deployment_room(self, limit: Limit, by: Witness, *, first: bool) -> None:
+    def deployment_room(self, limit: Limit, by: Witness, *, first: bool, replacing: str | None = None) -> None:
         try:
-            room, observed = self.deployment_capacity()
+            room, observed = self.deployment_capacity(replacing)
         except (ContainerHostError, ValidationError) as error:
             if not first:
                 raise ContainerHostError("Could not read deployment capacity. Retry when the host answers.") from error
             by.tell("check capacity · Host use could not be read for the lane's first deployment.", None)
             return
-        cpu = room.cpu_millis - sum(used.cpu_millis for used, _ in observed)
-        memory = room.memory - sum(used.memory for used, _ in observed)
+        left = unclaimed(room, observed)
+        cpu, memory = left.cpu_millis, left.memory
         if any(estimated for _, estimated in observed):
             by.tell("check capacity · Uncapped containers count at observed use plus headroom.", None)
         by.tell("check capacity · Storage helpers, backup jobs and one-shot updates have no reserved allowance.", None)
-        if limit.cpu_millis > cpu or limit.memory > memory:
+        if replacing and limit.memory > memory:
+            needed = f"The web needs {limit.memory // MIB} MiB. The server has {max(0, memory) // MIB} MiB available for it."
+            raise ContainerHostRefused(needed)
+        if not replacing and (limit.cpu_millis > cpu or limit.memory > memory):
             needed = f"{limit.cpu_millis / MILLICPU:g} CPU and {limit.memory // MIB} MiB"
-            left = f"{max(0, cpu) / MILLICPU:g} CPU and {max(0, memory) // MIB} MiB"
-            why = f"Deployment needs {needed}. The host has {left} left."
+            available = f"{max(0, cpu) / MILLICPU:g} CPU and {max(0, memory) // MIB} MiB"
+            why = f"Deployment needs {needed}. The host has {available} left."
             if not first:
                 raise ContainerHostRefused(why)
             by.tell(f"check capacity · {why} This is the lane's first deployment.", None)
 
-    def deployment_capacity(self) -> tuple[Limit, list[tuple[Limit, bool]]]:
+    def room_left(self, replacing: str) -> Limit:
+        return unclaimed(*self.deployment_capacity(replacing))
+
+    def deployment_capacity(self, replacing: str | None = None) -> tuple[Limit, list[tuple[Limit, bool]]]:
         with attempting("Reading deployment capacity", self.address):
             host = HostCapacity.model_validate(self.system_information())
             containers = self.client.containers.list(ignore_removed=True)
             with ThreadPoolExecutor(max_workers=DATABASE_CHECKS_AT_ONCE) as readers:
                 use = partial(charged_for, host)
-                observed = list(readers.map(use, containers))
+                observed = list(readers.map(use, (item for item in containers if item.id != replacing)))
         return room_after_reserve(host.cpu_count * MILLICPU, host.memory), observed
 
     def observed_sizing(self, names: Collection[str]) -> dict[str, Limit | None]:
@@ -536,6 +549,16 @@ class ContainerHost:
                 return observed_limit(caps, answer.output) if answer.succeeded else None
         except ContainerHostError, ValidationError:
             return None
+
+    def observe_memory(self, name: str) -> tuple[int, int] | None:
+        root = "/sys/fs/cgroup"
+        try:
+            with attempting("Reading container memory", self.address):
+                answer = self.command_result_in(name, ["cat", f"{root}/memory.current", f"{root}/memory.peak"])
+            current, peak = (int(value) // MIB for value in answer.output.split())
+        except ContainerHostError, ValueError:
+            return None
+        return current, peak
 
     # One pass over one lane, or over every lane: each container is listed once and described, and that list says what
     # each one holds.
@@ -845,7 +868,7 @@ class ContainerHost:
             raise ContainerHostRefused("Invalid production Odoo bundle name.")
         folder = odoo_bundle_root() / target.product / bundle
         if folder.resolve() != folder or not folder.is_dir():
-            raise ContainerHostRefused("Choose an existing private production bundle for this Odoo product.")
+            raise ContainerHostRefused("Choose an existing private production bundle for this product.")
         values: dict[str, bytes] = {}
         redactions: list[str] = []
         for name in names:
@@ -922,8 +945,9 @@ class ContainerHost:
         if target.run.files == BOT_STATE:
             private = self.bot_inputs(target)
             self.bot_volume(target.product, private, production=target.lane == "production", create=True)
-        if (jobs := target.run.jobs) is not None and jobs.settings:
-            self.odoo_jobs_inputs(target, jobs)
+        self.read_private_variables(target, target.run.private_variables)
+        if (jobs := target.run.jobs) is not None:
+            self.read_private_variables(target, jobs.settings)
 
     def read_odoo_update(self, action: ReadOdooUpdate) -> ReadOdooUpdate:
         from launchplane.odoo import READ_ADDON_SCOPE, USER
@@ -1154,6 +1178,7 @@ class ContainerHost:
             ready = self.instance_options(target, container, use, generation)
             if bot:
                 ready = self.bot_options(target, ready)
+            ready = with_private_variables(ready, self.read_private_variables(target, target.run.private_variables))
             self.run_part(ready, use, lambda on: self.logins.make(container, on, by), by, target=target)
 
     # The build, run once to its end as an instance of it runs on the data set: its settings, its files and a login. It is
@@ -1163,12 +1188,7 @@ class ContainerHost:
         with attempting(f"Running {update.command[0]} of build {target.build} once in {container}", self.address):
             as_instance = self.instance_options(target, container, use, update.generation, "update")
             if update.setting_secrets:
-                private = self.read_testing_secrets(target, update.setting_secrets)
-                as_instance = replace(
-                    as_instance,
-                    environment=as_instance.environment | private,
-                    labels=as_instance.labels | {SECRET_VARIABLES_LABEL: ",".join(sorted(private))},
-                )
+                as_instance = with_private_variables(as_instance, self.read_testing_secrets(target, update.setting_secrets))
             once = replace(as_instance, networks={use.network: []}, command=[*update.command], restart=RUNS_ONCE)
             if update.testing_endpoints and target.lane != "testing" and not update.private_destination:
                 raise ContainerHostRefused("A testing connection check needs a testing lane.")
@@ -1359,24 +1379,18 @@ class ContainerHost:
         self, target: LaneBuild, name: str, use: DataSetUse, generation: str | None, command: list[str], jobs: OdooJobs
     ) -> RunOptions:
         options = self.instance_options(target, name, use, generation, "background-service")
-        private = self.odoo_jobs_inputs(target, jobs)
         networks: dict[str, list[str]] = {use.network: []}
         if jobs.endpoints:
             networks[self.ensure_egress(name, jobs.endpoints)] = []
-        labels = options.labels | {SECRET_VARIABLES_LABEL: ",".join(sorted(private))}
-        return replace(
-            options,
-            labels=labels,
-            networks=networks,
-            command=command,
-            environment=options.environment | private | {"ODOO_MAX_CRON_THREADS": "1"},
-        )
+        private = with_private_variables(options, self.read_private_variables(target, jobs.settings))
+        return replace(private, networks=networks, command=command, environment=private.environment | {"ODOO_MAX_CRON_THREADS": "1"})
 
-    def odoo_jobs_inputs(self, target: LaneBuild, jobs: OdooJobs) -> dict[str, str]:
-        if jobs.lane == "production" and target.run.odoo_bundle is not None:
-            values = self.odoo_private_values(target, names=jobs.settings.values())
-            return {variable: values[name].decode() for variable, name in jobs.settings.items()}
-        return self.read_private_inputs(target.product, jobs.lane, dict(jobs.settings))
+    # Until the first change saved on Production secrets, the host operator's files are the production values.
+    def read_private_variables(self, target: LaneBuild, settings: Mapping[str, str]) -> dict[str, str]:
+        if target.lane == "production" and target.run.odoo_bundle is not None:
+            values = self.odoo_private_values(target, names=settings.values())
+            return {variable: values[name].decode() for variable, name in settings.items()}
+        return self.read_private_inputs(target.product, target.lane, dict(settings)) if settings else {}
 
     def ensure_egress(self, service: str, approved: tuple[TestEndpoint, ...], *, stopped_bot: bool = False) -> str:
         name = egress_name(service)

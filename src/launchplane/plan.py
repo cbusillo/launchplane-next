@@ -174,8 +174,9 @@ def unread_route(lane: LaneReading, attempted: str, done: tuple[Event, ...]) -> 
 
 
 def is_fit(judged: Judgement, instance: RunningInstance, target: LaneBuild) -> bool:
-    sized = target.lane == "production" or instance.size_mark == target.run.size_mark
-    named_settings = target.run.bot_settings is not None or target.run.odoo_bundle is not None
+    sized = instance.size_mark == target.run.size_mark
+    run = target.run
+    named_settings = run.bot_settings is not None or run.odoo_bundle is not None or bool(run.private_variables)
     settings = not named_settings or instance.settings_revision == target.settings_revision
     return (
         instance.build == target.build

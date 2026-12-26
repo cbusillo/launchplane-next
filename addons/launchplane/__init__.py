@@ -15,11 +15,15 @@ from . import (
     production_secrets,
     recovery,
     release_reviews,
+    release_start,
     report_links,
     reports,
     requests,
     rollback,
     signin,
+    site_power,
+    site_slow,
+    sites,
 )
 from .boundary import install
 
@@ -41,9 +45,13 @@ __all__ = [
     "production_secrets",
     "recovery",
     "release_reviews",
+    "release_start",
     "report_links",
     "reports",
     "requests",
     "rollback",
     "signin",
+    "site_power",
+    "site_slow",
+    "sites",
 ]

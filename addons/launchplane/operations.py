@@ -21,7 +21,9 @@ from psycopg2 import OperationalError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from launchplane.docker_answers import ContainerHostError
+from launchplane.power import read_power
 from launchplane.secret_boundary import JsonValue
+from launchplane.slowness import read_slowness
 
 type Operation = Literal[
     "inventory",
@@ -37,8 +39,12 @@ type Operation = Literal[
     "hotfix",
     "rollback",
     "store_odoo_secrets",
+    "site_backups",
+    "site_power",
+    "site_slow",
 ]
 SOCKET = Path("/run/launchplane-operations/reader.sock")
+WORKER_OPERATIONS = ("store_odoo_secrets", "site_backups")
 PRIVATE_SETTINGS_SOCKET = SOCKET.with_name("private-settings.sock")
 DATABASE_ATTEMPTS = 3
 
@@ -95,9 +101,7 @@ def call_operation(env: api.Environment, operation: Operation, arguments: dict[s
     if not (bearer or session_id):
         raise OperationsUnavailable("The operation needs the caller's Launchplane authentication.")
     call = Call(operation=operation, user=env.uid, context=context, arguments=arguments, bearer=bearer, session_id=session_id)
-    connection = (
-        SocketConnection(seconds, PRIVATE_SETTINGS_SOCKET) if operation == "store_odoo_secrets" else SocketConnection(seconds)
-    )
+    connection = SocketConnection(seconds, PRIVATE_SETTINGS_SOCKET) if operation in WORKER_OPERATIONS else SocketConnection(seconds)
     try:
         with closing(connection):
             connection.request("POST", "/", call.model_dump_json(), {"Content-Type": "application/json"})
@@ -160,6 +164,14 @@ def authenticated(env: api.Environment, call: Call) -> bool:
 def director_operation(env: api.Environment, call: Call) -> Reply:
     if call.bearer or not call.session_id:
         return Reply(status=403, body={"error": "A signed-in Director session is required."})
+    if call.operation == "site_backups":
+        from .sites import site_backups  # noqa: PLC0415, RUF100 - the site form is an operations client
+
+        return site_backups(env, call.arguments["product"])
+    if call.operation in ("site_power", "site_slow"):
+        from .site_power import read_serving_web
+
+        return read_serving_web(env, call.arguments["product"], read_power if call.operation == "site_power" else read_slowness)
     if call.operation == "store_odoo_secrets":
         from .production_secrets import save_from_session
 
@@ -182,7 +194,7 @@ def gate_operation(env: api.Environment, call: Call) -> Reply:
         if call.bearer:
             return Reply(status=403, body={"error": "A signed-in Client session is required."})
         return decide_from_session(env, call.arguments)
-    if call.operation in ("hotfix", "rollback", "store_odoo_secrets"):
+    if call.operation in ("hotfix", "rollback", "site_power", "site_slow", *WORKER_OPERATIONS):
         return director_operation(env, call)
     number = call.arguments["number"]
     if type(number) is not int:
@@ -287,7 +299,7 @@ def operation_app(registry: Registry, *, private_settings: bool = False) -> web.
             call = Call.model_validate_json(await incoming.read())
         except ValidationError:
             return web.Response(status=400)
-        if private_settings != (call.operation == "store_odoo_secrets"):
+        if private_settings != (call.operation in WORKER_OPERATIONS):
             return web.Response(status=403)
         answer = await asyncio.to_thread(perform, registry, call)
         return web.Response(body=answer.model_dump_json(), content_type="application/json")

@@ -6,6 +6,7 @@ from functools import partial
 from hmac import compare_digest
 from typing import Any, NamedTuple, Never, override
 
+from docker.errors import APIError
 from pydantic import AwareDatetime, TypeAdapter
 
 from launchplane.act import (
@@ -39,8 +40,8 @@ from launchplane.adoption import (
 )
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.container_host import ContainerHost, can_reopen_database
-from launchplane.control_release import is_control
-from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, ReplicaDamaged, attempting
+from launchplane.control_release import RELEASES_ITSELF, is_control
+from launchplane.docker_answers import NO_REPLY, ContainerHostError, ContainerHostRefused, ReplicaDamaged, attempting
 from launchplane.gate import LOST, Answer
 from launchplane.guest_backup import REQUEST_TIMEOUT, GuestBackup, GuestBackupError, GuestBackupTaskFailed, GuestSnapshotPending
 from launchplane.host_backup import BackupRefusal
@@ -69,6 +70,7 @@ from launchplane.public_check import lane_public_host
 from launchplane.record import Asked, Interrupted, Refused, Request, Stands
 from launchplane.refreshing import Decision
 from launchplane.refreshing import decide as decide_refresh
+from launchplane.restart import Restart, WebRestart
 from launchplane.steps import (
     PUBLIC_ADDRESS_REQUIRED,
     Action,
@@ -217,6 +219,45 @@ class BedLanes(Lanes):
 
         confirm_idle_pause(self.store, self.scratch, self.proxy, product, lane, witness)
         return super().begin_maintenance(product, lane, witness)
+
+    def restart(self, request: Request, witness: Witness) -> MaintenanceResult:
+        with self.store.open_attempt(witness.attempt) as attempt:
+            row: MoveRequest = attempt["request_id"]
+            plan = Restart.model_validate(row["applied_settings"])
+            if row.lane != "production" or row["lane_id"]["host_id"] != row["host_id"] or is_control(request.product, request.lane):
+                reason = "Check the website's production host before restarting."
+                raise Stopped(reason)
+
+        def save(current: Restart) -> None:
+            with self.store.open_attempt(witness.attempt) as turn:
+                turn["request_id"].write({"applied_settings": current.model_dump(mode="json")})
+
+        connection = ProductionStorage.for_product(self.store, request.product)
+        if not connection:
+            reason = "Connect the production host to restart the website."
+            raise NeedsOperator(reason)
+        with connection.open(self.scratch) as host:
+            proxy = connection.proxy(host)
+            lanes = Lanes(host, proxy)
+            if plan.original:
+                lanes.fence(request.product, request.lane, request.generation, witness.attempt - 1, witness)
+            lane = lanes.read(Scope(lane=(request.product, request.lane), storage=False)).lane(request.product, request.lane)
+            source = plan.source(lane)
+            if not source:
+                if plan.original:
+                    reason = "Check the missing production web container before retrying Restart."
+                    raise NeedsOperator(reason)
+                reason = "Restart needs a production website with a confirmed route."
+                raise Stopped(reason)
+            product = self.store.released_product(source, request.product_id)
+            try:
+                return WebRestart(host, proxy, lane, product, witness).run(plan, save)
+            except (APIError, ContainerHostRefused) as error:
+                reason = "The original website could not reopen. Check the web container and use Restart."
+                raise NeedsOperator(reason) from error
+            except NO_REPLY as error:
+                reason = "Docker did not confirm the restart. Checking the website again."
+                raise Waiting(reason) from error
 
     def first_start_recorded(self, step: Initialize) -> bool:
         return self.store.first_start_recorded(step)
@@ -441,11 +482,6 @@ class BedLanes(Lanes):
             )
             serving, writes, closed_generation = self.release_source(accepted, lane, verdict, witness)
             original = self.store.released_product(serving, proof.registration) if serving else None
-            description = (
-                description.model_copy(update={"sizing": original.sizing})
-                if original and serving and serving.build == target.build
-                else description
-            )
             candidate = target.model_copy(
                 update={
                     "published": True,
@@ -933,7 +969,7 @@ class BedLanes(Lanes):
         *,
         settings_only: bool,
     ) -> tuple[dict[str, DestinationCheck], str | None]:
-        if description.odoo_bundle is None or verdict is not Verdict.NONE or witness.cancel_asked():
+        if description.odoo is None or description.odoo_bundle is None or verdict is not Verdict.NONE or witness.cancel_asked():
             return {}, None
         try:
             declared = self.store.product(target.product).odoo if settings_only else None
@@ -958,9 +994,9 @@ class BedLanes(Lanes):
         if previous is not None and previous.odoo is not None:
             original = target.model_copy(update={"run": previous.run_for(target.lane)})
             old = host.odoo_private_values(original, names=previous.odoo.production_key_names)
-            if previous.odoo_bundle is None and (jobs := original.run.jobs) is not None:
-                variables = host.odoo_jobs_inputs(original, jobs)
-                old.update({name: variables[variable].encode() for variable, name in jobs.settings.items()})
+            if previous.odoo_bundle is None:
+                variables = host.read_private_variables(original, previous.private_variables)
+                old.update({name: variables[variable].encode() for variable, name in previous.private_variables.items()})
         new = host.odoo_private_values(
             target.model_copy(update={"run": description.run}),
             validate_empty=declared is not None,
@@ -1289,7 +1325,7 @@ class BedLanes(Lanes):
         self, target: LaneBuild, generation: str, attempt: int, witness: Witness = NOBODY, *, recover_first: bool = False
     ) -> MoveResult:
         if is_control(target.product, target.lane):
-            raise Stopped("Launchplane releases through the nightly-qualified production release.")
+            raise Stopped(RELEASES_ITSELF)
         if PREVIEW.fullmatch(target.lane):
             return self.move_preview(target, generation, attempt, witness)
         self.store.check_writer_host(target.product)

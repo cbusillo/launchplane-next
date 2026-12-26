@@ -56,6 +56,7 @@ from launchplane.plan import FreshNames, Move, lane_data_set
 from launchplane.product import BackgroundService, Database, Product
 from launchplane.proxy import CheckFailed, kind_check_failure
 from launchplane.record import RELEASE_HELD, RELEASE_HOLD_CHANGED, Event, Kept, Reply, Stands
+from launchplane.sizing import MIB, Limit, WebSize
 from launchplane.steps import CloneDataSet, Outcome, Stop, Update
 from launchplane.telling import BOT_RESTART_REFUSED, CHECK_SAVED_FIELDS, EARLIER_CHECK, EARLIER_PROBLEM, NOBODY, Witness
 from launchplane.test_settings import TestingPolicy as Policy
@@ -198,6 +199,37 @@ def live_release(request: pytest.FixtureRequest) -> LiveRelease:
     lanes, proxy, web = serving(old, product=product)
     target = old.model_copy(update={"build": BUILD_B.build, "settings_revision": product.settings_revision})
     return LiveRelease(lanes, proxy, web, target)
+
+
+@pytest.mark.parametrize("rollback", [False, True], ids=["release", "rollback"])
+def test_production_keeps_the_web_size_that_was_serving(monkeypatch: pytest.MonkeyPatch, *, rollback: bool) -> None:
+    current = BUILD_A.model_copy(update={"lane": "production"})
+    lanes, proxy, old = serving(current)
+    mount_release_overlays(monkeypatch, proxy)
+    size = WebSize(workers=3, memory_mib=3584, database=Limit(500, 1024 * MIB))
+    capacity = Mock()
+    monkeypatch.setattr(proxy.host, "deployment_room", capacity)
+    original = lanes.read_product(current.product).model_copy(update={"sizing": size})
+    instance = proxy.host.instances[old].model_copy(update={"size_mark": size.mark})
+    proxy.host.instances[old] = instance
+    target = BUILD_B.model_copy(update={"lane": "production", "settings_revision": original.settings_revision})
+    result = lanes.move_with_backup(
+        target,
+        GENERATION,
+        1,
+        first(),
+        backup=(1, Mock()),
+        original=original,
+        original_instance=instance,
+        writes=ReleaseWriteCheck(Mock(return_value=None), Mock()),
+        requested_rollback=rollback,
+        replacing_unhealthy=rollback,
+    )
+    assert result.outcome is Outcome.SWITCHED
+    replacement = proxy.loaded_to(result.web_address)
+    assert replacement != old
+    assert proxy.host.instances[replacement].size_mark == size.mark
+    assert capacity.call_args.args[0] == size.database
 
 
 def test_a_refused_gate_and_failed_restart_leave_the_unswitched_build_available(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1128,6 +1160,37 @@ def test_data_release_requires_the_exact_snapshot_even_without_a_schema_update(
     assert reason in (result.error or "")
     assert (result.data_set == initial.data_set) == bool(reason)
     assert (proxy.loaded_to(initial.web_address) == old) == bool(reason)
+
+
+def test_a_plain_websites_new_private_values_replace_the_serving_container_of_the_same_build() -> None:
+    original = Product(production_settings={"MAIL_KEY": "mail"}, odoo_bundle="old")
+    selected = original.model_copy(update={"odoo_bundle": "next"})
+    target = LaneBuild(product="site", lane="production", build="site:1", settings_revision=original.settings_revision)
+    lanes, proxy, old = serving(target, product=original)
+    active = proxy.host.instances[old]
+
+    def description(_name: str) -> Product:
+        return selected
+
+    lanes.read_product = description
+    request = target.model_copy(update={"settings_revision": selected.settings_revision})
+
+    result = lanes.move_with_backup(
+        request,
+        GENERATION,
+        1,
+        first(1),
+        backup=(11, lambda _action: None),
+        check_host_backup=lambda: None,
+        original=original,
+        original_instance=active,
+        writes=ReleaseWriteCheck(lambda _: None, lambda _: None),
+    )
+
+    assert result.outcome == Outcome.SWITCHED, result
+    assert old not in proxy.host.instances
+    (now,) = proxy.host.instances.values()
+    assert (now.build, now.settings_revision) == (target.build, selected.settings_revision)
 
 
 @pytest.mark.parametrize("destination", ["accepted", "refused", "unread_after_restart"])
