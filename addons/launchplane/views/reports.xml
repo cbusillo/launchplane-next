@@ -80,6 +80,10 @@
                             <field name="site_can_restart" invisible="1"/>
                             <p role="status" invisible="not site_restart or site_restart == site_progress"><field name="site_restart"/></p>
                             <div class="d-flex align-items-center gap-2 flex-wrap mb-3">
+                                <button name="action_slow" type="object" string="Why is it slow?"/>
+                                <span class="text-muted">See when it was slow and what took the time.</span>
+                            </div>
+                            <div class="d-flex align-items-center gap-2 flex-wrap mb-3">
                                 <button name="action_restart" type="object" string="Restart" class="btn-primary"
                                         confirm-title="Restart this site?" confirm="Visitors see “Back soon” for about 20 seconds. Nothing saved is lost."
                                         confirm-label="Restart" cancel-label="Cancel"/>

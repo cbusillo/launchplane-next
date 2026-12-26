@@ -370,4 +370,47 @@ class TestSites(TransactionCase):
                 self.assertTrue(refused["blocked"])
                 with cast(TestCase, self).assertRaises(UserError):
                     refused.action_apply()
-        self.assertEqual(powered.power_for_director(self.env(user=self.client.ids[0]), site.id).status, HTTPStatus.FORBIDDEN)
+        reads = powered.read_serving_web(self.env(user=self.client.ids[0]), site.id, MagicMock())
+        self.assertEqual(reads.status, HTTPStatus.FORBIDDEN)
+
+    def test_why_is_it_slow_names_the_period_it_saw_and_keeps_the_hour_before_a_restart(self) -> None:
+        site: Any = self._live_odoo_site()
+        slow = import_module("odoo.addons.launchplane.site_slow")
+        now = datetime.now(UTC)
+        traffic = slow.Traffic(requests=10, slow=4, slow_elapsed=20_000, slow_sql=18_000)
+        started = now - timedelta(minutes=20)
+        reading = slow.Slowness(read_at=now, since=started, hour=traffic, day=traffic, worst_at=started, worst=traffic)
+        before = slow.Restart(before={"since": now - timedelta(hours=1), "traffic": traffic})
+        self.env["launchplane.request"].create(
+            [
+                {
+                    "product_id": site.id,
+                    "product": site.name,
+                    "work": Work.RESTART,
+                    "lane": "production",
+                    "stands": "done",
+                    "applied_settings": before.model_dump(mode="json"),
+                }
+            ]
+        )
+        reader = MagicMock(return_value=self.sites.Reply(status=HTTPStatus.OK, body=reading.model_dump(mode="json")))
+        dialogs: Any = self.env["launchplane.site.slow"].with_user(self.admin)
+        with (
+            patch.multiple(self.recovery, request=True, signed_in_director=lambda: True),
+            patch.multiple(slow, call_operation=reader),
+        ):
+            shown = dialogs.browse(site.action_slow()["res_id"])
+            self.assertIn(self.recovery.eastern(started, show_date=True), shown.hour)
+            self.assertFalse(shown.day)
+            self.assertTrue(shown.worst and shown.before)
+            whole = reading.model_copy(update={"since": now - timedelta(days=2)})
+            reader.return_value = self.sites.Reply(status=HTTPStatus.OK, body=whole.model_dump(mode="json"))
+            longer = dialogs.browse(site.action_slow()["res_id"])
+            self.assertTrue(longer.day)
+            self.assertNotEqual(longer.hour, shown.hour)
+            reader.return_value = self.sites.Reply(status=HTTPStatus.SERVICE_UNAVAILABLE, body=None)
+            unread = dialogs.browse(site.action_slow()["res_id"])
+            self.assertFalse(unread.hour)
+            self.assertTrue(unread.answer and unread.before)
+        database = slow.Traffic(slow=1, slow_elapsed=3000, slow_sql=2500)
+        self.assertNotEqual(slow.cause(database), slow.cause(slow.Traffic(slow=1, slow_elapsed=3000, slow_sql=100)))
