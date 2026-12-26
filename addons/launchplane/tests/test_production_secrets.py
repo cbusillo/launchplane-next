@@ -155,7 +155,7 @@ class TestProductionSecrets(TransactionCase):
 
     def test_the_keys_page_opens_before_the_first_release(self) -> None:
         product = records(self.env, Registration).create(
-            {"name": "unreleased-keys", "client_id": self.env.user["partner_id"].id, "responsible_id": self.env.uid}
+            [{"name": "unreleased-keys", "client_id": self.env.user["partner_id"].id, "responsible_id": self.env.uid}]
         )
         with TemporaryDirectory() as folder:
             settings = Settings.read(product, Path(folder), frozenset({"account"}), None)

@@ -1631,31 +1631,37 @@ def finished_line(review: ReleaseReview, move: MoveRequest) -> str:
     return f"Live since {since}." if is_serving_release(move) else ""
 
 
-def release_outcome(review: ReleaseReview, move: MoveRequest) -> str:
+def under_way_line(review: ReleaseReview, move: MoveRequest) -> str:
+    if waits_for_release_window(move) and isinstance(move.retry_at, datetime):
+        return f"Goes live {client_time(review['client_id'], move.retry_at)}."
+    if move["blocked_by_id"]:
+        return "Waiting its turn."
+    needs_us = move.needs_operator or who_acts(move.next_actor)
+    now = "Waiting for us." if needs_us else "Going back now." if review.decision == "reject" else "Going live now."
+    return f"{now} {closed_since(review, move)}".strip()
+
+
+def ended_line(review: ReleaseReview, move: MoveRequest) -> str:
     going_back = review.decision == "reject"
-    if not move or (going_back and not move["rollback_to_id"]):
-        return ""
-    if move.stands == Stands.DONE:
-        return finished_line(review, move)
-    if move.stands == Stands.REPLACED:
-        return "Replaced by a newer one."
-    offline = closed_since(review, move)
-    if move.stands in (Stands.WAITING, Stands.WORKING):
-        if waits_for_release_window(move) and isinstance(move.retry_at, datetime):
-            return f"Goes live {client_time(review['client_id'], move.retry_at)}."
-        if move["blocked_by_id"]:
-            return "Waiting its turn."
-        by_itself = not move.needs_operator and not who_acts(move.next_actor)
-        now = "Waiting for us." if not by_itself else "Going back now." if going_back else "Going live now."
-        return f"{now} {offline}".strip()
     answer: dict[str, JsonValue] = move.sudo()["saved_answer"] or {}
     if answer.get("outcome") == Outcome.BACKGROUND_SERVICE_FAILED:
         return f"{'Went back' if going_back else 'Live'}, but scheduled jobs are off. Waiting for us."
     running = "The urgent fix is still running." if going_back else "The old version is still running."
     kept = running if kept_the_old_version(review, move) else ""
+    offline = closed_since(review, move)
     if move.stands == Stands.CANCELLED:
         return f"Cancelled. {kept or offline}".strip()
     return f"It failed. {kept or f'Waiting for us. {offline}'}".strip()
+
+
+def release_outcome(review: ReleaseReview, move: MoveRequest) -> str:
+    if not move or (review.decision == "reject" and not move["rollback_to_id"]):
+        return ""
+    if move.stands in (Stands.WAITING, Stands.WORKING):
+        return under_way_line(review, move)
+    if move.stands == Stands.DONE:
+        return finished_line(review, move)
+    return "Replaced by a newer one." if move.stands == Stands.REPLACED else ended_line(review, move)
 
 
 # A rejected urgent fix stops being current once the site goes back. Its answer stays for a day.
