@@ -419,6 +419,7 @@ test("a held site stays Up, is counted once, and its hold ends from Home after o
     await advanceFrame();
     expect(hold("production")).toHaveCount(1);
     await click(".modal-footer .btn-primary");
+    await advanceFrame(3);
     clock = 1000;
     await advanceTime(1000);
     await advanceFrame(3);
