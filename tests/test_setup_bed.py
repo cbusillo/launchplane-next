@@ -5,9 +5,10 @@ import socket
 import subprocess
 import sys
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from email.message import Message
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from itertools import chain, count, repeat
 from pathlib import Path
 from threading import Thread
 from types import SimpleNamespace
@@ -18,7 +19,7 @@ from urllib.parse import urlunsplit
 import pytest
 import requests
 
-from tests import backup_fixture, bed, bed_setup, conftest
+from tests import backup_fixture, bed, bed_odoo, bed_setup, conftest
 from tests.backup_fixture import BED_ALLOCATION, BED_BEARER_FILE, MANAGED_BED
 
 
@@ -604,3 +605,32 @@ def test_cleanup_can_read_parts_with_unread_routes_but_waits_for_missing_hosts(m
 
     assert bed.read_running(complete_parts=True) == answer
     assert ask.call_count == 2
+
+
+@pytest.mark.parametrize(
+    ("answers", "stops"),
+    [
+        ([None, ConnectionResetError, ConnectionRefusedError], True),
+        ([None], False),
+        ([ConnectionResetError], False),
+    ],
+)
+def test_the_recorded_git_host_has_stopped_only_once_it_refuses_connections(
+    monkeypatch: pytest.MonkeyPatch, answers: list[type[OSError] | None], stops: bool
+) -> None:
+    replies, clock = chain(answers, repeat(answers[-1])), count()
+
+    def connect(*_address: object, **_options: object) -> Mock:
+        if problem := next(replies):
+            raise problem
+        return Mock()
+
+    def run(*_command: str, given: str) -> None:
+        exec(given, {})  # noqa: S102
+
+    monkeypatch.setattr("socket.create_connection", connect)
+    monkeypatch.setattr("time.monotonic", lambda: next(clock))
+    monkeypatch.setattr("time.sleep", Mock())
+    monkeypatch.setattr(bed_odoo, "odoo_exec", run)
+    with nullcontext() if stops else pytest.raises(SystemExit, match="did not stop"):
+        bed_odoo.stop_recorded_git_host()

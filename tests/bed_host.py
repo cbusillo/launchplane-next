@@ -1,98 +1,61 @@
+import fcntl
 import json
+import re
 import signal
 import subprocess
 import sys
 import time
+from base64 import b64decode, b64encode
 from collections.abc import Generator, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
-from ipaddress import IPv4Address
+from hashlib import sha256
 from pathlib import Path
-from socket import gethostname
+from tempfile import TemporaryDirectory
 from types import FrameType
 from typing import Any
 from uuid import UUID, uuid4
 
-CONTROL_TEMPLATE, SCRATCH_TEMPLATE = 290, 291
-PAIR_NUMBERS = range(300, 400, 2)
-DATASETS = "guests/lp-beds"
-ALLOCATION_PROPERTY = "org.launchplane:allocation"
-LABEL = "/etc/launchplane-bed-allocation"
+import requests
+from pydantic import BaseModel
+
+from launchplane.guest_backup import GuestBackup
+from launchplane.storage import DATA
+from tests.backup_fixture import ALLOCATION
+from tests.bed_dns import write_guest_wrapper
+
+PAIR_NUMBERS = range(410, 500, 2)
 BED_TAG = "lp-throwaway"
-SEED_TAG = "lp-run-template"
-ACTIVE_PAIRS = 2
-TEMPLATE_TAG = "lp-template"
-RESERVE_KIB = 12 * 1024 * 1024
-PAIR_BUDGET_KIB = 8 * 1024 * 1024
+OWNER = "Launchplane bed "
+ACTIVE_PAIRS = 8
+RESERVE_BYTES = 64 * 1024**3
+PAIR_BUDGET_BYTES = 8 * 1024**3
+BUSY_LOAD_PER_CPU = 0.6
+GUEST_SETTINGS = {"unprivileged": 1, "features": "nesting=1", "swap": 1024, "cpuunits": 25, "onboot": 0}
+CONTROL_SIZE = {"cores": 4, "memory": 8192}
+SCRATCH_SIZE = {"cores": 6, "memory": 16384}
 RETIREMENT_SIGNALS = (signal.SIGHUP, signal.SIGTERM, signal.SIGINT)
 BOOKING_SIGNALS = (*RETIREMENT_SIGNALS, signal.SIGALRM)
-HOOK = "local:snippets/lp-bed-zfs-zone.sh"
-PUBLIC_KEY = "/etc/ssh/ssh_host_ed25519_key.pub"
-
-
-def host_call(*words: str, given: str | None = None) -> str:
-    return subprocess.check_output(words, input=given, text=True, timeout=120).strip()  # noqa: S603
-
-
-def guest_call(guest: int, *words: str, given: str | None = None) -> str:
-    return host_call("pct", "exec", str(guest), "--", *words, given=given)
-
-
-def hosts_in_use() -> set[int]:
-    entries: list[dict[str, Any]] = json.loads(
-        host_call("pvesh", "get", "/cluster/resources", "--type", "vm", "--output-format", "json")
-    )
-    return {int(entry["vmid"]) for entry in entries if "vmid" in entry}
-
-
-def datasets_in_use() -> set[str]:
-    return set(host_call("zfs", "list", "-H", "-o", "name", "-r", DATASETS).splitlines())
-
-
-def guest_config(guest: int) -> dict[str, Any]:
-    node = gethostname().partition(".")[0]
-    result: dict[str, Any] = json.loads(host_call("pvesh", "get", f"/nodes/{node}/lxc/{guest}/config", "--output-format", "json"))
-    return result
-
-
-def tags(config: dict[str, Any]) -> set[str]:
-    return {tag for tag in str(config.get("tags", "")).split(";") if tag}
+LOCK = Path.home() / ".launchplane-test-pool.lock"
+GUEST_SECONDS = 300
+INSTALL = Path(__file__).resolve().parents[1] / "scripts/install-bed-guest"
+FAILURES = (RuntimeError, ValueError, OSError, subprocess.SubprocessError)
 
 
 class CapacityUnavailable(RuntimeError):
     pass
 
 
-def available_memory() -> int:
-    lines = Path("/proc/meminfo").read_text().splitlines()
-    return int(next(line.split()[1] for line in lines if line.startswith("MemAvailable:")))
-
-
-def ensure_capacity(additional: int) -> None:
-    available = available_memory()
-    required = RESERVE_KIB + additional * PAIR_BUDGET_KIB
-    if available < required:
-        raise CapacityUnavailable(
-            f"The host has {available / 1024**2:.1f} GiB available and needs {required / 1024**2:.1f} GiB "
-            f"to admit {additional} additional bed pair(s) with its reserve."
-        )
-    for template in (CONTROL_TEMPLATE, SCRATCH_TEMPLATE):
-        config = guest_config(template)
-        if config.get("template") != 1 or TEMPLATE_TAG not in tags(config):
-            raise RuntimeError(f"CT {template} is not an approved bed template.")
-
-
-def scratch_dataset(guest: int) -> str:
-    return f"{DATASETS}/tb{guest}"
-
-
-def free_pair() -> int:
-    ensure_capacity(1)
-    guests, datasets = hosts_in_use(), datasets_in_use()
-    for number in PAIR_NUMBERS:
-        if all(guest not in guests and scratch_dataset(guest) not in datasets for guest in (number, number + 1)):
-            return number
-    raise RuntimeError("No free throwaway bed pair.")
+class PoolSettings(BaseModel, extra="forbid", frozen=True):
+    origin: str
+    node: str
+    pool: str
+    storage: str
+    image: str
+    network: str
+    ca: Path
+    token_command: list[str]
 
 
 @dataclass(frozen=True)
@@ -103,31 +66,121 @@ class Guest:
     ssh_key: str
 
 
-def ready_guest(number: int, hostname: str, *services: str) -> Guest:
-    deadline = time.monotonic() + 120
+class Pool:
+    def __init__(self, settings: PoolSettings, identity: Path, folder: Path) -> None:
+        self.settings, self.identity, self.folder = settings, identity, folder
+        self.node = f"/nodes/{settings.node}"
+        self.session = requests.Session()
+        self.session.trust_env = False
+        self.session.verify = str(settings.ca)
+        token = subprocess.check_output(settings.token_command, text=True, timeout=30).strip()  # noqa: S603
+        self.session.headers["Authorization"] = f"PVEAPIToken={token.removeprefix('PVEAPIToken=')}"
+        self.host = GuestBackup(self.session, settings.origin, settings.node, settings.storage, PAIR_NUMBERS.start)
+
+    def ask(self, method: str, path: str, **fields: str | int) -> Any:  # noqa: ANN401 the reply depends on the path
+        return self.host.ask(method, path, **fields)
+
+    def finish(self, *jobs: str) -> None:
+        for job in jobs:
+            deadline = time.monotonic() + 120
+            while (task := self.host.task(job)).status != "stopped":
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(f"Proxmox did not finish {task.type} for CT {task.id} in time.")
+                time.sleep(0.3)
+            if task.exitstatus != "OK":
+                raise RuntimeError(f"Proxmox could not finish {task.type} for CT {task.id}: {task.exitstatus}")
+
+    def log(self, job: str) -> list[str]:
+        return [line["t"] for line in self.ask("GET", f"{self.node}/tasks/{job}/log", limit=500)]
+
+    def settle(self, *guests: int) -> None:
+        deadline = time.monotonic() + 120
+        while {str(guest) for guest in guests} & {task.id for task in self.host.active_tasks()}:
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"Proxmox is still working on CT {guests[0]} to {guests[-1]}.")
+            time.sleep(0.5)
+
+    def members(self) -> set[int]:
+        listed = self.ask("GET", f"/pools/{self.settings.pool}")["members"]
+        return {int(member["vmid"]) for member in listed if "vmid" in member}
+
+    def config(self, guest: int) -> dict[str, Any]:
+        return self.ask("GET", f"{self.node}/lxc/{guest}/config")
+
+    def ensure_room(self) -> None:
+        status = self.ask("GET", f"{self.node}/status")
+        available, load = status["memory"]["available"], float(status["loadavg"][0])
+        if available < RESERVE_BYTES + PAIR_BUDGET_BYTES:
+            raise CapacityUnavailable(f"The host has only {available / 1024**3:.0f} GiB of memory available.")
+        if load > status["cpuinfo"]["cpus"] * BUSY_LOAD_PER_CPU:
+            raise CapacityUnavailable(f"The host is busy, with a load of {load:.0f}.")
+
+    def free_pair(self) -> int:
+        self.ensure_room()
+        used = self.members()
+        for number in PAIR_NUMBERS:
+            if not {number, number + 1} & used:
+                return number
+        raise RuntimeError("No free throwaway bed pair.")
+
+    def shell(self, guest: Guest) -> list[str]:
+        wrapper = self.folder / str(guest.number)
+        known = self.folder / f"{guest.number}.known"
+        known.write_text(f"{guest.hostname} {guest.ssh_key}\n")
+        write_guest_wrapper(wrapper, guest.hostname, guest.address, self.identity, known)
+        return [str(wrapper)]
+
+    def tell(self, guest: Guest, command: str, given: str | None = None) -> None:
+        subprocess.run(  # noqa: S603
+            [*self.shell(guest), command], input=given, stdout=subprocess.DEVNULL, text=True, check=True, timeout=GUEST_SECONDS
+        )
+
+    def address(self, guest: int) -> str:
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            cards: list[dict[str, Any]] = self.ask("GET", f"{self.node}/lxc/{guest}/interfaces") or []
+            for card in cards:
+                if card["name"] == "eth0" and card.get("inet"):
+                    return str(card["inet"]).partition("/")[0]
+            time.sleep(0.5)
+        raise RuntimeError(f"CT {guest} did not acquire an address.")
+
+    def ready_guest(self, number: int, hostname: str, key: str) -> Guest:
+        guest = Guest(number, hostname, self.address(number), key)
+        proof = [*self.shell(guest), f'test "$(hostname)" = {hostname}']
+        deadline = time.monotonic() + 60
+        while (tried := subprocess.run(proof, capture_output=True, text=True, check=False, timeout=30)).returncode:  # noqa: S603
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"CT {number} did not answer over SSH as {hostname}: {tried.stderr.strip()}")
+            time.sleep(0.5)
+        return guest
+
+
+# Proxmox prints the fingerprint of each host key it creates in the task log, which arrives over the verified API connection.
+def created_key(address: str, log: list[str]) -> str:
+    prints = {found[0] for line in log if (found := re.search(r"SHA256:\S+", line))}
+    deadline = time.monotonic() + 60
     while time.monotonic() < deadline:
-        try:
-            info = guest_call(number, "ip", "-4", "-o", "addr", "show", "dev", "eth0", "scope", "global")
-            if info:
-                [line] = info.splitlines()
-                address = str(IPv4Address(line.split()[3].partition("/")[0]))
-                key = " ".join(guest_call(number, "cat", PUBLIC_KEY).split()[:2])
-                if key.startswith("ssh-ed25519 ") and all(
-                    guest_call(number, "systemctl", "is-active", service) == "active" for service in ("ssh", *services)
-                ):
-                    return Guest(number, hostname, address, key)
-        except subprocess.CalledProcessError:
-            time.sleep(1)
-            continue
-        time.sleep(1)
-    raise RuntimeError(f"CT {number} did not acquire an address and start SSH.")
+        scan = subprocess.run(  # noqa: S603
+            ["ssh-keyscan", "-T", "5", "-t", "ed25519", address],  # noqa: S607
+            capture_output=True,
+            text=True,
+            check=False,
+        ).stdout
+        if found := re.search(r"ssh-ed25519 ([A-Za-z0-9+/]+=*)", scan):
+            key = found[0]
+            shown = b64encode(sha256(b64decode(found[1])).digest()).decode().rstrip("=")
+            if f"SHA256:{shown}" not in prints:
+                raise RuntimeError(f"The guest at {address} does not hold the SSH host key Proxmox created.")
+            return key
+        time.sleep(0.5)
+    raise RuntimeError(f"The guest at {address} did not start SSH.")
 
 
 @dataclass(frozen=True)
 class Pair:
     control: int
     label: str = field(default_factory=lambda: str(uuid4()))
-    seed: bool = False
 
     def __post_init__(self) -> None:
         if self.control not in PAIR_NUMBERS or str(UUID(self.label)) != self.label:
@@ -138,135 +191,134 @@ class Pair:
         return self.control + 1
 
     @property
-    def dataset(self) -> str:
-        return scratch_dataset(self.scratch)
-
-    @property
-    def description(self) -> str:
-        return f"Launchplane bed {self.label}"
+    def guests(self) -> tuple[int, int]:
+        return self.control, self.scratch
 
     def hostname(self, guest: int) -> str:
         return f"lp-tb{self.control}" + ("-host" if guest == self.scratch else "")
 
-    def clone(self, template: int, guest: int, *options: str) -> None:
-        vmid = str(guest)
-        host_call(
-            "pct",
-            "clone",
-            str(template),
-            vmid,
-            "--hostname",
-            self.hostname(guest),
-            "--description",
-            self.description,
-            "--full",
-            "1" if self.seed else "0",
-        )
-        host_call("pct", "set", vmid, "--tags", SEED_TAG if self.seed else BED_TAG, "--cpuunits", "25", "--onboot", "0", *options)
+    def identity(self, guest: int) -> dict[str, str]:
+        return {"hostname": self.hostname(guest), "description": OWNER + self.label}
 
-    def allocate(self, templates: tuple[int, int] = (CONTROL_TEMPLATE, SCRATCH_TEMPLATE)) -> dict[str, object]:
-        host_call(
-            "zfs",
-            "create",
-            "-o",
-            "zoned=on",
-            "-o",
-            "quota=300G",
-            "-o",
-            "mountpoint=none",
-            "-o",
-            f"{ALLOCATION_PROPERTY}={self.label}",
-            self.dataset,
+    def build(self, pool: Pool) -> dict[str, object]:
+        settings = pool.settings
+        public = subprocess.check_output(["ssh-keygen", "-y", "-f", str(pool.identity)], text=True)  # noqa: S603, S607
+        jobs = [
+            pool.ask(
+                "POST",
+                f"{pool.node}/lxc",
+                vmid=guest,
+                pool=settings.pool,
+                ostemplate=settings.image,
+                rootfs=f"{settings.storage}:60",
+                net0=settings.network,
+                **self.identity(guest),
+                **GUEST_SETTINGS,
+                **size,
+                **{"ssh-public-keys": public},
+            )
+            for guest, size in zip(self.guests, (CONTROL_SIZE, SCRATCH_SIZE), strict=True)
+        ]
+        pool.finish(*jobs)
+        # Proxmox allows the tag only once the guest is a pool member.
+        for guest in self.guests:
+            pool.ask("PUT", f"{pool.node}/lxc/{guest}/config", tags=BED_TAG)
+        self.start(pool)
+        guests = [
+            pool.ready_guest(guest, self.hostname(guest), created_key(pool.address(guest), pool.log(job)))
+            for guest, job in zip(self.guests, jobs, strict=True)
+        ]
+        with ThreadPoolExecutor() as installs:
+            installed = [installs.submit(pool.tell, guest, "bash -s", INSTALL.read_text()) for guest in guests]
+        for guest in installed:
+            guest.result()
+        pool.tell(guests[1], "cat > /etc/docker/daemon.json; systemctl restart docker", given='{"live-restore": true}\n')
+        return self.configure(pool, *guests)
+
+    def clone(self, pool: Pool, sources: list[Guest]) -> dict[str, object]:
+        pool.finish(
+            *(
+                pool.ask(
+                    "POST", f"{pool.node}/lxc/{source.number}/clone", newid=guest, pool=pool.settings.pool, **self.identity(guest)
+                )
+                for source, guest in zip(sources, self.guests, strict=True)
+            )
         )
-        self.clone(templates[0], self.control)
-        self.clone(templates[1], self.scratch, "--hookscript", HOOK)
-        if "lxc.mount.entry: /dev/zfs" not in host_call("pct", "config", str(self.scratch)):
-            raise RuntimeError(f"CT {self.scratch} is missing its delegated ZFS device.")
-        for guest in (self.control, self.scratch):
-            host_call("pct", "start", str(guest))
-        control = ready_guest(self.control, self.hostname(self.control))
-        scratch = ready_guest(self.scratch, self.hostname(self.scratch), "docker")
-        self.configure(control, scratch)
+        self.start(pool)
+        # A clone keeps the host key of the guest it came from.
+        ready = (
+            pool.ready_guest(guest, self.hostname(guest), source.ssh_key) for source, guest in zip(sources, self.guests, strict=True)
+        )
+        return self.configure(pool, *ready)
+
+    def start(self, pool: Pool) -> None:
+        pool.finish(*(pool.ask("POST", f"{pool.node}/lxc/{guest}/status/start") for guest in self.guests))
+
+    def configure(self, pool: Pool, control: Guest, scratch: Guest) -> dict[str, object]:
+        label = f"umask 077; cat > {ALLOCATION}"
+        pool.tell(control, label, given=self.label + "\n")
+        pool.tell(control, "cat >> /etc/hosts", given=f"\n{scratch.address} {scratch.hostname}.shiny\n")
+        pool.tell(scratch, label, given=self.label + "\n")
+        pool.tell(scratch, f"install -d -m 0700 {DATA}; systemctl is-active docker")
         return {"label": self.label, "control": asdict(control), "scratch": asdict(scratch)}
 
-    def configure(self, control: Guest, scratch: Guest) -> None:
-        for guest in (control, scratch):
-            guest_call(guest.number, "sh", "-ec", f"umask 077; cat > {LABEL}", given=self.label + "\n")
-        if not self.seed:
-            guest_call(
-                control.number,
-                "sh",
-                "-ec",
-                "cat >> /etc/hosts",
-                given=f"\n{scratch.address} {scratch.hostname}.shiny\n",
-            )
-        guest_call(
-            scratch.number,
-            "python3",
-            "-c",
-            'import json; p="/etc/docker/daemon.json"; d=json.load(open(p)); d["live-restore"]=True; json.dump(d, open(p, "w"))',
-        )
-        guest_call(scratch.number, "systemctl", "reload", "docker")
-        guest_call(scratch.number, "zfs", "list", "-H", "-o", "name", self.dataset)
-
-    def seal(self) -> None:
-        for guest in (self.control, self.scratch):
-            self.check_owned(guest, guest_config(guest))
-            guest_call(
+    def seal(self, pool: Pool, guests: list[Guest]) -> None:
+        for guest in guests:
+            pool.tell(
                 guest,
-                "sh",
-                "-ec",
                 f"""
+set -e
 test -z "$(docker ps -aq)"
 test -z "$(docker volume ls -q)"
 test ! -e /opt/launchplane-odoo/deploy/odoo/.env
 test ! -e /root/.docker/config.json
 systemctl stop docker.socket docker.service containerd.service
-rm -f {LABEL} /etc/ssh/ssh_host_* /var/lib/dbus/machine-id /var/lib/systemd/random-seed /var/lib/docker/engine-id
+rm -f {ALLOCATION} /var/lib/dbus/machine-id /var/lib/systemd/random-seed /var/lib/docker/engine-id
 rm -f /var/lib/dhcp/*.leases /var/lib/dhcp/*.leases~
 truncate -s 0 /etc/machine-id
 """,
             )
-            host_call("pct", "stop", str(guest))
-            host_call("pct", "template", str(guest))
-            if guest_config(guest).get("template") != 1:
-                raise RuntimeError(f"CT {guest} did not become a stopped run template.")
+        pool.finish(*(pool.ask("POST", f"{pool.node}/lxc/{guest}/status/stop") for guest in self.guests))
+        for guest in self.guests:
+            pool.ask("POST", f"{pool.node}/lxc/{guest}/template")
+        deadline = time.monotonic() + 60
+        while any(pool.config(guest).get("template") != 1 for guest in self.guests):
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"Bed {self.control} did not become a run template.")
+            time.sleep(0.5)
 
     def check_owned(self, guest: int, config: dict[str, Any]) -> None:
-        expected_tags = {SEED_TAG, TEMPLATE_TAG} if self.seed else {BED_TAG, SEED_TAG, TEMPLATE_TAG}
-        if (
-            str(config.get("description", "")).removesuffix("\n") != self.description
-            or config.get("hostname") != self.hostname(guest)
-            or (not self.seed and config.get("template"))
-            or tags(config) - expected_tags
-            or (self.seed and config.get("template") and SEED_TAG not in tags(config))
-        ):
+        if {name: str(config.get(name, "")).strip() for name in ("hostname", "description")} != self.identity(guest):
             raise RuntimeError(f"Refusing to retire CT {guest}: allocation ownership could not be proved.")
 
-    def retire(self) -> None:
+    def retire(self, pool: Pool) -> None:
         with finish_retirement():
-            self.remove_owned_resources()
+            pool.settle(*self.guests)
+            guests = [guest for guest in self.guests if guest in pool.members()]
+            for guest in guests:
+                self.check_owned(guest, pool.config(guest))
+            running = [g for g in guests if pool.ask("GET", f"{pool.node}/lxc/{g}/status/current")["status"] != "stopped"]
+            pool.finish(*(pool.ask("POST", f"{pool.node}/lxc/{guest}/status/stop") for guest in running))
+            pool.finish(*(pool.ask("DELETE", f"{pool.node}/lxc/{guest}") for guest in guests))
+            disks = f"{pool.node}/storage/{pool.settings.storage}/content"
+            if set(self.guests) & pool.members() or any(pool.ask("GET", disks, vmid=guest) for guest in self.guests):
+                raise RuntimeError(f"Could not verify retirement of bed {self.control}.")
 
-    def remove_owned_resources(self) -> None:
-        in_use = hosts_in_use()
-        guests = [guest for guest in (self.control, self.scratch) if guest in in_use]
-        dataset = self.dataset in datasets_in_use()
-        for guest in guests:
-            self.check_owned(guest, guest_config(guest))
-        if dataset and host_call("zfs", "get", "-H", "-o", "value,source", ALLOCATION_PROPERTY, self.dataset).split() != [
-            self.label,
-            "local",
-        ]:
-            raise RuntimeError("Refusing to retire a dataset owned by another allocation.")
-        for guest in guests:
-            vmid = str(guest)
-            if host_call("pct", "status", vmid) != "status: stopped":
-                host_call("pct", "stop", vmid)
-            host_call("pct", "destroy", vmid)
-        if dataset:
-            host_call("zfs", "destroy", "-r", self.dataset)
-        if {self.control, self.scratch} & hosts_in_use() or self.dataset in datasets_in_use():
-            raise RuntimeError(f"Could not verify retirement of bed {self.control}.")
+
+# The caller holds the only booking, so every marked pair already in the pool was left by a run that died.
+def retire_abandoned(pool: Pool) -> None:
+    ours = range(PAIR_NUMBERS.start, PAIR_NUMBERS.stop)
+    pool.settle(*ours)
+    found: dict[tuple[bool, int], Pair] = {}
+    for guest in sorted(pool.members() & set(ours)):
+        config = pool.config(guest)
+        owner = str(config.get("description", "")).strip()
+        if owner.startswith(OWNER):
+            control = guest - guest % 2
+            found[bool(config.get("template")), control] = Pair(control, owner.removeprefix(OWNER))
+    for (_, control), pair in sorted(found.items()):
+        pair.retire(pool)
+        sys.stderr.write(f"Retired bed {control}, left by an earlier run.\n")
 
 
 @contextmanager
@@ -297,90 +349,100 @@ def commands() -> Iterator[str]:
         yield command.rstrip("\n")
 
 
-def make_pair(active: dict[int, Pair], templates: tuple[int, int]) -> None:
-    try:
-        number = free_pair()
-    except CapacityUnavailable as error:
-        if not active:
-            raise
-        emit({"busy": str(error)})
-        return
-    pair = Pair(number)
-    active[pair.control] = pair
-    sys.stderr.write(f"Allocating bed {pair.control} ({pair.label}) under the booking.\n")
-    try:
-        emit(pair.allocate(templates))
-    except (RuntimeError, ValueError, subprocess.SubprocessError) as error:
-        pair.retire()
-        active.pop(pair.control)
-        emit({"failed": str(error)})
+@dataclass
+class Run:
+    pool: Pool
+    active: dict[int, Pair] = field(default_factory=dict[int, Pair])
+    seed: Pair | None = None
+    guests: list[Guest] = field(default_factory=list[Guest])
+    sealed: bool = False
 
+    def prepare_seed(self) -> None:
+        self.seed = seed = Pair(self.pool.free_pair())
+        sys.stderr.write(f"Preparing image template {seed.control} ({seed.label}).\n")
+        reply = seed.build(self.pool)
+        self.guests = [Guest(**reply[role]) for role in ("control", "scratch")]  # pyright: ignore[reportCallIssue]
+        emit(reply)
 
-def retire_pair(active: dict[int, Pair], number: int, label: str) -> None:
-    pair = active.get(number)
-    if pair is not None and pair.label != label:
-        raise RuntimeError("Refusing a retirement for a different allocation under this booking.")
-    if pair is None:
-        if active:
+    def make_pair(self) -> None:
+        try:
+            pair = Pair(self.pool.free_pair())
+        except CapacityUnavailable as error:
+            if not self.active:
+                raise
+            emit({"busy": str(error)})
+            return
+        self.active[pair.control] = pair
+        sys.stderr.write(f"Allocating bed {pair.control} ({pair.label}) under the booking.\n")
+        try:
+            emit(pair.clone(self.pool, self.guests))
+        except FAILURES as error:
+            pair.retire(self.pool)
+            self.active.pop(pair.control)
+            emit({"failed": str(error)})
+
+    def retire_pair(self, number: int, label: str) -> None:
+        pair = self.active.get(number)
+        if pair is None or pair.label != label:
             raise RuntimeError("Refusing to retire a pair outside this booking's active allocations.")
-        pair = Pair(number, label)
-    pair.retire()
-    active.pop(number, None)
-    sys.stderr.write(f"Verified bed {pair.control} retired.\n")
-    emit("retired")
+        pair.retire(self.pool)
+        self.active.pop(number)
+        sys.stderr.write(f"Verified bed {number} retired.\n")
+        emit("retired")
+
+    def answer(self, command: str) -> None:
+        match command.split():
+            case ["ping"]:
+                return
+            case ["seed"] if self.seed is None:
+                self.prepare_seed()
+            case ["seal"] if self.seed is not None and not self.sealed:
+                self.seed.seal(self.pool, self.guests)
+                self.sealed = True
+                emit("sealed")
+            case ["allocate"] if self.sealed and len(self.active) < ACTIVE_PAIRS:
+                self.make_pair()
+            case ["retire", number, label]:
+                self.retire_pair(int(number), label)
+            case _:
+                raise RuntimeError("The booking does not allow that bed operation.")
+
+    def retire(self) -> None:
+        problems: list[Exception] = []
+        for pair in (*self.active.values(), *([self.seed] if self.seed else [])):
+            try:
+                pair.retire(self.pool)
+            except FAILURES as error:
+                problems.append(error)
+        if problems:
+            raise ExceptionGroup("Could not retire all throwaway pairs. The next run retires them.", problems)
 
 
-def serve() -> None:
+def serve(pool: Pool) -> None:
     for sig in BOOKING_SIGNALS:
         signal.signal(sig, interrupted)
-    active: dict[int, Pair] = {}
-    seed: Pair | None = None
-    templates = (CONTROL_TEMPLATE, SCRATCH_TEMPLATE)
+    retire_abandoned(pool)
+    run = Run(pool)
     sys.stdout.write("booked\n")
     sys.stdout.flush()
     try:
         for command in commands():
-            match command.split():
-                case ["ping"]:
-                    continue
-                case ["seed"] if not active and seed is None:
-                    ensure_capacity(ACTIVE_PAIRS)
-                    seed = Pair(free_pair(), seed=True)
-                    sys.stderr.write(f"Preparing image template {seed.control} ({seed.label}).\n")
-                    emit(seed.allocate())
-                case ["seal"] if seed is not None and templates == (CONTROL_TEMPLATE, SCRATCH_TEMPLATE):
-                    seed.seal()
-                    ensure_capacity(ACTIVE_PAIRS)
-                    templates = (seed.control, seed.scratch)
-                    emit("sealed")
-                case ["allocate"] if len(active) < ACTIVE_PAIRS and (seed is None or templates[0] == seed.control):
-                    make_pair(active, templates)
-                case ["retire", number, label] if active or seed is None:
-                    retire_pair(active, int(number), label)
-                case ["retire-seed", number, label] if not active and seed is None:
-                    Pair(int(number), label, seed=True).retire()
-                    emit("retired")
-                case _:
-                    raise RuntimeError("The booking does not allow that bed operation.")
+            run.answer(command)
     finally:
         signal.alarm(0)
         with finish_retirement():
-            retire_run(active, seed)
+            run.retire()
 
 
-def retire_run(active: dict[int, Pair], seed: Pair | None) -> None:
-    problems: list[Exception] = []
-    for pair in active.values():
+def main() -> None:
+    settings, identity = (Path(argument) for argument in sys.argv[1:])
+    with LOCK.open("a") as booking, TemporaryDirectory(prefix="lp-beds-") as folder:
         try:
-            pair.retire()
-        except (RuntimeError, ValueError, subprocess.SubprocessError) as error:
-            problems.append(error)
-    if problems:
-        raise ExceptionGroup("Could not retire all throwaway pairs.", problems)
-    if seed is not None:
-        seed.retire()
-        sys.stderr.write(f"Verified run template {seed.control} retired.\n")
+            fcntl.flock(booking, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            sys.exit("Another run holds the test servers.")
+        serve(Pool(PoolSettings.model_validate_json(settings.read_text()), identity, Path(folder)))
 
 
 if __name__ == "__main__":
-    serve()
+    main()

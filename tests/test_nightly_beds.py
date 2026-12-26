@@ -2,7 +2,6 @@ import json
 import sys
 from collections import Counter
 from http.client import IncompleteRead
-from io import StringIO
 from pathlib import Path
 from subprocess import PIPE, Popen, TimeoutExpired
 from threading import Barrier
@@ -10,6 +9,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from launchplane.guest_backup import GuestTask
 from tests import backup_fixture, bed, bed_host, nightly_beds
 from tests.backup_fixture import Bed
 from tests.bed_booking import run_while_booked
@@ -28,14 +28,17 @@ from tests.nightly_results import FullCollection, case_start_file, group_plan_fi
 
 def test_marked_scenario_has_its_own_group_and_other_cases_keep_their_order() -> None:
     module = "tests/test_example.py"
-    before, isolated, after = (f"{module}::test_{name}" for name in ("before", "isolated", "after"))
+    before, isolated, first, second, after = (
+        f"{module}::test_{name}" for name in ("before", "isolated", "first", "second", "after")
+    )
+    alone, shared = pytest.mark.isolated_bed.mark, pytest.mark.isolated_bed(shared_as="a_story").mark
     items = [
         Mock(spec=pytest.Item, nodeid=case, iter_markers=Mock(return_value=[]), get_closest_marker=Mock(return_value=marker))
-        for case, marker in ((before, None), (isolated, True), (after, None))
+        for case, marker in ((before, None), (isolated, alone), (first, shared), (second, shared), (after, None))
     ]
     collection = FullCollection()
     collection.pytest_collection_finish(Mock(spec=pytest.Session, items=items))
-    assert collection.groups == {module: [before, after], isolated: [isolated]}
+    assert collection.groups == {module: [before, after], isolated: [isolated], f"{module}::a_story": [first, second]}
 
 
 def test_group_plan_rejects_replacing_a_collected_case_with_a_duplicate(tmp_path: Path) -> None:
@@ -90,43 +93,114 @@ def test_checkpoint_timeout_preserves_worker_and_request_evidence(
     assert expected in notes
 
 
+class PretendPool(bed_host.Pool):
+    def __init__(self) -> None:
+        self.node = "/nodes/test"
+        self.settings = Mock(spec=bed_host.PoolSettings, pool="tests", storage="disks")
+        self.guests: dict[int, dict[str, object]] = {}
+        self.deleted: list[int] = []
+        self.memory, self.load = 1024**4, 1.0
+        self.host = Mock(active_tasks=Mock(return_value=[]))
+
+    def hold(self, pair: bed_host.Pair, **changes: object) -> None:
+        for guest in pair.guests:
+            self.guests[guest] = pair.identity(guest) | changes
+
+    def finish(self, *jobs: str) -> None:
+        assert not any(jobs)
+
+    def ask(self, method: str, path: str, **fields: str | int) -> object:
+        match method, path.removeprefix(f"{self.node}/").split("/"):
+            case "GET", ["status"]:
+                return {"memory": {"available": self.memory}, "loadavg": [str(self.load)], "cpuinfo": {"cpus": 100}}
+            case "GET", ["", "pools", _]:
+                return {"members": [{"vmid": guest} for guest in self.guests]}
+            case "GET", ["lxc", guest, "config"]:
+                return self.guests[int(guest)]
+            case "GET", ["lxc", _, "status", "current"]:
+                return {"status": "running"}
+            case "DELETE", ["lxc", guest]:
+                del self.guests[int(guest)]
+                self.deleted.append(int(guest))
+            case _:
+                pass
+        return []
+
+
 def test_host_retires_a_failed_allocation_and_preserves_the_booking_for_another_pair(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    failed = Mock(spec=bed_host.Pair(300))
-    failed.allocate.side_effect = RuntimeError("allocating interrupted")
-    pair = bed_host.Pair(300)
-    succeeding = Mock(spec=pair, control=pair.control, label=pair.label)
-    succeeding.allocate.return_value = {"control": 300}
-    monkeypatch.setattr(bed_host, "free_pair", Mock(return_value=300))
-    monkeypatch.setattr(bed_host, "Pair", Mock(side_effect=[failed, succeeding]))
-    monkeypatch.setattr(bed_host.sys, "stdin", StringIO(f"allocate\nping\nallocate\nretire {pair.control} {pair.label}\n"))
-    monkeypatch.setattr(bed_host.signal, "signal", Mock())
-    monkeypatch.setattr(bed_host.signal, "alarm", Mock())
-    bed_host.serve()
-    failed.retire.assert_called_once_with()
-    succeeding.retire.assert_called_once_with()
-    first, *replies = capsys.readouterr().out.splitlines()
-    assert first == "booked"
-    assert [json.loads(reply) for reply in replies] == [
-        {"failed": "allocating interrupted"},
-        {"control": 300},
-        "retired",
-    ]
+    pool = PretendPool()
+    label = "65f587fd-40f0-4c17-a93b-5b6b4180d2c0"
+    seed = bed_host.Pair(410)
+    pool.hold(seed, template=1)
+    run = bed_host.Run(pool, seed=seed, sealed=True)
+    attempts = iter([RuntimeError("allocating interrupted"), None])
+
+    def clone(pair: bed_host.Pair, _pool: bed_host.Pool, _sources: list[Guest]) -> dict[str, object]:
+        pool.hold(pair)
+        if problem := next(attempts):
+            raise problem
+        return {"control": pair.control}
+
+    monkeypatch.setattr(bed_host.Pair, "clone", clone)
+    monkeypatch.setattr(bed_host, "uuid4", Mock(return_value=label))
+    for command in ("allocate", "ping", "allocate"):
+        run.answer(command)
+    assert set(pool.guests) == {410, 411, 412, 413}
+    run.answer(f"retire 412 {label}")
+    replies = [json.loads(reply) for reply in capsys.readouterr().out.splitlines()]
+    assert replies == [{"failed": "allocating interrupted"}, {"control": 412}, "retired"]
+    assert pool.deleted == [412, 413, 412, 413]
 
 
-def test_retirement_refuses_to_touch_any_guest_when_the_other_guest_lost_ownership(monkeypatch: pytest.MonkeyPatch) -> None:
-    pair = bed_host.Pair(300)
-    control = {"description": pair.description, "hostname": pair.hostname(300), "tags": bed_host.BED_TAG}
-    scratch = control | {"description": "Another allocation", "hostname": pair.hostname(301)}
-    monkeypatch.setattr(bed_host, "hosts_in_use", Mock(return_value={300, 301}))
-    monkeypatch.setattr(bed_host, "datasets_in_use", Mock(return_value={pair.dataset}))
-    monkeypatch.setattr(bed_host, "guest_config", Mock(side_effect=[control, scratch]))
-    commands = Mock()
-    monkeypatch.setattr(bed_host, "host_call", commands)
+def test_retirement_waits_for_a_clone_that_proxmox_is_still_making(monkeypatch: pytest.MonkeyPatch) -> None:
+    pool, pair = PretendPool(), bed_host.Pair(412)
+
+    def active_tasks() -> list[GuestTask]:
+        if pool.guests:
+            return []
+        pool.hold(pair)
+        return [GuestTask(id="412", type="vzclone")]
+
+    pool.host = Mock(active_tasks=active_tasks)
+    monkeypatch.setattr(bed_host.time, "sleep", Mock())
+    pair.retire(pool)
+    assert pool.deleted == [412, 413]
+
+
+def test_retirement_refuses_to_touch_any_guest_when_the_other_guest_lost_ownership() -> None:
+    pool, pair = PretendPool(), bed_host.Pair(410)
+    pool.hold(pair)
+    pool.guests[411]["description"] = "Another allocation"
     with pytest.raises(RuntimeError, match="ownership"):
-        pair.retire()
-    commands.assert_not_called()
+        pair.retire(pool)
+    assert not pool.deleted
+
+
+def test_a_new_run_removes_a_dead_runs_pairs_before_their_template_and_leaves_every_other_guest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pool, late = PretendPool(), bed_host.Pair(412)
+    pool.hold(bed_host.Pair(410), template=1)
+
+    cloning = iter([[GuestTask(id="410", type="vzclone")]])
+
+    def active_tasks() -> list[GuestTask]:
+        if running := next(cloning, list[GuestTask]()):
+            pool.hold(late)
+        return running
+
+    pool.host = Mock(active_tasks=active_tasks)
+    monkeypatch.setattr(bed_host.time, "sleep", Mock())
+    others: dict[int, dict[str, object]] = {
+        400: {"hostname": "access", "description": "Launchplane bed lookalike"},
+        498: {"hostname": "someone-else", "description": "Another test"},
+    }
+    pool.guests |= others
+    bed_host.retire_abandoned(pool)
+    assert pool.guests == others
+    assert pool.deleted == [412, 413, 410, 411]
 
 
 @pytest.mark.parametrize(
@@ -342,13 +416,13 @@ def test_queue_ranks_groups_by_the_sum_of_the_previous_case_phases(tmp_path: Pat
     assert longest_first([short, heavy], measurements) == [heavy, short]
 
 
-def test_capacity_counts_only_pairs_that_have_yet_to_start(monkeypatch: pytest.MonkeyPatch) -> None:
-    between_one_and_two = bed_host.RESERVE_KIB + bed_host.PAIR_BUDGET_KIB * 3 // 2
-    monkeypatch.setattr(bed_host, "available_memory", Mock(return_value=between_one_and_two))
-    monkeypatch.setattr(bed_host, "guest_config", Mock(return_value={"template": 1, "tags": bed_host.TEMPLATE_TAG}))
-    bed_host.ensure_capacity(1)
+@pytest.mark.parametrize("shortage", [{"memory": 8 * 1024**3}, {"load": 90.0}])
+def test_a_host_short_of_memory_or_busy_admits_no_new_pair(shortage: dict[str, float]) -> None:
+    pool = PretendPool()
+    assert pool.free_pair() == 410
+    vars(pool).update(shortage)
     with pytest.raises(bed_host.CapacityUnavailable):
-        bed_host.ensure_capacity(2)
+        pool.free_pair()
 
 
 def test_waiting_for_headroom_does_not_consume_a_group_or_an_allocation(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -368,13 +442,15 @@ def test_qualifying_batches_balance_whole_modules_and_preserve_collection_order(
     heavy = Group("tests/test_heavy.py", ["heavy"])
     medium = Group("tests/test_medium.py", ["medium"])
     disruptive = Group("tests/test_light.py::test_disruptive", ["disruptive"])
+    small = Group("tests/test_small.py", ["small"])
     groups = qualification_groups(
-        [light, heavy, disruptive, medium],
-        {"light-first": 1, "light-second": 1, "heavy": 8, "medium": 6, "disruptive": 4},
+        [light, heavy, disruptive, medium, small],
+        {"light-first": 1, "light-second": 1, "heavy": 8, "medium": 6, "small": 5, "disruptive": 4},
     )
     assert [group.cases for group in groups] == [
         ["heavy"],
-        ["light-first", "light-second", "medium"],
+        ["light-first", "light-second", "small"],
+        ["medium"],
         disruptive.cases,
     ]
 
