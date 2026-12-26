@@ -176,8 +176,11 @@ release, made while the old site's route already serves.
 1. Declare its [private settings](../README.md#move-production-settings) and have the host operator place the files.
 2. Put the lane proxy in front of the old site, as above, with `web_port`, `health` and `"events": false`
    for its own listener. Rerun `stage` if someone changes the staged route.
-3. Register the site as **Live**, the default for a site already in use. Put the build the old site runs on
-   Testing and request the release. Testing needs another server: `stage` refuses one that already has a lane.
+3. Register the site as **Live**, the default for a site already in use, with **Host** set to the production server.
+   Then an administrator posts `{"sizing": null}` to `/lanes/<product>/production/settings`. That records where
+   production runs, and nothing moves it afterward, so check **Host** first.
+4. Assign Testing to another server, because `stage` refuses one that already has a lane. Put the build the old site
+   runs on Testing and request the release.
 
 Compare the old container's variable names with `production_settings` first. Launchplane refuses a declared file that is
 missing. It cannot know about a variable nobody declared, and the page can pass its check while the forms fail.
@@ -185,10 +188,17 @@ missing. It cannot know about a variable nobody declared, and the page can pass 
 GitHub keeps a run's publishing manifest for 90 days by default. After that Launchplane cannot verify the run. For an
 older build, leave `publisher` out of the description until the takeover is done and name the build as
 `{"build": "<image>@<digest>"}`. Launchplane signs in to the registry only for a run, so have the host operator pull a
-private image on the Testing server first.
+private image on the Testing server first. After adding `publisher`, start the next release through the API with
+`release_changes`. The site page cannot tell what changed since a build it never saw a run for.
 
-A production host without `uv` can run the front proxy step from Launchplane's own image. Give it host networking, the
-Docker socket and the `docker` command, and pass `/dev/stdin` as the settings file.
+A production host without `uv` can run `stage` and `check` from Launchplane's own image:
+
+```sh
+docker run --rm -i --user 0 --network host \
+  -v /var/run/docker.sock:/var/run/docker.sock -v /usr/bin/docker:/usr/local/bin/docker:ro \
+  --entrypoint /venv/bin/python LAUNCHPLANE_IMAGE \
+  -m launchplane.prepare_serving_route stage /dev/stdin < site.json
+```
 
 The review holds the old site's exact route and build. If either changes, request a new review. The old site must be one
 container on the production host, or a Swarm service that runs one there. Launchplane refuses one that keeps files in a
