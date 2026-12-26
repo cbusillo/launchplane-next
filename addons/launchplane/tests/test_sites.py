@@ -234,22 +234,22 @@ class TestSites(TransactionCase):
             self.assertEqual(site.site_progress, self.recovery.LIVE_UNKNOWN)
             self.assertEqual(site.site_backups, "Verified backup")
 
-    def test_rollback_row_survives_a_run_of_newer_failed_attempts(self) -> None:
+    def test_the_running_and_rollback_rows_survive_a_run_of_newer_failed_attempts(self) -> None:
         jobs: Any = self.env["launchplane.request"].create(
             [
                 {"product_id": self.site.id, "product": self.site.name, "work": Work.MOVE, "lane": "production", "stands": state}
-                for state in ("done", *["failed"] * 41)
+                for state in ("done", "done", *["failed"] * 41)
             ]
         )
-        target = jobs[0]
-        reading = MagicMock(return_value={"site_return": target.id})
+        target, live = jobs[:2]
+        reading = MagicMock(return_value={"site_return": target.id, "site_running": live.id})
         site = self.site.with_user(self.admin).with_context(site_reading=self.site.id)
         with (
             patch.multiple(self.sites, request=True, signed_in_director=lambda: True, backups=MagicMock(return_value="")),
             patch.object(self.sites.inventory, "read_snapshot", return_value=None),
             patch.object(type(site), "_director_reading", reading),
         ):
-            self.assertIn(target.id, site.site_updates.ids)
+            self.assertLessEqual({target.id, live.id}, set(site.site_updates.ids))
             self.assertEqual(site.site_return, target.id)
 
     def test_a_resumed_update_cannot_show_an_earlier_or_unanswered_opening(self) -> None:

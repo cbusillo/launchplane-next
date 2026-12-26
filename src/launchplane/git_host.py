@@ -352,7 +352,7 @@ def explain_refusal(error: RequestFailed, repository: str, *, signed_in: bool) -
         resets = datetime.fromtimestamp(int(headers.get("x-ratelimit-reset", 0)), UTC)
         return f"GitHub's hourly limit is used up until {eastern_time(resets, datetime.now(UTC))}."
     if status in (HTTPStatus.FORBIDDEN, HTTPStatus.UNPROCESSABLE_ENTITY) and signed_in:
-        return f"It may not read {repository} on GitHub. Its GitHub App needs read access to Actions, Contents and Pull requests."
+        return f"Its GitHub App can't read {repository}. The App needs read access to Actions, Contents and Pull requests."
     if status == HTTPStatus.UNAUTHORIZED:
         return "GitHub did not accept the sign-in of Launchplane's GitHub App."
     if status == HTTPStatus.NOT_FOUND:

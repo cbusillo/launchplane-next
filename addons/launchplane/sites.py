@@ -36,7 +36,7 @@ from .operations import OperationsUnavailable, Reply, call_operation
 from .people import is_director
 from .production_secrets import worker_settings
 from .release_reviews import review_expired
-from .release_start import read_release
+from .release_start import RELEASE_LANES, read_release
 from .reports import LIVE, Product
 from .requests import MoveRequest, records
 from .reviews import ReleaseReview, client_reviews, current_review
@@ -95,8 +95,6 @@ def describe_update(release: dict[str, Any]) -> str:
     changes = str(release.get("changes") or "").splitlines()
     if not release.get("newest"):
         return str(release["blocked"])
-    if release.get("live") == recovery.LIVE_UNKNOWN:
-        return "Launchplane can't tell if this update is new, because it can't tell which version is running."
     if not changes:
         return "An update is ready. Launchplane can't tell what it changes."
     more = [f"And {len(changes) - SHOWN_CHANGES} more."] if len(changes) > SHOWN_CHANGES else []
@@ -160,6 +158,7 @@ class Site(models.Model):
     site_unread = fields.Char(compute="_compute_check", groups="base.group_system")
     site_update = fields.Text(compute="_compute_update", groups="base.group_system")
     site_update_ready = fields.Boolean(compute="_compute_update", groups="base.group_system")
+    site_update_request = fields.Integer(compute="_compute_update", groups="base.group_system")
     site_alias = fields.Char(compute="_compute_check", groups="base.group_system")
     site_keys = fields.Text(compute="_compute_check", groups="base.group_system")
     site_director = fields.Boolean(compute="_compute_check", groups="base.group_system")
@@ -169,6 +168,7 @@ class Site(models.Model):
     site_read = fields.Boolean(compute="_compute_site")
     site_updates = fields.Many2many("launchplane.request", compute="_compute_site")
     site_review = fields.Integer(compute="_compute_site")
+    site_work = fields.Char(compute="_compute_site")
     site_decide = fields.Boolean(compute="_compute_site")
     site_live = fields.Char(compute="_compute_site")
     site_progress = fields.Char(compute="_compute_site")
@@ -251,20 +251,22 @@ class Site(models.Model):
                     values["site_progress"] = recovery.LIVE_UNKNOWN
                 if director:
                     values["site_backups"] = backups(product, snapshot)
-                    if old := values["site_return"]:
-                        values["site_updates"] |= records(self.env, MoveRequest).browse(old)
+                shown = [number for number in (values["site_running"], values["site_return"]) if number]
+                values["site_updates"] |= records(self.env, MoveRequest).browse(shown)
             site.update(values)
 
     @api.depends_context("site_update_reading", "uid")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
     def _compute_update(self) -> None:
         for site in self:
             director = bool(request and signed_in_director())
-            site.site_update, site.site_update_ready = "Checking for an update…" if director else False, False
+            site.site_update = "Checking for an update…" if director else False
+            site.site_update_ready = site.site_update_request = False
             if director and self.env.context.get("site_update_reading") == site.id:  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
                 release = read_release(records(self.env, Product).browse(site.ids))
-                working = records(self.env, MoveRequest).browse(release.get("request_id") or []).lane == "production"
-                site.site_update = False if working else describe_update(release)
+                working = records(self.env, MoveRequest).browse(release.get("request_id") or [])
+                site.site_update = False if working.lane == "production" else describe_update(release)
                 site.site_update_ready = bool(release.get("run"))
+                site.site_update_request = working.id
 
     def _visible_version(self, product: Product, snapshot: inventory.Snapshot) -> dict[str, Any]:
         check = observe(snapshot).checks.get((self.ids[0], "production"))
@@ -307,7 +309,21 @@ class Site(models.Model):
         if actionable(review):
             waiting = histories.search([("id", "=", review["testing_id"].id)])
             decide = self["client_id"] == self.env.user["partner_id"] and review in client_reviews(self.env)
-        return {"site_updates": waiting | rows, "site_review": waiting.id, "site_decide": decide, "site_read": True}
+        newest = histories.search([("product_id", "=", self.id), ("lane", "in", RELEASE_LANES)], order="id desc", limit=1)
+        return {
+            "site_updates": waiting | rows,
+            "site_review": waiting.id,
+            "site_decide": decide,
+            "site_work": f"{newest.id}/{newest.stands}",
+            "site_read": True,
+        }
+
+    def action_update_progress(self) -> dict[str, Any]:
+        cast(recovery.SiteActions, self)._check_director()  # pyright: ignore[reportPrivateUsage]
+        release = read_release(records(self.env, Product).browse(self.ids))
+        if not release.get("request_id"):
+            raise UserError(describe_update(release))
+        return recovery.open_form("launchplane.request", release["request_id"], "Update progress")
 
     def action_refresh(self) -> dict[str, Any]:
         cast(recovery.SiteActions, self)._check_director()  # pyright: ignore[reportPrivateUsage]

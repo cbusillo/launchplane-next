@@ -38,6 +38,8 @@ from .store import RequestStore, was_review_testing_replaced
 
 RELEASE_LANES = ("testing", "production")
 NOTHING_TO_TEST = "nothing for the client to test"
+CHANGE_LABEL = "Client change: "
+UNSURE = "Launchplane can't tell if an update is ready."
 
 
 @dataclass(frozen=True)
@@ -70,14 +72,15 @@ def summarize(changes: tuple[MergedChange, ...]) -> str:
     titles = [note_title(client_note(change.body)) or change.title for change in changes]
     seen = [title for title in titles if not title.casefold().startswith(NOTHING_TO_TEST)]
     text = "\n".join(seen) or ("Behind-the-scenes work only." if titles else "")
-    return text if len(text) <= REVIEW_LIMIT else text[:REVIEW_LIMIT].rpartition("\n")[0]
+    limit = REVIEW_LIMIT - len(CHANGE_LABEL)
+    return text if len(text) <= limit else text[:limit].rpartition("\n")[0]
 
 
 def describe_next_step(product: Product) -> str:
     client = product["client_id"]
     first = "The practice copy gets it first."
     if not has_standing_acceptance(product):
-        return f"{first} When its checks pass, {client.display_name} gets the review. The live site changes only after they accept."
+        return f"{first} When its checks pass, {client.display_name} gets the review. It goes live only after they accept."
     after_hours = product.production_use != PRELAUNCH and client["launchplane_release_calendar_id"]
     when = "outside business hours" if after_hours else "right away"
     if is_bot(product):
@@ -144,10 +147,14 @@ def waiting_work(product: Product) -> dict[str, object]:
 def newest_release(product: Product, live: LiveVersion) -> dict[str, object]:
     source = RequestStore.description(product).publishing_source
     if source is None:
-        return {"blocked": "Launchplane can't tell if an update is ready. No build workflow is set up here."}
+        return {"blocked": f"{UNSURE} No build workflow is set up here."}
+    if live.shown == LIVE_UNKNOWN and product.production_use == LIVE:
+        return {"blocked": f"{UNSURE} It can't tell which version is running."}
     update = newest_update(source, live.run)
+    if update is None:
+        return {"blocked": f"{UNSURE} No finished build was found."}
     first_live = product.production_use == FIRST_LIVE_RELEASE
-    if update is None or not (first_live or (update.newer and update.build != live.build)):
+    if not (first_live or (update.newer and update.build != live.build)):
         return {"blocked": f"The {'bot' if is_bot(product) else 'site'} is up to date."}
     if answered := client_answer(product, update.build):
         return answered
@@ -164,7 +171,7 @@ def read_release(product: Product) -> dict[str, Any]:
         shown["live"] = live.shown
         return shown | (waiting_work(product) or newest_release(product, live))
     except (ContainerHostError, GitHostError, InventoryUnavailable, ProductError) as error:
-        return shown | {"blocked": f"Launchplane can't tell if an update is ready. {error}"}
+        return shown | {"blocked": f"{UNSURE} {error}"}
 
 
 class ReleaseProduct(models.Model):
@@ -197,7 +204,7 @@ class ReleaseStart(models.TransientModel):
         self.ensure_one()
         if not self.run or not self.key:
             raise UserError(self.blocked or self.env._("Open Release an update again."))  # pyright: ignore[reportUnknownMemberType]
-        changes = f"Client change: {self.changes.strip()}" if self.changes and self.changes.strip() else ""
+        changes = f"{CHANGE_LABEL}{self.changes.strip()}" if self.changes and self.changes.strip() else ""
         asked = Asked(product=self["product_id"].name, lane="testing", work=Work.MOVE, run=int(self.run), release_changes=changes)
         reply = admit_request(self.env, asked, self.key)
         answer = json.loads(reply.get_data())  # pyright: ignore[reportUnknownMemberType]

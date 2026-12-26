@@ -182,7 +182,7 @@ class TestReleaseStart(HttpCase):
         params: dict[str, Any] = {
             "model": "launchplane.product",
             "method": "read",
-            "args": [product.ids, ["site_update", "site_update_ready"]],
+            "args": [product.ids, ["site_update", "site_update_ready", "site_update_request"]],
             "kwargs": {"context": {"site_update_reading": product.ids[0]}},
         }
         payload: dict[str, Any] = {"jsonrpc": "2.0", "method": "call", "id": 1, "params": params}
@@ -200,7 +200,10 @@ class TestReleaseStart(HttpCase):
             self.assertFalse(held["site_update_ready"])
             self.bot.releases_held = False
             newest.return_value = None
+            unverified = self._top_line(self.bot)
+            newest.return_value = replace(UPDATE, newer=False)
             current = self._top_line(self.bot)
+            self.assertNotEqual(unverified["site_update"], current["site_update"])
             newest.side_effect = GitHostError("owner/bot is not shared with the App.")
             unknown = self._top_line(self.bot)
             self.assertIn("owner/bot is not shared with the App.", unknown["site_update"])
@@ -210,8 +213,25 @@ class TestReleaseStart(HttpCase):
     def test_an_unknown_running_version_never_reads_as_an_update_that_is_ready(self) -> None:
         with self._live(self.bot):
             ready = self._top_line(self.bot)["site_update"].split(".")[0]
+            self.bot.sudo().production_use = "live"
             with patch.object(release_start, "observe", return_value=Observed(checks={})):
-                self.assertNotIn(ready, self._top_line(self.bot)["site_update"])
+                unknown = self._top_line(self.bot)
+                self.assertNotIn(ready, unknown["site_update"])
+                self.assertFalse(unknown["site_update_ready"])
+                self._refuses_to_start(self.bot)
+
+    def test_testing_work_under_way_keeps_its_progress_one_press_away(self) -> None:
+        with self._live(self.bot):
+            self._press(self._open(self.bot))
+            self.assertEqual(self._top_line(self.bot)["site_update_request"], self._releases(self.bot).id)
+            opened = self._call("launchplane.product", "action_update_progress", self.bot.ids[0])["result"]
+            self.assertEqual(opened["res_id"], self._releases(self.bot).id)
+
+    def test_the_longest_generated_summary_can_still_be_sent(self) -> None:
+        many = tuple(MergedChange("Longer opening hours " * 5, "") for _ in range(60))
+        with self._live(self.bot, replace(UPDATE, changes=many)):
+            self._press(self._open(self.bot))
+            self.assertTrue(self._releases(self.bot))
 
     def test_a_long_list_of_changes_says_how_many_it_leaves_out(self) -> None:
         many = tuple(MergedChange(f"Change {number}", "") for number in range(9))

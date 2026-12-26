@@ -2,7 +2,7 @@ import { expect, test } from "@odoo/hoot";
 import { advanceTime, animationFrame, waitFor } from "@odoo/hoot-dom";
 import { defineMailModels } from "@mail/../tests/mail_test_helpers";
 import { AlertDialog } from "@web/core/confirmation_dialog/confirmation_dialog";
-import { defineModels, fields, getService, models, mountView, onRpc } from "@web/../tests/web_test_helpers";
+import { defineModels, fields, getService, MockServer, models, mountView, onRpc } from "@web/../tests/web_test_helpers";
 import "@launchplane/recovery/recovery";
 
 class Site extends models.Model {
@@ -12,15 +12,18 @@ class Site extends models.Model {
     site_update = fields.Text();
     site_update_ready = fields.Boolean();
     site_running = fields.Integer();
+    site_now = fields.Char();
+    site_work = fields.Char();
+    site_update_request = fields.Integer();
     releases_held = fields.Boolean();
-    _records = [{ id: 1, site_check: "Up · Checked 3:00 PM ET", site_unread: false, site_update: "Checking", site_update_ready: false, site_running: 7, releases_held: false }];
+    _records = [{ id: 1, site_check: "Up · Checked 3:00 PM ET", site_unread: false, site_update: "Checking", site_update_ready: false, site_running: 7, site_now: "Not answering", site_work: "7/done", site_update_request: 0, releases_held: false }];
 }
 
 defineMailModels();
 defineModels([Site]);
 
 const arch = /* language=XML */ `<form js_class="launchplane_work" edit="0">
-    <field name="site_check"/><field name="site_unread"/><field name="site_running"/><field name="releases_held"/>
+    <field name="site_check"/><field name="site_unread"/><field name="site_running"/><field name="site_now"/><field name="site_work"/><field name="site_update_request"/><field name="releases_held"/>
     <field name="site_update"/><button name="start" type="object" string="Start" invisible="not site_update_ready"/>
     <field name="site_update_ready" invisible="1"/>
 </form>`;
@@ -41,7 +44,7 @@ test("an open page keeps its check current behind a dialog and never blames the 
             }
             return `Up · Checked 3:0${minute} PM ET`;
         },
-        update: () => ({ site_update: "Up to date", site_update_ready: false }),
+        update: () => ({ site_update: "Up to date", site_update_ready: false, site_update_request: 0 }),
     });
     await mountView({ type: "form", resModel: "launchplane.product", resId: 1, arch });
     getService("dialog").add(AlertDialog, { title: "Open", body: "Typing here" });
@@ -52,6 +55,7 @@ test("an open page keeps its check current behind a dialog and never blames the 
         expect(".o_field_widget[name=site_check]").toHaveText(`Up · Checked 3:0${minute} PM ET`);
     }
     expect(".o_dialog").toHaveCount(1);
+    expect(".o_field_widget[name=site_now]").toHaveText("");
     silent = true;
     await advanceTime(120_000);
     await animationFrame();
@@ -67,7 +71,7 @@ test("the update answer arrives after the page and is not asked for on every ref
         update: async () => {
             asked++;
             await waiting.promise;
-            return { site_update: "An update is ready", site_update_ready: true };
+            return { site_update: "An update is ready", site_update_ready: true, site_update_request: 0 };
         },
     });
     await mountView({ type: "form", resModel: "launchplane.product", resId: 1, arch });
@@ -82,4 +86,8 @@ test("the update answer arrives after the page and is not asked for on every ref
     await animationFrame();
     expect("button[name=start]").toHaveCount(1);
     expect(asked).toBe(1);
+    MockServer.env["launchplane.product"].write([1], { site_work: "8/working" });
+    await advanceTime(31_000);
+    await animationFrame();
+    expect(asked).toBe(2);
 });

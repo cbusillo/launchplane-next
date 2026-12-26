@@ -177,11 +177,11 @@ class WorkForm extends FormController {
             update = asked;
             let values;
             try {
-                [values] = await orm.silent.read("launchplane.product", [id], ["site_update", "site_update_ready"], {
+                [values] = await orm.silent.read("launchplane.product", [id], ["site_update", "site_update_ready", "site_update_request"], {
                     context: { site_update_reading: id },
                 });
             } catch {
-                values = { site_update: _t("Launchplane can't tell if an update is ready. Reload this page."), site_update_ready: false };
+                values = { site_update: _t("Launchplane can't tell if an update is ready. Reload this page."), site_update_ready: false, site_update_request: 0 };
             }
             if (update === asked) {
                 delete values.id;
@@ -196,7 +196,11 @@ class WorkForm extends FormController {
                     const [{ site_check }] = await orm.silent.read("launchplane.product", [id], ["site_check"]);
                     show(id, { site_check, site_unread: false });
                 }
-                if (document.querySelector(".o_dialog") || this.model.root !== asked) {
+                if (this.model.root !== asked) {
+                    return;
+                }
+                if (document.querySelector(".o_dialog")) {
+                    show(id, { site_now: false });
                     return;
                 }
                 await this.model.load({ context: { ...asked.context, site_reading: id } });
@@ -207,8 +211,8 @@ class WorkForm extends FormController {
             if (!("site_update" in this.model.root.data)) {
                 return;
             }
-            const { site_running, releases_held } = this.model.root.data;
-            const state = `${site_running}/${releases_held}`;
+            const { site_running, site_review, site_work, releases_held } = this.model.root.data;
+            const state = [site_running, site_review, site_work, releases_held].join();
             update.state ??= state;
             if (update.id !== id || update.state !== state) {
                 void lookForUpdate(id, state);

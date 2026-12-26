@@ -7,13 +7,14 @@
                 <sheet>
                     <field name="site_read" invisible="1"/>
                     <field name="site_running" invisible="1"/>
+                    <field name="site_work" invisible="1"/>
                     <field name="site_return" invisible="1"/>
                     <field name="site_review" invisible="1"/>
                     <field name="site_decide" invisible="1"/>
                     <div class="d-flex flex-wrap align-items-center gap-2 mb-2">
                         <h1 class="mb-0"><field name="display_name" class="mb-0"/></h1>
                         <field name="site_now" groups="base.group_system" widget="badge" invisible="not site_now"
-                               decoration-danger="site_now == 'Not answering'"/>
+                               decoration-danger="not site_unread and site_now == 'Not answering'"/>
                         <field name="site_check" groups="base.group_system" widget="badge" invisible="not site_check or site_now"
                                decoration-success="not site_unread and site_check and 'Up ·' in site_check"
                                decoration-danger="not site_unread and site_check and 'Down ·' in site_check"
@@ -32,6 +33,8 @@
                         <field name="site_update_ready" invisible="1"/>
                         <button name="action_release_update" type="object" string="Release an update" class="btn-primary"
                                 invisible="not site_update_ready"/>
+                        <field name="site_update_request" invisible="1"/>
+                        <button name="action_update_progress" type="object" string="View progress" invisible="not site_update_request"/>
                     </div>
                     <div class="d-flex align-items-center gap-2 flex-wrap mb-3"
                          invisible="not (site_hotfix or site_stop or site_retry or site_details or site_requests or site_testing)">

@@ -707,11 +707,11 @@ def note_line(parts: list[Token]) -> str:
     return "".join(text)
 
 
-CLIENT_CHANGE = re.compile(r"(?im)^(?:[-*+] )?client change:\s*(\S)")
+CLIENT_CHANGE = re.compile(r"(?im)^(?:[-*+] )?client change:\s*(?=\S)")
 
 
 def without_form_words(text: str) -> str:
-    return CLIENT_CHANGE.sub(lambda found: found[1].upper(), text)
+    return CLIENT_CHANGE.sub("", text)
 
 
 def client_note(body: str) -> str:
