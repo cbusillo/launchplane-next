@@ -45,8 +45,8 @@ function recoveryAction(env, { params }) {
 
     function showError(message, code) {
         const title = code === "cancel_too_late"
-            ? _t("Too late to cancel")
-            : params.decision === "stop" ? _t("Could not cancel rollback")
+            ? _t("Too late to stop")
+            : params.decision === "stop" ? _t("Could not stop going back")
                 : params.decision === "retry" ? _t("Could not start retry") : _t("Could not start production request");
         dialogs.add(AlertDialog, {
             title,
@@ -134,14 +134,14 @@ function recoveryAction(env, { params }) {
         });
     } else {
         dialogs.add(ConfirmationDialog, {
-            title: _t("Cancel rollback"),
-            body: `${current}\n${_t("Rollback target: %s.", params.target)}\n\n${_t(
-                "If the rollback stops in time, the current version and today’s data stay in place."
+            title: _t("Stop going back"),
+            body: `${current}\n${_t("Going back to %s.", params.target)}\n\n${_t(
+                "If you stop in time, the current version and today’s data stay in place."
             )}`,
             confirm: submit,
-            confirmLabel: _t("Cancel rollback"),
+            confirmLabel: _t("Stop going back"),
             cancel: () => {},
-            cancelLabel: _t("Keep rolling back"),
+            cancelLabel: cancel,
         });
     }
 }

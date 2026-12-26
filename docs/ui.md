@@ -6,7 +6,7 @@ Launchplane is an Odoo app. Every screen follows these rules. They come from the
 
 The home screen is a dashboard, not a to-do list.
 
-- Four number tiles sit at the top: Production state, live and serving count, releases since the person last looked, and releases awaiting approval.
+- Home shows production status and, after the first visit, changes since the previous look. The serving count appears when every live site has a fresh Healthy or Down result. Only the watch fixture supplies an approval count.
 - Below them, one row per product, in a fixed order. Columns: Preview, Testing, Production (the widest), and Needs you on the right edge. Each row shows the product's kind and Client under its name, and a week of production uptime as a small line.
 - Under the product name, Prelaunch and First live release identify sites still preparing for real use. The production check shows whether the site answers independently.
 - A row opens its site. The issue, failed update and question links stay on Home.
@@ -19,7 +19,7 @@ A site opens on the last check with its age. The current version and recovery ac
 
 **Activity** brings waiting and past updates together. **Review and accept** opens the existing decision page for the person who can accept. **Go back** appears on the eligible earlier version. Check both versions in the confirmation. Visitors see Back soon during the change. **Pause updates** holds new releases until **Resume updates**.
 
-The **Backups** tab shows verified server copies still listed for the assigned guest or a matching backup report for the main server. A server verification does not prove a successful restore. Home leaves the main server’s backup warning out of other live servers. The **Keys** tab lists names and opens the existing replacement page. Refreshing the **Practice copy** replaces changes made there.
+The **Backups** tab shows verified server copies still listed for the assigned guest or a matching backup report for the main server. A server verification does not prove a successful restore. Home leaves the main server’s backup warning out of other live servers. The **Passwords and keys** tab lists names and opens the existing replacement page. Refreshing the **Practice copy** replaces changes made there.
 
 The Client can see their own updates and the running version when it can be verified. The public check, private settings and administrative controls stay restricted.
 
@@ -96,8 +96,7 @@ The ages, ticket totals, release summaries, seven-day uptime,
 and illustrated action buttons in the watch fixture come from revision 4.
 The illustrated buttons and links have no effect. The ordinary dashboard shows
 recorded questions, recent release results, backups and current lane health.
-Its live count and week lines need their own observations
-before they can be shown. The watch viewer follows the operating system's light or dark appearance.
+The week lines need their own observations before they can be shown. The watch viewer follows the operating system's light or dark appearance.
 
 ## Capture a screen
 

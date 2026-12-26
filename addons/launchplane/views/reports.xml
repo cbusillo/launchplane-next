@@ -26,25 +26,25 @@
                     <div class="d-flex align-items-center gap-2 flex-wrap mb-3"
                          invisible="not (site_hotfix or site_stop or site_retry or site_details or site_requests or site_testing)">
                         <button name="action_hotfix" type="object" string="Start hotfix" class="btn-primary" invisible="not site_hotfix"/>
-                        <button name="action_cancel_rollback" type="object" string="Cancel rollback" invisible="not site_stop"/>
+                        <button name="action_cancel_rollback" type="object" string="Stop going back" invisible="not site_stop"/>
                         <button name="action_retry_rollback" type="object" class="btn-primary" invisible="not site_retry">
                             <field name="site_retry"/>
                         </button>
-                        <button name="action_testing" type="object" string="Open Testing" invisible="not site_testing"/>
+                        <button name="action_testing" type="object" string="Open practice copy" invisible="not site_testing"/>
                         <button name="action_details" type="object" string="View details" class="btn-link" invisible="not site_details"/>
                         <button name="action_details" type="object" string="Open Requests" invisible="not site_requests"/>
                         <field name="site_details" invisible="1"/>
                     </div>
                     <notebook>
-                        <page string="Activity" name="activity">
+                        <page class="px-1 px-md-3 text-wrap" string="Activity" name="activity">
                             <field name="site_steps" invisible="not site_steps"/>
                             <div groups="base.group_system" class="d-flex align-items-center gap-2 flex-wrap mb-2" invisible="not site_director">
                                 <button name="action_pause" type="object" string="Pause updates" invisible="releases_held"
-                                        confirm="Pause releases for this site? Resume updates here when the site is ready."/>
+                                        confirm="Pause updates for this site? You can resume them here." confirm-label="Pause updates" cancel-label="Cancel"/>
                                 <button name="action_resume" type="object" string="Resume updates" invisible="not releases_held"/>
                                 <field name="releases_held" invisible="1"/>
                                 <span invisible="not releases_held">Updates are paused until you resume them.</span>
-                                <span class="text-muted" invisible="releases_held">Stops new releases until you resume them here.</span>
+                                <span class="text-muted" invisible="releases_held">Pausing stops new updates from going live. Resume them here.</span>
                             </div>
                             <p invisible="site_read">Checking updates…</p>
                             <field name="site_updates" mode="list,kanban" invisible="not site_read">
@@ -53,7 +53,7 @@
                                     <field name="site_when" string="When"/>
                                     <field name="site_state" string="Status" widget="badge" decoration-success="id == parent.site_running"/>
                                     <button name="action_back" type="object" string="Go back" class="btn-primary" invisible="id != parent.site_return"/>
-                                    <button name="action_see_copy" type="object" string="See on copy" groups="base.group_system"
+                                    <button name="action_see_copy" type="object" string="See on practice copy" groups="base.group_system"
                                             invisible="id != parent.site_review or not parent.testing_address"/>
                                     <button name="action_review" type="object" string="Review and accept" class="btn-primary"
                                             invisible="id != parent.site_review or not parent.site_decide"/>
@@ -67,7 +67,7 @@
                                         <field name="site_when" class="text-muted"/>
                                         <div class="d-flex flex-wrap gap-2">
                                             <button name="action_back" type="object" string="Go back" class="btn-primary" invisible="id != parent.site_return"/>
-                                            <button name="action_see_copy" type="object" string="See on copy" groups="base.group_system"
+                                            <button name="action_see_copy" type="object" string="See on practice copy" groups="base.group_system"
                                                     invisible="id != parent.site_review or not parent.testing_address"/>
                                             <button name="action_review" type="object" string="Review and accept" class="btn-primary"
                                                     invisible="id != parent.site_review or not parent.site_decide"/>
@@ -76,20 +76,22 @@
                                 </kanban>
                             </field>
                         </page>
-                        <page string="Backups" name="backups" groups="base.group_system" invisible="not site_director">
+                        <page class="px-1 px-md-3 text-wrap" string="Backups" name="backups" groups="base.group_system" invisible="not site_director">
+                            <p>Going back keeps today’s data. You can’t restore a backup from this page.</p>
                             <field name="site_backups" invisible="not site_backups"/>
-                            <p invisible="site_backups or not site_read">No verified backups to show.</p>
+                            <p invisible="site_backups or not site_read">No checked backups to show.</p>
                         </page>
-                        <page string="Keys" name="keys" groups="base.group_system" invisible="not site_keys">
+                        <page class="px-1 px-md-3 text-wrap" string="Passwords and keys" name="keys" groups="base.group_system" invisible="not site_keys">
                             <p invisible="not site_pending_key"><field name="site_pending_key" invisible="1"/>A saved key change is waiting.</p>
                             <field name="site_keys"/>
                             <button name="action_production_secrets" type="object" string="Replace a key" class="btn-primary"/>
                         </page>
-                        <page string="Practice copy" name="practice" groups="base.group_system" invisible="not testing_address and not site_refresh">
+                        <page class="px-1 px-md-3 text-wrap" string="Practice copy" name="practice" groups="base.group_system" invisible="not testing_address and not site_refresh">
                             <field name="testing_address" widget="url" invisible="not testing_address"/>
                             <p invisible="not site_age">Data from <field name="site_age"/></p>
-                            <button name="action_refresh" type="object" string="Refresh" class="btn-primary" invisible="not site_refresh"
-                                    confirm="Refresh this practice copy? This replaces what people entered there with a fresh copy of live data."/>
+                            <button name="action_refresh" type="object" string="Refresh practice copy" class="btn-primary" invisible="not site_refresh"
+                                    confirm="Replace what people entered on the practice copy with a fresh copy of live data?"
+                                    confirm-label="Refresh practice copy" cancel-label="Cancel"/>
                         </page>
                     </notebook>
                 </sheet>

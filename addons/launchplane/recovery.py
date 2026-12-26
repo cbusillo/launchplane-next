@@ -150,12 +150,12 @@ def work_line(row: MoveRequest, *, serving: bool = False) -> str:
         if isinstance(row.cancel_asked_at, datetime) and not row.cancel_refused and row.stands in ACTIVE:
             return f"Asked to stop at {eastern(row.cancel_asked_at)}. The request has not stopped yet."
         visible = row.sudo(flag=False)
-        reason = "Releases are on hold." if visible.wait_reason == RELEASE_HELD else visible.wait_reason or visible.client_progress
+        reason = "Updates are paused." if visible.wait_reason == RELEASE_HELD else visible.wait_reason or visible.client_progress
         return f"{reason} ({visible.next_actor})" if visible.next_actor else str(reason)
     if not serving and isinstance(row.release_pause_observed_at, datetime):
         return f"Visitors have seen “Back soon” since {eastern(row.release_pause_observed_at)} while the site updates."
     if row.release_switch_sent:
-        return "Opening the site and checking that it answers."
+        return "Checking that visitors can open the site."
     backup = "The site is open while the backup runs." if serving else "Backing up before changing versions."
     return backup if row.release_backup_task else "Preparing the update."
 
@@ -240,12 +240,12 @@ def maintenance_request(owner: MoveRequest, latest: MoveRequest) -> MoveRequest:
     return owner
 
 
-REPLACE_THIS_BUILD = "Put a fix that keeps today's data on Testing. Once it passes its checks, start a hotfix."
+REPLACE_THIS_BUILD = "Try a fix that keeps today's data on the practice copy. Once it passes its checks, start a hotfix."
 
 
 def offline_guidance(row: MoveRequest, *, handover: bool) -> tuple[str, bool]:
     if handover:
-        return "No tested fix is ready. Put a fix on Testing and let it pass its checks.", True
+        return "No tested fix is ready. Check a fix on the practice copy first.", True
     if not row:
         return "Open Requests to check why production is in maintenance.", False
     if planned(row) or (committed_release(row) and row.stands in ACTIVE and not row.needs_operator):
@@ -271,14 +271,14 @@ def outcome_line(row: MoveRequest, live: MoveRequest, confirmed_at: datetime | N
     rollback = bool(row["rollback_to_id"])
     if not is_recovery_request(row):
         return "Production change failed." if recovery_failed(row) else ""
-    action = "Rollback" if rollback else "Hotfix"
+    action = "Going back" if rollback else "Hotfix"
     if recovery_failed(row):
         previous = row["rollback_of_id"] or row["release_review_id"]["baseline_id"]
         reason = request_problem(
             "Release failed", row, failure_summary=True, target=version(row), previous=version(previous) if previous else ""
         ).reason
         if rollback and not maintenance and confirmed_at and live == previous:
-            return f"Rollback failed. {reason} {version(live)} is still live."
+            return f"Couldn't go back. {reason} {version(live)} is still live."
         closed = rollback and maintenance and not row.release_switch_sent and failed_to_reopen(row)
         return (
             f"Site closed. Retry {version(previous)} or start a tested hotfix. {reason}" if closed else f"{action} failed. {reason}"
@@ -373,7 +373,7 @@ class LaneRecovery(models.Model):
             hotfix = tested if tested and can_replace_with(closed, tested.build) else None
         retry_label = ""
         if pending and release_can_retry(pending):
-            retry_label = "this release"
+            retry_label = "this update"
         elif closed and closed.ids == pending.ids and rollback_can_retry(pending):
             retry_label = version(pending["rollback_of_id"])
         elif not pending and live and fresh and fresh.serving and jobs_off(fresh) and release_can_retry(live):

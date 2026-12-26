@@ -55,13 +55,8 @@ def site_backups(env: api.Environment, number: JsonValue) -> Reply:
                 for item in found
                 if item.size > 0 and item.verification and item.verification.state == "ok"
             ]
-            location = source.attached.guest.storage
-            return Reply(
-                status=200,
-                body="\n".join(
-                    f"{recovery.eastern(at, show_date=True)} · {location} · Server backup verified by PBS" for at in copies[:3]
-                ),
-            )
+            dates = "\n".join(recovery.eastern(at, show_date=True) for at in copies[:3])
+            return Reply(status=200, body=f"The backup server checked these copies and found no damage.\n{dates}" if dates else "")
     except GuestBackupError, OSError:
         return Reply(status=503, body=None)
 
@@ -74,13 +69,13 @@ def backups(site: Product, snapshot: inventory.Snapshot | None) -> str:
     if answer.status != HTTPStatus.OK:
         return "Could not check backups."
     if isinstance(answer.body, str):
-        return answer.body or "No verified server backup was found."
+        return answer.body or "No server backup has passed the check."
     if not site.backup_binding:
         return ""
     result = describe_backup(str(site.backup_binding), snapshot.production_subjects.get(site.ids[0]) if snapshot else None)
     if not result["backup"]:
         return result.get("backup_reason") or result["backup_status"]
-    return f"{result['backup_status'] or 'Verified'} · Main server · {result['backup']} · Matched the live data"
+    return f"Main server · {result['backup']} · {result['backup_status'] or 'This backup matches the live data.'}"
 
 
 def visitor(site: Product) -> tuple[str, datetime | None]:
@@ -116,8 +111,12 @@ def steps(job: MoveRequest) -> str:
     return "\n".join(
         (
             f"1   Preparation and backup · Started {recovery.eastern(start['create_date'])}" if start else "1   Preparing",
-            f"2   Update · {recovery.eastern(change)}" if isinstance(change, datetime) else "2   Update · Waiting",
-            f"3   Opening · {recovery.eastern(opening)}" if isinstance(opening, datetime) else "3   Opening · Waiting",
+            f"2   Update started at {recovery.eastern(change)}"
+            if isinstance(change, datetime)
+            else "2   Update the site after the backup",
+            f"3   Reopening started at {recovery.eastern(opening)}"
+            if isinstance(opening, datetime)
+            else "3   Reopen the site after the update",
         )
     )
 
@@ -277,19 +276,23 @@ class SiteUpdate(models.Model):
     site_when = fields.Datetime(compute="_compute_title")
     site_state = fields.Char(compute="_compute_title")
 
+    @api.depends_context("uid")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
     def _compute_title(self) -> None:
         for row in self:
             job = cast(MoveRequest, row)
             row.site_when = row["ended_at"] or row["create_date"]
             director = bool(request and signed_in_director())
             title = recovery.version(job.sudo()) if director else note_title(str(job.release_changes or ""))
+            state = str(job.stands).capitalize()
             if job.lane == "testing":
                 site = job["product_id"]
                 review = current_review(records(self.env, ReleaseReview).sudo(), site, site["client_id"])
                 if actionable(review) and review["testing_id"].id == job.id and (director or review in client_reviews(self.env)):
                     title = note_title(str(review.changes)) or title
+                    approver = site["client_id"]
+                    state = "Needs your approval" if approver == self.env.user["partner_id"] else f"{approver.name} to approve"
             row.site_title = (f"Return to {title}" if title and row["rollback_to_id"] else title) or "Site update"
-            row.site_state = "For approval" if job.lane == "testing" else str(job.stands).capitalize()
+            row.site_state = state
 
     def action_back(self) -> dict[str, Any]:
         self.ensure_one()

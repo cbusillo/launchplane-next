@@ -242,16 +242,17 @@ class Home extends Component {
         const checked = production.filter((cell) => cell.label && cell.label !== "Not live");
         const down = checked.filter((cell) => cell.label === "Down").length;
         const state = checked.length ? worst(checked) : null;
-        const unavailable = "Unavailable";
         const watching = this.state.watch;
-        const serving = checked.filter((cell) => !["Down", "Stuck"].includes(cell.label)).length;
+        const live = watching ? checked : rows.filter((row) => !row.stage).map((row) => row.production);
+        const counted = watching || live.every((cell) => cell["observed"] && ["Healthy", "Down"].includes(cell.label));
+        const serving = live.filter((cell) => watching ? !["Down", "Stuck"].includes(cell.label) : cell.label === "Healthy").length;
         const notLive = production.length - checked.length;
         const allHealthy = checked.length && production.every((cell) => ["Healthy", "Not live"].includes(cell.label));
         const productionValue = down ? `${down} Down` : allHealthy ? "All healthy" :
             state?.label === "Healthy" ? `${checked.length} Healthy` : state?.label || "No production check yet";
-        const liveValue = watching ? `${serving} of ${checked.length}` : unavailable;
+        const liveValue = counted && live.length ? `${serving} of ${live.length}` : null;
         const look = this.state.look;
-        const total = look ? `${look.releases} ${look.releases === 1 ? "release" : "releases"}` : unavailable;
+        const total = look ? `${look.releases} ${look.releases === 1 ? "release" : "releases"}` : null;
         const releases = watching?.releases || (look?.failed ? `${total} · ${look.failed} failed` : total);
         const awaiting = rows.filter((row) => row.testing.label === "Awaiting approval").length;
         return {
@@ -262,8 +263,8 @@ class Home extends Component {
                 { title: "Production", value: productionValue, tone: state?.tone },
                 { title: "Live and serving", value: liveValue },
                 { title: this.sinceTitle, value: releases, className: "lp_home_release_count" },
-                { title: "Awaiting approval", value: watching ? awaiting : unavailable },
-            ],
+                { title: "Awaiting approval", value: watching ? awaiting : null },
+            ].filter((tile) => tile.value !== null),
             summaryLive: watching ? `${liveValue} live and serving · ${notLive} not live` : "",
             summarySince: watching || look ? `${this.sinceTitle} · ${releases}` : "",
         };
