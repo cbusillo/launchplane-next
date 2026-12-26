@@ -6,6 +6,7 @@ import sys
 from collections.abc import Iterable
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, Mock
 
 import pytest
@@ -16,9 +17,9 @@ from launchplane.refreshing import private_import_command
 
 def test_only_the_sites_active_style_and_its_public_font_are_kept(tmp_path: Path) -> None:
     env = MagicMock()
-    site = Mock(id=1, env=env)
+    urls = ["/web/content/2/google-font-Example", "https://fonts.example.invalid/"]
+    site = Mock(id=1, env=env, _get_font_urls=Mock(return_value=urls))
     site.with_context.return_value = site
-    site._get_font_urls.return_value = ["/web/content/2/google-font-Example", "https://fonts.example.invalid/"]
     target = "/example/static/palette.scss"
     path = "/_custom/web.assets_frontend" + target
     model = env.__getitem__.return_value
@@ -53,7 +54,7 @@ def test_only_the_sites_active_style_and_its_public_font_are_kept(tmp_path: Path
     def selected(paths: list[str], _operator: str) -> list[SimpleNamespace]:
         return [style for style in styles if style.url in paths]
 
-    model._get_custom_attachment.side_effect = selected
+    model.configure_mock(_get_custom_attachment=Mock(side_effect=selected))
     env.cr.fetchall.side_effect = [[(styles[-1].id,)], []]
     attachments = Mock()
     attachments.search.return_value = []
@@ -65,7 +66,7 @@ def test_only_the_sites_active_style_and_its_public_font_are_kept(tmp_path: Path
         return found
 
     attachments.browse.side_effect = browse
-    scope: dict[str, object] = {
+    scope: dict[str, Any] = {
         "env": env,
         "SQL": MagicMock(),
         "rows": MagicMock(),
@@ -83,9 +84,27 @@ def test_only_the_sites_active_style_and_its_public_font_are_kept(tmp_path: Path
     exec(PUBLIC_PICTURES, scope)  # noqa: S102 the worker runs this same code
     assert scope["observed"] == {str(item.id): hashlib.sha256(item.raw).hexdigest() for item in (family, face, styles[0])}
 
+    # An update can add an app icon, but the font can no longer be kept if it now belongs to a private record.
+    image = b"example icon"
+    owner = Mock(web_icon="example,static/icon.png", _compute_web_icon_data=Mock(return_value=image))
+    env.__contains__.side_effect = {"ir.ui.menu"}.__contains__
+    model.with_context().browse().exists.return_value = owner
+    env.cr.fetchall.side_effect = [[(styles[-1].id,)], []]
+    face.res_model, face.res_id = "crm.lead", 13
+    icon = SimpleNamespace(
+        **(base | {"res_model": "ir.ui.menu", "res_id": 14, "res_field": "web_icon_data"}),
+        id=15,
+        raw=image,
+        store_fname=False,
+    )
+    attachments.search.return_value = [icon]
+    scope.update(initial_picture_scrub=False, guess_mimetype=Mock(return_value="image/png"))
+    exec(PUBLIC_PICTURES, scope)  # noqa: S102 the update is scrubbed a second time
+    assert set(scope["observed"]) == {str(item.id) for item in (family, styles[0], icon)}
+
 
 @pytest.mark.parametrize("legacy", [False, True])
-def test_a_css_error_stops_the_copy_even_when_odoo_returns_a_stylesheet(legacy: bool) -> None:
+def test_a_css_error_stops_the_copy_even_when_odoo_returns_a_stylesheet(*, legacy: bool) -> None:
     setup = """
 from unittest.mock import MagicMock
 env = MagicMock()

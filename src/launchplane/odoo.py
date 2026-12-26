@@ -622,9 +622,6 @@ if store.is_symlink():
 PUBLIC_PICTURES: Final = """\
 def public_binary(site, attachment):
     model, number, field = attachment.res_model, attachment.res_id, attachment.res_field
-    if model == "ir.ui.menu" and field == "web_icon_data":
-        menu = env[model].browse(number).exists()
-        return menu and bytes(menu._compute_web_icon_data(menu.web_icon) or b"") == bytes(attachment.raw)
     if model == "ir.module.module":
         return attachment.type == "url" and not field and bool(env[model].browse(number).exists())
     if model in ("website", "res.company") and field:
@@ -639,6 +636,8 @@ def public_binary(site, attachment):
         ], limit=1))
     if model not in env or not (owner := env[model].with_context(website_id=site.id).browse(number).exists()):
         return False
+    if model == "ir.ui.menu" and field == "web_icon_data":
+        return bytes(owner._compute_web_icon_data(owner.web_icon) or b"") == bytes(attachment.raw)
     published = owner.product_tmpl_id if model == "product.image" else owner
     if (not published or "website_published" in published._fields and not published.sudo().website_published
         or "website_id" in published._fields and published.website_id and published.website_id != site):
@@ -691,7 +690,6 @@ def picture_digest(picture):
     return hashlib.sha256(data).hexdigest() if guess_mimetype(data).startswith("image/") else None
 
 def theme_files(site, private, observed):
-    site = site.with_context(website_id=site.id)
     def keep(item):
         if (item.id not in private and not item.res_id and not item.res_field and item.type == "binary"
             and (not item.website_id or item.website_id == site) and item.res_model in (False, "ir.attachment")):
@@ -726,7 +724,7 @@ def public_pictures():
     ambiguous = set(env.cr.fetchall())
     observed = {}
     for site in sites:
-        theme_files(site, private_files, observed)
+        theme_files(site.with_context(website_id=site.id), private_files, observed)
     for attachment in attachments.search(["|", ("type", "=", "url"), ("mimetype", "=like", "image/%")]):
         model = attachment.res_model or ""
         key = model, attachment.res_id, attachment.res_field
@@ -743,7 +741,7 @@ def public_pictures():
         if attachment.type == "url" and static_picture(attachment):
             observed[str(attachment.id)] = None
         elif attachment.type == "binary" and (digest := picture_digest(attachment)):
-            observed[str(attachment.id)] = digest
+            observed[str(attachment.id)] = None if model == "ir.ui.menu" and attachment.res_field == "web_icon_data" else digest
     return observed
 
 sites = public_websites()
@@ -779,6 +777,8 @@ for model in mail_models:
 for path in store.rglob("*"):
     if path not in kept_files and (path.is_symlink() or not path.is_dir()):
         path.unlink()
+for menu in rows("ir.ui.menu").search([("web_icon", "like", ","), ("web_icon_data", "=", False)]) if sites else ():
+    menu.web_icon_data = menu._compute_web_icon_data(menu.web_icon)
 """
 
 CHECK_LEGACY_RECORDS: Final = """\
