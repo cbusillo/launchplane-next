@@ -40,6 +40,7 @@ from .home import (
 from .release_reviews import completed
 from .reports import LIVE, Product, release_hold_revision
 from .requests import MoveRequest, records
+from .reviews import ReleaseReview
 from .rollback import signed_in_director
 from .store import RequestStore
 
@@ -139,10 +140,32 @@ def planned(row: MoveRequest) -> bool:
     )
 
 
+def opened_release(row: MoveRequest) -> dict[str, Any]:
+    answer: dict[str, Any] = row["answer"] or {}
+    return (answer.get("release_review") or {}) if row.lane == "testing" and row.stands == Stands.DONE else {}
+
+
+def next_release_request(row: MoveRequest) -> MoveRequest:
+    step = opened_release(row)
+    review = records(row.env(su=True), ReleaseReview).browse(step.get("review") or []).exists()
+    if review:
+        return review._request().with_env(row.env)  # pyright: ignore[reportPrivateUsage]
+    return records(row.env, MoveRequest).browse(step.get("request") or step.get("refresh") or []).exists() - row
+
+
+def release_step(row: MoveRequest) -> str:
+    step = opened_release(row)
+    if next_release_request(row):
+        return "The release continues in the next request."
+    if waiting := step.get("waiting"):
+        return f"{waiting} ({step['next_actor']})" if step.get("next_actor") else str(waiting)
+    return f"{row['release_client_id'].display_name} has the review." if step.get("review") else ""
+
+
 def work_line(row: MoveRequest, *, serving: bool = False) -> str:
     if not planned(row):
         if row.stands == Stands.DONE and isinstance(row.ended_at, datetime):
-            return f"Finished {eastern(row.ended_at, show_date=True)}."
+            return f"Finished {eastern(row.ended_at, show_date=True)}. {release_step(row)}".strip()
         if isinstance(row.cancel_asked_at, datetime) and not row.cancel_refused and row.stands in ACTIVE:
             return f"Asked to stop at {eastern(row.cancel_asked_at)}. The request has not stopped yet."
         visible = row.sudo(flag=False)

@@ -3,7 +3,10 @@
         <field name="name">launchplane.product.form</field>
         <field name="model">launchplane.product</field>
         <field name="arch" type="xml">
-            <form><sheet><group><field name="name"/><field name="label"/>
+            <form><header>
+                <button name="action_release_update" type="object" string="Release an update" class="btn-primary"
+                        groups="base.group_system" invisible="not id"/>
+            </header><sheet><group><field name="name"/><field name="label"/>
                 <field name="client_id"/><field name="responsible_id"/>
                 <field name="production_use"/>
                 <field name="releases_held"/>

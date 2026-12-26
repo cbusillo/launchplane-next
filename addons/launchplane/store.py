@@ -21,7 +21,7 @@ from launchplane.adoption import Adoption
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.container_host import position_at_switch
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
-from launchplane.control_release import is_control
+from launchplane.control_release import RELEASES_ITSELF, is_control
 from launchplane.docker_answers import inventory_time_left
 from launchplane.git_host import GitHostError, NotABuild
 from launchplane.host_backup import BackupRefusal
@@ -1396,7 +1396,7 @@ class RequestStore:
         self, asked: Asked, by: int, key: str, *, release_scope: tuple[int, int] | None = None, agent: bool = False
     ) -> Request:
         if is_control(asked.product, asked.lane):
-            raise Refused("Launchplane releases through the nightly-qualified production release.")
+            raise Refused(RELEASES_ITSELF)
         self.gate.refuse(*said(asked))
         digest = key_digest(key)
         source: Publisher | None = None

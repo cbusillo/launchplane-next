@@ -39,7 +39,7 @@ from launchplane.adoption import (
 )
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.container_host import ContainerHost, can_reopen_database
-from launchplane.control_release import is_control
+from launchplane.control_release import RELEASES_ITSELF, is_control
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, ReplicaDamaged, attempting
 from launchplane.gate import LOST, Answer
 from launchplane.guest_backup import REQUEST_TIMEOUT, GuestBackup, GuestBackupError, GuestBackupTaskFailed, GuestSnapshotPending
@@ -1289,7 +1289,7 @@ class BedLanes(Lanes):
         self, target: LaneBuild, generation: str, attempt: int, witness: Witness = NOBODY, *, recover_first: bool = False
     ) -> MoveResult:
         if is_control(target.product, target.lane):
-            raise Stopped("Launchplane releases through the nightly-qualified production release.")
+            raise Stopped(RELEASES_ITSELF)
         if PREVIEW.fullmatch(target.lane):
             return self.move_preview(target, generation, attempt, witness)
         self.store.check_writer_host(target.product)
