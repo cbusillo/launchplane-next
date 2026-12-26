@@ -1,0 +1,116 @@
+from datetime import UTC, datetime, timedelta
+from importlib import import_module
+from typing import Any
+from unittest.mock import patch
+
+from odoo import fields
+from odoo.tests import TransactionCase
+
+from launchplane.record import RELEASE_HELD
+
+
+class TestReleaseProgress(TransactionCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.recovery = import_module("odoo.addons.launchplane.recovery")
+        # noinspection PyUnresolvedReferences
+        executor = patch("odoo.addons.launchplane.requests.executor_running", return_value=True)
+        self.executor = executor.start()
+        self.addCleanup(executor.stop)  # pyright: ignore[reportUnknownMemberType]
+        admin = self.env.ref("base.user_admin")
+        product = self.env["launchplane.product"].create(
+            [{"name": "example", "client_id": admin["partner_id"].id, "responsible_id": admin.id}]
+        )
+        values = {"product": product["name"], "product_id": product.id, "lane": "production", "work": "moving"}
+        requests = self.env["launchplane.request"]
+        target, source = requests.create(
+            [dict(values, stands="done", saved_release_changes="Restore holiday hours."), dict(values, stands="done")]
+        )
+        self.started = datetime.now(UTC).replace(tzinfo=None, microsecond=0) - timedelta(minutes=2)
+        self.wait = "The backup is still running."
+        self.job: Any = requests.create(
+            dict(
+                values,
+                stands="working",
+                rollback_of_id=source.id,
+                rollback_to_id=target.id,
+                release_backup_task="example",
+                waiting_for="Launchplane",
+                waiting_since=self.started,
+                error=self.wait,
+                attempt_ids=[fields.Command.create({})],
+            )
+        )
+
+    def test_new_observations_supersede_an_old_automatic_wait(self) -> None:
+        eastern, progress = self.recovery.eastern, self.recovery.progress
+        job = self.job
+        now = datetime.now(UTC)
+        source = job.rollback_of_id
+        backup = progress(job, source, now, maintenance=False)
+        self.assertNotIn(job.rollback_to_id.saved_release_changes, backup)
+        self.assertNotIn(self.wait, backup)
+        self.assertTrue(job.overdue)
+        self.assertNotEqual(backup, progress(job, source, None, maintenance=False))
+        job.release_pause_observed_at = self.started
+        updating = progress(job, source, None, maintenance=True)
+        self.assertIn(eastern(self.started), updating)
+        self.assertEqual(job.work_progress, updating)
+        self.assertNotIn(self.wait, updating)
+        self.assertNotEqual(updating, backup)
+        job.write({"release_switch_sent": True, "release_pause_observed_at": False})
+        opening = progress(job, source, None, maintenance=False)
+        self.assertEqual(job.work_progress, opening)
+        self.assertNotIn(self.wait, opening)
+        self.assertNotIn(eastern(self.started), opening)
+        self.assertNotEqual(opening, updating)
+        job.write({"stands": "done", "ended_at": now.replace(tzinfo=None), "release_verdict": "committed"})
+        self.assertNotEqual(job.work_progress, opening)
+        self.assertTrue(job.work_progress)
+        self.assertEqual(job.saved_error, self.wait)
+
+    def test_an_operator_wait_beats_the_last_observed_stage(self) -> None:
+        self.job.write({"release_pause_observed_at": self.started, "needs_operator": True, "waiting_for": "Director"})
+        self.assertIn(self.wait, self.job.work_progress)
+        self.assertFalse(self.recovery.planned(self.job))
+        self.assertTrue(self.job.needs_operator)
+
+    def test_cancel_hold_and_stopped_worker_keep_their_own_explanations(self) -> None:
+        job = self.job
+        self.executor.return_value = False
+        self.assertEqual(job.work_progress, job.wait_reason)
+        self.assertNotEqual(job.work_progress, self.wait)
+        self.executor.return_value = True
+        job.write({"error": RELEASE_HELD, "waiting_for": "Director"})
+        held = job.work_progress
+        self.assertTrue(held)
+        self.assertFalse(self.recovery.planned(job))
+        job.cancel_asked_at = self.started
+        self.assertNotEqual(job.work_progress, held)
+        self.assertIn(self.recovery.eastern(self.started), job.work_progress)
+
+    def test_only_readable_request_ids_reach_the_products_client(self) -> None:
+        group = self.env.ref("launchplane.group_client")
+        user = self.env["res.users"].create(
+            {"name": "Client", "login": "progress-client", "group_ids": [fields.Command.set(group.ids)]}
+        )
+        self.job.product_id.client_id = user["partner_id"]
+        self.assertNotIn("work_progress", self.job.with_user(user).fields_get())
+        with patch.object(type(self.env["bus.bus"]), "_sendone") as send:
+            self.job.release_pause_observed_at = self.started
+            self.assertTrue(any(call.args[0] == user and call.args[-1] == self.job.ids for call in send.call_args_list))
+            self.job.release_client_id = self.env.ref("base.user_admin")["partner_id"]
+            self.assertNotIn(self.job.id, self.job.with_user(user).search([]).ids)
+            send.reset_mock()
+            self.job.release_switch_sent = True
+            self.assertFalse(any(call.args[0] == user for call in send.call_args_list))
+
+    def test_bus_notifies_after_stage_changes_without_sending_work_or_diagnostics(self) -> None:
+        with patch.object(type(self.env["bus.bus"]), "_sendone") as send:
+            self.job.release_pause_observed_at = self.started
+            self.assertTrue(
+                any(
+                    call.args[0] == self.env.ref("base.group_system") and call.args[-1] == self.job.ids
+                    for call in send.call_args_list
+                )
+            )
