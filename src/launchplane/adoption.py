@@ -204,11 +204,11 @@ def stopped_pair(parts: dict[str, dict[str, object]], proof: Adoption) -> Stoppe
 
 
 def source_layout(database: dict[str, object], web: dict[str, object]) -> StoppedPair:
-    env = environment(database)
+    env, web_env = environment(database), environment(web)
     home = variable_value(env, "PGDATA")
     login = variable_value(env, "POSTGRES_USER") or "postgres"
-    name = variable_value(env, "POSTGRES_DB") or login
-    files = variable_value(environment(web), "ODOO_DATA_DIR") or "/var/lib/odoo"
+    name = variable_value(web_env, "ODOO_DB_NAME") or variable_value(env, "POSTGRES_DB") or login
+    files = variable_value(web_env, "ODOO_DATA_DIR") or "/var/lib/odoo"
     image = database.get("Image")
     if not home or not name or "/" in name or name in (".", "..") or not isinstance(image, str) or not image:
         unidentified = "The legacy database does not identify its cluster, image and filestore."
