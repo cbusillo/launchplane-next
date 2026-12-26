@@ -17,7 +17,7 @@ from launchplane.instance import BACK_SOON, DEFAULT_HTTP_PORT, InstanceState, La
 from launchplane.judge import is_loaded_as_written
 from launchplane.maintenance import earlier_check
 from launchplane.product import Product
-from launchplane.sizing import ODOO_BASE_MIB, SIZE_LABEL, Limit, WebSize
+from launchplane.sizing import MAX_MEMORY_MIB, ODOO_BASE_MIB, SIZE_LABEL, Limit, WebSize
 from launchplane.slowness import LastHour, read_log, summarize
 from launchplane.steps import Check, CheckRefused, MaintenanceOutcome, MaintenanceResult
 from launchplane.telling import Witness
@@ -27,7 +27,7 @@ REPLACES: Final = "launchplane.replaces"
 
 class Restart(BaseModel, frozen=True):
     workers: int | None = Field(default=None, strict=True, gt=0)
-    memory_mib: int | None = Field(default=None, strict=True, gt=ODOO_BASE_MIB, le=1_048_576)
+    memory_mib: int | None = Field(default=None, strict=True, gt=ODOO_BASE_MIB, le=MAX_MEMORY_MIB)
     name: str = ""
     original: str = ""
     failure: str = ""

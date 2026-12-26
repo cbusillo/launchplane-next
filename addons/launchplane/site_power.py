@@ -29,6 +29,8 @@ from .sizing_status import serving_lane
 UNREAD = "Launchplane couldn't reach the site's server. Close this and try again in a minute."
 FULL = "This server has no more room for this site. Move the site to a bigger server, or free some room on this one."
 
+AT_LIMIT = "This site can already use everything its server has. A faster server is the way to give it more."
+
 
 def read_serving_web(env: api.Environment, number: JsonValue, read: Callable[[ContainerHost, str], BaseModel]) -> Reply:
     if not is_director(env) or type(number) is not int:
@@ -54,12 +56,13 @@ def describe_offer(power: WebPower) -> dict[str, object]:
     details = f"Website now: {limit.label} · {power.workers} HTTP workers\nServer room for this website: {power.room_mib} MiB"
     shown: dict[str, object] = {
         "now": f"{memory}. It loads {plain_pages(power.workers)}. Everyone else waits their turn.",
-        "room": f"Up to {plain_memory(power.room_mib)} for this site. The server already has it.",
+        "room": f"Up to {plain_memory(power.room_mib)} for this site. No new server is needed.",
         "details": details,
     }
     size = power.suggested
     if not size:
-        return shown | {"blocked": FULL}
+        shown["blocked"] = FULL if power.is_full else AT_LIMIT
+        return shown
     if size.workers > power.workers:
         times = f"{size.workers / power.workers:.2g}"
         gain = f"It loads {plain_pages(size.workers)}, so it can keep up with as many as {times} times the visitors."

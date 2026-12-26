@@ -134,7 +134,8 @@ def steps(job: MoveRequest) -> str:
 def recovery_values(reading: recovery.Recovery) -> dict[str, Any]:
     live, job = reading.live, reading.latest
     line = recovery.progress(job, live, reading.confirmed, reading.maintenance) if job else ""
-    if reading.maintenance and not recovery.is_restarting(job) and not (recovery.planned(job) and job.release_pause_observed_at):
+    under_way = recovery.planned(job) or (job.work == Work.RESTART and recovery.restart_state(job) == "running")
+    if reading.maintenance and not (under_way and job.release_pause_observed_at):
         line = f"{recovery.SITE_OFFLINE} {line}"
     return {
         "site_live": recovery.production_version(live) if live and reading.confirmed else "",
@@ -162,7 +163,7 @@ class Site(models.Model):
     site_director = fields.Boolean(compute="_compute_check", groups="base.group_system")
     site_can_restart = fields.Boolean(compute="_compute_check", groups="base.group_system")
     site_restart = fields.Char(compute="_compute_check", groups="base.group_system")
-    site_restarting = fields.Boolean(compute="_compute_check", groups="base.group_system")
+    site_restart_state = fields.Char(compute="_compute_check", groups="base.group_system")
     site_read = fields.Boolean(compute="_compute_site")
     site_updates = fields.Many2many("launchplane.request", compute="_compute_site")
     site_review = fields.Integer(compute="_compute_site")
@@ -204,7 +205,7 @@ class Site(models.Model):
             )
             restarted = site._last_restart() if site.site_can_restart else None
             site.site_restart = recovery.restart_line(restarted) if restarted else False
-            site.site_restarting = bool(restarted and recovery.is_restarting(restarted))
+            site.site_restart_state = recovery.restart_state(restarted) if restarted else False
 
     def _last_restart(self) -> MoveRequest:
         return records(self.env, MoveRequest).search(
@@ -220,6 +221,9 @@ class Site(models.Model):
             product = cast(Product, site)
             if director and site.id:
                 values["site_check"], values["site_expires"] = visitor(product)
+                restarted = site._last_restart().ended_at
+                if values["site_expires"] and restarted and values["site_expires"] - CHECK_FRESHNESS < restarted:
+                    values["site_check"], values["site_expires"] = "Checking after the restart", None
             if site.id and self.env.context.get("site_reading") == site.id:  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
                 values.update(site._activity())
                 snapshot = None
@@ -266,8 +270,9 @@ class Site(models.Model):
 
     def _activity(self) -> dict[str, Any]:
         histories = records(self.env, MoveRequest)
+        shown = [Work.MOVE, Work.RESTART] if request and signed_in_director() else [Work.MOVE]
         rows = histories.search(
-            [("product_id", "=", self.id), ("lane", "=", "production"), ("work", "in", [Work.MOVE, Work.RESTART])],
+            [("product_id", "=", self.id), ("lane", "=", "production"), ("work", "in", shown)],
             order="id desc",
             limit=20,
         )
@@ -292,6 +297,10 @@ class Site(models.Model):
         cast(recovery.SiteActions, self)._check_director()  # pyright: ignore[reportPrivateUsage]
         cast(HomeProduct, self).restart_web()
 
+    def action_restart_details(self) -> dict[str, Any]:
+        cast(recovery.SiteActions, self)._check_director()  # pyright: ignore[reportPrivateUsage]
+        return recovery.open_form("launchplane.request", self._last_restart().ids[0], "Restart details")
+
     def action_details(self) -> dict[str, Any]:
         self.ensure_one()
         if job := self["site_details"]:
@@ -314,10 +323,11 @@ class SiteUpdate(models.Model):
             row.site_when = row["ended_at"] or row["create_date"]
             director = bool(request and signed_in_director())
             title = recovery.version(job.sudo()) if director else note_title(str(job.release_changes or ""))
+            state = str(job.stands).capitalize()
             if job.work == Work.RESTART:
                 plan = Restart.model_validate(job.sudo()["applied_settings"] or {})
                 title = "More power" if plan.memory_mib else "Restart"
-            state = str(job.stands).capitalize()
+                state = "Stuck" if recovery.restart_state(job) == "stuck" else state
             if job.lane == "testing":
                 site = job["product_id"]
                 review = current_review(records(self.env, ReleaseReview).sudo(), site, site["client_id"])

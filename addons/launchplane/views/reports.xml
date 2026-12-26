@@ -39,6 +39,7 @@
                         <page class="px-1 px-md-3 text-wrap" string="Activity" name="activity">
                             <field name="site_steps" invisible="not site_steps"/>
                             <div groups="base.group_system" class="d-flex align-items-center gap-2 flex-wrap mb-2" invisible="not site_director">
+                                <button name="action_release_update" type="object" string="Release an update" class="btn-primary"/>
                                 <button name="action_pause" type="object" string="Pause updates" invisible="releases_held"
                                         confirm="Pause updates for this site? You can resume them here." confirm-label="Pause updates" cancel-label="Cancel"/>
                                 <button name="action_resume" type="object" string="Resume updates" invisible="not releases_held"/>
@@ -78,19 +79,20 @@
                         </page>
                         <page class="px-1 px-md-3 text-wrap" string="Speed and restart" name="speed" groups="base.group_system" invisible="not site_can_restart">
                             <field name="site_can_restart" invisible="1"/>
-                            <field name="site_restarting" invisible="1"/>
+                            <field name="site_restart_state" invisible="1"/>
                             <p role="status" invisible="not site_restart or site_restart == site_progress"><field name="site_restart"/></p>
-                            <div class="d-flex align-items-center gap-2 flex-wrap mb-3" invisible="site_restarting">
+                            <button name="action_restart_details" type="object" string="See why" class="mb-3" invisible="site_restart_state not in ('stuck', 'failed')"/>
+                            <div class="d-flex align-items-center gap-2 flex-wrap mb-3" invisible="site_restart_state == 'running'">
                                 <button name="action_slow" type="object" string="Why is it slow?"/>
                                 <span class="text-muted">Shows when it was slow and whether it was crowded.</span>
                             </div>
-                            <div class="d-flex align-items-center gap-2 flex-wrap mb-3" invisible="site_restarting">
+                            <div class="d-flex align-items-center gap-2 flex-wrap mb-3" invisible="site_restart_state == 'running'">
                                 <button name="action_restart" type="object" string="Restart"
                                         confirm-title="Restart this site?" confirm="Visitors see “Back soon” for about 20 seconds. Nothing saved is lost."
                                         confirm-label="Restart" cancel-label="Cancel"/>
                                 <span class="text-muted">Gets a frozen site going again.</span>
                             </div>
-                            <div class="d-flex align-items-center gap-2 flex-wrap mb-3" invisible="site_restarting">
+                            <div class="d-flex align-items-center gap-2 flex-wrap mb-3" invisible="site_restart_state in ('running', 'stuck')">
                                 <button name="action_power" type="object" string="More power"/>
                                 <span class="text-muted">Lets the site keep up with more visitors at once.</span>
                             </div>

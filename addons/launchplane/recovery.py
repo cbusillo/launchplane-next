@@ -1,6 +1,6 @@
 from contextlib import suppress
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, cast
 
 from odoo import fields, models
@@ -37,13 +37,15 @@ from .home import (
     release_title,
     request_problem,
 )
-from .release_reviews import completed
+from .release_reviews import CHECKING_REVIEW, completed, live_invitation
 from .reports import LIVE, Product, release_hold_revision
 from .requests import MoveRequest, records
+from .reviews import RELEASE_REJECTED
 from .rollback import signed_in_director
 from .store import RequestStore
 
 ACTIVE = (Stands.WAITING, Stands.WORKING)
+USUAL_RESTART = timedelta(minutes=1)
 LIVE_UNKNOWN = "Launchplane can't tell which version is live."
 SITE_OFFLINE = "Site offline. Visitors see the maintenance page."
 
@@ -143,28 +145,68 @@ def planned(row: MoveRequest) -> bool:
     )
 
 
-def is_restarting(row: MoveRequest) -> bool:
-    return row.work == Work.RESTART and row.stands in ACTIVE and not row.needs_operator
+def restart_state(row: MoveRequest) -> str:
+    if row.stands in ACTIVE:
+        return "stuck" if row.needs_operator else "running"
+    return "failed" if row.stands == Stands.FAILED else ""
+
+
+def restart_stage(row: MoveRequest) -> str:
+    if row.wait_reason and (row.overdue or row.next_actor == "Control administrator"):
+        return str(row.wait_reason)
+    since = row.release_pause_observed_at
+    if not isinstance(since, datetime):
+        return "Getting ready."
+    if datetime.now(UTC).replace(tzinfo=None) - since < USUAL_RESTART:
+        return "Visitors see “Back soon” for about 20 seconds."
+    return "Visitors see “Back soon”. This is taking longer than usual."
 
 
 def restart_line(row: MoveRequest) -> str:
-    if row.needs_operator:
-        return "The restart got stuck. Press Restart to try again."
-    if is_restarting(row):
-        visitors = "Visitors see “Back soon” for about 20 seconds." if row.release_pause_observed_at else "The site is still open."
-        return f"Restarting. {visitors}"
+    state = restart_state(row)
     when = eastern(row.ended_at, show_date=True) if isinstance(row.ended_at, datetime) else ""
-    if row.stands == Stands.DONE:
-        return f"Last restarted {when}."
-    return f"The restart on {when} didn't work. Open it under Activity to see why."
+    lines = {
+        "running": f"Restarting. {restart_stage(row)}",
+        "stuck": "The restart got stuck. Press Restart to try again.",
+        "failed": f"The restart on {when} didn't work.",
+    }
+    return lines.get(state, f"Last restarted {when}.")
+
+
+def opened_release(row: MoveRequest) -> dict[str, Any]:
+    answer: dict[str, Any] = row.sudo()["saved_answer"] or {}
+    saved: dict[str, Any] = answer.get("release_review") or {}
+    if not saved or row.lane != "testing" or row.stands != Stands.DONE:
+        return {}
+    masked: dict[str, Any] = row["answer"] or {}
+    shown: dict[str, Any] = masked.get("release_review") or {}
+    told = {name: shown.get(name) for name in ("waiting", "next_actor")}
+    step: dict[str, Any] = live_invitation(row, saved | told)
+    return step | told if step.get("waiting") == CHECKING_REVIEW else step
+
+
+def next_release_request(row: MoveRequest) -> MoveRequest:
+    step = opened_release(row)
+    return records(row.env, MoveRequest).browse(step.get("request") or step.get("refresh") or []).exists() - row
+
+
+def release_step(row: MoveRequest) -> str:
+    step = opened_release(row)
+    if next_release_request(row):
+        return "The update continues in the next request."
+    if step.get("decision") == "reject":
+        return RELEASE_REJECTED
+    if waiting := step.get("waiting"):
+        return f"{waiting} ({step['next_actor']})" if step.get("next_actor") else str(waiting)
+    return f"{row['release_client_id'].display_name} has the review." if step.get("review") else ""
 
 
 def work_line(row: MoveRequest, *, serving: bool = False) -> str:
     if row.work == Work.RESTART:
-        return restart_line(row.sudo())
+        return restart_line(row)
     if not planned(row):
         if row.stands == Stands.DONE and isinstance(row.ended_at, datetime):
-            return f"Finished {eastern(row.ended_at, show_date=True)}."
+            return f"Finished {eastern(row.ended_at, show_date=True)}. {release_step(row)}".strip()
         if isinstance(row.cancel_asked_at, datetime) and not row.cancel_refused and row.stands in ACTIVE:
             return f"Asked to stop at {eastern(row.cancel_asked_at)}. The request has not stopped yet."
         visible = row.sudo(flag=False)
@@ -180,7 +222,7 @@ def work_line(row: MoveRequest, *, serving: bool = False) -> str:
 
 RELEASE_STEPS = ("release_pause_observed_at", "release_backup_task", "release_switch_sent", "release_verdict")
 WORK_STEPS = ("stands", "waiting_for", "needs_operator", "retry_at", "error", "ended_at")
-PROGRESS_FIELDS = (*RELEASE_STEPS, *WORK_STEPS, "cancel_asked_at", "cancel_refused")
+PROGRESS_FIELDS = (*RELEASE_STEPS, *WORK_STEPS, "answer", "cancel_asked_at", "cancel_refused")
 
 
 class RequestProgress(models.Model):

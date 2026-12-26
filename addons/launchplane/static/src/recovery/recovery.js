@@ -171,7 +171,7 @@ class WorkForm extends FormController {
                     record.data["site_check"] = _t("Could not refresh");
                     record.data["site_progress"] = _t("Could not refresh this site. Try again.");
                 }
-            } else if (["waiting", "working"].includes(record.data["stands"])) {
+            } else if (record.data["release_unsettled"] || ["waiting", "working"].includes(record.data["stands"])) {
                 await record.safeLoad().catch(() => {});
             }
         }, 150);

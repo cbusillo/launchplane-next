@@ -3,9 +3,10 @@ import runpy
 import secrets
 import sys
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import nullcontext
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,6 +20,7 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
 from githubkit import GitHub
+from githubkit.exception import RequestFailed
 
 from launchplane import git_host
 from launchplane.git_host import (
@@ -34,6 +36,7 @@ from launchplane.git_host import (
     NotABuild,
     ProductionBuild,
     main_build,
+    newest_update,
     publish_preview_comment,
     published_build,
     reader,
@@ -595,3 +598,56 @@ def test_one_unconfirmed_preview_does_not_hide_other_closed_changes() -> None:
     assert changes.opened == [PreviewChange(7, "head", True)]
     assert changes.closed == {9}
     assert changes.unconfirmed == {8}
+
+
+@pytest.mark.parametrize("signed_in", [False, True], ids=["anonymous", "app"])
+def test_an_update_is_the_newest_published_run_and_what_merged_since_the_live_one(
+    signed_in: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    built = datetime(2026, 12, 20, tzinfo=UTC)
+    unpublished, ready, live = (
+        SimpleNamespace(id=run, head_sha=sha, updated_at=built, created_at=built)
+        for run, sha in ((9, "unpublished"), (8, "ready"), (3, "live"))
+    )
+
+    def merged(title: str, head: str, day: int, branch: str = "work/change") -> SimpleNamespace:
+        at = built + timedelta(days=day)
+        return SimpleNamespace(title=title, body=None, merged_at=at, updated_at=at, head=SimpleNamespace(sha=head, ref=branch))
+
+    def closed_changes() -> Iterator[SimpleNamespace]:
+        yield merged("Batch", "train", 3, "launchplane/train/owner/site")
+        yield merged("Older change", "one", 1)
+        yield merged("Newer change", "two", 2)
+        yield merged("Waiting for a build", "unpublished", 4)
+        yield merged("Already live", "live", -1)
+        pytest.fail("Changes older than the live build were read.")
+
+    client = MagicMock()
+    client.rest.actions.list_workflow_runs.return_value.parsed_data.workflow_runs = [unpublished, ready]
+    client.rest.actions.get_workflow_run.return_value.parsed_data = live
+    commits = [SimpleNamespace(sha=sha) for sha in ("one", "two", "train", "ready")]
+
+    def pages(read: object, *_args: object, **_named: object) -> Iterable[SimpleNamespace]:
+        return commits if read is client.rest.repos.compare_commits else closed_changes()
+
+    client.rest.paginate.side_effect = pages
+
+    failure = NotABuild("This run published nothing.")
+    if signed_in:
+        (tmp_path / "installation-id").write_text("42")
+    monkeypatch.setattr(git_host, "reader" if signed_in else "public_reader", MagicMock(return_value=nullcontext(client)))
+    monkeypatch.setattr(git_host, "verify_run", MagicMock(side_effect=[failure, build_of(RUN)] * 3))
+    image = ProductionBuild(ready.id, 1, build_of(RUN))
+    monkeypatch.setattr(git_host, "production_build", MagicMock(side_effect=[failure, image] * 3))
+    monkeypatch.setenv("LAUNCHPLANE_READER_DIRECTORY", str(tmp_path))
+    found = newest_update(PUBLISHER, live.id)
+    assert found is not None and (found.run, found.build, found.newer) == (ready.id, build_of(RUN), True)
+    assert [change.title for change in found.changes] == ["Newer change", "Older change"]
+    gone = RequestFailed(MagicMock(status_code=404))
+    client.rest.actions.get_workflow_run.side_effect = gone
+    unknown = newest_update(PUBLISHER, live.id)
+    assert unknown is not None and unknown.newer and not unknown.changes
+    client.rest.actions.get_workflow_run.side_effect = None
+    commits.clear()
+    current = newest_update(PUBLISHER, live.id)
+    assert current is not None and not current.newer
