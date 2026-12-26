@@ -14,7 +14,7 @@ from launchplane.git_host import MergedChange, NotABuild, Update
 from launchplane.judge import Work
 from launchplane.record import Gate, Stands
 
-from .. import moves, release_start
+from .. import boundary, moves, release_start
 from ..boundary import process_secrets
 from ..home import Observed
 from ..inventory import InventoryUnavailable
@@ -199,6 +199,10 @@ class TestReleaseStart(HttpCase):
             "build": BUILD,
             "changes": "Shipping totals",
             "invited_at": fields.Datetime.now(),  # pyright: ignore[reportUnknownMemberType]
+            "baseline_id": records(self.env, MoveRequest)
+            .search([("product_id", "=", self.site.id), ("lane", "=", "production")], order="id desc", limit=1)
+            .id,
+            "notice_id": self.env["mail.message"].create([{"body": "A new update is ready."}]).id,
         }
         return self.env["launchplane.release.review"].create([review | values])
 
@@ -209,6 +213,24 @@ class TestReleaseStart(HttpCase):
             self.assertEqual(self._refuses_to_start(self.site)["request_id"], asked)
             review["decision"] = "reject"
             self.assertEqual(self._refuses_to_start(self.site)["blocked"], RELEASE_REJECTED)
+
+    def test_a_review_the_client_can_no_longer_accept_can_be_sent_again(self) -> None:
+        with self._live(self.site):
+            review = self._review()
+            self.assertTrue(self._open(self.site)["blocked"])
+            message = review["notice_id"]
+            review["notice_id"] = False
+            self.assertFalse(self._open(self.site)["blocked"])
+            review["notice_id"] = message
+            self._request(self.site, "production", release_verdict="committed", ended_at=fields.Datetime.now())  # pyright: ignore[reportUnknownMemberType]
+            self.assertFalse(self._open(self.site)["blocked"])
+
+    def test_a_parked_automatic_testing_move_gives_way_to_a_person(self) -> None:
+        with self._live(self.site):
+            parked = self._request(self.site, "testing", stands="waiting", agent_move=True)
+            self.assertFalse(self._open(self.site)["blocked"])
+            parked.saved_release_changes = "A seat asked for this one"
+            self.assertEqual(self._open(self.site)["request_id"], parked)
 
     def test_the_first_live_release_can_send_the_build_prelaunch_already_serves(self) -> None:
         with self._live(self.site, Update(RUN, BASELINE, UPDATE.ready_at, newer=False)):
@@ -228,6 +250,11 @@ class TestReleaseStart(HttpCase):
         waiting = testing["work_progress"]
         self.assertIn(self.site["client_id"].display_name, waiting)
         self.assertTrue(testing["release_unsettled"])
+        self.assertEqual(testing.action_follow_release()["res_id"], testing.id)
+        with patch.object(boundary, "mask_history", return_value={}):
+            testing.invalidate_recordset()
+            self.assertTrue(testing.with_user(self.people["admin"])["release_unsettled"])
+        testing.invalidate_recordset()
         review["decision"] = "reject"
         testing.invalidate_recordset()
         self.assertIn(RELEASE_REJECTED, testing["work_progress"])

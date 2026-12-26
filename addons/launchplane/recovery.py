@@ -145,14 +145,13 @@ def planned(row: MoveRequest) -> bool:
 
 
 def opened_release(row: MoveRequest) -> dict[str, Any]:
-    answer: dict[str, Any] = row["answer"] or {}
-    saved = answer.get("release_review")
+    saved: dict[str, Any] = (row.sudo()["saved_answer"] or {}).get("release_review") or {}
     if not saved or row.lane != "testing" or row.stands != Stands.DONE:
         return {}
-    step: dict[str, Any] = live_invitation(row, saved)
-    if step.get("waiting") == CHECKING_REVIEW:
-        return step | {name: saved.get(name) for name in ("waiting", "next_actor")}
-    return step
+    masked: dict[str, Any] = (row["answer"] or {}).get("release_review") or {}
+    told = {name: masked.get(name) for name in ("waiting", "next_actor")}
+    step: dict[str, Any] = live_invitation(row, saved | told)
+    return step | told if step.get("waiting") == CHECKING_REVIEW else step
 
 
 def next_release_request(row: MoveRequest) -> MoveRequest:

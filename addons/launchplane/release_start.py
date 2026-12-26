@@ -29,11 +29,11 @@ from .recovery import (
     opened_release,
     production_version,
 )
-from .release_reviews import REVIEW_LIMIT, review_expired
+from .release_reviews import REVIEW_LIMIT, last_switch, review_expired
 from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
-from .requests import MoveRequest, records
+from .requests import MoveRequest, records, release_bound
 from .reviews import RELEASE_REJECTED, ReleaseReview, current_review, has_standing_acceptance
-from .store import RequestStore
+from .store import RequestStore, was_review_testing_replaced
 
 RELEASE_LANES = ("testing", "production")
 
@@ -81,17 +81,22 @@ def describe_next_step(product: Product) -> str:
     return f"{first} When its checks pass, the site updates {when} and shows Back soon briefly."
 
 
+def can_still_answer(review: ReleaseReview) -> bool:
+    changed = was_review_testing_replaced(review) or last_switch(review["product_id"]) > (review["baseline_id"].id or 0)
+    return bool(review["notice_id"]) and not review.decision and not review_expired(review) and not changed
+
+
 def client_answer(product: Product, build: str) -> dict[str, object]:
-    client = product["client_id"]
-    review = current_review(records(product.env(su=True), ReleaseReview), product, client)
+    model = records(product.env(su=True), ReleaseReview)
+    review = current_review(model, product, product["client_id"])
     if has_standing_acceptance(product) or review.build != build:
         return {}
     answer: dict[str, object] = {"blocked": RELEASE_REJECTED}
     if review.decision == "reject":
         return answer
-    if review.decision or review_expired(review):
+    if not can_still_answer(review):
         return {}
-    asked = records(product.env(su=True), MoveRequest).search(
+    asked = records(model.env, MoveRequest).search(
         [
             ("product_id", "=", product.id),
             ("lane", "=", "testing"),
@@ -101,18 +106,22 @@ def client_answer(product: Product, build: str) -> dict[str, object]:
         order="id desc",
         limit=1,
     )
-    return {"blocked": f"{client.display_name} has the review for this build.", "request_id": asked.id}
+    return {"blocked": f"{product['client_id'].display_name} has the review for this build.", "request_id": asked.id}
 
 
-def latest_request(product: Product, *stands: Stands) -> MoveRequest:
-    domain = fields.Domain([("product_id", "=", product.id), ("lane", "in", RELEASE_LANES)])
-    if stands:
-        domain &= fields.Domain("stands", "in", stands)
-    return records(product.env, MoveRequest).search(domain, order="lane, id desc" if stands else "id desc", limit=1)
+def lane_requests(product: Product) -> MoveRequest:
+    return records(product.env, MoveRequest).search(
+        [("product_id", "=", product.id), ("lane", "in", RELEASE_LANES)], order="id desc"
+    )
+
+
+def gives_way(row: MoveRequest) -> bool:
+    queued = row.lane == "testing" and row.stands == Stands.WAITING and not row["attempt_ids"]
+    return bool(queued and row.agent_move and not release_bound(row))
 
 
 def offer(product: Product, update: Update) -> dict[str, object]:
-    latest = latest_request(product)
+    latest = lane_requests(product)[:1]
     return {
         "run": str(update.run),
         "newest": f"Ready since {eastern(update.ready_at, show_date=True)}",
@@ -123,7 +132,8 @@ def offer(product: Product, update: Update) -> dict[str, object]:
 
 
 def waiting_work(product: Product) -> dict[str, object]:
-    if pending := latest_request(product, *ACTIVE):
+    active = lane_requests(product).filtered(lambda row: row.stands in ACTIVE and not gives_way(row))
+    if pending := active.sorted("lane")[:1]:
         return {"blocked": f"Work is already under way. {pending['work_progress']}", "request_id": pending.id}
     return {"blocked": "Updates are paused. Resume updates on this site first."} if product.releases_held else {}
 
@@ -210,4 +220,5 @@ class ReleaseRequest(models.Model):
     def action_follow_release(self) -> dict[str, Any]:
         self.ensure_one()
         # noinspection PyUnresolvedReferences
-        return open_form("launchplane.request", self["release_next_id"].ids[0], "Update progress")
+        following = self["release_next_id"] or self
+        return open_form("launchplane.request", following.ids[0], "Update progress")
