@@ -249,7 +249,7 @@ def live_backups(products: ProductRecord, observed: InventorySnapshot) -> dict[i
 def backup_health_for_actor(env: api.Environment, host_id: JsonValue, requested: JsonValue) -> JsonValue:
     from .boundary import process_secrets
     from .hosts import lane_host
-    from .reports import Product as ProductRecord
+    from .reports import Product as Registered
     from .requests import records
 
     if not isinstance(requested, dict):
@@ -259,7 +259,7 @@ def backup_health_for_actor(env: api.Environment, host_id: JsonValue, requested:
     result: dict[str, JsonValue] = {}
     storage = None
     with ExitStack() as connections:
-        for product in records(env, ProductRecord).search([("id", "in", list(by_product))]):
+        for product in records(env, Registered).search([("id", "in", list(by_product))]):
             number = product.ids[0]
             rows = receipts.filtered_domain([("product_id", "=", number)])
             target = lane_host(env, str(product.name), "testing")

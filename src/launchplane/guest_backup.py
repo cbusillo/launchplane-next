@@ -215,10 +215,11 @@ class GuestBackup:
 
     def archive_root(self, volume: str) -> str:
         names = ("root.mpxar.didx", "root.pxar.didx")
-        roots = {name for name, leaf in self.archived_entries(volume, "/") if name in names and leaf in (False, 0)}
+        folders = {name for name, leaf in self.archived_entries(volume, "/") if leaf in (False, 0)}
+        roots = [name for name in names if name in folders]
         if len(roots) != 1:
             raise GuestBackupError("PBS did not identify one archived LXC filesystem.")
-        return str(roots.pop())
+        return roots[0]
 
     def still_lists(self, snapshot: Snapshot) -> bool:
         facts = snapshot.facts
