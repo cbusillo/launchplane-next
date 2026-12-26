@@ -22,7 +22,7 @@ from pydantic import BaseModel
 
 from launchplane.guest_backup import GuestBackup
 from launchplane.storage import DATA
-from tests.backup_fixture import ALLOCATION, on_bed
+from tests.backup_fixture import ALLOCATION
 from tests.bed_dns import write_guest_wrapper
 
 PAIR_NUMBERS = range(410, 500, 2)
@@ -37,7 +37,8 @@ CONTROL_SIZE = {"cores": 4, "memory": 8192}
 SCRATCH_SIZE = {"cores": 6, "memory": 16384}
 RETIREMENT_SIGNALS = (signal.SIGHUP, signal.SIGTERM, signal.SIGINT)
 BOOKING_SIGNALS = (*RETIREMENT_SIGNALS, signal.SIGALRM)
-PUBLIC_KEY = "/etc/ssh/ssh_host_ed25519_key.pub"
+LOCK = Path.home() / ".launchplane-test-pool.lock"
+GUEST_SECONDS = 300
 INSTALL = Path(__file__).resolve().parents[1] / "scripts/install-bed-guest"
 FAILURES = (RuntimeError, ValueError, OSError, subprocess.SubprocessError)
 
@@ -72,14 +73,14 @@ class Pool:
         self.session = requests.Session()
         self.session.trust_env = False
         self.session.verify = str(settings.ca)
-        token = subprocess.check_output(settings.token_command, text=True).strip()  # noqa: S603
+        token = subprocess.check_output(settings.token_command, text=True, timeout=30).strip()  # noqa: S603
         self.session.headers["Authorization"] = f"PVEAPIToken={token.removeprefix('PVEAPIToken=')}"
         self.host = GuestBackup(self.session, settings.origin, settings.node, settings.storage, PAIR_NUMBERS.start)
 
     def ask(self, method: str, path: str, **fields: str | int) -> Any:  # noqa: ANN401 the reply depends on the path
         return self.host.ask(method, path, **fields)
 
-    def finish(self, *jobs: str) -> list[list[str]]:
+    def finish(self, *jobs: str) -> None:
         for job in jobs:
             deadline = time.monotonic() + 120
             while (task := self.host.task(job)).status != "stopped":
@@ -88,7 +89,16 @@ class Pool:
                 time.sleep(0.3)
             if task.exitstatus != "OK":
                 raise RuntimeError(f"Proxmox could not finish {task.type} for CT {task.id}: {task.exitstatus}")
-        return [[line["t"] for line in self.ask("GET", f"{self.node}/tasks/{job}/log", limit=500)] for job in jobs]
+
+    def log(self, job: str) -> list[str]:
+        return [line["t"] for line in self.ask("GET", f"{self.node}/tasks/{job}/log", limit=500)]
+
+    def settle(self, *guests: int) -> None:
+        deadline = time.monotonic() + 120
+        while {str(guest) for guest in guests} & {task.id for task in self.host.active_tasks()}:
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"Proxmox is still working on CT {guests}.")
+            time.sleep(0.5)
 
     def members(self) -> set[int]:
         listed = self.ask("GET", f"/pools/{self.settings.pool}")["members"]
@@ -120,6 +130,11 @@ class Pool:
         write_guest_wrapper(wrapper, guest.hostname, guest.address, self.identity, known)
         return [str(wrapper)]
 
+    def tell(self, guest: Guest, command: str, given: str | None = None) -> None:
+        subprocess.run(  # noqa: S603
+            [*self.shell(guest), command], input=given, stdout=sys.stderr, text=True, check=True, timeout=GUEST_SECONDS
+        )
+
     def address(self, guest: int) -> str:
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
@@ -132,11 +147,11 @@ class Pool:
 
     def ready_guest(self, number: int, hostname: str, key: str) -> Guest:
         guest = Guest(number, hostname, self.address(number), key)
-        shell = self.shell(guest)
+        proof = [*self.shell(guest), f'test "$(hostname)" = {hostname}']
         deadline = time.monotonic() + 60
-        while (tried := subprocess.run([*shell, "true"], capture_output=True, text=True, check=False)).returncode:  # noqa: S603
+        while (tried := subprocess.run(proof, capture_output=True, text=True, check=False, timeout=30)).returncode:  # noqa: S603
             if time.monotonic() >= deadline:
-                raise RuntimeError(f"CT {number} did not accept SSH: {tried.stderr.strip()}")
+                raise RuntimeError(f"CT {number} did not answer over SSH as {hostname}: {tried.stderr.strip()}")
             time.sleep(0.5)
         return guest
 
@@ -204,20 +219,20 @@ class Pair:
             )
             for guest, size in zip(self.guests, (CONTROL_SIZE, SCRATCH_SIZE), strict=True)
         ]
-        logs = pool.finish(*jobs)
+        pool.finish(*jobs)
         # Proxmox allows the tag only once the guest is a pool member.
         for guest in self.guests:
             pool.ask("PUT", f"{pool.node}/lxc/{guest}/config", tags=BED_TAG)
         self.start(pool)
         guests = [
-            pool.ready_guest(guest, self.hostname(guest), created_key(pool.address(guest), log))
-            for guest, log in zip(self.guests, logs, strict=True)
+            pool.ready_guest(guest, self.hostname(guest), created_key(pool.address(guest), pool.log(job)))
+            for guest, job in zip(self.guests, jobs, strict=True)
         ]
         with ThreadPoolExecutor() as installs:
-            installed = [installs.submit(on_bed, pool.shell(guest), "bash -s", given=INSTALL.read_text()) for guest in guests]
+            installed = [installs.submit(pool.tell, guest, "bash -s", INSTALL.read_text()) for guest in guests]
         for guest in installed:
             guest.result()
-        on_bed(pool.shell(guests[1]), "cat > /etc/docker/daemon.json; systemctl restart docker", given='{"live-restore": true}\n')
+        pool.tell(guests[1], "cat > /etc/docker/daemon.json; systemctl restart docker", given='{"live-restore": true}\n')
         return self.configure(pool, *guests)
 
     def clone(self, pool: Pool, sources: list[Guest]) -> dict[str, object]:
@@ -241,16 +256,16 @@ class Pair:
 
     def configure(self, pool: Pool, control: Guest, scratch: Guest) -> dict[str, object]:
         label = f"umask 077; cat > {ALLOCATION}"
-        on_bed(pool.shell(control), label, given=self.label + "\n")
-        on_bed(pool.shell(control), "cat >> /etc/hosts", given=f"\n{scratch.address} {scratch.hostname}.shiny\n")
-        on_bed(pool.shell(scratch), label, given=self.label + "\n")
-        on_bed(pool.shell(scratch), f"install -d -m 0700 {DATA}; systemctl is-active docker")
+        pool.tell(control, label, given=self.label + "\n")
+        pool.tell(control, "cat >> /etc/hosts", given=f"\n{scratch.address} {scratch.hostname}.shiny\n")
+        pool.tell(scratch, label, given=self.label + "\n")
+        pool.tell(scratch, f"install -d -m 0700 {DATA}; systemctl is-active docker")
         return {"label": self.label, "control": asdict(control), "scratch": asdict(scratch)}
 
     def seal(self, pool: Pool, guests: list[Guest]) -> None:
         for guest in guests:
-            on_bed(
-                pool.shell(guest),
+            pool.tell(
+                guest,
                 f"""
 set -e
 test -z "$(docker ps -aq)"
@@ -278,6 +293,7 @@ truncate -s 0 /etc/machine-id
 
     def retire(self, pool: Pool) -> None:
         with finish_retirement():
+            pool.settle(*self.guests)
             guests = [guest for guest in self.guests if guest in pool.members()]
             for guest in guests:
                 self.check_owned(guest, pool.config(guest))
@@ -418,12 +434,12 @@ def serve(pool: Pool) -> None:
 
 def main() -> None:
     settings, identity = (Path(argument) for argument in sys.argv[1:])
-    with settings.open() as booking, TemporaryDirectory(prefix="lp-beds-") as folder:
+    with LOCK.open("a") as booking, TemporaryDirectory(prefix="lp-beds-") as folder:
         try:
             fcntl.flock(booking, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             sys.exit("Another run holds the test servers.")
-        serve(Pool(PoolSettings.model_validate_json(booking.read()), identity, Path(folder)))
+        serve(Pool(PoolSettings.model_validate_json(settings.read_text()), identity, Path(folder)))
 
 
 if __name__ == "__main__":

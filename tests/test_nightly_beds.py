@@ -9,6 +9,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from launchplane.guest_backup import GuestTask
 from tests import backup_fixture, bed, bed_host, nightly_beds
 from tests.backup_fixture import Bed
 from tests.bed_booking import run_while_booked
@@ -99,13 +100,14 @@ class PretendPool(bed_host.Pool):
         self.guests: dict[int, dict[str, object]] = {}
         self.deleted: list[int] = []
         self.memory, self.load = 1024**4, 1.0
+        self.host = Mock(active_tasks=Mock(return_value=[]))
 
     def hold(self, pair: bed_host.Pair, **changes: object) -> None:
         for guest in pair.guests:
             self.guests[guest] = pair.identity(guest) | changes
 
-    def finish(self, *jobs: str) -> list[list[str]]:
-        return [[] for _ in jobs]
+    def finish(self, *jobs: str) -> None:
+        assert not any(jobs)
 
     def ask(self, method: str, path: str, **fields: str | int) -> object:
         match method, path.removeprefix(f"{self.node}/").split("/"):
@@ -150,6 +152,21 @@ def test_host_retires_a_failed_allocation_and_preserves_the_booking_for_another_
     replies = [json.loads(reply) for reply in capsys.readouterr().out.splitlines()]
     assert replies == [{"failed": "allocating interrupted"}, {"control": 412}, "retired"]
     assert pool.deleted == [412, 413, 412, 413]
+
+
+def test_retirement_waits_for_a_clone_that_proxmox_is_still_making(monkeypatch: pytest.MonkeyPatch) -> None:
+    pool, pair = PretendPool(), bed_host.Pair(412)
+
+    def active_tasks() -> list[GuestTask]:
+        if pool.guests:
+            return []
+        pool.hold(pair)
+        return [GuestTask(id="412", type="vzclone")]
+
+    pool.host = Mock(active_tasks=active_tasks)
+    monkeypatch.setattr(bed_host.time, "sleep", Mock())
+    pair.retire(pool)
+    assert pool.deleted == [412, 413]
 
 
 def test_retirement_refuses_to_touch_any_guest_when_the_other_guest_lost_ownership() -> None:
