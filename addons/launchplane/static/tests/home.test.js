@@ -402,7 +402,7 @@ test("a held site stays Up, is counted once, and its hold ends from Home after o
     onRpc("launchplane.product", "action_resume", ({ args }) => {
         expect(args).toEqual([[1]]);
         delete holds.production;
-        return null;
+        return true;
     });
     await mountWithCleanup(registry.category("actions").get("launchplane.home"));
     await advanceFrame();

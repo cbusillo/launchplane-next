@@ -427,6 +427,7 @@ class Home extends Component {
             title,
             body,
             confirmLabel,
+            cancelLabel: "Cancel",
             confirm: async () => {
                 await this.orm.call("launchplane.product", method, [[id]]);
                 this.lastAttempt = -Infinity;
