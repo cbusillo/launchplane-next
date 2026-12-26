@@ -394,7 +394,7 @@ class Home extends Component {
             attention,
             calm: rows.filter((row) => !attention.includes(row)),
             tiles: [
-                { title: "Live sites", value: productionValue, tone: state?.tone },
+                { title: this.state.failed ? "Live sites when last read" : "Live sites", value: productionValue, tone: state?.tone },
                 { title: "Up now", value: liveValue },
                 { title: this.sinceTitle, value: releases, className: "lp_home_release_count" },
                 { title: "Awaiting approval", value: watching ? awaiting : null },

@@ -403,7 +403,7 @@ test("a held site is counted once, explained beside a site that stays Up, and ne
     await mountWithCleanup(registry.category("actions").get("launchplane.home"));
     await advanceFrame();
     const row = (name) => `.lp_home_product[data-product="${name}"]`;
-    expect(".lp_home_holds").toHaveText("1 on hold");
+    expect(".lp_home_holds").toHaveText("1 site on hold");
     for (const column of ["Live site", "Practice copy"]) {
         expect(`${row("Quick")} [data-column="${column}"] .lp_home_status:first`).toHaveText("Up");
         expect(`${row("Quick")} [data-column="${column}"] .lp_home_hold_chip`).toHaveCount(1);

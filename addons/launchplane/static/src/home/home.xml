@@ -102,7 +102,7 @@
                         <span> · <t t-out="host.warning"/></span>
                     </p>
                     <p t-if="this.oldestWake" class="lp_home_muted lp_home_wake">Oldest change waiting to be read: <t t-out="this.oldestWake"/></p>
-                    <p t-if="dashboard.held" class="lp_home_holds"><t t-out="dashboard.held"/> on hold</p>
+                    <p t-if="dashboard.held" class="lp_home_holds"><t t-out="dashboard.held"/> <t t-out="dashboard.held === 1 ? 'site' : 'sites'"/> on hold</p>
                     <section t-if="!this.ui.isSmall" class="lp_home_tiles" aria-label="Overview">
                         <article t-foreach="dashboard.tiles" t-as="tile" t-key="tile.title" class="lp_home_tile">
                             <h2 t-out="tile.title"/>
@@ -110,7 +110,7 @@
                         </article>
                     </section>
                     <section t-else="" class="lp_home_summary" aria-label="Overview">
-                        <strong t-att-data-tone="dashboard.tiles[0].tone">Live sites · <t t-out="dashboard.tiles[0].value"/></strong>
+                        <strong t-att-data-tone="dashboard.tiles[0].tone"><t t-out="dashboard.tiles[0].title"/> · <t t-out="dashboard.tiles[0].value"/></strong>
                         <span t-if="dashboard.summaryLive" t-out="dashboard.summaryLive"/>
                         <span t-if="dashboard.summarySince" t-out="dashboard.summarySince"/>
                     </section>

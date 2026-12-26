@@ -20,7 +20,7 @@ class Hold:
 def describe(since: object, by: models.BaseModel, stops: str) -> str:
     when = f" since {eastern_time(since.replace(tzinfo=UTC), datetime.now(UTC))}" if isinstance(since, datetime) else ""
     who = f" by {by['name']}" if by else ""
-    return f"On hold{when}{who}. {stops}"
+    return f"On hold{when}{who}, until someone ends it. {stops}"
 
 
 def product_holds(products: Product) -> dict[int, list[Hold]]:
@@ -34,7 +34,7 @@ def product_holds(products: Product) -> dict[int, list[Hold]]:
         text = describe(site.release_hold_since, site.release_hold_by_id, stops)
         holds[site.id].append(Hold("production", text, "Resume updates"))
     for copy in copies:
-        stops = "New versions from agents and data refreshes wait. An administrator can still put a version on it."
+        stops = "Fresh live data and new versions from agents wait. An administrator can still put a version on it."
         text = describe(copy.hold_since, copy.hold_by_id, stops)
         holds[copy.product_id.id].append(Hold("testing", text, "End practice copy hold"))
     return holds

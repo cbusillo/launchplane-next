@@ -36,7 +36,7 @@
             "testing": { "label": "Healthy", "what": "Odoo 20", "age": "9 hours ago" },
             "holds": [{
                 "lane": "testing",
-                "text": "On hold since Nov 24 at 9:12 AM ET by Example Tester. New versions from agents and data refreshes wait. An administrator can still put a version on it.",
+                "text": "On hold since Nov 24 at 9:12 AM ET by Example Tester, until someone ends it. Fresh live data and new versions from agents wait. An administrator can still put a version on it.",
                 "end": ""
             }],
             "production": { "label": "Healthy", "what": "Release 31 · Odoo 18", "age": "12 days ago" },
