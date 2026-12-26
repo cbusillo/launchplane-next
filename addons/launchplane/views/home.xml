@@ -5,4 +5,10 @@
         <field name="path">launchplane-home</field>
     </record>
     <menuitem id="menu_home" parent="menu_launchplane" action="action_home" groups="base.group_system,launchplane.group_watch_viewer" sequence="1"/>
+    <record id="action_site_helpdesk" model="ir.actions.act_url">
+        <field name="name">Helpdesk</field>
+        <field name="url">/odoo/helpdesk-tickets</field>
+        <field name="target">self</field>
+    </record>
+    <menuitem id="menu_site_helpdesk" parent="menu_launchplane" action="action_site_helpdesk" groups="base.group_system" sequence="8"/>
 </odoo>

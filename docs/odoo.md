@@ -6,11 +6,11 @@ A release that updates installed addons is made on [a copy of the lane's data, u
 
 ## The description
 
-Administrators can save a lane size through the lane settings endpoint. Send `{"sizing":{"cpu_millis":2000,"memory_mib":4096}}` to `POST /lanes/<product>/<lane>/settings`. Send `{"sizing":null}` to clear it.
+For testing, previews and initial placement, send `{"sizing":{"cpu_millis":2000,"memory_mib":4096}}` to `POST /lanes/<product>/<lane>/settings`. Send `{"sizing":null}` to clear it. New testing and preview lanes inherit an explicit product default. An uncapped Odoo web starts with one HTTP worker and a checked WebSocket route.
 
-An explicit sizing default in the product description is copied when a new testing or preview lane is registered for a move. Existing lanes without a recorded size stay uncapped. A newly created unsized production Odoo web container uses prefork mode with one HTTP worker and a checked WebSocket route. To choose production capacity, prove the lane’s size on testing and apply it with an accepted build change. A production size takes effect through the next accepted release that changes the build. A database that a move reuses keeps its existing limits.
+On a Live Odoo site the Director calls `product.restart_web()` to restart, or `product.restart_web(workers=3, memory_mib=4096)` to choose the HTTP worker count and web memory independently. Both return the production request number. The suggested worker count is optional. Allow memory for the Odoo master, the HTTP workers and the WebSocket worker. The web CPU limit stays the same. If the requested memory will not fit, the request reports the available MiB before closing the site.
 
-The product page shows which running parts are capped. A reused database and an uncapped background service are shown with their own limits when those differ from the saved size. A production size stays pending until an accepted release changes the build and the host confirms the limits. The page shows **Not enforced** when the host or kernel limits cannot be verified.
+Visitors see Back soon while the web is replaced and checked. The database and scheduled jobs keep running. A failed check brings the original container back. If neither container can pass, check the request, correct the problem and use Restart to retry the original. A later release or rollback takes the web size from the serving container. The product page shows each running part's limits and **Not enforced** when the host or kernel limits cannot be verified.
 
 ```json
 {

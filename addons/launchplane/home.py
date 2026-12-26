@@ -56,6 +56,7 @@ from .reports import LIVE, PRODUCTION_USES, Product
 from .requests import PREVIEW, LaneRegistration, MoveRequest, records
 from .reviews import open_rejection_incidents
 from .signin import HOME
+from .sizing_status import request_restart
 
 type LaneKey = tuple[int, str]
 PUBLIC_CHECK_INTERVAL = 30
@@ -757,14 +758,11 @@ def lane_surface(check: LaneCheck | None, unread: bool, move: MoveRequest, data:
     return surface or Surface("Healthy" if check else "")
 
 
-def lane_card(
-    product: Product, name: str, check: LaneCheck | None, surface: Surface, serving: MoveRequest, repository: str, *, private: bool
-) -> dict[str, Any]:
+def lane_card(product: Product, name: str, check: LaneCheck | None, surface: Surface, *, private: bool) -> dict[str, Any]:
     if check and surface.label == "Healthy" and not fresh_observation(check.at, datetime.now(UTC)):
         surface = Surface("Stuck", "Last check is stale.")
     address = check.address if check else None
     match = PREVIEW.fullmatch(name)
-    server = check.active if check and check.serving else None
     url = (
         public_lane_url(address.public_host or address.web_address) if not private and address and address.sends_to_container else ""
     )
@@ -781,10 +779,7 @@ def lane_card(
         "request": {"id": surface.request_id, "reason": surface.reason, "actor": surface.next_actor} if surface.request_id else None,
         "checked": check.at.isoformat() if address and address.answers is not None and check else None,
         "observed": check.at.isoformat() if check else None,
-        "serving": serving.display_name if serving and server else "",
         "url": url,
-        "pr": f"https://github.com/{repository}/pull/{match[1]}" if match and repository else "",
-        "detail": address.error or "" if address else "",
     }
 
 
@@ -842,8 +837,6 @@ def product_row(
     product_id = product.ids[0]
     description = product_description(product["description"])
     kind = "Odoo" if description.odoo or product.name == CONTROL_PRODUCT else "Website" if product["description"] else ""
-    publisher = description.publishing_source
-    repository = publisher.repository if publisher else ""
     checks = {name: value for (owner, name), value in observed.checks.items() if owner == product_id}
     current = {name for owner, name in moves if owner == product_id}
     fallback = records(product.env, MoveRequest)
@@ -859,9 +852,9 @@ def product_row(
         serving = generations.get((product_id, str(active.generation)), fallback) if active else fallback
         failed = last if failed_over_previous(check, last, serving) else None
         surface = lane_surface(check, unread, moves.get(key, fallback), lane_data, failed)
-        cards[name] = lane_card(product, name, check, surface, serving, repository, private=description.single_instance)
+        cards[name] = lane_card(product, name, check, surface, private=description.single_instance)
+        cards[name]["serving"] = serving.display_name if serving and check and check.serving else ""
 
-    last_production = latest.get((product_id, "production"))
     testing, production = cards.pop("testing"), cards.pop("production")
     details = product.sudo() if is_watch_viewer(product.env) else product
     host = details["host_id"]
@@ -876,14 +869,24 @@ def product_row(
         )
     ):
         production = public_card(production, target, public)
-    previews_unread = not cards and host and (observed.unavailable or host.name in observed.failed_hosts)
+    preview = {"label": "", "reason": ""}
+    if not cards and host and (observed.unavailable or host.name in observed.failed_hosts):
+        preview = {"label": "Stuck", "reason": "Host check unavailable"}
     backup = (
         describe_backup(
             details.backup_binding or "",
             control_backup_subject() if product.name == CONTROL_PRODUCT else observed.production_subjects.get(product_id),
         )
         if product.name == CONTROL_PRODUCT
-        or (not data.before_production and (details.backup_binding or description.database is not None))
+        or (
+            not data.before_production
+            and (details.backup_binding or description.database is not None)
+            and (
+                details.production_use != LIVE
+                or not registered.get("production")
+                or registered["production"] == environ.get("LAUNCHPLANE_DEFAULT_HOST")
+            )
+        )
         else {"backup_status": "", "backup": ""}
     )
     return {
@@ -895,16 +898,8 @@ def product_row(
         "testing": testing,
         "production": production,
         "previews": list(cards.values()),
-        "preview": {"label": "Stuck", "reason": "Host check unavailable"} if previews_unread else {"label": "", "reason": ""},
+        "preview": preview,
         **backup,
-        "last": {
-            "id": last_production.id,
-            "name": last_production.display_name,
-            "result": str(last_production.stands).capitalize(),
-            "age": human_age(last_production.ended_at) if last_production.ended_at else "",
-        }
-        if last_production
-        else None,
     }
 
 
@@ -1029,6 +1024,10 @@ def _changes_since(env: api.Environment, products: list[int], since: datetime | 
 
 class HomeProduct(models.Model):
     _inherit = "launchplane.product"
+
+    def restart_web(self, workers: int | None = None, memory_mib: int | None = None) -> int:
+        self.ensure_one()
+        return request_restart(records(self.env, Product).browse(self.ids), workers, memory_mib)
 
     def _check_home_access(self) -> None:
         if not (has_group(self.env, "base.group_system") or is_watch_viewer(self.env)):

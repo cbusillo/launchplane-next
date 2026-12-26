@@ -13,10 +13,12 @@ from . import (
     test_progress,
     test_publishing,
     test_release_reviews,
+    test_release_start,
     test_reports,
     test_running,
     test_seats,
     test_signin,
+    test_sites,
     test_views,
 )
 
@@ -35,9 +37,11 @@ __all__ = [
     "test_progress",
     "test_publishing",
     "test_release_reviews",
+    "test_release_start",
     "test_reports",
     "test_running",
     "test_seats",
     "test_signin",
+    "test_sites",
     "test_views",
 ]

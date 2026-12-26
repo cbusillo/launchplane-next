@@ -413,7 +413,7 @@ class TestHome(TransactionCase):
         self.assertEqual(row["production"]["label"], "")
         self.assertIsNone(row["production"]["checked"])
         self.assertFalse(row["previews"])
-        self.assertIsNone(row["last"])
+        self.assertIsNone(row["production"]["request"])
 
     def test_home_wake_reads_the_oldest_pending_timestamp_and_clears_when_processed(self) -> None:
         wakes = records(self.env, event_intake.SourceWake)
@@ -1461,7 +1461,7 @@ class TestHome(TransactionCase):
         self.assertEqual(rows["failed-update"]["production"]["label"], "Release failed")
         self.assertEqual(rows["failed-update"]["production"]["serving"], original.display_name)
         self.assertEqual(rows["failed-update"]["production"]["url"], public_lane_url(web_address_of("failed-update", "production")))
-        self.assertEqual(rows["failed-update"]["last"]["id"], failed.id)
+        self.assertEqual(rows["failed-update"]["production"]["request"]["id"], failed.id)
         self.assertEqual(rows["stale-check"]["production"]["label"], Outcome.STUCK)
         self.assertEqual(rows["stale-check"]["production"]["checked"], (now - timedelta(minutes=4)).isoformat())
         self.assertEqual(rows["rolling-out"]["production"]["label"], "Deploying")

@@ -497,9 +497,9 @@ class ContainerHost:
             raise ContainerHostError("Docker did not say where it keeps its data. Nothing was started.")
         return str(PurePosixPath(root) / "volumes" / production_bot_volume(product) / "_data")
 
-    def deployment_room(self, limit: Limit, by: Witness, *, first: bool) -> None:
+    def deployment_room(self, limit: Limit, by: Witness, *, first: bool, replacing: str | None = None) -> None:
         try:
-            room, observed = self.deployment_capacity()
+            room, observed = self.deployment_capacity(replacing)
         except (ContainerHostError, ValidationError) as error:
             if not first:
                 raise ContainerHostError("Could not read deployment capacity. Retry when the host answers.") from error
@@ -510,7 +510,10 @@ class ContainerHost:
         if any(estimated for _, estimated in observed):
             by.tell("check capacity · Uncapped containers count at observed use plus headroom.", None)
         by.tell("check capacity · Storage helpers, backup jobs and one-shot updates have no reserved allowance.", None)
-        if limit.cpu_millis > cpu or limit.memory > memory:
+        if replacing and limit.memory > memory:
+            needed = f"The web needs {limit.memory // MIB} MiB. The server has {max(0, memory) // MIB} MiB available for it."
+            raise ContainerHostRefused(needed)
+        if not replacing and (limit.cpu_millis > cpu or limit.memory > memory):
             needed = f"{limit.cpu_millis / MILLICPU:g} CPU and {limit.memory // MIB} MiB"
             left = f"{max(0, cpu) / MILLICPU:g} CPU and {max(0, memory) // MIB} MiB"
             why = f"Deployment needs {needed}. The host has {left} left."
@@ -518,13 +521,13 @@ class ContainerHost:
                 raise ContainerHostRefused(why)
             by.tell(f"check capacity · {why} This is the lane's first deployment.", None)
 
-    def deployment_capacity(self) -> tuple[Limit, list[tuple[Limit, bool]]]:
+    def deployment_capacity(self, replacing: str | None = None) -> tuple[Limit, list[tuple[Limit, bool]]]:
         with attempting("Reading deployment capacity", self.address):
             host = HostCapacity.model_validate(self.system_information())
             containers = self.client.containers.list(ignore_removed=True)
             with ThreadPoolExecutor(max_workers=DATABASE_CHECKS_AT_ONCE) as readers:
                 use = partial(charged_for, host)
-                observed = list(readers.map(use, containers))
+                observed = list(readers.map(use, (item for item in containers if item.id != replacing)))
         return room_after_reserve(host.cpu_count * MILLICPU, host.memory), observed
 
     def observed_sizing(self, names: Collection[str]) -> dict[str, Limit | None]:
