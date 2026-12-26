@@ -136,7 +136,6 @@ from launchplane.job_egress import (
     routes_for,
 )
 from launchplane.legacy_import import LEGACY_SOURCE
-from launchplane.outside_writer import RETURNED_SUFFIX
 from launchplane.overlay_copy import FolderRead, uses_restore_receipt
 from launchplane.secret_scan import CONFIG as SCANNER_CONFIG
 from launchplane.secret_scan import COPY_CONFIG, COPY_MODULE, COPY_SCANNER, GITLEAKS
@@ -291,17 +290,16 @@ def database_options(
 
 # Discord Blue resumes a session saved less than a minute before, and reports itself unhealthy until restarted when
 # Discord refuses. Every bot starts fresh instead: its container removes the saved session before the image's own start,
-# so a start by Docker after a reboot is fresh too. The same start refuses a state the operator returned to the
-# outside writer, so no copy started late, by Launchplane or by Docker, can connect beside it.
+# so a start by Docker after a reboot is fresh too.
 BOT_CHECKPOINT: Final = PurePosixPath(BOT_STATE) / ".discord-blue-handover.json"
-BOT_RETURNED: Final = PurePosixPath(BOT_STATE) / ".launchplane-returned"
 BOT_ENDPOINTS: Final = (TestEndpoint(hostname="discord.com"), TestEndpoint(hostname="gateway.discord.gg"))
-FRESH_BOT_START: Final = (
+PREVIOUS_BOT_START: Final = (
     "sh",
     "-c",
     '[ ! -e "$1" ] || { echo "This bot was returned to its outside writer." >&2; exit 1; }; rm -f "$0" && shift && exec "$@"',
 )
-HAS_BOT_FILES: Final = '[ ! -e "$2" ] || exit 2; find "$0" -type f ! -path "$1" | grep -q .'
+FRESH_BOT_START: Final = ("sh", "-c", 'rm -f "$0" && exec "$@"')
+HAS_BOT_FILES: Final = 'find "$0" -type f ! -path "$1" ! -path "$0/.launchplane-returned" | grep -q .'
 
 
 def part_options(target: LaneBuild, container: str, part: Part, networks: list[str], command: list[str] | None) -> RunOptions:
@@ -881,7 +879,7 @@ class ContainerHost:
         if volume.attrs.get("Driver") != "local" or volume.attrs.get("Options") or volume.attrs.get("Labels") != labels:
             raise ContainerHostRefused("The Odoo private volume belongs to another operation.")
         try:
-            with self.volume_files(volume.name, ODOO_PRIVATE_FILES, writing=True) as writer:
+            with self.volume_files(volume.name, ODOO_PRIVATE_FILES) as writer:
                 for name, value in values.items():
                     payload = tar_of(name, value, mode=0o444)
                     if not writer.put_archive(ODOO_PRIVATE_FILES, payload):  # pyright: ignore[reportUnknownMemberType]
@@ -1018,29 +1016,10 @@ class ContainerHost:
             self.require_bot_files(volume)
         return self.ensure_egress(container, BOT_ENDPOINTS, stopped_bot=True)
 
-    def is_returned(self, product: str) -> bool:
-        name = production_bot_volume(product)
-        with attempting(f"Reading the returned bot state {name}", self.address):
-            try:
-                volume = self.client.volumes.get(name)
-            except NotFound:
-                return False
-            found = checked(TypeAdapter(DockerVolumeSummary), volume.attrs, "returned bot volume")
-            if found.labels.get(TESTING_STATE) != product or found.driver != "local" or found.options:
-                return False
-        fenced = ["sh", "-c", '[ -f "$0" ] && [ ! -L "$0" ] && [ -O "$0" ]', str(BOT_RETURNED)]
-        return self.run_on_bot_state(name, fenced, writing=False) == 0
-
-    # A production bot on an emptied volume would serve the live identity without the state it moved with.
+    # A production bot on an emptied volume would serve the live identity without its state.
     def require_bot_files(self, volume: str) -> None:
-        script = ["sh", "-c", HAS_BOT_FILES, BOT_STATE, str(BOT_CHECKPOINT), str(BOT_RETURNED)]
-        status = self.run_on_bot_state(volume, script, writing=False)
-        if status == 2:
-            raise ContainerHostRefused(
-                f"The production bot state {volume} was returned to its outside writer. Remove that volume on the host "
-                "before moving the bot again. Nothing was started."
-            )
-        if status:
+        script = ["sh", "-c", HAS_BOT_FILES, BOT_STATE, str(BOT_CHECKPOINT)]
+        if self.run_on_bot_state(volume, script):
             raise ContainerHostRefused(
                 f"The production bot state {volume} holds no bot files Launchplane could read. Put the bot's state back "
                 "before starting it. Nothing was started."
@@ -1090,16 +1069,14 @@ class ContainerHost:
 
     @staticmethod
     def production_identity_folders(folder: Path) -> Iterator[Path]:
+        delivery = folder / "production"
+        if delivery.resolve() != delivery:
+            reason = "Production settings must be a plain folder. Nothing was started."
+            raise ContainerHostRefused(reason)
         try:
-            deliveries = sorted(folder.iterdir())
+            yield from delivery.iterdir()
         except FileNotFoundError:
             return
-        for delivery in deliveries:
-            if delivery.name != "production" and not delivery.name.startswith(f"production{RETURNED_SUFFIX}"):
-                continue
-            if delivery.resolve() != delivery:
-                raise ContainerHostRefused(f"Production settings {delivery.name} must be a plain folder. Nothing was started.")
-            yield from sorted(delivery.iterdir())
 
     def identity_in(self, folder: Path) -> dict[str, str]:
         values: dict[str, str] = {}
@@ -1115,29 +1092,19 @@ class ContainerHost:
         return values
 
     @contextmanager
-    def bot_files(self, volume: str, *, writing: bool = False) -> Generator[Container]:
-        with self.volume_files(volume, BOT_STATE, writing=writing) as reader:
-            yield reader
-
-    @contextmanager
-    def volume_files(self, volume: str, path: str, *, writing: bool) -> Generator[Container]:
+    def volume_files(self, volume: str, path: str) -> Generator[Container]:
         reader = self.client.containers.create(
             TRAEFIK_IMAGE,
             network_mode="none",
             read_only=True,
-            mounts=[DockerMount(path, volume, type="volume", read_only=not writing, no_copy=True)],
+            mounts=[DockerMount(path, volume, type="volume", read_only=False, no_copy=True)],
         )
         try:
             yield reader
         finally:
             reader.remove()
 
-    def own_bot_state(self, volume: str, uid: int, gid: int) -> None:
-        with attempting(f"Giving the bot state {volume} its owner", self.address):
-            if self.run_on_bot_state(volume, ["chown", f"{uid}:{gid}", BOT_STATE], writing=True):
-                raise ContainerHostRefused(f"Could not give the bot state {volume} its owner. Nothing was started.")
-
-    def run_on_bot_state(self, volume: str, command: list[str], *, writing: bool) -> int:
+    def run_on_bot_state(self, volume: str, command: list[str]) -> int:
         with attempting(f"Preparing the bot state {volume}", self.address):
             helper = self.client.containers.create(
                 TRAEFIK_IMAGE,
@@ -1146,7 +1113,7 @@ class ContainerHost:
                 user="0",
                 network_mode="none",
                 read_only=True,
-                mounts=[DockerMount(BOT_STATE, volume, type="volume", read_only=not writing, no_copy=True)],
+                mounts=[DockerMount(BOT_STATE, volume, type="volume", read_only=True, no_copy=True)],
             )
             try:
                 helper.start()
@@ -1169,7 +1136,7 @@ class ContainerHost:
         return replace(
             options,
             entrypoint=list(FRESH_BOT_START),
-            command=[str(BOT_CHECKPOINT), str(BOT_RETURNED), *start],
+            command=[str(BOT_CHECKPOINT), *start],
             labels=options.labels | settings | {SECRET_VARIABLES_LABEL: ",".join(sorted(private)), TESTING_STATE: target.product},
             volumes={volume: BOT_STATE},
             environment=options.environment | private | {"DISCORD_BLUE_STATE_DIR": BOT_STATE},
@@ -1274,13 +1241,6 @@ class ContainerHost:
             values[variable] = value
             self.secrets.note([value])
         return values
-
-    # The host operator hands a writer outside Launchplane over through this folder on the first production release.
-    @staticmethod
-    def outside_writer(product: str) -> Path:
-        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,30}", product):
-            raise ContainerHostRefused("Invalid product for an outside writer.")
-        return private_files("production") / product / "outside-writer"
 
     def initialize(self, step: Initialize, by: Witness) -> None:
         found, pair = step.found, step.found.data_set
@@ -1844,7 +1804,7 @@ class ContainerHost:
                         key in delivered and key not in private for key in BOT_OPTIONAL_INPUTS
                     ):
                         raise ContainerHostRefused(f"{container} has stale bot settings. Replace it with the approved build.")
-                    if found.attrs.get("Config", {}).get("Entrypoint") != list(FRESH_BOT_START):
+                    if found.attrs.get("Config", {}).get("Entrypoint") not in (list(FRESH_BOT_START), list(PREVIOUS_BOT_START)):
                         raise ContainerHostRefused(f"{container} would not start fresh. Replace it with a new move of its build.")
                     if found.status in STOPPED:
                         self.refuse_shared_lane_identity(product, lane, private)

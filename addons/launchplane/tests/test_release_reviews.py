@@ -41,7 +41,6 @@ from launchplane.act import (
     HostBackupWaiting,
     Lanes,
     NeedsOperator,
-    OutsideWriterWaiting,
     RefreshWaiting,
     ReleaseRecoveryWaiting,
     ReturnedToLegacy,
@@ -1253,7 +1252,7 @@ class TestReleaseReviews(HttpCase):
         route = WrittenRoute(instance.BACK_SOON, datetime.now(UTC), by=f"{generation} 1")
         lane = LaneReading(str(row.product), "production", LaneRoute(None, route))
         lanes = BedLanes(Mock(), Mock(), self.store)
-        production = lanes.release_lanes(str(row.product), accepted.description, lanes.scratch, Mock())
+        production = lanes.release_lanes(accepted.description, lanes.scratch, Mock())
         _, permission = lanes.release_permission(lanes.scratch, lane, accepted, Witness(generation=generation), Verdict.NONE)
         _, writes = self.store.release_recovery(generation)
         self.product.releases_held = True
@@ -1832,7 +1831,7 @@ class TestReleaseReviews(HttpCase):
         request = store.admit(asked, self.env.uid, key)
         return store, records(self.env, MoveRequest).browse(request.id)
 
-    def test_a_returned_bot_can_be_retired_only_while_prelaunch_and_fenced(self) -> None:
+    def test_a_prelaunch_bot_must_be_stopped_before_retirement(self) -> None:
         self.product.with_user(self._director()).write({"production_use": PRELAUNCH})
         release = self._served_rehearsal()
         description = {"single_instance": True, "health_path": "/health", "port": 8787}
@@ -1842,7 +1841,7 @@ class TestReleaseReviews(HttpCase):
             self._retirement(release, "live")
         self.product.write({"production_use": PRELAUNCH})
         name = str(self.product.name)
-        store, request = self._retirement(release, "returned")
+        store, request = self._retirement(release, "stopped")
         taken = store.take_up(request.ids[0])
         if not taken:
             raise AssertionError("The retirement did not reach the worker.")
@@ -1869,10 +1868,6 @@ class TestReleaseReviews(HttpCase):
             {address: WrittenRoute(stopped.container, datetime.now(UTC), "bot route", str(release.generation), private=True)},
             {address: LoadedRoute(stopped.container, RouteStatus.ENABLED, private=True)},
         )
-        host.is_returned.return_value = False
-        with cast(TestCase, self).assertRaisesRegex(Stopped, "returned"):
-            retire()
-        host.is_returned.return_value = True
         inventory.instances[:] = [stopped.model_copy(update={"state": InstanceState.RUNNING})]
         with cast(TestCase, self).assertRaisesRegex(Stopped, "stopped"):
             retire()
@@ -2594,7 +2589,7 @@ class TestReleaseReviews(HttpCase):
         guest.start_backup.return_value = self.snapshot
         lanes = BedLanes(source, Mock(), self.store)
         description = ProductDescription(single_instance=True, health_path="/health")
-        release = lanes.release_lanes(product, description, source, Mock())
+        release = lanes.release_lanes(description, source, Mock())
         self.assertIs(release.host, source)
         with patch.object(self.store, "release_backup_task", return_value=None):
             lanes.check_release_backup(
@@ -2641,94 +2636,23 @@ class TestReleaseReviews(HttpCase):
                 guest.bind_data_volume.assert_called_once_with(directory)
                 backup.assert_called_once()
 
-    def test_an_announced_release_looks_only_at_the_outside_writer_folder_until_it_is_usable(self) -> None:
-        from tempfile import TemporaryDirectory
-
-        target = LaneBuild(product=self.proof.product, lane="production", build=BUILD)
-        proof = FirstProductionInvitation(self.proof.registration, self.proof.product, BUILD, self.proof.invited_at)
-        accepted = Mock(invitation=proof)
-        with (
-            TemporaryDirectory() as folder,
-            patch.object(self_move.ProductionStorage, "for_product", return_value=None) as storage,
-            patch.object(self.store, "release_permission", return_value=None) as permission,
-        ):
-            lanes = BedLanes(Mock(spec=ContainerHost, outside_writer=Mock(return_value=Path(folder))), Mock(), self.store)
-            with cast(TestCase, self).assertRaises(OutsideWriterWaiting):
-                lanes.accepted_move(target, accepted, Witness(outside_ready=True))
-            (Path(folder) / "stopped").mkdir()
-            with cast(TestCase, self).assertRaisesRegex(OutsideWriterWaiting, "needs state.tar"):
-                lanes.accepted_move(target, accepted, Witness(outside_ready=True))
-            storage.assert_not_called()
-            with cast(TestCase, self).assertRaisesRegex(Stopped, "backup source"):
-                lanes.accepted_move(target, accepted, Witness(outside_ready=True, cancel_asked=lambda: True))
-            storage.assert_called_once()
-            permission.return_value = "The Client changed."
-            with cast(TestCase, self).assertRaisesRegex(Stopped, "backup source"):
-                lanes.accepted_move(target, accepted, Witness(outside_ready=True))
-            self.assertEqual(storage.call_count, 2)
-
-    def test_only_a_first_bot_release_waits_for_a_declared_outside_writer(self) -> None:
-        from tempfile import TemporaryDirectory
-
-        with TemporaryDirectory() as folder:
-            source = Mock(spec=ContainerHost, outside_writer=Mock(return_value=Path(folder)))
-            lanes = BedLanes(source, Mock(), self.store)
-            description = ProductDescription(single_instance=True, health_path="/health")
-            ordinary = lanes.release_lanes(self.proof.product, description, source, Mock())
-            self.assertIsNone(ordinary.outside)
-            source.outside_writer.assert_not_called()
-            first = lanes.release_lanes(self.proof.product, description, source, Mock(), first=True)
-            self.assertIsNotNone(first.outside)
-            source.outside_writer.assert_called_once_with(self.proof.product)
-
-    def test_only_a_first_bot_release_still_taking_over_on_its_one_host_waits_for_the_folder(self) -> None:
-        from tempfile import TemporaryDirectory
-
+    def test_a_bots_production_lane_is_refused_on_another_host_than_its_testing_lane(self) -> None:
         from launchplane.proxy import TraefikProxy
-
-        class Reached(Exception):
-            pass
 
         target = LaneBuild(product=self.proof.product, lane="production", build=BUILD)
         proof = FirstProductionInvitation(self.proof.registration, self.proof.product, BUILD, self.proof.invited_at)
         description = ProductDescription(single_instance=True, health_path="/health")
         accepted = Mock(invitation=proof, description=description, first_production=True, settings_change=False)
-        with TemporaryDirectory() as settings:
-            scratch = Mock(spec=ContainerHost, outside_writer=Mock(return_value=Path(settings) / "outside-writer"))
-            connection = Mock(spec=self_move.ProductionStorage)
-            connection.open.return_value = nullcontext(scratch)
-            connection.proxy.return_value = TraefikProxy(scratch)
-            lanes = BedLanes(scratch, Mock(), self.store)
-            with (
-                patch.object(self_move.ProductionStorage, "for_product", return_value=connection),
-                patch.object(self.store, "release_permission", return_value=None) as permission,
-                patch.object(lanes, "release_verdict", side_effect=Reached),
-            ):
-                with cast(TestCase, self).assertRaisesRegex(OutsideWriterWaiting, "beside production"):
-                    lanes.accepted_move(target, accepted, Witness())
-                for witness in (
-                    Witness(outside_ready=True, outside_placed=True),
-                    Witness(outside_ready=True, cancel_asked=lambda: True),
-                    Witness(cancel_asked=lambda: True),
-                ):
-                    with cast(TestCase, self).assertRaises(Reached):
-                        lanes.accepted_move(target, accepted, witness)
-                permission.return_value = RELEASE_HELD
-                with cast(TestCase, self).assertRaisesRegex(RefreshWaiting, RELEASE_HELD):
-                    lanes.accepted_move(target, accepted, Witness())
-                permission.return_value = "The Client changed."
-                with cast(TestCase, self).assertRaisesRegex(Stopped, "The Client changed."):
-                    lanes.accepted_move(target, accepted, Witness())
-                with cast(TestCase, self).assertRaisesRegex(OutsideWriterWaiting, "gone after the ready notice"):
-                    lanes.accepted_move(target, accepted, Witness(outside_ready=True))
-            other = Mock(spec=ContainerHost)
-            connection.open.return_value = nullcontext(other)
-            with (
-                patch.object(self_move.ProductionStorage, "for_product", return_value=connection),
-                patch.object(self.store, "release_permission", return_value=None),
-                cast(TestCase, self).assertRaisesRegex(Stopped, "host of its testing lane"),
-            ):
-                lanes.accepted_move(target, accepted, Witness())
+        scratch = Mock(spec=ContainerHost)
+        connection = Mock(spec=self_move.ProductionStorage)
+        connection.open.return_value = nullcontext(Mock(spec=ContainerHost))
+        connection.proxy.return_value = TraefikProxy(scratch)
+        lanes = BedLanes(scratch, Mock(), self.store)
+        with (
+            patch.object(self_move.ProductionStorage, "for_product", return_value=connection),
+            cast(TestCase, self).assertRaisesRegex(Stopped, "host of its testing lane"),
+        ):
+            lanes.accepted_move(target, accepted, Witness())
 
     def test_empty_first_production_needs_no_proxy_but_a_stopped_live_proxy_must_answer(self) -> None:
         proxy = Mock()
@@ -2743,49 +2667,6 @@ class TestReleaseReviews(HttpCase):
             proxy.start.assert_not_called()
             self.assertEqual(BedLanes.release_verdict(production, "site", witness), Verdict.ABANDONED)
         proxy.start.assert_called_once()
-
-    def test_a_retry_after_the_gate_switched_to_the_moved_bot_waits_for_its_backup_without_running_the_move(self) -> None:
-        target = LaneBuild(product=self.proof.product, lane="production", build=BUILD)
-        proof = FirstProductionInvitation(self.proof.registration, self.proof.product, BUILD, self.proof.invited_at)
-        description = ProductDescription(single_instance=True, health_path="/health")
-        accepted = Mock(invitation=proof, description=description, first_production=True, settings_change=False)
-        scratch = Mock(spec=ContainerHost)
-        connection = Mock(spec=self_move.ProductionStorage)
-        connection.open.return_value = nullcontext(scratch)
-        lanes = BedLanes(scratch, Mock(), self.store)
-        proxy = Mock()
-        connection.proxy.return_value = proxy
-        proxy.is_running.return_value = False
-        proxy.gate.verdict.return_value.verdict = Verdict.COMMITTED
-        written = WrittenRoute("serving", datetime.now(UTC))
-        reading = Mock()
-        reading.proxy.route_of.return_value = LaneRoute(None, written, proxy_runs=False)
-        waiting = RefreshWaiting("Waiting for the moved state's PBS backup.", "Launchplane")
-        with (
-            patch.object(self_move.ProductionStorage, "for_product", return_value=connection),
-            patch.object(self.store, "accepted_release", return_value=accepted),
-            patch.object(self.store, "check_writer_host"),
-            patch.object(Lanes, "read", return_value=reading),
-            patch.object(self_move, "await_moved_backup", side_effect=waiting) as awaited,
-            patch.object(lanes, "accepted_move", side_effect=AssertionError("The release move ran again.")),
-            cast(TestCase, self).assertRaisesRegex(RefreshWaiting, "PBS backup"),
-        ):
-            lanes.move(target, "a" * 32, 3, Witness(generation="a" * 32, outside_placed=True))
-        proxy.start.assert_called_once()
-        proxy.gate.verdict.assert_called_once_with(instance.web_address_of(target.product, target.lane), "a" * 32)
-        awaited.assert_called_once()
-
-    def test_a_first_bot_release_without_the_outside_writer_folder_waits_instead_of_starting_a_second_bot(self) -> None:
-        from tempfile import TemporaryDirectory
-
-        with TemporaryDirectory() as settings:
-            source = Mock(spec=ContainerHost, outside_writer=Mock(return_value=Path(settings) / "outside-writer"))
-            lanes = BedLanes(source, Mock(), self.store)
-            description = ProductDescription(single_instance=True, health_path="/health")
-            with cast(TestCase, self).assertRaisesRegex(OutsideWriterWaiting, "gone after the ready notice"):
-                lanes.release_lanes(self.proof.product, description, source, Mock(), first=True, announced=True)
-            with cast(TestCase, self).assertRaisesRegex(OutsideWriterWaiting, "beside production"):
-                lanes.release_lanes(self.proof.product, description, source, Mock(), first=True)
 
     def test_a_serving_build_without_secret_fields_keeps_the_lane_bundle_for_the_next_release(self) -> None:
         lane = self.env["launchplane.lane.registration"].create(
@@ -4705,11 +4586,6 @@ class TestReleaseReviews(HttpCase):
             lanes.verify_release_copy(Mock(switching=True, facts=self.snapshot.facts), self.proof, check)
             tested.assert_called_with(self.proof)
             testing.assert_not_called()
-
-    def test_a_release_past_its_ready_notice_starts_without_checking_its_backup_again(self) -> None:
-        verify = Mock()
-        release_backup_check(verify, Mock(), checked=True)(before_close=True)
-        verify.assert_not_called()
 
     def test_pbs_failure_defers_an_in_window_release_and_invalid_tasks_stop_before_close(self) -> None:
         waiting = Mock()

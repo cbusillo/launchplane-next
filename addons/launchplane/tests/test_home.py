@@ -22,7 +22,7 @@ from psycopg2 import ProgrammingError
 from werkzeug.datastructures import Headers
 
 import launchplane.host_backup as host_backup
-from launchplane.act import OutsideWriterWaiting
+from launchplane.act import HOST_OPERATOR
 from launchplane.control_release import PRODUCT
 from launchplane.host_backup import BackupStatus
 from launchplane.host_tls import RENEW_BEFORE, ServerCertificate
@@ -129,22 +129,17 @@ class TestHome(TransactionCase):
         admin = self.env.ref("base.user_admin")
         return records(self.env, home.HomeProduct).with_user(admin).home_dashboard()
 
-    def test_home_names_the_operator_while_the_outside_writer_is_waiting(self) -> None:
-        self._outside_writer_wait(OutsideWriterWaiting())
-
-    def test_home_shows_why_the_operators_stopped_folder_cannot_be_placed(self) -> None:
-        self._outside_writer_wait(OutsideWriterWaiting("SHA256SUMS is not plain text. Nothing was placed."))
-
-    def _outside_writer_wait(self, waiting: OutsideWriterWaiting) -> None:
+    def test_home_names_the_operator_while_a_bridge_port_is_missing(self) -> None:
+        reason = "The host's proxy has no port for bridge callers."
         product = self._product("first-bot-release")
         move = self._move(product, stands="working")
         store = RequestStore(self.env.registry, Gate(process_secrets))
         with patch.object(store, "transaction", return_value=nullcontext(self.env)):
-            store.leave_open(move["attempt_ids"].ids[0], str(waiting), waiting_for=waiting.actor)
+            store.leave_open(move["attempt_ids"].ids[0], reason, waiting_for=HOST_OPERATOR)
         move.waiting_since = datetime.now(UTC).replace(tzinfo=None) - timedelta(hours=1)
         with patch.object(home, "executor_running", return_value=True):
             surface = home.lane_surface(None, False, move, home.DataHealth(False, "", ""), move.browse())
-        self.assertEqual(surface, home.Surface("Waiting", str(waiting), move.ids[0], waiting.actor))
+        self.assertEqual(surface, home.Surface("Waiting", reason, move.ids[0], HOST_OPERATOR))
 
     def test_home_shows_a_release_waiting_for_hours_after_a_preclose_attempt(self) -> None:
         product = self._product("after-hours-release")
@@ -1048,7 +1043,7 @@ class TestHome(TransactionCase):
         *,
         address: WebAddressJudged,
     ) -> None:
-        for actor, switched in (("Director", True), (OutsideWriterWaiting.operator, False), ("Director", False)):
+        for actor, switched in (("Director", True), (HOST_OPERATOR, False), ("Director", False)):
             move.write(
                 {
                     "stands": "working",

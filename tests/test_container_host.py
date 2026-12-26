@@ -53,7 +53,6 @@ from launchplane.instance import (
 )
 from launchplane.job_egress import EGRESS_STAMP, egress_name, egress_revision
 from launchplane.judge import Kind, judge
-from launchplane.outside_writer import RETURNED_SUFFIX
 from launchplane.product import Product
 from launchplane.proxy import PROXY
 from launchplane.secret_scan import CONFIG, COPY_CONFIG, COPY_MODULE, COPY_SCANNER
@@ -1076,19 +1075,6 @@ def test_a_timeout_preparing_a_bot_volume_leaves_the_request_retryable(tmp_path:
     volumes.create.assert_not_called()
 
 
-def test_reading_the_return_fence_does_not_make_a_missing_volume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    host, target = bot_host(tmp_path, monkeypatch)
-    volumes = Mock()
-    volumes.get.side_effect = NotFound("volume missing")
-    monkeypatch.setattr(host.client, "volumes", volumes, raising=False)
-    read_fence = Mock()
-    monkeypatch.setattr(host, "run_on_bot_state", read_fence)
-
-    assert not host.is_returned(target.product)
-    read_fence.assert_not_called()
-    volumes.create.assert_not_called()
-
-
 def stopped_bot(options: container_host.RunOptions) -> RecordingContainer:
     bot = RecordingContainer(
         options.container,
@@ -1239,35 +1225,20 @@ def run_in_shell(script: str, *arguments: str) -> int:
 def test_every_bot_container_removes_its_saved_session_before_its_image_starts(tmp_path: Path) -> None:
     checkpoint = tmp_path / container_host.BOT_CHECKPOINT.name
     checkpoint.write_text('{"gateway": "wss://gateway-us-east1-d.discord.gg"}')
-    returned = tmp_path / container_host.BOT_RETURNED.name
     started = tmp_path / "started"
     _, _, script = container_host.FRESH_BOT_START
-    assert run_in_shell(script, str(checkpoint), str(returned), "touch", str(started)) == 0
+    assert run_in_shell(script, str(checkpoint), "touch", str(started)) == 0
     assert not checkpoint.exists() and started.exists()
-
-
-def test_a_bot_returned_to_its_outside_writer_never_starts_again_by_launchplane_or_docker(tmp_path: Path) -> None:
-    from launchplane.outside_writer import FENCE
-
-    returned = tmp_path / FENCE
-    returned.touch()
-    started = tmp_path / "started"
-    _, _, script = container_host.FRESH_BOT_START
-    assert run_in_shell(script, str(tmp_path / "saved"), str(returned), "touch", str(started)) == 1
-    assert not started.exists()
-    assert container_host.BOT_RETURNED.name == FENCE
 
 
 def test_a_production_bot_needs_a_file_besides_its_saved_session(tmp_path: Path) -> None:
     checkpoint = tmp_path / container_host.BOT_CHECKPOINT.name
     checkpoint.write_text("{}")
-    returned = tmp_path / container_host.BOT_RETURNED.name
     (tmp_path / ".config" / "discord-blue").mkdir(parents=True)
-    assert run_in_shell(container_host.HAS_BOT_FILES, str(tmp_path), str(checkpoint), str(returned)) == 1
+    (tmp_path / ".launchplane-returned").touch()
+    assert run_in_shell(container_host.HAS_BOT_FILES, str(tmp_path), str(checkpoint)) == 1
     (tmp_path / "agent-sessions.json").write_text("{}")
-    assert run_in_shell(container_host.HAS_BOT_FILES, str(tmp_path), str(checkpoint), str(returned)) == 0
-    returned.touch()
-    assert run_in_shell(container_host.HAS_BOT_FILES, str(tmp_path), str(checkpoint), str(returned)) == 2
+    assert run_in_shell(container_host.HAS_BOT_FILES, str(tmp_path), str(checkpoint)) == 0
 
 
 def test_a_bot_starts_through_its_images_own_command_after_the_fresh_start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1277,7 +1248,7 @@ def test_a_bot_starts_through_its_images_own_command_after_the_fresh_start(tmp_p
     options = host.bot_options(target, host.instance_options(target, "fresh", None, None))
     assert (options.entrypoint, options.command) == (
         list(container_host.FRESH_BOT_START),
-        [str(container_host.BOT_CHECKPOINT), str(container_host.BOT_RETURNED), "/entry", "serve"],
+        [str(container_host.BOT_CHECKPOINT), "/entry", "serve"],
     )
 
 
@@ -1406,11 +1377,6 @@ def test_testing_and_production_never_start_on_one_identity_even_while_the_other
     with pytest.raises(ContainerHostRefused, match="testing and production lanes"):
         host.bot_options(production, host.instance_options(production, "production-bot", None, None))
 
-    lane.rename(lane.with_name(f"production{RETURNED_SUFFIX}1797533300"))
-    production_bundle(tmp_path, monkeypatch, testing.product)
-    with pytest.raises(ContainerHostRefused, match="testing and production lanes"):
-        host.bot_options(testing, host.instance_options(testing, "testing-bot", None, None))
-
 
 def production_bundle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, product: str) -> Path:
     monkeypatch.setenv("LAUNCHPLANE_PRODUCTION_SETTINGS_DIR", str(tmp_path / "production-settings"))
@@ -1435,6 +1401,28 @@ def test_restarting_a_stopped_testing_bot_is_refused_once_production_holds_its_k
     with pytest.raises(ContainerHostRefused, match="testing and production lanes"):
         host.start_part(resting.name)
     assert not resting.calls
+
+
+def test_an_existing_production_bot_can_restart_with_its_previous_command_only_if_it_still_has_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host, testing = bot_host(tmp_path, monkeypatch)
+    production_bundle(tmp_path, monkeypatch, testing.product)
+    target = testing.model_copy(update={"lane": "production"})
+    monkeypatch.setattr(host, "bot_volume", Mock(return_value="state"))
+    monkeypatch.setattr(host, "ensure_egress", Mock(return_value="egress"))
+    files = Mock(return_value=0)
+    monkeypatch.setattr(host, "run_on_bot_state", files)
+    resting = stopped_bot(host.bot_options(target, host.instance_options(target, "existing", None, None)))
+    resting.entrypoint = list(container_host.PREVIOUS_BOT_START)
+    monkeypatch.setattr(host.client.containers, "get", Mock(return_value=resting))
+    files.return_value = 1
+    with pytest.raises(ContainerHostRefused, match="no bot files"):
+        host.start_part(resting.name)
+    assert not resting.calls
+    files.return_value = 0
+    host.start_part(resting.name)
+    assert resting.status == "running"
 
 
 def test_a_bot_container_made_before_the_fresh_start_is_never_restarted_in_place(
@@ -1468,22 +1456,6 @@ def test_a_production_key_the_worker_cannot_read_or_that_is_a_link_refuses_the_s
     (bundle / "DISCORD_TOKEN").symlink_to(tmp_path / testing.product / "testing" / "DISCORD_TOKEN")
     with pytest.raises(ContainerHostRefused, match="not a plain file"):
         host.bot_options(testing, host.instance_options(testing, "testing-bot", None, None))
-
-
-def test_giving_the_bot_state_its_owner_runs_once_as_root_without_a_network_and_refuses_a_failure() -> None:
-    client = Mock()
-    host = ContainerHost(client, "test")
-    made = client.containers.create.return_value
-    made.wait.return_value = {"StatusCode": 0}
-    host.own_bot_state("state", 1000, 1001)
-    args, kwargs = client.containers.create.call_args
-    assert args[1] == ["1000:1001", container_host.BOT_STATE]
-    assert (kwargs["entrypoint"], kwargs["user"], kwargs["network_mode"]) == (["chown"], "0", "none")
-    made.remove.assert_called_once_with(force=True)
-    made.wait.return_value = {"StatusCode": 1}
-    with pytest.raises(ContainerHostRefused, match="its owner"):
-        host.own_bot_state("state", 1000, 1001)
-    assert made.remove.call_count == 2
 
 
 def test_a_production_bot_never_connects_on_an_emptied_state_volume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

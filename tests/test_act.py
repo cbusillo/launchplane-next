@@ -6,7 +6,7 @@ import pytest
 from docker.errors import APIError
 from requests import Request, Response
 
-from launchplane.act import MOST_STEPS, CouldNotPutBack, Lanes, OutsideWriterWaiting, Stopped, Waiting
+from launchplane.act import MOST_STEPS, CouldNotPutBack, Lanes, Stopped, Waiting
 from launchplane.container_host import ContainerHost, Lane
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused
 from launchplane.gate import Answer as GateAnswer
@@ -855,56 +855,23 @@ def test_a_bot_candidate_the_gate_switched_to_keeps_running_when_the_move_stops_
     assert proxy.host.instances["a"].state is InstanceState.STOPPED
 
 
-def outside_release(waited: Callable[[LaneBuild, object], None]) -> tuple[Lanes, PretendProxy]:
+def production_bot_release() -> tuple[Lanes, PretendProxy]:
     bot = Product(single_instance=True, health_path="/health")
     proxy = PretendProxy(PretendHost())
     proxy.host.place(BUILD_A.model_copy(update={"run": bot.run}), "testing")
-    lanes = Lanes(proxy.host, proxy, lambda _: bot, numbered_names(), outside=waited)
-    return lanes, proxy
+    return Lanes(proxy.host, proxy, lambda _: bot, numbered_names()), proxy
 
 
 PRODUCTION_B = BUILD_B.model_copy(update={"lane": "production"})
 
 
-def test_an_outside_writer_is_awaited_before_production_starts_while_testing_keeps_running() -> None:
-    seen: list[str] = []
-
-    def waited(target: LaneBuild, _by: object) -> None:
-        assert target.lane == "production"
-        assert proxy.host.instances["testing"].state is InstanceState.RUNNING
-        assert list(proxy.host.instances) == ["testing"]
-        seen.append(target.build)
-
-    lanes, proxy = outside_release(waited)
-    result = lanes.move(PRODUCTION_B, GENERATION, 1)
-    assert (result.outcome, seen) == (Outcome.SWITCHED, ["site:b"])
-
-
-def test_a_moved_bot_that_fails_its_heartbeat_is_removed_and_testing_keeps_running() -> None:
-    lanes, proxy = outside_release(lambda _target, _by: None)
+def test_a_production_bot_that_fails_its_heartbeat_is_removed_and_testing_keeps_running() -> None:
+    lanes, proxy = production_bot_release()
     proxy.failing.add("site-production-0")
     result = lanes.move(PRODUCTION_B, GENERATION, 1)
     assert result.outcome == Outcome.CHECK_FAILED
     assert proxy.host.instances["testing"].state is InstanceState.RUNNING
     assert "site-production-0" not in proxy.host.instances
-
-
-def test_yielding_for_the_outside_writer_leaves_testing_running_and_production_unstarted() -> None:
-    def await_operator(_target: LaneBuild, _by: object) -> None:
-        raise OutsideWriterWaiting()
-
-    lanes, proxy = outside_release(await_operator)
-    with pytest.raises(OutsideWriterWaiting):
-        lanes.move(PRODUCTION_B, GENERATION, 1)
-    assert proxy.host.instances["testing"].state is InstanceState.RUNNING
-    assert list(proxy.host.instances) == ["testing"]
-
-
-def test_a_retry_after_placing_outside_files_starts_without_the_folder() -> None:
-    lanes, _ = outside_release(lambda _target, _by: None)
-    lanes.outside = None
-    result = lanes.move(PRODUCTION_B, GENERATION, 2, Witness(outside_placed=True))
-    assert result.outcome == Outcome.SWITCHED
 
 
 def test_a_testing_bot_moves_while_the_production_bot_keeps_running() -> None:
@@ -920,6 +887,18 @@ def test_a_testing_bot_moves_while_the_production_bot_keeps_running() -> None:
 
 BRIDGED_BOT = Product.model_validate({"single_instance": True, "health_path": "/health", "bridge": ["192.0.2.7"]})
 BOT_RELEASE = BUILD_B.model_copy(update={"lane": "production", "run": BRIDGED_BOT.run})
+
+
+def test_a_bridge_declared_on_a_product_that_is_not_a_bot_is_refused_instead_of_silently_staying_closed() -> None:
+    with pytest.raises(ValueError, match="Only a single-instance product"):
+        Product.model_validate({"bridge": ["192.0.2.7"]})
+    assert Product.model_validate({**BRIDGED_BOT.model_dump(), "bridge": ["192.0.2.7"]}).bridge_sources == ("192.0.2.7",)
+
+
+@pytest.mark.parametrize("source", ["192.0.2.0/24", "2001:db8::7"])
+def test_a_bridge_names_exact_ipv4_callers_because_docker_hands_ipv6_and_ranges_its_gateway(source: str) -> None:
+    with pytest.raises(ValueError, match="bridge"):
+        Product.model_validate({**BRIDGED_BOT.model_dump(), "bridge": [source]})
 
 
 def test_a_second_bot_declaring_bridge_on_one_host_is_refused_before_anything_starts() -> None:
