@@ -59,16 +59,18 @@ class TestSites(TransactionCase):
             patch.multiple(self.sites, request=True, signed_in_director=lambda: True, call_operation=worker),
             patch.object(self.sites.inventory, "read_snapshot") as read,
         ):
-            row = site.read(["site_read", "site_check", "site_keys", "site_updates", "site_live"])[0]
+            row = site.read(["site_read", "site_check", "site_keys", "site_updates", "site_live", "site_update"])[0]
             self.assertTrue(row["site_check"])
             self.assertEqual(row["site_keys"], "mail-key")
             self.assertFalse(row["site_read"])
             self.assertFalse(row["site_live"])
+            self.assertIn(self.recovery.eastern(self.now), row["site_check"])
+            up = row["site_check"].split()[0]
             check.observed = self.now - timedelta(days=1)
-            self.assertNotEqual(self.sites.visitor(site)[0].split(" · ")[0], row["site_check"].split(" · ")[0])
+            self.assertNotIn(up, site._last_check())
             check.observed = self.now
             check.address = "https://former.example.com"
-            self.assertNotEqual(self.sites.visitor(site)[0].split(" · ")[0], row["site_check"].split(" · ")[0])
+            self.assertNotIn(up, site._last_check())
             read.assert_not_called()
             worker.assert_not_called()
 
@@ -232,22 +234,22 @@ class TestSites(TransactionCase):
             self.assertEqual(site.site_progress, self.recovery.LIVE_UNKNOWN)
             self.assertEqual(site.site_backups, "Verified backup")
 
-    def test_rollback_row_survives_a_run_of_newer_failed_attempts(self) -> None:
+    def test_the_running_and_rollback_rows_survive_a_run_of_newer_failed_attempts(self) -> None:
         jobs: Any = self.env["launchplane.request"].create(
             [
                 {"product_id": self.site.id, "product": self.site.name, "work": Work.MOVE, "lane": "production", "stands": state}
-                for state in ("done", *["failed"] * 41)
+                for state in ("done", "done", *["failed"] * 41)
             ]
         )
-        target = jobs[0]
-        reading = MagicMock(return_value={"site_return": target.id})
+        target, live = jobs[:2]
+        reading = MagicMock(return_value={"site_return": target.id, "site_running": live.id})
         site = self.site.with_user(self.admin).with_context(site_reading=self.site.id)
         with (
             patch.multiple(self.sites, request=True, signed_in_director=lambda: True, backups=MagicMock(return_value="")),
             patch.object(self.sites.inventory, "read_snapshot", return_value=None),
             patch.object(type(site), "_director_reading", reading),
         ):
-            self.assertIn(target.id, site.site_updates.ids)
+            self.assertLessEqual({target.id, live.id}, set(site.site_updates.ids))
             self.assertEqual(site.site_return, target.id)
 
     def test_a_resumed_update_cannot_show_an_earlier_or_unanswered_opening(self) -> None:
@@ -363,17 +365,59 @@ class TestSites(TransactionCase):
         job = self._restart(site, stands="done", ended_at=self.now)
         client = self.site.with_user(self.client).with_context(site_reading=self.site.id)
         self.assertNotIn(job.id, client.site_updates.ids)
-        checked = self.now - timedelta(seconds=10)
-        seen = MagicMock(return_value=("Up", checked + self.sites.CHECK_FRESHNESS))
-        with (
-            patch.multiple(self.sites, request=True, signed_in_director=lambda: True),
-            patch.multiple(self.sites, visitor=seen),
-        ):
+        target = self.sites.production_targets(self.env)[site.id]
+        check: Any = self.env["launchplane.public.check"].create(
+            [
+                {
+                    "product_id": site.id,
+                    "address": target.address,
+                    "health_path": target.health_path,
+                    "observed": self.now - timedelta(seconds=10),
+                    "checked": self.now,
+                    "latest": True,
+                    "outcome": Outcome.HEALTHY,
+                }
+            ]
+        )
+        with patch.multiple(self.sites, request=True, signed_in_director=lambda: True):
             self.assertIn(job.id, site._activity()["site_updates"].ids)
-            self.assertNotEqual(site.site_check, "Up")
-            seen.return_value = ("Up", self.now + timedelta(seconds=10) + self.sites.CHECK_FRESHNESS)
+            before = site.site_check
+            check.observed = self.now
             site.invalidate_recordset()
-            self.assertEqual(site.site_check, "Up")
+            self.assertNotEqual(site.site_check, before)
+            self.assertIn(self.recovery.eastern(self.now), site.site_check)
+
+    def test_only_the_running_row_is_marked_and_finished_rows_say_nothing(self) -> None:
+        jobs: Any = self.env["launchplane.request"].create(
+            [
+                {"product_id": self.site.id, "product": self.site.name, "work": Work.MOVE, "lane": "production", "stands": state}
+                for state in ("done", "done", "failed")
+            ]
+        )
+        old, live, failed = jobs
+        site = self.site.with_user(self.admin).with_context(site_reading=self.site.id)
+        with (
+            patch.multiple(self.sites, request=True, signed_in_director=lambda: True, backups=MagicMock(return_value="")),
+            patch.object(self.sites.inventory, "read_snapshot", return_value=None),
+            patch.object(type(site), "_director_reading", MagicMock(return_value={"site_running": live.id})),
+        ):
+            states = {row.id: row.site_state for row in site.site_updates}
+        self.assertFalse(states[old.id])
+        self.assertTrue(states[live.id] and states[failed.id])
+        self.assertNotEqual(states[live.id], states[failed.id])
+
+    def test_a_bots_progress_never_talks_about_a_site_or_visitors(self) -> None:
+        self.site.description = {"single_instance": True, "health_path": "/health"}
+        job: Any = self.env["launchplane.request"].create(
+            {"product_id": self.site.id, "product": self.site.name, "work": Work.MOVE, "lane": "production", "stands": "working"}
+        )
+        with patch.multiple(self.recovery, planned=MagicMock(return_value=True)):
+            lines = [self.recovery.work_line(job, serving=True), self.sites.steps(job)]
+            for change in ({"release_backup_task": "UPID"}, {"release_switch_sent": True}, {"release_pause_observed_at": self.now}):
+                job.write(change)
+                lines += [self.recovery.work_line(job), self.recovery.work_line(job, serving=True)]
+        for line in lines:
+            self.assertNotRegex(line, r"(?i)\bsite\b|visitors")
 
     def test_more_power_applies_the_size_it_showed_and_offers_nothing_when_the_server_is_full(self) -> None:
         site: Any = self._live_odoo_site()

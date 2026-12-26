@@ -31,7 +31,7 @@
             "launchplane/static/src/preview_entry.scss",
             "launchplane/static/src/production_secrets.js",
         ],
-        "web.assets_unit_tests": ["launchplane/static/tests/home.test.js"],
+        "web.assets_unit_tests": ["launchplane/static/tests/*.test.js"],
     },
     "post_load": "install",
     "data": [

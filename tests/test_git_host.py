@@ -23,6 +23,7 @@ from githubkit import GitHub
 from githubkit.exception import RequestFailed
 
 from launchplane import git_host
+from launchplane.down_alert import eastern_time
 from launchplane.git_host import (
     PREVIEW_COMMENT,
     BuildNotPublished,
@@ -651,3 +652,29 @@ def test_an_update_is_the_newest_published_run_and_what_merged_since_the_live_on
     commits.clear()
     current = newest_update(PUBLISHER, live.id)
     assert current is not None and not current.newer
+
+
+def test_a_refused_read_names_what_is_missing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LAUNCHPLANE_READER_DIRECTORY", str(tmp_path))
+    client = MagicMock()
+    for name in ("reader", "public_reader"):
+        monkeypatch.setattr(git_host, name, MagicMock(return_value=nullcontext(client)))
+
+    def refusal(status: int, **headers: str) -> str:
+        named = {header.replace("_", "-"): value for header, value in headers.items()}
+        client.rest.repos.get.side_effect = RequestFailed(MagicMock(status_code=status, headers=named))
+        with pytest.raises(GitHostError) as refused:
+            newest_update(PUBLISHER, 3)
+        return str(refused.value)
+
+    resets = datetime.now(UTC) + timedelta(minutes=20)
+    limited = refusal(403, x_ratelimit_remaining="0", x_ratelimit_reset=str(int(resets.timestamp())))
+    assert eastern_time(resets, datetime.now(UTC)) in limited
+    private = refusal(404)
+    assert PUBLISHER.repository in private
+    (tmp_path / "installation-id").write_text("42")
+    not_shared = refusal(404)
+    not_permitted = refusal(422)
+    assert all(permission in not_permitted for permission in ("Actions", "Contents", "Pull requests"))
+    reasons = [limited, private, not_shared, not_permitted, refusal(401), refusal(500)]
+    assert len(set(reasons)) == len(reasons)
