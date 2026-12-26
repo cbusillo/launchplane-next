@@ -1,4 +1,5 @@
 import json
+import re
 import subprocess
 import sys
 from base64 import b64encode
@@ -19,6 +20,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 from unittest import TestCase
 from unittest.mock import ANY, Mock, PropertyMock, patch
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from lxml.html import document_fromstring
@@ -72,6 +74,7 @@ from launchplane.odoo import (
     ANONYMIZATION,
     CHECK_LEGACY_RECORDS,
     LEGACY_RECORDS,
+    MODEL_CREDENTIALS,
     PUBLIC_PICTURES,
     READ_ADDON_SCOPE,
     SCRUB_LEGACY_RECORDS,
@@ -109,6 +112,7 @@ from launchplane.steps import (
     Switched,
 )
 from launchplane.telling import CHECK_SAVED_FIELDS, NOBODY, PREVIOUS_RESTART_EXHAUSTED, Witness
+from launchplane.test_settings import CREDENTIAL
 from launchplane.updating import FAILED_TO_REOPEN, NOT_FINISHED
 from launchplane.worker import Worker, of_every_attempt
 
@@ -3766,6 +3770,60 @@ class TestReleaseReviews(HttpCase):
             stopped["applied_settings"] = {SIZE_SETTING: {"cpu_millis": 2000, "memory_mib": 4096}}
             self.assertIsNone(self.store.settings_before_testing_move(str(request.generation)))
 
+    def _apply_testing_update(self) -> None:
+        odoo = ProductDescription.model_validate(ODOO_DESCRIPTION).odoo
+        if odoo is None:
+            self.fail("The testing update needs an Odoo product.")
+        script = odoo.apply_testing({})[-1].split("<<'ODOO'\n", 1)[1].rsplit("\nODOO", 1)[0]
+        with patch.object(self.env.cr, "commit", side_effect=self.env.cr.flush):
+            exec(script, {"env": self.env})  # noqa: S102 the worker runs this script on the private copy
+        self.env.invalidate_all()
+        scope: dict[str, Any] = {"env": self.env, "re": re}
+        exec(MODEL_CREDENTIALS, scope)  # noqa: S102 run the independent check, just as on the copy
+        scope["check_model_credentials"](re.compile(CREDENTIAL, re.IGNORECASE), restored=False)
+
+    def test_a_testing_update_still_refuses_an_unrecognized_credential(self) -> None:
+        self.env.cr.execute(  # pyright: ignore[reportUnknownMemberType]
+            "CREATE TABLE fixture_integration AS SELECT gen_random_uuid()::text AS private_key"
+        )
+        with cast(TestCase, self).assertRaisesRegex(SystemExit, "fixture_integration"):
+            self._apply_testing_update()
+
+    def test_a_testers_sign_in_and_shared_file_do_not_block_the_next_update(self) -> None:
+        admin = self.env.ref("base.user_admin")
+        admin.write({"oauth_access_token": "fixture", "authentik_session_key": "fixture"})
+        attachment = self.env["ir.attachment"].create({"name": "sample.txt", "raw": b"Keep this file"})
+        attachment["access_token"] = uuid4().hex
+        self.assertTrue(attachment["access_token"])
+        self._apply_testing_update()
+        self.assertFalse(admin["oauth_access_token"] or admin["authentik_session_key"] or attachment["access_token"])
+        self.assertEqual(bytes(attachment["raw"]), b"Keep this file")
+
+    def test_a_testing_update_forgets_delivery_keys_but_preserves_the_guest_message_and_read_state(self) -> None:
+        guest = self.env["mail.guest"].create([{"name": "Fixture guest"}])
+        message = self.env["mail.message"].create({"body": "Keep this message", "author_guest_id": guest.id, "author_id": False})
+        notification = self.env["mail.notification"].create(
+            {
+                "mail_message_id": message.id,
+                "res_partner_id": self.env.ref("base.user_admin")["partner_id"].id,
+                "notification_type": "inbox",
+                "is_read": True,
+            }
+        )
+        device = self.env["mail.push.device"].create([{"endpoint": "https://push.example.invalid", "keys": "{}"}])
+        push = self.env["mail.push"].create([{"mail_push_device_id": device.id, "payload": "{}"}])
+        self.env["bus.bus"].create([{"channel": "testing", "message": "Transient delivery"}])
+        self.env.cr.flush()
+        self.assertTrue(self.env["bus.bus"].search_count([], limit=1))
+        for _ in range(2):
+            previous = guest["access_token"]
+            self._apply_testing_update()
+            self.assertFalse(self.env["bus.bus"].search_count([], limit=1))
+            self.assertFalse(push.exists() or device.exists())
+            self.assertTrue(notification["is_read"])
+            self.assertEqual(message["author_guest_id"], guest)
+            self.assertNotEqual(guest["access_token"], previous)
+
     def test_agent_applies_and_undoes_testing_sign_in_without_access_to_production_settings(self) -> None:
         review = records(self.env, ReleaseReview).browse(self.number)
         review.decision = "reject"
@@ -3841,12 +3899,15 @@ class TestReleaseReviews(HttpCase):
                 if product.odoo is None:
                     raise AssertionError("The testing deploy did not load its Odoo settings.")
                 script = product.odoo.apply_testing(product.testing_settings)[-1].split("<<'ODOO'\n", 1)[1].rsplit("\nODOO", 1)[0]
-                with patch.object(self.env.cr, "commit", side_effect=self.env.cr.flush):
+                # The fixture shares a database with the agent whose API key the copy must forget.
+                with self.env.cr.savepoint() as copy, patch.object(self.env.cr, "commit", side_effect=self.env.cr.flush):
                     exec(script, {"env": self.env})  # noqa: S102
-                self.assertEqual(bool(provider["enabled"]), bool(expected))
-                self.assertEqual(
-                    provider["validation_endpoint"], "https://id.example.test/userinfo" if expected else "https://disabled.invalid/"
-                )
+                    self.assertEqual(bool(provider["enabled"]), bool(expected))
+                    self.assertEqual(
+                        provider["validation_endpoint"],
+                        "https://id.example.test/userinfo" if expected else "https://disabled.invalid/",
+                    )
+                    copy.rollback()
                 self._finish_testing(deploy, self.reading)
             self.url_open(f"{route}/testing/settings", json=selection, headers=headers)  # pyright: ignore[reportUnknownMemberType]
             failed = self._run_move(headers | {"Idempotency-Key": "test-sign-in-failed"})
