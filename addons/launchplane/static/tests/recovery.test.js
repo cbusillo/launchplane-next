@@ -1,0 +1,85 @@
+import { expect, test } from "@odoo/hoot";
+import { advanceTime, animationFrame, waitFor } from "@odoo/hoot-dom";
+import { defineMailModels } from "@mail/../tests/mail_test_helpers";
+import { AlertDialog } from "@web/core/confirmation_dialog/confirmation_dialog";
+import { defineModels, fields, getService, models, mountView, onRpc } from "@web/../tests/web_test_helpers";
+import "@launchplane/recovery/recovery";
+
+class Site extends models.Model {
+    _name = "launchplane.product";
+    site_check = fields.Char();
+    site_unread = fields.Char();
+    site_update = fields.Text();
+    site_update_ready = fields.Boolean();
+    site_running = fields.Integer();
+    releases_held = fields.Boolean();
+    _records = [{ id: 1, site_check: "Up · Checked 3:00 PM ET", site_unread: false, site_update: "Checking", site_update_ready: false, site_running: 7, releases_held: false }];
+}
+
+defineMailModels();
+defineModels([Site]);
+
+const arch = /* language=XML */ `<form js_class="launchplane_work" edit="0">
+    <field name="site_check"/><field name="site_unread"/><field name="site_running"/><field name="releases_held"/>
+    <field name="site_update"/><button name="start" type="object" string="Start" invisible="not site_update_ready"/>
+    <field name="site_update_ready" invisible="1"/>
+</form>`;
+
+function answerReads(answer) {
+    onRpc("launchplane.product", "read", async ({ args }) => args[1].includes("site_check")
+        ? [{ id: 1, site_check: answer.check() }]
+        : [{ id: 1, ...(await answer.update()) }]);
+}
+
+test("an open page keeps its check current behind a dialog and never blames the site for its own silence", async () => {
+    let minute = 0;
+    let silent = false;
+    answerReads({
+        check: () => {
+            if (silent) {
+                throw new Error("No answer");
+            }
+            return `Up · Checked 3:0${minute} PM ET`;
+        },
+        update: () => ({ site_update: "Up to date", site_update_ready: false }),
+    });
+    await mountView({ type: "form", resModel: "launchplane.product", resId: 1, arch });
+    getService("dialog").add(AlertDialog, { title: "Open", body: "Typing here" });
+    await waitFor(".o_dialog");
+    for (minute = 1; minute <= 3; minute++) {
+        await advanceTime(60_000);
+        await animationFrame();
+        expect(".o_field_widget[name=site_check]").toHaveText(`Up · Checked 3:0${minute} PM ET`);
+    }
+    expect(".o_dialog").toHaveCount(1);
+    silent = true;
+    await advanceTime(120_000);
+    await animationFrame();
+    expect(".o_field_widget[name=site_check]").toHaveText("Up · Checked 3:03 PM ET");
+    expect(".o_field_widget[name=site_unread]").not.toHaveText("");
+});
+
+test("the update answer arrives after the page and is not asked for on every refresh", async () => {
+    const waiting = Promise.withResolvers();
+    let asked = 0;
+    answerReads({
+        check: () => "Up · Checked 3:00 PM ET",
+        update: async () => {
+            asked++;
+            await waiting.promise;
+            return { site_update: "An update is ready", site_update_ready: true };
+        },
+    });
+    await mountView({ type: "form", resModel: "launchplane.product", resId: 1, arch });
+    expect(".o_field_widget[name=site_update]").toHaveText("Checking");
+    expect("button[name=start]").toHaveCount(0);
+    waiting.resolve();
+    await advanceTime(1_000);
+    await animationFrame();
+    expect(".o_field_widget[name=site_update]").toHaveText("An update is ready");
+    expect("button[name=start]").toHaveCount(1);
+    await advanceTime(300_000);
+    await animationFrame();
+    expect("button[name=start]").toHaveCount(1);
+    expect(asked).toBe(1);
+});

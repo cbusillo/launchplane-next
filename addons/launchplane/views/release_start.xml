@@ -7,7 +7,7 @@
                 <field name="request_id" invisible="1"/>
                 <group>
                     <field name="live" invisible="not live"/>
-                    <field name="newest" invisible="not newest"/>
+                    <field name="newest" invisible="blocked"/>
                     <field name="changes" invisible="blocked" required="not blocked" placeholder="Name this update, then say what changed."/>
                 </group>
                 <p invisible="blocked"><field name="next_step"/></p>

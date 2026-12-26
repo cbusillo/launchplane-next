@@ -81,7 +81,7 @@ function recoveryAction(env, { params }) {
         }
         if (!reply.ok) {
             showError(
-                result.error || _t("Launchplane refused the request. Reload the site page."),
+                result.error || _t("Launchplane refused the request. Reload this page."),
                 result.code,
             );
             return result.code === "cancel_too_late";
@@ -103,7 +103,7 @@ function recoveryAction(env, { params }) {
 
     if (params.decision === "hotfix") {
         const propose = _t('This puts "%s" live before the client approves it.', params.target);
-        const check = _t("Launchplane tests this version on a copy of today's data before opening the site.");
+        const check = _t("Launchplane tests this version on a copy of today's data before opening it.");
         dialogs.add(HotfixDialog, {
             title: _t("Start hotfix?"),
             body: params.maintenance ? `${current} ${propose}\n\n${check}` : `${current} ${propose}`,
@@ -114,7 +114,9 @@ function recoveryAction(env, { params }) {
         const check = params.copy_data
             ? _t("Launchplane tests %s on a copy of today's data first. Your current data is kept.", params.target)
             : _t("Launchplane tests %s first.", params.target);
-        const visitors = _t("Visitors will see “Back soon” during the switch.");
+        const visitors = params.bot
+            ? _t("The bot will be offline during the switch.")
+            : _t("Visitors will see “Back soon” during the switch.");
         dialogs.add(ConfirmationDialog, {
             title: _t("Go back to %s?", params.target),
             body: _t("Replace %s with %s? %s %s", params.live, params.target, check, visitors),
@@ -146,6 +148,9 @@ function recoveryAction(env, { params }) {
     }
 }
 
+const REFRESH_EVERY = 30_000;
+const LOOK_AGAIN_AFTER = 30 * 60_000;
+
 class WorkForm extends FormController {
     async onPagerUpdate(params) {
         await super.onPagerUpdate(params);
@@ -159,34 +164,79 @@ class WorkForm extends FormController {
             usePager(() => null);
         }
         const bus = usePlugin(BusPlugin);
+        const orm = useService("orm");
+        const show = (id, values) => {
+            const record = this.model.root;
+            if (record.resId === id && Object.keys(values).every((name) => name in record.data)) {
+                record._applyValues(values);
+            }
+        };
+        let update = {};
+        const lookForUpdate = async (id, state, shown = {}) => {
+            const asked = { id, state, at: Date.now(), values: shown };
+            update = asked;
+            let values;
+            try {
+                [values] = await orm.silent.read("launchplane.product", [id], ["site_update", "site_update_ready"], {
+                    context: { site_update_reading: id },
+                });
+            } catch {
+                values = { site_update: _t("Launchplane can't tell if an update is ready. Reload this page."), site_update_ready: false };
+            }
+            if (update === asked) {
+                delete values.id;
+                asked.values = values;
+                show(id, values);
+            }
+        };
+        const refreshSite = async (id) => {
+            const asked = this.model.root;
+            try {
+                if ("site_check" in asked.data) {
+                    const [{ site_check }] = await orm.silent.read("launchplane.product", [id], ["site_check"]);
+                    show(id, { site_check, site_unread: false });
+                }
+                if (document.querySelector(".o_dialog") || this.model.root !== asked) {
+                    return;
+                }
+                await this.model.load({ context: { ...asked.context, site_reading: id } });
+            } catch {
+                show(id, { site_unread: _t("This page could not refresh. It keeps trying.") });
+                return;
+            }
+            if (!("site_update" in this.model.root.data)) {
+                return;
+            }
+            const { site_running, releases_held } = this.model.root.data;
+            const state = `${site_running}/${releases_held}`;
+            update.state ??= state;
+            if (update.id !== id || update.state !== state) {
+                void lookForUpdate(id, state);
+            } else if (Date.now() - update.at > LOOK_AGAIN_AFTER) {
+                void lookForUpdate(id, state, update.values);
+            }
+            show(id, update.values);
+        };
         const refresh = useDebounced(async () => {
             const record = this.model.root;
-            if (document.hidden || document.querySelector(".o_dialog")) {
+            if (document.hidden) {
                 return;
             }
             if (record.resModel === "launchplane.product") {
-                try {
-                    await this.model.load({ context: { ...record.context, site_reading: record.resId } });
-                } catch {
-                    record.data["site_check"] = _t("Could not refresh");
-                    record.data["site_progress"] = _t("Could not refresh this site. Try again.");
-                }
-            } else if (record.data["release_unsettled"] || ["waiting", "working"].includes(record.data["stands"])) {
+                await refreshSite(record.resId);
+            } else if (!document.querySelector(".o_dialog") && (record.data["release_unsettled"] || ["waiting", "working"].includes(record.data["stands"]))) {
                 await record.safeLoad().catch(() => {});
             }
         }, 150);
         this.reloadSite = refresh;
-        const expire = () => {
-            const data = this.model.root.data;
-            if (data["site_expires"] && data["site_expires"].toMillis() <= Date.now()) {
-                data["site_check"] = _t("Check expired");
-            }
-        };
-        useListener(document, "visibilitychange", () => { expire(); refresh(); });
-        let timer, expiry, unsubscribe;
+        useListener(document, "visibilitychange", refresh);
+        let timer, unsubscribe;
         onMounted(() => {
-            if (this.model.root.resModel === "launchplane.product") {
-                expiry = setInterval(expire, 1000);
+            const { data, resId, resModel } = this.model.root;
+            if (resModel === "launchplane.product") {
+                if ("site_update" in data) {
+                    void lookForUpdate(resId);
+                }
                 refresh();
             }
             unsubscribe = bus.subscribe("launchplane.progress", (ids) => {
@@ -197,12 +247,11 @@ class WorkForm extends FormController {
                 }
             });
             // Catch a missed notification or a route change made outside Odoo.
-            timer = setInterval(refresh, 30_000);
+            timer = setInterval(refresh, REFRESH_EVERY);
         });
         onWillDestroy(() => {
             unsubscribe?.();
             clearInterval(timer);
-            clearInterval(expiry);
         });
     }
 }

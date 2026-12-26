@@ -48,13 +48,18 @@ ACTIVE = (Stands.WAITING, Stands.WORKING)
 USUAL_RESTART = timedelta(minutes=1)
 LIVE_UNKNOWN = "Launchplane can't tell which version is live."
 SITE_OFFLINE = "Site offline. Visitors see the maintenance page."
+BOT_OFFLINE = "Bot offline."
+
+
+def is_bot(product: models.BaseModel) -> bool:
+    return product_description(product.sudo()["description"]).single_instance
 
 
 def eastern(value: datetime, *, show_date: bool = False) -> str:
     return eastern_time(value.replace(tzinfo=value.tzinfo or UTC), datetime.now(UTC), show_date=show_date)
 
 
-def version(row: MoveRequest, *, observed_build: str = "") -> str:
+def version_source(row: MoveRequest, *, observed_build: str = "") -> MoveRequest:
     build = observed_build or str(row.build)
     source = row["rollback_to_id"] or row
     review = source["release_review_id"]
@@ -72,15 +77,20 @@ def version(row: MoveRequest, *, observed_build: str = "") -> str:
             order="ended_at desc, id desc",
             limit=1,
         )
-    return release_title(source) or (
-        f"Update from {eastern(source.ended_at, show_date=True)}"
-        if isinstance(source.ended_at, datetime)
-        else "Update without a title"
-    )
+    return source
+
+
+def version(row: MoveRequest, *, observed_build: str = "") -> str:
+    source = version_source(row, observed_build=observed_build)
+    if title := release_title(source, says_what_changed=True):
+        return title
+    if isinstance(source.ended_at, datetime):
+        return f"Update from {eastern(source.ended_at, show_date=True)}"
+    return release_title(source) or "Update without a title"
 
 
 def production_version(row: MoveRequest) -> str:
-    if isinstance(row.ended_at, datetime):
+    if isinstance(row.ended_at, datetime) and release_title(version_source(row), says_what_changed=True):
         return f"{version(row).rstrip('.')} · since {eastern(row.ended_at, show_date=True)}"
     return version(row)
 
@@ -212,11 +222,15 @@ def work_line(row: MoveRequest, *, serving: bool = False) -> str:
         visible = row.sudo(flag=False)
         reason = "Updates are paused." if visible.wait_reason == RELEASE_HELD else visible.wait_reason or visible.client_progress
         return f"{reason} ({visible.next_actor})" if visible.next_actor else str(reason)
+    bot = is_bot(row["product_id"])
     if not serving and isinstance(row.release_pause_observed_at, datetime):
+        if bot:
+            return f"The bot has been offline since {eastern(row.release_pause_observed_at)} while it updates."
         return f"Visitors have seen “Back soon” since {eastern(row.release_pause_observed_at)} while the site updates."
     if row.release_switch_sent:
-        return "Checking that visitors can open the site."
-    backup = "The site is open while the backup runs." if serving else "Backing up before changing versions."
+        return "Checking that the bot answers." if bot else "Checking that visitors can open the site."
+    still_up = "The bot keeps running" if bot else "The site is open"
+    backup = f"{still_up} while the backup runs." if serving else "Backing up before changing versions."
     return backup if row.release_backup_task else "Preparing the update."
 
 
@@ -340,14 +354,12 @@ def outcome_line(row: MoveRequest, live: MoveRequest, confirmed_at: datetime | N
         if rollback and not maintenance and confirmed_at and live == previous:
             return f"Couldn't go back. {reason} {version(live)} is still live."
         closed = rollback and maintenance and not row.release_switch_sent and failed_to_reopen(row)
-        return (
-            f"Site closed. Retry {version(previous)} or start a tested hotfix. {reason}" if closed else f"{action} failed. {reason}"
-        )
+        return f"Offline. Retry {version(previous)} or start a tested hotfix. {reason}" if closed else f"{action} failed. {reason}"
     if row.stands == Stands.CANCELLED:
         stopped = f"{action} stopped."
         return f"{stopped} {request_problem('Check problem', row).reason}" if cancelled_with_earlier_problem(row) else stopped
     if row.stands == Stands.DONE and live.ids == row.ids and not confirmed_at:
-        return f"{action} finished. The site has not passed its public check."
+        return f"{action} finished. It has not passed its public check."
     return ""
 
 
@@ -513,6 +525,7 @@ class SiteActions(models.Model):
             "csrf": current.csrf_token(),
             "decision": action,
             "live": version(live) if live and (reading.confirmed or action == "rollback") else "",
+            "bot": is_bot(self),
             "maintenance": reading.maintenance,
         }
         if action == "rollback" and (target := reading.rollback) and target.id == previous:
@@ -536,6 +549,6 @@ class SiteActions(models.Model):
             kind = "release" if release_can_retry(pending) else "rollback"
             params.update(url=f"/requests/{pending.id}/{kind}/retry", target=reading.retry_label)
         else:
-            message = "This action is no longer available. Reload the site page."
+            message = "This action is no longer available. Reload this page."
             raise UserError(message)
         return {"type": "ir.actions.client", "tag": "launchplane.recovery", "params": params}

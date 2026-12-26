@@ -1,5 +1,6 @@
 from collections.abc import Generator
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any, cast
@@ -10,14 +11,16 @@ from odoo import fields, models
 from odoo.tests import HttpCase, new_test_user  # pyright: ignore[reportUnknownVariableType]
 
 import launchplane.git_host as git_host
-from launchplane.git_host import MergedChange, NotABuild, Update
+from launchplane.git_host import GitHostError, MergedChange, NotABuild, Update
 from launchplane.judge import Work
 from launchplane.record import Gate, Stands
 
-from .. import boundary, moves, release_start
+from .. import boundary, moves, release_start, sites
 from ..boundary import process_secrets
 from ..home import Observed
 from ..inventory import InventoryUnavailable
+from ..merges import without_form_words
+from ..recovery import eastern, version
 from ..reports import Product
 from ..requests import MoveRequest, records
 from ..reviews import RELEASE_REJECTED
@@ -35,10 +38,21 @@ UPDATE = Update(
     BUILD,
     datetime.now(UTC),
     changes=(
-        MergedChange("Fix #12", "## Client test notes\nOrder totals include shipping.\nTry one."),
+        MergedChange(
+            "Clear the bot channel in batches, with a choice for alerts only",
+            "## Client test notes\n\n"
+            "Client change: `/clear` in the bot channel is faster and has a choice to clear only alerts.\n\n"
+            "1. In the bot channel, run `/clear` and choose **Alerts**.",
+        ),
+        MergedChange(
+            "Resolve the bot hostname on each bridge reconnect",
+            "## Client test notes\n\nNothing for the Client to test: hostname resolution is part of the bridge transport.",
+        ),
         MergedChange("Faster search", ""),
     ),
 )
+WHAT_CHANGED = "/clear in the bot channel is faster and has a choice to clear only alerts."
+WRITTEN_FOR_A_RELEASE = "Mark the currently serving Discord Blue build Live"
 
 
 class TestReleaseStart(HttpCase):
@@ -139,7 +153,7 @@ class TestReleaseStart(HttpCase):
                     {(action["res_model"], action["res_id"]) for action in pressed}, {("launchplane.request", release.id)}
                 )
                 self.assertEqual((release.lane, release.work, release.build), ("testing", Work.MOVE, BUILD))
-                self.assertEqual(release.saved_release_changes, dialog["changes"])
+                self.assertEqual(without_form_words(release.saved_release_changes), dialog["changes"])
                 self.assertEqual(release["asked_by_id"], self.people["admin"])
                 self.assertEqual(release["release_client_id"], product["client_id"])
                 again = self._open(product)
@@ -157,10 +171,68 @@ class TestReleaseStart(HttpCase):
     def test_an_edited_summary_is_what_the_release_says(self) -> None:
         with self._live(self.site):
             dialog = self._open(self.site)
-            self.assertEqual(dialog["changes"].splitlines(), ["Order totals include shipping.", "Faster search"])
+            self.assertEqual(dialog["changes"].splitlines(), [WHAT_CHANGED, "Faster search"])
             self._call("launchplane.release.start", "write", dialog.ids[0], {"changes": "Shipping totals"})
             self._press(dialog)
-        self.assertEqual(self._releases(self.site).saved_release_changes, "Shipping totals")
+        release = self._releases(self.site)
+        self.assertEqual(without_form_words(release.saved_release_changes), "Shipping totals")
+        self.assertEqual(version(release), "Shipping totals")
+
+    def _top_line(self, product: Product) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "model": "launchplane.product",
+            "method": "read",
+            "args": [product.ids, ["site_update", "site_update_ready"]],
+            "kwargs": {"context": {"site_update_reading": product.ids[0]}},
+        }
+        payload: dict[str, Any] = {"jsonrpc": "2.0", "method": "call", "id": 1, "params": params}
+        answer = self.url_open("/web/dataset/call_kw/launchplane.product/read", json=payload).json()  # pyright: ignore[reportUnknownMemberType]
+        return answer["result"][0]
+
+    def test_the_page_says_what_waits_and_offers_the_button_only_then(self) -> None:
+        with self._live(self.bot) as newest:
+            ready = self._top_line(self.bot)
+            self.assertIn(WHAT_CHANGED, ready["site_update"])
+            self.assertTrue(ready["site_update_ready"])
+            self.bot.releases_held = True
+            held = self._top_line(self.bot)
+            self.assertIn(WHAT_CHANGED, held["site_update"])
+            self.assertFalse(held["site_update_ready"])
+            self.bot.releases_held = False
+            newest.return_value = None
+            current = self._top_line(self.bot)
+            newest.side_effect = GitHostError("owner/bot is not shared with the App.")
+            unknown = self._top_line(self.bot)
+            self.assertIn("owner/bot is not shared with the App.", unknown["site_update"])
+            self.assertNotIn(current["site_update"], unknown["site_update"])
+            self.assertFalse(current["site_update_ready"] or unknown["site_update_ready"])
+
+    def test_an_unknown_running_version_never_reads_as_an_update_that_is_ready(self) -> None:
+        with self._live(self.bot):
+            ready = self._top_line(self.bot)["site_update"].split(".")[0]
+            with patch.object(release_start, "observe", return_value=Observed(checks={})):
+                self.assertNotIn(ready, self._top_line(self.bot)["site_update"])
+
+    def test_a_long_list_of_changes_says_how_many_it_leaves_out(self) -> None:
+        many = tuple(MergedChange(f"Change {number}", "") for number in range(9))
+        with self._live(self.bot, replace(UPDATE, changes=many)):
+            shown = self._top_line(self.bot)["site_update"]
+            left_out = [change.title for change in many if change.title not in shown]
+            self.assertTrue(left_out)
+            self.assertIn(str(len(left_out)), shown.splitlines()[-1])
+
+    def test_only_a_title_about_the_change_names_a_version(self) -> None:
+        ended: Any = fields.Datetime.now()  # pyright: ignore[reportUnknownMemberType]
+        told, untold = (
+            self._request(self.bot, "production", saved_release_changes=note, ended_at=ended)
+            for note in (f"Client change: {WHAT_CHANGED}", WRITTEN_FOR_A_RELEASE)
+        )
+        self.assertEqual(version(told), WHAT_CHANGED)
+        self.assertIn(eastern(ended, show_date=True), version(untold))
+        self.assertNotIn(WRITTEN_FOR_A_RELEASE, version(untold))
+        with patch.multiple(sites, request=True, signed_in_director=lambda: True):
+            self.assertEqual(untold["site_note"], WRITTEN_FOR_A_RELEASE)
+            self.assertEqual(told["site_note"], told["site_title"])
 
     def test_the_dialog_names_a_client_who_decides_and_nobody_under_standing_acceptance(self) -> None:
         client = self.people["client"]["partner_id"].display_name
@@ -180,7 +252,7 @@ class TestReleaseStart(HttpCase):
             self._refuses_to_start(self.bot)
             self.bot.releases_held = False
             with patch.object(release_start, "read_from_host", side_effect=InventoryUnavailable("The host did not answer.")):
-                self.assertEqual(self._refuses_to_start(self.bot)["blocked"], "The host did not answer.")
+                self.assertIn("The host did not answer.", self._refuses_to_start(self.bot)["blocked"])
             working = self._request(self.bot, "production", stands="working")
             self.assertEqual(self._refuses_to_start(self.bot)["request_id"], working)
 

@@ -57,7 +57,7 @@ from .boundary import process_secrets
 from .client import is_client
 from .controllers import browser_problem, current, has_browser_session, json_response
 from .hosts import default_host_record, lane_host
-from .merges import client_note, note_title
+from .merges import client_note, note_title, without_form_words
 from .moves import SLUG, admit_accepted, release_blocker, review_work
 from .operations import OperationsUnavailable, Reply, call_operation
 from .people import has_group, is_director, is_director_client, is_seat, production_id
@@ -1531,7 +1531,7 @@ class ReleaseNote:
 
 
 def release_note(row: ReleaseReview) -> ReleaseNote:
-    summary = str(row.changes or "").strip()
+    summary = without_form_words(str(row.changes or "").strip())
     title = ""
     if not row.temporary_hotfix:
         saved_title = note_title(summary)

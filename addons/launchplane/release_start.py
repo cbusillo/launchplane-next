@@ -23,6 +23,7 @@ from .recovery import (
     ACTIVE,
     LIVE_UNKNOWN,
     eastern,
+    is_bot,
     next_release_request,
     observed_move,
     open_form,
@@ -36,6 +37,7 @@ from .reviews import RELEASE_REJECTED, ReleaseReview, current_review, has_standi
 from .store import RequestStore, was_review_testing_replaced
 
 RELEASE_LANES = ("testing", "production")
+NOTHING_TO_TEST = "nothing for the client to test"
 
 
 @dataclass(frozen=True)
@@ -65,18 +67,20 @@ def read_live(product: Product) -> LiveVersion:
 
 
 def summarize(changes: tuple[MergedChange, ...]) -> str:
-    text = "\n".join(note_title(client_note(change.body)) or change.title for change in changes)
+    titles = [note_title(client_note(change.body)) or change.title for change in changes]
+    seen = [title for title in titles if not title.casefold().startswith(NOTHING_TO_TEST)]
+    text = "\n".join(seen) or ("Behind-the-scenes work only." if titles else "")
     return text if len(text) <= REVIEW_LIMIT else text[:REVIEW_LIMIT].rpartition("\n")[0]
 
 
 def describe_next_step(product: Product) -> str:
     client = product["client_id"]
-    first = "The practice copy gets this build first."
+    first = "The practice copy gets it first."
     if not has_standing_acceptance(product):
         return f"{first} When its checks pass, {client.display_name} gets the review. The live site changes only after they accept."
     after_hours = product.production_use != PRELAUNCH and client["launchplane_release_calendar_id"]
     when = "outside business hours" if after_hours else "right away"
-    if RequestStore.description(product).single_instance:
+    if is_bot(product):
         return f"{first} When its checks pass, the bot updates {when} and is offline briefly."
     return f"{first} When its checks pass, the site updates {when} and shows Back soon briefly."
 
@@ -134,31 +138,33 @@ def waiting_work(product: Product) -> dict[str, object]:
     active = records(product.env, MoveRequest).search(unfinished, order="lane, id desc")
     if pending := active.filtered(lambda row: not gives_way(row))[:1]:
         return {"blocked": f"Work is already under way. {pending['work_progress']}", "request_id": pending.id}
-    paused: dict[str, object] = {"blocked": "Updates are paused. Resume updates on this site first."}
-    return paused if product.releases_held else {}
+    return {}
 
 
 def newest_release(product: Product, live: LiveVersion) -> dict[str, object]:
     source = RequestStore.description(product).publishing_source
     if source is None:
-        return {"blocked": "This product names no publishing workflow, so its newest build is unknown."}
+        return {"blocked": "Launchplane can't tell if an update is ready. No build workflow is set up here."}
     update = newest_update(source, live.run)
     first_live = product.production_use == FIRST_LIVE_RELEASE
     if update is None or not (first_live or (update.newer and update.build != live.build)):
-        return {"blocked": "No newer update is ready."}
-    return client_answer(product, update.build) or offer(product, update)
+        return {"blocked": f"The {'bot' if is_bot(product) else 'site'} is up to date."}
+    if answered := client_answer(product, update.build):
+        return answered
+    offered = offer(product, update)
+    return offered | {"run": False, "blocked": "Updates are paused. Resume updates first."} if product.releases_held else offered
 
 
-def read_release(product: Product) -> dict[str, object]:
+def read_release(product: Product) -> dict[str, Any]:
     if is_control(str(product.name), "testing"):
         return {"blocked": RELEASES_ITSELF}
-    shown: dict[str, object] = {}
+    shown: dict[str, Any] = {}
     try:
         live = read_live(product)
         shown["live"] = live.shown
         return shown | (waiting_work(product) or newest_release(product, live))
     except (ContainerHostError, GitHostError, InventoryUnavailable, ProductError) as error:
-        return shown | {"blocked": str(error)}
+        return shown | {"blocked": f"Launchplane can't tell if an update is ready. {error}"}
 
 
 class ReleaseProduct(models.Model):
@@ -178,8 +184,8 @@ class ReleaseStart(models.TransientModel):
     _description = "Release an update"
 
     product_id = fields.Many2one("launchplane.product", required=True, readonly=True, ondelete="cascade")
-    live = fields.Char(string="Live now", readonly=True)
-    newest = fields.Char(string="Newest build", readonly=True)
+    live = fields.Char(string="Running now", readonly=True)
+    newest = fields.Char(string="New update", readonly=True)
     run = fields.Char(readonly=True)
     changes = fields.Text(string="What changed", help="The first line names the update.")
     next_step = fields.Text(readonly=True)
@@ -191,9 +197,8 @@ class ReleaseStart(models.TransientModel):
         self.ensure_one()
         if not self.run or not self.key:
             raise UserError(self.blocked or self.env._("Open Release an update again."))  # pyright: ignore[reportUnknownMemberType]
-        asked = Asked(
-            product=self["product_id"].name, lane="testing", work=Work.MOVE, run=int(self.run), release_changes=self.changes or ""
-        )
+        changes = f"Client change: {self.changes.strip()}" if self.changes and self.changes.strip() else ""
+        asked = Asked(product=self["product_id"].name, lane="testing", work=Work.MOVE, run=int(self.run), release_changes=changes)
         reply = admit_request(self.env, asked, self.key)
         answer = json.loads(reply.get_data())  # pyright: ignore[reportUnknownMemberType]
         if reply.status_code != HTTPStatus.ACCEPTED:  # pyright: ignore[reportUnknownMemberType]

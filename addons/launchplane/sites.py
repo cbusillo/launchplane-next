@@ -11,7 +11,7 @@ from launchplane.down_alert import Outcome
 from launchplane.guest_backup import GuestBackupError
 from launchplane.instance import BACK_SOON
 from launchplane.judge import Work
-from launchplane.record import Asked
+from launchplane.record import Asked, Stands
 from launchplane.restart import Restart
 from launchplane.secret_boundary import JsonValue
 
@@ -20,13 +20,13 @@ from .backup_work import ProductionStorage, production_backup_host
 from .boundary import process_secrets
 from .description import product_description
 from .home import (
-    CHECK_FRESHNESS,
     HomeProduct,
     describe_backup,
     fresh_observation,
     latest_public_checks,
     observe,
     production_targets,
+    release_title,
     same_target,
 )
 from .merges import note_title
@@ -36,10 +36,13 @@ from .operations import OperationsUnavailable, Reply, call_operation
 from .people import is_director
 from .production_secrets import worker_settings
 from .release_reviews import review_expired
+from .release_start import read_release
 from .reports import LIVE, Product
 from .requests import MoveRequest, records
 from .reviews import ReleaseReview, client_reviews, current_review
 from .rollback import signed_in_director
+
+SHOWN_CHANGES = 3
 
 
 def actionable(review: ReleaseReview) -> bool:
@@ -88,18 +91,16 @@ def backups(site: Product, snapshot: inventory.Snapshot | None) -> str:
     return f"Main server · {result['backup']} · {result['backup_status'] or 'This backup matches the live data.'}"
 
 
-def visitor(site: Product) -> tuple[str, datetime | None]:
-    number = site.ids[0]
-    target = production_targets(site.env).get(number)
-    row = latest_public_checks(site.env, [number]).get(number)
-    if not target or not row or not same_target(row, target) or not row.observed:
-        return "No current check", None
-    now, at = datetime.now(UTC), row.observed.replace(tzinfo=UTC)
-    if not fresh_observation(at, now):
-        return f"Check expired · {inventory.relative_time(at, now)}", None
-    state = {Outcome.HEALTHY: "Up", Outcome.DOWN: "Down"}.get(Outcome(row.outcome), "Could not verify")
-    kind = "Internal check" if target.address.startswith("host:") else "Checked"
-    return f"{state} · {kind} {max(0, int((now - at).total_seconds()))}s ago", row.observed + CHECK_FRESHNESS
+def describe_update(release: dict[str, Any]) -> str:
+    changes = str(release.get("changes") or "").splitlines()
+    if not release.get("newest"):
+        return str(release["blocked"])
+    if release.get("live") == recovery.LIVE_UNKNOWN:
+        return "Launchplane can't tell if this update is new, because it can't tell which version is running."
+    if not changes:
+        return "An update is ready. Launchplane can't tell what it changes."
+    more = [f"And {len(changes) - SHOWN_CHANGES} more."] if len(changes) > SHOWN_CHANGES else []
+    return "\n".join((f"An update is ready. {changes[0]}", *changes[1:SHOWN_CHANGES], *more))
 
 
 def steps(job: MoveRequest) -> str:
@@ -121,12 +122,10 @@ def steps(job: MoveRequest) -> str:
     return "\n".join(
         (
             f"1   Preparation and backup · Started {recovery.eastern(start['create_date'])}" if start else "1   Preparing",
-            f"2   Update started at {recovery.eastern(change)}"
-            if isinstance(change, datetime)
-            else "2   Update the site after the backup",
+            f"2   Update started at {recovery.eastern(change)}" if isinstance(change, datetime) else "2   Update after the backup",
             f"3   Reopening started at {recovery.eastern(opening)}"
             if isinstance(opening, datetime)
-            else "3   Reopen the site after the update",
+            else "3   Reopen after the update",
         )
     )
 
@@ -156,8 +155,11 @@ def recovery_values(reading: recovery.Recovery) -> dict[str, Any]:
 class Site(models.Model):
     _inherit = "launchplane.product"
 
-    site_expires = fields.Datetime(compute="_compute_site", groups="base.group_system")
-    site_check = fields.Char(compute="_compute_site", groups="base.group_system")
+    site_check = fields.Char(compute="_compute_check", groups="base.group_system")
+    site_now = fields.Char(compute="_compute_site", groups="base.group_system")
+    site_unread = fields.Char(compute="_compute_check", groups="base.group_system")
+    site_update = fields.Text(compute="_compute_update", groups="base.group_system")
+    site_update_ready = fields.Boolean(compute="_compute_update", groups="base.group_system")
     site_alias = fields.Char(compute="_compute_check", groups="base.group_system")
     site_keys = fields.Text(compute="_compute_check", groups="base.group_system")
     site_director = fields.Boolean(compute="_compute_check", groups="base.group_system")
@@ -189,6 +191,8 @@ class Site(models.Model):
             director = bool(request and signed_in_director())
             description = product_description(site["description"])
             site.site_director = director
+            site.site_check = site._last_check() if director and site.id else False
+            site.site_unread = False
             site.site_alias = f"https://{description.production_alias}" if description.production_alias else False
             keys: list[str] = []
             for key in sorted(description.private_names) if director else ():
@@ -208,6 +212,20 @@ class Site(models.Model):
             site.site_restart = recovery.restart_line(restarted) if restarted else False
             site.site_restart_state = recovery.restart_state(restarted) if restarted else False
 
+    def _last_check(self) -> str:
+        number = self.ids[0]
+        target = production_targets(self.env).get(number)
+        row = latest_public_checks(self.env, [number]).get(number)
+        if not target or not row or not same_target(row, target) or not row.observed:
+            return "Not checked yet"
+        if not fresh_observation(row.observed, datetime.now(UTC)):
+            return f"Checks stopped at {recovery.eastern(row.observed)}"
+        restarted = self._last_restart().ended_at
+        if isinstance(restarted, datetime) and row.observed < restarted:
+            return "Checking after the restart"
+        state = {Outcome.HEALTHY: "Up", Outcome.DOWN: "Down"}.get(Outcome(row.outcome), "Could not check")
+        return f"{state} · Checked {recovery.eastern(row.observed)}"
+
     def _last_restart(self) -> MoveRequest:
         return records(self.env, MoveRequest).search(
             [("product_id", "=", self.id), ("work", "=", Work.RESTART)], order="id desc", limit=1
@@ -220,11 +238,6 @@ class Site(models.Model):
             values: dict[str, Any] = {field.name: False for field in computed}  # pyright: ignore[reportUnknownVariableType]
             director = bool(request and signed_in_director())
             product = cast(Product, site)
-            if director and site.id:
-                values["site_check"], values["site_expires"] = visitor(product)
-                restarted = site._last_restart().ended_at
-                if values["site_expires"] and restarted and values["site_expires"] - CHECK_FRESHNESS < restarted:
-                    values["site_check"], values["site_expires"] = "Checking after the restart", None
             if site.id and self.env.context.get("site_reading") == site.id:  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
                 values.update(site._activity())
                 snapshot = None
@@ -242,6 +255,17 @@ class Site(models.Model):
                         values["site_updates"] |= records(self.env, MoveRequest).browse(old)
             site.update(values)
 
+    @api.depends_context("site_update_reading", "uid")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
+    def _compute_update(self) -> None:
+        for site in self:
+            director = bool(request and signed_in_director())
+            site.site_update, site.site_update_ready = "Checking for an update…" if director else False, False
+            if director and self.env.context.get("site_update_reading") == site.id:  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
+                release = read_release(records(self.env, Product).browse(site.ids))
+                working = records(self.env, MoveRequest).browse(release.get("request_id") or []).lane == "production"
+                site.site_update = False if working else describe_update(release)
+                site.site_update_ready = bool(release.get("run"))
+
     def _visible_version(self, product: Product, snapshot: inventory.Snapshot) -> dict[str, Any]:
         check = observe(snapshot).checks.get((self.ids[0], "production"))
         if check and check.serving and fresh_observation(check.at, datetime.now(UTC)):
@@ -257,11 +281,11 @@ class Site(models.Model):
         reading = cast(recovery.SiteActions, self)._production()._recovery()  # pyright: ignore[reportPrivateUsage]
         result = recovery_values(reading)
         if reading.maintenance or reading.down:
-            result["site_check"] = "Back soon" if reading.maintenance else "Not answering"
+            result["site_now"] = "Back soon" if reading.maintenance else "Not answering"
         elif reading.should_refresh and result["site_steps"]:
-            result["site_check"] = "Updating"
-        if "site_check" in result:
-            result["site_expires"] = False
+            result["site_now"] = "Updating"
+        if recovery.is_bot(product):
+            result["site_progress"] = result["site_progress"].replace(recovery.SITE_OFFLINE, recovery.BOT_OFFLINE)
         result["site_age"] = data_health(product, snapshot)[self.ids[0]].backup_age
         result["site_refresh"] = bool(product_description(self["description"]).database)
         if self.site_keys:
@@ -315,7 +339,8 @@ class SiteUpdate(models.Model):
 
     site_title = fields.Char(compute="_compute_title")
     site_when = fields.Datetime(compute="_compute_title")
-    site_state = fields.Char(compute="_compute_title")
+    site_note = fields.Char(compute="_compute_title")
+    site_state = fields.Char(compute="_compute_state")
 
     @api.depends_context("uid")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
     def _compute_title(self) -> None:
@@ -324,20 +349,38 @@ class SiteUpdate(models.Model):
             row.site_when = row["ended_at"] or row["create_date"]
             director = bool(request and signed_in_director())
             title = recovery.version(job.sudo()) if director else note_title(str(job.release_changes or ""))
-            state = str(job.stands).capitalize()
+            saved = release_title(recovery.version_source(job.sudo())) if director else ""
             if job.work == Work.RESTART:
                 plan = Restart.model_validate(job.sudo()["applied_settings"] or {})
-                title = "More power" if plan.memory_mib else "Restart"
-                state = "Stuck" if recovery.restart_state(job) == "stuck" else state
-            if job.lane == "testing":
-                site = job["product_id"]
-                review = current_review(records(self.env, ReleaseReview).sudo(), site, site["client_id"])
-                if actionable(review) and review["testing_id"].id == job.id and (director or review in client_reviews(self.env)):
-                    title = note_title(str(review.changes)) or title
-                    approver = site["client_id"]
-                    state = "Needs your approval" if approver == self.env.user["partner_id"] else f"{approver.name} to approve"
-            row.site_title = (f"Return to {title}" if title and row["rollback_to_id"] else title) or "Site update"
-            row.site_state = state
+                title, saved = "More power" if plan.memory_mib else "Restart", ""
+            if review := row._open_review():
+                title, saved = note_title(str(review.changes)) or title, ""
+            row.site_title, row.site_note = (
+                (f"Return to {name}" if name and row["rollback_to_id"] else name) or "Update" for name in (title, saved or title)
+            )
+
+    @api.depends_context("site_reading", "uid")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
+    def _compute_state(self) -> None:
+        for row in self:
+            job, site = cast(MoveRequest, row), row["product_id"]
+            row.site_state = False if job.stands == Stands.DONE else str(job.stands).capitalize()
+            if job.work == Work.RESTART and recovery.restart_state(job) == "stuck":
+                row.site_state = "Stuck"
+            elif row.id and row.id == site["site_running"]:
+                row.site_state = "Running now"
+            elif row._open_review():
+                approver = site["client_id"]
+                row.site_state = "Needs your approval" if approver == self.env.user["partner_id"] else f"{approver.name} to approve"
+
+    def _open_review(self) -> ReleaseReview:
+        reviews = records(self.env, ReleaseReview)
+        if self["lane"] != "testing":
+            return reviews.browse()
+        site = self["product_id"]
+        review = current_review(reviews.sudo(), site, site["client_id"])
+        shown = actionable(review) and review["testing_id"].id == self.id
+        director = bool(request and signed_in_director())
+        return review if shown and (director or review in client_reviews(self.env)) else reviews.browse()
 
     def action_back(self) -> dict[str, Any]:
         self.ensure_one()
