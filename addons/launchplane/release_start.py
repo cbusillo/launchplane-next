@@ -187,7 +187,7 @@ class ReleaseStart(models.TransientModel):
     live = fields.Char(string="Running now", readonly=True)
     newest = fields.Char(string="New update", readonly=True)
     run = fields.Char(readonly=True)
-    changes = fields.Text(string="What changed", help="The first line names the update.")
+    changes = fields.Text(string="What changed")
     next_step = fields.Text(readonly=True)
     blocked = fields.Text(readonly=True)
     request_id = fields.Many2one("launchplane.request", readonly=True, ondelete="cascade")

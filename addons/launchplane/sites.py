@@ -100,7 +100,7 @@ def describe_update(release: dict[str, Any]) -> str:
     if not changes:
         return "An update is ready. Launchplane can't tell what it changes."
     more = [f"And {len(changes) - SHOWN_CHANGES} more."] if len(changes) > SHOWN_CHANGES else []
-    return "\n".join((f"An update is ready. {changes[0]}", *changes[1:SHOWN_CHANGES], *more))
+    return "\n".join(("An update is ready.", *changes[:SHOWN_CHANGES], *more))
 
 
 def steps(job: MoveRequest) -> str:
