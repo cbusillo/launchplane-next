@@ -32,7 +32,7 @@ A hold means: leave this alone until someone ends it. Home and the site page sho
 
 Beside the version, the page gives the time of the newest backup kept for the product's server, whether or not the backup server has verified it yet. It says so when that check failed. **Last backup** in amber means the newest is more than two days old. For a site on the main server it uses the host's backup report and that report's own limit. Home leaves the main server’s backup warning out of other live servers. The **Keys** tab lists names and opens the page that replaces them. **Refresh** on the **Testing** tab replaces changes made there.
 
-The Client's **Releases** page shows a waiting version in the same box, with **Accept** and **Reject**. Each opens a window and the first press decides nothing. The Accept window says when it goes live and how long the site is offline. Without JavaScript the windows open in the page.
+The Client's **Releases** page shows a waiting version in the same box, with **Accept** and **Reject**. Each opens a window and the first press decides nothing. The Accept window says when it goes live and, for a site that goes offline, how long it was offline last time. After an answer the card says what the release recorded: going live now, live since, or that it failed. It says the old version is still running only when the release recorded that. Without JavaScript the windows open in the page.
 
 The Client can see their own updates and the running version when it can be verified. The public check, private settings and administrative controls stay restricted.
 

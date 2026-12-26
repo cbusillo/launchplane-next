@@ -85,10 +85,10 @@ function recoveryAction(env, { params }) {
     }
 
     if (params.decision === "hotfix") {
-        const unknown = params.live || params.maintenance ? "" : _t("Live version unknown.");
+        const live = params.live ? _t("Replaces the %s.", params.live) : params.maintenance ? "" : _t("Live version unknown.");
         dialogs.add(HotfixDialog, {
             title: _t("Start hotfix?"),
-            body: `${unknown} ${_t("Puts the %s live before the Client approves it.", params.target)}`.trim(),
+            body: [_t("Puts the %s live before the Client approves it.", params.target), live, params.offline].filter(Boolean).join(" "),
             held: Boolean(params["hold_revision"]),
             submit,
         });

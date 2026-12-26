@@ -32,7 +32,7 @@ from launchplane.instance import InstanceState, background_service_container_of,
 from launchplane.judge import Condition, Kind, Standing, Work
 from launchplane.proxy import public_lane_url
 from launchplane.public_check import SITE_UNREACHABLE, Outcome, Result, Target, check_products
-from launchplane.record import ATTEMPTED, COMMAND_HISTORY_PREFIX, Stands
+from launchplane.record import ATTEMPTED, COMMAND_HISTORY_PREFIX, RELEASE_HELD, Stands
 from launchplane.running import InstanceAnswer, LaneAnswer, WebAddressJudged
 from launchplane.steps import PREVIOUS_CHECK_PROBLEM
 from launchplane.steps import Outcome as MoveOutcome
@@ -51,7 +51,7 @@ from .holds import product_holds
 from .hosts import HostRecord, default_host_record, host_connection
 from .merges import note_title
 from .models import DataHealth, data_health, human_age, latest_moves
-from .people import has_group, is_watch_viewer, visible_products, who_is_needed
+from .people import has_group, is_watch_viewer, visible_products, who_acts, who_is_needed
 from .preview_idle import is_idle_pause, latest_preview_move, preview_link
 from .reports import LIVE, PRODUCTION_USES, Product
 from .requests import PREVIEW, LaneRegistration, MoveRequest, records
@@ -706,7 +706,11 @@ def request_problem(
         return Surface(label, recovery_failure_reason(move, target, previous), move.ids[0], actor)
     reason = move.wait_reason or move.error or "Reason unknown."
     return Surface(
-        label, reason, move.ids[0], actor, internal=reason == move.error and move.stands != Stands.FAILED and actor != "Director"
+        label,
+        reason,
+        move.ids[0],
+        actor,
+        internal=reason == move.error and move.stands != Stands.FAILED and who_acts(actor) == "agent",
     )
 
 
@@ -716,7 +720,9 @@ def move_surface(move: MoveRequest) -> Surface | None:
     if not move:
         return None
     if move.waiting_for == HOST_OPERATOR and executor_running():
-        return Surface("Waiting", move.error or "", move.ids[0], HOST_OPERATOR)
+        return Surface("Waiting", move.error or "", move.ids[0], HOST_OPERATOR, internal=True)
+    if move.error == RELEASE_HELD:
+        return Surface("Waiting", "Updates are paused.", move.ids[0], "Director")
     if move.overdue or move.needs_operator:
         return request_problem("Stuck", move)
     if waits_for_release_window(move) and isinstance(move.retry_at, datetime):

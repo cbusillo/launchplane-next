@@ -43,7 +43,7 @@ Testing deploys and existing previews reuse their data if the selection is empty
 
 `database` is as for [any lane with a database](data-sets.md) and must be there. On the addon, create or edit a `launchplane.product` record with the product slug in `name` and the JSON object in `description`. Odoo validates the description. An empty description registers a website that accepts a literal build.
 
-For an Odoo product that serves a public website, set `odoo.website_path` to one public page path, such as `/` or `/shop`. Alongside the homepage check, Deploy and Promote fetch the declared page directly from the updated candidate. The page must answer HTTP 200 and include one canonical link. Testing may keep the production canonical URL. In production the canonical link must use the origin of the product's **Public production address**. App-only products omit `website_path` and use their existing health and Odoo checks. The production rollback and recovery steps use the existing homepage, health and Odoo checks on the current data.
+For an Odoo product that serves a public website, set `odoo.website_path` to one public page path, such as `/` or `/shop`. Alongside the homepage check, Deploy and Promote fetch the declared page directly from the updated candidate. The page must answer HTTP 200 and include one canonical link. Testing may keep the production canonical URL. In production the canonical link must use the origin of the product's **Website**. App-only products omit `website_path` and use their existing health and Odoo checks. The production rollback and recovery steps use the existing homepage, health and Odoo checks on the current data.
 
 ## First start
 
@@ -88,8 +88,8 @@ Odoo keeps its existing declaration under `odoo`. Declare the source once. A web
 
 ### Place an empty testing or preview lane
 
-On a saved Product form, use **Testing and preview placement**. Enter `testing` or a numbered lane
-such as `preview-17`, select an attached host, and choose **Assign host**. This assigns that lane only.
+On a saved Product form, use **Placement**. Enter `testing` or a numbered lane
+such as `preview-17`, select an attached host, and choose **Assign**. This assigns that lane only.
 
 A Seat can assign an empty lane for a held product. Its destinations are hosts already visible through
 its held products or unused hosts. An administrator can perform placements outside that selection.
@@ -120,15 +120,15 @@ For a fixture with a separate Client, wait for the change’s CI to pass and wei
 
 Preparing review wakes an idle preview. Retry preparation once the preview serves the verified build. A verified move to an idle preview also wakes it. When the move reports that it is waking, retry with the same idempotency key after it opens. A new pull request build waits for a wake while the preview is idle.
 
-Put the change's name in everyday words on the first line under `## Client test notes` in the pull request. That is the heading the Client sees. For example, write "Order totals now include shipping." Then say where it came from ("Justin asked for this" or "Our idea") and what to try. Launchplane reads the section live, up to the next level-one or level-two heading. A missing or unavailable note leaves both decisions available.
+Put the change's name in everyday words on the first line under `## Client test notes` in the pull request. That is the first line the Client sees. For example, write "Order totals now include shipping." Then say where it came from ("Justin asked for this" or "Our idea") and what to try. Launchplane reads the section live, up to the next level-one or level-two heading. A missing or unavailable note leaves both decisions available.
 
-When a release request names a pull request in its `release_source`, link directly to the pull request in the product's publishing repository. The release screen reads the same first line live. If the linked note is missing or unavailable, it uses the release note's first line. A line used as the heading appears only once. If the release has no name, the screen uses a plain heading.
+When a release request names a pull request in its `release_source`, link directly to the pull request in the product's publishing repository. The release screen reads the same first line live. If the linked note is missing or unavailable, it uses the release note's first line. A line appears only once.
 
-The Client opens **Changes to look at**. When the preview has a web page, **Open the preview** also wakes it after an idle pause.
+The Client opens **Changes**. When the preview has a web page, **Open preview** also wakes it after an idle pause.
 
 Approving records the change number, reviewed head and serving build. A stale tab cannot approve a different build. Approval has no deadline. Declining the reviewed change needs no running preview. Approval still requires the reviewed build to serve. An administrator can prepare the current preview again.
 
-An administrator refreshes the change and selects **Merge change**. If the branch is behind, the author brings it up to date and CI checks the new head. Launchplane compares each version against its own merge base. It checks Git file identities and modes. When the default branch also edits a text file in the change, Launchplane checks whether the same edits still apply to the corresponding lines. A difference, including whitespace or binary content, or an unverified comparison requires a fresh review. Retrying a merge uses the same approval and checks the current test merge. Production still requires acceptance of one exact build and follows the Client’s calendar.
+An administrator refreshes the change and selects **Merge**. If the branch is behind, the author brings it up to date and CI checks the new head. Launchplane compares each version against its own merge base. It checks Git file identities and modes. When the default branch also edits a text file in the change, Launchplane checks whether the same edits still apply to the corresponding lines. A difference, including whitespace or binary content, or an unverified comparison requires a fresh review. Retrying a merge uses the same approval and checks the current test merge. Production still requires acceptance of one exact build and follows the Client’s calendar.
 
 During onboarding, set the calendar and time zone under **Release hours** on the product's Client card. Take the hours from the product's Odoo company calendar and cross-check them with staff hours in People. The test bed uses its own fixture calendars.
 

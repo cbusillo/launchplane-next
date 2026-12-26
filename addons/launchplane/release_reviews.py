@@ -41,6 +41,7 @@ from launchplane.record import (
     Stands,
 )
 from launchplane.secret_boundary import JsonValue
+from launchplane.steps import Outcome
 from launchplane.worker import SECONDS_BEFORE_TAKING_UP_AGAIN
 
 from . import store as request_store
@@ -65,12 +66,12 @@ from .backups import (
 from .boundary import process_secrets
 from .client import is_client
 from .controllers import browser_problem, current, has_browser_session, json_response
-from .description import goes_offline
+from .description import goes_offline, product_description, site_or_bot
 from .hosts import default_host_record, lane_host
 from .merges import client_note, note_title, without_form_words
 from .moves import SLUG, admit_accepted, release_blocker, review_work
 from .operations import OperationsUnavailable, Reply, call_operation
-from .people import has_group, is_director, is_director_client, is_seat, production_id
+from .people import has_group, is_director, is_director_client, is_seat, production_id, who_acts
 from .report_links import product_report_link
 from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
 from .requests import AttemptRecord, LaneRegistration, MoveRequest, client_time, records
@@ -90,7 +91,15 @@ from .reviews import (
     uses_standing_acceptance,
 )
 from .self_move import BedLanes, InvitationRefresh
-from .store import KEEPS_HOTFIX, RequestStore, lock_lane, lock_requests, try_lane_turn, was_review_testing_replaced
+from .store import (
+    KEEPS_HOTFIX,
+    RequestStore,
+    lock_lane,
+    lock_requests,
+    try_lane_turn,
+    waits_for_release_window,
+    was_review_testing_replaced,
+)
 
 REVIEW_LIMIT = 4000
 CHECKING_REVIEW = "Checking the release review."
@@ -1577,42 +1586,83 @@ def release_note(row: ReleaseReview) -> ReleaseNote:
     return ReleaseNote(title, summary)
 
 
-def offline_line(row: ReleaseReview, *, was_paused: bool) -> str:
-    return "The site is offline briefly." if was_paused or goes_offline(row["product_id"]) else ""
-
-
 def bullets(changes: str) -> str:
     return "\n".join(f"• {change.strip()}" for change in changes.splitlines() if change.strip())
 
 
-def kept_the_old_version(move: MoveRequest) -> bool:
+def replaces_a_version(review: ReleaseReview) -> bool:
+    return bool(review["baseline_id"] or review.sudo()["adoption"])
+
+
+def offline_line(review: ReleaseReview) -> str:
+    product = review["product_id"]
+    paused_before = review._last_release_pause()  # pyright: ignore[reportPrivateUsage]
+    if not replaces_a_version(review) or not (paused_before or goes_offline(product)):
+        return ""
+    return f"The {site_or_bot(product)} is offline briefly."
+
+
+# The old site of a move to this system reopens without clearing the recorded pause.
+def closed_since(review: ReleaseReview, move: MoveRequest) -> str:
+    at = move.release_pause_observed_at
+    ended = move.stands not in (Stands.WAITING, Stands.WORKING)
+    if not isinstance(at, datetime) or (ended and review.sudo()["adoption"]):
+        return ""
+    return f"The {site_or_bot(review['product_id'])} has been offline since {client_time(review['client_id'], at, compact=True)}."
+
+
+def kept_the_old_version(review: ReleaseReview, move: MoveRequest) -> bool:
     returned = never_switched(move) or move.release_rollback_verified
-    return bool(returned and move.release_original and not move.release_pause_observed_at and not failed_to_reopen(move))
+    return bool(returned and replaces_a_version(review) and not move.release_pause_observed_at and not failed_to_reopen(move))
+
+
+def is_serving_release(move: MoveRequest) -> bool:
+    later = [("product_id", "=", move["product_id"].id), ("lane", "=", "production"), ("id", ">", move.ids[0])]
+    changed = ["|", ("release_verdict", "=", Verdict.COMMITTED), ("stands", "=", Stands.WORKING)]
+    return not move.search_count([*later, *changed], limit=1)
+
+
+def finished_line(review: ReleaseReview, move: MoveRequest) -> str:
+    since = client_time(review["client_id"], move.ended_at, compact=True) if isinstance(move.ended_at, datetime) else ""
+    if review.decision == "reject":
+        return f"Went back {since}."
+    if review._superseded():  # pyright: ignore[reportPrivateUsage]
+        return "We went back to an earlier version."
+    return f"Live since {since}." if is_serving_release(move) else ""
 
 
 def release_outcome(review: ReleaseReview, move: MoveRequest) -> str:
     going_back = review.decision == "reject"
     if not move or (going_back and not move["rollback_to_id"]):
         return ""
-    at = move.release_pause_observed_at or move.ended_at
-    since = client_time(review["client_id"], at, compact=True) if isinstance(at, datetime) else ""
     if move.stands == Stands.DONE:
-        if going_back:
-            return f"Went back {since}."
-        return "We went back to an earlier version." if review._superseded() else f"Live since {since}."  # pyright: ignore[reportPrivateUsage]
-    offline = f"The site has been offline since {since}." if move.release_pause_observed_at else ""
+        return finished_line(review, move)
+    if move.stands == Stands.REPLACED:
+        return "Replaced by a newer one."
+    offline = closed_since(review, move)
     if move.stands in (Stands.WAITING, Stands.WORKING):
-        if move.waiting_for == "Release window" and isinstance(move.retry_at, datetime):
+        if waits_for_release_window(move) and isinstance(move.retry_at, datetime):
             return f"Goes live {client_time(review['client_id'], move.retry_at)}."
         if move["blocked_by_id"]:
             return "Waiting its turn."
-        by_itself = not move.needs_operator and move.next_actor in (False, "Lane worker", "Launchplane")
+        by_itself = not move.needs_operator and not who_acts(move.next_actor)
         now = "Waiting for us." if not by_itself else "Going back now." if going_back else "Going live now."
         return f"{now} {offline}".strip()
-    if kept_the_old_version(move):
-        running = "The urgent fix is still running." if going_back else "The old version is still running."
-        return f"{'Cancelled' if move.stands == Stands.CANCELLED else 'It failed'}. {running}"
-    return f"It failed. Waiting for us. {offline}".strip()
+    answer: dict[str, JsonValue] = move.sudo()["saved_answer"] or {}
+    if answer.get("outcome") == Outcome.BACKGROUND_SERVICE_FAILED:
+        return f"{'Went back' if going_back else 'Live'}, but scheduled jobs are off. Waiting for us."
+    running = "The urgent fix is still running." if going_back else "The old version is still running."
+    kept = running if kept_the_old_version(review, move) else ""
+    if move.stands == Stands.CANCELLED:
+        return f"Cancelled. {kept or offline}".strip()
+    return f"It failed. {kept or f'Waiting for us. {offline}'}".strip()
+
+
+# A rejected urgent fix stops being current once the site goes back. Its answer stays for a day.
+def went_back_lately(review: ReleaseReview, now: datetime) -> bool:
+    decided = review["decided_at"]
+    recent = isinstance(decided, datetime) and now.replace(tzinfo=None) - decided < timedelta(days=1)
+    return bool(review.temporary_hotfix and review.decision == "reject" and recent)
 
 
 def human_name(user: models.BaseModel) -> str:
@@ -1641,10 +1691,14 @@ def render_review(*, number: int | None = None, reply: Reply | None = None) -> h
     browser_session()
     reviews = review_for(current.env, number) if number is not None else client_reviews(current.env)
     body = reply.body if reply and isinstance(reply.body, dict) else {}
-    shown = [row for row in reviews if (number is not None and row.decision) or row._is_current()]  # pyright: ignore[reportPrivateUsage]
+    now = datetime.now(UTC)
+    shown = [
+        row
+        for row in reviews
+        if (number is not None and row.decision) or row._is_current() or went_back_lately(row, now)  # pyright: ignore[reportPrivateUsage]
+    ]
     pending = [row for row in shown if not row.decision]
     contact = product_report_link(pending[0]["product_id"]) if pending and body.get("incident_reported") is True else ""
-    now = datetime.now(UTC)
     release_now_times = releases_to_bring_forward(reviews, current.env.uid, now.replace(tzinfo=None))
     shown.extend(row for row in reviews if row.id in release_now_times and row not in shown)
     schedules = {row.id: release_schedule(row, now) for row in pending}
@@ -1691,12 +1745,16 @@ def render_review(*, number: int | None = None, reply: Reply | None = None) -> h
             for row in shown
             if row["baseline_id"] and not row.temporary_hotfix and RequestStore.description(row["product_id"].sudo()).odoo
         },
-        "release_pauses": {row.id: row._last_release_pause() for row in pending},  # pyright: ignore[reportPrivateUsage]
+        "release_pauses": {row.id: row._last_release_pause() for row in shown},  # pyright: ignore[reportPrivateUsage]
         "outcomes": {
             row.id: release_outcome(row, decided[row.id]) for row in shown if row.decision and row.id not in release_now_times
         },
-        "under_way": any(move.stands in (Stands.WAITING, Stands.WORKING) for move in decided.values()),
-        "offline_lines": {row.id: offline_line(row, was_paused=bool(row._last_release_pause())) for row in shown},  # pyright: ignore[reportPrivateUsage]
+        "under_way": any(
+            move.stands in (Stands.WAITING, Stands.WORKING) and not waits_for_release_window(move) for move in decided.values()
+        ),
+        "offline_lines": {row.id: offline_line(row) for row in shown},
+        "bots": {row.id for row in shown if site_or_bot(row["product_id"]) == "bot"},
+        "with_data": {row.id for row in shown if product_description(row["product_id"].sudo()["description"]).database},
         "review_limit": REVIEW_LIMIT,
     }
     response = request.render("launchplane.release_review_page", context, status=reply.status if reply else 200)  # pyright: ignore[reportUnknownMemberType]

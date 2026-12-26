@@ -59,12 +59,15 @@ def is_director(env: api.Environment) -> bool:
     return env.uid == production_id(env, "admin") and has_group(env, "base.group_system") and bool(env.user["active"])
 
 
+def who_acts(actor: str | Literal[False] | None) -> str:
+    return "" if not actor or actor in AUTOMATIC else actor if actor in ("Director", "Client", "Tester") else "agent"
+
+
 def who_is_needed(env: api.Environment, actor: str | Literal[False] | None) -> str:
-    if not actor or actor in AUTOMATIC:
-        return ""
-    if actor == "Director":
+    who = who_acts(actor)
+    if who == "Director":
         return "Needs you" if is_director(env) else "Needs the Director"
-    return f"Needs the {actor.lower()}" if actor in ("Client", "Tester") else "Needs an agent"
+    return "Needs an agent" if who == "agent" else f"Needs the {who.lower()}" if who else ""
 
 
 def is_director_client(client: models.BaseModel) -> bool:

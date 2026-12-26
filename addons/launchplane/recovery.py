@@ -24,7 +24,7 @@ from .backup_work import (
     rollback_can_retry,
 )
 from .controllers import current
-from .description import goes_offline, product_description
+from .description import goes_offline, product_description, site_or_bot
 from .home import (
     LaneCheck,
     address_down,
@@ -35,7 +35,7 @@ from .home import (
     recovery_failed,
     request_problem,
 )
-from .people import who_is_needed
+from .people import who_acts, who_is_needed
 from .release_reviews import CHECKING_REVIEW, completed, live_invitation
 from .reports import LIVE, Product, release_hold_revision
 from .requests import MoveRequest, records
@@ -55,8 +55,7 @@ def is_bot(product: models.BaseModel) -> bool:
 
 
 def offline_line(product: models.BaseModel) -> str:
-    kind = "bot" if is_bot(product) else "site"
-    return f"The {kind} is offline briefly." if goes_offline(product) else ""
+    return f"The {site_or_bot(product)} is offline briefly." if goes_offline(product) else ""
 
 
 def eastern(value: datetime, *, show_date: bool = False) -> str:
@@ -198,17 +197,17 @@ def restart_stage(row: MoveRequest) -> str:
     return "Taking longer than usual." if slow else ""
 
 
-# An error text for an agent stays in the request's details. The Director reads his here.
+# An error text for an agent stays in the request's details. Everyone else reads theirs here.
 def waiting_line(row: MoveRequest) -> str:
     if row.wait_reason == RELEASE_HELD:
         return "Updates are paused."
     active = row.stands in ACTIVE
-    reason, actor = row.wait_reason, row.next_actor or (row.waiting_for if active else "")
-    if active and actor != "Director" and (reason or "") == (row.error or ""):
-        stuck = row.overdue or row.needs_operator
-        reason = "Stuck." if stuck else "Waiting." if reason else row.client_progress
+    actor = row.next_actor or (row.waiting_for if active else "")
+    reason = row.client_progress if not row.wait_reason or row.waiting_for == "Release window" else row.wait_reason
+    if active and who_acts(actor) == "agent" and (row.wait_reason or "") == (row.error or ""):
+        reason = "Stuck." if row.overdue or row.needs_operator else "Waiting."
     needed = who_is_needed(row.env, actor)
-    return " ".join(filter(None, (str(reason or row.client_progress), needed and f"{needed}.")))
+    return " ".join(filter(None, (str(reason), needed and f"{needed}.")))
 
 
 def restart_line(row: MoveRequest) -> str:
@@ -563,6 +562,7 @@ class SiteActions(models.Model):
                 build=target.build,
                 target=target.title,
                 hold_revision=release_hold_revision(cast(Product, self)),
+                offline="" if reading.maintenance else offline_line(self),
             )
         elif action == "stop" and reading.can_stop:
             params.update(url=f"/requests/{pending.id}/rollback/cancel", target=version(pending))

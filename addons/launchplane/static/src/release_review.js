@@ -1,22 +1,33 @@
 // Without this file the links still show each window, as the page's target.
+function openTarget() {
+    const dialog = document.querySelector("dialog:target");
+    if (dialog) {
+        location.replace(`#${dialog.closest("section").id}`);
+        if (!dialog.open) {
+            dialog.showModal();
+        }
+    }
+}
+
 document.addEventListener("click", (event) => {
     const link = event.target.closest("a[data-lp-dialog]");
-    const dialog = link && (link.closest("dialog") || document.querySelector(link.hash));
-    if (!dialog || (link.dataset.lpDialog === "close" && !dialog.open)) {
+    if (!link) {
         return;
     }
     event.preventDefault();
-    if (dialog.open) {
-        dialog.close();
+    if (link.dataset.lpDialog === "close") {
+        link.closest("dialog").close();
     } else {
-        dialog.showModal();
+        document.querySelector(link.hash).showModal();
     }
 });
+window.addEventListener("hashchange", openTarget);
+openTarget();
 
 // The page may answer a form, so it opens the list again instead of reloading itself.
 if (document.querySelector("[data-under-way]")) {
     setInterval(() => {
-        if (!document.hidden && !document.querySelector("dialog[open], details[open]")) {
+        if (!document.hidden && !document.querySelector("dialog[open], details[open], [role=alert]")) {
             location.assign("/release-reviews");
         }
     }, 10_000);

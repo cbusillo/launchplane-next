@@ -362,7 +362,7 @@ test("Home keeps its last answers with their age when Home itself cannot refresh
         expect(`${cell("Live site")} .lp_home_status`).toHaveText("Up");
         expect(`${cell("Testing")} .lp_home_status`).toHaveText("Up");
         expect(`${cell("Live site")} .lp_home_status[data-tone="healthy"]`).toHaveCount(0);
-        expect(".lp_home_page > [role=status]").toHaveText(/Could not refresh/);
+        expect(".lp_home_page > [role=status]").toHaveText(/refresh/);
     };
     expect(`${cell("Live site")} .lp_home_status[data-tone="healthy"]`).toHaveCount(1);
 

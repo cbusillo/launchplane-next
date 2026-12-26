@@ -28,6 +28,10 @@ def goes_offline(product: models.BaseModel) -> bool:
     return bool(description.single_instance or description.database)
 
 
+def site_or_bot(product: models.BaseModel) -> str:
+    return "bot" if product_description(product.sudo()["description"]).single_instance else "site"
+
+
 class Description(fields.Json):
     def convert_to_cache(self, value: object, records: models.BaseModel, validate: bool = True) -> Any:  # noqa: ANN401
         if validate:

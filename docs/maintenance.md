@@ -94,7 +94,7 @@ Launchplane can pause a numbered preview after 15 minutes without a visit or a c
 
 Open a paused preview from Home or the review while signed in. The page asks Launchplane to start the same lane, check it and serve it again. The **Wake** button also works without JavaScript. A preview needs the visit logging configured by the current proxy before it can pause automatically.
 
-Launchplane keeps one comment on the product's pull request with the preview link, its observed image digest, and whether the preview is awake or paused. The link uses the control site's configured web address and takes visitors through sign-in. The GitHub App uses its existing pull-request permission to post and edit the comment.
+Launchplane keeps one comment on the product's pull request with the preview link and its observed image digest. The link uses the control site's configured web address and takes visitors through sign-in. The GitHub App uses its existing pull-request permission to post and edit the comment.
 
 ## On the page
 

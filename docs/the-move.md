@@ -108,7 +108,7 @@ Nothing is decided inside Launchplane, so a second Launchplane process, and the 
 
 Traefik runs on the container host as `launchplane-proxy`. It publishes HTTPS on 443 through `launchplane-proxy-outside` with a locally presented certificate. Outside proxies keep the lane hostname in `Host` and skip origin certificate verification for that upstream. Traefik forwards to the application and events listeners on the private `launchplane-lanes` network. Launchplane refuses to start an instance while that network lets attached containers reach out. Retire the lanes and remove the proxy before recreating a network that fails this check.
 
-An administrator can set the Testing address or Public production address on a
+An administrator can set the Testing or Website address on a
 product. Use an HTTPS DNS name unique to that lane. The next move installs it
 beside the internal name. A testing refresh that switches an instance also
 applies the setting. Clear the field and move the lane to remove the address.

@@ -73,7 +73,7 @@ def summarize(changes: tuple[MergedChange, ...]) -> str:
     return text if len(text) <= REVIEW_LIMIT else text[:REVIEW_LIMIT].rpartition("\n")[0]
 
 
-def describe_next_step(product: Product) -> str:
+def describe_next_step(product: Product, *, running: bool) -> str:
     client = product["client_id"]
     first = "It goes to testing first."
     if not has_standing_acceptance(product):
@@ -81,7 +81,7 @@ def describe_next_step(product: Product) -> str:
     after_hours = product.production_use != PRELAUNCH and client["launchplane_release_calendar_id"]
     when = "outside business hours" if after_hours else "right away"
     kind = "bot" if is_bot(product) else "site"
-    return " ".join(filter(None, (first, f"If checks pass, the {kind} updates {when}.", offline_line(product))))
+    return " ".join(filter(None, (first, f"If checks pass, the {kind} updates {when}.", offline_line(product) if running else "")))
 
 
 def can_still_answer(review: ReleaseReview) -> bool:
@@ -128,7 +128,7 @@ def offer(product: Product, live: LiveVersion, update: Update) -> dict[str, obje
         "run": str(update.run),
         "seen": f"{live.build} {update.build}\n{changes}",
         "changes": changes,
-        "next_step": describe_next_step(product),
+        "next_step": describe_next_step(product, running=bool(live.build)),
         "key": f"release-from-screen:{product.id}:{update.run}:{latest.id or 0}",
     }
 

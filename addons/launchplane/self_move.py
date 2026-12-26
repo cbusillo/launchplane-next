@@ -727,7 +727,7 @@ class BedLanes(Lanes):
                 self.stop_adoption_candidate(production, lane, witness)
         except (ContainerHostError, ProxyError) as stop:
             witness.tell("Stop the new site behind Back soon", str(stop))
-        reason = f"{error} The new data is kept. Once this is fixed, choose Try this release again."
+        reason = f"{error} The new data is kept. Once this is fixed, choose Try again."
         raise ReleaseRecoveryWaiting(reason) from error
 
     def adoption_verdict(self, production: Lanes, proof: Adoption, accepted: AcceptedRelease, witness: Witness) -> Verdict:

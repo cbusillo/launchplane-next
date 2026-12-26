@@ -20,8 +20,17 @@
                     </div>
                 </div>
                 <p t-if="not reviews and not error">Nothing waiting</p>
+                <noscript t-if="under_way"><a href="/release-reviews">Check again</a></noscript>
                 <section t-foreach="reviews" t-as="row" t-attf-id="review-#{row.id}" class="mb-4">
                     <t t-set="moving" t-value="row.id in adoption_pauses"/>
+                    <t t-set="pause" t-value="release_pauses.get(row.id, 0)"/>
+                    <t t-set="offline">
+                        <t t-if="moving">Your site moves to our new system. It is offline for longer than <t t-out="adoption_pauses[row.id]"/> seconds.
+                            Once the new site opens, we can’t go back to the old one.</t>
+                        <t t-elif="pause"><t t-out="'The bot' if row.id in bots else 'The site'"/> is offline briefly,
+                            <time t-att-datetime="'PT%sS' % pause"><t t-out="pause"/> <t t-out="'second' if pause == 1 else 'seconds'"/></time> last time.</t>
+                        <t t-else="" t-out="offline_lines[row.id]"/>
+                    </t>
                     <h2 class="h4" t-field="row.product_id.display_name"/>
                     <div class="lp_box border rounded overflow-hidden mb-2">
                         <div class="border-start border-3 border-primary p-3">
@@ -55,7 +64,7 @@
                                         <input type="hidden" name="scheduled" t-att-value="requests[row.id]"/>
                                         <div class="modal-header"><h3 t-attf-id="release-now-title-#{row.id}" class="modal-title h5">Release it now?</h3></div>
                                         <div class="modal-body">
-                                            <p>Starts right away. <t t-out="offline_lines[row.id]"/></p>
+                                            <p>Starts right away. <t t-out="offline"/></p>
                                             <label class="form-label" t-attf-for="release-now-reason-#{row.id}">Reason</label>
                                             <textarea class="form-control" name="reason" t-attf-id="release-now-reason-#{row.id}" rows="3" t-att-maxlength="review_limit" required="required"/>
                                         </div>
@@ -75,14 +84,6 @@
                                 <t t-set="no_window" t-value="has_hours and release_schedules[row.id] is None"/>
                                 <t t-set="scheduled" t-value="row.id in release_times"/>
                                 <t t-set="early" t-value="(scheduled or no_window) and not row.temporary_hotfix"/>
-                                <t t-set="pause" t-value="release_pauses.get(row.id, 0)"/>
-                                <t t-set="offline">
-                                    <t t-if="moving">Your site moves to our new system. It is offline for longer than <t t-out="adoption_pauses[row.id]"/> seconds.
-                                        Once the new site opens, we can’t go back to the old one.</t>
-                                    <t t-elif="pause">The site is offline briefly,
-                                        <time t-att-datetime="'PT%sS' % pause"><t t-out="pause"/> <t t-out="'second' if pause == 1 else 'seconds'"/></time> last time.</t>
-                                    <t t-else="" t-out="offline_lines[row.id]"/>
-                                </t>
                                 <div class="d-flex flex-wrap gap-2">
                                     <a t-if="ready" class="btn btn-primary" role="button" data-lp-dialog="open" t-attf-href="#accept-#{row.id}"
                                        t-out="'Keep' if row.temporary_hotfix else 'Accept'"/>
@@ -140,7 +141,7 @@
                                         <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
                                         <div class="modal-header"><h3 t-attf-id="reject-title-#{row.id}" class="modal-title h5">Reject this version?</h3></div>
                                         <div class="modal-body">
-                                            <p t-if="row.temporary_hotfix">Goes back to the version you accepted before. Your data stays. <t t-out="offline_lines[row.id]"/></p>
+                                            <p t-if="row.temporary_hotfix">Goes back right away to the version you accepted before. <t t-if="row.id in with_data">Your data stays.</t> <t t-out="offline_lines[row.id]"/></p>
                                             <label class="form-label" t-attf-for="reject-reason-#{row.id}">What’s wrong?</label>
                                             <textarea class="form-control" name="reason" t-attf-id="reject-reason-#{row.id}" rows="3" t-att-maxlength="review_limit" required="required"/>
                                         </div>

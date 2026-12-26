@@ -408,8 +408,16 @@ class TestReleaseReviews(HttpCase):
                     )
                     self.assertEqual(kept in outcome(), shown)
                     self.assertNotIn(live, outcome())
-            move.write({"stands": Stands.DONE, "release_verdict": Verdict.COMMITTED, "release_pause_observed_at": False})
+            move.write({"stands": Stands.CANCELLED, "release_verdict": False, "release_rollback_verified": False})
+            self.assertIn("Cancelled", outcome())
+            self.assertIn(kept, outcome())
+            move.write({"stands": Stands.FAILED, "release_verdict": Verdict.COMMITTED})
+            move.write({"answer": {"outcome": Outcome.BACKGROUND_SERVICE_FAILED}})
+            self.assertIn("Live, but", outcome())
+            move.write({"stands": Stands.DONE, "answer": False})
             self.assertIn(live, outcome())
+            move.copy({"stands": Stands.WORKING, "generation": "a-later-change", "release_review_id": False})
+            self.assertNotIn(live, outcome())
 
     def test_testing_completion_does_not_show_a_live_release_time(self) -> None:
         review = records(self.env, ReleaseReview).browse(self.number)
@@ -1051,7 +1059,7 @@ class TestReleaseReviews(HttpCase):
             patch.object(lanes, "stop_adoption_candidate") as stop,
             patch.object(lanes, "reopen_legacy") as reopen,
         ):
-            with cast(TestCase, self).assertRaisesRegex(ReleaseRecoveryWaiting, "source volume.*Try this release again"):
+            with cast(TestCase, self).assertRaisesRegex(ReleaseRecoveryWaiting, "source volume.*Try again"):
                 lanes.adopt_on_host(production, lanes.scratch, target, accepted, proof, witness)
             stop.assert_called_once()
             reopen.assert_not_called()
@@ -1167,7 +1175,7 @@ class TestReleaseReviews(HttpCase):
             raise AssertionError("The Client page did not render a release review.")
         text = review_section.text_content()
         self.assertIn(f"took {proof.pause_seconds:.1f} seconds", text)
-        (window,) = document.xpath("//dialog[.//button[@value='accept']]")
+        (window,) = review_section.xpath(".//dialog[.//button[@value='accept']]")
         shown = window.text_content()
         self.assertIn(f"longer than {proof.pause_seconds:.1f} seconds", shown)
         self.assertIn("go back to the old one", shown)
