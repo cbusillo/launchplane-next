@@ -52,7 +52,7 @@ test("an open Home tab follows new, aging and processed source wakes", async () 
     let wake = "";
     patch(performance, { now: () => clock });
     onRpc("launchplane.product", "home_dashboard", () => ({
-        at: at.toISOString(),
+        at: new Date(at.getTime() + clock).toISOString(),
         rows: [],
         questions: null,
         oldestWake: wake,
@@ -225,4 +225,33 @@ test("a server that stops answering leaves its last answer on screen until it is
     await advanceFrame();
     expect(`${copy} .lp_home_status`).toHaveText("Unknown");
     expect(copy).toHaveText(/Spring prices/);
+});
+
+test("newer recorded news shows at once while that site's server is still being asked", async () => {
+    const at = "2026-12-04T18:00:00Z";
+    let clock = 0;
+    let live = "Healthy";
+    let slow = false;
+    patch(performance, { now: () => clock });
+    onRpc("launchplane.product", "home_wake", () => "");
+    onRpc("launchplane.product", "home_dashboard", () => {
+        const data = twoServers(at);
+        data.rows[0].production.label = live;
+        return data;
+    });
+    onRpc("launchplane.product", "home_host", ({ args: [id] }) => {
+        const answer = reading(id / 10, at, { label: "Healthy" });
+        answer.rows[0].production = { lane: "production", label: "Healthy", observed: at };
+        return slow ? new Promise(() => {}) : answer;
+    });
+    await mountWithCleanup(registry.category("actions").get("launchplane.home"));
+    await advanceFrame();
+    const site = '.lp_home_product[data-product="Quick"] [data-column="Live site"] .lp_home_status';
+    expect(site).toHaveText("Up");
+    slow = true;
+    live = "Paused";
+    clock = 31_000;
+    await advanceTime(1000);
+    await advanceFrame();
+    expect(site).toHaveText("Paused");
 });

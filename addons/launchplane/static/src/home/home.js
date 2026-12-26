@@ -178,6 +178,7 @@ class Home extends Component {
     }
 
     readHosts(hosts) {
+        this.attached = hosts;
         for (const id of Object.keys(this.state.hosts)) {
             if (!hosts.includes(Number(id))) {
                 delete this.state.hosts[id];
@@ -192,16 +193,20 @@ class Home extends Component {
             return;
         }
         this.reading.set(id, false);
+        const asked = this.state.rows;
         try {
             const answer = await this.orm.silent.call("launchplane.product", "home_host", [id]);
             const known = this.state.hosts[id];
-            this.state.hosts[id] = answer.read || !known ? answer : { ...known, warning: answer.warning };
+            if (this.attached.includes(id)) {
+                this.state.hosts[id] = known?.read && !answer.read
+                    ? { ...known, warning: answer.warning } : { ...answer, asked };
+            }
         } catch {
             // The last answer stays on screen and ages until this host answers again.
         } finally {
             const again = this.reading.get(id);
             this.reading.delete(id);
-            if (again) {
+            if (again && this.attached.includes(id)) {
                 void this.readHost(id);
             }
         }
@@ -211,14 +216,17 @@ class Home extends Component {
         return Object.values(this.state.hosts).filter((host) => host.warning);
     }
 
-    fresher(saved, read) {
+    // An answer counts only while the recorded state is the one its server was asked about.
+    fresher(saved, read, asked) {
         if (!saved || !read) {
             return read || saved;
         }
+        if (asked && (asked.label !== saved.label || asked.request?.id !== saved.request?.id)) {
+            return saved;
+        }
         const known = saved.label && saved.label !== "Checking";
         const aged = read["observed"] ? known && this.age(read["observed"]) >= MINUTE : saved["observed"];
-        const wentDown = saved.label === "Down" && Date.parse(saved["observed"]) > Date.parse(read["observed"]);
-        return aged || wentDown ? { ...saved, serving: read.serving } : read;
+        return aged ? { ...saved, serving: read.serving } : read;
     }
 
     withReadings(saved) {
@@ -228,14 +236,16 @@ class Home extends Component {
             if (!read) {
                 continue;
             }
+            const asked = host.asked.find(({ id }) => id === row.id);
             const previews = new Map((row.previews || []).map((card) => [card.lane, card]));
             for (const card of read.previews) {
-                previews.set(card.lane, this.fresher(previews.get(card.lane), card));
+                const before = asked?.previews.find(({ lane }) => lane === card.lane);
+                previews.set(card.lane, this.fresher(previews.get(card.lane), card, before));
             }
             Object.assign(row, read, {
                 previews: [...previews.values()],
-                testing: this.fresher(row.testing, read.testing),
-                production: this.fresher(row.production, read.production),
+                testing: this.fresher(row.testing, read.testing, asked?.testing),
+                production: this.fresher(row.production, read.production, asked?.production),
             });
         }
         return row;

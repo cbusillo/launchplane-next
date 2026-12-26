@@ -217,6 +217,12 @@ class TestHome(TransactionCase):
             patch.object(inventory, "read_from_host", side_effect=read),
         ):
             unread, answered = self._host(dead), self._host(answering)
+            self._move(
+                site, lane="testing", stands="working", waiting_for="Director", needs_operator=True, error="On the dead server"
+            )
+            with patch.object(boundary, "mask_history") as mask:
+                self._host(answering)
+                mask.assert_not_called()
         self.assertEqual((unread["read"], answered["read"]), (False, True))
         [part] = unread["rows"]
         self.assertEqual(part["testing"]["label"], home.UNKNOWN)

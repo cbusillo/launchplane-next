@@ -941,7 +941,9 @@ def product_row(
     }
 
 
-def home_rows(products: Product, snapshot: inventory.Snapshot | None, observed: Observed) -> list[dict[str, Any]]:
+def home_rows(
+    products: Product, snapshot: inventory.Snapshot | None, observed: Observed, here: Mapping[int, set[str]] | None = None
+) -> list[dict[str, Any]]:
     env = products.env
     signed_in = not request or current_request.session.uid == env.uid
     public = latest_public_checks(env, products.ids) if signed_in else {}
@@ -953,6 +955,9 @@ def home_rows(products: Product, snapshot: inventory.Snapshot | None, observed: 
         registered[lane["product_id"].id][str(lane.name)] = lane["host_id"].name or default_host
     requests = records(env, MoveRequest)
     current = requests.search([("product_id", "in", products.ids), ("stands", "in", ["working", "waiting"])], order="id")
+    if here is not None:
+        # A request on another host would ask that host which secrets to mask.
+        current = current.filtered(lambda row: row.lane in here[row["product_id"].id])
     moves = {(row["product_id"].id, str(row.lane)): row for row in current if row.stands == Stands.WORKING}
     for row in current:
         moves.setdefault((row["product_id"].id, str(row.lane)), row)
@@ -995,7 +1000,7 @@ def host_rows(products: Product, host: HostRecord, snapshot: inventory.Snapshot 
     placed = products.sudo().filtered(lambda product: product["host_id"] == host).ids
     rows: list[dict[str, Any]] = []
     involved = products.filtered(lambda product: product.id in here or product.id in placed)
-    for row in home_rows(involved, snapshot, observed):
+    for row in home_rows(involved, snapshot, observed, here):
         lanes = here[row["id"]]
         part = {"id": row["id"], "previews": [card for card in row["previews"] if card["lane"] in lanes]}
         part |= {name: row[name] for name in ("testing", "production") if name in lanes}
