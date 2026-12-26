@@ -1,16 +1,15 @@
-from typing import cast
 from unittest.mock import Mock
 
 import pytest
-from docker.models.containers import Container
+from docker.errors import APIError
 
-from launchplane.act import Stopped
-from launchplane.container_host import ContainerHost, RunOptions
-from launchplane.docker_answers import GENERATION_LABEL, ODOO_PRIVATE_VOLUME, ContainerHostRefused
+from launchplane.act import NeedsOperator, Stopped
+from launchplane.container_host import RunOptions
+from launchplane.docker_answers import GENERATION_LABEL, ODOO_PRIVATE_VOLUME, CommandResult, ContainerHostRefused
 from launchplane.instance import BACK_SOON, LaneReading, web_address_of
-from launchplane.proxy import TraefikProxy
+from launchplane.proxy import CheckFailed, kind_check_failure
 from launchplane.record import Interrupted
-from launchplane.restart import Restart, restart_web
+from launchplane.restart import Restart, WebRestart
 from launchplane.sizing import MIB, SIZE_LABEL, Limit, Size
 from launchplane.steps import MaintenanceOutcome, MaintenanceResult
 from launchplane.telling import Witness
@@ -27,7 +26,8 @@ class Website:
         self.proxy = Given().proxy()
         self.proxy.route(ADDRESS, NAME, "site.example.invalid")
         self.plan = Restart(workers=4, memory_mib=3072)
-        self.host = Mock(spec=ContainerHost, client=Mock())
+        self.host = Mock()
+        self.host.run_in.return_value = CommandResult(0, "")
         self.host.client.containers.get.side_effect = self.find
         self.host.find_container.side_effect = self.find
         self.host.create.side_effect = self.create
@@ -38,7 +38,7 @@ class Website:
         self.parts = [self.original]
 
     def part(self, identity: str, labels: dict[str, str]) -> Mock:
-        item = Mock(spec=Container, id=identity, status="created", labels=labels)
+        item = Mock(id=identity, status="created", labels=labels)
         item.name = NAME
         item.attrs = {
             "Id": identity,
@@ -74,14 +74,15 @@ class Website:
 
     def create(self, options: RunOptions) -> Mock:
         assert self.proxy.loaded_to(ADDRESS) == BACK_SOON
-        assert self.original.status == "exited" and not self.find(NAME)
+        assert self.original.status == "exited"
+        assert not self.find(NAME)
         created = self.part("replacement", options.labels)
         self.parts.append(created)
         return created
 
     def restart(self) -> MaintenanceResult:
         lane = LaneReading("site", "production", self.proxy.read().route_of(ADDRESS), instances=(OLD_ON_D1,))
-        return restart_web(self.host, cast(TraefikProxy, self.proxy), lane, self.product, self.plan, self.save, self.by)
+        return WebRestart(self.host, self.proxy, lane, self.product, self.by).run(self.plan, self.save)
 
     def save(self, plan: Restart) -> None:
         self.plan = plan
@@ -91,19 +92,24 @@ def test_resize_keeps_the_image_login_mounts_and_networks_but_uses_the_chosen_wo
     site = Website()
     assert site.restart().outcome == MaintenanceOutcome.ENDED
     options: RunOptions = site.host.create.call_args.args[0]
-    assert options.container == NAME and options.image == "exact-image"
+    assert options.container == NAME
+    assert options.image == "exact-image"
     assert options.labels[GENERATION_LABEL] == EARLIER
     assert options.environment == {"PGUSER": "web"}
-    assert options.volumes == {"files": "/data"} and options.private_volume == "private"
+    assert options.volumes == {"files": "/data"}
+    assert options.private_volume == "private"
     assert set(options.networks) == {"internal", "internet"}
-    assert (
-        options.command and "--workers=4" in options.command and "--workers=1" not in options.command and "--keep" in options.command
-    )
+    assert options.command
+    assert "--workers=4" in options.command
+    assert "--workers=1" not in options.command
+    assert "--keep" in options.command
     assert options.limit == Limit(1500, 3072 * MIB)
     applied = Size.from_mark(options.labels[SIZE_LABEL])
-    assert applied and applied.parts(database=True) == (options.limit, site.product.database_limit)
-    assert site.proxy.loaded_to(ADDRESS) == NAME and site.original not in site.parts
-    site.host.deployment_room.assert_called_once_with(options.limit, site.by, first=False, replacing=site.original.id)
+    assert applied
+    assert applied.parts(database=True) == (options.limit, site.product.database_limit)
+    assert site.proxy.loaded_to(ADDRESS) == NAME
+    assert site.original not in site.parts
+    site.host.deployment_room.assert_called_once_with(Limit(1500, 3072 * MIB), site.by, first=False, replacing=site.original.id)
 
 
 @pytest.mark.parametrize("interruption", ["parked", "created", "late start", "opened"])
@@ -137,7 +143,8 @@ def test_an_interruption_finishes_the_one_replacement(interruption: str) -> None
     assert site.restart().outcome == MaintenanceOutcome.ENDED
     if before:
         assert site.find(NAME) is before
-    assert site.proxy.loaded_to(ADDRESS) == NAME and site.parts == [site.find(NAME)]
+    assert site.proxy.loaded_to(ADDRESS) == NAME
+    assert site.parts == [site.find(NAME)]
     assert site.original not in site.parts
 
 
@@ -154,9 +161,11 @@ def test_unconfirmed_limits_return_the_original_before_reopening() -> None:
     site = Website()
     site.host.observe_limit.side_effect = [None, site.product.run.limit]
     result = site.restart()
-    assert result.outcome == MaintenanceOutcome.WEB_PART_FAILED and result.error
+    assert result.outcome == MaintenanceOutcome.WEB_PART_FAILED
+    assert result.error
     assert site.proxy.loaded_to(ADDRESS) == NAME
-    assert site.parts == [site.original] and site.original.status == "running"
+    assert site.parts == [site.original]
+    assert site.original.status == "running"
 
 
 def test_a_second_failed_check_leaves_back_soon_and_restart_rechecks_the_original() -> None:
@@ -169,5 +178,43 @@ def test_a_second_failed_check_leaves_back_soon_and_restart_rechecks_the_origina
     site.proxy.failing.clear()
     site.host.observe_limit.return_value = site.product.run.limit
     assert site.restart().outcome == MaintenanceOutcome.WEB_PART_FAILED
-    assert site.proxy.loaded_to(ADDRESS) == NAME and site.find(NAME) is site.original
+    assert site.proxy.loaded_to(ADDRESS) == NAME
+    assert site.find(NAME) is site.original
+    site.host.create.assert_called_once()
+
+
+def test_an_unreadable_memory_limit_cannot_hold_the_original_behind_back_soon() -> None:
+    site = Website()
+    site.host.observe_limit.return_value = None
+    assert site.restart().outcome == MaintenanceOutcome.WEB_PART_FAILED
+    assert site.proxy.loaded_to(ADDRESS) == NAME
+    assert site.original.status == "running"
+    site.plan, site.by = Restart(), Witness(generation=EARLIER, attempt=2)
+    assert site.restart().outcome == MaintenanceOutcome.ENDED
+
+
+def test_the_same_existing_odoo_problem_does_not_block_the_original_website() -> None:
+    site = Website()
+    site.host.run_in.return_value = CommandResult(1, "One attachment is missing.")
+
+    def same_problem(container: str, _path: str, command: tuple[str, ...], _port: int, **_kwargs: object) -> None:
+        if command:
+            raise CheckFailed(kind_check_failure(container, "One attachment is missing."))
+
+    site.proxy.ports[NAME] = site.product.port
+    site.proxy.check_instance = Mock(side_effect=same_problem)
+    assert site.restart().outcome == MaintenanceOutcome.WEB_PART_FAILED
+    assert site.proxy.loaded_to(ADDRESS) == NAME
+    assert site.find(NAME) is site.original
+
+
+def test_a_refused_cleanup_retries_without_closing_the_new_website() -> None:
+    site = Website()
+    site.original.remove.side_effect = APIError("Conflict")
+    with pytest.raises(NeedsOperator, match="serving"):
+        site.restart()
+    assert site.proxy.loaded_to(ADDRESS) == NAME
+    site.original.remove.side_effect = lambda: site.parts.remove(site.original)
+    site.by.attempt += 1
+    assert site.restart().outcome == MaintenanceOutcome.ENDED
     site.host.create.assert_called_once()

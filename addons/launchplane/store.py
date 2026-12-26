@@ -1993,7 +1993,8 @@ class RequestStore:
                 and description.odoo
                 and changes.get(SIZE_SETTING) is not None
             ):
-                raise ProductError("Use the site's Restart action to change web workers and memory now.")
+                reason = "Use the site's Restart action to change web workers and memory now."
+                raise ProductError(reason)
             if lane_name != "production":
                 description = description.with_testing_settings(actual)
             description.with_lane_size(actual)

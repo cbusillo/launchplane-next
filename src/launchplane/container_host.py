@@ -504,9 +504,8 @@ class ContainerHost:
             by.tell("check capacity · Uncapped containers count at observed use plus headroom.", None)
         by.tell("check capacity · Storage helpers, backup jobs and one-shot updates have no reserved allowance.", None)
         if replacing and limit.memory > memory:
-            raise ContainerHostRefused(
-                f"The web needs {limit.memory // MIB} MiB. The server has {max(0, memory) // MIB} MiB available for it."
-            )
+            needed = f"The web needs {limit.memory // MIB} MiB. The server has {max(0, memory) // MIB} MiB available for it."
+            raise ContainerHostRefused(needed)
         if not replacing and (limit.cpu_millis > cpu or limit.memory > memory):
             needed = f"{limit.cpu_millis / MILLICPU:g} CPU and {limit.memory // MIB} MiB"
             left = f"{max(0, cpu) / MILLICPU:g} CPU and {max(0, memory) // MIB} MiB"

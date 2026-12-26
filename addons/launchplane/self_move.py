@@ -70,7 +70,7 @@ from launchplane.public_check import lane_public_host
 from launchplane.record import Asked, Interrupted, Refused, Request, Stands
 from launchplane.refreshing import Decision
 from launchplane.refreshing import decide as decide_refresh
-from launchplane.restart import Restart, restart_web
+from launchplane.restart import Restart, WebRestart
 from launchplane.steps import (
     PUBLIC_ADDRESS_REQUIRED,
     Action,
@@ -225,7 +225,8 @@ class BedLanes(Lanes):
             row: MoveRequest = attempt["request_id"]
             plan = Restart.model_validate(row["applied_settings"])
             if row.lane != "production" or row["lane_id"]["host_id"] != row["host_id"] or is_control(request.product, request.lane):
-                raise Stopped("Check the website's production host before restarting.")
+                reason = "Check the website's production host before restarting."
+                raise Stopped(reason)
 
         def save(current: Restart) -> None:
             with self.store.open_attempt(witness.attempt) as turn:
@@ -233,26 +234,30 @@ class BedLanes(Lanes):
 
         connection = ProductionStorage.for_product(self.store, request.product)
         if not connection:
-            raise NeedsOperator("Connect the production host to restart the website.")
+            reason = "Connect the production host to restart the website."
+            raise NeedsOperator(reason)
         with connection.open(self.scratch) as host:
             proxy = connection.proxy(host)
             lanes = Lanes(host, proxy)
             if plan.original:
                 lanes.fence(request.product, request.lane, request.generation, witness.attempt - 1, witness)
             lane = lanes.read(Scope(lane=(request.product, request.lane), storage=False)).lane(request.product, request.lane)
-            parts = {part.container: part for part in lane.instances}
-            source = (parts.get(f"{plan.name}-parked") or parts.get(plan.name)) if plan.original else lane.active
+            source = plan.source(lane)
             if not source:
                 if plan.original:
-                    raise NeedsOperator("Check the missing production web container before retrying Restart.")
-                raise Stopped("Restart needs a production website with a confirmed route.")
+                    reason = "Check the missing production web container before retrying Restart."
+                    raise NeedsOperator(reason)
+                reason = "Restart needs a production website with a confirmed route."
+                raise Stopped(reason)
             product = self.store.released_product(source, request.product_id)
             try:
-                return restart_web(host, proxy, lane, product, plan, save, witness)
+                return WebRestart(host, proxy, lane, product, witness).run(plan, save)
             except (APIError, ContainerHostRefused) as error:
-                raise NeedsOperator("The original website could not reopen. Check the web container and use Restart.") from error
+                reason = "The original website could not reopen. Check the web container and use Restart."
+                raise NeedsOperator(reason) from error
             except NO_REPLY as error:
-                raise Waiting("Docker did not confirm the restart. Checking the website again.") from error
+                reason = "Docker did not confirm the restart. Checking the website again."
+                raise Waiting(reason) from error
 
     def first_start_recorded(self, step: Initialize) -> bool:
         return self.store.first_start_recorded(step)

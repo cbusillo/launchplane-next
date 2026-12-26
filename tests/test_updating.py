@@ -56,7 +56,7 @@ from launchplane.plan import FreshNames, Move, lane_data_set
 from launchplane.product import BackgroundService, Database, Product
 from launchplane.proxy import CheckFailed, kind_check_failure
 from launchplane.record import RELEASE_HELD, RELEASE_HOLD_CHANGED, Event, Kept, Reply, Stands
-from launchplane.sizing import WebSize
+from launchplane.sizing import MIB, Limit, WebSize
 from launchplane.steps import CloneDataSet, Outcome, Stop, Update
 from launchplane.telling import BOT_RESTART_REFUSED, CHECK_SAVED_FIELDS, EARLIER_CHECK, EARLIER_PROBLEM, NOBODY, Witness
 from launchplane.test_settings import TestingPolicy as Policy
@@ -202,11 +202,13 @@ def live_release(request: pytest.FixtureRequest) -> LiveRelease:
 
 
 @pytest.mark.parametrize("rollback", [False, True], ids=["release", "rollback"])
-def test_production_keeps_the_web_size_that_was_serving(monkeypatch: pytest.MonkeyPatch, rollback: bool) -> None:
+def test_production_keeps_the_web_size_that_was_serving(monkeypatch: pytest.MonkeyPatch, *, rollback: bool) -> None:
     current = BUILD_A.model_copy(update={"lane": "production"})
     lanes, proxy, old = serving(current)
     mount_release_overlays(monkeypatch, proxy)
-    size = WebSize(workers=3, memory_mib=3584)
+    size = WebSize(workers=3, memory_mib=3584, database=Limit(500, 1024 * MIB))
+    capacity = Mock()
+    monkeypatch.setattr(proxy.host, "deployment_room", capacity)
     original = lanes.read_product(current.product).model_copy(update={"sizing": size})
     instance = proxy.host.instances[old].model_copy(update={"size_mark": size.mark})
     proxy.host.instances[old] = instance
@@ -225,7 +227,9 @@ def test_production_keeps_the_web_size_that_was_serving(monkeypatch: pytest.Monk
     )
     assert result.outcome is Outcome.SWITCHED
     replacement = proxy.loaded_to(result.web_address)
-    assert replacement != old and proxy.host.instances[replacement].size_mark == size.mark
+    assert replacement != old
+    assert proxy.host.instances[replacement].size_mark == size.mark
+    assert capacity.call_args.args[0] == size.database
 
 
 def test_a_refused_gate_and_failed_restart_leave_the_unswitched_build_available(monkeypatch: pytest.MonkeyPatch) -> None:

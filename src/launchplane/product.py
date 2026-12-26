@@ -168,7 +168,7 @@ class Product(BaseModel, extra="forbid", frozen=True):
 
     @property
     def run(self) -> Run:
-        app = self.sizing.parts(database=self.database is not None)[0] if self.sizing else None
+        app: Limit | None = self.sizing.parts(database=self.database is not None)[0] if self.sizing else None
         mark = self.sizing.mark if self.sizing else None
         if self.single_instance:
             return Run(
@@ -183,7 +183,7 @@ class Product(BaseModel, extra="forbid", frozen=True):
         policy, settings = self.odoo.testing, self.testing_settings
         database = self.database_limit
         workers = self.sizing.workers if isinstance(self.sizing, WebSize) else None
-        arguments = OdooSize.within(app, database, workers).arguments() if app else ("--workers=1",)
+        arguments = OdooSize.within(app, database, workers).arguments() if app is not None else ("--workers=1",)
         arguments += (f"--gevent-port={events_port_for(self.port)}",)
         return replace(
             run,

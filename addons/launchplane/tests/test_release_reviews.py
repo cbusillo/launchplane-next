@@ -1201,7 +1201,8 @@ class TestReleaseReviews(HttpCase):
         self.assertIn(number, [row.id for row in self.store.next_up()])
         taken = self.store.take_up(number)
         if not taken:
-            raise AssertionError("The restart should have a production turn.")
+            reason = "The restart should have a production turn."
+            raise AssertionError(reason)
         self.store.leave_open(taken[0], "Both web checks failed.", needs_operator=True)
         self.assertNotIn(number, [row.id for row in self.store.next_up()])
         self.assertEqual(product.restart_web(), number)
