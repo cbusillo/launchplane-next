@@ -42,7 +42,8 @@ def test_each_window_counts_its_own_answers_and_the_worst_five_minutes_is_the_sl
     )
     assert (found.hour.requests, found.hour.slow) == (1, 0)
     assert (found.day.requests, found.day.slow) == (4, 2)
-    assert found.worst and found.worst_at
+    assert found.worst
+    assert found.worst_at
     assert found.worst.slow == 2
     assert timedelta() <= NOW - morning - found.worst_at < timedelta(seconds=slowness.PERIOD)
     assert found.covers(DAY)

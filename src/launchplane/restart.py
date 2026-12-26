@@ -1,5 +1,4 @@
 from collections.abc import Callable
-from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Final
@@ -77,9 +76,10 @@ def replacement(old: Container, name: str, product: Product) -> RunOptions:
 
 
 def hour_before(web: Container) -> LastHour | None:
-    with suppress(ContainerHostError, DockerException, OSError):
+    try:
         return summarize(read_log(web, seconds=BEFORE_SECONDS), datetime.now(UTC)).last_hour
-    return None
+    except ContainerHostError, DockerException, OSError:
+        return None
 
 
 @dataclass(frozen=True)
