@@ -1,11 +1,12 @@
 import json
+import signal
 import sys
 from collections import Counter
 from http.client import IncompleteRead
 from io import StringIO
 from pathlib import Path
 from subprocess import PIPE, Popen, TimeoutExpired
-from threading import Barrier
+from threading import Barrier, Event
 from unittest.mock import Mock
 
 import pytest
@@ -234,6 +235,46 @@ def test_only_booking_loss_cancels_an_active_group(
     else:
         assert not run_queue(lease, tmp_path / "identity", tmp_path, groups, workers=2)
     assert observed == [booking_lost]
+
+
+def test_a_failed_github_case_stops_running_groups_and_gives_their_pairs_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    both_running = Barrier(3, timeout=5)
+    commands: list[str] = []
+
+    def exchange(_lock: Popen[str], command: str) -> object:
+        commands.append(command)
+        return {"label": f"pair-{len(commands)}"} if command == "allocate" else "retired"
+
+    def pair(reply: dict[str, str]) -> Allocation:
+        return Allocation(
+            reply["label"], Guest(300, "lp-tb300", "192.0.2.1", "key"), Guest(301, "lp-tb300-host", "192.0.2.2", "key")
+        )
+
+    def exercise(lease: Booking, *_args: object, **_options: object) -> int:
+        both_running.wait()
+        assert lease.cancelled.wait(5)
+        raise nightly_beds.BookingLost("The bed run stopped while this command was running.")
+
+    def watch(_finished: Event) -> None:
+        both_running.wait()
+        raise ValueError("hosted-bed-trial (ordinary-1): 'test_planted' did not pass.")
+
+    monkeypatch.setattr(nightly_beds, "exchange", exchange)
+    monkeypatch.setattr(Allocation, "from_reply", pair)
+    monkeypatch.setattr(nightly_beds, "exercise_allocation", exercise)
+    previous = signal.signal(signal.SIGTERM, nightly_beds.interrupted)
+    try:
+        with pytest.raises(SystemExit), nightly_beds.stopping_when_github_fails(watch):
+            run_queue(
+                Booking(Mock(spec=Popen)), tmp_path, tmp_path, [Group(name, [name]) for name in ("one", "two", "queued")], workers=2
+            )
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+    assert commands.count("allocate") == 2
+    assert {command for command in commands if command != "allocate"} == {"retire 300 pair-1", "retire 300 pair-2"}
+    assert "test_planted" in capsys.readouterr().err
 
 
 def test_an_unreadable_start_marker_does_not_look_like_an_unstarted_test(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

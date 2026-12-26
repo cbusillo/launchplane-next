@@ -3,21 +3,25 @@ import json
 import re
 import subprocess
 import sys
+import time
 import zipfile
 import zlib
 from collections.abc import Callable
 from pathlib import Path
+from threading import Event
 from typing import Any
 
+import httpx2
 from githubkit import GitHub
 from githubkit.exception import GitHubException
 
 # noinspection PyPackageRequirements
 from githubkit_schemas.v2026_03_10.models import Artifact, ArtifactPropWorkflowRun, Job, WorkflowRun  # pyright: ignore[reportMissingTypeStubs]
-from pydantic import BaseModel, ValidationError
+from pydantic import ValidationError
 
 from deploy.odoo.production.bed_pass import git_read, unique_fields
-from launchplane.git_host import is_main_push, public_reader
+from launchplane.git_host import GitHostError, is_main_push, main_build
+from launchplane.workflow import Publisher
 from tests.hosted_bed_plan import hosted_groups
 from tests.nightly_results import check_named_skips, read_group_plan, report_results
 
@@ -28,11 +32,11 @@ CI_WORKFLOW = ".github/workflows/ci.yml"
 DNS_MODULE = "tests/test_bed_dns.py"
 HOSTED_JOB = "hosted-bed-trial ("
 MAX_REPORT_BYTES = 4 * 1024 * 1024
+POLL_SECONDS = 60
 
 
-class GitHubPass(BaseModel):
-    revision: str
-    results: dict[str, str | None]
+class Unfinished(Exception):
+    pass
 
 
 def expected_jobs(collection: dict[str, list[str]], groups: dict[str, list[str]]) -> dict[str, dict[str, list[str]]]:
@@ -48,14 +52,21 @@ def expected_jobs(collection: dict[str, list[str]], groups: dict[str, list[str]]
     }
 
 
-def completed_attempt(run: WorkflowRun, workflow: str, revision: str) -> int:
+def current_attempt(run: WorkflowRun, workflow: str, revision: str) -> int:
     if not is_main_push(run, REPOSITORY, workflow, revision):
         raise ValueError(f"Run {run.id} is not a push to main in {REPOSITORY} for {revision} from {workflow}.")
-    if run.status != "completed" or run.conclusion not in {"success", "failure"}:
-        raise ValueError(f"Run {run.id} has not finished with a pass or failure for {revision}.")
     if not isinstance(run.run_attempt, int) or run.run_attempt < 1:
-        raise ValueError(f"Run {run.id} has no completed attempt for {revision}.")
+        raise ValueError(f"Run {run.id} does not identify its attempt for {revision}.")
     return run.run_attempt
+
+
+def completed_attempt(run: WorkflowRun, workflow: str, revision: str) -> int:
+    attempt = current_attempt(run, workflow, revision)
+    if run.status != "completed":
+        raise Unfinished(f"Run {run.id} from {workflow} is still going for {revision}.")
+    if run.conclusion not in {"success", "failure"}:
+        raise ValueError(f"Run {run.id} ended without a pass or failure for {revision}: {run.conclusion}.")
+    return attempt
 
 
 def latest_jobs(jobs: list[Job], run: WorkflowRun, attempt: int, expected: dict[str, list[str]]) -> dict[str, Job]:
@@ -137,7 +148,7 @@ def check_job(
             != (run.id, run.head_sha, "main", run.repository.id, run.repository.id)
         ):
             raise ValueError("The artifact is expired, oversized, or from a different run or commit.")
-        results = read_report(download(artifact_id), cases, source)
+        results = read_report(download(artifact_id), cases, job.name)
         check_named_skips(results, collection, source)
         if job.conclusion != "success":
             raise ValueError(f"The job ended with {job.conclusion}.")
@@ -146,30 +157,76 @@ def check_job(
         raise ValueError(f"{source}: {error} Assigned cases: {cases}") from None
 
 
-def workflow_results(
+def push_run(client: GitHub[Any], revision: str, workflow: str) -> WorkflowRun:
+    response = client.rest.actions.list_workflow_runs(
+        OWNER, REPO, Path(workflow).name, branch="main", event="push", head_sha=revision, per_page=2
+    ).parsed_data
+    if response.total_count == 0:
+        raise Unfinished(f"{workflow} has no push run for {revision} on main yet.")
+    if response.total_count != 1 or len(response.workflow_runs) != 1:
+        raise ValueError(f"{workflow} needs exactly one push run for {revision} on main.")
+    return response.workflow_runs[0]
+
+
+def run_jobs(client: GitHub[Any], run: WorkflowRun) -> list[Job]:
+    # noinspection PyTypeChecker
+    return list(
+        client.rest.paginate(
+            client.rest.actions.list_jobs_for_workflow_run,
+            lambda page: page.parsed_data.jobs,
+            OWNER,
+            REPO,
+            run.id,
+            filter_="all",
+            per_page=100,
+        )
+    )
+
+
+def run_artifacts(client: GitHub[Any], run: WorkflowRun) -> dict[int, Artifact]:
+    # noinspection PyTypeChecker
+    listed = client.rest.paginate(
+        client.rest.actions.list_workflow_run_artifacts,
+        lambda page: page.parsed_data.artifacts,
+        OWNER,
+        REPO,
+        run.id,
+        per_page=100,
+    )
+    return {artifact.id: artifact for artifact in listed}
+
+
+def finished_run(
     client: GitHub[Any],
     download: Callable[[int], bytes],
     revision: str,
     workflow: str,
     expected: dict[str, list[str]],
     collection: dict[str, list[str]],
+) -> WorkflowRun:
+    run = push_run(client, revision, workflow)
+    attempt = current_attempt(run, workflow, revision)
+    if run.status != "completed":
+        for job in run_jobs(client, run):
+            # A rerun is replacing the failures of earlier attempts.
+            if job.name in expected and job.run_attempt == attempt and job.status == "completed" and job.conclusion != "success":
+                check_job(run_artifacts(client, run), download, run, job, expected[job.name], collection)
+    completed_attempt(run, workflow, revision)
+    return run
+
+
+def workflow_results(
+    client: GitHub[Any],
+    download: Callable[[int], bytes],
+    run: WorkflowRun,
+    workflow: str,
+    expected: dict[str, list[str]],
+    collection: dict[str, list[str]],
 ) -> dict[str, str | None]:
-    actions = client.rest.actions
-    response = actions.list_workflow_runs(
-        OWNER, REPO, Path(workflow).name, branch="main", event="push", head_sha=revision, per_page=2
-    ).parsed_data
-    if response.total_count != 1 or len(response.workflow_runs) != 1:
-        raise ValueError(f"{workflow} needs exactly one push run for {revision} on main. Assigned cases: {expected}.")
-    run = response.workflow_runs[0]
+    revision = run.head_sha
     attempt = completed_attempt(run, workflow, revision)
-    # noinspection PyTypeChecker
-    jobs = list(
-        client.rest.paginate(
-            actions.list_jobs_for_workflow_run, lambda page: page.parsed_data.jobs, OWNER, REPO, run.id, filter_="all"
-        )
-    )
     planner: dict[str, list[str]] = {"hosted-bed-plan": []} if workflow == HOSTED_WORKFLOW else {}
-    selected = latest_jobs(jobs, run, attempt, expected | planner)
+    selected = latest_jobs(run_jobs(client, run), run, attempt, expected | planner)
     if plan := selected.pop("hosted-bed-plan", None):
         first_attempt = plan.run_attempt
         if not isinstance(first_attempt, int):
@@ -178,19 +235,13 @@ def workflow_results(
             number = job.run_attempt
             if not isinstance(number, int) or number < first_attempt:
                 raise ValueError(f"{name} did not report cases after attempt {first_attempt} planned the run: {expected[name]}.")
-    # noinspection PyTypeChecker
-    artifacts = {
-        artifact.id: artifact
-        for artifact in client.rest.paginate(
-            actions.list_workflow_run_artifacts, lambda page: page.parsed_data.artifacts, OWNER, REPO, run.id
-        )
-    }
+    artifacts = run_artifacts(client, run)
     results: dict[str, str | None] = {}
     for name, cases in expected.items():
         results.update(check_job(artifacts, download, run, selected[name], cases, collection))
-    current = actions.get_workflow_run(OWNER, REPO, run.id).parsed_data
+    current = client.rest.actions.get_workflow_run(OWNER, REPO, run.id).parsed_data
     if current.id != run.id or completed_attempt(current, workflow, revision) != attempt:
-        raise ValueError(f"Run {run.id} changed while checking its reports. Check the completed attempt again.")
+        raise Unfinished(f"Run {run.id} changed while checking its reports.")
     attempts = ", ".join(f"{job.name} attempt {job.run_attempt}" for job in selected.values())
     sys.stderr.write(f"Verified {len(results)} assigned cases from {workflow}, run {run.id}: {attempts}.\n")
     return results
@@ -200,56 +251,72 @@ def verified_results(
     client: GitHub[Any], download: Callable[[int], bytes], revision: str, collection_path: Path
 ) -> dict[str, str | None]:
     collection: dict[str, list[str]] = json.loads(collection_path.read_text(), object_pairs_hook=unique_fields)
-    groups = read_group_plan(collection, collection_path)
+    workflows = expected_jobs(collection, read_group_plan(collection, collection_path))
+    runs: dict[str, WorkflowRun] = {}
+    waiting: list[str] = []
+    for workflow, expected in workflows.items():
+        try:
+            runs[workflow] = finished_run(client, download, revision, workflow, expected, collection)
+        except Unfinished as unfinished:
+            waiting.append(str(unfinished))
+    if waiting:
+        raise Unfinished(" ".join(waiting))
     evidence: dict[str, str | None] = {}
-    for workflow, expected in expected_jobs(collection, groups).items():
-        evidence.update(workflow_results(client, download, revision, workflow, expected, collection))
+    for workflow, expected in workflows.items():
+        evidence.update(workflow_results(client, download, runs[workflow], workflow, expected, collection))
+    main_build(client, Publisher(REPOSITORY, CI_WORKFLOW, f"ghcr.io/{REPOSITORY}"), revision)
     return evidence
 
 
-def recorded_results(
-    path: Path, revision: str, collection: dict[str, list[str]], groups: dict[str, list[str]]
-) -> dict[str, str | None]:
-    receipt = GitHubPass.model_validate(json.loads(path.read_text(), object_pairs_hook=unique_fields), strict=True)
-    if receipt.revision != revision:
-        raise ValueError(f"The verified GitHub report does not identify the case results for {revision}.")
-    results = receipt.results
-    expected = {node for jobs in expected_jobs(collection, groups).values() for cases in jobs.values() for node in cases}
-    if results.keys() != expected:
-        raise ValueError(
-            f"Verified GitHub cases differ from their assignment. Missing: {sorted(expected - results.keys())}. "
-            f"Unexpected: {sorted(results.keys() - expected)}."
-        )
-    check_named_skips(results, collection, "Verified GitHub")
-    return results
+def github_cases(collection: dict[str, list[str]], groups: dict[str, list[str]]) -> set[str]:
+    return {node for jobs in expected_jobs(collection, groups).values() for cases in jobs.values() for node in cases}
 
 
-def download_report(reader: Path, artifact: int) -> bytes:
-    command = [str(reader), "--reader", "api", "--hostname", "github.com", f"repos/{REPOSITORY}/actions/artifacts/{artifact}/zip"]
+def read_github(reader: Path, path: str) -> bytes:
+    command = [str(reader), "--reader", "api", "--hostname", "github.com", path]
     try:
         return subprocess.run(command, capture_output=True, check=True, timeout=60).stdout  # noqa: S603
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
-        raise ValueError(f"The read-only GitHub client could not download artifact {artifact} ({type(error).__name__}).") from None
+        raise Unfinished(f"The read-only GitHub client could not read {path} ({type(error).__name__}).") from None
 
 
-def github_results(revision: str, collection: Path, reader: Path) -> dict[str, str | None]:
+class SignedInReads(httpx2.BaseTransport):
+    """GitHub allows too few anonymous reads in an hour to watch a run."""
+
+    def __init__(self, reader: Path) -> None:
+        self.reader = reader
+
+    def handle_request(self, request: httpx2.Request) -> httpx2.Response:
+        if request.method != "GET":
+            raise ValueError("The evidence reader only reads from GitHub.")
+        return httpx2.Response(200, content=read_github(self.reader, request.url.raw_path.decode().removeprefix("/")))
+
+
+def github_results(
+    revision: str, collection: Path, reader: Path, *, until: float, stopped: Event | None = None
+) -> dict[str, str | None]:
+    stopped = stopped or Event()
+    said = ""
     try:
         if git_read(Path.cwd(), "rev-parse", "HEAD").strip() != revision or git_read(Path.cwd(), "status", "--porcelain"):
             raise ValueError("Use the clean checkout of the commit under test and collect its cases afresh.")
-        with public_reader(base_url="https://api.github.com") as client:
-            return verified_results(client, lambda artifact: download_report(reader, artifact), revision, collection)
-    except (GitHubException, ValidationError, ValueError, OSError, subprocess.CalledProcessError) as error:
+        with GitHub(transport=SignedInReads(reader), http_cache=False, auto_retry=False) as client:
+            while True:
+                try:
+                    return verified_results(
+                        client,
+                        lambda artifact: read_github(reader, f"repos/{REPOSITORY}/actions/artifacts/{artifact}/zip"),
+                        revision,
+                        collection,
+                    )
+                except (Unfinished, GitHubException) as unfinished:
+                    reason = str(unfinished)
+                if time.monotonic() >= until:
+                    raise ValueError(f"GitHub's half did not finish in time. {reason}")
+                if reason != said:
+                    sys.stderr.write(f"Waiting for GitHub. {reason}\n")
+                    said = reason
+                if stopped.wait(POLL_SECONDS):
+                    raise ValueError("The run stopped before GitHub's half finished.")
+    except (GitHostError, ValidationError, ValueError, OSError, subprocess.CalledProcessError) as error:
         raise ValueError(f"GitHub bed qualification refused for {revision}. {error}") from None
-
-
-def main() -> None:
-    collection, revision, reader = sys.argv[1:]
-    try:
-        results = github_results(revision, Path(collection), Path(reader))
-    except ValueError as error:
-        sys.exit(str(error))
-    sys.stdout.write(GitHubPass(revision=revision, results=results).model_dump_json() + "\n")
-
-
-if __name__ == "__main__":
-    main()

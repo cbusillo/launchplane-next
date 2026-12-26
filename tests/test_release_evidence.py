@@ -1,5 +1,6 @@
 import io
 import json
+import time
 import zipfile
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -9,10 +10,11 @@ import httpx2
 import pytest
 from githubkit import GitHub
 
+from launchplane.git_host import GitHostError
 from tests import hosted_bed_plan, release_evidence
 from tests.nightly_results import group_plan_file
 from tests.recorded_git_host import RUN, answers, publishing_job
-from tests.release_evidence import CI_WORKFLOW, DNS_MODULE, HOSTED_WORKFLOW, REPOSITORY, verified_results
+from tests.release_evidence import CI_WORKFLOW, DNS_MODULE, HOSTED_WORKFLOW, REPOSITORY, SignedInReads, Unfinished, verified_results
 
 HOSTED = "tests/test_bed_example.py::test_hosted"
 DNS = f"{DNS_MODULE}::test_dns"
@@ -79,6 +81,8 @@ def actions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Actions
         jobs[number] = [job]
         if workflow == HOSTED_WORKFLOW:
             jobs[number].append(job | {"id": number + 100, "name": "hosted-bed-plan", "steps": []})
+        else:
+            jobs[number].append(publishing_job(run, f"sha256:{'5' * 64}") | {"id": number + 100})
         reports[number] = archive(passed(node))
         artifacts[number] = {
             "id": number,
@@ -112,15 +116,24 @@ def actions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Actions
             assert request.url.params["event"] == "push"
             return httpx2.Response(200, json={"total_count": 1, "workflow_runs": [selected]})
         requested_id = int(route[1])
+        if route[0] == "artifacts":
+            return httpx2.Response(200, content=reports[requested_id])
         if route[2:] == ["artifacts"]:
             listed = [artifact for artifact in artifacts.values() if artifact["workflow_run"]["id"] == requested_id]
             return httpx2.Response(200, json={"total_count": len(listed), "artifacts": listed})
+        if route[2:3] == ["attempts"]:
+            published = [each for each in jobs[requested_id] if each["name"] == "publish-production"]
+            return httpx2.Response(200, json={"total_count": len(published), "jobs": published})
         if route[2:] == ["jobs"]:
             assert request.url.params["filter"] == "all"
             return httpx2.Response(200, json={"total_count": len(jobs[requested_id]), "jobs": jobs[requested_id]})
         return httpx2.Response(200, json=next(entry for entry in runs.values() if entry["id"] == requested_id))
 
-    with GitHub(transport=httpx2.MockTransport(respond), http_cache=False) as client:
+    def read(_reader: Path, path: str) -> bytes:
+        return respond(httpx2.Request("GET", f"https://api.github.com/{path}")).content
+
+    monkeypatch.setattr(release_evidence, "read_github", read)
+    with GitHub(transport=SignedInReads(tmp_path), http_cache=False) as client:
         yield Actions(client, collection, runs, jobs, artifacts, reports)
 
 
@@ -151,10 +164,10 @@ def test_only_assigned_cases_count_and_the_same_good_run_can_be_read_twice(actio
         {"head_repository": None},
         {"path": CI_WORKFLOW},
         {"head_branch": "next"},
-        {"status": "in_progress"},
+        {"conclusion": "cancelled"},
     ],
 )
-def test_a_different_or_incomplete_run_cannot_supply_any_cases(actions: Actions, change: dict[str, object]) -> None:
+def test_a_different_or_cancelled_run_cannot_supply_any_cases(actions: Actions, change: dict[str, object]) -> None:
     run = actions.runs[HOSTED_WORKFLOW]
     if "head_repository" in change:
         change = {"head_repository": run["repository"] | {"full_name": "example/fork"}}
@@ -254,8 +267,62 @@ def test_a_rerun_started_while_reading_cannot_mix_attempts(actions: Actions) -> 
         actions.runs[HOSTED_WORKFLOW]["status"] = "in_progress"
         return actions.reports[artifact]
 
-    with pytest.raises(ValueError, match="Run 1"):
+    with pytest.raises(Unfinished, match="Run 1"):
         qualifying(actions, downloading)
+
+
+@pytest.mark.parametrize("workflow", [HOSTED_WORKFLOW, CI_WORKFLOW])
+def test_a_failed_case_refuses_while_other_jobs_are_still_going(actions: Actions, workflow: str) -> None:
+    run = actions.runs[workflow]
+    run.update(status="in_progress", conclusion=None)
+    with pytest.raises(Unfinished, match=workflow):
+        qualifying(actions)
+    number, node = run["id"], HOSTED if workflow == HOSTED_WORKFLOW else DNS
+    actions.jobs[number][0]["conclusion"] = "failure"
+    events = passed(node)
+    events[1]["outcome"] = "failed"
+    actions.reports[number] = archive(events)
+    with pytest.raises(ValueError, match="did not pass") as refused:
+        qualifying(actions)
+    assert node in str(refused.value)
+    run["run_attempt"] = 2
+    with pytest.raises(Unfinished, match=workflow):
+        qualifying(actions)
+
+
+def test_passed_cases_without_a_published_image_cannot_qualify(actions: Actions) -> None:
+    actions.jobs[2][1]["conclusion"] = "failure"
+    with pytest.raises(GitHostError, match="publishing job"):
+        qualifying(actions)
+
+
+@pytest.mark.parametrize("ending", ["passed", "never finished"])
+def test_the_watch_outlasts_a_lost_connection_but_not_its_deadline(
+    actions: Actions, monkeypatch: pytest.MonkeyPatch, ending: str
+) -> None:
+    read, reads = release_evidence.read_github, 0
+
+    def flaky(reader: Path, path: str) -> bytes:
+        nonlocal reads
+        reads += 1
+        if reads == 1 or ending == "never finished":
+            raise Unfinished("The read-only GitHub client could not read the run.")
+        return read(reader, path)
+
+    def clean_checkout(_root: Path, command: str, *_: str) -> str:
+        return SHA if command == "rev-parse" else ""
+
+    monkeypatch.setattr(release_evidence, "read_github", flaky)
+    monkeypatch.setattr(release_evidence, "POLL_SECONDS", 0)
+    monkeypatch.setattr(release_evidence, "git_read", clean_checkout)
+    if ending == "passed":
+        assert release_evidence.github_results(SHA, actions.collection, Path("reader"), until=time.monotonic() + 30) == {
+            HOSTED: None,
+            DNS: None,
+        }
+    else:
+        with pytest.raises(ValueError, match="did not finish in time"):
+            release_evidence.github_results(SHA, actions.collection, Path("reader"), until=time.monotonic())
 
 
 def test_a_failed_planner_is_reported_before_missing_matrix_results(actions: Actions) -> None:

@@ -6,13 +6,13 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Generator, Iterable
+from collections.abc import Callable, Generator, Iterable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Event, Lock
+from threading import Event, Lock, Thread
 from types import FrameType
 from typing import Any
 
@@ -22,9 +22,10 @@ from tests.bed_booking import BookingLost, book_beds, run_while_booked
 from tests.bed_dns import write_guest_wrapper
 from tests.bed_host import ACTIVE_PAIRS, Guest, Pair
 from tests.nightly_results import has_case_started, nightly_receipt, read_group_plan, shard_results
-from tests.release_evidence import recorded_results
+from tests.release_evidence import github_cases, github_results
 
 PAIR_READY_SECONDS = 30
+GITHUB_SECONDS = 90 * 60
 BACKUP_MODULE = "tests/test_bed_backup.py"
 
 
@@ -407,17 +408,45 @@ def write_receipt(
     sys.stdout.write(json.dumps(receipt, sort_keys=True) + "\n")
 
 
+@contextmanager
+def stopping_when_github_fails(watch: Callable[[Event], object]) -> Generator[None]:
+    finished = Event()
+
+    def follow() -> None:
+        try:
+            watch(finished)
+        except ValueError as error:
+            if not finished.is_set():
+                sys.stderr.write(f"{error}\nStopping the test servers.\n")
+                os.kill(os.getpid(), signal.SIGTERM)
+
+    follower = Thread(target=follow)
+    follower.start()
+    try:
+        yield
+    finally:
+        finished.set()
+        follower.join()
+
+
 def qualify(args: argparse.Namespace, groups: list[Group], collection: dict[str, list[str]]) -> bool:
     revision, run = args.qualify
-    assignment = {group.name: group.cases for group in groups}
-    github = recorded_results(args.github_results, revision, collection, assignment) if args.github_results else {}
+    reader: Path | None = args.github_reader
+    until = time.monotonic() + GITHUB_SECONDS
+
+    def read_github_results(stopped: Event | None = None) -> dict[str, str | None]:
+        return github_results(revision, args.collection, reader, until=until, stopped=stopped) if reader else {}
+
+    elsewhere = github_cases(collection, {group.name: group.cases for group in groups}) if reader else set[str]()
     server = [
-        Group(group.name, remaining) for group in groups if (remaining := [node for node in group.cases if node not in github])
+        Group(group.name, remaining) for group in groups if (remaining := [node for node in group.cases if node not in elsewhere])
     ]
     planned = qualification_groups(server, historical_durations(args.durations))
-    if not run_groups(args.host, args.identity, args.output, planned, full=True):
+    with stopping_when_github_fails(read_github_results):
+        passed = run_groups(args.host, args.identity, args.output, planned, full=True)
+    if not passed:
         return False
-    write_receipt(args.output, collection, revision, run, len(planned), github)
+    write_receipt(args.output, collection, revision, run, len(planned), read_github_results())
     return True
 
 
@@ -445,7 +474,7 @@ def main() -> int:
     mode.add_argument("--retire-template", nargs=2, metavar=("BED_NUMBER", "ALLOCATION_ID"))
     parser.add_argument("--reverse", action="store_true")
     parser.add_argument("--durations", type=Path)
-    parser.add_argument("--github-results", type=Path, help="Use the verified GitHub results for this commit.")
+    parser.add_argument("--github-reader", type=Path, help="Count the cases GitHub runs, read with this client.")
     args = parser.parse_args()
     os.umask(0o077)
     for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):

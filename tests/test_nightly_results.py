@@ -6,6 +6,7 @@ import sys
 import time
 from argparse import Namespace
 from pathlib import Path
+from threading import Event
 
 import pytest
 
@@ -82,9 +83,9 @@ def test_split_receipt_covers_untimed_studio_cases_and_cannot_count_a_github_cas
         nightly_receipt(tmp_path, required, revision, run, [module], 1, github=github)
 
 
-@pytest.mark.parametrize("github_ready", [False, True])
-def test_qualification_requires_exact_github_results_and_only_runs_remaining_groups(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], github_ready: bool
+@pytest.mark.parametrize("evidence", ["passed", "gone at the end", "bed failed"])
+def test_qualification_reads_github_again_after_the_beds_pass_and_only_runs_remaining_groups(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], evidence: str
 ) -> None:
     module = "test_example.py"
     (tmp_path / module).write_text("def test_untimed(): assert True\n")
@@ -92,14 +93,13 @@ def test_qualification_requires_exact_github_results_and_only_runs_remaining_gro
     required: dict[str, list[str]] = {studio: [], hosted: [], dns: []}
     output = tmp_path / "reports"
     revision, run = "a" * 40, "nightly-run-abcdefgh"
-    verified = tmp_path / "github.json"
-    verified.write_text(json.dumps({"revision": revision if github_ready else "b" * 40, "results": {hosted: None, dns: None}}))
     manifest = tmp_path / "assignment.json"
     manifest.write_text(json.dumps({"ordinary": [hosted]}))
     monkeypatch.setattr(hosted_bed_plan, "GROUPS", manifest)
     arguments = Namespace(
         qualify=(revision, run),
-        github_results=verified,
+        github_reader=tmp_path / "reader",
+        collection=tmp_path / "collection.json",
         durations=None,
         host="test-host",
         identity=tmp_path / "identity",
@@ -112,21 +112,38 @@ def test_qualification_requires_exact_github_results_and_only_runs_remaining_gro
         destination.mkdir()
         assert [node for group in planned for node in group.cases] == [studio]
         assert run_shard(tmp_path, destination / "bed-1.args", [studio]).returncode == 0
-        return True
+        assert watched.wait(5)
+        return evidence != "bed failed"
+
+    watched = Event()
+    reads: list[str] = []
+
+    def read_github(*_args: object, until: float, stopped: Event | None) -> dict[str, str | None]:
+        assert until > time.monotonic()
+        reads.append("watch" if stopped else "final")
+        watched.set()
+        if not stopped and evidence == "gone at the end":
+            raise ValueError("The hosted run was started again.")
+        return {hosted: None, dns: None}
 
     def modules(_root: Path, _revision: str) -> list[str]:
         return [module, DNS_MODULE]
 
     monkeypatch.setattr(nightly_beds, "run_groups", run_remaining)
+    monkeypatch.setattr(nightly_beds, "github_results", read_github)
     monkeypatch.setattr(nightly_beds, "BACKUP_MODULE", module)
     monkeypatch.setattr(nightly_beds, "bed_modules", modules)
-    if github_ready:
+    if evidence == "passed":
         assert nightly_beds.qualify(arguments, groups, required)
         assert json.loads(capsys.readouterr().out)["passed"] == sorted(required)
+    elif evidence == "bed failed":
+        assert not nightly_beds.qualify(arguments, groups, required)
     else:
-        with pytest.raises(ValueError, match=revision):
+        with pytest.raises(ValueError, match="started again"):
             nightly_beds.qualify(arguments, groups, required)
-        assert not output.exists()
+    assert reads == (["watch"] if evidence == "bed failed" else ["watch", "final"])
+    if evidence != "passed":
+        assert not capsys.readouterr().out
 
 
 def test_a_crash_during_the_first_fixture_already_counts_as_started(tmp_path: Path) -> None:
@@ -274,22 +291,9 @@ lockf() {
 }
 uv() {
     if [[ "$1" == sync ]]; then return 0; fi
-    if [[ "$4" == launchplane.git_host ]]; then
-        if [[ "$FAILURE" != unpublished ]]; then print 'Verified build'; fi
-        return
-    fi
     if [[ "$4" == tests.nightly_results && "$5" == --collect ]]; then
         [[ "$FAILURE" != collection ]]
         return
-    fi
-    if [[ "$4" == tests.release_evidence ]]; then
-        if [[ "$FAILURE" == github ]]; then
-            print -u2 'GitHub has no completed bed reports for this commit.'
-            return 1
-        fi
-        print -r -- "$6" >> "$ZDOTDIR/github-reads"
-        print -r -- "$6"
-        return 0
     fi
     if [[ "$4" != tests.nightly_beds ]]; then
         return 99
@@ -297,8 +301,8 @@ uv() {
     printf '%s\n' "${LAUNCHPLANE_EXECUTOR_PROOF-unset}" > "$ZDOTDIR/runner-env"
     while (( $# > 1 )) && [[ "$1" != --qualify ]]; do shift; done
     local tested="$2"
-    while (( $# > 1 )) && [[ "$1" != --github-results ]]; do shift; done
-    [[ "$1" == --github-results && -r "$2" && $(<"$2") == "$tested" ]] || return 95
+    while (( $# > 1 )) && [[ "$1" != --github-reader ]]; do shift; done
+    [[ "$1" == --github-reader && "$2" == */gh-with-env-token ]] || return 95
     print "$tested" > "$ZDOTDIR/tested"
     if [[ "$FAILURE" == slow-inspection ]]; then
         for _ in {1..100}; do
@@ -357,7 +361,6 @@ def check_launcher_locks(tmp_path: Path, failure: str, result: subprocess.Comple
     "failure",
     [
         "collection",
-        "github",
         "unit",
         "bed",
         "busy",
@@ -369,7 +372,6 @@ def check_launcher_locks(tmp_path: Path, failure: str, result: subprocess.Comple
         "older",
         "contended",
         "outside-main",
-        "unpublished",
         "resume",
         "down",
         "lost",
@@ -396,13 +398,7 @@ def test_launcher_publishes_only_passed_main_commits(tmp_path: Path, monkeypatch
         assert not (tmp_path / "tested").exists()
         assert int((tmp_path / "reads").read_text()) > 3
         return
-    if failure == "github":
-        assert result.returncode != 0 and not published.exists()
-        assert not (tmp_path / "tested").exists()
-        assert not (tmp_path / "local-checks").exists()
-        assert "no completed bed reports" in result.stdout
-        return
-    if failure in {"outside-main", "unpublished", "missing-sha", "wrong-door", "ahead", "older", "contended"}:
+    if failure in {"outside-main", "missing-sha", "wrong-door", "ahead", "older", "contended"}:
         assert result.returncode != 0
         assert not (tmp_path / "tested").exists()
     else:
@@ -420,7 +416,6 @@ def test_launcher_publishes_only_passed_main_commits(tmp_path: Path, monkeypatch
         second = subprocess.run(command, capture_output=True, text=True, check=False, timeout=15)  # noqa: S603
         assert second.returncode != 0 and not published.exists()
         assert f"FAILED {candidate}" in result.stdout and f"FAILED {candidate}" in second.stdout
-        assert (tmp_path / "github-reads").read_text().splitlines() == [candidate, candidate]
 
 
 def test_nightly_splitter_collects_the_same_cases_as_the_probed_shard(monkeypatch: pytest.MonkeyPatch) -> None:
