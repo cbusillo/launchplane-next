@@ -427,7 +427,6 @@ class TestSites(TransactionCase):
                 }
             ]
         )
-        reader = MagicMock(return_value=self.sites.Reply(status=HTTPStatus.OK, body=reading.model_dump(mode="json")))
 
         def opened(body: object, status: HTTPStatus = HTTPStatus.OK) -> dict[str, str]:
             reader = MagicMock(return_value=self.sites.Reply(status=status, body=body))
