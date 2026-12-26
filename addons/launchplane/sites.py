@@ -73,7 +73,7 @@ def kept_backup(archive: Archive) -> dict[str, JsonValue]:
         "volume": archive.volid,
         "at": archive.ctime,
         "check": archive.verification.state if archive.verification else "",
-        "data_set": release.facts.data_set if release else "",
+        "data_set": release.facts.data_set if release else None,
     }
 
 

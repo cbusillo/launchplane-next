@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 from odoo.exceptions import AccessError, UserError
 from odoo.tests import TransactionCase
 
+from launchplane.instance import Verdict
 from launchplane.judge import Work
 
 DESCRIPTION = {
@@ -41,7 +42,7 @@ class TestSiteBackups(TransactionCase):
 
     def _kept(self, name: str, hours: int, **values: object) -> dict[str, object]:
         at = int((self.now - timedelta(hours=hours)).timestamp())
-        return {"volume": name, "at": at, "check": "", "data_set": ""} | values
+        return {"volume": name, "at": at, "check": "", "data_set": None} | values
 
     def _read(self, kept: list[dict[str, object]] | None, *, shown: datetime | None = None) -> dict[str, Any]:
         status = HTTPStatus.SERVICE_UNAVAILABLE if kept is None else HTTPStatus.OK
@@ -69,42 +70,79 @@ class TestSiteBackups(TransactionCase):
         self.assertEqual([row["shown"] for row in rows], [False, True, False])
         self.assertFalse(any(row["too_old"] for row in rows))
 
-    def test_a_backup_from_before_the_sites_data_folder_cannot_be_picked(self) -> None:
-        self.env["launchplane.request"].create(
+    def _release(self, hours: int, data_set: str | None, stands: str = "done") -> None:
+        [row] = self.env["launchplane.request"].create(
             [
                 {
                     "product_id": self.site.id,
                     "product": self.site.name,
                     "work": Work.MOVE,
                     "lane": "production",
-                    "stands": "done",
-                    "ended_at": (self.now - timedelta(hours=hours)).replace(tzinfo=None),
-                    "saved_answer": {"data_set": data_set},
+                    "stands": stands,
+                    "release_verdict": Verdict.COMMITTED,
+                    "saved_answer": {"data_set": data_set} if data_set else False,
                 }
-                for hours, data_set in ((60, "earlier"), (40, "kept"), (10, "kept"))
             ]
         )
-        kept = [self._kept("after", 30), self._kept("before", 50), self._kept("release", 50, data_set="earlier")]
-        self.assertEqual([row["too_old"] for row in self._read(kept)["rows"]], [False, True, False])
+        asked = (self.now - timedelta(hours=hours)).replace(tzinfo=None)
+        self.env.cr.execute("UPDATE launchplane_request SET create_date = %s WHERE id = %s", [asked, row.id])  # pyright: ignore[reportUnknownMemberType]
+        row.invalidate_recordset(["create_date"])
+
+    def test_only_a_backup_without_the_live_data_folder_is_too_old(self) -> None:
+        self._release(60, "earlier")
+        self._release(40, None, "replaced")
+        self._release(10, "kept")
+        kept = [
+            self._kept("scheduled", 5),
+            self._kept("before-the-release-that-finished", 30),
+            self._kept("before-the-folder", 50),
+            self._kept("release-of-this-folder", 5, data_set="kept"),
+            self._kept("release-of-an-earlier-folder", 5, data_set="earlier"),
+            self._kept("release-of-an-empty-server", 5, data_set=""),
+        ]
+        self.assertEqual([row["too_old"] for row in self._read(kept)["rows"]], [False, False, True, False, True, True])
 
     def test_an_unreadable_server_does_not_look_like_a_site_without_backups(self) -> None:
-        self.assertFalse(self._read([]).get("problem"))
-        self.assertTrue(self._read(None)["problem"])
+        self.assertFalse(self._read([])["problem"])
+        self._refresh(backup="picked", stands="working")
+        unread = self._read(None)
+        self.assertTrue(unread["problem"] and unread["status"])
 
     def test_the_tab_follows_the_backup_being_opened_and_keeps_its_failure(self) -> None:
         kept = [self._kept("picked", 5)]
         self.assertFalse(self._read(kept)["status"])
-        job = self._refresh(backup="picked")
+        job = self._refresh(backup="picked", stands="working")
         opening = self._read(kept)
-        self.assertTrue(opening["opening"] and opening["rows"][0]["state"])
+        self.assertTrue(opening["busy"])
         self.assertIn(self.recovery.day_taken(self.now - timedelta(hours=5)), opening["status"])
-        job.write({"stands": "failed", "ended_at": self.now.replace(tzinfo=None), "saved_error": "The copy was refused."})
-        failed = self._read(kept)
-        self.assertFalse(failed["opening"])
-        self.assertIn("The copy was refused.", failed["status"])
         self._refresh()
+        queued = self._read(kept)
+        self.assertEqual((queued["status"], queued["rows"][0]["state"]), (opening["status"], opening["rows"][0]["state"]))
+        self.env["launchplane.request"].search([("product_id", "=", self.site.id), ("backup", "=", False)]).write(
+            {"stands": "replaced"}
+        )
+        job.write({"stands": "waiting", "waiting_for": "Tester", "saved_error": "Staff testing."})
+        held = self._read(kept)
+        self.assertNotEqual(held["rows"][0]["state"], opening["rows"][0]["state"])
+        job.write({"stands": "failed", "ended_at": self.now.replace(tzinfo=None), "saved_error": "The copy was refused."})
+        job.search([("product_id", "=", self.site.id), ("id", "!=", job.id)]).unlink()
+        failed = self._read(kept)
+        self.assertFalse(failed["busy"])
+        self.assertIn("The copy was refused.", failed["status"])
+        self._refresh(stands="done")
         plain = self._read(kept)
         self.assertFalse(plain["status"] or plain["rows"][0]["state"])
+
+    def test_a_release_preparing_testing_is_shown_and_not_replaced(self) -> None:
+        self._refresh(build="ghcr.io/example/site@sha256:release")
+        self.assertTrue(self._read([])["status"])
+        with (
+            patch.multiple(self.recovery, request=True, signed_in_director=lambda: True),
+            patch.object(self.module.Moves, "_admit") as admit,
+        ):
+            with cast(TestCase, self).assertRaises(UserError):
+                self.site.open_backup("picked")
+            admit.assert_not_called()
 
     def test_opening_a_backup_uses_the_ordinary_refresh_and_leaves_a_hold_in_charge(self) -> None:
         response = MagicMock(status_code=HTTPStatus.ACCEPTED)
@@ -119,6 +157,8 @@ class TestSiteBackups(TransactionCase):
             self.assertEqual((asked.product, asked.lane, asked.work), (self.site.name, "testing", Work.REFRESH))
             self.assertEqual(asked.backup, "picked")
             self.assertIsNone(asked.override_reason)
+            with cast(TestCase, self).assertRaises(ValueError):
+                self.site.open_backup("")
             response.status_code = HTTPStatus.CONFLICT
             response.get_json.return_value = {"error": "held"}
             with cast(TestCase, self).assertRaises(UserError):

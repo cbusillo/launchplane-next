@@ -102,7 +102,7 @@ class Asked(BaseModel, frozen=True):
     release_source: str | None = Field(default=None, exclude_if=lambda value: value is None)
     release_asked_by_id: int | None = Field(default=None, exclude_if=lambda value: value is None)
     legacy_import: str | None = Field(default=None, pattern=f"^{DIGEST}$", exclude_if=lambda value: value is None)
-    backup: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    backup: str | None = Field(default=None, min_length=1, exclude_if=lambda value: value is None)
 
     # What the caller named, which a key is held to: a run names its build.
     def named(self) -> Asked:

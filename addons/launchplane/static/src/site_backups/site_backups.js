@@ -1,4 +1,4 @@
-import { Component, onMounted, onWillDestroy, onWillStart, proxy, useProps } from "@odoo/owl";
+import { Component, onMounted, onWillDestroy, onWillStart, onWillUpdateProps, proxy, useProps } from "@odoo/owl";
 import { ConfirmationDialog } from "@web/core/confirmation_dialog/confirmation_dialog";
 import { _t } from "@web/core/l10n/translation";
 import { registry } from "@web/core/registry";
@@ -16,29 +16,35 @@ class SiteBackups extends Component {
         this.orm = useService("orm");
         this.actions = useService("action");
         this.dialogs = useService("dialog");
-        this.state = proxy({ loading: true, rows: [], status: "", problem: "", opening: false, request: false, testing: "" });
+        this.state = proxy({ loading: true, rows: [], status: "", problem: "", busy: false, request: 0, testing: "" });
         let timer;
-        onWillStart(() => { void this.load(); });
+        onWillStart(() => { void this.load(this.props.record.resId); });
+        onWillUpdateProps(({ record }) => {
+            if (record.resId !== this.shown) {
+                Object.assign(this.state, { loading: true, rows: [], status: "" });
+                void this.load(record.resId);
+            }
+        });
         onMounted(() => {
             timer = setInterval(() => {
-                if (this.state.opening && !document.hidden) {
-                    void this.load();
+                if (this.state.busy && !document.hidden) {
+                    void this.load(this.shown);
                 }
             }, LOOK_EVERY);
         });
         onWillDestroy(() => clearInterval(timer));
     }
 
-    async load() {
-        const id = this.props.record.resId;
+    async load(id) {
+        this.shown = id;
         let answer;
         try {
             answer = await this.orm.silent.call("launchplane.product", "read_backups", [[id]]);
         } catch {
             answer = { problem: UNREAD };
         }
-        if (id === this.props.record.resId) {
-            Object.assign(this.state, { problem: "", loading: false }, answer);
+        if (id === this.shown) {
+            Object.assign(this.state, { loading: false }, answer);
         }
     }
 
@@ -50,8 +56,8 @@ class SiteBackups extends Component {
                 row.taken
             ),
             confirm: async () => {
-                await this.orm.call("launchplane.product", "open_backup", [[this.props.record.resId], row.volume]);
-                await this.load();
+                await this.orm.call("launchplane.product", "open_backup", [[this.shown], row.volume]);
+                await this.load(this.shown);
             },
             confirmLabel: _t("Open in Testing"),
             cancel: () => {},

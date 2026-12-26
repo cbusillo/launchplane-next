@@ -99,7 +99,7 @@ def before_production(products: Product, observed: inventory.Snapshot | None, ba
 def data_health(products: Product, observed: inventory.Snapshot | None) -> dict[int, DataHealth]:
     env, product_ids = products.env, products.ids
     receipts = records(env, Backup).search([("product_id", "in", product_ids)])
-    live = live_backups(products, receipts, observed) if observed is not None else {}
+    live = live_backups(products, observed) if observed is not None else {}
     held = records(env, LaneRegistration).search(
         [("product_id", "in", product_ids), ("name", "=", "testing"), ("hold_since", "!=", False)]
     )

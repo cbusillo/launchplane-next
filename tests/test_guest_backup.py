@@ -450,7 +450,7 @@ def test_existing_release_snapshot_is_checked_even_when_another_guest_starts_a_b
 
 def test_a_person_can_open_a_scheduled_backup_that_no_release_may_use(guest: GuestBackup, facts: BackupFacts) -> None:
     expected = facts.model_copy(update={"registration": 19, "build": "", "release_build": None})
-    noted = facts.model_copy(update={"registration": 19, "data_set": "earlier"})
+    noted = facts.model_copy(update={"registration": 19})
     notes = RELEASE_NOTES + base64.urlsafe_b64encode(noted.model_dump_json().encode()).decode()
     scheduled = {"vmid": guest.vmid, "volid": f"pbs:backup/ct/{guest.vmid}/scheduled", "ctime": 1700000000, "size": 1024}
     release = scheduled | {"volid": f"pbs:backup/ct/{guest.vmid}/release", "notes": notes}
@@ -466,7 +466,6 @@ def test_a_person_can_open_a_scheduled_backup_that_no_release_may_use(guest: Gue
         assert guest.still_lists(from_release)
         for missing in (damaged, unfinished, scheduled | {"volid": "pbs:backup/ct/999/foreign"}):
             assert guest.opened_backup(str(missing["volid"]), expected) is None
-    assert (opened.facts.data_set, from_release.facts.data_set) == ("original", "earlier")
     assert not from_release.is_from_production(noted)
     with patch.object(guest, "ask", return_value=[]):
         assert not guest.still_lists(opened)

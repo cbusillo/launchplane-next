@@ -2,35 +2,33 @@
     <t t-name="launchplane.SiteBackups">
         <div class="lp_site_backups w-100">
             <p t-if="this.state.loading" role="status">Reading backups…</p>
-            <p t-elif="this.state.problem" role="alert" t-out="this.state.problem"/>
-            <p t-elif="!this.state.rows.length">No backup found</p>
-            <t t-else="">
-                <div t-if="this.state.status" class="alert alert-info d-flex flex-wrap align-items-center gap-2" role="status">
-                    <span t-out="this.state.status"/>
-                    <button type="button" class="btn btn-link p-0" t-on-click="() => this.details()">View details</button>
-                </div>
-                <table class="table table-sm align-middle">
-                    <thead><tr><th scope="col">Backup</th><th scope="col">Damage check</th><th scope="col"><span class="visually-hidden">Action</span></th></tr></thead>
-                    <tbody>
-                        <tr t-foreach="this.state.rows" t-as="row" t-key="row.volume">
-                            <td t-out="row.taken.charAt(0).toUpperCase() + row.taken.slice(1)"/>
-                            <td t-att-class="row.check === 'Failed' ? 'text-danger' : row.check === 'Passed' ? '' : 'text-muted'" t-out="row.check"/>
-                            <td class="text-end text-nowrap">
-                                <a t-if="row.shown and this.state.testing" class="btn btn-primary" target="_blank" rel="noopener"
-                                   t-att-href="this.state.testing">See Testing</a>
-                                <span t-elif="row.shown">In Testing</span>
-                                <span t-elif="row.too_old" class="text-muted">Too old</span>
-                                <span t-elif="row.state === 'Opening'" role="status">Opening…</span>
-                                <t t-elif="row.check !== 'Failed'">
-                                    <span t-if="row.state" class="text-danger me-2" role="status" t-out="row.state"/>
-                                    <button type="button" class="btn btn-secondary" t-att-aria-label="'Open the backup from ' + row.taken"
-                                            t-on-click="() => this.open(row)">Open</button>
-                                </t>
-                            </td>
-                        </tr>
-                    </tbody>
-                </table>
-            </t>
+            <div t-if="this.state.status" class="alert alert-info d-flex flex-wrap align-items-center gap-2" role="status">
+                <span t-out="this.state.status"/>
+                <button type="button" class="btn btn-link p-0" t-on-click="() => this.details()">View details</button>
+            </div>
+            <p t-if="this.state.problem" role="alert" t-out="this.state.problem"/>
+            <p t-elif="!this.state.loading and !this.state.rows.length">No backup found</p>
+            <table t-if="this.state.rows.length" class="table table-sm align-middle">
+                <thead><tr><th scope="col">Backup</th><th scope="col">Damage check</th><th scope="col"><span class="visually-hidden">Action</span></th></tr></thead>
+                <tbody>
+                    <tr t-foreach="this.state.rows" t-as="row" t-key="row.volume">
+                        <td t-out="row.taken.charAt(0).toUpperCase() + row.taken.slice(1)"/>
+                        <td t-att-class="row.check === 'Failed' ? 'text-danger' : row.check === 'Passed' ? '' : 'text-muted'" t-out="row.check"/>
+                        <td class="text-end text-nowrap">
+                            <span t-if="['Opening', 'Waiting'].includes(row.state)" role="status"><t t-out="row.state"/>…</span>
+                            <a t-elif="row.shown and this.state.testing" class="btn btn-primary" target="_blank" rel="noopener"
+                               t-att-href="this.state.testing">See Testing</a>
+                            <span t-elif="row.shown">In Testing</span>
+                            <span t-elif="row.too_old" class="text-muted">Too old</span>
+                            <t t-elif="row.check !== 'Failed'">
+                                <span t-if="row.state" class="text-danger me-2" role="status" t-out="row.state"/>
+                                <button type="button" class="btn btn-secondary" t-att-aria-label="'Open the backup from ' + row.taken"
+                                        t-on-click="() => this.open(row)">Open</button>
+                            </t>
+                        </td>
+                    </tr>
+                </tbody>
+            </table>
         </div>
     </t>
 </templates>

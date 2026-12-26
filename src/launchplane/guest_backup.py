@@ -191,15 +191,12 @@ class GuestBackup:
         finished = [archive for archive in self.archives() if archive.size > 0]
         return sorted(finished, key=lambda archive: (archive.ctime, archive.volid), reverse=True)
 
-    # The host's scheduled backups carry no release notes, so the caller names the data they should hold.
+    # The host's scheduled backups carry no release notes, so the caller names the data to look for.
     def opened_backup(self, volume: str, expected: BackupFacts) -> Snapshot | None:
         archive = next((each for each in self.finished_archives() if each.volid == volume and not each.failed), None)
         if archive is None:
             return None
-        noted = archive.release()
-        named = noted is not None and noted.facts.data_set and noted.facts.registration == expected.registration
-        facts = noted.facts if noted is not None and named else expected
-        return Snapshot(volume, volume, archive.created, facts.model_copy(update={"opened": True}), received=True)
+        return Snapshot(volume, volume, archive.created, expected.model_copy(update={"opened": True}), received=True)
 
     # Proxmox answers a missing folder like an outage, so look for each folder in the one above it.
     def holds_data(self, snapshot: Snapshot) -> bool:

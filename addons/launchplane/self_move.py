@@ -4,7 +4,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from hmac import compare_digest
-from typing import Any, NamedTuple, Never, override
+from typing import Any, Final, NamedTuple, Never, override
 
 from docker.errors import APIError
 from pydantic import AwareDatetime, TypeAdapter
@@ -124,6 +124,9 @@ class InvitationRefresh(RefreshWaiting):
 
 class InvitationCopyUnavailable(Stopped):
     pass
+
+
+CANNOT_OPEN: Final = "This backup could not be opened. Try it again or choose another one. "
 
 
 def names_its_source(request: Request) -> bool:
@@ -1546,7 +1549,7 @@ class BedLanes(Lanes):
         needs_source = verdict is Verdict.NONE and not witness.cancel_asked()
         if needs_source:
             self.check_refresh_source(request, description, reading)
-            if request.legacy_import is None and self.empty_prelaunch_source(request):
+            if not names_its_source(request) and self.empty_prelaunch_source(request):
                 return unchanged_refresh(reading, witness)
         if verdict is Verdict.COMMITTED:
             description = self.store.staged_refresh_settings(request, self.store.product(product))
@@ -1587,6 +1590,8 @@ class BedLanes(Lanes):
             self.check_deployment_room(request.product, request.lane, description, witness)
             return self.backup_for_refresh(request, witness)
         except (RefreshWaiting, ContainerHostError) as error:
+            if request.backup is not None:
+                raise Stopped(CANNOT_OPEN + str(error)) from error
             if not request.build:
                 raise
             raise InvitationCopyUnavailable(str(error)) from error
@@ -1671,7 +1676,7 @@ class BedLanes(Lanes):
         self.finish_displaced(request, result, witness)
         if not names_its_source(request):
             self.store.checked_replica(request.product_id, replica, build=result.build, data_set=result.data_set)
-        witness.tell(REFRESH_CHECK_PASSED + result.build, None)
+            witness.tell(REFRESH_CHECK_PASSED + result.build, None)
 
     def backup_for_refresh(self, request: Request, witness: Witness) -> Snapshot:
         registration = request.product_id
@@ -1705,13 +1710,11 @@ class BedLanes(Lanes):
 
     def backup_to_open(self, request: Request, volume: str) -> Snapshot:
         production = self.production_for_testing(request.product)
-        if not production.data_set:
-            raise Stopped("The live site has no data to open in Testing.")
         # The version a scheduled backup held is unknown, so Testing always updates it.
         expected = BackupFacts(
             product=request.product,
             lane="production",
-            data_set=production.data_set,
+            data_set=str(production.data_set),
             generation="",
             build="",
             settings_revision="",
@@ -1785,7 +1788,8 @@ class BedLanes(Lanes):
         if isinstance(action, Switch):
             return self.switch_refresh(request, replica, settings, action, witness)
         event = self.take(action, witness)
-        if isinstance(event, UpdateRefused | CheckRefused | StartRefused):
+        # A release reads these lines. A copy of older data says nothing about the build on today's.
+        if isinstance(event, UpdateRefused | CheckRefused | StartRefused) and not names_its_source(request):
             witness.tell(REFRESH_CHECK_FAILED + tested_build, event.report)
         if isinstance(action, Update) and isinstance(event, UpdateRefused):
             self.refused_restore_check(request, action, replica, witness)
@@ -1804,7 +1808,7 @@ class BedLanes(Lanes):
                 self.scratch.restore_data_set(action, guest)
         except (ReplicaDamaged, RefreshWaiting, ContainerHostError, OSError) as error:
             if request.backup is not None:
-                raise Stopped(f"This backup could not be opened. Try it again or choose another one. {error}") from error
+                raise Stopped(CANNOT_OPEN + str(error)) from error
             if isinstance(error, ReplicaDamaged) and request.product_id is not None and replica is not None:
                 self.store.checked_replica(request.product_id, replica, "The replica could not be restored.")
             if request.build:

@@ -3871,6 +3871,14 @@ class TestReleaseReviews(HttpCase):
             patch.object(lanes, "production_pbs", return_value=nullcontext(guest)),
         ):
             self.assertEqual(lanes.backup_for_refresh(request, NOBODY), opened)
+            unread = RefreshWaiting("Proxmox did not answer.", "Storage operator")
+            with (
+                patch.object(lanes, "production_pbs", side_effect=unread),
+                patch.object(lanes, "check_deployment_room"),
+                cast(TestCase, self).assertRaises(Stopped) as ended,
+            ):
+                lanes.refresh_backup(request, ProductDescription(), NOBODY)
+            self.assertNotIsInstance(ended.exception, act.Waiting)
             for lost in ("folder", "archive"):
                 guest.holds_data.return_value = lost != "folder"
                 guest.opened_backup.return_value = None if lost == "archive" else opened
@@ -3895,6 +3903,14 @@ class TestReleaseReviews(HttpCase):
             lanes.switch_refresh(request, opened, {}, candidate, NOBODY)
             bind.assert_called_once_with(request, {})
             switch.assert_called_once_with(candidate, NOBODY)
+        told = Mock()
+        with patch.object(lanes, "take", return_value=CheckRefused("candidate", "The older data was refused.")):
+            lanes.take_refresh(request, opened, {}, Check("candidate"), replace(NOBODY, tell=told), tested_build=BUILD)
+        told.assert_not_called()
+        required = self.store.invitation_refresh(
+            self.env, Asked(product=self.proof.product, lane="testing", work=Work.REFRESH, build=BUILD), self.product.ids[0]
+        )
+        self.assertNotEqual(required["refresh"], request.id)
 
     def _record_testing_pause(self, request: MoveRequest) -> None:
         attempt: AttemptRecord = request["attempt_ids"][-1]

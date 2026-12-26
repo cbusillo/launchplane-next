@@ -197,7 +197,11 @@ BACKUP_HEALTH = TypeAdapter(dict[int, BackupHealth | None])
 
 
 def testing_data(product: ProductRecord, observed: InventorySnapshot) -> tuple[int, str] | Unread | None:
+    from .description import product_description
     from .hosts import lane_host
+
+    if product_description(product["description"]).database is None:
+        return None
 
     unread = Unread(asked="Testing's data", why="its server did not answer")
     name = str(product.name)
@@ -205,8 +209,10 @@ def testing_data(product: ProductRecord, observed: InventorySnapshot) -> tuple[i
         target = lane_host(product.env, name, "testing")
     except ContainerHostError:
         return unread
-    observation = observed.testing.get(target.id) if target is not None and target.id is not None else None
-    if observation is None or not observation.proxy_runs or target is None or target.id is None:
+    if target is None or target.id is None:
+        return None
+    observation = observed.testing.get(target.id)
+    if observation is None or not observation.proxy_runs:
         return unread
     data_set = observation.data_sets.get(name)
     if isinstance(data_set, str):
@@ -214,10 +220,10 @@ def testing_data(product: ProductRecord, observed: InventorySnapshot) -> tuple[i
     return data_set
 
 
-def live_backups(products: ProductRecord, backups: Backup, observed: InventorySnapshot) -> dict[int, BackupHealth | None]:
+def live_backups(products: ProductRecord, observed: InventorySnapshot) -> dict[int, BackupHealth | None]:
     from .operations import OperationsUnavailable, call_operation, is_reader
 
-    result: dict[int, BackupHealth | None] = dict.fromkeys(backups["product_id"].ids)
+    result: dict[int, BackupHealth | None] = dict.fromkeys(products.ids)
     by_host: dict[int, dict[str, JsonValue]] = {}
     for product in products:
         found = testing_data(product, observed)
@@ -228,9 +234,9 @@ def live_backups(products: ProductRecord, backups: Backup, observed: InventorySn
     for host, data_sets in by_host.items():
         try:
             if is_reader():
-                body = backup_health_for_actor(backups.env, host, data_sets)
+                body = backup_health_for_actor(products.env, host, data_sets)
             else:
-                reply = call_operation(backups.env, "backup_health", {"host": host, "data_sets": data_sets}, seconds=20)
+                reply = call_operation(products.env, "backup_health", {"host": host, "data_sets": data_sets}, seconds=20)
                 if reply.status != 200:
                     continue
                 body = reply.body

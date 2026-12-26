@@ -1482,6 +1482,8 @@ class RequestStore:
                 ("work", "=", Work.REFRESH),
                 ("build", "in", [asked.build, False]),
                 ("agent_move", "=", False),
+                ("legacy_import", "=", False),
+                ("backup", "=", False),
                 ("stands", "in", ["waiting", "working"]),
             ],
             limit=1,
