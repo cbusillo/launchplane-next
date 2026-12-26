@@ -134,7 +134,8 @@ def waiting_work(product: Product) -> dict[str, object]:
     active = records(product.env, MoveRequest).search(unfinished, order="lane, id desc")
     if pending := active.filtered(lambda row: not gives_way(row))[:1]:
         return {"blocked": f"Work is already under way. {pending['work_progress']}", "request_id": pending.id}
-    return {"blocked": "Updates are paused. Resume updates on this site first."} if product.releases_held else {}
+    paused: dict[str, object] = {"blocked": "Updates are paused. Resume updates on this site first."}
+    return paused if product.releases_held else {}
 
 
 def newest_release(product: Product, live: LiveVersion) -> dict[str, object]:
