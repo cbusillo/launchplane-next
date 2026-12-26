@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from ipaddress import IPv6Address, ip_address
 from socket import AF_INET, AddressFamily
+from ssl import SSLCertVerificationError
 from typing import Final
 from urllib.parse import SplitResult, urljoin, urlsplit
 
@@ -153,6 +154,8 @@ async def check_product(visitor: ClientSession, target: Target, slots: asyncio.S
         try:
             async with asyncio.timeout(CHECK_SECONDS):
                 return await read_public_page(visitor, target)
+        except SSLCertVerificationError:
+            return Result(Outcome.DOWN, "Public certificate verification failed")
         except ValueError:
             return Result(Outcome.STUCK, "Public address or health path unavailable")
         except ClientError, TimeoutError, OSError:

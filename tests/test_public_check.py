@@ -1,5 +1,6 @@
 import asyncio
 import socket
+import ssl
 from collections.abc import AsyncGenerator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -60,6 +61,11 @@ def test_transport_failure_uses_an_independent_reference_even_for_one_product(fa
     targets = {1: Target(SITE, "/")}
     assert run_checks({SITE: failure, REFERENCE: Page(204)}, targets) == {1: (Outcome.DOWN, "Site unreachable")}
     assert run_checks({SITE: failure, REFERENCE: TimeoutError()}, targets) == {1: (Outcome.STUCK, "Internet check unavailable")}
+
+
+def test_an_invalid_site_certificate_is_down_even_if_the_name_resolves() -> None:
+    pages = {SITE: ssl.SSLCertVerificationError(), REFERENCE: Page(204)}
+    assert run_checks(pages, {1: Target(SITE, "/")})[1][0] is Outcome.DOWN
 
 
 def test_a_rejected_public_address_gives_no_site_verdict() -> None:

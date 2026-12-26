@@ -5,7 +5,7 @@ import re
 from ast import literal_eval
 from collections import defaultdict
 from collections.abc import Collection, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from os import environ
 from pathlib import Path
@@ -100,10 +100,12 @@ def latest_public_checks(env: api.Environment, products: list[int]) -> dict[int,
 
 
 def public_target(product: Product, registered: Collection[str]) -> Target | None:
-    managed = "production" in registered if product.production_use == LIVE else bool(registered or product["host_id"])
-    if managed or not (address := product.public_address):
+    if not product.public_address or (product.production_use != LIVE and (registered or product["host_id"])):
         return None
-    return Target(address, product_description(product["description"]).health_path)
+    description = product_description(product["description"])
+    if "production" in registered and (description.single_instance or product.name == CONTROL_PRODUCT):
+        return None
+    return Target(product.public_address, description.health_path)
 
 
 def public_targets(env: api.Environment) -> dict[int, Target]:
@@ -125,7 +127,11 @@ class ManagedCheck(Result):
 
 
 def production_targets(env: api.Environment) -> dict[int, Target]:
-    targets = public_targets(env)
+    return with_managed_targets(env, public_targets(env))
+
+
+def with_managed_targets(env: api.Environment, public: dict[int, Target]) -> dict[int, Target]:
+    targets = public.copy()
     lanes = records(env, LaneRegistration).search(
         [("name", "=", "production"), ("product_id.production_use", "=", LIVE), ("product_id.name", "!=", CONTROL_PRODUCT)]
     )
@@ -133,7 +139,9 @@ def production_targets(env: api.Environment) -> dict[int, Target]:
     for lane in lanes:
         host: HostRecord = lane["host_id"] or default
         host_id = host.ids[0] if host else 0
-        targets[lane["product_id"].id] = ManagedTarget(f"host:{host_id}", "production", host_id)
+        number = lane["product_id"].id
+        site = public.get(number) or Target(f"host:{host_id}", "production")
+        targets[number] = ManagedTarget(site.address, site.health_path, host_id)
     return targets
 
 
@@ -411,16 +419,27 @@ def record_production_checks(
         send_public_notices(registry, results, stopped, downtime)
 
 
+def combined_check(managed: ManagedCheck, public: Result | None) -> ManagedCheck:
+    if managed.outcome == Outcome.DOWN or (managed.outcome == Outcome.STUCK and not check_unread(managed.reason)):
+        return managed
+    if not public or not fresh_observation(public.at, datetime.now(UTC)):
+        return replace(managed, outcome=Outcome.STUCK, reason=managed.reason or "Public check unavailable")
+    if public.outcome == Outcome.DOWN or managed.outcome == Outcome.HEALTHY:
+        return replace(managed, outcome=public.outcome, reason=public.reason, at=min(public.at, managed.at))
+    return managed
+
+
 def sample_public_checks(registry: Registry, stopped: Event, previous_sweep: datetime | None = None) -> None:
     with registry.cursor() as cursor:
         env = api.Environment(cursor, SUPERUSER_ID, {})
-        targets = production_targets(env)
+        public = public_targets(env)
+        targets = with_managed_targets(env, public)
         last_attempt = {
             number: at.replace(tzinfo=UTC)
             for number, row in latest_public_checks(env, list(targets)).items()
             if (at := row.observed)
         }
-    public: dict[int, Target] = {number: target for number, target in targets.items() if not isinstance(target, ManagedTarget)}
+    results: dict[int, Result] = {}
     if public and not stopped.is_set():
         order = sorted(public, key=lambda number: last_attempt.get(number, datetime.min.replace(tzinfo=UTC)))
         # noinspection PyBroadException
@@ -429,7 +448,8 @@ def sample_public_checks(registry: Registry, stopped: Event, previous_sweep: dat
         except Exception:
             _logger.exception("The public production sweep failed.")
             results = {number: Result(Outcome.STUCK, "Public check unavailable") for number in public}
-        record_production_checks(registry, public, results, stopped)
+        external = {n: result for n, result in results.items() if not isinstance(targets[n], ManagedTarget)}
+        record_production_checks(registry, public, external, stopped)
     by_host: dict[int, dict[int, Target]] = defaultdict(dict)
     for number, target in targets.items():
         if isinstance(target, ManagedTarget):
@@ -440,6 +460,8 @@ def sample_public_checks(registry: Registry, stopped: Event, previous_sweep: dat
         with registry.cursor() as cursor:
             env = api.Environment(cursor, SUPERUSER_ID, {})
             managed_results = read_managed_checks(env, host_id, lanes)
+        for number in lanes.keys() & public.keys():
+            managed_results[number] = combined_check(managed_results[number], results.get(number))
         record_production_checks(registry, lanes, managed_results, stopped, previous_sweep)
 
 
@@ -767,6 +789,8 @@ def lane_card(
 
 def public_card(card: dict[str, Any], target: Target, check: PublicCheck | None) -> dict[str, Any]:
     if not check or not same_target(check, target):
+        if card["label"] == Outcome.HEALTHY:
+            return card | {"label": Outcome.STUCK, "reason": "Public check unavailable", "url": target.address}
         return card | {"url": target.address}
     at = check.observed.replace(tzinfo=UTC) if check.observed else None
     fresh = at is not None and fresh_observation(at, datetime.now(UTC))
@@ -844,6 +868,11 @@ def product_row(
         not description.single_instance
         and (details.production_use == LIVE or not checks)
         and (target := public_target(details, registered))
+        and (
+            "production" not in registered
+            or production["label"] == Outcome.HEALTHY
+            or (production["label"] == Outcome.STUCK and public and public.outcome == Outcome.DOWN)
+        )
     ):
         production = public_card(production, target, public)
     previews_unread = not cards and host and (observed.unavailable or host.name in observed.failed_hosts)
