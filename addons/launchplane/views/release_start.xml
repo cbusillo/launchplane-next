@@ -8,7 +8,7 @@
                 <group>
                     <field name="live" invisible="not live"/>
                     <field name="newest" invisible="blocked"/>
-                    <field name="changes" invisible="blocked" required="not blocked" placeholder="Name this update, then say what changed."/>
+                    <field name="changes" invisible="blocked" required="not blocked" placeholder="Say what's new."/>
                 </group>
                 <p invisible="blocked"><field name="next_step"/></p>
                 <p role="status" invisible="not blocked"><field name="blocked"/></p>

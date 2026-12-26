@@ -111,7 +111,7 @@ class TestSites(TransactionCase):
         )
         site = self.site.with_user(self.client).with_context(site_reading=self.site.id)
         self.assertTrue(site.site_decide)
-        self.assertEqual(site.site_updates.site_title, review.changes)
+        self.assertEqual(site.site_updates.site_note, review.changes)
         with patch.multiple(self.sites, request=True, signed_in_director=lambda: True):
             state = tested.with_user(self.admin).site_state
             self.assertIn(self.client["partner_id"]["name"], state)

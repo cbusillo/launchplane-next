@@ -34,7 +34,6 @@ from .home import (
     jobs_off,
     observe,
     recovery_failed,
-    release_title,
     request_problem,
 )
 from .release_reviews import CHECKING_REVIEW, completed, live_invitation
@@ -80,19 +79,36 @@ def version_source(row: MoveRequest, *, observed_build: str = "") -> MoveRequest
     return source
 
 
+def day_and_time(value: datetime) -> tuple[str, str]:
+    full = eastern(value, show_date=True).removesuffix(" ET")
+    return full.partition(" at ")[0], full.replace(" at ", ", ")
+
+
+def went_live(row: MoveRequest) -> datetime:
+    return cast(datetime, row.ended_at or row["create_date"])
+
+
+def version_date(row: MoveRequest, *, observed_build: str = "") -> str:
+    source = version_source(row, observed_build=observed_build) if row.lane == "testing" else row["rollback_to_id"] or row
+    at = went_live(source)
+    day, full = day_and_time(at)
+    near = source.search(
+        [
+            ("product_id", "=", source["product_id"].id),
+            ("lane", "=", "production"),
+            ("work", "=", Work.MOVE),
+            ("stands", "=", Stands.DONE),
+            ("rollback_to_id", "=", False),
+            ("id", "!=", source.id),
+            ("ended_at", ">", at - timedelta(days=1)),
+            ("ended_at", "<", at + timedelta(days=1)),
+        ]
+    )
+    return full if any(day_and_time(went_live(other))[0] == day for other in near) else day
+
+
 def version(row: MoveRequest, *, observed_build: str = "") -> str:
-    source = version_source(row, observed_build=observed_build)
-    if title := release_title(source, says_what_changed=True):
-        return title
-    if isinstance(source.ended_at, datetime):
-        return f"Update from {eastern(source.ended_at, show_date=True)}"
-    return release_title(source) or "Update without a title"
-
-
-def production_version(row: MoveRequest) -> str:
-    if isinstance(row.ended_at, datetime) and release_title(version_source(row), says_what_changed=True):
-        return f"{version(row).rstrip('.')} · since {eastern(row.ended_at, show_date=True)}"
-    return version(row)
+    return f"{version_date(row, observed_build=observed_build)} version"
 
 
 def observed_move(model: MoveRequest, product: Product, lane: str, check: LaneCheck | None) -> MoveRequest:
@@ -335,7 +351,7 @@ def offline_guidance(row: MoveRequest, *, handover: bool) -> tuple[str, bool]:
 def progress(row: MoveRequest, live: MoveRequest, confirmed_at: datetime | None, maintenance: bool) -> str:  # noqa: FBT001, RUF100
     rollback = bool(row["rollback_to_id"])
     if maintenance and rollback and retry_pending(row):
-        return f"Trying {version(row['rollback_of_id'])} again."
+        return f"Trying the {version(row['rollback_of_id'])} again."
     if row.stands in ACTIVE and not recovery_failed(row):
         return work_line(row, serving=bool(confirmed_at and not maintenance))
     return outcome_line(row, live, confirmed_at, maintenance=maintenance)
@@ -352,9 +368,11 @@ def outcome_line(row: MoveRequest, live: MoveRequest, confirmed_at: datetime | N
             "Release failed", row, failure_summary=True, target=version(row), previous=version(previous) if previous else ""
         ).reason
         if rollback and not maintenance and confirmed_at and live == previous:
-            return f"Couldn't go back. {reason} {version(live)} is still live."
+            return f"Couldn't go back. {reason} The {version(live)} is still live."
         closed = rollback and maintenance and not row.release_switch_sent and failed_to_reopen(row)
-        return f"Offline. Retry {version(previous)} or start a tested hotfix. {reason}" if closed else f"{action} failed. {reason}"
+        return (
+            f"Offline. Retry the {version(previous)} or start a tested hotfix. {reason}" if closed else f"{action} failed. {reason}"
+        )
     if row.stands == Stands.CANCELLED:
         stopped = f"{action} stopped."
         return f"{stopped} {request_problem('Check problem', row).reason}" if cancelled_with_earlier_problem(row) else stopped
@@ -447,7 +465,7 @@ class LaneRecovery(models.Model):
         if pending and release_can_retry(pending):
             retry_label = "this update"
         elif closed and closed.ids == pending.ids and rollback_can_retry(pending):
-            retry_label = version(pending["rollback_of_id"])
+            retry_label = f"the {version(pending['rollback_of_id'])}"
         elif not pending and live and fresh and fresh.serving and jobs_off(fresh) and release_can_retry(live):
             retry_label = "scheduled jobs"
         guidance, open_testing = (

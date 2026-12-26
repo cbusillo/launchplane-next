@@ -6056,7 +6056,7 @@ class TestReleaseReviews(HttpCase):
             self.assertEqual(review["decided_by_id"], self.client)
             self.assertEqual(row.search_count([("release_review_id", "=", review_number)]), 1)
 
-    def test_hotfix_target_keeps_the_tested_build_and_title_after_refresh(self) -> None:
+    def test_hotfix_target_keeps_the_tested_build_and_version_after_refresh(self) -> None:
         title = "Restore checkout"
         deployed = self._testing_request(BASELINE)
         deployed.write({"stands": Stands.DONE, "release_changes": title})
@@ -6068,7 +6068,9 @@ class TestReleaseReviews(HttpCase):
                     update={"lane": "testing", "build": deployed.build, "generation": refreshed.generation}
                 )
                 observed = Mock(active=active, serving=True)
-                self.assertEqual(hotfix_target(refreshed, self.product, observed), HotfixTarget(BASELINE, title))
+                self.assertEqual(
+                    hotfix_target(refreshed, self.product, observed), HotfixTarget(BASELINE, recovery.version(deployed))
+                )
 
     def test_held_hotfix_keeps_the_waiting_release_held(self) -> None:
         first = records(self.env, ReleaseReview).browse(self.number)
@@ -6201,7 +6203,7 @@ class TestReleaseReviews(HttpCase):
                     line = progress(failed, active, now, maintenance)
                     self.assertIn("Launchplane couldn't tell why.", line)
                     if failed == rollback and not maintenance:
-                        self.assertIn(f"Launchplane couldn't tell why. {recovery.version(active)} is still live.", line)
+                        self.assertIn(f"Launchplane couldn't tell why. The {recovery.version(active)} is still live.", line)
                     self.assertNotIn("private-postgres", line)
                     self.assertNotIn("Customer Blue", line)
                     failed.write({"answer": {"outcome": Outcome.PUBLIC_CHECK_FAILED, "error": private_error}})
@@ -6569,7 +6571,6 @@ class TestReleaseReviews(HttpCase):
 
     def test_try_again_names_the_version_and_allows_another_checked_recovery(self) -> None:
         fixture = self._rollback_fixture()
-        fixture.original["release_review_id"].changes = "Release 18"
         self._sign_in(self._director())
         with patch.object(rollback, "read_production", return_value=rollback.ProductionReading(fixture.active, True)):
             opened = self._post_rollback(fixture.original)
@@ -6614,11 +6615,11 @@ class TestReleaseReviews(HttpCase):
                 )
                 if action == "retry":
                     self.assertEqual(response.status_code, 202, response.text)
-                    self.assertIn("Release 18", response.json()["message"])
+                    self.assertIn(recovery.version(fixture.original), response.json()["message"])
                 else:
                     self.assertEqual(response.status_code, 409, response.text)
                     self.assertEqual(response.json()["code"], "cancel_too_late")
-                    self.assertIn("Release 18", response.json()["error"])
+                    self.assertIn(recovery.version(fixture.original), response.json()["error"])
                 next_attempt = self.store.take_up(number)
                 if next_attempt is None:
                     raise AssertionError("The Director could not ask Launchplane to reopen the previous version.")

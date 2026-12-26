@@ -26,7 +26,7 @@
                         <div invisible="not public_address">Website · <field name="public_address" widget="url" class="w-auto"/></div>
                         <div invisible="not site_alias">Second address · <field name="site_alias" widget="url" class="w-auto"/></div>
                     </div>
-                    <p invisible="not site_live"><strong>Running now</strong> · <field name="site_live"/></p>
+                    <p invisible="not site_live">Running the <strong><field name="site_live"/></strong></p>
                     <p role="status" invisible="not site_progress"><field name="site_progress"/></p>
                     <div groups="base.group_system" class="mb-3" role="status" invisible="not site_update">
                         <field name="site_update" class="mb-2"/>
@@ -53,17 +53,17 @@
                             <field name="site_steps" invisible="not site_steps"/>
                             <div groups="base.group_system" class="d-flex align-items-center gap-2 flex-wrap mb-2" invisible="not site_director">
                                 <button name="action_pause" type="object" string="Pause updates" invisible="releases_held"
-                                        confirm="Pause updates? You can resume them here." confirm-label="Pause updates" cancel-label="Cancel"/>
+                                        confirm="Nobody, including your agents, can put a new version live or go back until you resume." confirm-label="Pause updates" cancel-label="Cancel"/>
                                 <button name="action_resume" type="object" string="Resume updates" invisible="not releases_held"/>
                                 <field name="releases_held" invisible="1"/>
-                                <span invisible="not releases_held">Updates are paused until you resume them.</span>
-                                <span class="text-muted" invisible="releases_held">Stops new updates from going live.</span>
+                                <span invisible="not releases_held">Paused. No new versions, no going back and no key changes until you resume. Only a hotfix you start can still go live.</span>
+                                <span class="text-muted" invisible="releases_held">Stops everyone, including your agents, from putting a new version live.</span>
                             </div>
                             <p invisible="site_read">Checking updates…</p>
                             <field name="site_updates" mode="list,kanban" invisible="not site_read">
                                 <list create="0" edit="0" delete="0">
-                                    <field name="site_when" string="When" width="170px"/>
-                                    <field name="site_note" string="Update"/>
+                                    <field name="site_title" string="Version" width="170px"/>
+                                    <field name="site_note" string="What it was for"/>
                                     <field name="site_state" string="Status" width="170px" widget="badge" decoration-success="site_state == 'Running now'"/>
                                     <button name="action_back" type="object" string="Go back" class="btn-primary" invisible="id != parent.site_return"/>
                                     <button name="action_see_copy" type="object" string="See on practice copy" groups="base.group_system"
@@ -77,8 +77,7 @@
                                             <field name="site_title" class="fw-bold"/>
                                             <field name="site_state" widget="badge" decoration-success="site_state == 'Running now'"/>
                                         </div>
-                                        <field name="site_note" class="text-muted" invisible="site_note == site_title"/>
-                                        <field name="site_when" class="text-muted" invisible="site_note != site_title"/>
+                                        <field name="site_note" class="text-muted"/>
                                         <div class="d-flex flex-wrap gap-2">
                                             <button name="action_back" type="object" string="Go back" class="btn-primary" invisible="id != parent.site_return"/>
                                             <button name="action_see_copy" type="object" string="See on practice copy" groups="base.group_system"

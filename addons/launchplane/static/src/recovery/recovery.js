@@ -38,7 +38,7 @@ function recoveryAction(env, { params }) {
     const key = crypto.randomUUID();
     const cancel = _t("Cancel");
     const live = params.live
-        ? _t("%s is live now.", params.live)
+        ? _t("The %s is live now.", params.live)
         : _t("Launchplane can't tell which version is live.");
     const maintenance = _t("Site offline. Visitors see the maintenance page.");
     const current = params.maintenance ? maintenance : live;
@@ -102,7 +102,7 @@ function recoveryAction(env, { params }) {
     }
 
     if (params.decision === "hotfix") {
-        const propose = _t('This puts "%s" live before the client approves it.', params.target);
+        const propose = _t("This puts the %s live before the client approves it.", params.target);
         const check = _t("Launchplane tests this version on a copy of today's data before opening it.");
         dialogs.add(HotfixDialog, {
             title: _t("Start hotfix?"),
@@ -112,16 +112,16 @@ function recoveryAction(env, { params }) {
         });
     } else if (params.decision === "rollback") {
         const check = params.copy_data
-            ? _t("Launchplane tests %s on a copy of today's data first. Your current data is kept.", params.target)
-            : _t("Launchplane tests %s first.", params.target);
+            ? _t("Launchplane tests the %s on a copy of today's data first. Your current data is kept.", params.target)
+            : _t("Launchplane tests the %s first.", params.target);
         const visitors = params.bot
             ? _t("The bot will be offline during the switch.")
             : _t("Visitors will see “Back soon” during the switch.");
         dialogs.add(ConfirmationDialog, {
-            title: _t("Go back to %s?", params.target),
-            body: _t("Replace %s with %s? %s %s", params.live, params.target, check, visitors),
+            title: _t("Go back to the %s?", params.target),
+            body: _t("Replace the %s with the %s? %s %s", params.live, params.target, check, visitors),
             confirm: submit,
-            confirmLabel: _t("Go back to %s", params.target),
+            confirmLabel: _t("Go back to the %s", params.target),
             cancel: () => {},
             cancelLabel: cancel,
         });
@@ -137,7 +137,7 @@ function recoveryAction(env, { params }) {
     } else {
         dialogs.add(ConfirmationDialog, {
             title: _t("Stop going back"),
-            body: `${current}\n${_t("Going back to %s.", params.target)}\n\n${_t(
+            body: `${current}\n${_t("Going back to the %s.", params.target)}\n\n${_t(
                 "If you stop in time, the current version and today’s data stay in place."
             )}`,
             confirm: submit,
@@ -154,6 +154,11 @@ const LOOK_AGAIN_AFTER = 30 * 60_000;
 class WorkForm extends FormController {
     async onPagerUpdate(params) {
         await super.onPagerUpdate(params);
+        this.reloadSite();
+    }
+
+    async afterExecuteActionButton(clickParams) {
+        await super.afterExecuteActionButton(clickParams);
         this.reloadSite();
     }
 
@@ -181,7 +186,7 @@ class WorkForm extends FormController {
                     context: { site_update_reading: id },
                 });
             } catch {
-                values = { site_update: _t("Launchplane can't tell if an update is ready. Reload this page."), site_update_ready: false, site_update_request: 0 };
+                values = { site_update: _t("Launchplane can't tell if a new version is ready. Reload this page."), site_update_ready: false, site_update_request: 0 };
             }
             if (update === asked) {
                 delete values.id;
