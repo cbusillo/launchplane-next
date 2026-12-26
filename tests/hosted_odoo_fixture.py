@@ -61,8 +61,8 @@ def hosted_odoo_product(request: pytest.FixtureRequest) -> Iterator[None]:
         chosen = None if recipe is None else tuple(recipe.modules)
         bed_odoo.describe(name, public_product(description, modules=chosen))
 
-    def seed(name: str, lane: str, modules: list[str] | None = None, *, attachment: bool = True) -> None:
-        bed_odoo.seed(name, lane, modules if modules is not None else [MODULE], attachment=attachment, build=builds[RUN])
+    def seed(name: str, lane: str, modules: list[str] | None = None) -> None:
+        bed_odoo.seed(name, lane, modules if modules is not None else [MODULE], build=builds[RUN])
 
     def publisher() -> None:
         folder = shlex.quote(bed_odoo.publisher_directory())

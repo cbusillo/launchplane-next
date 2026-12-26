@@ -301,7 +301,7 @@ To roll back to an earlier Prelaunch release before going live, finish canceling
 
 For a product with a database, the invitation gate reads the source of the checked testing data serving the requested build. If its production data is more than 24 hours old, the gate queues the existing refresh unless staff hold testing. A fresh eligible testing copy is reused without a new capture. When held, the request names the tester. Clear the hold and request a refresh. The Client gets the full review window once the tested copy passes the invitation check. Undoing a rejection keeps the proof of that same copy. Acceptance saves the accepted description and checked testing proof with the production request. The worker rechecks that proof even if testing now serves a newer build.
 
-When the Director is the recorded Client, an explicit request from testing records standing acceptance for the exact tested build on both First live release and later Live releases. The same production checks and release hold apply. If staff hold stopped the testing refresh, clear the hold and request the release again.
+When the Director is the recorded Client, an explicit request from testing records standing acceptance for the exact tested build on both First live release and later Live releases. The same production checks and release hold apply. A hold stops the next change and never keeps a site closed. If staff hold stopped the testing refresh, clear the hold and request the release again.
 
 A stateless website's review binds the verified testing build and the current production release. Changing either before acceptance requires a new review. Production still requires a checked PBS backup and LXC snapshot before the switch. See [The move](#the-move) for the release checks.
 
@@ -311,11 +311,17 @@ If the release backup becomes unreadable before the merge, Launchplane reopens t
 
 To ship a temporary hotfix, the signed-in Director posts the exact tested image as `build` and the outage reason as `reason` to `/lanes/<product>/production/hotfix`, with a CSRF token and an `Idempotency-Key` header. The hotfix skips the Client calendar and uses the same testing proof, backup, and production checks. It needs an earlier Client-accepted build to return to. A hotfix can replace an after-hours release that is still waiting to start. While releases are held, the Director can confirm the current hold for one hotfix. Admission and the worker check that hold. Every other release stays on hold and a waiting release keeps its place. If the Client keeps the hotfix, the waiting release needs a new review against the new production build. After the hotfix ships, Launchplane sends the Client an Odoo inbox notice and shows the Director's reason on the review. Accept keeps the hotfix. Reject records the Client's reason and queues the same gated rollback described below. The rollback checks the earlier accepted build on current production data before opening. It requires the production snapshot and PBS backup.
 
-If a hotfix or rollback fails and the earlier build cannot reopen, the Director can start another tested hotfix from the production lane of a product with a database. The control site uses its own recovery path. Launchplane takes over after it confirms the failed release stopped, the back soon route is loaded, and the earlier release's current data is identified. It backs that data up and checks the tested build on a new copy before opening.
+If a release, hotfix or rollback leaves a database site on Back soon, the Director can start a hotfix from its production lane once the failed attempt has stopped. The same tested build can be tried again if it never switched. A build that failed in public needs a different fix. Launchplane verifies the closed route and current data, backs up the site and checks a fresh copy before switching. The control site uses its own recovery path.
+
+For a rollback, a rejected hotfix or a temporary hotfix, Launchplane stops before merging the Odoo copy if the update removed a populated table or a column with a saved value. Test a fix that keeps those fields and start a hotfix. This check cannot detect deleted records or overwritten values inside surviving columns, including edits to views. Ordinary accepted releases do not run it.
 
 A standalone rollback starts with a new request from the signed-in Director. Launchplane records who started it, and the release worker checks that record before moving production. For a Live product, the earlier release must be verified and accepted by its current Client. Launchplane refuses if there is no such release. A product in Prelaunch can roll back to an earlier verified Prelaunch release. To start, post the production request number as `number` with a CSRF token and an `Idempotency-Key` header to `/lanes/<product>/production/rollback`. The worker uses the earlier release’s recorded build digest and checks a new PBS backup and LXC snapshot. It checks the earlier build before switching and uses an overlay of today's data for a product with data. If the earlier build fails its checks, Launchplane checks and reopens the release that was serving. If it cannot reopen that release safely, visitors see the back soon page. A successful rollback supersedes the undone acceptance. Returning to that build takes a new Client decision. Repeating a completed rollback confirms what serves through the host and public check. The Director can cancel through a signed-in, CSRF-protected POST to `/requests/<number>/rollback/cancel`.
 
-If the public check fails after switching, production goes into maintenance. When there is an earlier instance, Launchplane checks it before reopening. For a product with a database, reopening also requires the candidate database's write position from the switch. If that position cannot be verified, the candidate data stays available for recovery and the request names the control administrator as next actor.
+If Launchplane cannot confirm the public page after the switch, it reads the page up to four more times. If the answer is still uncertain, the route stays open and the Director can choose **Try this release again**. The worker keeps the same request, build and data. It starts no new jobs until the public check passes.
+
+If the public check confirms a failure after switching and before jobs start, production goes back into maintenance. The earlier build can return automatically only if its checks pass and the database position is unchanged. If the position changed, repair the fault and choose **Try this release again** on the production lane. This retries the same accepted build and settings on the current data, including after a settings-only change. A PostgreSQL restart is safe for this retry when the same database and storage are verified and the log has not gone backwards. A switch recorded without a cluster ID requires the original PostgreSQL process. Missing evidence keeps the site closed.
+
+If scheduled jobs fail to start, the serving site stays open. On production choose **Try scheduled jobs again** after repair. You can also request another release, hotfix or rollback. The jobs retry only applies to the current release.
 
 The optional `database.address` sets a DNS alias on the new data set's isolated network. An accepted release that changes the alias follows the same backup and check path. The [confirmed settings decision](#decisions-for-the-rebuild) covers same-build changes separately.
 
@@ -444,8 +450,6 @@ For a data release, the worker checks a writable overlay inside the product's LX
 
 After the merge, recovery uses the earlier build on today's data. If that build cannot pass its checks on today's data, keep the site closed and let the Director decide how to recover.
 
-After a failed public check on a database release, Launchplane checks for writes since the switch before reopening the earlier build on the current data. If it cannot verify the write position, it keeps the site in maintenance and names the control administrator as next actor.
-
 ## What Launchplane stores
 
 1. **What people decided:** product descriptions, Clients, settings and secrets, preview approvals, release decisions, and answers to questions.
@@ -457,6 +461,10 @@ Launchplane stores neither what runs now nor what should run. The status page co
 ## What Launchplane asks of a product
 
 Each kind supplies its update, its quiet and active checks, and the scrub and independent check for copied data. The quiet check runs with outbound connections closed. The active check runs with the connections the lane uses. Both checks only look and cause no effects outside. A product with no outside connections may use the same check for both.
+
+Launchplane sets `PLATFORM_INSTANCE` on every site container, including jobs, first installs and updates. Production gets `prod`, testing gets `testing`, and every other lane gets `preview`. Product settings cannot override it. An update preparing production data gets `prod` even while isolated. A testing copy gets `testing` from its first cleanup step. A takeover practice runs only a database.
+
+Before switching, Launchplane reads the word back from the candidate's container. If it is missing or wrong, the switch stops. A site already serving before this check was introduced can still reopen. The word describes the lane the container was created for. Copying a server by hand would copy that word too.
 
 ## Who uses it
 

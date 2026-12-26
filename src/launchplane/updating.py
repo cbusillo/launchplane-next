@@ -28,6 +28,7 @@ MOST_DELETIONS: Final = 2
 COPIED_FROM: Final = "Kept: the lane's data was copied from it by an earlier release."
 MODULE_UPDATE_SUFFIX: Final = "-update"
 FAILED_TO_REOPEN: Final = "The previous version couldn't run on today's data."
+STAYS_CLOSED: Final = "The site stays closed on its current data. Start a hotfix from the production lane."
 type Decided = plan.Step[MoveResult] | plan.StepBack | steps.CannotPutBack
 
 
@@ -81,15 +82,16 @@ def candidate_step(move: Move, copy: DataSet) -> steps.Action | Stop:
         if isinstance(scope, steps.ReadOdooUpdate):
             return scope
         if scope:
+            container = f"{move.fresh.container}{MODULE_UPDATE_SUFFIX}"
             return steps.Update(
-                move.target, f"{move.fresh.container}{MODULE_UPDATE_SUFFIX}", use, Odoo.update_command(scope), move.generation
+                move.target, container, use, Odoo.update_command(scope), move.generation, keep_fields=move.replacing_unhealthy
             )
     return plan.private_destination_step(move, use) or steps.StartInstance(move.target, move.fresh.container, use, move.generation)
 
 
 # What the release started on the copy goes first, through the gate, and the copy's server stops. Then the lane comes
 # back as it does after a copy, and what the candidate refused is not taken for a refusal of the instance that comes back.
-def back_step(move: Move, of: Copying) -> steps.Action | Stop:
+def back_step(move: Move, of: Copying) -> Decided:
     copy = of.copy
     own = sorted((each for each in move.lane.instances if each.generation == move.generation), key=lambda each: each.container)
     if own:
@@ -107,24 +109,41 @@ def back_step(move: Move, of: Copying) -> steps.Action | Stop:
         if copy and copy.release_copy and copy.overlay_state == "absent" and not copy.storage_error and copy.writers_stopped
         else None
     )
-    return bring_back_for_release(
-        restore,
-        require_director_after_failure=move.replacing_unhealthy or (copy is not None and copy.overlay_state == "merged"),
-        unchanged_data=unchanged_data,
-    )
+    if move.source_stays_closed:
+        return maintenance.next_to_stop(move.lane) or closed_answer(move)
+    return bring_back_for_release(move, restore, unchanged_data=unchanged_data)
 
 
-def bring_back_for_release(
-    of: Copying, *, require_director_after_failure: bool, unchanged_data: str | None = None
-) -> steps.Action | Wait:
+# The instance behind Back soon is the one this request replaces, so it is never opened again. A cancel ends as one.
+def closed_answer(move: Move) -> Decided:
+    if move.gate.verdict is Verdict.ABANDONED:
+        return plan.put_back_or_what_is_left(move.judged, move.generation)
+    refused = next((each for each in move.done if isinstance(each, steps.CheckRefused | steps.StartRefused)), None)
+    why = given_up(move) or (refused.report if refused else None)
+    switched = move.gate.verdict is Verdict.COMMITTED
+    outcome = Outcome.PUBLIC_CHECK_FAILED if switched else Outcome.CHECK_FAILED if refused else Outcome.NOT_UPDATED
+    return Done(move.answer(outcome=outcome, error=f"{why or 'The public check failed.'} {STAYS_CLOSED}"))
+
+
+def bring_back_for_release(move: Move, of: Copying, *, unchanged_data: str | None = None) -> Decided:
     restore = copying.bring_back(of, unchanged_data=unchanged_data)
-    if (
-        require_director_after_failure
-        and isinstance(restore, Wait)
-        and any(isinstance(event, steps.CheckRefused | steps.StartRefused | steps.BackgroundServiceRefused) for event in of.done)
+    if not isinstance(restore, Wait) or not any(
+        isinstance(event, steps.CheckRefused | steps.StartRefused | steps.BackgroundServiceRefused) for event in of.done
     ):
-        return steps.OperatorWait(FAILED_TO_REOPEN)
-    return restore
+        return restore
+    merged = (copy := of.copy) is not None and copy.overlay_state == "merged"
+    if (
+        merged
+        and move.backup_registration
+        and move.gate.verdict is Verdict.NONE
+        and not (move.requested_rollback or move.settings_only or move.target.product == CONTROL_PRODUCT)
+    ):
+        return closed_answer(move)
+    if move.gate.verdict is Verdict.COMMITTED:
+        return (
+            steps.OperatorWait(FAILED_TO_REOPEN) if move.replacing_unhealthy or move.target.product == CONTROL_PRODUCT else restore
+        )
+    return steps.OperatorWait(FAILED_TO_REOPEN) if move.target.lane == "production" or merged else restore
 
 
 def update_outcome_is_unknown(move: Move, copy: DataSet) -> bool:
@@ -282,9 +301,11 @@ def merge_step(move: Move, of: Copying, copy: DataSet, cancel: steps.Cancel | No
     refused = any(
         isinstance(event, steps.CheckRefused | steps.StartRefused) and event.container in own_parts(move) for event in move.done
     )
-    if refused or move.destination_refusal or (applying_testing_settings(move) and given_up(move)):
+    can_go_back = applying_testing_settings(move) or move.source_stays_closed
+    if refused or move.destination_refusal or (can_go_back and given_up(move)):
         return back_step(move, of)
-    return on_plain_data(move, of, copy, source)
+    step = on_plain_data(move, of, copy, source)
+    return GiveUp(step.reason) if type(step) is Stop and move.source_stays_closed else step
 
 
 def on_plain_data(move: Move, of: Copying, copy: DataSet, source: DataSet) -> Decided:
@@ -385,22 +406,10 @@ def finish_step(move: Move, cancel: steps.Cancel | None) -> Decided:
             return steps.AwaitRoute(move.lane.web_address, None)
     if protected and route.installed_by.partition(" ")[0] == move.generation and route.written != move.gate.candidate:
         return finish_release_rollback(move)
-    if (
-        move.adoption_data
-        and route.installed_by.partition(" ")[0] == move.generation
-        and route.written == move.gate.candidate
-        and (failure := move.lane.web_address_failure)
-    ):
-        rereads = sum(isinstance(event, steps.ReadPageAgain) for event in move.done)
-        if rereads < (4 if failure.unconfirmed else 1):
-            return steps.ReadPageAgain(failure.why, once=True)
-        return steps.EditRoute(
-            move.lane.web_address, BACK_SOON, route.installed, was=move.gate.candidate, public_host=move.public_host
-        )
     step = plan.decide_move(move, cancel)
     if isinstance(step, Done) and isinstance(step.answer, MoveResult) and step.answer.outcome is Outcome.PUBLIC_CHECK_FAILED:
         serving = move.instance(move.gate.candidate)
-        if protected and not (serving and plan.jobs_were_started(move, serving)):
+        if protected and not (serving and plan.jobs_require_service(move, serving)):
             return steps.EditRoute(
                 move.lane.web_address,
                 BACK_SOON,
@@ -408,7 +417,7 @@ def finish_step(move: Move, cancel: steps.Cancel | None) -> Decided:
                 was=route.written,
                 private=move.product.single_instance,
                 bridge=move.product.bridge_sources,
-                public_host=move.previous_public_host,
+                public_host=move.public_host if move.placed_data else move.previous_public_host,
             )
         return step
     return (old_copy_step(move) or step) if isinstance(step, Done) else step
@@ -442,13 +451,13 @@ def finish_release_rollback(move: Move) -> Decided:
                 error=f"The public check failed.{preserved_data} The original instance is back in service.",
             )
         )
-    if move.adoption_data:
+    if move.placed_data:
         refused = any(
             isinstance(event, steps.CheckRefused | steps.StartRefused)
             or (isinstance(event, steps.EditRoute) and event.to == BACK_SOON)
             for event in move.done
         )
-        return hold_adoption(move) if refused else reopen_adoption(move)
+        return hold_winner(move) if refused else reopen_winner(move)
     if move.first_production:
         return undo_first_release(move)
     if not move.product.guest_backup_only and not move.rollback_verified:
@@ -498,33 +507,63 @@ def reopen_original(move: Move) -> Decided:
         running = next((part for part in copy.databases if part.state is not InstanceState.STOPPED), None)
         if running is not None:
             return steps.StopDatabase(running.container)
-    return bring_back_for_release(
-        frozen, require_director_after_failure=move.replacing_unhealthy or move.target.product == CONTROL_PRODUCT
+    if move.source_stays_closed:
+        return maintenance.next_to_stop(move.lane) or closed_answer(move)
+    return bring_back_for_release(move, frozen)
+
+
+def other_writers(move: Move, candidate: RunningInstance, data: DataSet) -> bool:
+    old = move.original_instance
+    lane = move.lane
+    if old and old.data_set != data.data_set:
+        return True
+    if any(part != candidate and (part != old or part.state != InstanceState.STOPPED) for part in lane.instances):
+        return True
+    owners = {(candidate.container, candidate.generation)}
+    if old is not None:
+        owners.add((old.container, old.generation))
+    if any(
+        part.state != InstanceState.STOPPED or (part.instance, part.generation) not in owners for part in lane.background_services
+    ):
+        return True
+    return any(
+        other != data and not (other.is_offline_release_copy(data.data_set) or (lane.keeps_data(other) and other.writers_stopped))
+        for other in lane.data_sets
     )
 
 
-def reopen_adoption(move: Move) -> Decided:
+def reopen_winner(move: Move) -> Decided:
     lane = move.lane
     candidate = move.instance(move.gate.candidate)
-    data = lane.data_set(move.adoption_data)
+    data = lane.data_set(move.placed_data)
     if (
         candidate is None
-        or (candidate.generation, candidate.build, candidate.data_set, candidate.settings_revision)
-        != (move.generation, move.target.build, move.adoption_data, move.target.settings_revision)
-        or candidate.other_image
         or data is None
         or len(data.databases) != 1
-        or len(lane.instances) != 1
-        or len(lane.data_sets) != 1
-        or lane.route.public_host != move.public_host
+        or data.copy_of
+        or data.initializer
+        or data.set_aside
+        or other_writers(move, candidate, data)
+        or move.judged.of_kind(Kind.NOT_QUIET)
+        or not lane.route.back_soon_runs
+        or lane.route.public_host not in (move.public_host, move.previous_public_host)
+        or move.destination_refusal
+        or any(problem.kind not in (Kind.STOPPED, Kind.NOT_RUNNING) for problem in move.judged.about_instance(candidate))
     ):
         return steps.OperatorWait("The new site and its data could not be verified. The route stays closed.")
     use = plan.prepared(move.judged, data.data_set, None, move.product, move.done)
     if not isinstance(use, DataSetUse):
-        return use or steps.OperatorWait("The new site's database could not be prepared. The route stays closed.")
-    start = steps.StartStopped(candidate.container)
-    if candidate.state == InstanceState.STOPPED and start not in move.done:
-        return start
+        refused = steps.OperatorWait("The new site's database could not be verified. The route stays closed.")
+        return (
+            use
+            if isinstance(use, steps.AwaitDatabase) or (move.first_production and isinstance(use, steps.StartDatabase))
+            else refused
+        )
+    if candidate.state != InstanceState.RUNNING:
+        start = steps.StartStopped(candidate.container)
+        failed = steps.OperatorWait("The checked site could not stay running. The route stays closed.")
+        restart = start if candidate.state == InstanceState.STOPPED else steps.StopPart(candidate.container)
+        return failed if start in move.done else restart
     check = plan.move_check(move, candidate)
     if not plan.is_checked(candidate, check, move.done):
         return check
@@ -541,12 +580,12 @@ def reopen_adoption(move: Move) -> Decided:
     )
 
 
-def hold_adoption(move: Move) -> Decided:
+def hold_winner(move: Move) -> Decided:
     lane = move.lane
     own = [part for part in (*lane.background_services, *lane.instances) if part.generation == move.generation]
     if running := next((part for part in own if part.state is not InstanceState.STOPPED), None):
         return steps.StopPart(running.container)
-    data = lane.data_set(move.adoption_data)
+    data = lane.data_set(move.placed_data) if move.first_production else None
     if data and (database := next((part for part in data.databases if part.state is not InstanceState.STOPPED), None)):
         return steps.StopDatabase(database.container)
     for event in reversed(move.done):
@@ -654,10 +693,32 @@ def recover_guest_rollback(move: Move, *, cancelling: bool) -> Decided | None:
     )
 
 
+def winner_refusal(move: Move, inspect: Callable[[DataSet], DataSet]) -> steps.OperatorWait | None:
+    route = move.lane.route
+    candidate = move.instance(move.gate.candidate)
+    if (
+        candidate is None
+        or (candidate.generation, candidate.build, candidate.data_set, candidate.settings_revision)
+        != (move.generation, move.target.build, move.placed_data, move.target.settings_revision)
+        or candidate.other_image
+        or candidate.is_update
+    ):
+        return steps.OperatorWait("Could not verify the switched site, its settings and its data.")
+    if route.in_maintenance:
+        data = move.lane.data_set(move.placed_data)
+        if route.installed_by.partition(" ")[0] != move.generation or data is None or not inspect(data).storage_ready:
+            return steps.OperatorWait("Could not verify the current production storage. The route stays closed.")
+    return None
+
+
 def decide(move: Move, cancel: steps.Cancel | None = None, inspect: Callable[[DataSet], DataSet] = lambda found: found) -> Decided:
     route = move.lane.route
     if move.gate.verdict is Verdict.COMMITTED:
+        if move.placed_data and (refusal := winner_refusal(move, inspect)):
+            return refusal
         return finish_step(move, cancel)
+    if move.placed_data and not move.first_production:
+        return steps.OperatorWait("The release gate could not confirm the new site. The route stays closed.")
     recovering = route.in_maintenance and route.installed_by.partition(" ")[0] == move.generation
     if (
         move.requested_rollback
@@ -734,6 +795,14 @@ def check_source_attachment(move: Move, active: RunningInstance | None) -> steps
     return None
 
 
+# A closed release can leave its stopped predecessor beside the instance that holds the data. Only that instance is copied.
+def stale_sibling(lane: LaneReading, source: str) -> steps.Retire | None:
+    siblings = [part.container for part in lane.instances if part.container != source]
+    services = [part.container for part in lane.background_services if part.instance in siblings]
+    stale = (services or siblings)[:1]
+    return steps.Retire(stale[0]) if stale else None
+
+
 def begin_update(move: Move, of: Copying, protected: bool, settings_move: bool, cancel: steps.Cancel | None) -> Decided:
     receiving = move.instance(move.lane.route.written)
     if move.closed_generation:
@@ -743,7 +812,12 @@ def begin_update(move: Move, of: Copying, protected: bool, settings_move: bool, 
             or move.lane.route.installed_by.partition(" ")[0] != move.closed_generation
         ):
             return Stop("Production changed before the hotfix could take over. Check the lane and try again.")
-        return copying.begin_closed(on_original(of, move), move.original_instance.container)
+        source = move.original_instance.container
+        return (
+            maintenance.next_to_stop(move.lane)
+            or stale_sibling(move.lane, source)
+            or copying.begin_closed(on_original(of, move), source)
+        )
     if protected and receiving is None:
         return Stop("Production has no serving data to back up before this release.")
     if settings_move:
@@ -754,10 +828,7 @@ def begin_update(move: Move, of: Copying, protected: bool, settings_move: bool, 
         receiving.build == move.target.build
         and not settings_move
         and not move.first_live_release
-        and (
-            not protected
-            or (receiving.settings_revision == move.target.settings_revision and move.lane.route.public_host == move.public_host)
-        )
+        and (not protected or (receiving.settings_revision == move.target.settings_revision and move.same_address))
     ):
         return plan.decide_move(move, cancel)
     if protected and backup_facts(move, receiving.data_set) is None:

@@ -35,6 +35,7 @@ from launchplane.docker_answers import (
 from launchplane.host_secrets import SECRET_VARIABLES_LABEL, logins_held
 from launchplane.instance import (
     LANE_NETWORK,
+    SITE_LANE_VARIABLE,
     DataSet,
     DataSetDatabase,
     DataSetUse,
@@ -46,8 +47,8 @@ from launchplane.instance import (
     OnHost,
     ProxySeen,
     Reading,
-    RunningBackgroundService,
     Unread,
+    live_network,
     odoo_private_mount,
 )
 from launchplane.job_egress import EGRESS_STAMP, egress_name, egress_revision
@@ -87,6 +88,44 @@ def test_a_testing_credential_is_scoped_to_its_lane_and_registered_for_redaction
     (private / "other").symlink_to(private.parent / "other" / "credential")
     with pytest.raises(ContainerHostRefused, match="outside"):
         host.read_testing_secrets(TARGET, {"SETTING": "other"})
+
+
+@pytest.mark.parametrize(
+    ("lane", "says"),
+    [("production", "prod"), ("testing", "testing"), ("preview-7", "preview"), ("prod", "preview"), ("PRODUCTION", "preview")],
+)
+def test_every_part_of_a_site_says_its_own_lane_and_only_the_production_lane_says_it_is_live(lane: str, says: str) -> None:
+    docker = RecordingDocker()
+    host = database_made(docker)
+    host.logins = Mock(make=Mock(return_value={}), given_to=Mock(return_value={}))
+    target = TARGET.model_copy(update={"lane": lane, "run": replace(TARGET.run, environment={SITE_LANE_VARIABLE: "prod"})})
+    host.start_instance(target, WEB, None)
+    host.start_background_service(target, WEB, None, ["work"])
+    update = f"{WEB}-update"
+    host.read_testing_secrets = Mock(return_value={SITE_LANE_VARIABLE: "prod"})
+    secrets = {SITE_LANE_VARIABLE: "lane"} if lane == "testing" else {}
+    host.run_once(Update(target, update, LINK, ("update",), setting_secrets=secrets))
+
+    parts = (WEB, f"{WEB}-background-service", update)
+    assert {given_to(docker, part)[SITE_LANE_VARIABLE] for part in parts} == {says}
+    assert host.site_lane_said_by(WEB) == says
+
+
+def test_a_private_job_setting_cannot_replace_the_lane_a_site_says(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LAUNCHPLANE_PRODUCTION_SETTINGS_DIR", str(tmp_path))
+    folder = tmp_path / TARGET.product / "production"
+    folder.mkdir(parents=True)
+    (folder / "lane").write_text("testing")
+    jobs = OdooJobs(lane="production", settings={SITE_LANE_VARIABLE: "lane"})
+    target = TARGET.model_copy(update={"lane": "production", "run": replace(TARGET.run, jobs=jobs)})
+    docker = RecordingDocker()
+    host = database_made(docker)
+    host.logins = Mock(make=Mock(return_value={}), given_to=Mock(return_value={}))
+    host.start_instance(target, WEB, LINK)
+    host.start_background_service(target, WEB, replace(LINK, files="files"), ["work"], GENERATION)
+    word = given_to(docker, BACKGROUND_SERVICE)[SITE_LANE_VARIABLE]
+    assert word == "prod"
+    assert word not in host.read_secrets()
 
 
 def test_a_bundle_selection_without_files_does_not_mount_a_volume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -256,6 +295,29 @@ def test_inventory_keeps_private_mounts_without_counting_them_as_data_set_volume
     assert data.files == ("files-d1",)
     with pytest.raises(ContainerHostError, match=r"no launchplane\.data-set label"):
         read([web], volumes=[volume | {"Name": "unowned-private"}])
+
+
+def test_reopening_keeps_the_cluster_and_progress_across_a_restart() -> None:
+    saved = "database 42|1.0|99"
+    assert container_host.can_reopen_database(saved, "database 42|2.0|100")
+    assert container_host.can_reopen_database(saved, "database 42|2.0|99")
+    assert not container_host.can_reopen_database(saved, "database 42|2.0|98")
+    assert not container_host.can_reopen_database(saved, "database 43|2.0|100")
+    assert not container_host.can_reopen_database(saved, "another 42|2.0|100")
+    assert not container_host.can_reopen_database("database 1.0|0/63", "database 42|2.0|100")
+
+
+def test_control_upgrade_can_resume_an_old_position_only_on_the_same_database_process() -> None:
+    saved = "database 1.0|1/63"
+    offset = 2**32 + 99
+    unchanged = f"database 42|1.0|{offset}"
+    written = f"database 42|1.0|{offset + 1}"
+    assert container_host.position_at_switch(saved, unchanged) == unchanged
+    assert container_host.position_at_switch(saved, written) != written
+    assert container_host.can_reopen_database(saved, written)
+    assert not container_host.can_reopen_database(saved, f"database 42|1.0|{offset - 1}")
+    assert not container_host.can_reopen_database(saved, f"other 42|1.0|{offset}")
+    assert not container_host.can_reopen_database(saved, f"database 42|2.0|{offset}")
 
 
 def test_a_stopped_database_is_read_with_how_it_exited_so_a_killed_one_is_told_from_a_clean_stop() -> None:
@@ -1455,7 +1517,6 @@ def test_production_jobs_use_their_pair_and_private_settings_only(tmp_path: Path
     monkeypatch.setenv("LAUNCHPLANE_PRODUCTION_SETTINGS_DIR", str(tmp_path))
     product = TK.model_dump(mode="json")
     product["odoo"]["production_jobs"] = {
-        "connections": {"mail": {"hostname": "relay.example", "address": "10.0.0.2", "private": True, "port": 2525}},
         "settings": {"FIXTURE_TOKEN": "feed-v1"},
     }
     description = Product.model_validate(product)
@@ -1464,7 +1525,10 @@ def test_production_jobs_use_their_pair_and_private_settings_only(tmp_path: Path
     host = ContainerHost(RecordingDocker().as_client(), "test")
     run = Mock()
     monkeypatch.setattr(host, "run_part", run)
-    egress = Mock(return_value="jobs-egress")
+    uplink = live_network("shop-web")
+    website = Mock(attrs={"NetworkSettings": {"Networks": {uplink: {}}}})
+    monkeypatch.setattr(host.client.containers, "get", Mock(return_value=website))
+    egress = Mock()
     monkeypatch.setattr(host, "ensure_egress", egress)
 
     host.start_background_service(target, "shop-web", use, list(JOBS_COMMAND))
@@ -1472,41 +1536,51 @@ def test_production_jobs_use_their_pair_and_private_settings_only(tmp_path: Path
     options = run.call_args.args[0]
     jobs = target.run.jobs
     assert jobs is not None
-    egress.assert_called_once_with(options.container, jobs.endpoints, verify_routes=True)
+    egress.assert_not_called()
     assert options.volumes == {use.files: FILES_PATH}
-    assert set(options.networks) == {use.network, "jobs-egress"}
+    assert set(options.networks) == {use.network, uplink}
     assert options.environment["FIXTURE_TOKEN"] == private_value
     assert "FIXTURE_TOKEN" in options.labels[SECRET_VARIABLES_LABEL]
     for lane in ("production", "testing", "preview-1"):
         web = host.instance_options(target.model_copy(update={"lane": lane, "run": description.run_for(lane)}), "web", use, None)
         assert "FIXTURE_TOKEN" not in web.environment
-        assert "jobs-egress" not in web.networks
+        assert uplink not in web.networks
     with pytest.raises(ContainerHostRefused):
         host.start_background_service(target.model_copy(update={"lane": "testing"}), "shop-test", use, list(JOBS_COMMAND))
 
 
-def test_production_inventory_reports_when_the_jobs_egress_helper_disappears(monkeypatch: pytest.MonkeyPatch) -> None:
-    docker = RecordingDocker()
-    host = ContainerHost(docker.as_client(), "test")
-    name = "shop-production-background-service"
-    egress_network = egress_name(name)
-    job = RunningBackgroundService(
-        product="shop",
-        lane="production",
-        build="shop:a",
-        container=name,
-        state=InstanceState.RUNNING,
-        networks=(DATA_SET_NETWORK, egress_network),
-        running_for_seconds=60,
-        instance="shop-production",
-    )
-    listing = Mock(return_value=[container(egress_network, "egress", [egress_network])])
-    monkeypatch.setattr(docker.api, "containers", listing)
+@pytest.mark.parametrize("problem", ["internal", "no gateway", "none"])
+def test_live_network_is_checked_and_retired_with_its_website(problem: str) -> None:
+    client = Mock()
+    host = ContainerHost(client, "test")
+    name = "shop-production-web"
+    uplink = live_network(name)
+    attached: dict[str, dict[str, str]] = {}
+    labels = host.instance_options(TARGET.model_copy(update={"lane": "production"}), name, None, None).labels
+    web = Mock(labels=labels, attrs={"NetworkSettings": {"Networks": attached}})
+    client.containers.get.return_value = web
+    bridge = client.networks.get.return_value
+    bridge.attrs = {"Internal": problem == "internal"}
 
-    [healthy] = host.read_jobs_egress([job])
-    listing.return_value = []
-    [disconnected] = host.read_jobs_egress([job])
+    def connect(part: object) -> None:
+        assert part is web
+        attached[uplink] = {"Gateway": "" if problem == "no gateway" else "gateway"}
 
-    assert healthy.egress_running is True
-    assert disconnected.egress_running is False
-    assert disconnected.state == healthy.state
+    bridge.connect.side_effect = connect
+    if problem == "none":
+        host.connect_live(name)
+        host.connect_live(name)
+        bridge.connect.assert_called_once_with(web)
+    else:
+        with pytest.raises(ContainerHostRefused, match=r"internal|gateway"):
+            host.connect_live(name)
+
+    def remove_bridge() -> None:
+        web.stop.assert_called_once()
+        web.remove.assert_not_called()
+
+    bridge.remove.side_effect = remove_bridge
+    host.retire_instance(name)
+    web.remove.assert_called_once()
+    bridge.remove.assert_called_once()
+    client.networks.get.assert_called_with(uplink)

@@ -12,7 +12,7 @@ from requests import ConnectionError
 from launchplane.container_host import RUN_ONCE_DEADLINE_SECONDS, ContainerHost
 from launchplane.data_set import RULES_AS_READ
 from launchplane.docker_answers import EVENTS_LABEL, CommandResult, ContainerHostError, ContainerHostRefused, RollbackAddonsMissing
-from launchplane.instance import DataSet, DataSetUse, LaneBuild
+from launchplane.instance import SITE_LANE_VARIABLE, DataSet, DataSetUse, LaneBuild
 from launchplane.odoo import FILES_PATH, UPDATE_DEADLINE_SECONDS, Odoo
 from launchplane.proxy import CheckFailed
 from launchplane.steps import ReadOdooUpdate, Update
@@ -129,7 +129,8 @@ def test_an_odoo_instance_is_started_by_the_kinds_command_as_its_user_on_its_fil
 def test_a_build_that_starts_by_itself_is_given_no_command_user_or_volume_also_on_a_data_set_with_files() -> None:
     command, options = made_from(TARGET, ON_D1)
     assert (command, options["user"], options["volumes"]) == (None, None, {})
-    assert set(cast("dict[str, str]", options["environment"])) == {"PGHOST", "PGPORT", "PGDATABASE", "PGUSER", "PGPASSWORD"}
+    login = {"PGHOST", "PGPORT", "PGDATABASE", "PGUSER", "PGPASSWORD"}
+    assert set(cast("dict[str, str]", options["environment"])) == login | {SITE_LANE_VARIABLE}
 
 
 UPDATE = list(Odoo.update_command(("tk_website",)))

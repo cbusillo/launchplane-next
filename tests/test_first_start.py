@@ -3,13 +3,12 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, call
 
 import pytest
-from pydantic import ValidationError
 
 from launchplane.act import Lanes, ReleaseWriteCheck, Stopped
 from launchplane.container_host import ContainerHost, data_set_labels
 from launchplane.data_set import FIRST_SET_UP_SCRIPT, SET_UP_COMPLETE, SET_UP_PATH, SET_UP_SCRIPT
 from launchplane.docker_answers import GENERATION_LABEL, PART_LABEL, CommandResult, ContainerHostError, ContainerHostRefused
-from launchplane.instance import InstanceState, LaneBuild, new_generation, web_address_of
+from launchplane.instance import SITE_LANE_VARIABLE, InstanceState, LaneBuild, new_generation, web_address_of
 from launchplane.judge import Work
 from launchplane.product import Product
 from launchplane.record import Event, Kept, Request, Stands
@@ -18,20 +17,12 @@ from launchplane.telling import NOBODY, Witness
 from launchplane.worker import Worker
 from tests.bed_odoo import ADMIN_PASSWORD
 from tests.given_secrets import GivenSecrets
-from tests.odoo_product import ATTACHMENT, ATTACHMENT_BYTES, TK, first_start_product
+from tests.odoo_product import TK, first_start_product
 from tests.pretend_host import D1, EARLIER, GENERATION, SINCE, Given, lanes_on
 from tests.recorded_git_host import RUN
 from tests.recording_docker import RecordingContainer, RecordingDocker
-from tests.test_container_host import read
+from tests.test_container_host import given_to, read
 from tests.test_odoo_kind import BUILD_A, D1_WITH_FILES, OLD_WITH_FILES, SERVING
-
-
-def test_a_description_can_supply_the_bytes_its_unattended_first_start_checks() -> None:
-    product = first_start_product()
-    assert product.odoo is not None and product.odoo.first_start is not None
-    assert product.odoo.first_start.attachment == ATTACHMENT_BYTES
-    with pytest.raises(ValidationError, match="SHA-256"):
-        first_start_product(b"other bytes")
 
 
 @pytest.mark.parametrize("product", [first_start_product(), TK, Product()], ids=["opt-in", "legacy", "website"])
@@ -50,19 +41,28 @@ def test_only_an_opted_in_first_move_initializes_before_web_and_repeats_leave_it
     assert not actions
 
 
-def test_factory_password_is_gone_when_the_attachment_and_completion_row_commit() -> None:
+def test_the_first_install_gets_the_lane_before_it_creates_site_content(monkeypatch: pytest.MonkeyPatch) -> None:
+    docker = RecordingDocker()
+    host = ContainerHost(docker.as_client(), "bed")
+    monkeypatch.setattr(host, "run_in", Mock(return_value=CommandResult(0, "")))
+    host.logins.make = Mock(return_value={})
+    step = Initialize(BUILD_A, D1_WITH_FILES, ("install",))
+    host.run_initializer(step, "install", "database", Witness(cancel_asked=lambda: True))
+    assert given_to(docker, "install")[SITE_LANE_VARIABLE] == "testing"
+
+
+def test_factory_password_is_gone_when_the_completion_row_commits() -> None:
     odoo = first_start_product().odoo
     assert odoo is not None
     transaction = odoo.initialize("one")[-1].split("<<'ODOO'\n")[1].removesuffix("ODOO\n")
     env = MagicMock()
     factory = SimpleNamespace(password=ADMIN_PASSWORD)
-    attachment, parameters = Mock(), Mock()
+    parameters = Mock()
     env.ref.return_value = factory
-    env.__getitem__.side_effect = {"ir.attachment": attachment, "ir.config_parameter": parameters}.__getitem__
+    env.__getitem__.side_effect = {"ir.config_parameter": parameters}.__getitem__
 
     def commit() -> None:
         assert factory.password != ADMIN_PASSWORD
-        attachment.create.assert_called_once_with({"name": ATTACHMENT, "raw": ATTACHMENT_BYTES})
         parameters.set_str.assert_called_once_with("launchplane.first_start", "one")
 
     env.cr.commit.side_effect = commit

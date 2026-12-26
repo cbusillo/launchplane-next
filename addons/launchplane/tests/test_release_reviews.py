@@ -36,7 +36,6 @@ import launchplane.act as act
 import launchplane.git_host as git_host
 import launchplane.instance as instance
 from launchplane.act import (
-    AdoptionRecoveryWaiting,
     Cancelled,
     CouldNotPutBack,
     HostBackupWaiting,
@@ -44,6 +43,7 @@ from launchplane.act import (
     NeedsOperator,
     OutsideWriterWaiting,
     RefreshWaiting,
+    ReleaseRecoveryWaiting,
     ReturnedToLegacy,
     Stopped,
     Take,
@@ -93,6 +93,7 @@ from launchplane.record import (
     key_digest,
     put_back_told,
 )
+from launchplane.running import InstanceAnswer
 from launchplane.secret_boundary import JsonValue
 from launchplane.sizing import SIZE_SETTING
 from launchplane.steps import (
@@ -108,14 +109,15 @@ from launchplane.steps import (
     Switch,
     Switched,
 )
-from launchplane.telling import NOBODY, PREVIOUS_RESTART_EXHAUSTED, Witness
-from launchplane.updating import FAILED_TO_REOPEN
+from launchplane.telling import CHECK_SAVED_FIELDS, NOBODY, PREVIOUS_RESTART_EXHAUSTED, Witness
+from launchplane.updating import FAILED_TO_REOPEN, NOT_FINISHED
 from launchplane.worker import Worker, of_every_attempt
 
 from .. import (
     event_intake,
     hotfix,
     moves,
+    operations,
     preview_idle,
     production_secrets,
     recovery,
@@ -127,7 +129,7 @@ from .. import (
 )
 from .. import inventory as monitor
 from .. import models as lane_models
-from ..backup_work import ProductionStorage
+from ..backup_work import ProductionStorage, holds_current_data, never_switched
 from ..backups import (
     AcceptedRelease,
     AdoptionInvitation,
@@ -144,16 +146,24 @@ from ..boundary import process_secrets
 from ..controllers import current
 from ..home import LaneCheck, Observed, request_problem
 from ..hosts import Host
-from ..moves import cancellation_permission
+from ..moves import can_park_held_release, cancellation_permission
 from ..operations import Call, Operation, Reply, perform_for_actor
-from ..recovery import HotfixTarget, LaneRecovery, hotfix_target, progress
+from ..recovery import HotfixTarget, LaneRecovery, hotfix_target, maintenance_request, progress
 from ..release_reviews import ReleaseReading, ReviewNotReady
 from ..reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
 from ..requests import AttemptRecord, EventRecord, MoveRequest, client_time, records
 from ..reviews import RELEASE_REJECTED, ReleaseReview
 from ..self_move import BedLanes, InvitationRefresh, release_backup_check
 from ..snapshot_retention import prune_snapshots
-from ..store import NO_EARLIER_ACCEPTANCE, RequestStore, is_testing_held, lock_requests, set_testing_hold, try_lane_turn
+from ..store import (
+    KEEPS_HOTFIX,
+    NO_EARLIER_ACCEPTANCE,
+    RequestStore,
+    is_testing_held,
+    lock_requests,
+    set_testing_hold,
+    try_lane_turn,
+)
 from .test_boundary import reader_key
 
 BUILD = f"fixture@sha256:{'a' * 64}"
@@ -559,8 +569,8 @@ class TestReleaseReviews(HttpCase):
             self.store.end(
                 taken.attempt,
                 Stands.FAILED,
-                {"outcome": Outcome.NOT_UPDATED, "container_receiving_visitors": original, "error": RELEASE_HELD},
-                RELEASE_HELD,
+                {"outcome": Outcome.NOT_UPDATED, "container_receiving_visitors": original, "error": NOT_FINISHED},
+                NOT_FINISHED,
                 decided=Verdict.NONE,
             )
             retry: MoveRequest = row["replaced_by_id"]
@@ -963,7 +973,7 @@ class TestReleaseReviews(HttpCase):
                 lanes.adopt_on_host(production, source, target, accepted, proof, witness)
             reopen.assert_called_once_with(production, proof, witness)
 
-    def test_committed_adoption_keeps_recovery_available_after_a_storage_refusal(self) -> None:
+    def test_committed_release_keeps_recovery_available_after_a_storage_refusal(self) -> None:
         product = "live-adoption-fixture"
         witness = Witness(generation=instance.new_generation(), attempt=2)
         route = LaneRoute(
@@ -990,7 +1000,7 @@ class TestReleaseReviews(HttpCase):
             patch.object(lanes, "stop_adoption_candidate") as stop,
             patch.object(lanes, "reopen_legacy") as reopen,
         ):
-            with cast(TestCase, self).assertRaisesRegex(AdoptionRecoveryWaiting, "source volume.*Try this release again"):
+            with cast(TestCase, self).assertRaisesRegex(ReleaseRecoveryWaiting, "source volume.*Try this release again"):
                 lanes.adopt_on_host(production, lanes.scratch, target, accepted, proof, witness)
             stop.assert_called_once()
             reopen.assert_not_called()
@@ -1128,8 +1138,14 @@ class TestReleaseReviews(HttpCase):
             self.fail("The worker could not resolve the accepted adoption.")
         self.assertEqual(accepted.invitation, invitation)
         self.assertFalse(accepted.first_production)
-        self._try_closed_adoption_again(request)
+        taken = self.store.take_up(request.ids[0])
+        if taken is None:
+            self.fail("The accepted takeover did not start.")
+        request.release_switch_sent = True
+        self.store.leave_open(taken.attempt, "The proxy returned a different page.", needs_operator=True, park_committed=True)
+        self._try_closed_release_again(request, self._director())
         self._finish_production(request, data_set="adopted-fixture")
+        self._repeat_finished_release(request)
         with cast(TestCase, self).assertRaisesRegex(Refused, "no earlier verified release"):
             self.store.rollback_target(request)
         after = testing.copy({"build": BASELINE, "generation": instance.new_generation()})
@@ -1147,30 +1163,233 @@ class TestReleaseReviews(HttpCase):
         self._finish_production(next_request, data_set="adopted-fixture")
         self.assertEqual(self.store.rollback_target(next_request), request)
 
-    def _try_closed_adoption_again(self, request: MoveRequest) -> None:
-        taken = self.store.take_up(request.ids[0])
-        if taken is None:
-            raise AssertionError("The accepted takeover did not start.")
-        request.release_switch_sent = True
-        self.store.leave_open(taken.attempt, "The proxy returned a different page.", needs_operator=True, park_committed=True)
+    def test_a_stateless_retry_interrupted_in_maintenance_can_return_to_its_predecessor(self) -> None:
+        invitation = WebsiteInvitation(self.product.ids[0], self.proof.product, BUILD, datetime.now(UTC))
+        release = AcceptedRelease(invitation, ProductDescription(), BASELINE, retry=False, switch_recorded=True)
+        closed = WrittenRoute(instance.BACK_SOON, datetime.now(UTC), by="fixture 2")
+        lane = LaneReading(self.proof.product, "production", LaneRoute(None, closed))
+        lanes = BedLanes(Mock(), Mock(), self.store)
+        with patch.object(self.store, "release_permission", return_value=RELEASE_HELD) as permission:
+            placed, _ = lanes.release_permission(lanes.scratch, lane, release, Witness(generation="fixture"), Verdict.COMMITTED)
+        self.assertFalse(placed)
+        permission.assert_not_called()
+
+    def test_an_ended_jobs_failure_can_retry_once_only_while_its_build_still_serves(self) -> None:
+        row = self._accept_release()
+        self._sign_in(self._director())
+        self._retry_jobs(row)
+
+    def _odoo_settings_change(self, director: models.BaseModel) -> MoveRequest:
+        self.product["description"] = ODOO_DESCRIPTION | {
+            "odoo": ODOO_DESCRIPTION["odoo"] | {"production_secrets": ["account"], "production_jobs": {}}
+        }
+        serving = self._checked_release(records(self.env, ReleaseReview).browse(self.number), self.proof, "production")
+        changed = self.store.admit_private_settings(
+            str(self.product.name), serving.ids[0], "next", "settings-with-jobs", director.ids[0], key="odoo_bundle"
+        )
+        return records(self.env, MoveRequest).browse(changed.id)
+
+    def test_an_odoo_settings_change_can_retry_jobs_without_a_new_release_review(self) -> None:
+        director = self._director()
+        self._sign_in(director)
+        self._retry_jobs(self._odoo_settings_change(director))
+
+    def test_a_hold_allows_retrying_jobs_on_the_release_still_serving(self) -> None:
+        row = self._accept_release()
+        self._sign_in(self._director())
+        self._retry_jobs(row, held=True)
+
+    def _retry_jobs(self, row: MoveRequest, *, held: bool = False) -> None:
+        _, writes = self.store.release_recovery(str(row.generation))
+        self.assertIsNone(writes.save("production 42|1.0|99"))
+
+        def fail_jobs() -> None:
+            taken = self.store.take_up(row.ids[0])
+            if taken is None:
+                self.fail("The accepted release did not start.")
+            answer = {"outcome": Outcome.BACKGROUND_SERVICE_FAILED, "build": row.build, "data_set": "production"}
+            self.store.end(taken.attempt, Stands.FAILED, answer, "Stopped", decided=Verdict.COMMITTED)
+            self.assertIsNone(self.store.take_up(row.ids[0]))
+
+        fail_jobs()
+        if held:
+            self.product.releases_held = True
+        url = f"/requests/{row.ids[0]}/release/retry"
+        description = ProductDescription.model_validate(row["accepted_description"])
+        serving = self.production_source.model_copy(
+            update={"generation": row.generation, "build": row.build, "settings_revision": description.settings_revision}
+        )
+        with (
+            patch.object(operations, "call_operation", self._socket),
+            patch.object(rollback, "read_production", return_value=rollback.ProductionReading(serving, checked=True)) as read,
+            patch.object(release_reviews, "last_switch", return_value=row.ids[0] + 1),
+        ):
+            pending = row.copy({"generation": "next", "stands": Stands.WAITING})
+            blocked = self.url_open(url, data={"csrf_token": self.csrf_token()})  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+            self.assertEqual(blocked.status_code, 409)
+            pending.record_end(Stands.CANCELLED)
+            for _ in range(2):
+                retry = self.url_open(url, data={"csrf_token": self.csrf_token()})  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+                self.assertEqual(retry.status_code, 202, retry.text)
+            fail_jobs()
+            self.assertEqual(len(row["attempt_ids"]), 2)
+            older = serving.model_copy(update={"generation": self.production_source.generation})
+            read.return_value = rollback.ProductionReading(older, checked=True)
+            stale = self.url_open(url, data={"csrf_token": self.csrf_token()})  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+            self.assertEqual(stale.status_code, 409)
+        self.assertIsNone(self.store.take_up(row.ids[0]))
+
+    def _working_release(self) -> tuple[MoveRequest, AcceptedRelease]:
+        row = self._accept_release()
+        self.assertIsNotNone(self.store.take_up(row.ids[0]))
+        accepted = self.store.resolve_release(row)
+        if accepted is None:
+            self.fail("The accepted release is missing.")
+        return row, accepted
+
+    def test_a_hold_blocks_new_work_but_allows_recording_the_current_switch(self) -> None:
+        row, accepted = self._working_release()
+        generation = str(row.generation)
+        route = WrittenRoute(instance.BACK_SOON, datetime.now(UTC), by=f"{generation} 1")
+        lane = LaneReading(str(row.product), "production", LaneRoute(None, route))
+        lanes = BedLanes(Mock(), Mock(), self.store)
+        production = lanes.release_lanes(str(row.product), accepted.description, lanes.scratch, Mock())
+        _, permission = lanes.release_permission(lanes.scratch, lane, accepted, Witness(generation=generation), Verdict.NONE)
+        _, writes = self.store.release_recovery(generation)
+        self.product.releases_held = True
+        self.assertEqual(production.release_start(generation), RELEASE_HELD)
+        self.assertIsNone(permission())
+        self.assertIsNone(writes.save("production 42|1.0|99"))
+        self.assertEqual(row.release_write_position, "production 42|1.0|99")
+
+    def test_a_hold_prevents_repeating_a_backup_before_maintenance(self) -> None:
+        row, accepted = self._working_release()
+        self.product.releases_held = True
+        lanes = BedLanes(Mock(), Mock(), self.store)
+        verify = Mock()
+        with cast(TestCase, self).assertRaises(RefreshWaiting):
+            lanes.require_release_start(accepted, self.production_source, str(row.generation), verify)
+        verify.assert_not_called()
+
+    def test_a_hold_allows_rechecking_an_interrupted_release_before_the_old_jobs_resume(self) -> None:
+        row, accepted = self._working_release()
+        self.product.releases_held = True
+        lanes = BedLanes(Mock(), Mock(), self.store)
+        verify = Mock()
+        with patch.object(lanes, "require_tested_release", return_value=accepted.invitation):
+            lanes.require_release_start(accepted, self.production_source, str(row.generation), verify, resuming=True)
+        verify.assert_called_once()
+
+    def test_a_changed_client_still_blocks_the_switch_after_maintenance(self) -> None:
+        row = self._accept_release()
+        self.assertIsNotNone(self.store.take_up(row.ids[0]))
+        _, writes = self.store.release_recovery(str(row.generation))
+        self.product["client_id"] = self.other["partner_id"]
+        self.assertTrue(writes.save("production 42|1.0|100"))
+        self.assertFalse(row.release_switch_sent)
+
+    def test_held_settings_wait_before_the_first_attempt(self) -> None:
+        row = self._odoo_settings_change(self._director())
+        self.product.releases_held = True
+        self.assertIsNone(self.store.take_up(row.ids[0]))
+        self.assertFalse(row["attempt_ids"])
+
+    def test_a_late_hold_allows_recording_the_settings_switch(self) -> None:
+        row = self._odoo_settings_change(self._director())
+        self.assertIsNotNone(self.store.take_up(row.ids[0]))
+        self.product.releases_held = True
+        _, writes = self.store.release_recovery(str(row.generation))
+        self.assertIsNone(writes.save("production 42|1.0|99"))
+
+    def test_changed_position_keeps_an_ordinary_release_available_for_director_retry(self) -> None:
+        self._retry_after_write(self._accept_release(), self._director())
+
+    def test_changed_position_keeps_an_odoo_settings_change_available_for_director_retry(self) -> None:
+        director = self._director()
+        self._sign_in(self.client)
+        self._retry_after_write(self._odoo_settings_change(director), director)
+
+    def _retry_after_write(self, row: MoveRequest, director: models.BaseModel) -> None:
+        _, writes = self.store.release_recovery(str(row.generation))
+        self.assertIsNone(writes.save("production 42|1.0|99"))
+        host = Mock()
+        lanes = BedLanes(host, Mock(), self.store)
+        worker = Worker(self.store, lanes, host)
+
+        def run_attempt() -> None:
+            taken = self.store.take_up(row.ids[0])
+            if taken is None:
+                self.fail("The accepted release did not start.")
+            witness = Witness(generation=str(row.generation), attempt=taken.attempt)
+            self.assertTrue(worker.ended_or_left_open(requests.as_request(row), taken.attempt, witness, taken.again))
+            row.invalidate_recordset()
+
+        def changed(_target: LaneBuild, _accepted: AcceptedRelease, _witness: Witness) -> None:
+            writes.verify("production 42|1.0|100")
+
+        with patch.object(lanes, "move_accepted_release", side_effect=changed):
+            run_attempt()
+        self.assertFalse(row.release_rollback_verified)
+        self._try_closed_release_again(row, director)
+        with patch.object(lanes, "move_accepted_release", side_effect=ReleaseRecoveryWaiting("Still unconfirmed")):
+            run_attempt()
+        self.assertFalse(row.retry_at)
+        self._retry_as_director(row)
+        production = Mock()
+        production.read.return_value.proxy.route_of.return_value = LaneRoute(
+            LoadedRoute("winner", RouteStatus.ENABLED), WrittenRoute("winner", datetime.now(UTC), by=f"{row.generation} 2")
+        )
+        with (
+            patch.object(lanes, "move_accepted_release", side_effect=ContainerHostError("Read interrupted after opening")),
+            patch.object(lanes, "production_lane", return_value=nullcontext(production)),
+        ):
+            run_attempt()
+        retry = row.retry_at
+        if not retry:
+            self.fail("A serving release still needs the worker to finish starting jobs.")
+        self.assertFalse(row.waiting_for)
+        self.assertTrue(self.store.ready_for_turn(row, retry))
+
+    def _try_closed_release_again(self, request: MoveRequest, director: models.BaseModel) -> None:
         self.assertEqual(request.release_verdict, Verdict.COMMITTED)
         self.assertIsNone(self.store.take_up(request.ids[0]))
-
-        def forward(env: api.Environment, operation: Operation, arguments: dict[str, JsonValue]) -> http.Response:
-            reply = self._socket(env, operation, arguments, seconds=45)
-            return moves.json_response(reply.body, HTTPStatus(reply.status))
 
         url = f"/requests/{request.ids[0]}/release/retry"
         refused = self.url_open(url, data={"csrf_token": self.csrf_token()})  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
         self.assertEqual(refused.status_code, 403)
-        self._sign_in(self._director())
-        with patch.object(moves, "forward_operation", side_effect=forward):
+        self._sign_in(director)
+        self._retry_as_director(request)
+
+    def _retry_as_director(self, request: MoveRequest) -> None:
+        url = f"/requests/{request.ids[0]}/release/retry"
+        lane = cast(
+            LaneRecovery,
+            self.env["launchplane.lane"].new(
+                {"product_id": request["product_id"].id, "product": request.product, "lane": "production"}
+            ),
+        )
+        with patch.object(monitor, "read_snapshot", return_value=None):
+            screen = lane._recovery()  # pyright: ignore[reportPrivateUsage]
+        self.assertFalse(screen.maintenance)
+        self.assertEqual(screen.pending, request)
+        self.assertTrue(screen.retry_label)
+        with patch.object(operations, "call_operation", self._socket):
             reopened = self.url_open(url, data={"csrf_token": self.csrf_token()})  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
             repeated = self.url_open(url, data={"csrf_token": self.csrf_token()})  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
         self.assertEqual(reopened.status_code, 202, reopened.text)
         self.assertEqual(repeated.json(), reopened.json())
         self.assertFalse(request.cancel_asked_at)
-        self.assertIsNotNone(self.store.take_up(request.ids[0]))
+        resolved = self.store.resolve_release(request)
+        self.assertTrue(resolved and resolved.switch_recorded)
+
+    def _repeat_finished_release(self, request: MoveRequest) -> None:
+        attempts = request["attempt_ids"].ids
+        url = f"/requests/{request.ids[0]}/release/retry"
+        with patch.object(operations, "call_operation", self._socket):
+            done = self.url_open(url, data={"csrf_token": self.csrf_token()})  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+        self.assertEqual(done.status_code, 200)
+        self.assertIsNone(self.store.take_up(request.ids[0]))
+        self.assertEqual(request["attempt_ids"].ids, attempts)
 
     def test_empty_production_queues_only_an_explicit_prelaunch_release_of_the_tested_build(self) -> None:
         director = self._director()
@@ -2397,6 +2616,31 @@ class TestReleaseReviews(HttpCase):
             lanes.check_release_backup(production, target, lane, self.production_source, self.proof, NOBODY)
         production.open_guest_backup.assert_not_called()
 
+    def test_production_only_database_moves_check_the_backup_without_a_testing_engine(self) -> None:
+        product = self.proof.product
+        rollback_proof = RollbackProof(self.proof.registration, product, BUILD, self.proof.invited_at)
+        settings = WebsiteInvitation(self.proof.registration, product, BUILD, self.proof.invited_at)
+        target = LaneBuild(product=product, lane="production", build=BUILD)
+        lane = LaneReading(product, "production", LaneRoute(None, None))
+
+        for proof in (rollback_proof, settings):
+            with self.subTest(proof=type(proof).__name__):
+                directory = "/srv/fixture-data"
+                storage = Mock(filesystem=Mock(return_value=directory))
+                guest = Mock(spec=GuestBackup)
+                production = Mock(
+                    spec=ContainerHost,
+                    system_information=Mock(return_value={"ID": "production"}),
+                    open_guest_backup=Mock(return_value=guest),
+                    lane_storage=Mock(return_value=storage),
+                )
+                lanes = BedLanes(production, Mock(), self.store)
+                with patch.object(lanes, "require_guest_release_backup") as backup:
+                    lanes.check_release_backup(production, target, lane, self.production_source, proof, NOBODY)
+                production.system_information.assert_not_called()
+                guest.bind_data_volume.assert_called_once_with(directory)
+                backup.assert_called_once()
+
     def test_an_announced_release_looks_only_at_the_outside_writer_folder_until_it_is_usable(self) -> None:
         from tempfile import TemporaryDirectory
 
@@ -2709,6 +2953,15 @@ class TestReleaseReviews(HttpCase):
         self.assertNotIn("bot_settings", lane["settings"] or {})
         self.assertIsNone(self.store.release_permission(asked.generation))
         failed = records(self.env, MoveRequest).browse(asked.id)
+        taken = self.store.take_up(asked.id)
+        if taken is None:
+            self.fail("The approved settings did not start.")
+        failed.release_switch_sent = True
+        self.store.leave_open(taken.attempt, "Public check uncertain", needs_operator=True, park_committed=True)
+        self.assertFalse(failed.retry_at)
+        self.assertIsNone(self.store.take_up(asked.id))
+        self._sign_in(director)
+        self._retry_as_director(failed)
         failed.record_end(Stands.FAILED, {"release_verdict": Verdict.COMMITTED})
         self.assertEqual(self.store.production_lane_settings(self.env, self.product.ids[0], serving=failed)["bot_settings"], "next")
         repair = self.store.admit_bot_settings(name, asked.id, "corrected", "correct-settings", director.ids[0])
@@ -3493,10 +3746,8 @@ class TestReleaseReviews(HttpCase):
                 "holder_name": "Private fixture holder",
             }
         )
-        payload = b"Public fixture attachment"
         attachments = self.env["ir.attachment"]
         with TemporaryDirectory() as folder, patch.object(type(attachments), "_filestore", return_value=folder):
-            marker = attachments.create({"name": "import-marker", "raw": payload})
             private = attachments.create({"name": "private-note", "raw": b"Private fixture data"})
             picture = (Path(__file__).parents[1] / "static/description/icon.png").read_bytes()
             attrs = {"name": "fixture picture", "raw": picture, "public": True}
@@ -3508,8 +3759,6 @@ class TestReleaseReviews(HttpCase):
             self.assertTrue(private_file.is_file())
             context: dict[str, object] = {
                 "env": self.env,
-                "marker_name": str(marker["name"]),
-                "marker_digest": sha256(payload).hexdigest(),
                 "declared": {"res.partner": {"function": "Fixture role"}},
                 "photo_rules": {},
                 "image_detail": "/fixture/1",
@@ -3535,7 +3784,6 @@ class TestReleaseReviews(HttpCase):
             self.assertFalse(field_file.exists())
             self.assertFalse(message_photo.exists())
             self.assertFalse(private_file.exists())
-            self.assertEqual(bytes(marker["raw"]), payload)
             self.assertEqual(partner["function"], "Fixture role")
             self.assertTrue(bank.exists())
             self.assertEqual(bank["account_number"], f"fixture-{bank.id}")
@@ -3544,6 +3792,29 @@ class TestReleaseReviews(HttpCase):
                 partner["name"] = "Returned private contact"
                 exec(verify, context)  # noqa: S102 the worker executes this same script
             exec(verify, context)  # noqa: S102 the worker executes this same script
+
+    def test_only_the_icon_from_the_menu_and_the_site_companys_theme_fields_are_presentation(self) -> None:
+        menu = self.env["ir.ui.menu"].create({"name": "Example", "web_icon": "launchplane,static/description/icon.png"})
+        icon = (
+            self.env["ir.attachment"]
+            .search([("res_model", "=", "ir.ui.menu"), ("res_id", "=", menu.id), ("res_field", "=", "web_icon_data")])
+            .ensure_one()
+        )
+        company = self.env.company
+        site = SimpleNamespace(id=1, company_id=company, user_id=self.env.ref("base.public_user"))
+        scope: dict[str, Any] = {"env": self.env, "declared": {}, "photo_rules": {}, "image_detail": "/item"}
+        with TemporaryDirectory() as folder, patch.object(type(icon), "_filestore", return_value=folder):
+            scope["initial_picture_scrub"] = True
+            exec(ANONYMIZATION + LEGACY_RECORDS + PUBLIC_PICTURES, scope)  # noqa: S102
+        allowed = scope["public_binary"]
+        self.assertTrue(allowed(site, icon))
+        icon.write({"raw": b"Private upload"})
+        self.assertFalse(allowed(site, icon))
+        for field in ("favicon", "appbar_image", "background_image"):
+            image = SimpleNamespace(res_model="res.company", res_id=company.id, res_field=field)
+            self.assertTrue(allowed(site, image))
+            image.res_id = -1
+            self.assertFalse(allowed(site, image))
 
     def test_legacy_refresh_replays_its_source_and_switches_without_a_managed_production_lane(self) -> None:
         digest = sha256(b"checked capture receipt").hexdigest()
@@ -5189,6 +5460,22 @@ class TestReleaseReviews(HttpCase):
         self.assertEqual(accepted and accepted.public_address, address)
         self.assertIn("address changed", self.store.release_permission(str(release.generation)) or "")
 
+    def test_editing_the_alias_does_not_rewrite_an_accepted_release(self) -> None:
+        fixture = self._rollback_fixture()
+        url, alias = "https://shop.example.org", "staff.example.net"
+        description = self.product["description"] | {"production_alias": alias}
+        self.product.write({"public_address": url, "description": description})
+        proof = self._rollback_proof(fixture.active, BASELINE, "new-alias")
+        addresses = ReleaseAddresses(url=url, previous_host="shop.example.org", alias=alias)
+        reading = replace(fixture.reading, proof=proof, addresses=addresses)
+        review = release_reviews.publish_review(self.env, self.product, reading, "Change the staff entrance")
+        release = self._checked_release(review, proof, "changed-data")
+        self.assertEqual(self.store.rollback_target(release), fixture.target)
+        self.product.description = description | {"production_alias": "another.example.net"}
+        accepted = self.store.accepted_release(str(release.generation))
+        self.assertEqual(accepted and accepted.addresses, addresses)
+        self.assertIn("address changed", self.store.release_permission(str(release.generation)) or "")
+
     def test_failed_switch_cannot_unpin_the_accepted_snapshot_or_prune_during_rollback(self) -> None:
         fixture = self._rollback_fixture()
         failed = fixture.original
@@ -5494,8 +5781,17 @@ class TestReleaseReviews(HttpCase):
             lane = replace(lane, data_sets=(quiet,))
             self.assertEqual(release_reviews.release_origin(self.product, lane, fix, hotfix=True), (stopped, pending.generation))
             production.read.return_value.lane.return_value = lane
+            pending.release_verdict = Verdict.COMMITTED
+            self.assertEqual(release_reviews.review_baseline(self.env, self.product, observed, True).build, observed.baseline)
+            with cast(TestCase, self).assertRaises(ReviewNotReady):
+                release_reviews.release_origin(self.product, lane, str(pending.build), hotfix=True)
+            pending.write({"release_verdict": Verdict.ABANDONED, "release_rollback_verified": False})
             pending.record_end(Stands.FAILED, {"error": "Unexpected host error"})
             self.assertEqual(release_reviews.release_origin(self.product, lane, fix, hotfix=True), (stopped, pending.generation))
+            self.assertEqual(
+                release_reviews.release_origin(self.product, lane, str(pending.build), hotfix=True), (stopped, pending.generation)
+            )
+            pending.write({"release_verdict": False, "release_rollback_verified": True})
             opened = hotfix.hotfix_from_session(actor, values)
             self.assertEqual(opened.status, 202, opened.body)
             production.fence.assert_called_once_with(original.product, "production", pending.generation, taken.attempt)
@@ -5515,6 +5811,100 @@ class TestReleaseReviews(HttpCase):
             accepted, lane, Verdict.NONE, Witness(generation=str(retry.generation), attempt=2)
         )
         self.assertEqual((source, previous), (stopped, pending.generation))
+
+    def test_a_hotfix_replaces_a_switched_release_on_the_database_that_took_its_writes(self) -> None:
+        parked = self._accept_release()
+        taken = self.store.take_up(parked.ids[0])
+        if taken is None:
+            raise AssertionError("The accepted release did not start.")
+        parked.write(
+            {"release_switch_sent": True, "release_verdict": Verdict.COMMITTED, "release_write_position": "postgres 7|1.5|10"}
+        )
+        self.store.leave_open(taken.attempt, "The public page is wrong.", needs_operator=True, park_committed=True)
+        self.assertTrue(holds_current_data(parked))
+
+        name = str(self.product.name)
+        fix = f"fixture@sha256:{'c' * 64}"
+        testing = self._testing_request(fix, requested=False)
+        testing.stands = Stands.DONE
+        proof = InvitationBackup(self.product.ids[0], name, fix, "tested-fix", None, self.reading.proof.invited_at)
+        observed = replace(
+            self.reading,
+            proof=proof,
+            testing=str(testing.generation),
+            baseline=str(parked.build),
+            original=str(parked.generation),
+            closed_generation=str(parked.generation),
+            observed_after=parked.ids[0],
+        )
+        earlier = self.production_source.model_copy(update={"state": InstanceState.STOPPED})
+        winner = earlier.model_copy(update={"container": "winner", "build": parked.build, "generation": parked.generation})
+        data = DataSet(
+            product=name,
+            lane="production",
+            data_set=str(winner.data_set),
+            networks=(instance.HostNetwork(name="production", is_quiet=True),),
+            volumes=("production",),
+            databases=(instance.DataSetDatabase(container="postgres", state=InstanceState.RUNNING, networks=("production",)),),
+            storage_ready=True,
+        )
+        route = LaneRoute(
+            LoadedRoute(instance.BACK_SOON, RouteStatus.ENABLED),
+            WrittenRoute(instance.BACK_SOON, datetime.now(UTC), by=f"{parked.generation} {taken.attempt}"),
+        )
+        lane = LaneReading(name, "production", route, instances=(earlier, winner), data_sets=(data,))
+        actor = self.env(user=self._director().ids[0], su=False)
+        values: dict[str, JsonValue] = {"product": name, "build": fix, "reason": "Replace the wrong page.", "key": "replace-parked"}
+        storage = Mock()
+        source = storage.attached.connect.return_value
+        with (
+            patch.object(hotfix, "observe", return_value=observed),
+            patch.object(ProductionStorage, "for_registration", return_value=storage),
+            patch.object(hotfix, "Lanes") as lanes,
+        ):
+            production = lanes.return_value
+            production.read.return_value.lane.return_value = lane
+            production.fence.return_value.verdict = Verdict.COMMITTED
+            source.database_write_position.return_value = "postgres 9|1.5|12"
+            refused = hotfix.hotfix_from_session(actor, values)
+            self.assertEqual(refused.status, 409)
+            self.assertIn("database that took production writes", str(refused.body))
+            self.assertEqual(parked.stands, Stands.WORKING)
+
+            source.database_write_position.return_value = "postgres 7|1.5|12"
+            opened = hotfix.hotfix_from_session(actor, values)
+            self.assertEqual(opened.status, 202, opened.body)
+            self.assertEqual(hotfix.hotfix_from_session(actor, values | {"key": "pressed-again"}).status, 409)
+
+        replacement = records(self.env, MoveRequest).browse(cast(int, cast(dict[str, JsonValue], opened.body)["request"]))
+        self.assertEqual(maintenance_request(parked, parked), replacement)
+        self.assertFalse(can_park_held_release(replacement))
+        self.product.sudo().releases_held = True
+        generation = str(replacement.generation)
+        self.assertEqual(self.store.release_permission(generation), self.store.release_permission(generation, starting=False))
+        self.assertFalse(self.store.wait_for_release_hold(replacement, datetime.now(UTC).replace(tzinfo=None)))
+        self.product.sudo().releases_held = False
+        self.assertEqual(parked.stands, Stands.REPLACED)
+        self.assertEqual(parked["replaced_by_id"], replacement)
+        self.assertEqual(replacement["release_review_id"]["baseline_id"], parked)
+        self.assertEqual(replacement.release_original, winner.container)
+        accepted = self.store.accepted_release(str(replacement.generation))
+        if accepted is None:
+            raise AssertionError("The replacement is missing its tested build.")
+        worker = object.__new__(BedLanes)
+        worker.store = self.store
+        witness = Witness(generation=str(replacement.generation), attempt=1)
+        self.assertTrue(accepted.owns_closed_site)
+        copied_from, _, closed = worker.release_source(accepted, lane, Verdict.NONE, witness)
+        self.assertEqual((copied_from, closed), (winner, parked.generation))
+        self.assertFalse(self.store.replaced_an_accepted_release(replacement))
+        replacement.write({"release_switch_sent": True, "release_verdict": Verdict.ABANDONED})
+        self.assertTrue(never_switched(replacement))
+        replacement.release_verdict = False
+        self.assertFalse(never_switched(replacement))
+        replacement.write({"release_switch_sent": True, "release_verdict": Verdict.COMMITTED})
+        replacement.record_end(Stands.REPLACED)
+        self.assertTrue(self.store.replaced_an_accepted_release(replacement))
 
     def test_a_queued_testing_move_does_not_displace_or_block_the_tested_hotfix(self) -> None:
         _, reading = self._tested_hotfix(records(self.env, ReleaseReview).browse(self.number))
@@ -5757,6 +6147,21 @@ class TestReleaseReviews(HttpCase):
         self.assertIsNone(self.store.take_up(undo.ids[0]))
         self.assertEqual(undo.stands, Stands.WAITING)
 
+    def test_a_rollback_counts_zero_false_and_blank_as_saved_but_allows_a_column_full_of_nulls_to_disappear(self) -> None:
+        self.env.cr.execute(  # pyright: ignore[reportUnknownMemberType]
+            "CREATE TABLE sample_quote AS SELECT 0 AS amount, false AS paid, '' AS note, NULL::text AS unused"
+        )
+        for before in (True, False):
+            query = act.STORED_FIELDS.partition("\\gexec")[0].replace(":before", "TRUE" if before else "FALSE")
+            self.env.cr.execute(query)  # pyright: ignore[reportUnknownMemberType]
+            statements = [row[0] for row in self.env.cr.fetchall()]
+            [sample] = [statement for statement in statements if "sample_quote" in statement]
+            self.env.cr.execute(sample)  # pyright: ignore[reportUnknownMemberType]
+            [result] = self.env.cr.fetchall()
+            table = result[0] if before else json.loads(result[0])
+            expected = {"amount", "paid", "note"} if before else {"amount", "paid", "note", "unused"}
+            self.assertEqual(set(table[2]), expected)
+
     def test_recovery_failures_show_only_the_reason_the_worker_established(self) -> None:
         from launchplane.record import Reply as CommandReply
         from launchplane.steps import PREVIOUS_CHECK_PROBLEM, Command
@@ -5880,6 +6285,59 @@ class TestReleaseReviews(HttpCase):
         self.assertTrue(line.endswith(f"{recovery.version(active)} couldn't restart."), line)
         self.assertNotIn("Trying", line)
 
+        loss = "Version 42 would erase Quantity on Order records."
+        records(self.env, EventRecord).create({"attempt_id": attempt.id, "did": CHECK_SAVED_FIELDS, "error": loss})
+        rollback.write({"stands": Stands.FAILED, "error": private_error, "answer": {"outcome": Outcome.NOT_UPDATED}})
+        line = progress(rollback, active, now, maintenance=False)
+        self.assertIn(loss, line)
+        self.assertNotIn("private-postgres", line)
+
+    def test_refusing_a_hotfix_that_would_erase_data_keeps_start_hotfix_on_an_open_or_closed_site(self) -> None:
+        original, reading = self._tested_hotfix(records(self.env, ReleaseReview).browse(self.number))
+        actor = self.env(user=self._director().ids[0], su=False)
+        name = str(self.product.name)
+        values: dict[str, JsonValue] = {"product": name, "build": BASELINE, "reason": "Fix checkout.", "key": "restore"}
+        with patch.object(hotfix, "observe", return_value=reading):
+            reply = hotfix.hotfix_from_session(actor, values)
+        self.assertEqual(reply.status, 202, reply.body)
+        number = cast(int, cast(dict[str, JsonValue], reply.body)["request"])
+        taken = self.store.take_up(number)
+        if taken is None:
+            self.fail("The hotfix did not start.")
+        failed = records(self.env, MoveRequest).browse(number)
+        self.store.release_recovery(str(failed.generation), original.container)
+        problem = "Version 41 would erase Amount on Order records."
+        self.store.note(taken.attempt, CHECK_SAVED_FIELDS, problem)
+        self.store.end(taken.attempt, Stands.FAILED, {"outcome": Outcome.NOT_UPDATED}, problem, decided=Verdict.NONE)
+        failed.invalidate_recordset()
+        lane = cast(
+            LaneRecovery, self.env["launchplane.lane"].new({"product_id": self.product.id, "product": name, "lane": "production"})
+        )
+        site = instance.web_address_of(name, "production")
+        live = InstanceAnswer.model_validate(original.model_dump() | {"receives_visitors_for": site})
+        tested = HotfixTarget(str(failed.build), "Restore checkout")
+        for closed in (False, True):
+            address = WebAddressJudged(
+                web_address=site,
+                product=name,
+                lane="production",
+                sends_to_container=instance.BACK_SOON if closed else original.container,
+                answers=not closed,
+                shows_back_soon_page=closed,
+                maintenance_generation=str(failed.generation) if closed else None,
+                error=None,
+                says="",
+                standing=Standing.ON_PURPOSE if closed else Standing.GOOD,
+            )
+            screen = self._production_recovery(lane, address, None if closed else live, tested=tested)
+            self.assertEqual(screen.hotfix, tested)
+            self.assertIn(problem, progress(screen.latest, screen.live, screen.confirmed, screen.maintenance))
+            if closed:
+                failed.write({"stands": Stands.WORKING, "error": FAILED_TO_REOPEN, "needs_operator": True, "answer": False})
+                waiting = self._production_recovery(lane, address, tested=tested)
+                self.assertEqual(waiting.hotfix, tested)
+                self.assertIn(problem, progress(waiting.latest, waiting.live, waiting.confirmed, waiting.maintenance))
+
     def test_every_offline_recovery_failure_offers_an_action_or_a_next_step(self) -> None:
         fixture = self._rollback_fixture()
         model = records(self.env, MoveRequest)
@@ -5910,10 +6368,9 @@ class TestReleaseReviews(HttpCase):
             }
         )
         review = fixture.original["release_review_id"]
-        review.temporary_hotfix = True
-        hotfix = model.create(base | {"build": fixture.original.build, "release_review_id": review.id})
+        release = model.create(base | {"build": fixture.original.build, "release_review_id": review.id})
         now = datetime.now(UTC)
-        for row in (rollback, hotfix):
+        for row in (rollback, release):
             records(self.env, AttemptRecord).create({"request_id": row.id, "ended": "failed", "ended_at": now.replace(tzinfo=None)})
 
         fix = HotfixTarget("fixture@sha256:" + "c" * 64, "Restore checkout")
@@ -5925,14 +6382,20 @@ class TestReleaseReviews(HttpCase):
             (Stands.WORKING, FAILED_TO_REOPEN, True, False),
             (Stands.WORKING, "An earlier write could not be checked.", True, True),
         )
-        for failed in (rollback, hotfix):
-            other = hotfix if failed == rollback else rollback
+        for failed, temporary in ((rollback, False), (release, False), (release, True)):
+            review.temporary_hotfix = temporary
+            other = release if failed == rollback else rollback
             other.stands = Stands.REPLACED
             for stands, recorded, source, unverified_switch in cases:
                 for has_route in (False, True):
-                    for tested in (fix, None):
+                    for tested in (fix, HotfixTarget(str(failed.build), "Retry checkout"), None):
                         with self.subTest(
-                            rollback=failed == rollback, recorded=recorded, source=source, tested=tested, route=has_route
+                            rollback=failed == rollback,
+                            temporary=temporary,
+                            recorded=recorded,
+                            source=source,
+                            tested=tested,
+                            route=has_route,
                         ):
                             failed.write(
                                 {
@@ -5957,24 +6420,7 @@ class TestReleaseReviews(HttpCase):
                                 says="",
                                 standing=Standing.ON_PURPOSE,
                             )
-                            observed = Observed(
-                                checks={
-                                    (self.product.ids[0], "production"): LaneCheck(
-                                        Mock(in_maintenance=True, findings=[]),
-                                        address,
-                                        None,
-                                        now,
-                                        False,
-                                        False,
-                                    ),
-                                }
-                            )
-                            with (
-                                patch.object(recovery.inventory, "read_snapshot", return_value=None),
-                                patch.object(recovery, "observe", return_value=observed),
-                                patch.object(recovery, "hotfix_target", return_value=tested),
-                            ):
-                                screen = lane._recovery()  # pyright: ignore[reportPrivateUsage]
+                            screen = self._production_recovery(lane, address, tested=tested)
                             self.assertTrue(screen.hotfix or screen.retry_label or screen.maintenance_next_step)
                             eligible = (
                                 has_route
@@ -5991,6 +6437,15 @@ class TestReleaseReviews(HttpCase):
                                     self.assertIn("Open View details", screen.maintenance_next_step)
                                 else:
                                     self.assertIn("Open Requests", screen.maintenance_next_step)
+
+    def test_a_queued_hotfix_supersedes_the_closed_lanes_old_action(self) -> None:
+        fixture = self._rollback_fixture()
+        failed, queued = fixture.target, fixture.original
+        failed.write({"stands": Stands.FAILED, "release_original": "source", "release_verdict": Verdict.NONE})
+        queued["release_review_id"].temporary_hotfix = True
+        queued.write({"stands": Stands.WAITING, "release_original": failed.release_original, "release_verdict": False})
+        self.assertEqual(maintenance_request(failed, queued), queued)
+        self.assertFalse(can_park_held_release(queued))
 
     def test_offline_lane_follows_its_current_request_and_shows_a_next_step(self) -> None:
         fixture = self._rollback_fixture()
@@ -6026,19 +6481,7 @@ class TestReleaseReviews(HttpCase):
                 says="",
                 standing=Standing.ON_PURPOSE,
             )
-            observed = Observed(
-                checks={
-                    (self.product.ids[0], "production"): LaneCheck(
-                        Mock(in_maintenance=True, findings=[]), address, None, now, False, False
-                    ),
-                }
-            )
-            with (
-                patch.object(recovery.inventory, "read_snapshot", return_value=None),
-                patch.object(recovery, "observe", return_value=observed),
-                patch.object(recovery, "hotfix_target", return_value=None),
-            ):
-                return lane._recovery()  # pyright: ignore[reportPrivateUsage]
+            return self._production_recovery(lane, address)
 
         ordinary_progress = screen(ordinary)
         self.assertEqual(ordinary_progress.latest, ordinary)
@@ -6060,6 +6503,63 @@ class TestReleaseReviews(HttpCase):
         review.temporary_hotfix = True
         ordinary.write({"stands": Stands.WORKING, "release_review_id": review.id, "error": RELEASE_HELD, "needs_operator": False})
         self.assertIn("Open View details", screen(ordinary).maintenance_next_step)
+
+    def _production_recovery(
+        self,
+        lane: LaneRecovery,
+        address: WebAddressJudged,
+        routed: InstanceAnswer | None = None,
+        *,
+        tested: HotfixTarget | None = None,
+    ) -> recovery.Recovery:
+        check = LaneCheck(
+            Mock(in_maintenance=address.shows_back_soon_page, findings=[]),
+            address,
+            routed,
+            datetime.now(UTC),
+            serving=False,
+            paused=False,
+        )
+        with (
+            patch.object(recovery.inventory, "read_snapshot", return_value=None),
+            patch.object(recovery, "observe", return_value=Observed(checks={(self.product.ids[0], "production"): check})),
+            patch.object(recovery, "hotfix_target", return_value=tested),
+        ):
+            return lane._recovery()  # pyright: ignore[reportPrivateUsage]
+
+    def test_rollback_is_offered_for_a_routed_site_that_is_down_and_never_shown_live(self) -> None:
+        fixture = self._rollback_fixture()
+        lane = cast(
+            LaneRecovery,
+            self.env["launchplane.lane"].new({"product_id": self.product.id, "product": self.product.name, "lane": "production"}),
+        )
+        key = str(self.product.name), "production"
+        site = instance.web_address_of(*key)
+
+        def screen(routed: InstanceAnswer | None, *, answers: bool | None) -> recovery.Recovery:
+            address = WebAddressJudged(
+                web_address=site,
+                product=key[0],
+                lane=key[1],
+                sends_to_container=routed.container if routed else None,
+                answers=answers,
+                shows_back_soon_page=False,
+                error="Production is unavailable.",
+                says="",
+                standing=Standing.UNREAD if answers is None else Standing.WRONG,
+            )
+            return self._production_recovery(lane, address, routed)
+
+        for outage, answered in ((InstanceState.RUNNING, False), (InstanceState.STOPPED, None), (InstanceState.RESTARTING, None)):
+            with self.subTest(outage=outage):
+                down = fixture.active.model_dump() | {"state": outage, "receives_visitors_for": site}
+                offered = screen(InstanceAnswer.model_validate(down), answers=answered)
+                self.assertEqual(offered.rollback, fixture.target)
+                self.assertEqual(offered.down, answered is False)
+                self.assertIsNone(offered.confirmed)
+        unclear_route = screen(None, answers=False)
+        self.assertFalse(unclear_route.rollback)
+        self.assertIsNone(unclear_route.confirmed)
 
     def test_try_again_names_the_version_and_allows_another_checked_recovery(self) -> None:
         fixture = self._rollback_fixture()
@@ -6305,6 +6805,18 @@ class TestReleaseReviews(HttpCase):
         self.assertEqual(self.store.rollback_target(row), fixture.target)
         self.assertFalse(review._is_current())  # pyright: ignore[reportPrivateUsage]
 
+    def test_a_rejected_hotfix_never_goes_back_to_a_build_its_replaced_request_failed_with(self) -> None:
+        fixture = self._rollback_fixture()
+        replaced = fixture.original
+        replaced.stands = Stands.REPLACED
+        self.assertEqual(self.store.checked_acceptance(replaced), fixture.target)
+        earlier_build = str(fixture.target.build)
+        with cast(TestCase, self).assertRaisesRegex(Refused, escape(KEEPS_HOTFIX)):
+            self.store.checked_acceptance(replaced, missing_acceptance=KEEPS_HOTFIX, leaving=earlier_build)
+        replaced.write({"build": earlier_build, "settings_source_id": fixture.target.id})
+        with cast(TestCase, self).assertRaisesRegex(Refused, escape(KEEPS_HOTFIX)):
+            self.store.checked_acceptance(replaced, missing_acceptance=KEEPS_HOTFIX, leaving="another build")
+
     def _first_live_rollback_fixture(self, director: models.BaseModel) -> RollbackFixture:
         fixture = self._rollback_fixture()
         fixture.target["release_review_id"].write({"production_use": PRELAUNCH, "decided_by_id": director.id})
@@ -6542,8 +7054,8 @@ class TestReleaseReviews(HttpCase):
             self.store.end(
                 taken.attempt,
                 Stands.FAILED,
-                {"outcome": Outcome.NOT_UPDATED, "container_receiving_visitors": current_container, "error": RELEASE_HELD},
-                RELEASE_HELD,
+                {"outcome": Outcome.NOT_UPDATED, "container_receiving_visitors": current_container, "error": NOT_FINISHED},
+                NOT_FINISHED,
                 decided=Verdict.NONE,
             )
             request.invalidate_recordset()

@@ -1,5 +1,6 @@
 import json
 import os
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import replace
@@ -25,8 +26,8 @@ from launchplane.act import OutsideWriterWaiting
 from launchplane.control_release import PRODUCT
 from launchplane.host_backup import BackupStatus
 from launchplane.host_tls import RENEW_BEFORE, ServerCertificate
-from launchplane.instance import DataSet, InstanceState, web_address_of
-from launchplane.judge import Condition, Standing, WebAddressJudged, Work
+from launchplane.instance import DataSet, InstanceState, Verdict, web_address_of
+from launchplane.judge import Condition, Finding, Kind, Shown, Standing, WebAddressJudged, Work
 from launchplane.proxy import public_lane_url
 from launchplane.public_check import Outcome, Result
 from launchplane.record import Gate
@@ -850,6 +851,41 @@ class TestHome(TransactionCase):
         post.assert_called_once()
         self.assertEqual(post.call_args.args, ("test-sender", "External site", Outcome.DOWN))
 
+    def test_a_serving_site_without_jobs_sends_one_notice_until_the_jobs_return(self) -> None:
+        product = self._product("job-site")
+        number = product.ids[0]
+        host = self._external_host()
+        records(self.env, LaneRegistration).sudo().create([{"product_id": number, "name": "production", "host_id": host.id}])
+        targets = home.production_targets(self.env)
+        registry = MagicMock(spec=Registry)
+        registry.cursor.side_effect = lambda: nullcontext(self.env.cr)
+        missing = Finding(kind=Kind.NO_BACKGROUND_SERVICE, subject="site", sentence="Missing", shown=Shown.LEFT_UNFINISHED)
+        lane = MagicMock(a_move_is_at_work=False, in_maintenance=False, findings=[missing])
+        check = home.LaneCheck(lane, None, None, datetime.now(UTC), serving=True, paused=False)
+        with (
+            patch.object(self.env.cr, "commit"),
+            patch.object(home, "read_alert_webhook", return_value="fixture-sender"),
+            patch.object(home, "post_notice", return_value=True) as post,
+        ):
+
+            def sample() -> None:
+                result = home.managed_check(MagicMock(), check, number, check.at)
+                home.record_production_checks(registry, targets, {number: result}, Event())
+
+            sample()
+            post.assert_not_called()
+            until = check.at + 2 * home.UNREAD_NOTICE_AFTER
+            while check.at < until:
+                check = replace(check, at=check.at + timedelta(seconds=home.PUBLIC_CHECK_INTERVAL))
+                sample()
+            post.assert_called_once()
+            self.assertEqual(post.call_args.args[-1], Outcome.STUCK)
+            self.assertIn(home.JOBS_OFF, post.call_args.kwargs["message"])
+            lane.findings.clear()
+            check = replace(check, at=check.at + timedelta(seconds=home.PUBLIC_CHECK_INTERVAL))
+            sample()
+            self.assertEqual(post.call_args.args[-1], Outcome.HEALTHY)
+
     def test_live_production_notices_distinguish_down_unread_and_recovery(self) -> None:
         product = self._product("managed-bot")
         product.label = "Managed Bot"
@@ -920,7 +956,7 @@ class TestHome(TransactionCase):
             standing=Standing.WRONG,
         )
 
-        def snapshot(read_at: datetime) -> Snapshot:
+        def sweep(read_at: datetime, previous: datetime | None = None) -> None:
             answer = RunningAnswer(
                 read_at=read_at,
                 instances=[instance],
@@ -933,9 +969,10 @@ class TestHome(TransactionCase):
                 cancels=[],
             )
             builds: dict[tuple[str, str], str] = {key: instance.build} if address.answers and instance.build else {}
-            return Snapshot(
+            read.return_value = Snapshot(
                 answer.model_dump_json().encode(), {(*key, "accepted"): product.ids[0]}, {key: product.ids[0]}, builds, {}, {}
             )
+            home.sweep_public_checks(registry, Event(), previous)
 
         with (
             patch.object(self.env.cr, "commit"),
@@ -955,8 +992,7 @@ class TestHome(TransactionCase):
                 state = InstanceState.PAUSED if guard == "paused" else InstanceState.STOPPED
                 instance = instance.model_copy(update={"state": state})
                 address.shows_back_soon_page = guard == "back-soon"
-                read.return_value = snapshot(start - 2 * home.CHECK_FRESHNESS if guard == "stale" else at)
-                home.sweep_public_checks(registry, Event(), previous_sweep)
+                sweep(start - 2 * home.CHECK_FRESHNESS if guard == "stale" else at, previous_sweep)
                 first_down_at = previous_sweep
                 previous_sweep = at
                 saved = home.latest_public_checks(self.env, [product.ids[0]])[product.ids[0]]
@@ -988,19 +1024,66 @@ class TestHome(TransactionCase):
 
             at += home.UNREAD_NOTICE_AFTER + timedelta(seconds=2 * home.PUBLIC_CHECK_INTERVAL)
             for _ in range(2):
-                read.return_value = snapshot(at)
-                home.sweep_public_checks(registry, Event())
+                sweep(at)
                 at += timedelta(seconds=home.PUBLIC_CHECK_INTERVAL)
                 self.assertEqual(post.call_count, 2)
             instance = instance.model_copy(update={"state": InstanceState.RUNNING})
             address.answers, address.standing = True, Standing.GOOD
             for _ in range(2):
-                read.return_value = snapshot(at)
-                home.sweep_public_checks(registry, Event())
+                sweep(at)
                 at += timedelta(seconds=home.PUBLIC_CHECK_INTERVAL)
                 self.assertEqual(post.call_count, 3)
             self.assertEqual(post.call_args.args[-1], Outcome.HEALTHY)
+
+            self._check_release_waits(move, lane, post, at, sweep, address=address)
         self.assertFalse(records(self.env, home.PublicCheck).search([("product_id", "=", product.ids[0]), ("latest", "=", False)]))
+
+    def _check_release_waits(
+        self,
+        move: MoveRequest,
+        lane: LaneAnswer,
+        post: MagicMock,
+        at: datetime,
+        sweep: Callable[[datetime], None],
+        *,
+        address: WebAddressJudged,
+    ) -> None:
+        for actor, switched in (("Director", True), (OutsideWriterWaiting.operator, False), ("Director", False)):
+            move.write(
+                {
+                    "stands": "working",
+                    "waiting_for": actor,
+                    "needs_operator": actor == "Director",
+                    "release_switch_sent": switched,
+                    "release_verdict": Verdict.COMMITTED if switched else False,
+                }
+            )
+            lane.a_move_is_at_work = True
+            post.reset_mock()
+            address.shows_back_soon_page = actor == "Director" and not switched
+            started = at
+            while at - started <= 2 * home.UNREAD_NOTICE_AFTER:
+                sweep(at)
+                self.assertEqual(post.call_count, int(at - started >= home.UNREAD_NOTICE_AFTER))
+                at += timedelta(seconds=home.PUBLIC_CHECK_INTERVAL)
+            self.assertEqual(post.call_args.args[-1], Outcome.STUCK)
+            number = move["product_id"].ids[0]
+            saved = home.latest_public_checks(self.env, [number])[number]
+            self.assertTrue(saved.reason)
+            self.assertIn(saved.reason, post.call_args.kwargs["message"])
+            address.shows_back_soon_page = False
+            address.answers, address.standing = False, Standing.WRONG
+            for _ in range(2):
+                sweep(at)
+                at += timedelta(seconds=home.PUBLIC_CHECK_INTERVAL)
+            self.assertEqual(post.call_args.args[-1], Outcome.DOWN)
+            self.assertIn(home.release_title(move), post.call_args.kwargs["message"])
+            address.answers, address.standing = True, Standing.GOOD
+            move.write({"stands": "done", "waiting_for": False, "needs_operator": False})
+            lane.a_move_is_at_work = False
+            sweep(at)
+            self.assertEqual(post.call_args.args[-1], Outcome.HEALTHY)
+            at += timedelta(seconds=home.PUBLIC_CHECK_INTERVAL)
 
     def test_a_recovered_check_preserves_the_observation_gap(self) -> None:
         product = self._product("external")
@@ -1031,6 +1114,30 @@ class TestHome(TransactionCase):
         second.testing_address = "https://shop.example.com/"
         with cast(TestCase, self).assertRaises(ValidationError), self.env.cr.savepoint():
             first.public_address = "https://shop.example.com"
+
+    def test_an_alias_needs_a_public_name_before_a_release_can_close_the_site(self) -> None:
+        site = self._product("catalog")
+        site.write({"public_address": "https://shop.example.org", "description": {"production_alias": "staff.example.net"}})
+        with cast(TestCase, self).assertRaises(ValidationError), self.env.cr.savepoint():
+            site.public_address = False
+
+    def test_an_alias_and_a_lane_cannot_claim_the_same_name_in_either_order(self) -> None:
+        site, neighbor = self._product("catalog"), self._product("another")
+        alias = "staff.example.org"
+        address = f"https://{alias}/"
+        description = {"production_alias": alias}
+        site.write({"public_address": "https://shop.example.org", "description": description})
+        neighbor.public_address = "https://another.example.org"
+        for record in (site, neighbor):
+            for field in ("public_address", "testing_address"):
+                with cast(TestCase, self).assertRaises(ValidationError), self.env.cr.savepoint():
+                    record.write({field: address})
+        with cast(TestCase, self).assertRaises(ValidationError), self.env.cr.savepoint():
+            neighbor.description = description
+        site.description = {}
+        neighbor.testing_address = address
+        with cast(TestCase, self).assertRaises(ValidationError), self.env.cr.savepoint():
+            site.description = description
 
     def _director(self) -> models.BaseModel:
         admin = self.env.ref("base.user_admin")
@@ -1180,6 +1287,7 @@ class TestHome(TransactionCase):
         home.save_public_checks(self.env, home.public_targets(self.env), {outside.ids[0]: Result(Outcome.HEALTHY, at=now)})
         records(self.env, LaneRegistration).create({"product_id": outside.id, "name": "testing"})
         working = self._move(products["rolling-out"], stands="working")
+        answer.requests.append(requests.with_history(working))
         original = self._move(products["failed-update"])
         failed = self._move(products["failed-update"], stands="failed", release_original="failed-update-web")
         self._move(products["failed-update"], stands="cancelled")

@@ -26,7 +26,6 @@ from launchplane.judge import Work
 from launchplane.product import ProductError
 from launchplane.proxy import PROXY_NAME, ProxyError, TraefikProxy, lane_visits, public_lane_url
 from launchplane.record import Asked, CarriesASecret, Gate, RecordError, Refused, Stands
-from launchplane.running import RunningAnswer
 from launchplane.telling import Witness
 from launchplane.workflow import Publisher
 
@@ -333,11 +332,11 @@ def describe_preview(env: api.Environment, product: Product, lane: str, snapshot
     build = snapshot.serving_builds.get(key, "")
     if build:
         return PreviewReading(build)
-    reading = RunningAnswer.model_validate_json(snapshot.body)
+    reading = inventory.LaneInventory.model_validate_json(snapshot.body)
     return PreviewReading("", paused_preview(env, reading, product.ids[0], key))
 
 
-def paused_preview(env: api.Environment, reading: RunningAnswer, product_id: int, key: tuple[str, str]) -> bool:
+def paused_preview(env: api.Environment, reading: inventory.LaneInventory, product_id: int, key: tuple[str, str]) -> bool:
     return any((each.product, each.lane) == key and each.in_maintenance for each in reading.lanes) and is_paused_preview(
         env, product_id, key[1]
     )

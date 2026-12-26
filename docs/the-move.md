@@ -132,8 +132,8 @@ that expects single-host routes, clear the extra addresses through lane moves.
 Rehearse on a disposable host. A Live cut needs the Director's window. The
 host operator runs the preparation with the current Docker ID, the registered
 production address and the names read from the host. The ingress and Compose
-web container must already share an attachable overlay. Give the rule names
-shown by the ingress's existing Traefik API, including its events rule if
+web container must already share an attachable overlay. Give every rule name
+shown for this site by the ingress's existing Traefik API, including its events rule if
 it has a separate WebSocket listener. Set `"events": false` if the web listener
 handles all paths. If the old rules have different TLS settings, middleware
 or path policies, the ingress operator must preserve those in the override.
@@ -166,6 +166,39 @@ or path policies, the ingress operator must preserve those in the override.
    only the Launchplane proxy, keeping its routes and gate volume. Rerun
    preparation, the cut and both checks. Once takeover starts, leave the
    override in place and use Launchplane's release recovery.
+
+### Keep a second production name
+
+Set `production_alias` in the product description to one lowercase DNS name,
+for example `"production_alias": "staff.example.net"`. Keep the public URL
+as the address Launchplane checks. Point the alias proxy at the production
+server's own address on 443, preserving the incoming Host and WebSocket
+upgrades. Register the exact sign-in callback on that name. Change both names together in a release review.
+A rollback or settings change keeps the serving names. An older Launchplane cannot
+read a route with an alias and will refuse to manage it.
+
+For takeover, put the same `production_alias` in the private `site.json` used
+for staging. Before step 2 above, add an exact router to the staged override
+for the old guest proxy. Read the old alias web and WebSocket priorities.
+Choose a higher priority for this router. The example assumes both names
+have the same TLS and middleware policy. Preserve the alias policy separately
+if it differs.
+
+```sh
+jq -e --slurpfile site site.json --argjson priority 500 '
+  ($site[0].production_alias // error("missing production_alias")) as $alias
+  | .http.routers |= (to_entries[0] as $public
+    | .[$public.key + "-alias"] = ($public.value
+      | .rule = "Host(`\($alias)`)"
+      | .priority = $priority))
+' launchplane-example.yml > both.yml
+```
+
+Install `both.yml` as the one override in step 2. Check that both names return
+the same instance header and serve WebSockets. With public DNS unavailable to
+the test browser, sign in through the alias and check the return stays on it.
+The public check still needs the public site. When the old guest proxy leaves,
+the same two names reach the lane proxy directly.
 
 ## Known and not fixed
 
@@ -215,4 +248,4 @@ LAUNCHPLANE_EXECUTOR_PROOF=1 uv run pytest -v \
 
 The interruption matrix covers the waiting place, candidate creation, check, rename, proxy reload, background service handoff, retirement and saved result. It races cancel on both sides of the rename and counts actual route renames from scratch. An independent visitor reads the serving build throughout. The ledger lane supplies the same evidence while holding data and a second writer.
 
-`tests/test_bed_odoo.py` covers seeded and virgin Odoo lanes, signed-in attachment reads and interrupted first start. `tests/test_bed_tk_update.py` exercises the two recorded builds and the two website-bootstrap fixtures. Run both using the Odoo probe and recorded publisher. The latter watch damages the candidate alone, confirms that the original keeps its attachment and writes, then verifies the update runs before the new site first starts. The [size watch](https://github.com/cbusillo/launchplane-next/issues/191) reports visitor downtime from the proxy and an independent caller.
+`tests/test_bed_odoo.py` covers seeded and virgin Odoo lanes and interrupted first start. `tests/test_bed_tk_update.py` exercises the two recorded builds and the two website-bootstrap fixtures. Run both using the Odoo probe and recorded publisher. The latter watch damages the candidate alone, confirms that the original keeps its attachment and writes, then verifies the update runs before the new site first starts. The [size watch](https://github.com/cbusillo/launchplane-next/issues/191) reports visitor downtime from the proxy and an independent caller.

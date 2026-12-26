@@ -1,20 +1,34 @@
+import asyncio
 import json
 import sys
+from collections.abc import Callable
 from contextlib import closing
+from functools import partial
+from http import HTTPStatus
 from shlex import quote
 from time import monotonic, sleep
 from typing import Any
 from unittest.mock import patch
 from uuid import uuid4
 
+from aiohttp import ClientSession, ClientTimeout, FormData, TCPConnector
+from docker.models.containers import Container
+
 from launchplane import steps
-from launchplane.act import Lanes, ReleaseWriteCheck, Scope
-from launchplane.container_host import ContainerHost
-from launchplane.instance import InstanceState, LaneBuild, new_generation, web_address_of
-from launchplane.job_egress import EGRESS_OUTSIDE
+from launchplane.act import Lanes, NeedsOperator, ReleaseWriteCheck, Scope
+from launchplane.container_host import ContainerHost, can_reopen_database
+from launchplane.instance import (
+    BACK_SOON,
+    InstanceState,
+    LaneBuild,
+    PageFailure,
+    live_network,
+    new_generation,
+    web_address_of,
+)
 from launchplane.odoo import SERVER
 from launchplane.product import Product
-from launchplane.proxy import TraefikProxy
+from launchplane.proxy import TraefikProxy, public_ingress
 from launchplane.telling import Witness
 
 MAIL_PORT = 2525
@@ -33,7 +47,14 @@ class Relay(StreamRequestHandler):
             command = line.split(maxsplit=1)[0].upper()
             if command == b"DATA":
                 self.wfile.write(b"354 body\\r\\n")
-                message = b"".join(iter(self.rfile.readline, b".\\r\\n"))
+                lines = []
+                for body_line in self.rfile:
+                    if body_line == b".\\r\\n":
+                        break
+                    lines.append(body_line)
+                else:
+                    return
+                message = b"".join(lines)
                 print(BytesParser(policy=policy.default).parsebytes(message)["Subject"], flush=True)
             elif command == b"QUIT":
                 self.wfile.write(b"221 bye\\r\\n")
@@ -95,8 +116,11 @@ def read_execution(host: ContainerHost, web: str, marks: tuple[str, ...]) -> dic
 
 
 class ObservedLanes(Lanes):
-    def __init__(self, host: ContainerHost, proxy: TraefikProxy, product: str, description: Product) -> None:
+    def __init__(
+        self, host: ContainerHost, proxy: TraefikProxy, product: str, description: Product, relay: Container | None = None
+    ) -> None:
         super().__init__(host, proxy, lambda _name: description)
+        self.relay = relay
         self.engine = host
         self.lane = (product, "production")
         self.address = web_address_of(*self.lane)
@@ -115,13 +139,19 @@ class ObservedLanes(Lanes):
         starts_jobs = isinstance(action, steps.StartBackgroundService) or (
             isinstance(action, steps.StartStopped) and action.container in {job.container for job in lane.background_services}
         )
-        if self.mark and starts_jobs:
+        if starts_jobs:
             serving = self.read(self.reading(public=True)).lane(*self.lane)
             assert self.count_jobs() == 0
-            assert self.queued and serving.active and serving.web_address_failure is None
+            assert not self.mark or self.queued
+            assert serving.active
+            assert serving.web_address_failure is None
+        if isinstance(action, steps.StartBackgroundService) and self.relay is not None:
+            network = self.engine.client.networks.get(live_network(action.instance))
+            network.connect(self.relay, aliases=[MAIL_HOST])  # pyright: ignore[reportUnknownMemberType]
         event = super().take(action, witness, behind_back_soon=behind_back_soon)
         lane = self.read(self.reading()).lane(*self.lane)
         assert self.count_jobs() <= 1
+        assert sum(part.state != InstanceState.STOPPED for part in lane.instances) <= 1
         if not self.mark:
             return event
         if (
@@ -142,25 +172,36 @@ class ObservedLanes(Lanes):
         return event
 
 
-def verify(host: ContainerHost, lanes: ObservedLanes, relay: str, expected: tuple[str, ...]) -> None:
+def verify(host: ContainerHost, lanes: ObservedLanes, relay: Container, expected: tuple[str, ...]) -> None:
     active = lanes.read(lanes.reading()).lane(*lanes.lane).active
     assert active is not None
     deadline = monotonic() + 100
+    subjects = list(expected)
+    sent = {key: [1, ["sent"]] for key in expected}
     received: list[str] = []
     result: dict[str, list[Any]] = {}
     while monotonic() < deadline:
         result = read_execution(host, active.container, expected)
-        received = host.client.containers.get(relay).logs().decode().splitlines()
-        if received == list(expected) and result == {key: [1, ["sent"]] for key in expected}:
-            print(json.dumps({"phase": expected[-1], "executions": result, "receipts": received}), flush=True)  # noqa: T201
-            return
-        assert len(received) <= len(expected) and all(value[0] <= 1 for value in result.values())
+        received = relay.logs(stderr=False).decode().splitlines()
+        if received != subjects[: len(received)] or any(value[0] > 1 for value in result.values()):
+            break
+        if received == subjects and result == sent:
+            break
         sleep(2)
-    raise AssertionError(f"{result!r} with SMTP receipts {received!r}")
+    diagnostics = relay.logs(stdout=False).decode(errors="replace").splitlines()
+    assert received == subjects and result == sent, (
+        f"{expected[-1]} did not run once. Expected {subjects!r}. Executions and mail states: {result!r}. "
+        f"SMTP receipt lines: {received!r}. Relay diagnostics: {diagnostics!r}."
+    )
+    print(  # noqa: T201
+        json.dumps({"phase": expected[-1], "executions": result, "receipts": received, "relay_diagnostics": diagnostics}), flush=True
+    )
 
 
 def release(lanes: ObservedLanes, description: Product, build: str, *, first: bool = False, rollback: bool = False) -> str:
     previous = lanes.read(lanes.reading()).lane(*lanes.lane).active
+    if previous and lanes.relay is not None:
+        lanes.engine.client.networks.get(live_network(previous.container)).disconnect(lanes.relay)  # pyright: ignore[reportUnknownMemberType]
     by = token()
     target = LaneBuild(
         product=lanes.lane[0], lane=lanes.lane[1], build=build, published=True, settings_revision=description.settings_revision
@@ -194,8 +235,8 @@ def restart_jobs(host: ContainerHost, lanes: ObservedLanes, mark: str) -> None:
     host.client.containers.get(jobs.container).restart()
 
 
-def exercise(host: ContainerHost, product: str, description: Product, builds: tuple[str, str], relay: str) -> None:
-    lanes = ObservedLanes(host, TraefikProxy(host, attached_address=host.address), product, description)
+def exercise(host: ContainerHost, product: str, description: Product, builds: tuple[str, str], relay: Container) -> None:
+    lanes = ObservedLanes(host, TraefikProxy(host, attached_address=host.address), product, description, relay)
     try:
         lanes.source = release(lanes, description, builds[0], first=True)
         for index, mark in enumerate(VISITS):
@@ -210,12 +251,20 @@ def exercise(host: ContainerHost, product: str, description: Product, builds: tu
             verify(host, lanes, relay, VISITS[: index + 1])
         assert lanes.count_jobs() == 1
     finally:
-        lanes.retire(*lanes.lane, witness=token())
-        data = host.read_for_move(lanes.lane).data_sets
-        for pair in sorted(data, key=lambda item: item.copy_of is None):
-            lanes.retire(*lanes.lane, delete_data_set=pair.data_set, witness=token())
-        final = lanes.read(lanes.reading()).lane(*lanes.lane)
-        assert not (final.background_services or final.instances or final.data_sets or final.route.names)
+        relay.remove(force=True)
+        remove(lanes)
+
+
+def remove(lanes: ObservedLanes) -> None:
+    lanes.retire(*lanes.lane, witness=token())
+    data = lanes.engine.read_for_move(lanes.lane).data_sets
+    for pair in sorted(data, key=lambda item: item.copy_of is None):
+        lanes.retire(*lanes.lane, delete_data_set=pair.data_set, witness=token())
+    final = lanes.read(lanes.reading()).lane(*lanes.lane)
+    assert not final.background_services
+    assert not final.instances
+    assert not final.data_sets
+    assert not final.route.names
 
 
 def main() -> None:
@@ -223,35 +272,168 @@ def main() -> None:
     product = f"jobs-proof-{uuid4().hex[:10]}"
     host = ContainerHost.from_environment()
     with closing(host.client):
-        host.ensure_network(EGRESS_OUTSIDE, quiet=False)
         relay_name = product + "-relay"
         relay = host.client.containers.run(
             old,
             ["-u", "-c", SMTP.replace("PORT", str(MAIL_PORT))],
             entrypoint=["python3"],
             name=relay_name,
-            network=EGRESS_OUTSIDE,
             detach=True,
         )
         try:
-            relay.reload()
-            address = relay.attrs["NetworkSettings"]["Networks"][EGRESS_OUTSIDE]["IPAddress"]
-            facts["odoo"]["production_jobs"] = {
-                "connections": {"relay": {"hostname": MAIL_HOST, "port": MAIL_PORT, "address": address, "private": True}}
-            }
+            facts["odoo"]["production_jobs"] = {}
             for _attempt in range(50):
                 result = relay.exec_run(
-                    ["python3", "-c", f"from socket import create_connection; create_connection(('127.0.0.1', {MAIL_PORT})).close()"]
+                    ["python3", "-c", f"from smtplib import SMTP; SMTP('127.0.0.1', {MAIL_PORT}, timeout=1).quit()"]
                 )
                 if result.exit_code == 0:
                     break
                 sleep(0.2)
             else:
                 raise AssertionError("The disposable SMTP relay did not start.")
-            exercise(host, product, Product.model_validate(facts), (old, new), relay_name)
+            exercise(host, product, Product.model_validate(facts), (old, new), relay)
         finally:
-            relay.remove(force=True)
+            if leftover := host.find_container(relay_name):
+                leftover.remove(force=True)
 
 
-if __name__ == "__main__":
-    main()
+async def post_inquiry(host: ContainerHost, address: str, marker: str) -> int:
+    origin = public_ingress(host.address, None)
+    assert origin
+    form = FormData()
+    form.add_field("name", marker)
+    form.add_field("contact_name", "Fixture visitor")
+    form.add_field("email_from", "fixture@example.invalid")
+    form.add_field("upload", marker.encode(), filename="inquiry.txt")
+    async with (
+        ClientSession(connector=TCPConnector(ssl=False), timeout=ClientTimeout(total=30)) as visitor,
+        visitor.post(origin + "/website/form/crm.lead", headers={"Host": address}, data=form, allow_redirects=False) as response,
+    ):
+        assert response.status == HTTPStatus.OK
+        return int((await response.json(content_type=None))["id"])
+
+
+def inquiry(host: ContainerHost, web: str, lead: int, marker: str) -> None:
+    result = shell(
+        host,
+        web,
+        f"""
+lead = env["crm.lead"].browse({lead}).exists()
+files = env["ir.attachment"].search([("res_model", "=", "crm.lead"), ("res_id", "=", lead.id), ("name", "=", "inquiry.txt")])
+if lead.name == {marker!r} and len(files) == 1 and files.store_fname and bytes(files.raw) == {marker!r}.encode():
+    print("inquiry verified")
+""",
+    )
+    assert "inquiry verified" in result.splitlines()
+
+
+def expect_closed_twice(lanes: ObservedLanes, attempt: Callable[[int], steps.MoveResult], failures: list[str]) -> None:
+    for turn in (1, 2):
+        count = len(failures)
+        try:
+            attempt(turn)
+        except NeedsOperator:
+            closed = lanes.read(lanes.reading()).lane(*lanes.lane)
+        else:
+            reason = "A confirmed public failure must close the site."
+            raise AssertionError(reason)
+        assert len(failures) > count
+        assert len(set(failures)) == 1
+        assert closed.route.sends_visitors_to == BACK_SOON
+        assert lanes.proxy.why_web_address_fails(lanes.address, BACK_SOON) is None
+        assert not lanes.count_jobs()
+        assert all(part.state == InstanceState.STOPPED for part in closed.instances)
+
+
+def refuse_return(saved: list[str], position: str) -> None:
+    assert len(saved) == 1
+    assert saved[0] != position
+    assert can_reopen_database(saved[0], position)
+    reason = "The visitor wrote after the switch."
+    raise NeedsOperator(reason)
+
+
+def reopen_after_write(lanes: ObservedLanes, description: Product, build: str, pair: str) -> None:
+    host = lanes.engine
+    lane = lanes.read(lanes.reading()).lane(*lanes.lane)
+    active = lane.active
+    assert active is not None
+    assert active.data_set == pair
+    old = active.container
+    [database] = lane.databases
+    release_id = new_generation()
+    target = LaneBuild(
+        product=lane.product, lane=lane.lane, build=build, published=True, settings_revision=description.settings_revision
+    )
+    saved: list[str] = []
+    sent: list[int] = []
+    failures: list[str] = []
+    public = TraefikProxy.why_web_address_fails
+
+    def visit(proxy: TraefikProxy, address: str, container: str, port: int = 80, health_path: str = "/") -> PageFailure | None:
+        if address == lane.web_address and container not in (old, BACK_SOON):
+            assert proxy.gate.verdict(address, release_id).candidate == container
+            assert lanes.count_jobs() == 0
+            if not sent:
+                sent.append(asyncio.run(post_inquiry(host, address, release_id)))
+                inquiry(host, container, sent[0], release_id)
+            failures.append(container)
+            failure = public(proxy, address, container, port, "/missing-" + release_id)
+            assert failure
+            assert not failure.unconfirmed and failure.responding_container == container, failure.state
+            return failure
+        return public(proxy, address, container, port, health_path)
+
+    def attempt(number: int) -> steps.MoveResult:
+        current = lanes.read(lanes.reading()).lane(*lanes.lane)
+        if number > 1:
+            assert can_reopen_database(saved[0], host.database_write_position(database.container))
+        return lanes.move_with_backup(
+            target,
+            release_id,
+            number,
+            Witness(generation=release_id, attempt=number),
+            backup=(1, lambda _step: None),
+            original=description,
+            original_instance=next((part for part in current.instances if part.container == old), None),
+            placed_data=pair if number > 1 else "",
+            writes=ReleaseWriteCheck(saved.append, partial(refuse_return, saved)),
+        )
+
+    with patch.object(TraefikProxy, "why_web_address_fails", visit):
+        expect_closed_twice(lanes, attempt, failures)
+    assert sent
+    host.client.containers.get(database.container).restart()
+    host.await_database(database.container)
+    result = attempt(3)
+    assert result.outcome == steps.Outcome.SWITCHED
+    assert result.data_set == pair
+    before = lanes.read(lanes.reading()).lane(*lanes.lane)
+    assert attempt(4).outcome == steps.Outcome.SWITCHED
+    reopened = lanes.read(lanes.reading(public=True)).lane(*lanes.lane)
+    assert reopened.route.installed == before.route.installed
+    assert reopened.active == before.active
+    winner = reopened.active
+    assert winner is not None
+    assert (winner.build, winner.generation, winner.container) == (build, release_id, failures[0])
+    assert reopened.web_address_failure is None
+    assert lanes.count_jobs() == 1
+    assert len(saved) == 1
+    assert [part.container for part in reopened.databases] == [database.container]
+    inquiry(host, winner.container, sent[0], release_id)
+
+
+def exercise_reopen() -> None:
+    facts, old, new = json.loads(sys.argv[1])
+    facts["odoo"]["production_jobs"] = {}
+    description = Product.model_validate(facts)
+    host = ContainerHost.from_environment()
+    with closing(host.client):
+        proxy = TraefikProxy(host, attached_address=host.address)
+        lanes = ObservedLanes(host, proxy, f"reopen-{uuid4().hex[:10]}", description)
+        try:
+            pair = release(lanes, description, old, first=True)
+            with patch.object(host, "require_merge_snapshot"):
+                reopen_after_write(lanes, description, new, pair)
+        finally:
+            remove(lanes)

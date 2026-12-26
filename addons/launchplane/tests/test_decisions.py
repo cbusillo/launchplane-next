@@ -8,6 +8,7 @@ from pathlib import Path
 from random import SystemRandom
 from runpy import run_path
 from secrets import choice, token_hex
+from shutil import rmtree
 from string import ascii_letters, digits
 from tempfile import TemporaryDirectory
 from time import monotonic
@@ -24,7 +25,7 @@ from odoo.tools import SQL
 from psycopg2 import errorcodes, errors
 from werkzeug.datastructures import Headers
 
-from launchplane.odoo import CURRENT_SCHEMA, DATABASE_SCAN, MODEL_CREDENTIALS, SCRUB_URLS
+from launchplane.odoo import CURRENT_SCHEMA, DATABASE_SCAN, MODEL_CREDENTIALS, SCRUB_URLS, Odoo
 from launchplane.record import CarriesASecret
 from launchplane.secret_scan import CONFIG, GITLEAKS, LineCounter, SecretScanUnavailable, scan_fields
 
@@ -210,12 +211,58 @@ class TestDecisions(TransactionCase):
             ],
         )
 
+    def _run_check_script(self, script: str) -> None:
+        with TemporaryDirectory() as folder:
+            saved = Path(folder) / "check.py"
+            saved.write_text(script)
+            run_path(str(saved), init_globals={"env": self.env})
+
+    def test_the_data_check_refuses_files_that_are_not_the_databases_and_passes_a_copy_with_one_in_ten_lost(self) -> None:
+        odoo = Odoo(
+            repository="owner/site",
+            workflow=".github/workflows/build.yml",
+            image="ghcr.io/owner/site",
+            addons_path=["/odoo/addons"],
+            modules=["base"],
+        )
+        script = odoo.check[2].split("<<'CHECK'\n")[1].removesuffix("CHECK\n")
+        attachments = self.env["ir.attachment"]
+        with TemporaryDirectory() as folder, patch.object(type(attachments), "_filestore", return_value=f"{folder}/own") as store:
+            own, volume = Path(folder) / "own", Path(folder) / "volume"
+            files = attachments.create(
+                [{"name": f"Fixture {number}", "raw": f"fixture file {number}".encode()} for number in range(20)]
+            )
+            self.env.flush_all()
+            self.env.cr.execute("UPDATE ir_attachment SET store_fname = NULL WHERE id NOT IN %s", [tuple(files.ids)])  # pyright: ignore[reportUnknownMemberType]
+            names = sorted(str(name) for name in files.mapped("store_fname"))
+            store.return_value = str(volume)
+            with TestCase.assertRaisesRegex(self, SystemExit, "holds 0 of them"):
+                self._run_check_script(script)
+            cases: tuple[tuple[str, list[str], list[str], str | None], ...] = (
+                ("its own files", names, [], None),
+                ("two of twenty files lost long ago", names[2:], [], None),
+                ("one damaged file", names, names[:1], None),
+                ("an empty volume", [], [], "holds 0 of them"),
+                ("the volume of a site that shares its build's files", names[:16], [], "holds 16 of them"),
+                ("three of twenty files lost", names[3:], [], "holds 17 of them"),
+                ("a damaged file at each end of the volume", names, [names[0], names[18]], "2 could not be read or do not match"),
+            )
+            for label, kept, damaged, refusal in cases:
+                rmtree(volume, ignore_errors=True)
+                volume.mkdir()
+                for name in kept:
+                    (volume / name).parent.mkdir(exist_ok=True)
+                    (volume / name).write_bytes(b"other bytes" if name in damaged else (own / name).read_bytes())
+                with self.subTest(label):
+                    if refusal is None:
+                        self._run_check_script(script)
+                    else:
+                        with TestCase.assertRaisesRegex(self, SystemExit, refusal):
+                            self._run_check_script(script)
+
     def test_a_build_check_refuses_data_with_a_module_or_column_the_build_cannot_load(self) -> None:
         def check() -> None:
-            with TemporaryDirectory() as folder:
-                script = Path(folder) / "schema.py"
-                script.write_text(CURRENT_SCHEMA)
-                run_path(str(script), init_globals={"env": self.env})
+            self._run_check_script(CURRENT_SCHEMA)
 
         check()
         changes: tuple[tuple[LiteralString, str], ...] = (

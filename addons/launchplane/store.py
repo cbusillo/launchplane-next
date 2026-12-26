@@ -16,9 +16,10 @@ from psycopg2 import OperationalError  # pyright: ignore[reportMissingModuleSour
 from psycopg2.extensions import make_dsn  # pyright: ignore[reportMissingModuleSource]
 
 import launchplane.git_host as git_host
-from launchplane.act import DATA_UPDATE_EXIT, NeedsOperator, ReleaseWriteCheck, Stopped
+from launchplane.act import DATA_UPDATE_EXIT, NeedsOperator, ReleaseRecoveryWaiting, ReleaseWriteCheck, Stopped
 from launchplane.adoption import Adoption
 from launchplane.backup import BackupFacts, Snapshot
+from launchplane.container_host import position_at_switch
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.control_release import is_control
 from launchplane.docker_answers import inventory_time_left
@@ -70,7 +71,7 @@ from launchplane.updating import MODULE_UPDATE_SUFFIX, NOT_FINISHED
 from launchplane.worker import SECONDS_BEFORE_TAKING_UP_AGAIN
 from launchplane.workflow import Publisher
 
-from .backup_work import adoption_can_retry, failed_to_reopen, production_backup_host
+from .backup_work import committed_release, failed_to_reopen, production_backup_host, release_can_retry
 from .backups import (
     AcceptedRelease,
     AdoptionInvitation,
@@ -112,6 +113,7 @@ from .reviews import RELEASE_REJECTED, ReleaseReview, current_review, review_loc
 from .status import lane_owners
 
 NO_EARLIER_ACCEPTANCE = "There is no earlier verified release accepted by the current Client."
+KEEPS_HOTFIX = "No earlier release accepted by this Client is left to go back to, so the live site keeps this hotfix."
 
 
 def lock_request_key(env: api.Environment, digest: str) -> None:
@@ -685,8 +687,22 @@ class RequestStore:
         return (row.lane, row.work, row.stands, row.release_verdict) == ("production", Work.MOVE, stands, Verdict.COMMITTED)
 
     @classmethod
+    def ended_after_switching(cls, row: MoveRequest) -> bool:
+        return cls.production_switch(row, Stands.FAILED) or cls.production_switch(row, Stands.REPLACED)
+
+    # A hotfix that replaced such a release and was replaced in its turn still stands on that acceptance.
+    @classmethod
+    def replaced_an_accepted_release(cls, row: MoveRequest) -> bool:
+        while cls.production_switch(row, Stands.REPLACED):
+            review = row["release_review_id"]
+            if review.decision == "accept" and review["client_id"] == row["product_id"]["client_id"]:
+                return True
+            row = review["baseline_id"] if review.temporary_hotfix else row.browse()
+        return False
+
+    @classmethod
     def check_source(cls, row: MoveRequest) -> None:
-        if not cls.production_switch(row, Stands.FAILED):
+        if not cls.ended_after_switching(row):
             cls.checked_data(row)
 
     @classmethod
@@ -731,10 +747,15 @@ class RequestStore:
         return review
 
     @classmethod
-    def checked_acceptance(cls, previous: MoveRequest, *, missing_acceptance: str = NO_EARLIER_ACCEPTANCE) -> MoveRequest:
+    def checked_acceptance(
+        cls, previous: MoveRequest, *, missing_acceptance: str = NO_EARLIER_ACCEPTANCE, leaving: str = ""
+    ) -> MoveRequest:
         product = previous["product_id"]
         client = product["client_id"]
+        unusable: set[str] = set()
         while previous:
+            if leaving and cls.production_switch(previous, Stands.REPLACED):
+                unusable.update((str(previous.build), leaving))
             previous = cls.settings_origin(previous)
             target = previous["rollback_to_id"] or previous
             if not target["release_review_id"]:
@@ -749,13 +770,13 @@ class RequestStore:
                 break
             if review["client_id"] != client:
                 break
-            if target.stands == Stands.DONE and review.decision == "accept":
+            if target.stands == Stands.DONE and review.decision == "accept" and target.build not in unusable:
                 return target
-            previous = cls.release_baseline(previous, review)
+            previous = cls.release_baseline(previous, review, missing_acceptance)
         raise Refused(missing_acceptance)
 
     @staticmethod
-    def release_baseline(row: MoveRequest, review: ReleaseReview) -> MoveRequest:
+    def release_baseline(row: MoveRequest, review: ReleaseReview, missing_acceptance: str = NO_EARLIER_ACCEPTANCE) -> MoveRequest:
         previous: MoveRequest = review["baseline_id"]
         if (
             not previous
@@ -764,15 +785,17 @@ class RequestStore:
             or previous.build != review.baseline
             or previous.ids[0] >= row.ids[0]
         ):
-            raise Refused(NO_EARLIER_ACCEPTANCE)
+            raise Refused(missing_acceptance)
         return previous
 
     @classmethod
-    def rollback_target(cls, original: MoveRequest) -> MoveRequest:
+    def rollback_target(cls, original: MoveRequest, *, rejected_hotfix: bool = False) -> MoveRequest:
         cls.check_source(original)
         original = cls.build_origin(original)
         review = cls.review_binding(original)
-        return cls.checked_acceptance(cls.release_baseline(original, review))
+        missing = KEEPS_HOTFIX if rejected_hotfix else NO_EARLIER_ACCEPTANCE
+        baseline = cls.release_baseline(original, review, missing)
+        return cls.checked_acceptance(baseline, missing_acceptance=missing, leaving=str(original.build))
 
     @staticmethod
     def address_only(review: ReleaseReview) -> bool:
@@ -899,6 +922,7 @@ class RequestStore:
             baseline_generation=str(original.generation),
             prelaunch=product.production_use == PRELAUNCH,
             settings_change=True,
+            switch_recorded=row.release_verdict == Verdict.COMMITTED,
         )
 
     def accepted_release(self, generation: str) -> AcceptedRelease | None:
@@ -967,6 +991,7 @@ class RequestStore:
             addresses=addresses,
             temporary_hotfix=not original and bool(review.temporary_hotfix),
             switch_recorded=row.release_verdict == Verdict.COMMITTED,
+            owns_closed_site=cls.owns_closed_site(row),
         )
 
     @classmethod
@@ -1029,7 +1054,11 @@ class RequestStore:
         )
 
     @staticmethod
-    def release_refusal(product: ProductRecord, review: ReleaseReview, *, hold_revision: str = "") -> str | None:
+    def release_refusal(product: ProductRecord, review: ReleaseReview) -> str | None:
+        return RequestStore.review_refusal(product, review) or RequestStore.hold_refusal(product)
+
+    @staticmethod
+    def review_refusal(product: ProductRecord, review: ReleaseReview) -> str | None:
         if product["client_id"] != review["client_id"]:
             return "The recorded Client no longer authorizes this release."
         if not review._matches_production_use():  # pyright: ignore[reportPrivateUsage]
@@ -1040,16 +1069,32 @@ class RequestStore:
             return "This acceptance was superseded by a rollback."
         if review._was_rejected():  # pyright: ignore[reportPrivateUsage]
             return RELEASE_REJECTED
+        return None
+
+    @staticmethod
+    def hold_refusal(product: ProductRecord, hold_revision: str = "") -> str | None:
         if not product["releases_held"]:
             return None
         if not hold_revision:
             return RELEASE_HELD
         return None if hold_revision == release_hold_revision(product) else RELEASE_HOLD_CHANGED
 
-    def release_permission(self, generation: str) -> str | None:
+    # A hotfix owns the closed site from the moment the switched release it replaces names it. A hold cannot stop it then.
+    @classmethod
+    def owns_closed_site(cls, row: MoveRequest) -> bool:
+        review = row["release_review_id"]
+        closed = review["baseline_id"]
+        replaces = review.temporary_hotfix and not row["rollback_of_id"] and cls.production_switch(closed, Stands.REPLACED)
+        return bool(replaces and closed["replaced_by_id"] == row)
+
+    def release_permission(self, generation: str, *, starting: bool = True) -> str | None:
         with self.transaction() as env:
             row = records(env, MoveRequest).search([("generation", "=", generation)], limit=1)
-            return self.check_release(row)
+            refusal = self.check_release(row)
+            if refusal or not starting or self.owns_closed_site(row):
+                return refusal
+            hotfix = not row["rollback_of_id"] and row["release_review_id"].temporary_hotfix
+            return self.hold_refusal(row["product_id"], row["hotfix_hold_revision"] if hotfix else "")
 
     def check_release(self, row: MoveRequest) -> str | None:
         env = row.env
@@ -1078,15 +1123,15 @@ class RequestStore:
             return "The temporary hotfix needs a recorded start from the Director."
         if row.stands == Stands.REPLACED:
             return "A newer accepted release replaced this request."
-        hold_revision = row["hotfix_hold_revision"] if not original and review.temporary_hotfix else ""
-        return self.address_refusal(release, product) or self.release_refusal(product, review, hold_revision=hold_revision)
+        return self.address_refusal(release, product) or self.review_refusal(product, review)
 
     @staticmethod
     def address_refusal(release: AcceptedRelease, product: ProductRecord) -> str | None:
         if (
             release.addresses
             and not release.description.single_instance
-            and release.addresses.url != (product["public_address"] or None)
+            and (release.addresses.url, release.addresses.alias)
+            != (product["public_address"] or None, RequestStore.description(product).production_alias)
         ):
             return "The production address changed after review. Request a new release."
         return None
@@ -1100,7 +1145,7 @@ class RequestStore:
             return "The product no longer declares a single-instance bot."
         if selected.odoo and not declared.odoo:
             return "The product no longer declares Odoo."
-        return RELEASE_HELD if product["releases_held"] else None
+        return None
 
     def keep_accepted(self, review: ReleaseReview, proof: ReleaseInvitation, actor: int, *, hold_revision: str = "") -> MoveRequest:
         env = review.env
@@ -1295,8 +1340,8 @@ class RequestStore:
                     raise NeedsOperator(
                         "Production is in maintenance on the candidate data. No write position was saved at the switch."
                     )
-                if release.release_write_position != position:
-                    raise NeedsOperator(
+                if position_at_switch(release.release_write_position, position) != position:
+                    raise ReleaseRecoveryWaiting(
                         "Production is in maintenance on the candidate data. Its write position changed after the switch."
                     )
                 release.release_rollback_verified = True
@@ -1670,7 +1715,7 @@ class RequestStore:
 
     @staticmethod
     def ready_for_turn(row: MoveRequest, now: datetime) -> bool:
-        if row.needs_operator and (row.error == PREVIOUS_RESTART_EXHAUSTED or adoption_can_retry(row)):
+        if row.needs_operator and (row.error == PREVIOUS_RESTART_EXHAUSTED or release_can_retry(row)):
             return False
         if row.needs_operator and failed_to_reopen(row):
             return bool(row.cancel_asked_at and not row.retry_at and row.waiting_for != "Director")
@@ -1765,9 +1810,10 @@ class RequestStore:
     def wait_for_release_hold(row: MoveRequest, now: datetime) -> bool:
         if (
             row.lane != "production"
-            or not (row["release_review_id"] or row["rollback_to_id"])
+            or not (row["release_review_id"] or row["rollback_to_id"] or row["settings_source_id"])
             or row["hotfix_hold_revision"]
             or not row["product_id"].releases_held
+            or RequestStore.owns_closed_site(row)
         ):
             return False
         row.write(
@@ -1858,6 +1904,7 @@ class RequestStore:
             retry: datetime | Literal[False] = now + timedelta(seconds=SECONDS_BEFORE_TAKING_UP_AGAIN)
             if park_committed:
                 request.release_verdict = Verdict.COMMITTED
+                park_committed = needs_operator = committed_release(request)
             if park_committed or (needs_operator and error == PREVIOUS_RESTART_EXHAUSTED):
                 retry, waiting_for = False, "Director"
             elif needs_operator and isinstance(error, str) and failed_to_reopen(request, reason=error):
@@ -2176,7 +2223,7 @@ class RequestStore:
             or answer.get("outcome") != Outcome.NOT_UPDATED
             or not request.release_original
             or answer.get("container_receiving_visitors") != request.release_original
-            or not reason.startswith((RELEASE_HELD, NOT_FINISHED))
+            or not reason.startswith(NOT_FINISHED)
         ):
             return
         lock_lane(request.env, str(request.product), "production")

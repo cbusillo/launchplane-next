@@ -1,6 +1,6 @@
 from collections.abc import Callable
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from importlib.resources import files
 from pathlib import PurePosixPath
 from typing import Final
@@ -14,6 +14,7 @@ from launchplane.docker_answers import ContainerHostError, ContainerHostRefused,
 from launchplane.storage import OVERLAY_IMAGE, STORAGE_PATHS
 
 LEGACY_LOAD: Final = "launchplane.legacy-pair-load"
+NO_ROOM: Final = 24
 
 ATTACHMENT_SQL: Final = """
 SELECT coalesce(json_agg(json_build_array(store_fname, checksum)), '[]')
@@ -30,9 +31,9 @@ SELECT format(
 )
 FROM pg_database d WHERE datname=current_database() AND coalesce(to_jsonb(d)->>'datlocprovider', 'c')='c';
 """
-SET_UP_MATCHING_DATABASE: Final = set_up_app(r"\i /tmp/create-app.sql")
+SET_UP_MATCHING_DATABASE: Final = set_up_app(r"\i /work/create-app.sql")
 DATABASE_SETTINGS: Final = """
-SELECT jsonb_build_array(encoding, datcollate, datctype, to_jsonb(d)->'datlocprovider',
+SELECT jsonb_build_array(encoding, datcollate, datctype, coalesce(to_jsonb(d)->'datlocprovider', '"c"'),
   coalesce(to_jsonb(d)->'datlocale', to_jsonb(d)->'daticulocale'), to_jsonb(d)->'daticurules',
   (SELECT jsonb_agg(setconfig ORDER BY setconfig) FROM pg_db_role_setting WHERE setdatabase=d.oid))
 FROM pg_database d WHERE datname=current_database();
@@ -42,46 +43,45 @@ SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
 WHERE n.nspname='public' AND c.relkind IN ('r','p','S','v','m','f') AND c.relowner <> 'app'::regrole
   AND NOT EXISTS (SELECT FROM pg_depend d WHERE d.classid='pg_class'::regclass AND d.objid=c.oid AND d.deptype='e');
 """
-DIRECT_LOAD: Final = f"""
-mkdir /tmp/old-socket /tmp/new-socket
-chmod 700 /tmp/old-socket /tmp/new-socket
-major=$(postgres --version | awk '{{split($3, parts, "."); print parts[1]}}')
-test "$(cat /work/source/PG_VERSION)" = "$major"
+DUMP_SOURCE: Final = f"""
+umask 077
+mkdir /tmp/old-socket
+chmod 700 /tmp/old-socket
 test "$(pg_controldata /work/source | awk -F ': +' '$1=="Database cluster state" {{print $2}}')" = 'shut down'
 printf '%s\\n' 'local all all trust' > /tmp/old-hba
-stop_servers() {{
-    pg_ctl -D "$PGDATA" -m fast -w stop >/dev/null 2>&1 || true
-    pg_ctl -D /work/source -m fast -w stop >/dev/null 2>&1 || true
-}}
-trap stop_servers EXIT
+trap 'pg_ctl -D /work/source -m fast -w stop >/dev/null 2>&1 || true' EXIT
 source_options="-c listen_addresses= -c unix_socket_directories=/tmp/old-socket -c hba_file=/tmp/old-hba -c archive_mode=off"
 pg_ctl -D /work/source -o "$source_options" -w start >/dev/null
 export PGHOST=/tmp/old-socket PGUSER="$1" PGDATABASE="$2"
-psql -XAt -v ON_ERROR_STOP=1 <<'SQL' > /tmp/create-app.sql
+psql -XAt -v ON_ERROR_STOP=1 <<'SQL' > /work/create-app.sql
 {CREATE_MATCHING_DATABASE}
 SQL
-test -s /tmp/create-app.sql || exit 20
-psql -XAt -v ON_ERROR_STOP=1 <<'SQL' > /tmp/settings
+test -s /work/create-app.sql || exit 20
+psql -XAt -v ON_ERROR_STOP=1 <<'SQL' > /work/settings
 {DATABASE_SETTINGS}
 SQL
-psql -XAt -v ON_ERROR_STOP=1 <<'SQL' > /tmp/sequences
+psql -XAt -v ON_ERROR_STOP=1 <<'SQL' > /work/sequences
 {SEQUENCES}
 SQL
+pg_dump --format=custom --no-acl --no-owner --no-password --file=/work/dump
+"""
+LOAD_DUMP: Final = f"""
+mkdir /tmp/new-socket
+chmod 700 /tmp/new-socket
+trap 'pg_ctl -D "$PGDATA" -m fast -w stop >/dev/null 2>&1 || true' EXIT
 export PGHOST=/tmp/new-socket PGUSER=postgres
-unset PGDATABASE
 initdb -A trust >/dev/null
 pg_ctl -o "-c listen_addresses= -c unix_socket_directories=/tmp/new-socket" -w start >/dev/null
 {SET_UP_MATCHING_DATABASE}
 {PSQL} --dbname={DATABASE_NAME} <<'SQL' > /tmp/loaded-settings
 {DATABASE_SETTINGS}
 SQL
-cmp /tmp/settings /tmp/loaded-settings || exit 21
-pg_dump --host=/tmp/old-socket --username="$1" --dbname="$2" --format=custom --no-acl --no-owner --no-password |
-    pg_restore --no-owner --no-acl --role=app --exit-on-error --single-transaction --dbname={DATABASE_NAME}
+cmp /work/settings /tmp/loaded-settings || exit 21
+pg_restore --no-owner --no-acl --role=app --exit-on-error --single-transaction --dbname={DATABASE_NAME} /work/dump
 {PSQL} --dbname={DATABASE_NAME} <<'SQL' > /tmp/loaded-sequences
 {SEQUENCES}
 SQL
-cmp /tmp/sequences /tmp/loaded-sequences || {{ echo 'The sequence values changed during the load.' >&2; exit 1; }}
+cmp /work/sequences /tmp/loaded-sequences || {{ echo 'The sequence values changed during the load.' >&2; exit 1; }}
 {PSQL} --dbname={DATABASE_NAME} <<'SQL' > /tmp/other-owners
 {APP_OWNS_RELATIONS}
 SQL
@@ -92,22 +92,17 @@ SQL
 test -f "$PGDATA/global/pg_control"
 touch "$PGDATA/{SET_UP_COMPLETE}"
 pg_ctl -m fast -w stop >/dev/null
+rm /work/dump /work/create-app.sql /work/settings /work/sequences
 """
-PREPARE_COPY: Final = f"""
-case "$PGDATA" in {DATA_PATH}/*) ;; *) exit 19 ;; esac
-case "$PGDATA" in */../*|*/./*|*/..|*/.) exit 19 ;; esac
+# Run by the image the old site's own database runs: only its PostgreSQL can start the old cluster.
+PREPARE_SOURCE: Final = """
 test -f /old/global/pg_control
 test ! -e /old/postmaster.pid
 test ! -e /old/standby.signal
 test ! -e /old/recovery.signal
 test -z "$(find /old -type l -print -quit)"
-install -d -m 0700 -o postgres -g postgres "$PGDATA" /work/source
-relative="${{PGDATA#{DATA_PATH}/}}"
-test -z "$(find "$PGDATA" -mindepth 1 -print -quit)"
+install -d -m 0700 -o postgres -g postgres /work/source
 test -z "$(find /work/source -mindepth 1 -print -quit)"
-touch "$PGDATA/.launchplane-mount-probe"
-test "$PGDATA/.launchplane-mount-probe" -ef "/work/plain/database/$relative/.launchplane-mount-probe" || exit 19
-rm "$PGDATA/.launchplane-mount-probe"
 chown postgres /work
 for part in PG_VERSION base global pg_commit_ts pg_dynshmem pg_logical pg_multixact pg_notify pg_replslot \
     pg_serial pg_snapshots pg_stat pg_stat_tmp pg_subtrans pg_tblspc pg_twophase pg_wal pg_xact; do
@@ -117,7 +112,40 @@ touch /work/source/postgresql.conf
 touch /work/source/pg_ident.conf
 chown -R postgres:postgres /work/source
 as_postgres=$(command -v gosu || command -v su-exec)
-exec "$as_postgres" postgres bash -e -o pipefail -c "$1" load "$2" "$3"
+exec "$as_postgres" postgres bash -e -o pipefail -c "$1" dump "$2" "$3"
+"""
+# Run by the serving database's own image inside that database's network, where its stock rules trust a replication client.
+# The dump is gone before the files arrive. Keep one extra database folder free for the serving site.
+COPY_SERVING: Final = f"""
+read -r database files <<< "$(du -sk /old /files | cut -f1 | tr '\\n' ' ')"
+needed=$(( 4 * database + (database > files ? database : files) ))
+free=$(df -Pk /practice | awk 'NR == 2 {{print $4}}')
+test "$free" -ge "$needed" || {{ echo $(( (needed - free) / 1024 + 1 )); exit {NO_ROOM}; }}
+pg_basebackup -h 127.0.0.1 -U "$1" -w -D /practice/serving/database -X stream -c fast || exit 23
+chown -R postgres:postgres /practice/serving
+"""
+# Run with no network. The loader takes only a cleanly stopped cluster, so PostgreSQL finishes the copy's recovery first.
+SETTLE_COPY: Final = """
+export PGDATA=/copy/database
+as_postgres=$(command -v gosu || command -v su-exec)
+"$as_postgres" postgres pg_ctl -o "-c listen_addresses= -c unix_socket_directories=/tmp -c archive_mode=off" -w start >/dev/null
+"$as_postgres" postgres pg_ctl -m fast -w stop >/dev/null
+"""
+# Run by the product's declared image. A dump loads into the same PostgreSQL or a newer one, never an older one.
+PREPARE_COPY: Final = f"""
+case "$PGDATA" in {DATA_PATH}/*) ;; *) exit 19 ;; esac
+case "$PGDATA" in */../*|*/./*|*/..|*/.) exit 19 ;; esac
+major=$(postgres --version | awk '{{split($3, parts, "."); print parts[1]}}')
+test "$(cat /work/source/PG_VERSION)" -le "$major" || exit 22
+install -d -m 0700 -o postgres -g postgres "$PGDATA"
+relative="${{PGDATA#{DATA_PATH}/}}"
+test -z "$(find "$PGDATA" -mindepth 1 -print -quit)"
+touch "$PGDATA/.launchplane-mount-probe"
+test "$PGDATA/.launchplane-mount-probe" -ef "/work/plain/database/$relative/.launchplane-mount-probe" || exit 19
+rm "$PGDATA/.launchplane-mount-probe"
+chown postgres /work /work/dump /work/create-app.sql /work/settings /work/sequences
+as_postgres=$(command -v gosu || command -v su-exec)
+exec "$as_postgres" postgres bash -e -o pipefail -c "$1" load
 """
 FILE_CHECK: Final = """
 import json
@@ -143,6 +171,7 @@ class StoppedPair:
     filestore_path: PurePosixPath
     login: str
     database: str
+    image: str
 
 
 def legacy_mount(path: PurePosixPath, destination: str) -> Mount:
@@ -151,12 +180,14 @@ def legacy_mount(path: PurePosixPath, destination: str) -> Mount:
     return Mount(destination, str(path), type="bind", read_only=True)
 
 
-def run_loader(host: ContainerHost, image: str, command: list[str], mounts: list[Mount], work: PurePosixPath) -> None:
+def run_loader(
+    host: ContainerHost, image: str, command: list[str], mounts: list[Mount], work: PurePosixPath, *, network: str = "none"
+) -> None:
     with attempting("Loading the fenced Odoo pair", host.address):
         container = host.client.containers.create(
             image,
             command,
-            network_mode="none",
+            network_mode=network,
             mounts=mounts,
             labels={STORAGE_PATHS: str(work), LEGACY_LOAD: str(work)},
         )
@@ -166,11 +197,18 @@ def run_loader(host: ContainerHost, image: str, command: list[str], mounts: list
                 host.sleep(1)
                 container.reload()
             status = container.wait()["StatusCode"]
+            if status == NO_ROOM:
+                missing = container.logs(tail=1).decode().strip()
+                room = f"The practice needs {missing} MB more free room on the site's server. Nothing was copied."
+                raise ContainerHostRefused(room)
             if status:
                 reason = {
                     19: "The database image places PostgreSQL outside the delegated bind.",
                     20: "The legacy database uses an unsupported collation provider.",
                     21: "The database encoding, collation or database settings would change.",
+                    22: "The declared database image is an older PostgreSQL than the site's. A dump cannot load into an older one.",
+                    23: "The serving database did not give the practice a replication copy. It needs wal_level replica, two free "
+                    "WAL senders, a free replication slot and a trusted replication line for 127.0.0.1 in pg_hba.conf.",
                 }.get(status, "The isolated loader could not verify the legacy database and paired files.")
                 raise ContainerHostRefused(reason)
         finally:
@@ -178,14 +216,20 @@ def run_loader(host: ContainerHost, image: str, command: list[str], mounts: list
                 container.remove(force=True, v=True)
 
 
-def fence_loader(host: ContainerHost, work: PurePosixPath, image: str) -> None:
+def fence_loader(host: ContainerHost, work: PurePosixPath) -> None:
     filters: dict[str, str | list[str] | bool] = {"label": f"{LEGACY_LOAD}={work}"}
     with attempting("Checking earlier loaders of the legacy pair", host.address):
         for container in host.client.containers.list(all=True, filters=filters):
-            if container.attrs.get("Config", {}).get("Image") not in (image, OVERLAY_IMAGE):
-                raise ContainerHostRefused("An unexpected container claims the legacy load directory.")
             with suppress(NotFound):
                 container.remove(force=True, v=True)
+
+
+def copy_serving_pair(host: ContainerHost, live: StoppedPair, database: str, work: PurePosixPath) -> StoppedPair:
+    copy, files_mount = work.parent / "serving", legacy_mount(live.filestore_path, "/files")
+    practice = [Mount("/practice", str(work.parent), type="bind"), legacy_mount(live.database_path, "/old"), files_mount]
+    run_loader(host, live.image, ["bash", "-ec", COPY_SERVING, "copy", live.login], practice, work, network=f"container:{database}")
+    run_loader(host, live.image, ["bash", "-ec", SETTLE_COPY], [Mount("/copy", str(copy), type="bind")], work)
+    return replace(live, database_path=copy / "database")
 
 
 def load_stopped_pair(
@@ -199,12 +243,13 @@ def load_stopped_pair(
     host.images.ensure(image)
     host.images.ensure(OVERLAY_IMAGE)
     hold()
-    fence_loader(host, work, image)
-    database = work / "plain" / "database"
+    fence_loader(host, work)
     work_mount = Mount("/work", str(work), type="bind")
-    mounts = [work_mount, legacy_mount(source.database_path, "/old"), Mount(DATA_PATH, str(database), type="bind")]
-    command = ["bash", "-ec", PREPARE_COPY, "prepare", DIRECT_LOAD, source.login, source.database]
-    run_loader(host, image, command, mounts, work)
+    dump = ["bash", "-ec", PREPARE_SOURCE, "prepare", DUMP_SOURCE, source.login, source.database]
+    run_loader(host, source.image, dump, [work_mount, legacy_mount(source.database_path, "/old")], work)
+    hold()
+    managed = Mount(DATA_PATH, str(work / "plain" / "database"), type="bind")
+    run_loader(host, image, ["bash", "-ec", PREPARE_COPY, "prepare", LOAD_DUMP], [work_mount, managed], work)
     hold()
     run_loader(
         host,

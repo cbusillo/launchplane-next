@@ -4,7 +4,7 @@ Follow [DIRECTION.md](DIRECTION.md) and the order it gives. [README.md](README.m
 
 ## The design
 
-- **Irreversible harm.** Guard only what cannot be undone: lost data, a leaked secret, a Live site changed without acceptance. Everything else may fail, says why, and is safe to run again.
+- **Irreversible harm.** Guard only what cannot be undone: lost data, a leaked secret, a Live site changed without acceptance. Everything else may fail, says why, and is safe to run again. Beyond the checks DIRECTION.md and the README require, add one only for a harm that has happened or that a run reproduces; a reader's worry is not enough. When a check blocks correct work, try deleting it before fixing it, and add no way around it. Removing a protection DIRECTION.md names is Chris's.
 - **Host state.** Look, don't remember. Read what is running from the host. Never store it, and never answer "what is running" from a record of what you did.
 - **Release copy.** Copy, update the copy, check it, then switch. A release pauses writes before making the copy and leaves the original data unchanged until the candidate passes its checks.
 - **Scope.** Every part points to a step of the finish-line test, a named protection, or a requirement the README states. If it points to none, do not build it.

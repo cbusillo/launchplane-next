@@ -1,4 +1,3 @@
-import hashlib
 import json
 import shlex
 from typing import Annotated, Final, Self
@@ -12,11 +11,9 @@ from launchplane.test_settings import (
     CREDENTIAL,
     ModelName,
     SecretName,
-    SettingName,
     TestEndpoint,
     TestingPolicy,
     TestService,
-    check_endpoint_conflicts,
     setting_rules,
 )
 from launchplane.workflow import Publisher
@@ -84,17 +81,37 @@ for name in json.loads(sys.argv[2]):
 print(json.dumps({'updates': updates, 'missing': missing}))
 """
 # Run by Odoo's own shell in the instance, so with the registry Odoo loads for its database: each declared module's
-# state, and the declared attachment read through Odoo from its file.
+# state, and the files its attachment rows name, looked for where Odoo keeps them. A site may hold a few rows whose
+# file was lost long ago, and a faithful copy of it must pass. So the check allows one in ten: of the named files to
+# be absent, and of the sixteen it reads to be unlike their rows.
 CHECK: Final = """\
-import hashlib, json
+import hashlib, json, os
 want = json.loads({want!r})
 installed = set(env["ir.module.module"].search([("state", "=", "installed")]).mapped("name"))
 if missing := sorted(set(want["modules"]) - installed):
     raise SystemExit(f"The database {{env.cr.dbname}} does not have these modules installed: {{', '.join(missing)}}.")
-read = [hashlib.sha256(bytes(each.raw)).hexdigest() for each in env["ir.attachment"].search([("name", "=", want["attachment"])])]
-if read != [want["sha256"]]:
-    raise SystemExit(f"The attachment {{want['attachment']}} of the database {{env.cr.dbname}} must be there once with the "
-                     f"SHA-256 {{want['sha256']}}. Read through Odoo from its file, it has: {{', '.join(read) or 'none'}}.")
+env.cr.execute("SELECT store_fname, max(checksum) FROM ir_attachment WHERE store_fname <> '' GROUP BY store_fname")
+listed = dict(env.cr.fetchall())
+store = env["ir.attachment"]._filestore()
+kept = set()
+for folder in os.scandir(store) if os.path.isdir(store) else ():
+    if folder.is_dir(follow_symlinks=False):
+        kept.update(f"{{folder.name}}/{{entry.name}}" for entry in os.scandir(folder.path) if entry.is_file(follow_symlinks=False))
+found = sorted(listed.keys() & kept)
+if (len(listed) - len(found)) * 10 > len(listed):
+    raise SystemExit(f"The database {{env.cr.dbname}} lists {{len(listed)}} attachment files and its files volume holds "
+                     f"{{len(found)}} of them. The volume is empty, incomplete or belongs to other data.")
+def unlike(name):
+    try:
+        with open(os.path.join(store, name), "rb") as stream:
+            return listed[name] not in (None, hashlib.file_digest(stream, "sha1").hexdigest())
+    except OSError:
+        return True
+count = min(16, len(found))
+read = [found[number * len(found) // count] for number in range(count)]
+if (damaged := sum(map(unlike, read))) * 10 > count:
+    raise SystemExit(f"The check read {{count}} attachment files of the database {{env.cr.dbname}} from its files "
+                     f"volume. {{damaged}} could not be read or do not match their rows, so the volume's files are damaged.")
 """
 
 CHECK_REGISTRY: Final = """\
@@ -168,6 +185,11 @@ parameters = env["ir.config_parameter"].sudo()
 if parameters.get_str("database.is_neutralized") != "True":
     raise SystemExit("The restored database has not been neutralized.")
 
+for site in public_websites():
+    bundle = site.with_context(website_id=site.id).env["ir.qweb"]._get_asset_bundle("web.assets_frontend", js=False)
+    bundle.preprocess_css()
+    if bundle.css_errors:
+        raise SystemExit("web.assets_frontend: Odoo could not build the website stylesheet.")
 credential = re.compile(settings["credential_pattern"], re.I)
 local_keys = {"database.secret"}
 parameter_problem = any(
@@ -593,18 +615,19 @@ def paired_file(name):
         if not (path.parent.is_symlink() or path.is_symlink()) and path.is_file():
             return path
 
-marker = attachments.search([("name", "=", marker_name)])
-expected = paired_file(marker.store_fname) if len(marker) == 1 and not store.is_symlink() else None
-if not expected or hashlib.sha256(expected.read_bytes()).hexdigest() != marker_digest:
-    raise SystemExit("The legacy database and its attachment file do not match.")
+if store.is_symlink():
+    raise SystemExit("The legacy filestore is a link, so the import left its files alone.")
 """
 
 PUBLIC_PICTURES: Final = """\
 def public_binary(site, attachment):
     model, number, field = attachment.res_model, attachment.res_id, attachment.res_field
+    if model == "ir.module.module":
+        return attachment.type == "url" and not field and bool(env[model].browse(number).exists())
     if model in ("website", "res.company") and field:
         return (number == site.id and field in ("logo", "favicon", "social_default_image") if model == "website"
-                else number == site.company_id.id and field == "logo_web")
+                else number == site.company_id.id and field in site.company_id._fields
+                and field in ("logo_web", "favicon", "appbar_image", "background_image"))
     if model in ("website.page", "ir.ui.view") and not field:
         page_field = "id" if model == "website.page" else "view_id"
         return attachment.public and bool(rows("website.page").with_context(website_id=site.id).search_count([
@@ -613,6 +636,8 @@ def public_binary(site, attachment):
         ], limit=1))
     if model not in env or not (owner := env[model].with_context(website_id=site.id).browse(number).exists()):
         return False
+    if model == "ir.ui.menu" and field == "web_icon_data":
+        return bytes(owner._compute_web_icon_data(owner.web_icon) or b"") == bytes(attachment.raw)
     published = owner.product_tmpl_id if model == "product.image" else owner
     if (not published or "website_published" in published._fields and not published.sudo().website_published
         or "website_id" in published._fields and published.website_id and published.website_id != site):
@@ -664,6 +689,28 @@ def picture_digest(picture):
     data = bytes(picture.raw) if picture.raw else b""
     return hashlib.sha256(data).hexdigest() if guess_mimetype(data).startswith("image/") else None
 
+def theme_files(site, private, observed):
+    def keep(item):
+        if (item.id not in private and not item.res_id and not item.res_field and item.type == "binary"
+            and (not item.website_id or item.website_id == site) and item.res_model in (False, "ir.attachment")):
+            observed[str(item.id)] = hashlib.sha256(bytes(item.raw)).hexdigest()
+            return True
+    assets = env["ir.asset"].search([("website_id", "=", site.id), ("directive", "=", "replace")])
+    paths = [a.path for a in assets if a.path.startswith("/_custom/") and a.target and a.path.endswith(a.target)]
+    for style in site.env["website.assets"]._get_custom_attachment(paths, "in"):
+        if not style.res_model and style.name == style.url.rsplit("/", 1)[-1] and style.mimetype.startswith("text/"):
+            keep(style)
+    ids = {int(m[1]) for url in site._get_font_urls() if (m := re.match(r"/web/content/([0-9]+)/", url))}
+    for family in attachments.browse(ids).exists():
+        if not (family.public and family.mimetype == "text/css" and keep(family)):
+            continue
+        for ref in re.findall(r"/web/content/([a-zA-Z0-9_.]+)/", family.raw.decode()):
+            face = attachments.browse(int(ref)).exists() if ref.isdigit() else env.ref(ref, raise_if_not_found=False)
+            if (face and face._name == "ir.attachment" and face.public and face.mimetype.startswith("font/")
+                and bytes(face.raw)[:4] in (b"wOF2", b"wOFF", b"OTTO", bytes([0, 1, 0, 0]))
+                and (face.original_id == family or (face.url or "").startswith(f"/web/font/{face.id}/"))):
+                keep(face)
+
 def public_pictures():
     public = env.ref("base.public_user")
     custom = product_pictures(sites)
@@ -676,6 +723,8 @@ def public_pictures():
     env.cr.execute("SELECT res_model, res_id, res_field FROM ir_attachment WHERE res_field <> '' GROUP BY 1,2,3 HAVING count(*) > 1")
     ambiguous = set(env.cr.fetchall())
     observed = {}
+    for site in sites:
+        theme_files(site.with_context(website_id=site.id), private_files, observed)
     for attachment in attachments.search(["|", ("type", "=", "url"), ("mimetype", "=like", "image/%")]):
         model = attachment.res_model or ""
         key = model, attachment.res_id, attachment.res_field
@@ -692,7 +741,7 @@ def public_pictures():
         if attachment.type == "url" and static_picture(attachment):
             observed[str(attachment.id)] = None
         elif attachment.type == "binary" and (digest := picture_digest(attachment)):
-            observed[str(attachment.id)] = digest
+            observed[str(attachment.id)] = None if model == "ir.ui.menu" and attachment.res_field == "web_icon_data" else digest
     return observed
 
 sites = public_websites()
@@ -710,7 +759,7 @@ else:
     if any(digest != original["names"][number] for number, digest in names.items()):
         raise SystemExit("A preserved website company name changed during the import.")
 keep_names = [int(number) for number in names]
-retained = attachments.browse([int(number) for number in observed]) | marker
+retained = attachments.browse([int(number) for number in observed])
 kept_files = {store / filename for filename in retained.mapped("store_fname") if filename}
 """
 
@@ -728,6 +777,8 @@ for model in mail_models:
 for path in store.rglob("*"):
     if path not in kept_files and (path.is_symlink() or not path.is_dir()):
         path.unlink()
+for menu in rows("ir.ui.menu").search([("web_icon", "like", ","), ("web_icon_data", "=", False)]) if sites else ():
+    menu.web_icon_data = menu._compute_web_icon_data(menu.web_icon)
 """
 
 CHECK_LEGACY_RECORDS: Final = """\
@@ -806,24 +857,18 @@ class DestinationCheck(BaseModel, extra="forbid", frozen=True):
     endpoint: TestEndpoint | None = None
 
 
+# Nothing reads `attachment`. A stored description that names it keeps its settings revision.
 class FirstStart(BaseModel, extra="forbid", frozen=True):
-    attachment: Base64Bytes
+    attachment: Base64Bytes | None = Field(default=None, exclude_if=lambda content: content is None)
 
 
 class ProductionJobs(BaseModel, extra="forbid", frozen=True):
-    connections: dict[SettingName, TestEndpoint] = {}
     settings: dict[JobsVariable, SecretName] = {}
 
     @model_validator(mode="after")
     def check_inputs(self) -> Self:
-        check_endpoint_conflicts(tuple(self.connections.values()))
         if any(key.startswith(("PG", "ODOO_", "LD_", "PYTHON")) or key == "PATH" for key in self.settings):
             raise ValueError("Production jobs settings cannot replace database, Odoo or process configuration.")
-        if any(
-            endpoint.address is None or (not endpoint.private and not endpoint.address.is_global)
-            for endpoint in self.connections.values()
-        ):
-            raise ValueError("Production jobs need a fixed public address or a declared private relay address.")
         return self
 
 
@@ -831,8 +876,9 @@ class ProductionJobs(BaseModel, extra="forbid", frozen=True):
 class Odoo(BaseModel, Publisher, extra="forbid", frozen=True):
     addons_path: list[str] = Field(min_length=1)
     modules: list[str] = Field(min_length=1)
-    attachment: str
-    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    # Nothing reads these two. A stored description that names them keeps its settings revision.
+    attachment: str | None = Field(default=None, exclude_if=lambda name: name is None)
+    sha256: str | None = Field(default=None, exclude_if=lambda digest: digest is None)
     website_path: str | None = Field(default=None, pattern=r"^/(?:[^/\\\s?#][^\\\s?#]*)?$", exclude_if=lambda path: path is None)
     production_secrets: tuple[SecretName, ...] = Field(default=(), exclude_if=lambda names: not names)
     production_destinations: dict[SecretName, DestinationCheck | None] = Field(
@@ -849,9 +895,7 @@ class Odoo(BaseModel, Publisher, extra="forbid", frozen=True):
         return frozenset(self.production_secrets) | (frozenset[str](jobs.settings.values()) if jobs else frozenset[str]())
 
     @model_validator(mode="after")
-    def check_attachment_digest(self) -> Self:
-        if self.first_start and hashlib.sha256(self.first_start.attachment).hexdigest() != self.sha256:
-            raise ValueError("The first-start attachment must have the declared SHA-256.")
+    def check_destinations(self) -> Self:
         if self.production_destinations.keys() - self.production_key_names:
             raise ValueError("Every production destination must name a declared private field.")
         return self
@@ -867,7 +911,6 @@ if [ -n "$entry" ]; then echo 'The files volume contains an entry. First start l
 {install}
 exec {self.shell} <<'ODOO'
 import secrets
-env["ir.attachment"].create({{"name": {self.attachment!r}, "raw": {self.first_start.attachment!r}}})
 env.ref("base.user_admin").password = secrets.token_urlsafe(48)
 env["ir.config_parameter"].set_str("launchplane.first_start", {pair!r})
 env.cr.commit()
@@ -897,8 +940,7 @@ ODOO
         return self.check_data(self.modules, schema=True)
 
     def check_data(self, modules: list[str], *, schema: bool = False, stable: bool = False) -> tuple[str, ...]:
-        expected = {"modules": modules, "attachment": self.attachment, "sha256": self.sha256}
-        script = (CURRENT_SCHEMA if schema else "") + CHECK.format(want=json.dumps(expected))
+        script = (CURRENT_SCHEMA if schema else "") + CHECK.format(want=json.dumps({"modules": modules}))
         logging = " --logfile=/dev/null" if stable else ""
         return "sh", "-c", f"exec {self.shell}{logging} <<'CHECK'\n{script}CHECK\n"
 
@@ -917,11 +959,10 @@ ODOO
         )
 
     def legacy_records(self, *, check: bool = False, check_pair: bool = False) -> tuple[str, ...]:
-        marker = f"marker_name = {self.attachment!r}\nmarker_digest = {self.sha256!r}\n"
         rules = f"declared = {self.testing.anonymize!r}\n"
         photos = {model: rule.model_dump() for model, rule in self.testing.public_photos.items()}
         assets = f"photo_rules = {photos!r}\nimage_detail = {self.testing.image_detail!r}\ninitial_picture_scrub = {check_pair!r}\n"
-        script = marker + rules + ANONYMIZATION + LEGACY_RECORDS
+        script = rules + ANONYMIZATION + LEGACY_RECORDS
         if check_pair:
             script += """\
 if any(not paired_file(item.store_fname) for item in attachments.search([("store_fname", "!=", False)])):

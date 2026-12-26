@@ -43,6 +43,7 @@ CONTROL_ADDRESS, CONTROL_PORT = CONTROL.hostname or "", CONTROL.port or 80
 PAUSE_THAT_KEEPS_CLIENT_PORTS_FREE = 0.02
 SCRATCH_DOCKER_PORT = int(os.getenv("LAUNCHPLANE_TEST_DOCKER_PORT", "2396"))
 REQUEST_WAIT_SECONDS = 240
+REQUEST_LIMIT_SECONDS = 900
 ADMISSION_WAIT_SECONDS = 120
 
 needs_test_bed = pytest.mark.skipif(
@@ -209,7 +210,7 @@ def ask_and_wait(
     status, admitted = ask_for_admission(path, body, timeout=ADMISSION_WAIT_SECONDS if timeout is None else timeout, headers=headers)
     if status != 202:
         return status, admitted
-    result = request_ended(admitted["id"], seconds=REQUEST_WAIT_SECONDS if timeout is None else timeout)
+    result = request_ended(admitted["id"], seconds=timeout)
     if result["stands"] == "done":
         return 200, result["answer"]
     return (422, result["answer"]) if result["answer"] is not None else (503, {"error": result["error"]})
@@ -447,10 +448,20 @@ def lost_progress_connection(error: OSError) -> bool:
     )
 
 
-def request_ended(request: int, *, seconds: float = REQUEST_WAIT_SECONDS, with_answer: bool = False) -> dict[str, Any]:
-    deadline = time.monotonic() + seconds
+def request_progress(result: dict[str, Any]) -> int:
+    events: list[dict[str, Any]] = result.get("events", [])
+    replies = (event["outcome"] for event in events if event.get("outcome"))
+    answered = sum(1 for reply in replies for stamp in ("at", "read_back_at") if reply.get(stamp))
+    return len(result.get("attempts", [])) + len(events) + answered
+
+
+def request_ended(request: int, *, seconds: float | None = None, with_answer: bool = False) -> dict[str, Any]:
+    started = time.monotonic()
+    limit = started + (REQUEST_LIMIT_SECONDS if seconds is None else min(seconds, REQUEST_LIMIT_SECONDS))
+    deadline = min(limit, started + REQUEST_WAIT_SECONDS)
+    progress = 0
     disconnected: OSError | None = None
-    stands: Stands | None = None
+    result: dict[str, Any] = {}
     while (remaining := deadline - time.monotonic()) > 0:
         try:
             status, result = ask(f"/requests/{request}", timeout=min(60, remaining))
@@ -466,11 +477,20 @@ def request_ended(request: int, *, seconds: float = REQUEST_WAIT_SECONDS, with_a
                 if stands is not Stands.DONE or not with_answer or isinstance(result["answer"], dict):
                     return result
                 assert result["answer"] is None, result
+            if deadline < limit and (current := request_progress(result)) > progress:
+                progress = current
+                deadline = min(limit, time.monotonic() + REQUEST_WAIT_SECONDS)
         time.sleep(min(0.1, max(0, deadline - time.monotonic())))
+    reason = "total time limit" if deadline == limit else f"no progress for {REQUEST_WAIT_SECONDS} s"
+    message = f"Waited {deadline - started:g} s for request {request} to end ({reason})."
+    if result:
+        events = result.get("events", [])
+        step = events[-1]["did"] if events else "none recorded"
+        message += f" Last standing: {result['stands']}. Last step: {step}.\n{event_timeline(result)}"
     if disconnected is not None:
-        disconnected.add_note(f"Could not read request {request} at the end of its {seconds:g} s wait. Last standing: {stands}.")
+        disconnected.add_note(message)
         raise disconnected
-    raise AssertionError(f"Waited {seconds:g} s for request {request} to end. Last standing: {stands}.")
+    raise AssertionError(message)
 
 
 def kill_once(call: Callable[[], object], seen: Callable[[], bool], kill: Callable[[], None] = kill_launchplane) -> None:

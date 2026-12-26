@@ -89,6 +89,8 @@ try:
     with subprocess.Popen(sys.argv[2:], stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as process:
         while line := process.stdout.readline(4096):
             name = line.partition(b":")[0].rstrip(b"\r\n")
+            if line_start and name == b"web.assets_frontend":
+                print("Odoo could not build the website stylesheet (web.assets_frontend).")
             if line_start and name in allowed:
                 observed.add(name)
             if line_start and tracing is None and line.rstrip(b'\r\n') == b'Traceback (most recent call last):':
