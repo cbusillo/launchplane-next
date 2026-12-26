@@ -3,23 +3,112 @@
         <field name="name">launchplane.product.form</field>
         <field name="model">launchplane.product</field>
         <field name="arch" type="xml">
-            <form><header>
-                <button name="action_release_update" type="object" string="Release an update" class="btn-primary"
-                        groups="base.group_system" invisible="not id"/>
-            </header><sheet><group><field name="name"/><field name="label"/>
+            <form create="0" edit="0" duplicate="0" delete="0" js_class="launchplane_work" disable_autofocus="1">
+                <sheet>
+                    <field name="site_read" invisible="1"/>
+                    <field name="site_running" invisible="1"/>
+                    <field name="site_return" invisible="1"/>
+                    <field name="site_review" invisible="1"/>
+                    <field name="site_decide" invisible="1"/>
+                    <div class="d-flex flex-wrap align-items-center gap-2 mb-2">
+                        <h1 class="mb-0"><field name="display_name" class="mb-0"/></h1>
+                        <field name="site_check" groups="base.group_system" widget="badge" invisible="not site_check"
+                               decoration-success="site_check and 'Up ·' in site_check" decoration-danger="site_check and ('Down ·' in site_check or site_check == 'Not answering')"/>
+                    </div>
+                    <div groups="base.group_system" class="mb-2">
+                        <field name="site_director" invisible="1"/>
+                        <field name="site_expires" invisible="1"/>
+                        <div invisible="not public_address">Website · <field name="public_address" widget="url" class="w-auto"/></div>
+                        <div invisible="not site_alias">Second address · <field name="site_alias" widget="url" class="w-auto"/></div>
+                    </div>
+                    <p invisible="not site_live"><strong>Live version</strong> · <field name="site_live"/></p>
+                    <p role="status" invisible="not site_progress"><field name="site_progress"/></p>
+                    <div class="d-flex align-items-center gap-2 flex-wrap mb-3"
+                         invisible="not (site_hotfix or site_stop or site_retry or site_details or site_requests or site_testing)">
+                        <button name="action_hotfix" type="object" string="Start hotfix" class="btn-primary" invisible="not site_hotfix"/>
+                        <button name="action_cancel_rollback" type="object" string="Cancel rollback" invisible="not site_stop"/>
+                        <button name="action_retry_rollback" type="object" class="btn-primary" invisible="not site_retry">
+                            <field name="site_retry"/>
+                        </button>
+                        <button name="action_testing" type="object" string="Open Testing" invisible="not site_testing"/>
+                        <button name="action_details" type="object" string="View details" class="btn-link" invisible="not site_details"/>
+                        <button name="action_details" type="object" string="Open Requests" invisible="not site_requests"/>
+                        <field name="site_details" invisible="1"/>
+                    </div>
+                    <notebook>
+                        <page string="Activity" name="activity">
+                            <field name="site_steps" invisible="not site_steps"/>
+                            <div groups="base.group_system" class="d-flex align-items-center gap-2 flex-wrap mb-2" invisible="not site_director">
+                                <button name="action_release_update" type="object" string="Release an update" class="btn-primary"/>
+                                <button name="action_pause" type="object" string="Pause updates" invisible="releases_held"
+                                        confirm="Pause releases for this site? Resume updates here when the site is ready."/>
+                                <button name="action_resume" type="object" string="Resume updates" invisible="not releases_held"/>
+                                <field name="releases_held" invisible="1"/>
+                                <span invisible="not releases_held">Updates are paused until you resume them.</span>
+                                <span class="text-muted" invisible="releases_held">Stops new releases until you resume them here.</span>
+                            </div>
+                            <p invisible="site_read">Checking updates…</p>
+                            <field name="site_updates" mode="list,kanban" invisible="not site_read">
+                                <list create="0" edit="0" delete="0">
+                                    <field name="site_title" string="Update"/>
+                                    <field name="site_when" string="When"/>
+                                    <field name="site_state" string="Status" widget="badge" decoration-success="id == parent.site_running"/>
+                                    <button name="action_back" type="object" string="Go back" class="btn-primary" invisible="id != parent.site_return"/>
+                                    <button name="action_see_copy" type="object" string="See on copy" groups="base.group_system"
+                                            invisible="id != parent.site_review or not parent.testing_address"/>
+                                    <button name="action_review" type="object" string="Review and accept" class="btn-primary"
+                                            invisible="id != parent.site_review or not parent.site_decide"/>
+                                </list>
+                                <kanban create="0" edit="0" delete="0">
+                                    <templates><t t-name="card">
+                                        <div class="d-flex align-items-center justify-content-between gap-2">
+                                            <field name="site_title" class="fw-bold"/>
+                                            <field name="site_state" widget="badge" decoration-success="id == parent.site_running"/>
+                                        </div>
+                                        <field name="site_when" class="text-muted"/>
+                                        <div class="d-flex flex-wrap gap-2">
+                                            <button name="action_back" type="object" string="Go back" class="btn-primary" invisible="id != parent.site_return"/>
+                                            <button name="action_see_copy" type="object" string="See on copy" groups="base.group_system"
+                                                    invisible="id != parent.site_review or not parent.testing_address"/>
+                                            <button name="action_review" type="object" string="Review and accept" class="btn-primary"
+                                                    invisible="id != parent.site_review or not parent.site_decide"/>
+                                        </div>
+                                    </t></templates>
+                                </kanban>
+                            </field>
+                        </page>
+                        <page string="Backups" name="backups" groups="base.group_system" invisible="not site_director">
+                            <field name="site_backups" invisible="not site_backups"/>
+                            <p invisible="site_backups or not site_read">No verified backups to show.</p>
+                        </page>
+                        <page string="Keys" name="keys" groups="base.group_system" invisible="not site_keys">
+                            <p invisible="not site_pending_key"><field name="site_pending_key" invisible="1"/>A saved key change is waiting.</p>
+                            <field name="site_keys"/>
+                            <button name="action_production_secrets" type="object" string="Replace a key" class="btn-primary"/>
+                        </page>
+                        <page string="Practice copy" name="practice" groups="base.group_system" invisible="not testing_address and not site_refresh">
+                            <field name="testing_address" widget="url" invisible="not testing_address"/>
+                            <p invisible="not site_age">Data from <field name="site_age"/></p>
+                            <button name="action_refresh" type="object" string="Refresh" class="btn-primary" invisible="not site_refresh"
+                                    confirm="Refresh this practice copy? This replaces what people entered there with a fresh copy of live data."/>
+                        </page>
+                    </notebook>
+                </sheet>
+            </form>
+        </field>
+    </record>
+    <record id="registration_form" model="ir.ui.view">
+        <field name="name">launchplane.registration.form</field>
+        <field name="model">launchplane.product</field>
+        <field name="priority">40</field>
+        <field name="arch" type="xml">
+            <form><sheet><group><field name="name"/><field name="label"/>
                 <field name="client_id"/><field name="responsible_id"/>
                 <field name="production_use"/>
-                <field name="releases_held"/>
                 <field name="public_address" groups="base.group_system" placeholder="https://example.com"/>
                 <field name="testing_address" groups="base.group_system" placeholder="https://testing.example.com"/>
                 <field name="backup_binding" groups="base.group_system"/>
                 <field name="host_id" groups="base.group_system" options="{'no_create': True}"/>
-                <field name="has_production_secrets" groups="base.group_system" invisible="1"/>
-                <button name="action_production_secrets" type="object" string="Production secrets"
-                        groups="base.group_system" invisible="not has_production_secrets"/>
-                <field name="production_secrets_waiting" groups="base.group_system" invisible="1"/>
-                <button name="action_production_secrets" type="object" string="A saved secret change is waiting."
-                        class="btn-link" groups="base.group_system" invisible="not production_secrets_waiting"/>
             </group><group string="Testing and preview placement" groups="base.group_system" invisible="not id">
                 <widget name="launchplane_lane_placement" colspan="2"/>
             </group><group string="Lane sizing" groups="base.group_system" invisible="not sizing_lines">
@@ -31,16 +120,31 @@
         <field name="name">launchplane.product.list</field>
         <field name="model">launchplane.product</field>
         <field name="arch" type="xml">
-            <list><field name="display_name" string="Product"/><field name="client_id"/><field name="responsible_id"/></list>
+            <list create="0" delete="0"><field name="display_name" string="Site"/></list>
         </field>
     </record>
     <record id="action_products" model="ir.actions.act_window">
-        <field name="name">Products</field>
+        <field name="name">Sites</field>
         <field name="res_model">launchplane.product</field>
         <field name="view_mode">list,form</field>
         <field name="path">launchplane-products</field>
     </record>
-    <menuitem id="menu_products" parent="menu_launchplane" action="action_products" groups="-group_client,group_staff,base.group_system" sequence="4"/>
+    <menuitem id="menu_products" parent="menu_launchplane" action="action_products" groups="group_client,group_staff,base.group_system" sequence="4"/>
+    <record id="registration_list" model="ir.ui.view">
+        <field name="name">launchplane.registration.list</field>
+        <field name="model">launchplane.product</field>
+        <field name="priority">40</field>
+        <field name="arch" type="xml">
+            <list><field name="display_name"/><field name="client_id"/><field name="responsible_id"/></list>
+        </field>
+    </record>
+    <record id="action_registration" model="ir.actions.act_window">
+        <field name="name">Registration</field>
+        <field name="res_model">launchplane.product</field>
+        <field name="view_mode">list,form</field>
+        <field name="view_ids" eval="[Command.clear(), Command.create({'view_mode':'list', 'view_id':ref('registration_list')}), Command.create({'view_mode':'form', 'view_id':ref('registration_form')})]"/>
+    </record>
+    <menuitem id="menu_registration" parent="menu_admin" action="action_registration" groups="base.group_system" sequence="1"/>
     <template id="ticket_request" inherit_id="helpdesk_mgmt.portal_create_ticket">
         <xpath expr="//input[@name='csrf_token']" position="after">
             <input t-if="report_product" type="hidden" name="product" t-att-value="report_product"/>
