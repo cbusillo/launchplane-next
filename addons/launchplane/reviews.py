@@ -100,6 +100,7 @@ class ReleaseReview(models.Model):
                 ("release_review_id.production_use", "in", [FIRST_LIVE_RELEASE, LIVE]),
                 ("rollback_to_id", "!=", False),
                 ("release_verdict", "!=", Verdict.ABANDONED),
+                ("release_rollback_verified", "=", False),
                 "|",
                 ("release_switch_sent", "=", True),
                 ("release_verdict", "=", "committed"),

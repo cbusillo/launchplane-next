@@ -19,7 +19,7 @@ from docker.models.containers import Container
 from docker.models.networks import Network
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-from launchplane.adoption import SWARM_SERVICE_LABEL, containers_serving
+from launchplane.adoption import serving_container
 from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import PRODUCT_LABEL, ContainerHostError
 from launchplane.gate import LOST
@@ -137,21 +137,11 @@ def overlay_ip(container: Container, overlay: Network) -> IPv4Address:
     return IPv4Address(address)
 
 
-# A Swarm service keeps its name while its containers are replaced, so the route names the service.
-def serving_web(host: ContainerHost, site: Site) -> Container:
-    found = containers_serving(host, site.web)
-    if len(found) != 1:
-        refuse(f"{site.web} must be one running container, or a Swarm service that runs one.")
-    if (service := found[0].labels.get(SWARM_SERVICE_LABEL)) and service != site.web:
-        refuse(f"Name the Swarm service {service} instead of its container.")
-    return found[0]
-
-
 def read_site(host: ContainerHost, site: Site) -> tuple[Network, Container, Container]:
     info = host.client.info()
     if info.get("ID") != site.docker_id or info.get("Swarm", {}).get("LocalNodeState") != "active":
         refuse("Docker did not identify the expected Swarm host.")
-    web = serving_web(host, site)
+    web = serving_container(host, site.web)
     ingress = host.client.containers.get(site.ingress)
     network = host.client.networks.get(site.overlay)
     if (
@@ -441,7 +431,7 @@ def prepare(host: ContainerHost, site: Site, worker: str | None) -> None:
     if worker is not None:
         check_page(TraefikProxy(host, direct_origin=worker), site, "Worker origin")
         check_outside(site)
-    if serving_web(host, site).id != web.id:
+    if serving_container(host, site.web).id != web.id:
         refuse("The legacy web container was replaced during preparation.")
     web.reload()
     ingress.reload()

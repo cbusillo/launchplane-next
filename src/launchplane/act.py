@@ -2026,6 +2026,7 @@ class Lanes:
 
     @observing()
     def check(self, check: steps.Check, *, with_log: bool) -> Event:
+        with_log = with_log and check.quotes_log
         if check.source_attachment:
             result = self.host.run_in(check.container, list(check.command))
             return check if result.succeeded else steps.CheckRefused(check.container, result.output)

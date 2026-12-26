@@ -14,6 +14,7 @@ from launchplane.adoption import (
     local_source_mount,
     observed_part,
     read_old_site,
+    serving_container,
     source_parts,
     stopped_pair,
 )
@@ -200,7 +201,13 @@ def test_a_plain_old_site_is_read_from_its_route_and_what_runs_there(swarm: bool
 
 @pytest.mark.parametrize(
     ("problem", "reason"),
-    [("files", "/app/uploads"), ("build", "on Testing"), ("stopped", "running"), ("managed", "running"), ("gone", "running")],
+    [
+        ("files", "/app/uploads"),
+        ("build", "on Testing"),
+        ("stopped", "running"),
+        ("managed", "running"),
+        ("gone", "must be one container"),
+    ],
 )
 def test_a_plain_takeover_refuses_an_old_site_it_would_lose_files_from_or_cannot_identify(problem: str, reason: str) -> None:
     host, web, lane = plain_site()
@@ -217,3 +224,15 @@ def test_a_plain_takeover_refuses_an_old_site_it_would_lose_files_from_or_cannot
         host.client.containers.list = Mock(return_value=[])
     with pytest.raises(ContainerHostRefused, match=reason):
         read_old_site(host, lane, BUILD)
+
+
+def test_a_route_names_one_container_or_the_swarm_service_that_replaces_it() -> None:
+    host, task, _ = plain_site(swarm=True)
+    task.labels[SWARM_SERVICE_LABEL] = "old-web"
+    assert serving_container(host, "old-web") is task
+    host.client.containers.get = Mock(return_value=task)
+    with pytest.raises(ContainerHostRefused, match="Name the Swarm service old-web"):
+        serving_container(host, str(task.name))
+    host.client.containers.list = Mock(return_value=[task, Mock()])
+    with pytest.raises(ContainerHostRefused, match="runs one here"):
+        serving_container(host, "old-web")

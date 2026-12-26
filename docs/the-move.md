@@ -176,16 +176,21 @@ release, made while the old site's route already serves.
 1. Declare its [private settings](../README.md#move-production-settings) and have the host operator place the files.
 2. Put the lane proxy in front of the old site, as above, with `web_port`, `health` and `"events": false`
    for its own listener. Rerun `stage` if someone changes the staged route.
-3. Set **Production use** to **Live**, put the build the old site runs on Testing and request the release.
+3. Register the site as **Live**, the default for a site already in use. Put the build the old site runs on
+   Testing and request the release.
 
-The review holds the exact route and build of the old site. If either changes, request a new review. Launchplane refuses
-an old site that keeps files in a writable mount, because the new one would start without them.
+The review holds the old site's exact route and build. If either changes, request a new review. The old site must be one
+container on the production host, or a Swarm service that runs one there. Launchplane refuses one that keeps files in a
+writable mount, because the new site would start without them.
 
 The old container never stops. The worker starts and checks the new one beside it, then switches the route. If the
-public check fails, the route goes straight back to the old container, and the release can be requested again.
-After a good takeover the old container still runs without visitors. Until it is removed, the operator can take the override
-file out of the ingress to lead the address straight to it, and put the file back to return. Send one form after
-each change. Remove the old container once the Client is happy. The next release can roll back to the build taken over.
+public check fails and the old site still answers, the route goes straight back to it. The release can then be requested
+again.
+
+After a good takeover the old container still runs without visitors. In an emergency the operator can take the
+override file out of the ingress to lead the address straight to it. Hold releases until the file is back, because
+Launchplane does not manage what visitors reach meanwhile. Send one form after each change. Remove the old container
+once the Client is happy. The next release can roll back to the build taken over.
 
 ### Keep a second production name
 

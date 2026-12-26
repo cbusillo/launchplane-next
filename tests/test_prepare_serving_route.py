@@ -5,9 +5,8 @@ from urllib.parse import urlunsplit
 
 import pytest
 
-from launchplane.adoption import SWARM_SERVICE_LABEL
 from launchplane.container_host import CommandResult, ContainerHost
-from launchplane.prepare_serving_route import PreparationError, Site, ingress_rule, serving_web
+from launchplane.prepare_serving_route import PreparationError, Site, ingress_rule
 
 
 def proposed_rule(
@@ -104,27 +103,3 @@ def test_a_second_legacy_router_with_its_own_policy_is_not_dropped(difference: d
 def test_the_same_tls_name_from_two_providers_is_not_one_policy() -> None:
     with pytest.raises(PreparationError, match="differing path, TLS or middleware policy"):
         proposed_rule(web_policy={"tls": {"options": "strict"}}, selected_events=False, events=False, repeated={})
-
-
-def test_the_route_names_a_swarm_service_and_never_the_container_it_replaces() -> None:
-    task = Mock(id="task", labels={SWARM_SERVICE_LABEL: "legacy-web"})
-    task.name = "legacy-web.1.abc"
-    host = Mock(spec=ContainerHost)
-    host.client = Mock()
-    host.client.containers.get.side_effect = {"legacy-web.1.abc": task, "legacy-web": Mock()}.__getitem__
-    host.client.containers.list.return_value = [task]
-    site = Site(
-        product="fixture",
-        docker_id="fixture",
-        address="https://fixture.example.invalid",
-        web="legacy-web",
-        ingress="legacy-ingress",
-        routers=("web@file",),
-        overlay="legacy-overlay",
-    )
-    assert serving_web(host, site) is task
-    with pytest.raises(PreparationError, match="Name the Swarm service legacy-web"):
-        serving_web(host, site.model_copy(update={"web": "legacy-web.1.abc"}))
-    host.client.containers.list.return_value = [task, Mock()]
-    with pytest.raises(PreparationError, match="one running container"):
-        serving_web(host, site)

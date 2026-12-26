@@ -440,7 +440,7 @@ class PageFailure:
 
 
 # A plain website Launchplane did not start, which the lane's staged route already serves. It keeps running through its
-# takeover, so the route can go back to it.
+# takeover, so the route can go back to it. `route` is the route file the Client's review was made on.
 class OldSite(BaseModel, extra="forbid", frozen=True):
     container: str
     port: int

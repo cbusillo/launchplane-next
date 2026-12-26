@@ -1204,7 +1204,15 @@ class TestReleaseReviews(HttpCase):
         taken = self.store.take_up(row.ids[0])
         if taken is None:
             self.fail("The accepted takeover did not start.")
-        self.store.end(taken.attempt, Stands.FAILED, {"outcome": "public check failed"}, "Old site back", decided=Verdict.COMMITTED)
+        row.release_switch_sent = True
+        failed = {"outcome": Outcome.PUBLIC_CHECK_FAILED, "build": row.build}
+        self.store.end(taken.attempt, Stands.FAILED, failed, "Old site back", decided=Verdict.COMMITTED)
+        with patch.object(release_reviews, "try_lane_turn", return_value=True):
+            review = release_reviews.publish_review(self.env, self.product, reading, "Move the website again")
+        self.assertTrue(review._refusal(accepting=False))  # pyright: ignore[reportPrivateUsage]
+        self.store.record_old_site_back(str(row.generation))
+        self.assertFalse(review._refusal(accepting=False))  # pyright: ignore[reportPrivateUsage]
+        self.assertFalse(production_secrets.release_rows(self.product))
         again, _ = accept()
         self._finish_production(again, data_set=None)
         with cast(TestCase, self).assertRaisesRegex(Refused, "no earlier verified release"):

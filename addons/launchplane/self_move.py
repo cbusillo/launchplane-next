@@ -521,7 +521,8 @@ class BedLanes(Lanes):
             recovering = (wait if not reopened else None) or self.interrupted_backup_wait(route, verdict, witness, check_host_backup)
             if recovering is None and self.release_can_start(route, verdict, witness):
                 if accepted.old_site and read_old_site(source, lane, target.build) != accepted.old_site:
-                    raise Stopped("The old site or its route changed since the review. Request a new release review.")
+                    reason = "The old site or its route changed since the review. Request a new release review."
+                    raise Stopped(reason)
                 if addresses and (addresses.previous_host, addresses.previous_alias) != (route.public_host, route.alias):
                     raise Stopped("The serving production address changed. Request a new release review.")
                 proof = self.require_release_start(
@@ -583,6 +584,12 @@ class BedLanes(Lanes):
                     clear_unpublished_copy(source, restored, serving.container if serving else "", witness.generation)
                     save_wait(error.refusal, reopened=True)
                 raise
+            old_site = accepted.old_site
+            if old_site and (result.outcome, result.container_receiving_visitors) == (
+                Outcome.PUBLIC_CHECK_FAILED,
+                old_site.container,
+            ):
+                self.store.record_old_site_back(witness.generation)
             return result
 
     def move_adoption(self, target: LaneBuild, accepted: AcceptedRelease, proof: Adoption, witness: Witness) -> MoveResult:

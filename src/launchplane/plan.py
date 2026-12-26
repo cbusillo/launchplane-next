@@ -868,7 +868,7 @@ def switch_or_check(
         bridge=move.product.bridge_sources,
         public_host=move.public_host,
         empty_data=empty_data and move.backup_registration is not None,
-        expected_route=move.lane.route.installed.rstrip("\n") if move.placed_data or move.old_site else "",
+        expected_route=move.old_site.route if move.old_site else move.lane.route.installed.rstrip("\n") if move.placed_data else "",
     )
 
 

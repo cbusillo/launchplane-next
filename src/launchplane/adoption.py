@@ -84,13 +84,20 @@ class Adoption(BaseModel, extra="forbid", frozen=True):
         return f"adopt-{self.product}"
 
 
-# A container by its own name, or what a Swarm service runs now by the service's name.
-def containers_serving(host: ContainerHost, name: str) -> list[Container]:
+# A Swarm service keeps its name while its containers are replaced, so a route names the service.
+def serving_container(host: ContainerHost, name: str) -> Container:
     with suppress(NotFound):
         found = host.client.containers.get(name)
         if found.name == name:
-            return [found]
-    return host.client.containers.list(filters={"label": f"{SWARM_SERVICE_LABEL}={name}"})
+            if service := found.labels.get(SWARM_SERVICE_LABEL):
+                reason = f"Name the Swarm service {service} instead of its container."
+                raise ContainerHostRefused(reason)
+            return found
+    running = host.client.containers.list(filters={"label": f"{SWARM_SERVICE_LABEL}={name}"})
+    if len(running) != 1:
+        reason = f"{name} must be one container on this host, or a Swarm service that runs one here."
+        raise ContainerHostRefused(reason)
+    return running[0]
 
 
 def read_old_site(host: ContainerHost, lane: LaneReading, build: str) -> OldSite | None:
@@ -101,23 +108,24 @@ def read_old_site(host: ContainerHost, lane: LaneReading, build: str) -> OldSite
         or any(part.container == file.container for part in lane.instances)
     ):
         return None
-    name = file.container
-    if not is_loaded_as_written(lane.route) or file.events or file.private:
-        raise ContainerHostRefused(f"The staged route to {name} is not the plain website route the proxy serves.")
+    name, reason = file.container, ""
     with attempting(f"Reading the old site {name}", host.address):
-        found = containers_serving(host, name)
-        if not found or any(each.status != "running" or PRODUCT_LABEL in each.labels for each in found):
-            raise ContainerHostRefused(f"No old site named {name} is running on the assigned host.")
-        for each in found:
-            kept = [mount["Destination"] for mount in each.attrs["Mounts"] if mount["RW"]]
-            if kept:
-                raise ContainerHostRefused(
-                    f"The old site keeps files in {', '.join(kept)}, and a website with no database takes none over. "
-                    "Move what it needs out of them first."
-                )
-            if build not in (host.client.images.get(each.attrs["Image"]).attrs.get("RepoDigests") or ()):
-                raise ContainerHostRefused("Put the build the old site runs on Testing, so the takeover changes only who runs it.")
-    return OldSite(container=name, port=file.port, route=digest(lane.route.installed))
+        web = serving_container(host, name)
+        kept = [mount["Destination"] for mount in web.attrs["Mounts"] if mount["RW"]]
+        if not is_loaded_as_written(lane.route) or file.events or file.private:
+            reason = f"The staged route to {name} is not the plain website route the proxy serves."
+        elif web.status != "running" or PRODUCT_LABEL in web.labels:
+            reason = f"{name} is not a running site that Launchplane could take over."
+        elif kept:
+            reason = (
+                f"The old site keeps files in {', '.join(kept)}, and a website with no database takes none over. "
+                "Move what it needs out of them first."
+            )
+        elif build not in (host.client.images.get(web.attrs["Image"]).attrs.get("RepoDigests") or ()):
+            reason = "Put the build the old site runs on Testing, so the takeover changes only who runs it."
+    if reason:
+        raise ContainerHostRefused(reason)
+    return OldSite(container=name, port=file.port, route=lane.route.installed.rstrip("\n"))
 
 
 def digest(value: object) -> str:

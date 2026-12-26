@@ -411,6 +411,11 @@ def finish_step(move: Move, cancel: steps.Cancel | None) -> Decided:
     if isinstance(step, Done) and isinstance(step.answer, MoveResult) and step.answer.outcome is Outcome.PUBLIC_CHECK_FAILED:
         serving = move.instance(move.gate.candidate)
         if protected and move.old_site:
+            answers = steps.Check(move.old_site.container, move.product.health_path, port=move.old_site.port, quotes_log=False)
+            if any(isinstance(event, steps.CheckRefused) and event.container == answers.container for event in move.done):
+                return step
+            if answers not in move.done:
+                return answers
             return steps.EditRoute(
                 move.lane.web_address,
                 move.old_site.container,

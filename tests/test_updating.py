@@ -1175,6 +1175,7 @@ class PlainTakeover:
 
     def __init__(self, fault: str = "", *, routed_to: str = "old-web", killed_after: int | None = None) -> None:
         self.fault = fault
+        self.reviewed = "old-web"
         self.proxy = PretendProxy(PretendHost())
         self.host = self.proxy.host
         self.lanes = lanes_on(self.proxy, Product())
@@ -1202,7 +1203,7 @@ class PlainTakeover:
             backup=(11, lambda _: None),
             check_host_backup=lambda: None,
             first_production=True,
-            old_site=OldSite(container="old-web", port=80, route="as staged"),
+            old_site=OldSite(container="old-web", port=80, route=self.reviewed),
             previous_public_host=self.target.public_host,
             writes=ReleaseWriteCheck(lambda _: None, lambda _: None),
         )
@@ -1245,6 +1246,22 @@ def test_a_plain_takeover_killed_after_any_step_finishes_or_returns_and_never_cl
         else:
             assert (serving, takeover.host.instances) == ("old-web", {})
     assert seen == ends
+
+
+def test_a_plain_takeover_keeps_the_new_site_when_the_old_one_no_longer_answers() -> None:
+    takeover = PlainTakeover("public check")
+    takeover.proxy.failing.add("old-web")
+    result = takeover.run(1)
+    assert result.outcome is Outcome.PUBLIC_CHECK_FAILED
+    assert [takeover.proxy.loaded_to(takeover.address)] == list(takeover.host.instances)
+
+
+def test_a_plain_takeover_never_switches_a_route_that_differs_from_the_reviewed_one() -> None:
+    takeover = PlainTakeover()
+    takeover.reviewed = "old-web on another port"
+    result = takeover.run(1)
+    assert result.outcome is Outcome.CHECK_FAILED
+    assert (takeover.proxy.loaded_to(takeover.address), takeover.host.instances) == ("old-web", {})
 
 
 def test_a_plain_takeover_leaves_a_route_it_was_not_accepted_for() -> None:

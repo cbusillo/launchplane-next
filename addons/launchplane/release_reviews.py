@@ -253,6 +253,9 @@ def observe_old_site(
         old_site = read_old_site(source, lane, build)
     except ContainerHostError as error:
         raise ReviewNotReady(str(error), "Production operator") from error
+    if old_site and not lane.is_unopened(old_site=old_site):
+        reason = "Production has managed parts beside the old site. Retire them before its takeover."
+        raise ReviewNotReady(reason, "Production operator")
     if old_site and addresses.changed:
         reason = "Stage the old site's route for the product's public address and alias before its takeover."
         raise ReviewNotReady(reason, "Production operator")
