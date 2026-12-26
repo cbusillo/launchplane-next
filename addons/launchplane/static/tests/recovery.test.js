@@ -1,5 +1,5 @@
 import { expect, test } from "@odoo/hoot";
-import { advanceTime, animationFrame, waitFor } from "@odoo/hoot-dom";
+import { advanceTime, animationFrame, click, waitFor } from "@odoo/hoot-dom";
 import { defineMailModels } from "@mail/../tests/mail_test_helpers";
 import { AlertDialog } from "@web/core/confirmation_dialog/confirmation_dialog";
 import { defineModels, fields, getService, MockServer, models, mountView, onRpc } from "@web/../tests/web_test_helpers";
@@ -89,4 +89,33 @@ test("the update answer arrives after the page and is not asked for on every ref
     await advanceTime(31_000);
     await animationFrame();
     expect(asked).toBe(2);
+});
+
+test("buttons come back on when the page refreshes while one is working", async () => {
+    let reload;
+    answerReads({
+        check: () => "Up · Checked 3:00 PM ET",
+        update: () => ({ site_update: "An update is ready", site_update_seen: "3", site_update_request: 0 }),
+    });
+    onRpc("launchplane.product", "start", () => {
+        reload = Promise.withResolvers();
+        return false;
+    });
+    onRpc("launchplane.product", "web_read", async ({ parent }) => {
+        await reload?.promise;
+        return parent();
+    });
+    await mountView({ type: "form", resModel: "launchplane.product", resId: 1, arch });
+    await advanceTime(1_000);
+    await animationFrame();
+    await click("button[name=start]");
+    await animationFrame();
+    expect("button[name=start]:disabled").toHaveCount(1);
+    document.dispatchEvent(new Event("visibilitychange"));
+    await advanceTime(1_000);
+    await animationFrame();
+    reload.resolve();
+    await advanceTime(1_000);
+    await animationFrame();
+    expect("button[name=start]:disabled").toHaveCount(0);
 });

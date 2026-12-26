@@ -80,6 +80,7 @@ class Home extends Component {
         onWillDestroy(() => {
             window.clearInterval(timer);
             unsubscribe();
+            this.closeQuestion?.();
         });
         onMounted(() => this.refresh());
     }
@@ -422,7 +423,7 @@ class Home extends Component {
         const [method, title, body, confirmLabel] = lane === "testing"
             ? ["action_end_testing_hold", "End hold?", "Agents can change the version on Testing again, and its data can be refreshed.", "End hold"]
             : ["action_resume", "Resume updates?", "New versions, going back and key changes can go ahead again.", "Resume"];
-        this.dialog.add(ConfirmationDialog, {
+        this.closeQuestion = this.dialog.add(ConfirmationDialog, {
             title,
             body,
             confirmLabel,

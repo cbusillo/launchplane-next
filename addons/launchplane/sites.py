@@ -194,7 +194,7 @@ class Site(models.Model):
     def _compute_hold(self) -> None:
         holds = product_holds(cast(Product, self))
         for site in self:
-            texts = holds.get(site.id, {})
+            texts = holds[site.ids[0]] if site.ids else {}
             site.site_hold, site.site_testing_hold = texts.get("production"), texts.get("testing")
 
     def _compute_check(self) -> None:

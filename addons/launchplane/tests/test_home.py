@@ -202,7 +202,9 @@ class TestHome(TransactionCase):
         site = self._product("held")
         site.public_address = "https://example.com"
         director, tester = (
-            self.env["res.users"].create({"name": name, "login": name, "group_ids": [fields.Command.link(self.env.ref(group).id)]})
+            self.env["res.users"].create(
+                {"name": name, "login": name, "group_ids": [fields.Command.link(self.env.ref(group).ids[0])]}
+            )
             for name, group in (("Pat Pauser", "base.group_system"), ("Sam Tester", "launchplane.group_staff"))
         )
         at = datetime.now(UTC).replace(microsecond=0)
@@ -213,7 +215,7 @@ class TestHome(TransactionCase):
 
         self.assertFalse(shown()["holds"])
         site.with_user(director).write({"releases_held": True})
-        store.set_testing_hold(self.env(user=tester.id), site.with_user(tester), True)
+        store.set_testing_hold(self.env(user=tester.ids[0]), site.with_user(tester), True)
         long_ago = at - timedelta(days=400)
         site.sudo()["release_hold_since"] = long_ago.replace(tzinfo=None)
         held = shown()

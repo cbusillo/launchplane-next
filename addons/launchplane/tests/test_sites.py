@@ -231,12 +231,12 @@ class TestSites(TransactionCase):
         with patch.multiple(self.recovery, request=True, signed_in_director=lambda: True):
             self.assertEqual(shown(), ("", ""))
             site.action_pause()
-            self.assertIn(self.admin.name, shown()[0])
+            self.assertIn(self.admin["name"], shown()[0])
             self.assertFalse(shown()[1])
-            set_testing_hold(self.env(user=self.admin.id), site, True)
+            set_testing_hold(self.env(user=self.admin.ids[0]), site, True)
             site.action_resume()
             self.assertFalse(shown()[0])
-            self.assertIn(self.admin.name, shown()[1])
+            self.assertIn(self.admin["name"], shown()[1])
             site.action_end_testing_hold()
             self.assertEqual(shown(), ("", ""))
 

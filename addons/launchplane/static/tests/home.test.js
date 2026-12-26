@@ -1,5 +1,6 @@
 import { expect, test } from "@odoo/hoot";
-import { advanceFrame, advanceTime, click } from "@odoo/hoot-dom";
+import { advanceFrame, advanceTime, click, waitForNone } from "@odoo/hoot-dom";
+import { Component, proxy, xml } from "@odoo/owl";
 import { defineMailModels } from "@mail/../tests/mail_test_helpers";
 import { registry } from "@web/core/registry";
 import { patch } from "@web/core/utils/patch";
@@ -431,6 +432,31 @@ test("a held site stays Up, is counted once, and its hold ends from Home after o
     await advanceFrame(3);
     expect(hold("production")).toHaveCount(0);
     expect(hold("testing")).toHaveCount(1);
+});
+
+test("a hold question closes with Home instead of staying open and doing nothing", async () => {
+    class Page extends Component {
+        static components = { Home: registry.category("actions").get("launchplane.home") };
+        static template = xml`<Home t-if="this.state.shown"/>`;
+        setup() {
+            this.state = proxy({ shown: true });
+        }
+    }
+    onRpc("launchplane.product", "home_wake", () => "");
+    onRpc("launchplane.product", "home_dashboard", () => {
+        const data = { ...twoServers("2026-12-04T18:00:00Z"), hosts: [], canEndHolds: true };
+        data.rows[0].holds = { production: "On hold · Pat" };
+        return data;
+    });
+    const page = await mountWithCleanup(Page);
+    await advanceFrame();
+    await click(".lp_home_hold button");
+    await advanceFrame(3);
+    expect(".modal-content").toHaveCount(1);
+    page.state.shown = false;
+    await advanceFrame(3);
+    expect(".lp_home").toHaveCount(0);
+    await waitForNone(".modal-content");
 });
 
 test("Home says nothing about holds when there are none", async () => {
