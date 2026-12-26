@@ -178,10 +178,20 @@ def test_retirement_refuses_to_touch_any_guest_when_the_other_guest_lost_ownersh
     assert not pool.deleted
 
 
-def test_a_new_run_removes_a_dead_runs_pairs_before_their_template_and_leaves_every_other_guest() -> None:
-    pool = PretendPool()
+def test_a_new_run_removes_a_dead_runs_pairs_before_their_template_and_leaves_every_other_guest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pool, late = PretendPool(), bed_host.Pair(412)
     pool.hold(bed_host.Pair(410), template=1)
-    pool.hold(bed_host.Pair(412))
+
+    def active_tasks() -> list[GuestTask]:
+        if 412 in pool.guests:
+            return []
+        pool.hold(late)
+        return [GuestTask(id="410", type="vzclone")]
+
+    pool.host = Mock(active_tasks=active_tasks)
+    monkeypatch.setattr(bed_host.time, "sleep", Mock())
     others: dict[int, dict[str, object]] = {
         400: {"hostname": "access", "description": "Launchplane bed lookalike"},
         498: {"hostname": "someone-else", "description": "Another test"},

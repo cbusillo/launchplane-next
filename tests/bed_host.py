@@ -97,7 +97,7 @@ class Pool:
         deadline = time.monotonic() + 120
         while {str(guest) for guest in guests} & {task.id for task in self.host.active_tasks()}:
             if time.monotonic() >= deadline:
-                raise RuntimeError(f"Proxmox is still working on CT {guests}.")
+                raise RuntimeError(f"Proxmox is still working on CT {guests[0]} to {guests[-1]}.")
             time.sleep(0.5)
 
     def members(self) -> set[int]:
@@ -307,8 +307,10 @@ truncate -s 0 /etc/machine-id
 
 # The caller holds the only booking, so every marked pair already in the pool was left by a run that died.
 def retire_abandoned(pool: Pool) -> None:
+    ours = range(PAIR_NUMBERS.start, PAIR_NUMBERS.stop)
+    pool.settle(*ours)
     found: dict[tuple[bool, int], Pair] = {}
-    for guest in sorted(pool.members() & set(range(PAIR_NUMBERS.start, PAIR_NUMBERS.stop))):
+    for guest in sorted(pool.members() & set(ours)):
         config = pool.config(guest)
         owner = str(config.get("description", "")).strip()
         if owner.startswith(OWNER):
