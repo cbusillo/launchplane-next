@@ -1,4 +1,5 @@
 import json
+import re
 import subprocess
 import sys
 from base64 import b64encode
@@ -73,6 +74,7 @@ from launchplane.odoo import (
     ANONYMIZATION,
     CHECK_LEGACY_RECORDS,
     LEGACY_RECORDS,
+    MODEL_CREDENTIALS,
     PUBLIC_PICTURES,
     READ_ADDON_SCOPE,
     SCRUB_LEGACY_RECORDS,
@@ -110,6 +112,7 @@ from launchplane.steps import (
     Switched,
 )
 from launchplane.telling import CHECK_SAVED_FIELDS, NOBODY, PREVIOUS_RESTART_EXHAUSTED, Witness
+from launchplane.test_settings import CREDENTIAL
 from launchplane.updating import FAILED_TO_REOPEN, NOT_FINISHED
 from launchplane.worker import Worker, of_every_attempt
 
@@ -3775,6 +3778,16 @@ class TestReleaseReviews(HttpCase):
         with patch.object(self.env.cr, "commit", side_effect=self.env.cr.flush):
             exec(script, {"env": self.env})  # noqa: S102 the worker runs this script on the private copy
         self.env.invalidate_all()
+        scope: dict[str, Any] = {"env": self.env, "re": re}
+        exec(MODEL_CREDENTIALS, scope)  # noqa: S102 run the independent check, just as on the copy
+        scope["check_model_credentials"](re.compile(CREDENTIAL, re.IGNORECASE), restored=False)
+
+    def test_a_testing_update_still_refuses_an_unrecognized_credential(self) -> None:
+        self.env.cr.execute(  # pyright: ignore[reportUnknownMemberType]
+            "CREATE TABLE fixture_integration AS SELECT gen_random_uuid()::text AS private_key"
+        )
+        with cast(TestCase, self).assertRaisesRegex(SystemExit, "fixture_integration"):
+            self._apply_testing_update()
 
     def test_a_testers_sign_in_and_shared_file_do_not_block_the_next_update(self) -> None:
         admin = self.env.ref("base.user_admin")
@@ -3787,7 +3800,7 @@ class TestReleaseReviews(HttpCase):
         self.assertEqual(bytes(attachment["raw"]), b"Keep this file")
 
     def test_a_testing_update_forgets_delivery_keys_but_preserves_the_guest_message_and_read_state(self) -> None:
-        guest = self.env["mail.guest"].create({"name": "Fixture guest"})
+        guest = self.env["mail.guest"].create([{"name": "Fixture guest"}])
         message = self.env["mail.message"].create({"body": "Keep this message", "author_guest_id": guest.id, "author_id": False})
         notification = self.env["mail.notification"].create(
             {
@@ -3797,9 +3810,9 @@ class TestReleaseReviews(HttpCase):
                 "is_read": True,
             }
         )
-        device = self.env["mail.push.device"].create({"endpoint": "https://push.example.invalid", "keys": "{}"})
-        push = self.env["mail.push"].create({"mail_push_device_id": device.id, "payload": "{}"})
-        self.env["bus.bus"].create({"channel": "testing", "message": "Transient delivery"})
+        device = self.env["mail.push.device"].create([{"endpoint": "https://push.example.invalid", "keys": "{}"}])
+        push = self.env["mail.push"].create([{"mail_push_device_id": device.id, "payload": "{}"}])
+        self.env["bus.bus"].create([{"channel": "testing", "message": "Transient delivery"}])
         self.env.cr.flush()
         self.assertTrue(self.env["bus.bus"].search_count([], limit=1))
         for _ in range(2):

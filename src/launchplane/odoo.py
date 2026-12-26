@@ -518,7 +518,7 @@ if ("auth_totp_wizard", "secret") in columns:
 if ("website_visitor", "access_token") in columns:
     env.cr.execute("UPDATE website_visitor SET access_token = coalesce(partner_id::text, replace(gen_random_uuid()::text, '-', ''))")
 portal = {env[name]._table for name in env if {"access_url", "access_token"} <= env[name]._fields.keys()}
-for table in portal | {"ir_attachment", "calendar_event", "calendar_attendee"}:
+for table in portal | {"ir_attachment", "calendar_event", "calendar_attendee", "rating_rating"}:
     if (table, "access_token") in columns:
         env.cr.execute(SQL("UPDATE %s SET access_token = NULL WHERE access_token IS NOT NULL", SQL.identifier(table)))
 if ("bus_bus", "message") in columns:
