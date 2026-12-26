@@ -162,11 +162,11 @@ def check_release_home(origin: str, password: str, fixture: dict[str, str | int]
         page = sign_in(context_for(browser, origin, "desktop"), origin, password)
         page.goto(f"{origin}/odoo/{HOME}?product={fixture['product']}")
         row = page.get_by_role("article").filter(has_text=PRODUCT)
-        expect(row.locator("button.lp_home_toggle")).to_have_attribute("aria-expanded", "true")
+        expect(row.locator("button.lp_home_toggle")).to_be_visible()
         reason = row.get_by_role("link", name=REASON)
         expect(row.get_by_text("Release failed", exact=True)).to_be_visible()
         nav = page.locator(".o_main_navbar")
-        for section in ("Products", "Releases", "Hosts"):
+        for section in ("Sites", "Releases", "Administration"):
             expect(nav.get_by_text(section, exact=True).filter(visible=True)).to_have_count(1)
         expect(row.get_by_text(f"{fixture['serving']} still live", exact=True)).to_be_visible()
         expect(row.get_by_text("Director acts next", exact=True)).to_be_visible()

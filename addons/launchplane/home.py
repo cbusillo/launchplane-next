@@ -883,7 +883,15 @@ def product_row(
             control_backup_subject() if product.name == CONTROL_PRODUCT else observed.production_subjects.get(product_id),
         )
         if product.name == CONTROL_PRODUCT
-        or (not data.before_production and (details.backup_binding or description.database is not None))
+        or (
+            not data.before_production
+            and (details.backup_binding or description.database is not None)
+            and (
+                details.production_use != LIVE
+                or not registered.get("production")
+                or registered["production"] == environ.get("LAUNCHPLANE_DEFAULT_HOST")
+            )
+        )
         else {"backup_status": "", "backup": ""}
     )
     return {

@@ -9,11 +9,19 @@ The home screen is a dashboard, not a to-do list.
 - Four number tiles sit at the top: Production state, live and serving count, releases since the person last looked, and releases awaiting approval.
 - Below them, one row per product, in a fixed order. Columns: Preview, Testing, Production (the widest), and Needs you on the right edge. Each row shows the product's kind and Client under its name, and a week of production uptime as a small line.
 - Under the product name, Prelaunch and First live release identify sites still preparing for real use. The production check shows whether the site answers independently.
-- A row opens in place. It shows what needs deciding (a fact line plus buttons), production history, health (uptime, last verified backup, last check), and links.
+- A row opens its site. The issue, failed update and question links stay on Home.
 - On a phone, products needing a look come first, worst first, as cards. Everything else is one line each under Calm.
-- Home keeps Odoo's full top bar and app navigation. Helpdesk has a shortcut. Products, Releases, and Hosts have shortcuts when their app menu entries are absent from the bar. Odoo's activity clock carries personal to-dos.
+- Odoo’s app menu opens Sites, Releases, Helpdesk and Administration. Administration holds registration, people, placement, lanes, instances, data sets and hosts.
 
-The accepted mockup is revision 4 on the [Launchplane home mockups](https://claude.ai/artifact/2kB77Fh5Um8dHU6g2zRBny#artboard-A4Bad) canvas. Rows 1 to 4 there show what was tried and rejected.
+## Sites
+
+A site opens on the last check with its age. The current version and recovery actions appear after a fresh reading. If the check has expired, its old success no longer counts. The second address is listed without a separate health claim.
+
+**Activity** brings waiting and past updates together. **Review and accept** opens the existing decision page for the person who can accept. **Go back** appears on the eligible earlier version. Check both versions in the confirmation. Visitors see Back soon during the change. **Pause updates** holds new releases until **Resume updates**.
+
+**Backups** shows verified server copies still listed for the assigned guest or a matching backup report for the main server. A server verification does not prove a successful restore. Home leaves the main server’s backup warning out of other live servers. **Keys** lists names and opens the existing replacement page. Refreshing the **Practice copy** replaces changes made there.
+
+The Client can see their own updates and the running version when it can be verified. The public check, private settings and administrative controls stay restricted.
 
 ## A question for the Director
 

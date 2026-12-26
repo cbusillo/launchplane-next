@@ -45,5 +45,5 @@
         <field name="view_mode">kanban,form</field>
         <field name="path">launchplane-hosts</field>
     </record>
-    <menuitem id="menu_hosts" parent="menu_launchplane" action="action_hosts" groups="base.group_system,group_staff,group_client" sequence="40"/>
+    <menuitem id="menu_hosts" parent="menu_admin" action="action_hosts" groups="base.group_system,group_staff,group_client" sequence="40"/>
 </odoo>

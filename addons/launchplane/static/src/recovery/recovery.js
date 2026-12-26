@@ -6,6 +6,7 @@ import { _t } from "@web/core/l10n/translation";
 import { registry } from "@web/core/registry";
 import { useService } from "@web/core/utils/hooks";
 import { useDebounced } from "@web/core/utils/timing";
+import { usePager } from "@web/search/pager_hook";
 import { FormController } from "@web/views/form/form_controller";
 import { formView } from "@web/views/form/form_view";
 
@@ -80,7 +81,7 @@ function recoveryAction(env, { params }) {
         }
         if (!reply.ok) {
             showError(
-                result.error || _t("Launchplane refused the request. Refresh the production lane."),
+                result.error || _t("Launchplane refused the request. Reload the site page."),
                 result.code,
             );
             return result.code === "cancel_too_late";
@@ -113,12 +114,12 @@ function recoveryAction(env, { params }) {
         const check = params.copy_data
             ? _t("Launchplane tests %s on a copy of today's data first. Your current data is kept.", params.target)
             : _t("Launchplane tests %s first.", params.target);
-        const visitors = _t("Visitors may see the maintenance page during the switch.");
+        const visitors = _t("Visitors will see “Back soon” during the switch.");
         dialogs.add(ConfirmationDialog, {
-            title: _t("Roll back to %s?", params.target),
-            body: `${live} ${check} ${visitors}`,
+            title: _t("Go back to %s?", params.target),
+            body: _t("Replace %s with %s? %s %s", params.live, params.target, check, visitors),
             confirm: submit,
-            confirmLabel: _t("Roll back to %s", params.target),
+            confirmLabel: _t("Go back to %s", params.target),
             cancel: () => {},
             cancelLabel: cancel,
         });
@@ -145,23 +146,34 @@ function recoveryAction(env, { params }) {
     }
 }
 
-class RecoveryLane extends FormController {
+class WorkForm extends FormController {
     setup() {
         super.setup();
+        if (this.props.resModel === "launchplane.product" && !(this.props.resIds?.length > 1)) {
+            // noinspection JSCheckFunctionSignatures
+            usePager(() => null);
+        }
         const bus = usePlugin(BusPlugin);
         const refresh = useDebounced(async () => {
             const record = this.model.root;
-            const active = record.data["recovery_refresh"] || ["waiting", "working"].includes(record.data["stands"]);
-            if (active && !document.hidden && !document.querySelector(".modal.show")) {
+            if (document.hidden || document.querySelector(".o_dialog")) {
+                return;
+            }
+            if (record.resModel === "launchplane.product") {
+                await this.model.load({ context: { ...record.context, site_reading: record.resId } }).catch(() => {});
+            } else if (["waiting", "working"].includes(record.data["stands"])) {
                 await record.safeLoad().catch(() => {});
             }
         }, 150);
         let timer, unsubscribe;
         onMounted(() => {
+            if (this.model.root.resModel === "launchplane.product") {
+                refresh();
+            }
             unsubscribe = bus.subscribe("launchplane.progress", (ids) => {
                 const record = this.model.root;
-                const id = record.resModel === "launchplane.request" ? record.resId : record.data["recovery_request_id"]?.id;
-                if (ids.includes(id)) {
+                const current = record.resModel === "launchplane.request" ? [record.resId] : record.data["site_updates"]?.resIds || [];
+                if (current.some((id) => ids.includes(id))) {
                     refresh();
                 }
             });
@@ -176,4 +188,4 @@ class RecoveryLane extends FormController {
 }
 
 registry.category("actions").add("launchplane.recovery", recoveryAction);
-registry.category("views").add("launchplane_recovery_lane", { ...formView, Controller: RecoveryLane });
+registry.category("views").add("launchplane_work", { ...formView, Controller: WorkForm });
