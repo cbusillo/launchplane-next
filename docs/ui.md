@@ -19,6 +19,8 @@ A site opens on the last check with its age. The current version and recovery ac
 
 **Activity** brings waiting and past updates together. **Review and accept** opens the existing decision page for the person who can accept. **Go back** appears on the eligible earlier version. Check both versions in the confirmation. Visitors see Back soon during the change. **Pause updates** holds new releases until **Resume updates**.
 
+**Speed and restart** appears for the signed-in Director on a Live Odoo site with a registered production server. **Restart** asks once and shows progress in place of the buttons. Each restart is also listed under Activity. **More power** reads the server when it opens, then shows what the site has, the room on its server and one suggested size. **Use the suggested power** restarts the site with that size. The suggestion doubles the web memory within the available room and adds page loads at the same time only while each keeps at least the memory it had. The window says when the server has no more room, or when the site can already use all of it. Memory limits and worker counts are under **Exact numbers**.
+
 The **Backups** tab shows verified server copies still listed for the assigned guest or a matching backup report for the main server. A server verification does not prove a successful restore. Home leaves the main server’s backup warning out of other live servers. The **Passwords and keys** tab lists names and opens the existing replacement page. Refreshing the **Practice copy** replaces changes made there.
 
 The Client can see their own updates and the running version when it can be verified. The public check, private settings and administrative controls stay restricted.

@@ -38,6 +38,7 @@ type Operation = Literal[
     "rollback",
     "store_odoo_secrets",
     "site_backups",
+    "site_power",
 ]
 SOCKET = Path("/run/launchplane-operations/reader.sock")
 WORKER_OPERATIONS = ("store_odoo_secrets", "site_backups")
@@ -160,10 +161,12 @@ def authenticated(env: api.Environment, call: Call) -> bool:
 def director_operation(env: api.Environment, call: Call) -> Reply:
     if call.bearer or not call.session_id:
         return Reply(status=403, body={"error": "A signed-in Director session is required."})
-    if call.operation == "site_backups":
+    if call.operation in ("site_backups", "site_power"):
+        from .site_power import power_for_director
         from .sites import site_backups  # noqa: PLC0415, RUF100 - the site form is an operations client
 
-        return site_backups(env, call.arguments["product"])
+        read = site_backups if call.operation == "site_backups" else power_for_director
+        return read(env, call.arguments["product"])
     if call.operation == "store_odoo_secrets":
         from .production_secrets import save_from_session
 
@@ -186,7 +189,7 @@ def gate_operation(env: api.Environment, call: Call) -> Reply:
         if call.bearer:
             return Reply(status=403, body={"error": "A signed-in Client session is required."})
         return decide_from_session(env, call.arguments)
-    if call.operation in ("hotfix", "rollback", *WORKER_OPERATIONS):
+    if call.operation in ("hotfix", "rollback", "site_power", *WORKER_OPERATIONS):
         return director_operation(env, call)
     number = call.arguments["number"]
     if type(number) is not int:
