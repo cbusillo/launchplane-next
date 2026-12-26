@@ -13,6 +13,7 @@ from launchplane.instance import (
     InstanceState,
     LaneBuild,
     LaneReading,
+    OldSite,
     RunningBackgroundService,
     RunningInstance,
     Unread,
@@ -352,6 +353,7 @@ class Move:
     backup_capture: str | None = None
     first_production: bool = False
     placed_data: str = ""
+    old_site: OldSite | None = None
     first_live_release: bool = False
     original: Product | None = None
     testing_settings_change: bool = False
@@ -866,7 +868,7 @@ def switch_or_check(
         bridge=move.product.bridge_sources,
         public_host=move.public_host,
         empty_data=empty_data and move.backup_registration is not None,
-        expected_route=move.lane.route.installed.rstrip("\n") if move.placed_data else "",
+        expected_route=move.old_site.route if move.old_site else move.lane.route.installed.rstrip("\n") if move.placed_data else "",
     )
 
 
@@ -951,7 +953,7 @@ def decide_move(move: Move, cancel: Cancel | None = None) -> Step[MoveResult] | 
         return put_lane_back(move)
     if move.gate.verdict is Verdict.COMMITTED:
         return TooLate(too_late_to_cancel(move.lane.web_address)) if asked else finish_committed(move)
-    if move.first_production and not move.placed_data and not move.lane.is_unopened(move.generation):
+    if move.first_production and not move.placed_data and not move.lane.is_unopened(move.generation, move.old_site):
         return Stop("Production gained a route or data outside this first release.")
     if asked:
         return Abandon(move.lane.web_address, move.generation) if move.lane.route.proxy_runs else StartProxy()

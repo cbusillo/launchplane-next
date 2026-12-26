@@ -30,6 +30,7 @@ from launchplane.instance import (
     LaneBuild,
     LaneReading,
     LoadedRoute,
+    OldSite,
     OnHost,
     PageFailure,
     PageState,
@@ -780,6 +781,7 @@ class Lanes:
         backup: tuple[int, Callable[[steps.VerifyReleaseBackup], None]] | None = None,
         first_production: bool = False,
         placed_data: str = "",
+        old_site: OldSite | None = None,
         first_live_release: bool = False,
         check_host_backup: Callable[[], None] | None = None,
         recover_backup: BackupRefusal | None = None,
@@ -867,6 +869,7 @@ class Lanes:
                 backup_capture=backup_capture,
                 first_production=first_production,
                 placed_data=placed_data,
+                old_site=old_site,
                 first_live_release=first_live_release,
                 original=original,
                 testing_settings_change=testing_settings_change,
@@ -2023,6 +2026,7 @@ class Lanes:
 
     @observing()
     def check(self, check: steps.Check, *, with_log: bool) -> Event:
+        with_log = with_log and check.quotes_log
         if check.source_attachment:
             result = self.host.run_in(check.container, list(check.command))
             return check if result.succeeded else steps.CheckRefused(check.container, result.output)

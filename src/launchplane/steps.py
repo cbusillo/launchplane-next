@@ -292,6 +292,8 @@ class Check:
     source_attachment: bool = False
     earlier: tuple[str, Literal["before maintenance", "reopening"]] | None = None
     earlier_problem: str | None = field(default=None, compare=False)
+    # The log of a container Launchplane did not start may show keys it cannot hide, so a failure never quotes it.
+    quotes_log: bool = field(default=True, compare=False)
 
 
 # The update of the product's kind, run once to its end by the build in `container`, on a copy of the lane's data and
