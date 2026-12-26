@@ -1403,15 +1403,24 @@ def test_restarting_a_stopped_testing_bot_is_refused_once_production_holds_its_k
     assert not resting.calls
 
 
-def test_an_existing_bot_with_the_previous_session_cleanup_can_still_restart(
+def test_an_existing_production_bot_can_restart_with_its_previous_command_only_if_it_still_has_state(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     host, testing = bot_host(tmp_path, monkeypatch)
+    production_bundle(tmp_path, monkeypatch, testing.product)
+    target = testing.model_copy(update={"lane": "production"})
     monkeypatch.setattr(host, "bot_volume", Mock(return_value="state"))
-    monkeypatch.setattr(host, "bot_egress", Mock(return_value="egress"))
-    resting = stopped_bot(host.bot_options(testing, host.instance_options(testing, "existing", None, None)))
+    monkeypatch.setattr(host, "ensure_egress", Mock(return_value="egress"))
+    files = Mock(return_value=0)
+    monkeypatch.setattr(host, "run_on_bot_state", files)
+    resting = stopped_bot(host.bot_options(target, host.instance_options(target, "existing", None, None)))
     resting.entrypoint = list(container_host.PREVIOUS_BOT_START)
     monkeypatch.setattr(host.client.containers, "get", Mock(return_value=resting))
+    files.return_value = 1
+    with pytest.raises(ContainerHostRefused, match="no bot files"):
+        host.start_part(resting.name)
+    assert not resting.calls
+    files.return_value = 0
     host.start_part(resting.name)
     assert resting.status == "running"
 
