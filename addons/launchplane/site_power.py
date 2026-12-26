@@ -59,7 +59,8 @@ def describe_offer(power: WebPower) -> dict[str, object]:
     }
     size = power.suggested
     if not size:
-        return shown | {"blocked": FULL if power.is_full else AT_LIMIT}
+        shown["blocked"] = FULL if power.is_full else AT_LIMIT
+        return shown
     if size.workers > power.workers:
         times = f"{size.workers / power.workers:.2g}"
         gain = f"It loads {plain_pages(size.workers)}, so it can keep up with as many as {times} times the visitors."
