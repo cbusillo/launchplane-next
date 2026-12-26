@@ -236,9 +236,9 @@ When a product's migration leaves retired columns containing old text or binary 
 
 On an allocated throwaway bed, `setup-bed-tests` uses the scratch guest's data folder. For testing refresh, prepare the invented production LXC with its [scoped Proxmox token and PBS binding](docs/copying.md#attach-a-disposable-bed). Lanes and Requests show testing-copy status, holds and reasons for waiting. Home reads the host's published scheduled-backup status separately.
 
-## Move production Odoo settings
+## Move production settings
 
-Declare the web part's private file names under `odoo.production_secrets` and the jobs part's under `odoo.production_jobs.settings`.
+For Odoo, declare the web part's private file names under `odoo.production_secrets` and the jobs part's under `odoo.production_jobs.settings`.
 On a serving product, the signed-in Director opens **Production secrets** to see which keys are present and when each replacement was saved.
 Open **Add** for a missing key or **Replace** for an existing one, then save. The saved change waits in the worker. It also appears on the product page until applied or discarded.
 
@@ -251,7 +251,9 @@ A replacement can have an optional end date. The page shows it beside the saved 
 Starting 30 days before the date, **Needs you** shows one reminder linking to that key. **Set end date** and **Change end date** update the date without changing the key.
 Clear the date or replace the key to remove the old reminder.
 
-List destination fields under `odoo.production_destinations`. Each entry names the product's read-only `model` and `method`, with an `endpoint` if the check needs an outbound connection. The method uses the mounted files and returns `True` only when it has confirmed the intended destination. Launchplane runs it on the private candidate data before switching. A changed destination with a missing or failed check leaves the earlier release serving.
+A website with no database names its environment variables under `production_settings`, each with the private file that fills it, for example `{"MAIL_KEY":"mail-key"}`. Before the first release, the host operator puts those files in the production settings directory at `<product>/production`. After that, use **Production secrets**. Launchplane starts a second copy of the serving build with the new values, and visitors move to it once it answers `health_path`. It does not check where the values lead, so send one form after a change. Testing and previews never get these values, so a form there should say that it was not sent. Launchplane hides each value wherever it shows text, so keep public settings and short common words in the build.
+
+For Odoo, list destination fields under `odoo.production_destinations`. Each entry names the product's read-only `model` and `method`, with an `endpoint` if the check needs an outbound connection. The method uses the mounted files and returns `True` only when it has confirmed the intended destination. Launchplane runs it on the private candidate data before switching. A changed destination with a missing or failed check leaves the earlier release serving.
 
 When adding a key to a running product, declare it first. On **Production secrets**, replace the missing key, then save and apply the change before releasing the new build. Each build receives only the files it declares. Launchplane checks any newly used destination before opening the new build.
 

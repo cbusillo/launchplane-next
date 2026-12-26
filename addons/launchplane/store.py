@@ -668,9 +668,7 @@ class RequestStore:
     def with_production_private_settings(description: Product, settings: dict[str, object]) -> Product:
         if description.single_instance:
             return description.model_copy(update={"bot_settings": settings.get("bot_settings")})
-        if description.odoo:
-            return description.model_copy(update={"odoo_bundle": settings.get("odoo_bundle")})
-        return description
+        return description.model_copy(update={"odoo_bundle": settings.get("odoo_bundle")})
 
     @staticmethod
     def matches_testing(row: Backup, proof: InvitationBackup) -> bool:
@@ -883,12 +881,8 @@ class RequestStore:
             if not description.single_instance or not declared.single_instance:
                 raise Refused("These private settings require a single-instance bot.")
             return description.bot_settings or INITIAL_BOT_SETTINGS
-        if (
-            not description.odoo
-            or not declared.odoo
-            or not (description.odoo.production_key_names or declared.odoo.production_key_names)
-        ):
-            raise Refused("Declare the Odoo product's private fields before selecting a bundle.")
+        if bool(description.odoo) != bool(declared.odoo) or not (description.private_names or declared.private_names):
+            raise Refused("Declare the product's private fields before selecting a bundle.")
         return description.odoo_bundle
 
     @classmethod

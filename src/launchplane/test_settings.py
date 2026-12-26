@@ -4,13 +4,24 @@ from ipaddress import IPv4Address, IPv4Network
 from typing import Annotated, Final, Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import AfterValidator, BaseModel, Field, model_validator
 
 SettingName = Annotated[str, Field(pattern=r"^[A-Za-z][A-Za-z0-9_.-]{0,199}$")]
 ModelName = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*$")]
 FieldName = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]*$")]
 XmlId = Annotated[str, Field(pattern=r"^[a-zA-Z0-9_]+\.[a-zA-Z0-9_]+$")]
 SecretName = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$")]
+PrivateVariable = Annotated[str, Field(pattern=r"^[A-Z][A-Z0-9_]{0,127}$")]
+
+
+def refuse_process_variables(settings: dict[str, str]) -> dict[str, str]:
+    if any(key.startswith(("PG", "ODOO_", "LD_", "PYTHON")) or key == "PATH" for key in settings):
+        raise ValueError("Private settings cannot replace database, Odoo or process configuration.")
+    return settings
+
+
+# Each environment variable, and the private file that fills it.
+PrivateVariables = Annotated[dict[PrivateVariable, SecretName], AfterValidator(refuse_process_variables)]
 HOST_NAME: Final = r"^[a-zA-Z0-9][a-zA-Z0-9.-]{0,251}[a-zA-Z0-9]$"
 SCHEDULED_JOBS: Final = "scheduled_jobs"
 SIGN_IN_PROVIDER: Final = "sign_in_provider"
