@@ -884,7 +884,7 @@ def product_row(
             else lane_surface(check, unread, move, lane_data, failed)
         )
         cards[name] = lane_card(product, name, check, surface, private=description.single_instance)
-        cards[name]["serving"] = serving["site_note"] if serving and check and check.serving else ""
+        cards[name]["serving"] = (serving["site_note"] or serving["site_title"]) if serving and check and check.serving else ""
 
     testing, production = cards.pop("testing"), cards.pop("production")
     details = product.sudo() if is_watch_viewer(product.env) else product

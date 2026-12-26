@@ -251,13 +251,18 @@ class TestReleaseStart(HttpCase):
             )
         )
         back = self._request(self.bot, "production", rollback_to_id=alone.id, ended_at=noon + timedelta(days=9))
-        self.assertEqual(version(back), version(alone))
+        rekeyed = self._request(self.bot, "production", settings_source_id=back.id, ended_at=noon + timedelta(days=10))
+        for later in (back, rekeyed):
+            self.assertEqual(version(later), version(alone))
         self.assertNotRegex(version(alone), r"[AP]M")
         self.assertNotEqual(version(early), version(late))
         with patch.multiple(sites, request=True, signed_in_director=lambda: True):
             self.assertEqual(alone["site_note"], WRITTEN_FOR_A_RELEASE)
             self.assertEqual(early["site_note"], WHAT_CHANGED)
             self.assertIn(WRITTEN_FOR_A_RELEASE, back["site_note"])
+            self.assertNotIn(WRITTEN_FOR_A_RELEASE, rekeyed["site_note"])
+            refreshed = self._request(self.bot, "testing", work=Work.REFRESH, build=False)
+            self.assertTrue(refreshed["site_title"])
 
     def test_the_dialog_names_a_client_who_decides_and_nobody_under_standing_acceptance(self) -> None:
         client = self.people["client"]["partner_id"].display_name

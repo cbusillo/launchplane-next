@@ -53,10 +53,10 @@
                             <field name="site_steps" invisible="not site_steps"/>
                             <div groups="base.group_system" class="d-flex align-items-center gap-2 flex-wrap mb-2" invisible="not site_director">
                                 <button name="action_pause" type="object" string="Pause updates" invisible="releases_held"
-                                        confirm="Nobody, including your agents, can put a new version live, go back or change a key until you resume." confirm-label="Pause updates" cancel-label="Cancel"/>
+                                        confirm="Nobody, including your agents, can put a new version live, go back or apply a key change until you resume. You can still start an urgent hotfix." confirm-label="Pause updates" cancel-label="Cancel"/>
                                 <button name="action_resume" type="object" string="Resume updates" invisible="not releases_held"/>
                                 <field name="releases_held" invisible="1"/>
-                                <span invisible="not releases_held">Paused. No new versions, going back, or password and key changes until you resume. You can still start an urgent hotfix.</span>
+                                <span invisible="not releases_held">Paused. No new versions, going back, or applying password and key changes until you resume. You can still start an urgent hotfix.</span>
                                 <span class="text-muted" invisible="releases_held">Stops everyone, including your agents, from putting a new version live.</span>
                             </div>
                             <p invisible="site_read">Checking updates…</p>

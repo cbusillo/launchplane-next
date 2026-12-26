@@ -123,12 +123,11 @@ def gives_way(row: MoveRequest) -> bool:
     return bool(queued and row.agent_move and not release_bound(row))
 
 
-def offer(product: Product, live: LiveVersion, update: Update) -> dict[str, object]:
-    day, full = day_and_time(update.ready_at)
+def offer(product: Product, update: Update) -> dict[str, object]:
     latest = records(product.env, MoveRequest).search(on_release_lanes(product), order="id desc", limit=1)
     return {
         "run": str(update.run),
-        "newest": full if live.shown.startswith(day) else day,
+        "newest": f"built {day_and_time(update.ready_at)[0]}",
         "changes": summarize(update.changes),
         "next_step": describe_next_step(product),
         "key": f"release-from-screen:{product.id}:{update.run}:{latest.id or 0}",
@@ -157,7 +156,7 @@ def newest_release(product: Product, live: LiveVersion) -> dict[str, object]:
         return {"blocked": f"The {'bot' if is_bot(product) else 'site'} is up to date."}
     if answered := client_answer(product, update.build):
         return answered
-    offered = offer(product, live, update)
+    offered = offer(product, update)
     return offered | {"run": False, "blocked": "Updates are paused. Resume updates first."} if product.releases_held else offered
 
 

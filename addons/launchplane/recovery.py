@@ -58,14 +58,20 @@ def eastern(value: datetime, *, show_date: bool = False) -> str:
     return eastern_time(value.replace(tzinfo=value.tzinfo or UTC), datetime.now(UTC), show_date=show_date)
 
 
+def first_release(row: MoveRequest) -> MoveRequest:
+    while earlier := row["rollback_to_id"] or row["settings_source_id"]:
+        row = earlier
+    return row
+
+
 def version_source(row: MoveRequest, *, observed_build: str = "") -> MoveRequest:
     build = observed_build or str(row.build)
-    source = row["rollback_to_id"] or row
+    source = first_release(row)
     review = source["release_review_id"]
     if review.temporary_hotfix:
         source = review["testing_id"]
     if source.lane == "testing" and source.work == Work.REFRESH:
-        source = source.search(
+        deployed = source.search(
             [
                 ("product_id", "=", source["product_id"].id),
                 ("lane", "=", "testing"),
@@ -76,6 +82,7 @@ def version_source(row: MoveRequest, *, observed_build: str = "") -> MoveRequest
             order="ended_at desc, id desc",
             limit=1,
         )
+        return deployed or source
     return source
 
 
@@ -89,7 +96,7 @@ def went_live(row: MoveRequest) -> datetime:
 
 
 def version_date(row: MoveRequest, *, observed_build: str = "") -> str:
-    source = version_source(row, observed_build=observed_build) if row.lane == "testing" else row["rollback_to_id"] or row
+    source = version_source(row, observed_build=observed_build) if row.lane == "testing" else first_release(row)
     at = went_live(source)
     day, full = day_and_time(at)
     near = source.search(
@@ -99,6 +106,7 @@ def version_date(row: MoveRequest, *, observed_build: str = "") -> str:
             ("work", "=", Work.MOVE),
             ("stands", "=", Stands.DONE),
             ("rollback_to_id", "=", False),
+            ("settings_source_id", "=", False),
             ("id", "!=", source.id),
             ("ended_at", ">", at - timedelta(days=1)),
             ("ended_at", "<", at + timedelta(days=1)),

@@ -22,7 +22,7 @@ The line under it says whether a new version is ready and what's new in it, that
 
 While the page is open it reads the recorded check every 30 seconds, also behind a window. If the page itself cannot refresh, the last check stays in gray with its time. **Checks stopped** appears only when the server's newest check is more than a minute old.
 
-Two words stay apart. A version is the thing that runs, named by the date it went live, with the time when two share a date. An update is the act of changing versions. The list shows each version's saved title under **What it was for**, without the form words `Client change:`.
+Two words stay apart. A version is the thing that runs, named by the date it first went live, with the time when two share a date. Going back or changing a key keeps the name. A version that has not gone live has no name yet, only the date it was built. An update is the act of changing versions. The list shows each version's saved title under **What it was for**, without the form words `Client change:`.
 
 **Activity** brings waiting and past updates together. **Review and accept** opens the existing decision page for the person who can accept. **Go back** appears on the eligible earlier version. Check both versions in the confirmation. Visitors see Back soon during the change, and a bot goes offline. **Pause updates** stops new versions, going back and saved key changes from going live until **Resume updates**, whoever starts them. The Director can still confirm a hotfix. The practice copy keeps updating.
 

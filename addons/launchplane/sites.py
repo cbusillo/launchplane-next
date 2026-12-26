@@ -96,9 +96,9 @@ def describe_update(release: dict[str, Any]) -> str:
     if not release.get("newest"):
         return str(release["blocked"])
     if not changes:
-        return f"A new version is ready: {release['newest']}\nLaunchplane can't tell what's new in it."
+        return "A new version is ready.\nLaunchplane can't tell what's new in it."
     more = [f"And {len(changes) - SHOWN_CHANGES} more."] if len(changes) > SHOWN_CHANGES else []
-    return "\n".join((f"A new version is ready: {release['newest']}", *changes[:SHOWN_CHANGES], *more))
+    return "\n".join(("A new version is ready.", *changes[:SHOWN_CHANGES], *more))
 
 
 def steps(job: MoveRequest) -> str:
@@ -362,16 +362,20 @@ class SiteUpdate(models.Model):
         for row in self:
             job = cast(MoveRequest, row)
             director = bool(request and signed_in_director())
-            source = recovery.version_source(job.sudo())
-            note = release_title(source) if director else note_title(str(job.release_changes or ""))
-            row.site_title = recovery.version_date(job.sudo())
             if job.work == Work.RESTART:
                 plan = Restart.model_validate(job.sudo()["applied_settings"] or {})
-                note = "More power" if plan.memory_mib else "Restart"
                 row.site_title = recovery.day_and_time(recovery.went_live(job))[1]
+                row.site_note = "More power" if plan.memory_mib else "Restart"
+                continue
+            row.site_title = recovery.version_date(job.sudo())
+            note = release_title(recovery.version_source(job.sudo())) if director else note_title(str(job.release_changes or ""))
             if review := row._open_review():
                 note = note_title(str(review.changes)) or note
-            row.site_note = f"Return to {note}" if note and row["rollback_to_id"] else note
+            if row["rollback_to_id"]:
+                note = f"Return to {note or f'the {row.site_title} version'}"
+            elif job.sudo()["settings_source_id"]:
+                note = "Password or key change"
+            row.site_note = note
 
     @api.depends_context("site_reading", "uid")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
     def _compute_state(self) -> None:
