@@ -52,6 +52,7 @@
         "security/decisions/ir.access.csv",
         "views/decisions.xml",
         "views/release_reviews.xml",
+        "views/site_power.xml",
         "views/merges.xml",
         "views/preview_idle.xml",
         "data/contact_systems.xml",

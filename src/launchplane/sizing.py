@@ -125,6 +125,12 @@ def room_after_reserve(cpu_millis: int, memory: int) -> Limit:
     )
 
 
+def unclaimed(room: Limit, observed: list[tuple[Limit, bool]]) -> Limit:
+    return Limit(
+        room.cpu_millis - sum(used.cpu_millis for used, _ in observed), room.memory - sum(used.memory for used, _ in observed)
+    )
+
+
 def legacy_use(cpu_millis: int, memory: int) -> Limit:
     return Limit(
         cpu_millis + max(LEGACY_CPU_FLOOR, cpu_millis * LEGACY_HEADROOM_PERCENT // 100),

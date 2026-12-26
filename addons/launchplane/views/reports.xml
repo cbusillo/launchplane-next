@@ -76,6 +76,20 @@
                                 </kanban>
                             </field>
                         </page>
+                        <page class="px-1 px-md-3 text-wrap" string="Slow or frozen" name="slow" groups="base.group_system" invisible="not site_can_restart">
+                            <field name="site_can_restart" invisible="1"/>
+                            <p role="status" invisible="not site_restart or site_restart == site_progress"><field name="site_restart"/></p>
+                            <div class="d-flex align-items-center gap-2 flex-wrap mb-3">
+                                <button name="action_restart" type="object" string="Restart" class="btn-primary"
+                                        confirm-title="Restart this site?" confirm="Visitors see “Back soon” for about 20 seconds. Nothing saved is lost."
+                                        confirm-label="Restart" cancel-label="Cancel"/>
+                                <span class="text-muted">Gets a frozen site going again.</span>
+                            </div>
+                            <div class="d-flex align-items-center gap-2 flex-wrap mb-3">
+                                <button name="action_power" type="object" string="More power"/>
+                                <span class="text-muted">See what the site has now and give it more.</span>
+                            </div>
+                        </page>
                         <page class="px-1 px-md-3 text-wrap" string="Backups" name="backups" groups="base.group_system" invisible="not site_director">
                             <p>Going back keeps today’s data. You can’t restore a backup from this page.</p>
                             <field name="site_backups" invisible="not site_backups"/>

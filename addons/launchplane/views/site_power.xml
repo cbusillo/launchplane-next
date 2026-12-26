@@ -1,0 +1,24 @@
+<odoo>
+    <record id="site_power_form" model="ir.ui.view">
+        <field name="name">launchplane.site.power.form</field>
+        <field name="model">launchplane.site.power</field>
+        <field name="arch" type="xml">
+            <form>
+                <field name="memory_mib" invisible="1"/>
+                <group>
+                    <field name="now" invisible="not now"/>
+                    <field name="room" invisible="not room"/>
+                    <field name="suggestion" invisible="not suggestion"/>
+                </group>
+                <p invisible="not suggestion">The site restarts to use it. Visitors see “Back soon” for about 20 seconds. Nothing saved is lost.</p>
+                <p role="status" invisible="not blocked"><field name="blocked"/></p>
+                <details invisible="not details"><summary>Exact numbers</summary><field name="details"/></details>
+                <footer>
+                    <button name="action_apply" type="object" string="Add this power" class="btn-primary" invisible="not memory_mib"/>
+                    <button special="cancel" string="Cancel" class="btn-secondary" invisible="not memory_mib"/>
+                    <button special="cancel" string="Close" class="btn-secondary" invisible="memory_mib"/>
+                </footer>
+            </form>
+        </field>
+    </record>
+</odoo>

@@ -287,3 +287,87 @@ class TestSites(TransactionCase):
             self.assertEqual(self.sites.steps(job), closed)
             opening.write({"outcome": {"made": True}})
             self.assertNotEqual(self.sites.steps(job), closed)
+
+    def _live_odoo_site(self) -> models.BaseModel:
+        odoo = {
+            "repository": "example/site",
+            "workflow": ".github/workflows/build.yml",
+            "image": "ghcr.io/example/site",
+            "addons_path": ["/odoo/addons"],
+            "modules": ["web"],
+        }
+        self.site.write(
+            {"production_use": "live", "description": {"health_path": "/", "database": {"image": "postgres:18"}, "odoo": odoo}}
+        )
+        self.env["launchplane.lane.registration"].create([{"product_id": self.site.id, "name": "production"}])
+        parameters: Any = self.env["ir.config_parameter"].sudo()
+        parameters.set_int("launchplane.production_admin", self.admin.id)
+        attached = patch.multiple(self.sites, production_backup_host=MagicMock(return_value=True))
+        attached.start()
+        self.addCleanup(attached.stop)  # pyright: ignore[reportUnknownMemberType]
+        return self.site.with_user(self.admin)
+
+    def test_restart_reports_each_stage_and_the_page_names_the_failure(self) -> None:
+        site: Any = self._live_odoo_site()
+        with (
+            patch.multiple(self.sites, request=True, signed_in_director=lambda: True),
+            patch.multiple(self.recovery, request=True, signed_in_director=lambda: True),
+        ):
+            self.assertTrue(site.site_can_restart)
+            self.assertFalse(site.site_restart)
+            site.action_restart()
+            job = self.env["launchplane.request"].search([("product_id", "=", site.id), ("work", "=", Work.RESTART)])
+            seen: list[str] = []
+            for change in (
+                {},
+                {"stands": "working", "release_pause_observed_at": self.now},
+                {"needs_operator": True},
+                {"stands": "failed", "needs_operator": False, "ended_at": self.now},
+                {"stands": "done"},
+            ):
+                job.write(change)
+                site.invalidate_recordset()
+                seen.append(site.site_restart)
+            self.assertEqual(len(set(seen)), len(seen))
+            self.site.production_use = "prelaunch"
+            site.invalidate_recordset()
+            self.assertFalse(site.site_can_restart)
+
+    def test_a_restart_in_progress_is_not_shown_as_an_outage(self) -> None:
+        site: Any = self._live_odoo_site()
+        job: Any = self.env["launchplane.request"].create(
+            [{"product_id": site.id, "product": site.name, "work": Work.RESTART, "lane": "production", "stands": "working"}]
+        )
+        reading = MagicMock(latest=job, maintenance=True, maintenance_next_step="", retry_label="", confirmed=None)
+        reading.live = reading.rollback = job.browse()
+        self.assertNotIn(self.recovery.SITE_OFFLINE, self.sites.recovery_values(reading)["site_progress"])
+        job.needs_operator = True
+        self.assertIn(self.recovery.SITE_OFFLINE, self.sites.recovery_values(reading)["site_progress"])
+        self.assertEqual(self.recovery.offline_guidance(job, handover=False), ("", False))
+
+    def test_more_power_applies_the_size_it_showed_and_offers_nothing_when_the_server_is_full(self) -> None:
+        site: Any = self._live_odoo_site()
+        powered = import_module("odoo.addons.launchplane.site_power")
+        power = {"workers": 1, "memory_mib": 2048, "used_mib": 900, "cpu_millis": 4000, "cpu_count": 4, "room_mib": 8192}
+        reader = MagicMock(return_value=self.sites.Reply(status=HTTPStatus.OK, body=power))
+        with (
+            patch.multiple(self.recovery, request=True, signed_in_director=lambda: True),
+            patch.multiple(powered, call_operation=reader),
+        ):
+            dialogs: Any = self.env["launchplane.site.power"].with_user(self.admin)
+            dialog = dialogs.browse(site.action_power()["res_id"])
+            dialog.action_apply()
+            job: Any = self.env["launchplane.request"].search([("product_id", "=", site.id), ("work", "=", Work.RESTART)])
+            self.assertEqual(job.applied_settings["memory_mib"], dialog["memory_mib"])
+            self.assertEqual(job.applied_settings["workers"], dialog["workers"])
+            self.assertGreater(dialog["memory_mib"], power["memory_mib"])
+            for reply in (
+                self.sites.Reply(status=HTTPStatus.OK, body=power | {"room_mib": 1024}),
+                self.sites.Reply(status=HTTPStatus.SERVICE_UNAVAILABLE, body=None),
+            ):
+                reader.return_value = reply
+                refused = dialogs.browse(site.action_power()["res_id"])
+                self.assertTrue(refused["blocked"])
+                with cast(TestCase, self).assertRaises(UserError):
+                    refused.action_apply()
+        self.assertEqual(powered.power_for_director(self.env(user=self.client.ids[0]), site.id).status, HTTPStatus.FORBIDDEN)
