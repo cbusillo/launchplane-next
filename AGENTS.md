@@ -25,7 +25,7 @@ Follow [DIRECTION.md](DIRECTION.md) and the order it gives. [README.md](README.m
 - **Design choices.** How to build something is yours to choose. What Launchplane does, who may do it, and anything that touches a protection is Chris's. When you are unsure which one a question is, ask.
 - **Open questions.** The README lists what is open and who settles it. Where it says measure, measure on the test bed and report the numbers. Do not build past a question that is Chris's.
 - **Pull requests.** Hand off one pull request per step to the role that publishes builders' work. That role uses the repository's merge path after CI passes and the watch in **Observable steps** is complete. Never push to the main branch directly.
-- **Checks.** Before a step ends, run `./scripts/inspect --changed` and fix findings in the changed files. If it cannot give an answer, say so in your report and carry on.
+- **Checks.** Before a step ends, run `./scripts/check-types`, which CI runs too, and `./scripts/inspect --changed`. Fix findings in the changed files. If it cannot give an answer, say so in your report and carry on.
   Run real Odoo tests with `./scripts/test-odoo /launchplane:TestHome`, substituting the relevant tags. See `qualityGate.test.local` and `qualityGate.test.ci` in `.github/github.json`.
 - **Independent check.** The checker reads your work after each step and reports to Chris. You do not wait for it and it does not approve you. What it finds reaches you through Chris.
 - **Line counts.** With each step, report lines added and removed.

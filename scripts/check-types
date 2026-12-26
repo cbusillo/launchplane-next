@@ -1,0 +1,24 @@
+#!/bin/bash
+# Checks types against the source of the Odoo the addon runs on.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+source=.venv/odoo-src
+export DOCKER_DEFAULT_PLATFORM=linux/amd64
+if [[ ${GITHUB_ACTIONS:-} != true ]]; then
+    LAUNCHPLANE_ODOO_IMAGE=lp-check-types-$(openssl rand -hex 12)
+    export LAUNCHPLANE_ODOO_IMAGE LAUNCHPLANE_BUILD_TARGET=bed
+    trap 'docker image rm "$LAUNCHPLANE_ODOO_IMAGE" >/dev/null' EXIT
+fi
+compose=(docker compose --env-file /dev/null -f deploy/odoo/compose.yaml)
+"${compose[@]}" build --quiet odoo
+image=$("${compose[@]}" config --format json | jq -er .services.odoo.image)
+uv sync --quiet --locked --python 3.14
+rm -rf "$source"
+mkdir -p "$source/odoo/addons"
+docker run --rm --entrypoint tar "$image" -cf - --exclude=odoo/addons -C /odoo odoo | tar -xf - -C "$source"
+docker run --rm --entrypoint tar "$image" -cf - \
+    -C /opt/launchplane/addons helpdesk_mgmt/controllers \
+    -C /odoo/addons portal/controllers \
+    -C /opt/extra_addons authentik_sso/controllers authentik_sso/tests/fixtures | tar -xf - -C "$source/odoo/addons"
+ln -s "$PWD/addons/helpdesk_mgmt_team_portal_scope" "$source/odoo/addons/"
+uv run --no-sync pyright --pythonplatform Linux "$@"

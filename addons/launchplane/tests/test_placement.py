@@ -1,5 +1,7 @@
 import json
 import os
+from collections.abc import Generator
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import cast
@@ -7,6 +9,7 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from odoo import api, fields, models
+from odoo.orm.utils import SUPERUSER_ID
 from odoo.tests import HttpCase
 from odoo.tests.common import new_test_user  # pyright: ignore[reportUnknownVariableType]
 from requests import Response
@@ -20,7 +23,8 @@ from launchplane.record import Asked, Gate
 from launchplane.secret_boundary import JsonValue
 from launchplane.sizing import SIZE_SETTING, Size
 
-from .. import operations, placement
+from .. import moves, operations, placement
+from ..backup_work import production_backup_host
 from ..boundary import process_secrets
 from ..hosts import Host, HostRecord
 from ..operations import Call, Operation, Reply, authentication, perform_for_actor
@@ -116,6 +120,29 @@ class TestPlacement(HttpCase):
         self.assertEqual(self._testing()["host_id"], self.target)
         self.assertEqual(self.product["host_id"], self.source)
         self.assertEqual(production["host_id"], self.source)
+
+    @staticmethod
+    @contextmanager
+    def _transaction(store: RequestStore) -> Generator[api.Environment]:
+        with store.registry.cursor() as cr:
+            yield api.Environment(cr, SUPERUSER_ID, {})
+
+    def test_saving_production_settings_records_its_server_before_testing_goes_elsewhere(self) -> None:
+        admin = reader_key(self.env, self.env["res.users"].search([("login", "=", "placement-admin")]).ids[0])
+        self.assertFalse(production_backup_host(self.product))
+        with (
+            patch.object(moves, "read_admission_gate", return_value=Gate(process_secrets)),
+            patch.object(RequestStore, "transaction", self._transaction),
+        ):
+            saved = self.url_open(  # pyright: ignore[reportUnknownMemberType]
+                f"/lanes/{self.product.name}/production/settings",
+                json={SIZE_SETTING: None},
+                headers={"Authorization": f"Bearer {admin}"},
+            )
+        self.assertEqual(saved.status_code, 200, saved.text)
+        self.assertEqual(self.assign().status_code, 200)
+        self.assertEqual(production_backup_host(self.product), self.source)
+        self.assertEqual(self._testing()["host_id"], self.target)
 
     def test_seat_json2_assigns_its_product_with_the_same_bearer(self) -> None:
         response: Response = self.url_open(  # pyright: ignore[reportUnknownMemberType]
