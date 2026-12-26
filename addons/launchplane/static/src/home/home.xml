@@ -7,7 +7,7 @@
     <t t-name="launchplane.HomeStatus">
         <span class="lp_home_status" t-att-data-tone="cell.tone" t-att-class="{lp_home_chip: cell.chip and group !== 'calm'}">
             <span t-if="!cell.chip or group === 'calm'" class="lp_home_dot" aria-hidden="true"/>
-            <t t-out="cell.label || '—'"/>
+            <t t-out="cell.text || '—'"/>
         </span>
     </t>
 
@@ -51,7 +51,7 @@
                         </span>
                         <t t-call="launchplane.HomeReading" t-call-context="{cell, withAge: true}"/>
                     </span>
-                    <svg t-if="group === 'desktop' and cell.column === 'Production' and row.spark and cell.label !== 'Not live'"
+                    <svg t-if="group === 'desktop' and cell.column === 'Live site' and row.spark and cell.label !== 'Not live'"
                          class="lp_home_spark" width="72" height="26" viewBox="0 0 72 26" role="img"
                          t-att-aria-label="row.sparkLabel">
                         <polyline t-att-points="row.spark" fill="none" stroke="currentColor" stroke-width="1.6"/>
@@ -72,7 +72,7 @@
                 <span t-if="cell.request.actor" class="lp_home_muted"><t t-out="cell.request.actor"/> acts next</span>
             </p>
             <p t-foreach="row.incidents || []" t-as="incident" t-key="incident" class="lp_home_request">
-                <a t-attf-href="/odoo/launchplane-requests/{{incident}}">A host did not answer when checking a release rejection</a>
+                <a t-attf-href="/odoo/launchplane-requests/{{incident}}">A server did not answer while an update was being turned down</a>
                 <span class="lp_home_muted">Director acts next</span>
             </p>
             <button t-if="row.firstQuestion" class="btn btn-link" type="button"
@@ -86,15 +86,15 @@
         <main class="lp_home" t-att-class="{lp_home_watch: this.state.watch}">
             <div class="lp_home_page">
                 <p t-if="this.state.loading" role="status" class="lp_home_muted">Checking status…</p>
-                <p t-elif="this.state.failed" role="status" class="lp_home_muted">Dashboard unavailable</p>
-                <t t-else="">
+                <p t-elif="this.state.failed" role="status" class="lp_home_muted">Could not refresh<t t-if="this.state.rows.length">. Showing the last known status</t></p>
+                <t t-if="!this.state.loading and (!this.state.failed or this.state.rows.length)">
                     <t t-set="dashboard" t-value="this.dashboard"/>
-                    <p t-foreach="this.state.certificateWarnings" t-as="warning" t-key="warning.host"
+                    <p t-foreach="this.warnings" t-as="host" t-key="host.name"
                        role="status" class="alert alert-warning py-2 mb-2">
-                        <a href="/odoo/launchplane-hosts" t-out="warning.host"/>
-                        <span> · <t t-out="warning.problem"/></span>
+                        <a href="/odoo/launchplane-hosts" t-out="host.name"/>
+                        <span> · <t t-out="host.warning"/></span>
                     </p>
-                    <p t-if="this.oldestWake" class="lp_home_muted lp_home_wake">Oldest source event: <t t-out="this.oldestWake"/></p>
+                    <p t-if="this.oldestWake" class="lp_home_muted lp_home_wake">Oldest change waiting to be read: <t t-out="this.oldestWake"/></p>
                     <section t-if="!this.ui.isSmall" class="lp_home_tiles" aria-label="Overview">
                         <article t-foreach="dashboard.tiles" t-as="tile" t-key="tile.title" class="lp_home_tile">
                             <h2 t-out="tile.title"/>
@@ -102,16 +102,16 @@
                         </article>
                     </section>
                     <section t-else="" class="lp_home_summary" aria-label="Overview">
-                        <strong t-att-data-tone="dashboard.tiles[0].tone">Production · <t t-out="dashboard.tiles[0].value"/></strong>
+                        <strong t-att-data-tone="dashboard.tiles[0].tone">Live sites · <t t-out="dashboard.tiles[0].value"/></strong>
                         <span t-if="dashboard.summaryLive" t-out="dashboard.summaryLive"/>
                         <span t-if="dashboard.summarySince" t-out="dashboard.summarySince"/>
                     </section>
                     <p t-if="this.state.questions?.total === null" role="status" class="lp_home_muted">Question counts unavailable</p>
-                    <p t-if="!this.state.rows.length" class="lp_home_muted">No products registered</p>
+                    <p t-if="!this.state.rows.length" class="lp_home_muted">No sites registered</p>
                     <t t-else="">
                         <section t-if="!this.ui.isSmall" class="lp_home_products lp_home_desktop" aria-label="Products">
                             <div class="lp_home_grid lp_home_columns" aria-hidden="true">
-                                <span/><span>Product</span><span>Preview</span><span>Testing</span><span>Production</span><span>Needs you</span>
+                                <span/><span>Site</span><span>Preview</span><span>Practice copy</span><span>Live site</span><span>Needs you</span>
                             </div>
                             <t t-set="group" t-value="'desktop'"/>
                             <t t-foreach="dashboard.desktop" t-as="row" t-key="row.id" t-call="launchplane.HomeRow"/>
