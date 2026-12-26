@@ -66,7 +66,8 @@ def read_backups(site: Product) -> list[KeptBackup] | None:
         return None
 
 
-# A release keeps the site's data folder. The folder cannot be older than the first release in a row that used it.
+# A release keeps the site's data folder. The folder cannot be older than the first release in a row that used it,
+# and a release may wait for hours after it was accepted, so count from when its work began.
 def data_kept_since(site: Product, data_set: str) -> datetime | None:
     domain = fields.Domain([("product_id", "=", site.id), ("lane", "=", "production"), ("work", "=", Work.MOVE)])
     since = None
@@ -76,7 +77,8 @@ def data_kept_since(site: Product, data_set: str) -> datetime | None:
         answer: dict[str, Any] = row.sudo()["saved_answer"] or {}
         if (answer.get("data_set") or data_set) != data_set:
             break
-        since = cast(datetime, row["create_date"]).replace(tzinfo=UTC)
+        began = row["attempt_ids"][:1]["create_date"] or row["create_date"]
+        since = cast(datetime, began).replace(tzinfo=UTC)
     return since
 
 
@@ -106,13 +108,13 @@ def opening_line(job: MoveRequest, names: dict[str, str]) -> str:
     return lines.get(row_state(job), "").strip()
 
 
-def refresh_line(jobs: MoveRequest, names: dict[str, str]) -> str:
+def testing_line(jobs: MoveRequest, names: dict[str, str]) -> str:
     if opened := jobs.filtered("backup"):
         return " ".join(filter(None, (opening_line(job, names) for job in opened)))
     active = jobs.filtered(is_active)
     if active.filtered(release_bound):
         return RELEASE_FIRST
-    return "Testing is getting fresh data from the live site." if active else ""
+    return "Testing is being updated." if active else ""
 
 
 class SiteBackups(models.Model):
@@ -125,11 +127,11 @@ class SiteBackups(models.Model):
             director = bool(request and signed_in_director())
             site.site_opens_backups = director and bool(site.id) and opens_backups(cast(Product, site))
 
-    def _refreshes(self) -> MoveRequest:
+    def _testing_jobs(self) -> MoveRequest:
         jobs = records(self.env, MoveRequest)
-        domain = fields.Domain([("product_id", "=", self.id), ("lane", "=", "testing"), ("work", "=", Work.REFRESH)])
+        domain = fields.Domain([("product_id", "=", self.id), ("lane", "=", "testing")])
         active = jobs.search(domain & fields.Domain("stands", "in", recovery.ACTIVE), order="id desc")
-        return active or jobs.search(domain, order="id desc", limit=1)
+        return active or jobs.search(domain & fields.Domain("work", "=", Work.REFRESH), order="id desc", limit=1)
 
     def read_backups(self) -> dict[str, JsonValue]:
         cast(recovery.SiteActions, self)._check_director()  # pyright: ignore[reportPrivateUsage]
@@ -143,7 +145,7 @@ class SiteBackups(models.Model):
         since = data_kept_since(site, data_set) if data_set else None
         shown = data_health(site, snapshot)[site.ids[0]].backup_at if snapshot else None
         names = {backup.volume: recovery.day_taken(backup.taken) for backup in kept}
-        jobs = self._refreshes()
+        jobs = self._testing_jobs()
         states = {str(job.backup): row_state(job) for job in jobs if job.backup}
         rows: list[JsonValue] = [
             {
@@ -159,7 +161,7 @@ class SiteBackups(models.Model):
         return {
             "problem": UNREAD if found is None else "",
             "rows": rows,
-            "status": refresh_line(jobs, names),
+            "status": testing_line(jobs, names),
             "busy": any(is_active(job) for job in jobs),
             "request": jobs.ids[0] if jobs else 0,
             "testing": str(self["testing_address"] or ""),
@@ -167,9 +169,9 @@ class SiteBackups(models.Model):
 
     def open_backup(self, volume: str) -> None:
         cast(recovery.SiteActions, self)._check_director()  # pyright: ignore[reportPrivateUsage]
-        if self._refreshes().filtered(lambda job: is_active(job) and release_bound(job)):
+        if self._testing_jobs().filtered(lambda job: is_active(job) and release_bound(job)):
             raise UserError(RELEASE_FIRST)
-        asked = Asked(product=str(self["name"]), lane="testing", work=Work.REFRESH, backup=volume)
+        asked = Asked(product=str(self["name"]), lane="testing", work=Work.REFRESH, backup=str(volume))
         # noinspection PyProtectedMember
         response = Moves._admit(asked)  # pyright: ignore[reportPrivateUsage]
         if response.status_code != HTTPStatus.ACCEPTED:

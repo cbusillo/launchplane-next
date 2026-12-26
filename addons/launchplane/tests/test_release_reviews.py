@@ -81,7 +81,7 @@ from launchplane.odoo import (
 )
 from launchplane.product import Database
 from launchplane.product import Product as ProductDescription
-from launchplane.proxy import TraefikProxy, route_text
+from launchplane.proxy import ProxyError, TraefikProxy, route_text
 from launchplane.record import (
     RELEASE_HELD,
     RELEASE_HOLD_CHANGED,
@@ -3871,14 +3871,14 @@ class TestReleaseReviews(HttpCase):
             patch.object(lanes, "production_pbs", return_value=nullcontext(guest)),
         ):
             self.assertEqual(lanes.backup_for_refresh(request, NOBODY), opened)
-            unread = RefreshWaiting("Proxmox did not answer.", "Storage operator")
-            with (
-                patch.object(lanes, "production_pbs", side_effect=unread),
-                patch.object(lanes, "check_deployment_room"),
-                cast(TestCase, self).assertRaises(Stopped) as ended,
-            ):
-                lanes.refresh_backup(request, ProductDescription(), NOBODY)
-            self.assertNotIsInstance(ended.exception, act.Waiting)
+            for unread in (RefreshWaiting("Proxmox did not answer.", "Storage operator"), ProxyError("The routes did not load.")):
+                with (
+                    patch.object(lanes, "production_pbs", side_effect=unread),
+                    patch.object(lanes, "check_deployment_room"),
+                    cast(TestCase, self).assertRaises(Stopped) as ended,
+                ):
+                    lanes.refresh_backup(request, ProductDescription(), NOBODY)
+                self.assertNotIsInstance(ended.exception, act.Waiting)
             for lost in ("folder", "archive"):
                 guest.holds_data.return_value = lost != "folder"
                 guest.opened_backup.return_value = None if lost == "archive" else opened
@@ -3911,6 +3911,12 @@ class TestReleaseReviews(HttpCase):
             self.env, Asked(product=self.proof.product, lane="testing", work=Work.REFRESH, build=BUILD), self.product.ids[0]
         )
         self.assertNotEqual(required["refresh"], request.id)
+        release = self._testing_request(BUILD)
+        release["stands"] = Stands.DONE
+        row = records(self.env, MoveRequest).browse(request.id)
+        self.assertFalse(release_reviews.requested_release(row, BUILD))
+        own = records(self.env, MoveRequest).browse(cast(int, required["refresh"]))
+        self.assertEqual(release_reviews.requested_release(own, BUILD), release)
 
     def _record_testing_pause(self, request: MoveRequest) -> None:
         attempt: AttemptRecord = request["attempt_ids"][-1]

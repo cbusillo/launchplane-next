@@ -1589,10 +1589,10 @@ class BedLanes(Lanes):
         try:
             self.check_deployment_room(request.product, request.lane, description, witness)
             return self.backup_for_refresh(request, witness)
-        except (RefreshWaiting, ContainerHostError) as error:
+        except (RefreshWaiting, ContainerHostError, ProxyError) as error:
             if request.backup is not None:
                 raise Stopped(CANNOT_OPEN + str(error)) from error
-            if not request.build:
+            if not request.build or isinstance(error, ProxyError):
                 raise
             raise InvitationCopyUnavailable(str(error)) from error
 

@@ -8,6 +8,8 @@ import { standardWidgetProps } from "@web/views/widgets/standard_widget_props";
 const LOOK_EVERY = 10_000;
 const UNREAD = _t("Launchplane couldn't read this site's backups. Reload this page to try again.");
 
+const EMPTY = { loading: false, rows: [], status: "", problem: "", busy: false, request: 0, testing: "" };
+
 class SiteBackups extends Component {
     static template = "launchplane.SiteBackups";
     props = useProps(standardWidgetProps);
@@ -16,12 +18,12 @@ class SiteBackups extends Component {
         this.orm = useService("orm");
         this.actions = useService("action");
         this.dialogs = useService("dialog");
-        this.state = proxy({ loading: true, rows: [], status: "", problem: "", busy: false, request: 0, testing: "" });
+        this.state = proxy({ ...EMPTY, loading: true });
         let timer;
         onWillStart(() => { void this.load(this.props.record.resId); });
         onWillUpdateProps(({ record }) => {
             if (record.resId !== this.shown) {
-                Object.assign(this.state, { loading: true, rows: [], status: "" });
+                Object.assign(this.state, EMPTY, { loading: true });
                 void this.load(record.resId);
             }
         });
@@ -41,10 +43,10 @@ class SiteBackups extends Component {
         try {
             answer = await this.orm.silent.call("launchplane.product", "read_backups", [[id]]);
         } catch {
-            answer = { problem: UNREAD };
+            answer = { problem: UNREAD, busy: this.state.busy };
         }
         if (id === this.shown) {
-            Object.assign(this.state, { loading: false }, answer);
+            Object.assign(this.state, EMPTY, answer);
         }
     }
 

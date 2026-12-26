@@ -134,15 +134,19 @@ class TestSiteBackups(TransactionCase):
         self.assertFalse(plain["status"] or plain["rows"][0]["state"])
 
     def test_a_release_preparing_testing_is_shown_and_not_replaced(self) -> None:
-        self._refresh(build="ghcr.io/example/site@sha256:release")
-        self.assertTrue(self._read([])["status"])
-        with (
-            patch.multiple(self.recovery, request=True, signed_in_director=lambda: True),
-            patch.object(self.module.Moves, "_admit") as admit,
-        ):
-            with cast(TestCase, self).assertRaises(UserError):
-                self.site.open_backup("picked")
-            admit.assert_not_called()
+        release = {"saved_release_changes": "Faster checkout", "build": "ghcr.io/example/site@sha256:release"}
+        for work in (Work.REFRESH, Work.MOVE):
+            job = self._refresh(work=work, stands="working", **release)
+            self.assertTrue(self._read([])["status"])
+            with (
+                patch.multiple(self.recovery, request=True, signed_in_director=lambda: True),
+                patch.object(self.module.Moves, "_admit") as admit,
+            ):
+                with cast(TestCase, self).assertRaises(UserError):
+                    self.site.open_backup("picked")
+                admit.assert_not_called()
+            job.write({"stands": "done"})
+            job.flush_recordset()
 
     def test_opening_a_backup_uses_the_ordinary_refresh_and_leaves_a_hold_in_charge(self) -> None:
         response = MagicMock(status_code=HTTPStatus.ACCEPTED)
@@ -157,8 +161,9 @@ class TestSiteBackups(TransactionCase):
             self.assertEqual((asked.product, asked.lane, asked.work), (self.site.name, "testing", Work.REFRESH))
             self.assertEqual(asked.backup, "picked")
             self.assertIsNone(asked.override_reason)
-            with cast(TestCase, self).assertRaises(ValueError):
-                self.site.open_backup("")
+            for blank in ("", " "):
+                with cast(TestCase, self).assertRaises(ValueError):
+                    self.site.open_backup(blank)
             response.status_code = HTTPStatus.CONFLICT
             response.get_json.return_value = {"error": "held"}
             with cast(TestCase, self).assertRaises(UserError):
