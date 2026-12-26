@@ -58,6 +58,7 @@ from .backups import (
 from .boundary import process_secrets
 from .client import is_client
 from .controllers import browser_problem, current, has_browser_session, json_response
+from .description import goes_offline
 from .hosts import default_host_record, lane_host
 from .merges import client_note, note_title, without_form_words
 from .moves import SLUG, admit_accepted, release_blocker, review_work
@@ -87,14 +88,11 @@ from .store import KEEPS_HOTFIX, RequestStore, lock_lane, lock_requests, try_lan
 REVIEW_LIMIT = 4000
 CHECKING_REVIEW = "Checking the release review."
 REVIEW_WINDOW = timedelta(hours=24)
-REVIEW_EXPIRED = "This release review expired. Ask the person who requested the release to send it again."
+REVIEW_EXPIRED = "This review expired. Ask us to send it again."
 RELEASE_UNAVAILABLE = "Could not confirm the release."
 DECISION_UNAVAILABLE = "Could not confirm the release decision. Retry this review."
-RELEASE_UNDO_ENDED = "This release is no longer waiting for a new answer."
-REJECTION_OUTAGE_MESSAGE = (
-    "We can't reach your site right now. We've been alerted automatically and we're looking into it. "
-    "Nothing changes until you answer."
-)
+RELEASE_UNDO_ENDED = "This can't be undone anymore."
+REJECTION_OUTAGE_MESSAGE = "We can't reach your site and we've been alerted. Your answer was not saved."
 RELEASE_INPUT = "Choose Accept, Release now, or Reject. Enter a reason for Release now or Reject."
 REVIEW_CLIENT_CHANGED = "The product's Client review changed. Request a new release review."
 CLIENT_CHANGED = "Ask again for a release to the product's current Client."
@@ -732,14 +730,10 @@ def notify_client(review: ReleaseReview, intent: MoveRequest) -> int | None:
             "message_type": "comment",
             "subtype_id": review.env.ref("mail.mt_comment").id,
             "partner_ids": [fields.Command.link(partner.ids[0])],
-            "body": Markup('<p>%s: %s <a href="/release-reviews">See the release</a>.</p>')
+            "body": Markup('<p>%s: %s <a href="/release-reviews">Open</a></p>')
             % (
                 review["product_id"].display_name,
-                (
-                    "We put an urgent fix on your live site. Please have a look and keep or reject it."
-                    if review.temporary_hotfix
-                    else "A new release is ready. Have a look and decide if it goes live."
-                ),
+                ("Urgent fix is live. Keep or reject it." if review.temporary_hotfix else "New release to review."),
             ),
         }
     )
@@ -1438,8 +1432,8 @@ def shown_status(review: ReleaseReview) -> dict[str, JsonValue]:
     return {"error": RELEASE_UNAVAILABLE, "next_actor": "Testing operator"}
 
 
-RELEASE_NOW_ENDED = "This release can no longer be brought forward. See how the release is going."
-RELEASE_RESCHEDULED = "This release was rescheduled. Check the new time and try again."
+RELEASE_NOW_ENDED = "It can't start sooner now."
+RELEASE_RESCHEDULED = "The time changed. Check it and try again."
 
 
 def release_now_refusal(review: ReleaseReview, row: MoveRequest, actor: int, now: datetime) -> str | None:
@@ -1503,49 +1497,43 @@ def client_release_message(reason: JsonValue, actor: JsonValue, *, decision_stat
         return ""
     if decision_status == HTTPStatus.SERVICE_UNAVAILABLE or reason == RELEASE_UNAVAILABLE:
         if decision_status is not None:
-            return "We couldn't confirm your answer went through. Reload this page to see where it stands."
-        return "We couldn't check the release just now. Try again in a minute."
+            return "Your answer may not have gone through. Reload the page."
+        return "Couldn't check the release. Try again in a minute."
     message = {
-        RELEASE_HELD: "Releases are on hold right now. Nothing needed from you.",
-        RELEASE_USE_CHANGED: "This review is out of date because the way your live site is used changed.",
+        RELEASE_HELD: "Releases are paused.",
+        RELEASE_USE_CHANGED: "This review is out of date.",
         REVIEW_EXPIRED: REVIEW_EXPIRED,
-        REVIEW_CLIENT_CHANGED: "This review is out of date because the person who reviews releases changed.",
-        REVIEW_REPLACED: "A newer release replaced this one. Go back to your list to see it.",
-        RELEASE_SWITCHING: "Too late to reject. This release is already going live. If something is wrong, tell us right away.",
-        RELEASE_ROLLED_BACK: "We went back to an earlier version, so your answer for this release no longer applies.",
-        RELEASE_REJECTED: "This version was already rejected.",
-        RELEASE_ALREADY_DECIDED: "This release was already decided.",
+        REVIEW_CLIENT_CHANGED: "This review is out of date.",
+        REVIEW_REPLACED: "A newer release replaced this one.",
+        RELEASE_SWITCHING: "Too late to reject. It's going live. If something is wrong, tell us.",
+        RELEASE_ROLLED_BACK: "We went back to an earlier version. This answer no longer counts.",
+        RELEASE_REJECTED: "Already rejected.",
+        RELEASE_ALREADY_DECIDED: "Already decided.",
         RELEASE_UNDO_ENDED: RELEASE_UNDO_ENDED,
-        RELEASE_INPUT: (
-            f"Choose how to answer. If you choose Release now or Reject, give a reason of up to {REVIEW_LIMIT:,} characters."
-        ),
-        "Production changed. Check the current release and retry.": "Your live site changed. Reload and look again.",
-        HOTFIX_LIVE: "This fix is already live. Choose Keep this fix or Reject.",
-        KEEPS_HOTFIX: "There is no earlier release to go back to, so your live site keeps this fix.",
+        RELEASE_INPUT: f"Give a reason of up to {REVIEW_LIMIT:,} characters.",
+        "Production changed. Check the current release and retry.": "Your site changed. Reload the page.",
+        HOTFIX_LIVE: "This fix is already live. Keep it or reject it.",
+        KEEPS_HOTFIX: "There is no earlier version to go back to.",
         RELEASE_NOW_ENDED: RELEASE_NOW_ENDED,
         RELEASE_RESCHEDULED: RELEASE_RESCHEDULED,
-        "This temporary hotfix has already been reviewed or replaced.": "This fix was already decided or replaced.",
+        "This temporary hotfix has already been reviewed or replaced.": "Already decided or replaced.",
     }.get(reason)
     if message:
         return message
     if reason == REQUEST_CONTAINS_PRIVATE_VALUE:
-        return "Change your reason and try again. Leave out passwords, keys, and other private settings."
+        return "Leave passwords and keys out of the reason."
     if decision_status == HTTPStatus.UNPROCESSABLE_ENTITY:
-        return "Our team needs to check this release before your answer can be recorded."
-    recheck = "Our team needs to check this release again before you can accept it. Nothing needed from you."
+        return "We need to check this release first."
+    recheck = "We're checking this release again."
     if isinstance(actor, str) and actor and actor != "Client":
         return {
             "Testing operator": recheck,
             "Release requester": recheck,
-            "Lane worker": "Another update is finishing first. Try again in a few minutes.",
-            "Release window": "Another release is waiting for its scheduled time. Nothing needed from you.",
-            "Launchplane": "Launchplane is still checking this release. Nothing needed from you.",
-        }.get(actor, "This release is waiting on our team. Nothing needed from you.")
-    return (
-        "We couldn't record your answer. Go back to your releases and check what is waiting for you."
-        if decision_status is not None
-        else "We couldn't check this release. Go back to your releases and check what is waiting for you."
-    )
+            "Lane worker": "Another update is finishing. Try again in a few minutes.",
+            "Release window": "Another release is scheduled first.",
+            "Launchplane": "Still being checked.",
+        }.get(actor, "Waiting for us.")
+    return "Something went wrong. Go back to Releases."
 
 
 def linked_release_title(row: ReleaseReview) -> str:
@@ -1577,13 +1565,13 @@ def release_note(row: ReleaseReview) -> ReleaseNote:
         if title == saved_title:
             summary = summary.partition("\n")[2].strip()
     if row["addresses"] and (addresses := ReleaseAddresses.model_validate(row["addresses"])).changed:
-        note = (
-            f"Production will answer at {addresses.url}."
-            if addresses.host
-            else "This release removes the public production address."
-        )
+        note = f"New address: {addresses.url}" if addresses.host else "This removes the site's public address."
         summary = f"{summary}\n\n{note}".strip()
     return ReleaseNote(title, summary)
+
+
+def offline_line(row: ReleaseReview, *, was_paused: bool) -> str:
+    return "The site is offline briefly." if was_paused or goes_offline(row["product_id"]) else ""
 
 
 def human_name(user: models.BaseModel) -> str:
@@ -1663,6 +1651,7 @@ def render_review(*, number: int | None = None, reply: Reply | None = None) -> h
             if row["baseline_id"] and not row.temporary_hotfix and RequestStore.description(row["product_id"].sudo()).odoo
         },
         "release_pauses": {row.id: row._last_release_pause() for row in pending},  # pyright: ignore[reportPrivateUsage]
+        "offline_lines": {row.id: offline_line(row, was_paused=bool(row._last_release_pause())) for row in shown},  # pyright: ignore[reportPrivateUsage]
         "review_limit": REVIEW_LIMIT,
     }
     response = request.render("launchplane.release_review_page", context, status=reply.status if reply else 200)  # pyright: ignore[reportUnknownMemberType]
@@ -1672,11 +1661,11 @@ def render_review(*, number: int | None = None, reply: Reply | None = None) -> h
 
 def unavailable_release() -> http.Response:
     return browser_problem(
-        "Release unavailable",
-        "There's no release here for you.",
+        "No release here",
+        "",
         HTTPStatus.NOT_FOUND,
         link="/release-reviews",
-        label="Back to releases",
+        label="Releases",
     )
 
 
@@ -1687,8 +1676,8 @@ class ReleaseReviews(http.Controller):
             return render_review()
         except Forbidden, AccessError:
             return browser_problem(
-                "Sign in to review releases",
-                "Only the account that reviews this product can open its releases.",
+                "Releases",
+                "Sign in with the account that reviews this site.",
                 HTTPStatus.FORBIDDEN,
                 link="/web/login",
                 label="Sign in",

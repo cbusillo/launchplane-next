@@ -15,7 +15,7 @@ from .description import Description
 PRELAUNCH = "prelaunch"
 FIRST_LIVE_RELEASE = "first_live_release"
 LIVE = "live"
-PRODUCTION_USES = [(PRELAUNCH, "Prelaunch"), (FIRST_LIVE_RELEASE, "First live release"), (LIVE, "Live")]
+PRODUCTION_USES = [(PRELAUNCH, "Prelaunch"), (FIRST_LIVE_RELEASE, "Going live"), (LIVE, "Live")]
 
 
 def release_hold_revision(product: Product) -> str:
@@ -31,7 +31,7 @@ class LaneAddress(models.Model):
     product_id = fields.Many2one("launchplane.product", required=True, ondelete="cascade")
     hostname = fields.Char(required=True)
 
-    _one_lane = models.Constraint("unique(hostname)", "Another lane already uses this hostname.")
+    _one_lane = models.Constraint("unique(hostname)", "Another site already uses this address.")
 
 
 class Product(models.Model):
@@ -41,16 +41,23 @@ class Product(models.Model):
 
     team_id = fields.Many2one("helpdesk.ticket.team", required=True, ondelete="restrict", copy=False)
     name = fields.Char(compute="_compute_name", inverse="_inverse_name", store=True, required=True, copy=True)
-    label = fields.Char(string="Display label")
+    label = fields.Char(string="Shown as")
     description = Description()
     sizing_lines = fields.Text(compute="_compute_sizing_lines", groups="base.group_system")
-    public_address = fields.Char(string="Public production address", groups="base.group_system", copy=False)
-    testing_address = fields.Char(string="Testing address", groups="base.group_system", copy=False)
+    public_address = fields.Char(string="Website", groups="base.group_system", copy=False)
+    testing_address = fields.Char(string="Testing", groups="base.group_system", copy=False)
     check_gap_notified = fields.Boolean(readonly=True, groups=".", copy=False)
-    production_use = fields.Selection(PRODUCTION_USES, default=LIVE, required=True, copy=False, groups="base.group_system")  # pyright: ignore[reportArgumentType]
+    production_use = fields.Selection(
+        PRODUCTION_USES,  # pyright: ignore[reportArgumentType]
+        string="Stage",
+        default=LIVE,
+        required=True,
+        copy=False,
+        groups="base.group_system",
+    )
     releases_held = fields.Boolean(string="Hold releases", groups="base.group_system", copy=False)
     release_hold_marker = fields.Char(readonly=True, copy=False, groups=fields.NO_ACCESS)
-    backup_binding = fields.Char(string="Host backup binding", groups="base.group_system", copy=False)
+    backup_binding = fields.Char(string="Backup file", groups="base.group_system", copy=False)
     host_id = fields.Many2one("launchplane.host", ondelete="restrict", groups="base.group_system")
     seat_user_ids = fields.Many2many(
         "res.users",
@@ -65,9 +72,9 @@ class Product(models.Model):
         related="team_id.portal_partner_id", string="Client", readonly=False, store=True, required=True, copy=True
     )
     responsible_id = fields.Many2one(
-        related="team_id.user_id", string="Report owner", readonly=False, store=True, required=True, copy=True
+        related="team_id.user_id", string="Reports to", readonly=False, store=True, required=True, copy=True
     )
-    _unique_team = models.Constraint("UNIQUE(team_id)", "A Helpdesk team can represent only one product.")
+    _unique_team = models.Constraint("UNIQUE(team_id)", "That team already has a site.")
 
     def assign_lane_host(self, lane: str, host: str) -> None:
         from .operations import OperationsUnavailable, call_operation
@@ -76,10 +83,10 @@ class Product(models.Model):
         try:
             reply = call_operation(self.env, "placement", {"product": self.ids[0], "lane": lane, "host": host}, seconds=125)
         except OperationsUnavailable:
-            raise UserError("Could not confirm the placement. Read the lane and retry.") from None
+            raise UserError("No answer. Check the lane and try again.") from None
         if reply.status != 200:
             problem = reply.body.get("error") if isinstance(reply.body, dict) else None
-            raise UserError(problem if isinstance(problem, str) else "Could not assign the lane host.")
+            raise UserError(problem if isinstance(problem, str) else "Couldn't assign the host.")
 
     def _lane_hosts(self) -> set[str]:
         production = lane_public_host(self.public_address or None)
@@ -102,13 +109,13 @@ class Product(models.Model):
         except ValueError:
             # noinspection PyProtectedMember
             raise ValidationError(
-                self.env._("Use separate DNS names. A production alias requires a public address.")  # pyright: ignore[reportUnknownMemberType]
+                self.env._("Each address needs its own name. A second address needs a website address.")  # pyright: ignore[reportUnknownMemberType]
             ) from None
         if hosts:
             other_products = self.sudo().search([("id", "!=", self.id)])
             if any(hosts & product._lane_hosts() for product in other_products):
                 # noinspection PyProtectedMember
-                raise ValidationError(self.env._("Another lane already uses this hostname."))  # pyright: ignore[reportUnknownMemberType]
+                raise ValidationError(self.env._("Another site already uses this address."))  # pyright: ignore[reportUnknownMemberType]
         claims = self.env["launchplane.lane.address"].sudo()
         existing = claims.search([("product_id", "=", self.id)])
         missing = hosts - set(existing.mapped("hostname"))
@@ -120,7 +127,7 @@ class Product(models.Model):
 
         self.ensure_one()
         if not is_director(self.env):
-            raise AccessError(self.env._("Only the Director can enter production secrets."))  # pyright: ignore[reportUnknownMemberType]
+            raise AccessError(self.env._("Only the Director can do this."))  # pyright: ignore[reportUnknownMemberType]
         return {"type": "ir.actions.act_url", "url": f"/products/{self.id}/production-secrets", "target": "self"}
 
     @api.depends("team_id.name")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
@@ -151,7 +158,7 @@ class Product(models.Model):
         vals_list = [self._add_missing_default_values(values) for values in vals_list]
         if any(values.get("production_use", LIVE) != LIVE for values in vals_list) and not (self.env.su or is_director(self.env)):
             # noinspection PyProtectedMember
-            raise AccessError(self.env._("Only the Director can choose Prelaunch or request the first live release."))  # pyright: ignore[reportUnknownMemberType]
+            raise AccessError(self.env._("Only the Director can do this."))  # pyright: ignore[reportUnknownMemberType]
         for values in vals_list:
             if not values.get("team_id"):
                 team = self.env["helpdesk.ticket.team"].create({"name": values.get("name"), "user_id": values.get("responsible_id")})
@@ -169,7 +176,7 @@ class Product(models.Model):
     def write(self, vals: dict[str, Any]) -> Literal[True]:
         if "team_id" in vals and self.filtered_domain([("team_id", "!=", vals["team_id"])]):
             # noinspection PyProtectedMember
-            raise ValidationError(self.env._("Edit the name or owner on this product to update its team."))  # pyright: ignore[reportUnknownMemberType]
+            raise ValidationError(self.env._("Change the name or owner here, not on the team."))  # pyright: ignore[reportUnknownMemberType]
         if {"releases_held", "production_use", "public_address"} & vals.keys():
             self["team_id"]._lock_release()  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType]
         if "production_use" in vals:
@@ -194,16 +201,16 @@ class Product(models.Model):
             return
         if not is_director(self.env) or target == LIVE:
             # noinspection PyProtectedMember
-            message = self.env._("The Director requests the first live release. Launchplane marks Live after it succeeds.")  # pyright: ignore[reportUnknownMemberType]
+            message = self.env._("Launchplane sets Live after the first live release.")  # pyright: ignore[reportUnknownMemberType]
             raise AccessError(message)
         if target == FIRST_LIVE_RELEASE and any(product.production_use == LIVE for product in changed):
             # noinspection PyProtectedMember
-            message = self.env._("Choose Prelaunch on an eligible product before requesting its first live release.")  # pyright: ignore[reportUnknownMemberType]
+            message = self.env._("A Live site can't go back to Going live.")  # pyright: ignore[reportUnknownMemberType]
             raise ValidationError(message)
         if target == PRELAUNCH and has_client_release(changed):
             # noinspection PyProtectedMember
             message = self.env._(  # pyright: ignore[reportUnknownMemberType]
-                "Cancel pending Client releases before choosing Prelaunch. A committed Client release keeps this gate."
+                "Not while a Client release is pending or done."
             )
             raise ValidationError(message)
 
@@ -243,7 +250,7 @@ class Team(models.Model):
             products = self.sudo()["launchplane_product_ids"]
             if products and not self.env.is_admin():
                 # noinspection PyProtectedMember
-                raise AccessError(self.env._("Only an administrator can change a product team's name, Client or owner."))  # pyright: ignore[reportUnknownMemberType]
+                raise AccessError(self.env._("Only an administrator can do this."))  # pyright: ignore[reportUnknownMemberType]
             if products and "portal_partner_id" in vals:
                 self._lock_release()
         return super().write(vals)
@@ -263,7 +270,7 @@ class Ticket(models.Model):
         for ticket in self.sudo():
             row = ticket["launchplane_request_id"]
             if row and (not row.product_id or row.product_id != ticket["launchplane_product_id"]):
-                raise ValidationError("Choose a request for the ticket's product.")
+                raise ValidationError("That request is for another site.")
 
     def write(self, vals: dict[str, Any]) -> Literal[True]:
         if "team_id" in vals and "launchplane_request_id" not in vals:

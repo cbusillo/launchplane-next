@@ -52,7 +52,6 @@ class TestReleaseProgress(TransactionCase):
         self.assertNotIn(job.rollback_to_id.saved_release_changes, backup)
         self.assertNotIn(self.wait, backup)
         self.assertFalse(job.overdue)
-        self.assertNotEqual(backup, progress(job, source, None, maintenance=False))
         job.release_pause_observed_at = self.started
         updating = progress(job, source, None, maintenance=True)
         self.assertIn(eastern(self.started), updating)

@@ -118,7 +118,7 @@ class HostRecord(models.Model):
     condition = fields.Char(compute="_compute_card", depends_context=("uid",))
     checked = fields.Char(compute="_compute_card", depends_context=("uid",))
     expiry = fields.Char(compute="_compute_card", depends_context=("uid",))
-    issuer_expiry = fields.Char(string="Server issuer expires", compute="_compute_card", depends_context=("uid",))
+    issuer_expiry = fields.Char(string="Issuer expires", compute="_compute_card", depends_context=("uid",))
     problem = fields.Text(compute="_compute_card", depends_context=("uid",))
     _unique_name = models.Constraint("unique(name)", "A host can be attached only once.")
     _unique_address = models.Constraint("unique(address)", "A Docker endpoint can be attached only once.")

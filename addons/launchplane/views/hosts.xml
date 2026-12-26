@@ -10,7 +10,7 @@
                         <div><field name="condition"/></div>
                         <div><field name="product_names"/></div>
                         <div>Certificate expires <field name="expiry"/></div>
-                        <div>Server issuer expires <field name="issuer_expiry"/></div>
+                        <div>Issuer expires <field name="issuer_expiry"/></div>
                         <div>Checked <field name="checked"/></div>
                         <div class="text-break"><field name="problem"/></div>
                     </t>

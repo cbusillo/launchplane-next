@@ -86,7 +86,7 @@ Repeat the same command with the recorded revision and unchanged settings to fin
 
 ### Read the host's backup
 
-Set **Host backup binding** on the product form to the name of the host's status file without `.json`. The host's monitor sends its observation to an infrastructure-owned local writer, which atomically replaces the file in `deploy/odoo/private/host-backups/`. Launchplane mounts that directory read-only. The file contains `subject` (the host monitor’s identifier for the production data it checked), `checked_at`, `valid_until` and `newest_at` as timezone-aware timestamps, plus the host's `max_age_seconds` as a positive integer. Set `newest_at` to null when the host found no complete replica. Set the expiry from the monitor's cadence.
+Set **Backup file** on the product form to the name of the host's status file without `.json`. The host's monitor sends its observation to an infrastructure-owned local writer, which atomically replaces the file in `deploy/odoo/private/host-backups/`. Launchplane mounts that directory read-only. The file contains `subject` (the host monitor’s identifier for the production data it checked), `checked_at`, `valid_until` and `newest_at` as timezone-aware timestamps, plus the host's `max_age_seconds` as a positive integer. Set `newest_at` to null when the host found no complete replica. Set the expiry from the monitor's cadence.
 
 Home reads the file again on refresh and compares its subject with the serving production data set. Set `LAUNCHPLANE_CONTROL_DATASET` in the control deployment's `.env` to the host's recorded control data set. An absent, expired, unreadable or mismatched publication shows **Backup unknown**, including when the publication expires while Home is open. A readable publication with an overdue or missing copy shows **Backup problem**. The host owns scheduled backups. Launchplane checks each release's PBS backup separately. Keep the installed control database and filestore mounts and the local archive used by offline upgrade recovery. A release keeps the mounts the installed `.env` selects. A staged `private/control-data.yaml` changes nothing until adoption sets `LAUNCHPLANE_CONTROL_DATA_COMPOSE=private/control-data.yaml` there.
 
@@ -239,39 +239,39 @@ On an allocated throwaway bed, `setup-bed-tests` uses the scratch guest's data f
 ## Move production settings
 
 For Odoo, declare the web part's private file names under `odoo.production_secrets` and the jobs part's under `odoo.production_jobs.settings`.
-On a serving product, the signed-in Director opens **Production secrets** to see which keys are present and when each replacement was saved.
+On a serving product, the signed-in Director opens **Keys** on the site's page and presses **Edit keys** to see which keys are present and when each replacement was saved.
 Open **Add** for a missing key or **Replace** for an existing one, then save. The saved change waits in the worker. It also appears on the product page until applied or discarded.
 
 **Apply** keeps the serving build and takes the production backup before the site briefly goes to the Back soon page.
 Launchplane checks the candidate before switching. The web and jobs parts receive their declared files from the same saved version.
-**Use previous values** returns to the preceding complete set through the same backup and check. The confirmation names the affected keys.
+**Restore previous** returns to the preceding complete set through the same backup and check. The confirmation names the affected keys.
 The form never displays a value. The worker keeps previous versions and supplies private read-only files at `/run/launchplane-secrets/<name>`.
 
 A replacement can have an optional end date. The page shows it beside the saved key, including when it has expired.
-Starting 30 days before the date, **Needs you** shows one reminder linking to that key. **Set end date** and **Change end date** update the date without changing the key.
+Starting 30 days before the date, **Needs you** shows one reminder linking to that key. **End date** updates the date without changing the key.
 Clear the date or replace the key to remove the old reminder.
 
-A website with no database names its environment variables under `production_settings`, each with the private file that fills it, for example `{"MAIL_KEY":"mail-key"}`. Before the first release, the host operator puts those files in the production settings directory at `<product>/production`. After that, use **Production secrets**. Launchplane starts a second copy of the serving build with the new values, and visitors move to it once it answers `health_path`. It does not check where the values lead, so send one form after a change. Testing and previews never get these values, so a form there should say that it was not sent. Launchplane hides each value wherever it shows text, so keep public settings and short common words in the build.
+A website with no database names its environment variables under `production_settings`, each with the private file that fills it, for example `{"MAIL_KEY":"mail-key"}`. Before the first release, the host operator puts those files in the production settings directory at `<product>/production`. After that, use **Keys**. Launchplane starts a second copy of the serving build with the new values, and visitors move to it once it answers `health_path`. It does not check where the values lead, so send one form after a change. Testing and previews never get these values, so a form there should say that it was not sent. Launchplane hides each value wherever it shows text, so keep public settings and short common words in the build.
 
 For Odoo, list destination fields under `odoo.production_destinations`. Each entry names the product's read-only `model` and `method`, with an `endpoint` if the check needs an outbound connection. The method uses the mounted files and returns `True` only when it has confirmed the intended destination. Launchplane runs it on the private candidate data before switching. A changed destination with a missing or failed check leaves the earlier release serving.
 
-When adding a key to a running product, declare it first. On **Production secrets**, replace the missing key, then save and apply the change before releasing the new build. Each build receives only the files it declares. Launchplane checks any newly used destination before opening the new build.
+When adding a key to a running product, declare it first. On **Keys**, add the missing key, then save and apply the change before releasing the new build. Each build receives only the files it declares. Launchplane checks any newly used destination before opening the new build.
 
 ## Request a release
 
-When a new version is ready, a site’s page lists what's new and the Director presses **Release** there. The page reads production, the newest build that passed on the default branch, and the changes merged between them. The window says what happens next and reads all of it again. If anything changed since the page read it, the window says so and starts nothing. **Release** in the window opens the same request as the API call below and shows its progress. **Follow the update** on that page leads to the next step. When nothing newer is ready, work is under way, or updates are paused, the page says so and offers no button. A product without a publishing workflow starts its release through the API.
+When a new version is ready, a site’s page lists what's new and the Director presses **Release** there. The page reads production, the newest build that passed on the default branch, and the changes merged between them. The window says what happens next and reads all of it again. If anything changed since the page read it, the window says so and starts nothing. **Release** in the window opens the same request as the API call below and shows its progress. **Next step** on that page opens what follows. When nothing newer is ready, work is under way, or updates are paused, the page says so and offers no button. A product without a publishing workflow starts its release through the API.
 
 Routine Testing work that has never started stays queued when a Client accepts or the Director starts a hotfix. Work already underway still blocks them. A completed move retrying its invitation leaves Testing available for a newer deployment. Staff holds and open Client reviews still apply.
 
 To ask to release a product, include `"release_changes":"What changed since production"` in its testing move. Put the name of the release on the first line. A leading `Client change:` is left out of what people read. A Director agent with product access can open the request directly. Include a `release_source` link to the conversation or issue when useful. A [linked pull request's note](docs/odoo.md#merge-a-change-on-the-bed) supplies the heading when the release points to that change. The review shows the person who asked, when it was sent in the Client's time zone, the reason and the exact verified build. The request alone cannot start a release. The [acceptance rules](#what-cannot-be-undone-and-what-guards-it) apply to the exact build.
 
-Under **Release hours** on the Client’s contact card, an administrator can set a business-hours calendar and time zone or choose **Release any time**. Clear one choice to select the other. The setting applies to all of the Client’s products.
+Under **Release hours** on the Client’s contact card, an administrator can set a business-hours calendar and time zone or choose **Any time**. Clear one choice to select the other. The setting applies to all of the Client’s products.
 
 The review reads the contact card when it opens. The same rules apply to websites and Odoo products.
 
 - With a calendar, the review shows the planned time. Accepting schedules the exact build for outside business hours or starts it right away when outside those hours. Choose **Release now** and give a reason to start sooner. The Client who accepted the release can also do this while it waits for its scheduled time, including an unstarted replacement after a safe interruption. Reopen the page to act on the current request. The site goes offline briefly and Launchplane saves the reason.
-- With **Release any time**, **Accept and go live now** starts the release immediately.
-- With neither choice set, **Heads up** warns that the release will start immediately. Administrators can open the contact card from the notice. The notice never blocks acceptance. To clear it, set the calendar or choose **Release any time** on the card.
+- With **Any time**, **Accept** starts the release immediately.
+- With neither choice set, the review says the release starts immediately, even during the workday. Administrators can open the contact card from **Set hours**. This never blocks acceptance. To change it, set the calendar or choose **Any time** on the card.
 
 The review shows how long the last successful release paused the site. It records who decided, their choice and any reason. The same release checks apply in every case.
 
@@ -301,15 +301,15 @@ Between rehearsals, Data Sets still lists the retained data. When the assigned h
 
 ### Go live
 
-When the product is ready for real use, the Director selects **First live release** and requests the tested build through the same testing move. That release needs the Client's acceptance of the exact build even if it already serves the Prelaunch site.
+When the product is ready for real use, the Director sets **Stage** to **Going live** and requests the tested build through the same testing move. That release needs the Client's acceptance of the exact build even if it already serves the Prelaunch site.
 
-Recovery from a failed First live switch can reopen the earlier Prelaunch site. The product stays in First live release until a production switch succeeds.
+Recovery from a failed First live switch can reopen the earlier Prelaunch site. The product stays in Going live until a production switch succeeds.
 
-To roll back to an earlier Prelaunch release before going live, finish canceling any pending Client release and have the Director set **Production use** back to **Prelaunch**. A committed Client release keeps the Client acceptance requirement.
+To roll back to an earlier Prelaunch release before going live, finish canceling any pending Client release and have the Director set **Stage** back to **Prelaunch**. A committed Client release keeps the Client acceptance requirement.
 
 For a product with a database, the invitation gate reads the source of the checked testing data serving the requested build. If its production data is more than 24 hours old, the gate queues the existing refresh unless staff hold testing. A fresh eligible testing copy is reused without a new capture. When held, the request names the tester. Clear the hold and request a refresh. The Client gets the full review window once the tested copy passes the invitation check. Undoing a rejection keeps the proof of that same copy. Acceptance saves the accepted description and checked testing proof with the production request. The worker rechecks that proof even if testing now serves a newer build.
 
-When the Director is the recorded Client, an explicit request from testing records standing acceptance for the exact tested build on both First live release and later Live releases. The same production checks and release hold apply. A hold stops the next change and never keeps a site closed. If staff hold stopped the testing refresh, clear the hold and request the release again.
+When the Director is the recorded Client, an explicit request from testing records standing acceptance for the exact tested build on both the first live release and later Live releases. The same production checks and release hold apply. A hold stops the next change and never keeps a site closed. If staff hold stopped the testing refresh, clear the hold and request the release again.
 
 A stateless website's review binds the verified testing build and the current production release. Changing either before acceptance requires a new review. Production still requires a checked PBS backup and LXC snapshot before the switch. See [The move](#the-move) for the release checks.
 
@@ -325,11 +325,11 @@ For a rollback, a rejected hotfix or a temporary hotfix, Launchplane stops befor
 
 A standalone rollback starts with a new request from the signed-in Director. Launchplane records who started it, and the release worker checks that record before moving production. For a Live product, the earlier release must be verified and accepted by its current Client. Launchplane refuses if there is no such release. A product in Prelaunch can roll back to an earlier verified Prelaunch release. To start, post the production request number as `number` with a CSRF token and an `Idempotency-Key` header to `/lanes/<product>/production/rollback`. The worker uses the earlier release’s recorded build digest and checks a new PBS backup and LXC snapshot. It checks the earlier build before switching and uses an overlay of today's data for a product with data. If the earlier build fails its checks, Launchplane checks and reopens the release that was serving. If it cannot reopen that release safely, visitors see the back soon page. A successful rollback supersedes the undone acceptance. Returning to that build takes a new Client decision. Repeating a completed rollback confirms what serves through the host and public check. The Director can cancel through a signed-in, CSRF-protected POST to `/requests/<number>/rollback/cancel`.
 
-If Launchplane cannot confirm the public page after the switch, it reads the page up to four more times. If the answer is still uncertain, the route stays open and the Director can choose **Try this release again**. The worker keeps the same request, build and data. It starts no new jobs until the public check passes.
+If Launchplane cannot confirm the public page after the switch, it reads the page up to four more times. If the answer is still uncertain, the route stays open and the Director can choose **Try again**. The worker keeps the same request, build and data. It starts no new jobs until the public check passes.
 
-If the public check confirms a failure after switching and before jobs start, production goes back into maintenance. The earlier build can return automatically only if its checks pass and the database position is unchanged. If the position changed, repair the fault and choose **Try this release again** on the production lane. This retries the same accepted build and settings on the current data, including after a settings-only change. A PostgreSQL restart is safe for this retry when the same database and storage are verified and the log has not gone backwards. A switch recorded without a cluster ID requires the original PostgreSQL process. Missing evidence keeps the site closed.
+If the public check confirms a failure after switching and before jobs start, production goes back into maintenance. The earlier build can return automatically only if its checks pass and the database position is unchanged. If the position changed, repair the fault and choose **Try again** on the site's page. This retries the same accepted build and settings on the current data, including after a settings-only change. A PostgreSQL restart is safe for this retry when the same database and storage are verified and the log has not gone backwards. A switch recorded without a cluster ID requires the original PostgreSQL process. Missing evidence keeps the site closed.
 
-If scheduled jobs fail to start, the serving site stays open. On production choose **Try scheduled jobs again** after repair. You can also request another release, hotfix or rollback. The jobs retry only applies to the current release.
+If scheduled jobs fail to start, the serving site stays open. On the site's page choose **Try again** after repair. You can also request another release, hotfix or rollback. The jobs retry only applies to the current release.
 
 The optional `database.address` sets a DNS alias on the new data set's isolated network. An accepted release that changes the alias follows the same backup and check path. The [confirmed settings decision](#decisions-for-the-rebuild) covers same-build changes separately.
 
@@ -351,7 +351,7 @@ A fresh bed gets its paired scratch attachment through `./scripts/setup-bed-test
 
 Open **Helpdesk → My tickets** (or `/my/tickets`) and click **New**. Choose your product in **Team**, enter a subject and description, attach any screenshots and submit. Retrying the same form opens the same ticket. Return to the Helpdesk ticket list to read replies or continue the conversation.
 
-From a lane request, **Report a problem** opens the Helpdesk form for that registered product and links the ticket to the request. **Problems reported** opens Helpdesk filtered to that request.
+From a lane request, **Report a problem** opens the Helpdesk form for that registered product and links the ticket to the request. **Reports** opens Helpdesk filtered to that request.
 
 Each product has one Helpdesk team. Its team leader owns new reports and receives a to-do. Staff open **Helpdesk → Tickets** to handle reports. Use **External** in chatter to reply to the Client, or add an internal note for staff. Staff can drop files into chatter. Clients can attach files in the ticket form or with the paperclip beside a reply. A ticket and its screenshots require a signed-in viewer with access to the product. A file on an internal note also requires access to that note.
 
@@ -411,7 +411,7 @@ Launchplane uses Gitleaks to check every question, every message on a question, 
 - **Active:** the lane instance a web address currently sends visitors to.
 - **Maintenance:** a lane is in maintenance when its web address shows the back soon page and its serving data is closed to writes. A release enters maintenance before copying the data and leaves it after the candidate or the original is checked and ready.
 - **Live:** the Director declares that the Client uses production for real business by registering a product already in use or by requesting its [first live release](#go-live). In the second case the product becomes Live only when that release succeeds. Registration defaults to Live. The production lane of a Live product is a Live site and is never disposable.
-- **Prelaunch:** before real use, only the Director can set **Production use** to **Prelaunch**. A committed Client release keeps the Client acceptance requirement.
+- **Prelaunch:** before real use, only the Director can set **Stage** to **Prelaunch**. A committed Client release keeps the Client acceptance requirement.
 - **Preview approval:** the Client confirms that the change delivers what they asked for. Launchplane checks that the click matches the serving preview and records the pull request, commit and build the Client saw. Approval holds when the default branch moves if the change's own diff stays the same. Any edit to that diff requires another [review](docs/odoo.md#merge-a-change-on-the-bed). A decline never counts as approval.
 - **Acceptance:** the decision to ship one exact build. A retry of that release can reuse its acceptance.
 - **Release:** puts a build into production. It requires [acceptance](#what-cannot-be-undone-and-what-guards-it) before the switch unless the Director starts a temporary hotfix.
@@ -480,7 +480,7 @@ Before switching, Launchplane reads the word back from the candidate's container
 - **Agents:** everything except [accept for a Client or mark a product Live](https://github.com/cbusillo/direction/issues/194#issuecomment-7243608710), start a standalone production rollback, change which build a Live site runs outside an accepted release, delete Live data or grant access.
 - **Clients:** see their own products, approve or decline changes on previews and accept or reject releases. A Client can stop a change and can never merge one.
 
-Before merging a Client-visible change to a Live product, get the Client's [preview approval](#words). The [bed merge](docs/odoo.md#merge-a-change-on-the-bed) already asks during **First live release**. Ask last, after CI passes and the independent review has been weighed. Other changes can merge while the Client reviews. When the Director is the Client, his standing direction supplies preview approval. Testing shows the combined changes. The product's tests and Launchplane's checks verify the release. If they miss a break, add a test for it.
+Before merging a Client-visible change to a Live product, get the Client's [preview approval](#words). The [bed merge](docs/odoo.md#merge-a-change-on-the-bed) already asks during **Going live**. Ask last, after CI passes and the independent review has been weighed. Other changes can merge while the Client reviews. When the Director is the Client, his standing direction supplies preview approval. Testing shows the combined changes. The product's tests and Launchplane's checks verify the release. If they miss a break, add a test for it.
 
 ## Also required
 

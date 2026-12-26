@@ -3,7 +3,7 @@
     <t t-name="launchplane.KeyReminders">
         <section t-if="this.state.reminders.length or this.state.unavailable"
                  class="px-3 py-2 border-bottom" aria-labelledby="lp-key-reminders">
-            <h2 id="lp-key-reminders" class="h6 mb-2">Production key reminders</h2>
+            <h2 id="lp-key-reminders" class="h6 mb-2">Keys to renew</h2>
             <ul t-if="this.state.reminders.length" class="list-unstyled mb-0">
                 <li t-foreach="this.state.reminders" t-as="reminder" t-key="reminder.url" class="py-1">
                     <a class="lp-key-reminder-link" t-att-href="reminder.url">
@@ -15,7 +15,7 @@
                     </span>
                 </li>
             </ul>
-            <p t-if="this.state.unavailable" class="text-muted mb-0">Some production key reminders are unavailable.</p>
+            <p t-if="this.state.unavailable" class="text-muted mb-0">Some key dates unavailable</p>
         </section>
     </t>
 

@@ -72,12 +72,12 @@ class MergeReceipt(models.Model):
 
 REVIEW_CHANGED = "The review changed. Open the current review."
 REVIEW_ENDED = "This review has ended. Open the current review."
-DECLINE_ENDED = "This change has closed or changed. Your earlier answer stays on that version."
+DECLINE_ENDED = "This change closed or changed. Your answer stays."
 ALREADY_APPROVED = "This change has already been approved."
 STALE_PREVIEW_TAB = "The preview in this tab changed. Open the current review."
 CHANGED_REPOSITORY = "The repository changed. Prepare the preview again."
 PREVIEW_NOT_READY = "Try again when the preview is ready."
-PREVIEW_WAKING = "The preview is waking up. Give it a minute to load before answering."
+PREVIEW_WAKING = "The preview is starting. Try again in a minute."
 CHANGED_PREVIEW = "The preview changed. Prepare the current preview again."
 
 
@@ -768,25 +768,25 @@ def show_review(review: MergeReceipt, result: Result | None = None) -> http.Resp
 
 def client_answer(result: Result) -> str:
     return {
-        REVIEW_CHANGED: "Go back to your list and open the change again.",
-        REVIEW_ENDED: "This page is out of date. Go back to your list and open the change again.",
+        REVIEW_CHANGED: "This changed. Open it again from Changes.",
+        REVIEW_ENDED: "This changed. Open it again from Changes.",
         DECLINE_ENDED: DECLINE_ENDED,
-        ALREADY_APPROVED: "You already said this looks right.",
-        STALE_PREVIEW_TAB: "This change was updated while the page was open. Go back to your list and look again.",
-        CHANGED_REPOSITORY: "The project changed on our side. Our team needs to prepare the review again.",
-        PREVIEW_NOT_READY: "The preview isn't ready yet. Try answering again after you can check it.",
+        ALREADY_APPROVED: "Already answered.",
+        STALE_PREVIEW_TAB: "This changed. Open it again from Changes.",
+        CHANGED_REPOSITORY: "The preview changed. We need to prepare it again.",
+        PREVIEW_NOT_READY: "The preview isn't ready yet.",
         PREVIEW_WAKING: PREVIEW_WAKING,
-        CHANGED_PREVIEW: "The preview has changed. Our team needs to prepare the review again.",
-    }.get(result.reason, "We couldn't verify the preview for your answer. If this keeps happening, tell us in Helpdesk.")
+        CHANGED_PREVIEW: "The preview changed. We need to prepare it again.",
+    }.get(result.reason, "Something went wrong. Try again, or tell us in Helpdesk.")
 
 
 def unavailable_review() -> http.Response:
     return browser_problem(
-        "Change unavailable",
-        "We couldn't find that change. It may already be finished.",
+        "Change not found",
+        "",
         HTTPStatus.NOT_FOUND,
         link="/change-reviews",
-        label="Changes to look at",
+        label="Changes",
     )
 
 

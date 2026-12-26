@@ -5,20 +5,20 @@
                 <h1 t-if="title" class="text-break" t-out="title"/>
                 <h1 t-else=""><t t-out="product"/> preview</h1>
                 <t t-if="paused">
-                    <p>This preview went to sleep because nobody was using it. Nothing was lost.</p>
+                    <p>This preview is asleep.</p>
                     <form method="post" t-attf-action="#{link}/wake" t-att-data-preview-wake="wake_on_visit">
                         <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
-                        <button class="btn btn-primary" type="submit">Wake it up</button>
+                        <button class="btn btn-primary" type="submit">Wake</button>
                     </form>
                     <script t-if="wake_on_visit" defer="defer" src="/launchplane/static/src/preview_entry.js"></script>
                 </t>
                 <t t-else="">
-                    <p t-if="working">Getting the preview ready. Give it a minute.</p>
-                    <p t-else="">The preview isn’t available right now. Try again in a few minutes. If it’s still unavailable, tell us in <a href="/my/tickets">Helpdesk</a>.</p>
+                    <p t-if="working">Starting. About a minute.</p>
+                    <p t-else="">Not available. Try again in a few minutes, or tell us in <a href="/my/tickets">Helpdesk</a>.</p>
                     <a t-att-href="link">Check again</a>
                 </t>
                 <details class="mt-3">
-                    <summary>Technical details</summary>
+                    <summary>Details</summary>
                     <p>Change <t t-out="preview"/></p>
                 </details>
             </div>

@@ -37,17 +37,11 @@ function recoveryAction(env, { params }) {
     const actions = useService("action");
     const key = crypto.randomUUID();
     const cancel = _t("Cancel");
-    const live = params.live
-        ? _t("The %s is live now.", params.live)
-        : _t("Launchplane can't tell which version is live.");
-    const maintenance = _t("Site offline. Visitors see the maintenance page.");
-    const current = params.maintenance ? maintenance : live;
 
     function showError(message, code) {
         const title = code === "cancel_too_late"
-            ? _t("Too late to stop")
-            : params.decision === "stop" ? _t("Could not stop going back")
-                : params.decision === "retry" ? _t("Could not start retry") : _t("Could not start production request");
+            ? _t("Too late")
+            : params.decision === "stop" ? _t("Couldn't stop") : _t("Couldn't start");
         dialogs.add(AlertDialog, {
             title,
             body: message,
@@ -76,74 +70,55 @@ function recoveryAction(env, { params }) {
             });
             result = await reply.json();
         } catch {
-            showError(_t("Launchplane could not confirm the answer. Try again to check this same request."));
+            showError(_t("No answer. Try again."));
             return false;
         }
         if (!reply.ok) {
             showError(
-                result.error || _t("Launchplane refused the request. Reload this page."),
+                result.error || _t("Refused. Reload the page."),
                 result.code,
             );
             return result.code === "cancel_too_late";
         }
-        const reload = () => { void actions.doAction("soft_reload"); };
-        if (params.decision === "retry") {
-            dialogs.add(AlertDialog, {
-                title: _t("Trying %s again", params.target),
-                body: result.message,
-                confirmLabel: _t("Close"),
-                confirm: reload,
-                dismiss: reload,
-            });
-        } else {
-            reload();
-        }
+        void actions.doAction("soft_reload");
         return true;
     }
 
     if (params.decision === "hotfix") {
-        const propose = _t("This puts the %s live before the client approves it.", params.target);
-        const check = _t("Launchplane tests this version on a copy of today's data before opening it.");
+        const unknown = params.live || params.maintenance ? "" : _t("Live version unknown.");
         dialogs.add(HotfixDialog, {
             title: _t("Start hotfix?"),
-            body: params.maintenance ? `${current} ${propose}\n\n${check}` : `${current} ${propose}`,
+            body: `${unknown} ${_t("Puts the %s live before the Client approves it.", params.target)}`.trim(),
             held: Boolean(params["hold_revision"]),
             submit,
         });
     } else if (params.decision === "rollback") {
-        const check = params.copy_data
-            ? _t("Launchplane tests the %s on a copy of today's data first. Your current data is kept.", params.target)
-            : _t("Launchplane tests the %s first.", params.target);
-        const visitors = params.bot
-            ? _t("The bot will be offline during the switch.")
-            : _t("Visitors will see “Back soon” during the switch.");
+        const data = params.copy_data ? _t("Today's data stays.") : "";
         dialogs.add(ConfirmationDialog, {
             title: _t("Go back to the %s?", params.target),
-            body: _t("Replace the %s with the %s? %s %s", params.live, params.target, check, visitors),
+            body: [_t("Replaces the %s.", params.live), data, params.offline].filter(Boolean).join(" "),
             confirm: submit,
-            confirmLabel: _t("Go back to the %s", params.target),
+            confirmLabel: _t("Go back"),
             cancel: () => {},
             cancelLabel: cancel,
         });
     } else if (params.decision === "retry") {
         dialogs.add(ConfirmationDialog, {
             title: _t("Try %s again?", params.target),
-            body: _t("Launchplane will check %s again and keep the current data.", params.target),
+            body: _t("Checks %s again. Today's data stays.", params.target),
             confirm: submit,
-            confirmLabel: _t("Try %s again", params.target),
+            confirmLabel: _t("Try again"),
             cancel: () => {},
             cancelLabel: cancel,
         });
     } else {
         dialogs.add(ConfirmationDialog, {
-            title: _t("Stop going back"),
-            body: `${current}\n${_t("Going back to the %s.", params.target)}\n\n${_t(
-                "If you stop in time, the current version and today’s data stay in place."
-            )}`,
+            title: _t("Stop going back to the %s?", params.target),
+            body: _t("If it isn't too late, the current version stays."),
             confirm: submit,
-            confirmLabel: _t("Stop going back"),
+            confirmLabel: _t("Stop"),
             cancel: () => {},
-            cancelLabel: cancel,
+            cancelLabel: _t("Keep going"),
         });
     }
 }
@@ -186,7 +161,7 @@ class WorkForm extends FormController {
                     context: { site_update_reading: id },
                 });
             } catch {
-                values = { site_update: _t("Launchplane can't tell if a new version is ready. Reload this page."), site_update_seen: false, site_update_request: 0 };
+                values = { site_update: _t("Can't check for a new version."), site_update_seen: false, site_update_request: 0 };
             }
             if (update === asked) {
                 delete values.id;
@@ -210,7 +185,7 @@ class WorkForm extends FormController {
                 }
                 await this.model.load({ context: { ...asked.context, site_reading: id } });
             } catch {
-                show(id, { site_unread: _t("This page could not refresh. It keeps trying.") });
+                show(id, { site_unread: _t("Couldn't refresh. Retrying.") });
                 return;
             }
             if (!("site_update" in this.model.root.data)) {

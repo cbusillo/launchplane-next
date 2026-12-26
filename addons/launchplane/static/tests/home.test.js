@@ -66,12 +66,12 @@ test("an open Home tab follows new, aging and processed source wakes", async () 
     clock = 1000;
     await advanceTime(1000);
     await advanceFrame();
-    expect(".lp_home_wake").toHaveText("Oldest change waiting to be read: just now");
+    expect(".lp_home_wake").toHaveText(/just now/);
 
     clock = 61000;
     await advanceTime(1000);
     await advanceFrame();
-    expect(".lp_home_wake").toHaveText("Oldest change waiting to be read: 1 min ago");
+    expect(".lp_home_wake").toHaveText(/1 min ago/);
 
     wake = "";
     await advanceTime(1000);
@@ -193,12 +193,12 @@ test("Home draws saved checks at once and one slow server holds up nobody else",
     await advanceFrame();
     const cell = (name, column) => `.lp_home_product[data-product="${name}"] [data-column="${column}"] .lp_home_status`;
     expect(cell("Slow", "Live site")).toHaveText("Up");
-    expect(cell("Slow", "Practice copy")).toHaveText("Checking…");
-    expect(cell("Quick", "Practice copy")).toHaveText("Up");
+    expect(cell("Slow", "Testing")).toHaveText("Checking…");
+    expect(cell("Quick", "Testing")).toHaveText("Up");
 
     answer(reading(2, at, { label: "Down" }));
     await advanceFrame();
-    expect(cell("Slow", "Practice copy")).toHaveText("Down");
+    expect(cell("Slow", "Testing")).toHaveText("Down");
 });
 
 test("a server that stops answering leaves its last answer on screen until it is too old to trust", async () => {
@@ -214,7 +214,7 @@ test("a server that stops answering leaves its last answer on screen until it is
     );
     await mountWithCleanup(registry.category("actions").get("launchplane.home"));
     await advanceFrame();
-    const copy = '.lp_home_product[data-product="Quick"] [data-column="Practice copy"]';
+    const copy = '.lp_home_product[data-product="Quick"] [data-column="Testing"]';
     dead = true;
     clock = 31_000;
     await advanceTime(1000);
@@ -245,7 +245,7 @@ test("newer recorded news wins until its server answers again, and a dead server
     );
     await mountWithCleanup(registry.category("actions").get("launchplane.home"));
     await advanceFrame();
-    const site = '.lp_home_product[data-product="Quick"] [data-column="Practice copy"] .lp_home_status';
+    const site = '.lp_home_product[data-product="Quick"] [data-column="Testing"] .lp_home_status';
     const refresh = async () => {
         clock += 31_000;
         await advanceTime(1000);
@@ -304,7 +304,7 @@ test("a dash, a backup warning and a removed preview do not outlive the answer t
         await advanceFrame();
     };
     expect(`${cell("Live site")} .lp_home_status`).toHaveText("Backup problem");
-    expect(`${cell("Practice copy")} .lp_home_status`).toHaveText("—");
+    expect(`${cell("Testing")} .lp_home_status`).toHaveText("—");
     expect(cell("Preview")).toHaveText(/PR #7/);
 
     answer = {
@@ -329,5 +329,5 @@ test("a dash, a backup warning and a removed preview do not outlive the answer t
     live = "Healthy";
     await refresh();
     expect(`${cell("Live site")} .lp_home_status`).toHaveText("Backup unknown");
-    expect(`${cell("Practice copy")} .lp_home_status`).toHaveText("Unknown");
+    expect(`${cell("Testing")} .lp_home_status`).toHaveText("Unknown");
 });

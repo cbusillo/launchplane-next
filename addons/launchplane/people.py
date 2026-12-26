@@ -8,6 +8,8 @@ from .requests import records
 
 SEAT = "launchplane.group_agent"
 SEAT_SCOPE = "launchplane"
+# These act by themselves, so nobody is needed.
+AUTOMATIC = {"Lane worker", "Preview worker", "Launchplane", "Git host", "Release window"}
 
 
 class Configuration(Protocol):
@@ -55,6 +57,14 @@ def is_watch_issuer(issuer: str) -> bool:
 
 def is_director(env: api.Environment) -> bool:
     return env.uid == production_id(env, "admin") and has_group(env, "base.group_system") and bool(env.user["active"])
+
+
+def who_is_needed(env: api.Environment, actor: str | None) -> str:
+    if not actor or actor in AUTOMATIC:
+        return ""
+    if actor == "Director":
+        return "Needs you" if is_director(env) else "Needs the Director"
+    return f"Needs the {actor.lower()}" if actor in ("Client", "Tester") else "Needs an agent"
 
 
 def is_director_client(client: models.BaseModel) -> bool:

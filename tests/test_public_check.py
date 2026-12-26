@@ -11,7 +11,15 @@ from aiohttp import ClientConnectorCertificateError, ClientResponse, ClientSessi
 from aiohttp.abc import ResolveResult
 
 from launchplane.proxy import BACK_SOON_BODY
-from launchplane.public_check import REFERENCE, Outcome, PublicAddressError, PublicResolver, Target, check_products
+from launchplane.public_check import (
+    REFERENCE,
+    SITE_UNREACHABLE,
+    Outcome,
+    PublicAddressError,
+    PublicResolver,
+    Target,
+    check_products,
+)
 
 SITE = "https://example.com"
 OTHER_SITE = "https://example.org"
@@ -60,7 +68,7 @@ def run_checks(
 @pytest.mark.parametrize("failure", [TimeoutError(), socket.gaierror(socket.EAI_NONAME, "no address")])
 def test_transport_failure_uses_an_independent_reference_even_for_one_product(failure: Exception) -> None:
     targets = {1: Target(SITE, "/")}
-    assert run_checks({SITE: failure, REFERENCE: Page(204)}, targets) == {1: (Outcome.DOWN, "Site unreachable")}
+    assert run_checks({SITE: failure, REFERENCE: Page(204)}, targets) == {1: (Outcome.DOWN, SITE_UNREACHABLE)}
     assert run_checks({SITE: failure, REFERENCE: TimeoutError()}, targets) == {1: (Outcome.STUCK, "Internet check unavailable")}
 
 
@@ -90,8 +98,8 @@ def test_shared_product_outage_stays_red_and_http_failure_does_not_need_a_refere
     targets = {1: Target(SITE, "/"), 2: Target(OTHER_SITE, "/")}
     pages = {SITE: TimeoutError(), OTHER_SITE: TimeoutError(), REFERENCE: Page(204)}
     assert run_checks(pages, targets, later_reference=Page(204)) == {
-        1: (Outcome.DOWN, "Site unreachable"),
-        2: (Outcome.DOWN, "Site unreachable"),
+        1: (Outcome.DOWN, SITE_UNREACHABLE),
+        2: (Outcome.DOWN, SITE_UNREACHABLE),
     }
     assert run_checks({SITE: Page(503), REFERENCE: TimeoutError()}, {1: targets[1]}) == {1: (Outcome.DOWN, "Site returned HTTP 503")}
 

@@ -92,7 +92,7 @@ Every web part, background service and database server is made with Docker's res
 
 Launchplane can pause a numbered preview after 15 minutes without a visit or a completed lane move. It uses the visit time from the host proxy and skips a preview when it cannot confirm that time. Health probes are excluded. An open review follows the same idle rule. The review stays available while its preview sleeps. An idle pause uses the same stop path and keeps the preview's data and reservation.
 
-Open a paused preview from Home or the review while signed in. The page asks Launchplane to start the same lane, check it and serve it again. The **Wake the preview** button also works without JavaScript. A preview needs the visit logging configured by the current proxy before it can pause automatically.
+Open a paused preview from Home or the review while signed in. The page asks Launchplane to start the same lane, check it and serve it again. The **Wake** button also works without JavaScript. A preview needs the visit logging configured by the current proxy before it can pause automatically.
 
 Launchplane keeps one comment on the product's pull request with the preview link, its observed image digest, and whether the preview is awake or paused. The link uses the control site's configured web address and takes visitors through sign-in. The GitHub App uses its existing pull-request permission to post and edit the comment.
 

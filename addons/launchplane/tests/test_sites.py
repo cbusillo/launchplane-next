@@ -365,11 +365,14 @@ class TestSites(TransactionCase):
         self.assertNotIn(self.recovery.SITE_OFFLINE, self.sites.recovery_values(reading)["site_progress"])
         job.release_pause_observed_at = self.now - timedelta(minutes=5)
         self.assertNotEqual(self.recovery.restart_stage(job), closed)
-        stopped = MagicMock(wait_reason="The lane worker is stopped.", overdue=False, next_actor="Control administrator")
+        stopped = MagicMock(
+            wait_reason="The lane worker is stopped.", error=False, overdue=False, next_actor="Control administrator"
+        )
         for paused in (False, self.now):
             stopped.release_pause_observed_at = paused
-            self.assertIn(stopped.wait_reason, self.recovery.restart_stage(stopped))
-            self.assertEqual(self.recovery.restart_stage(stopped) == stopped.wait_reason, not paused)
+            stage = self.recovery.restart_stage(stopped)
+            self.assertIn(stopped.wait_reason, stage)
+            self.assertEqual("Back soon" in stage, bool(paused))
 
     def test_restarts_are_listed_for_the_director_and_a_check_from_before_one_is_not_current(self) -> None:
         site: Any = self._live_odoo_site()
@@ -494,7 +497,7 @@ class TestSites(TransactionCase):
             return {name.removeprefix("default_"): text for name, text in context.items()}
 
         shown = opened(reading.model_dump(mode="json"))
-        self.assertIn(self.recovery.eastern(started, show_date=True), shown["hour"])
+        self.assertIn(self.recovery.eastern(started), shown["hour"])
         self.assertNotIn("day", shown)
         self.assertTrue(shown["worst"] and shown["before"])
         whole = opened(reading.model_copy(update={"since": now - timedelta(days=2)}).model_dump(mode="json"))
@@ -519,10 +522,11 @@ class TestSites(TransactionCase):
 
         full = answer(requests=80, slow=80, elapsed=290_000, slow_elapsed=290_000)
         heavy = answer(requests=80, slow=1, elapsed=9_000, slow_elapsed=5_000)
-        self.assertIn("More power can help", full)
-        self.assertNotIn("More power can help", heavy)
+        self.assertNotEqual(full, heavy)
+        self.assertIn("Resize can help", full)
+        self.assertNotIn("Resize can help", heavy)
         calm = answer(requests=80)
-        self.assertIn("fine", calm)
-        self.assertNotIn("fine", answer(requests=80, server_errors=80))
-        self.assertIn("Restart", answer())
-        self.assertNotIn("Restart", answer(unreadable=80))
+        self.assertIn("Fine", calm)
+        self.assertNotIn("Fine", answer(requests=80, server_errors=80))
+        self.assertIn("restart", answer())
+        self.assertNotIn("restart", answer(unreadable=80))

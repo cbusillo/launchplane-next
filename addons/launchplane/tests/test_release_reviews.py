@@ -128,6 +128,7 @@ from .. import (
     requests,
     rollback,
     self_move,
+    sites,
     snapshot_retention,
 )
 from .. import inventory as monitor
@@ -313,7 +314,7 @@ class TestReleaseReviews(HttpCase):
                 scheduled = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
             self.assertEqual(scheduled.status_code, 200)
             scheduled_review = document_fromstring(scheduled.content)
-            self.assertFalse(scheduled_review.findall(".//section/aside"))
+            self.assertNotIn("workday", scheduled.text)
             self.assertTrue(scheduled_review.findall(".//button[@value='release_now']"))
             release_time = scheduled_review.find(f".//time[@datetime='{opening.replace(microsecond=0).isoformat()}']")
             if release_time is None:
@@ -323,8 +324,8 @@ class TestReleaseReviews(HttpCase):
             contact.write({"launchplane_release_calendar_id": False})
             page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
             review = document_fromstring(page.content)
-            (notice,) = review.findall(".//section/aside")
-            self.assertFalse(notice.findall(".//a"))
+            self.assertIn("even during your workday", page.text)
+            self.assertFalse(review.findall(".//section/p/a"))
             (button,) = review.findall(".//section/form/button[@value='accept']")
             self.assertNotIn("disabled", button.attrib)
             (exact_version,) = (part for part in review.findall(".//section/details") if part.find(".//code") is not None)
@@ -362,7 +363,10 @@ class TestReleaseReviews(HttpCase):
         (accept,) = review.findall(".//section/form/button[@value='accept']")
         self.assertNotIn("disabled", accept.attrib)
         self.assertFalse(review.findall(".//button[@value='release_now']"))
-        self.assertEqual(accept.text_content().strip(), "Accept and go live now")
+        section = review.find(".//section")
+        shown = section.text_content().partition(str(accept.text_content()))[0]
+        self.assertIn("as soon as you accept", shown)
+        self.assertIn("offline", shown)
 
     def test_testing_completion_does_not_show_a_live_release_time(self) -> None:
         review = records(self.env, ReleaseReview).browse(self.number)
@@ -1120,7 +1124,9 @@ class TestReleaseReviews(HttpCase):
             raise AssertionError("The Client page did not render a release review.")
         text = review_section.text_content()
         self.assertIn(f"took {proof.pause_seconds:.1f} seconds", text)
-        self.assertIn("You'll see Back soon for longer during the release.", text)
+        shown = text.partition("Accept")[0]
+        self.assertIn(f"longer than {proof.pause_seconds:.1f} seconds", shown)
+        self.assertIn("go back to the old one", shown)
         with (
             patch.object(release_reviews, "call_operation", self._socket),
             patch.object(release_reviews, "observe", return_value=reading),
@@ -1128,7 +1134,7 @@ class TestReleaseReviews(HttpCase):
             rejected = self._post("reject", reason="Leave the old site serving.", number=review.ids[0])
             self.assertEqual(rejected.status_code, 200, rejected.text)
             page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
-            self.assertNotIn("Going back a version is available", page.text)
+            self.assertNotIn("Going back works", page.text)
             undone = self._post("undo_rejection", number=review.ids[0])
             self.assertEqual(undone.status_code, 200, undone.text)
             reopened = undone.json()["review"]
@@ -2247,7 +2253,7 @@ class TestReleaseReviews(HttpCase):
         self._sign_in(self.client)
         with patch.object(release_reviews, "shown_status", return_value={}):
             page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType]
-        self.assertIn("The update passed on a copy of production data", page.text)
+        self.assertIn("Tested on a copy of your data", page.text)
 
     def test_failed_invitation_refresh_can_be_retried_and_an_unavailable_copy_does_not_block_release(self) -> None:
         self.product.description = ODOO_DESCRIPTION
@@ -2278,7 +2284,7 @@ class TestReleaseReviews(HttpCase):
             self._sign_in(self.client)
             with patch.object(release_reviews, "call_operation", self._socket):
                 page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType]
-                self.assertIn("The update could not be checked", page.text)
+                self.assertIn("Not tested on a copy of your data", page.text)
                 reply = self._post("accept", number=number)
             self.assertEqual(reply.status_code, 202, reply.text)
 
@@ -4968,7 +4974,7 @@ class TestReleaseReviews(HttpCase):
         operation.assert_called_once()
         self.assertEqual(reported.status_code, 503)
         pending = document_fromstring(reported.content)
-        sent = pending.find(".//section/p/time")
+        sent = pending.find(".//section/details/p/time")
         created = review["create_date"]
         if sent is None or not isinstance(created, datetime):
             raise AssertionError("The release card did not show when it was sent.")
@@ -5294,7 +5300,7 @@ class TestReleaseReviews(HttpCase):
             self.assertEqual(page.findtext(".//section/h2"), title)
             self.assertIn(str(review.changes), page.text_content())
             client.rest.pulls.get.assert_called_once_with(*source.repository.split("/"), change.number)
-            detail = page.find(".//section/details")
+            detail = next((part for part in page.findall(".//section/details") if part.find(".//code") is not None), None)
             if detail is None:
                 raise AssertionError("The release lost its technical details.")
             self.assertIsNone(detail.get("open"))
@@ -6294,14 +6300,14 @@ class TestReleaseReviews(HttpCase):
                 with self.subTest(rollback=failed == rollback, maintenance=maintenance):
                     failed.write({"stands": Stands.FAILED, "error": private_error, "answer": False})
                     line = progress(failed, active, now, maintenance)
-                    self.assertIn("Launchplane couldn't tell why.", line)
+                    self.assertIn("Reason unknown.", line)
                     if failed == rollback and not maintenance:
-                        self.assertIn(f"Launchplane couldn't tell why. The {recovery.version(active)} is still live.", line)
+                        self.assertIn(f"Reason unknown. The {recovery.version(active)} is still live.", line)
                     self.assertNotIn("private-postgres", line)
                     self.assertNotIn("Customer Blue", line)
                     failed.write({"answer": {"outcome": Outcome.PUBLIC_CHECK_FAILED, "error": private_error}})
                     line = progress(failed, active, now, maintenance)
-                    self.assertIn("didn't pass the public check.", line)
+                    self.assertIn("failed the public check.", line)
                     self.assertIn(recovery.version(failed), line)
                     if failed == rollback and not maintenance:
                         self.assertTrue(line.endswith(f"{recovery.version(active)} is still live."))
@@ -6309,10 +6315,9 @@ class TestReleaseReviews(HttpCase):
 
         for failed in (rollback, active):
             failed.write({"error": FAILED_TO_REOPEN, "needs_operator": True, "answer": False})
-            self.assertTrue(
-                progress(failed, active, None, True).endswith(
-                    f"{recovery.version(fixture.original if failed == rollback else fixture.target)} couldn't run on today's data."
-                )
+            self.assertIn(
+                f"{recovery.version(fixture.original if failed == rollback else fixture.target)} couldn't run on today's data.",
+                progress(failed, active, None, True),
             )
 
         attempted = Asked(
@@ -6344,7 +6349,7 @@ class TestReleaseReviews(HttpCase):
             }
         )
         line = progress(rollback, active, now, False)
-        self.assertIn("check problem from before maintenance", line)
+        self.assertIn("earlier problem", line)
         self.assertNotIn("private-postgres", line)
 
         problem = PREVIOUS_CHECK_PROBLEM + private_error
@@ -6353,7 +6358,7 @@ class TestReleaseReviews(HttpCase):
         product_lane = (self.product.ids[0], "production")
         self.assertEqual(latest[product_lane], rollback)
         line = progress(rollback, active, now, False)
-        self.assertIn("check problem from before maintenance", line)
+        self.assertIn("earlier problem", line)
         self.assertNotIn("private-postgres", line)
 
         director = self._director()
@@ -6363,7 +6368,7 @@ class TestReleaseReviews(HttpCase):
             self.assertEqual(visible, rollback)
             self.assertFalse(visible["answer"])
             surface = request_problem("Check problem", visible)
-            self.assertIn("check problem from before maintenance", surface.reason)
+            self.assertIn("earlier problem", surface.reason)
             self.assertNotIn("private-postgres", surface.reason)
 
         rollback.write(
@@ -6522,7 +6527,8 @@ class TestReleaseReviews(HttpCase):
                                 standing=Standing.ON_PURPOSE,
                             )
                             screen = self._production_recovery(lane, address, tested=tested)
-                            self.assertTrue(screen.hotfix or screen.retry_label or screen.maintenance_next_step)
+                            way_on = sites.recovery_values(screen)
+                            self.assertTrue(screen.hotfix or screen.retry_label or way_on["site_details"] or way_on["site_requests"])
                             eligible = (
                                 has_route
                                 and source
@@ -6534,10 +6540,9 @@ class TestReleaseReviews(HttpCase):
                                 if eligible and not tested:
                                     self.assertTrue(screen.open_testing)
                                     self.assertTrue(screen.maintenance_next_step)
-                                elif has_route:
-                                    self.assertIn("Open View details", screen.maintenance_next_step)
                                 else:
-                                    self.assertIn("Open Requests", screen.maintenance_next_step)
+                                    self.assertEqual(bool(way_on["site_details"]), has_route)
+                                    self.assertEqual(bool(way_on["site_requests"]), not has_route)
 
     def test_a_queued_hotfix_supersedes_the_closed_lanes_old_action(self) -> None:
         fixture = self._rollback_fixture()
@@ -6596,14 +6601,14 @@ class TestReleaseReviews(HttpCase):
                 "cancel_asked_at": now.replace(tzinfo=None),
             }
         )
-        self.assertIn("Open View details", screen(ordinary).maintenance_next_step)
+        self.assertEqual(sites.recovery_values(screen(ordinary))["site_details"], ordinary.id)
         unknown_owner = screen(ordinary, route_known=False)
-        self.assertIn("Open Requests", unknown_owner.maintenance_next_step)
+        self.assertTrue(sites.recovery_values(unknown_owner)["site_requests"])
         self.assertTrue(unknown_owner.should_refresh)
         review = fixture.original["release_review_id"]
         review.temporary_hotfix = True
         ordinary.write({"stands": Stands.WORKING, "release_review_id": review.id, "error": RELEASE_HELD, "needs_operator": False})
-        self.assertIn("Open View details", screen(ordinary).maintenance_next_step)
+        self.assertEqual(sites.recovery_values(screen(ordinary))["site_details"], ordinary.id)
 
     def _production_recovery(
         self,
@@ -6838,7 +6843,7 @@ class TestReleaseReviews(HttpCase):
             }
         )
         before = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
-        self.assertIn("Try the rollback again", before.text)
+        self.assertTrue(document_fromstring(before.content).findall(".//section/form/button[@value='reject']"))
         with (
             patch.object(release_reviews, "call_operation", self._socket),
             patch.object(rollback, "read_production", return_value=rollback.ProductionReading(fixture.active, True)),
@@ -6863,7 +6868,7 @@ class TestReleaseReviews(HttpCase):
             after_switch = self._post("reject", number=review.ids[0], reason=reason.replace("\n", "\r\n"))
             self.assertEqual(after_switch.json()["request"], second.id)
         after = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
-        self.assertNotIn("Try the rollback again", after.text)
+        self.assertFalse(document_fromstring(after.content).findall(".//section/form/button[@value='reject']"))
 
     def test_second_hotfix_can_follow_an_unreviewed_one_and_keeps_the_accepted_fallback(self) -> None:
         fixture = self._rollback_fixture()

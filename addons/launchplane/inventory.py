@@ -150,7 +150,7 @@ def describe_host(env: api.Environment, row: HostRecord) -> Card:
     try:
         snapshot = read_from_host(env, visible_products(env), target)
     except InventoryUnavailable as failure:
-        problem = " ".join([str(failure), certificates.problem or "Control administrator acts next."])
+        problem = " ".join([str(failure), certificates.problem or "Needs an agent."])
         return Card("", "Stuck", "just now", certificates.expiry, problem, certificates.issuer_expiry)
     return summarize_host(snapshot, certificates.problem, certificates.expiry, certificates.issuer_expiry)
 
@@ -167,17 +167,17 @@ def certificate_warning(env: api.Environment, row: HostRecord) -> str:
 def read_certificates(target: Host, now: datetime, *, details: bool = True) -> Certificates:
     renewal = renewal_problem(target, now)
     if renewal and not details:
-        renewal = "The host's certificate renewal needs attention."
+        renewal = "Certificate renewal needs an agent."
     try:
         credentials = target.credentials.resolve(strict=True)
         clients = [x509.load_pem_x509_certificate((credentials / name).read_bytes()) for name in ("cert.pem", "executor.pem")]
     except OSError, ValueError:
-        return Certificates(renewal or "The Docker client certificate could not be checked. Control administrator acts next.")
+        return Certificates(renewal or "Certificate couldn't be checked. Needs an agent.")
     try:
         serving = server_certificate(target.address, credentials)
         issuer = x509.load_der_x509_certificate(serving.issuer).not_valid_after_utc
     except OSError, ValueError:
-        return Certificates(renewal or "The Docker server certificate could not be checked. Control administrator acts next.")
+        return Certificates(renewal or "Server certificate couldn't be checked. Needs an agent.")
     client_expiry = min(client.not_valid_after_utc for client in clients)
     server_expiry = min(serving.expires, issuer)
     expiry = relative_time(min(client_expiry, server_expiry), now)
@@ -188,7 +188,7 @@ def read_certificates(target: Host, now: datetime, *, details: bool = True) -> C
         if due:
             earliest = min(due)
             verb = "expires" if earliest > now else "expired"
-            renewal = f"Docker certificate {verb} {relative_time(earliest, now)}. Control administrator acts next."
+            renewal = f"Certificate {verb} {relative_time(earliest, now)}."
     return Certificates(renewal, expiry, relative_time(issuer, now))
 
 
@@ -201,7 +201,7 @@ def summarize_host(snapshot: Snapshot, renewal: str, expiry: str, issuer_expiry:
     checked = relative_time(datetime.fromisoformat(answer["read_at"]), datetime.now(UTC))
     problems = [line for lane in answer["lanes"] for line in card_problems(lane)]
     if not executor_running():
-        problems.insert(0, "The lane worker is stopped. Control administrator acts next.")
+        problems.insert(0, "Launchplane's worker is stopped. Needs an agent.")
     if renewal:
         problems.insert(0, renewal)
     inactive = any(
@@ -225,11 +225,11 @@ def renewal_problem(target: Host, now: datetime) -> str:
         status = json.loads((root / "renewal.json").read_text())
         if failure := status.get("error"):
             due = relative_time(datetime.fromisoformat(status["due"]), now)
-            return f"{failure} Control administrator acts next. Action due {due}."
+            return f"{failure} Due {due}."
         if now - datetime.fromisoformat(status["checked"]) > RENEWAL_STALE:
-            return "Certificate renewal is behind its check window. Control administrator acts next."
+            return "Certificate renewal is late."
     except OSError, ValueError, TypeError, KeyError, AttributeError:
-        return "Renewal result unavailable. Control administrator acts next."
+        return "Certificate renewal unknown."
     return ""
 
 

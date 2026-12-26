@@ -34,7 +34,7 @@ from launchplane.test_settings import SecretName
 
 from .boundary import process_secrets
 from .controllers import browser_problem, current, product_form_path
-from .description import product_description
+from .description import goes_offline, product_description
 from .hosts import lane_host
 from .moves import SLUG
 from .operations import PRIVATE_SETTINGS_SOCKET, OperationsUnavailable, Reply, call_operation, operation_app
@@ -94,17 +94,17 @@ def declared_names(product: Product) -> frozenset[str]:
 def version_folder(root: Path, version: str) -> Path:
     folder = root / version
     if not re.fullmatch(BOT_SETTINGS_NAME, version) or folder.resolve() != folder:
-        raise Refused("The worker could not confirm the private settings version.")
+        raise Refused("Couldn't read the keys. Try again.")
     return folder
 
 
 def value_bytes(value: SecretStr) -> bytes:
     raw = value.get_secret_value()
     if "\r" in raw or "\n" in raw or "\x00" in raw:
-        raise Refused("Enter each new value as one line of text.")
+        raise Refused("Each value must be one line.")
     data = raw.encode()
     if not 0 < len(data) <= MAX_VALUE:
-        raise Refused(f"Each new value must contain between 1 and {MAX_VALUE} bytes of text.")
+        raise Refused("That value is too long." if data else "Enter a new value.")
     return data
 
 
@@ -136,7 +136,7 @@ def read_version(root: Path, version: str) -> Version:
             continue
         name = PRIVATE_NAME.validate_python(path.name)
         if not path.is_file() or path.is_symlink():
-            raise Refused("The worker could not confirm the saved private files.")
+            raise Refused("Couldn't read the keys. Try again.")
         values[name] = path.read_bytes()
     return Version(values, version_edits(root, version))
 
@@ -150,7 +150,7 @@ def version_folders(root: Path) -> Generator[Path]:
 def stored_edits(folder: Path) -> dict[str, Edit]:
     path = folder / EDITS
     if path.is_symlink():
-        raise Refused("The worker could not confirm the saved key details.")
+        raise Refused("Couldn't read the keys. Try again.")
     return EDIT_MAP.validate_json(path.read_bytes()) if path.exists() else {}
 
 
@@ -163,7 +163,7 @@ def version_edits(root: Path, version: str) -> dict[str, Edit]:
             editions[origin] = stored_edits(version_folder(root, origin))
         detail = editions[origin].get(key)
         if detail is None or detail.origin:
-            raise Refused("The worker could not confirm the saved key details.")
+            raise Refused("Couldn't read the keys. Try again.")
         edits[key] = detail.model_copy(update={"origin": origin})
     return edits
 
@@ -189,7 +189,7 @@ def copies_of_edit(root: Path, key: str, saved: Edit, value: bytes) -> list[tupl
 
 def write_version(root: Path, name: str, version: Version) -> None:
     if sum(map(len, version.values.values())) > MAX_VERSION:
-        raise Refused("The saved private files exceed the maximum size.")
+        raise Refused("The keys are too long together.")
     with TemporaryDirectory(dir=root, prefix=".") as staging:
         stage = Path(staging)
         editions = {
@@ -263,7 +263,7 @@ def operator_baseline(product: Product, names: frozenset[str]) -> Version:
     for name in names:
         path = folder / name
         if path.parent != folder or path.resolve() != path:
-            raise Refused("The worker could not confirm the existing production settings files.")
+            raise Refused("Couldn't read the keys. Try again.")
         if path.is_file() and (data := path.read_bytes().rstrip(b"\r\n")):
             files[name] = data
     return Version(files)
@@ -301,10 +301,10 @@ def replacements(entry: Entry, saved: Version, live: Version) -> dict[str, bytes
         if key in changed and changed[key] != live.values.get(key):
             continue
         if key in saved.edits and key not in changed:
-            raise Refused(f"Use the end date editor for the saved {key} key.")
+            raise Refused(f"Use End date for {key}.")
         raise Refused(f"Enter a new value to set an end date for {key}.")
     if not changed:
-        raise Refused("The entered values already match the saved values.")
+        raise Refused("Nothing new to save.")
     return changed
 
 
@@ -318,7 +318,6 @@ class Settings:
     waiting: Waiting | None
     recent: MoveRequest
     prior: str | None
-    last_used: datetime | None
 
     @classmethod
     def read(cls, product: Product, root: Path, names: frozenset[str], waiting: Waiting | None) -> Settings:
@@ -331,7 +330,7 @@ class Settings:
         source = model.search([("generation", "=", reading.active.generation)], limit=1)
         live = description.odoo_bundle
         earlier = [(row, name) for row, name in history if row.ids[0] < source.ids[0]]
-        prior, last_used = previous_release(root, source, live, earlier)
+        prior = previous_release(root, live, earlier)
         if waiting and (live == waiting.version or any(name == waiting.version for _, name in history)):
             set_waiting(root, None)
             waiting = None
@@ -349,7 +348,6 @@ class Settings:
             waiting,
             recent,
             prior,
-            last_used,
         )
 
     def pending_version(self) -> Version:
@@ -379,7 +377,6 @@ class Settings:
             "applicable": bool(self.source),
             "busy": busy,
             "stale": bool(self.waiting and self.waiting.baseline != self.source.id),
-            "last_used": format_date(self.product.env, self.last_used, date_format="MMM d, yyyy") if self.last_used else None,
             "missing": list[JsonValue](sorted(self.names - self.live.values.keys())),
             "waiting": self.waiting.version if self.waiting else "",
             "baseline": self.source.ids[0] if self.source else 0,
@@ -400,11 +397,11 @@ class Settings:
 
     def save(self, entry: Entry, actor: int) -> None:
         if entry.end_dates.keys() - entry.values.keys():
-            raise Refused("Enter a replacement value for each end date.")
+            raise Refused("Enter a new value for each end date.")
         if not entry.values or entry.values.keys() - self.names:
-            raise Refused("Enter one or more values for the secrets declared by this product.")
+            raise Refused("Enter a new value.")
         if self.waiting and self.waiting.baseline != (self.source.id or 0):
-            raise Refused("Discard the earlier save before replacing values for this production release.")
+            raise Refused("Discard the saved change first.")
         source = self.pending_version() if self.waiting else self.live
         changed = replacements(entry, source, self.live)
         now = datetime.now(UTC)
@@ -434,12 +431,12 @@ class Settings:
 
     def change(self, entry: Entry, actor: int) -> None:
         if self.recent and self.recent.stands in IN_PROGRESS:
-            raise Refused("Production has a settings request in progress. Wait for it to finish.")
+            raise Refused("Another change is running. Try again after it.")
         if entry.expected != (self.waiting.version if self.waiting else "") or entry.baseline != (self.source.id or 0):
-            raise Refused("Production secrets changed while this page was open. Review the current values and try again.")
+            raise Refused("The keys changed. Check them and try again.")
         if entry.action == "save":
             if not self.source:
-                raise Refused("The first production release must finish before you can replace its secrets here.")
+                raise Refused("Available after the first release.")
             self.save(entry, actor)
         elif entry.action == "end_date":
             self.change_end_date(entry.end_dates)
@@ -450,16 +447,16 @@ class Settings:
 
     def change_end_date(self, end_dates: dict[str, date | None]) -> None:
         if len(end_dates) != 1 or end_dates.keys() - self.names:
-            raise Refused("Choose one saved secret to change its end date.")
+            raise Refused("Change one end date at a time.")
         if self.waiting and self.waiting.baseline != (self.source.id or 0):
-            raise Refused("Discard the earlier save before changing an end date.")
+            raise Refused("Discard the saved change first.")
         ((key, end_date),) = end_dates.items()
         saved = self.saved_edits().get(key)
         if saved is None or not saved.origin:
-            raise Refused("Save this key before changing its end date.")
+            raise Refused("Save the key first.")
         value = read_version(self.root, saved.origin).values.get(key)
         if value is None:
-            raise Refused("The worker could not confirm the saved key.")
+            raise Refused("Couldn't read the keys. Try again.")
         for copy, aliases in copies_of_edit(self.root, key, saved, value):
             if aliases[key].origin != saved.origin:
                 aliases[key] = saved.model_copy(update={"end_date": None})
@@ -473,13 +470,13 @@ class Settings:
         selected = self.prior if previous else self.waiting.version if self.waiting else None
         version = self.previous_version() if previous else self.pending_version()
         if not self.source or not selected or not self.can_use(version):
-            raise Refused("Set all the required secrets before asking Launchplane to apply the change.")
+            raise Refused("Add every missing key first.")
         if not previous and self.waiting and self.waiting.baseline != self.source.id:
-            raise Refused("Production changed after this save. Replace the affected values again for the current release.")
+            raise Refused("The site changed after you saved. Enter the keys again.")
         name = str(self.product.name)
         host = lane_host(self.product.env, name, "production")
         if host is None:
-            raise Refused("Production has no attached host.")
+            raise Refused("This site has no server yet.")
         store = RequestStore(self.product.env.registry, Gate(process_secrets), host_id=host.id, default=host.is_default)
         store.admit_private_settings(
             name,
@@ -497,21 +494,16 @@ def legacy_version(row: MoveRequest) -> str:
 
 def previous_release(
     root: Path,
-    source: MoveRequest,
     live: str | None,
     earlier: list[tuple[MoveRequest, str | None]],
-) -> tuple[str | None, datetime | None]:
+) -> str | None:
     if live is None:
-        return None, None
-    last = source
+        return None
     for row, name in earlier:
         if name != live:
             selected = name or legacy_version(row)
-            if version_folder(root, selected).is_dir():
-                return selected, last.ended_at if isinstance(last.ended_at, datetime) else None
-            break
-        last = row
-    return None, None
+            return selected if version_folder(root, selected).is_dir() else None
+    return None
 
 
 def reminder_end(edit: Edit, today: date) -> date | None:
@@ -568,7 +560,7 @@ def save_from_session(env: api.Environment, arguments: dict[str, JsonValue]) -> 
         product = RequestStore.registration(env(su=True), entry.product)
         names = declared_names(product)
         if not names:
-            raise Refused("This product has no declared production secrets.")
+            raise Refused("This site has no keys.")
         with product_directory(entry.product) as root:
             waiting = read_waiting(root)
             if entry.action == "pending":
@@ -582,20 +574,18 @@ def save_from_session(env: api.Environment, arguments: dict[str, JsonValue]) -> 
             settings.change(entry, env.uid)
             return Reply(status=200, body={})
     except ValidationError, UnicodeError:
-        return Reply(status=422, body={"error": "The worker could not read the private settings. Review the declared keys."})
+        return Reply(status=422, body={"error": "Couldn't read the keys. Try again."})
     except (Refused, ProductError) as error:
         return Reply(status=409, body={"error": str(error)})
     except RecordError, Stopped, ContainerHostError, DockerException, ProxyError, OSError:
-        return Reply(
-            status=503, body={"error": "The worker could not confirm the production secrets. Check again before continuing."}
-        )
+        return Reply(status=503, body={"error": "Couldn't read the keys. Try again."})
 
 
 def worker_settings(env: api.Environment, product: str, action: str, **arguments: JsonValue) -> Reply:
     try:
         return call_operation(env, "store_odoo_secrets", {"product": product, "action": action, **arguments}, seconds=20)
     except OperationsUnavailable:
-        return Reply(status=503, body={"error": "The worker did not answer. Check again before continuing."})
+        return Reply(status=503, body={"error": "Couldn't read the keys. Try again."})
 
 
 async def private_server(registry: Registry, stopped: Event) -> None:
@@ -625,14 +615,14 @@ class ProductionSecrets(http.Controller):
     def form(self, number: int, action: str = "", expected: str = "", baseline: str = "0", **fields: str) -> http.Response:
         env = current.env
         if not signed_in_director():
-            return browser_problem("Production secrets", "Only the signed-in Director can open this page.", HTTPStatus.FORBIDDEN)
+            return browser_problem("Keys", "Only the Director can open this page.", HTTPStatus.FORBIDDEN)
         product = records(env, Product).browse(number).exists()
         try:
             names = declared_names(product) if product else frozenset[str]()
         except ProductError as error:
-            return browser_problem("Production secrets", str(error), HTTPStatus.CONFLICT)
+            return browser_problem("Keys", str(error), HTTPStatus.CONFLICT)
         if not names:
-            return browser_problem("Production secrets", "This product has no declared production secrets.", HTTPStatus.NOT_FOUND)
+            return browser_problem("Keys", "This site has no keys.", HTTPStatus.NOT_FOUND)
         path = f"/products/{number}/production-secrets"
         notice = None
         status = 200
@@ -650,6 +640,7 @@ class ProductionSecrets(http.Controller):
             "limit": MAX_VALUE,
             "notice": notice or (secret_error(view) if not state else None),
             "state": state,
+            "offline": goes_offline(product),
         }
         response = http.request.render("launchplane.production_secrets", context, status=max(status, view.status))  # pyright: ignore[reportUnknownMemberType]
         response.headers["Cache-Control"] = "no-store"
@@ -662,7 +653,7 @@ class ProductionSecrets(http.Controller):
             or not re.fullmatch(r"[0-9]{1,10}", baseline)
             or any(not key.startswith(("value_", "end_")) for key in fields)
         ):
-            return Reply(status=422, body={"error": "Review the declared keys and try again."})
+            return Reply(status=422, body={"error": "Couldn't read the keys. Try again."})
         values = dict[str, JsonValue](
             (key.removeprefix("value_"), value) for key, value in fields.items() if key.startswith("value_") and value
         )
@@ -683,4 +674,4 @@ class ProductionSecrets(http.Controller):
 
 
 def secret_error(answer: Reply) -> JsonValue:
-    return answer.body.get("error") if isinstance(answer.body, dict) else "The worker could not confirm the production secrets."
+    return answer.body.get("error") if isinstance(answer.body, dict) else "Couldn't read the keys. Try again."

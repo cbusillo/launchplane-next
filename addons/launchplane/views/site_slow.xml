@@ -9,8 +9,11 @@
                 <p invisible="not day"><field name="day"/></p>
                 <p invisible="not worst"><field name="worst"/></p>
                 <p invisible="not before"><field name="before"/></p>
-                <p class="text-muted" invisible="not hour"><field name="seen" invisible="not seen"/> A page that is still loading isn’t counted yet.</p>
-                <details invisible="not details"><summary>Exact numbers</summary><field name="details"/></details>
+                <p class="text-muted" invisible="not seen"><field name="seen"/></p>
+                <details invisible="not details"><summary>Details</summary>
+                    <p>Slow means over 2 seconds. Pages still loading aren’t counted.</p>
+                    <field name="details"/>
+                </details>
                 <footer><button special="cancel" string="Close" class="btn-secondary"/></footer>
             </form>
         </field>
