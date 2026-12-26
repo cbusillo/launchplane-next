@@ -30,6 +30,8 @@ The prior trials measured overlay setup, refusals, merge-back and restores on in
 
 Launchplane selects the newest checked PBS archive of the serving production build and data set. It restores that data-set directory into private staging on the testing host using the production host's scoped token. The new database and filestore stay private while the scrub and independent checks run. Testing switches only after they pass. The checked testing files saved for new previews are separate from the running testing data.
 
+A person can name another archive on the site's **Backups** tab. A scheduled archive carries no release notes, so Launchplane looks in it for the data set production serves now and always updates the copy to the testing build. The copy's receipt says it was opened by a person, which keeps it from proving a release.
+
 ## Standalone copies
 
 `POST /lanes/{product}/{lane}/copy` makes an independent writable copy of a non-production lane's database and files. The serving instance stops writing during the copy and is checked before it reopens on its own data. The copied data is available for inspection. A release makes its own copy from the data serving at the time of release.

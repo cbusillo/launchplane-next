@@ -126,6 +126,20 @@ class InvitationCopyUnavailable(Stopped):
     pass
 
 
+def names_its_source(request: Request) -> bool:
+    return request.legacy_import is not None or request.backup is not None
+
+
+def came_from_named_source(request: Request, replica: Snapshot) -> bool:
+    if request.backup is not None:
+        return replica.facts.opened and replica.name == request.backup
+    return replica.facts.lane == LEGACY_SOURCE and replica.guid == request.legacy_import
+
+
+def holds_files(serving: RunningInstance) -> bool:
+    return bool(serving.data_set) and any(mount.source == data_volume_name(serving.data_set, True) for mount in serving.mounts)
+
+
 def unchanged_refresh(testing: LaneReading, witness: Witness, problem: str | None = None) -> MoveResult:
     active = testing.active
     witness.tell("check for production data", problem or "Prelaunch production has no data to restore.")
@@ -1649,13 +1663,13 @@ class BedLanes(Lanes):
         replica = storage.restored_snapshot(pair.data_set)
         if replica is None or not replica.received or replica.facts.registration != request.product_id:
             raise Stopped("Could not verify which replica supplied the testing copy that received visitors.")
-        if request.legacy_import is not None:
-            if replica.facts.lane != LEGACY_SOURCE or replica.guid != request.legacy_import:
-                raise Stopped("The switched testing copy did not come from this request's legacy capture.")
+        if names_its_source(request):
+            if not came_from_named_source(request, replica):
+                raise Stopped("The switched testing copy did not come from the backup this request named.")
         elif not (self.store.can_use_replica(request.product_id, replica) or self.store.restore_failed(request.product_id, replica)):
             raise Stopped("The replica that supplied the testing copy no longer has a verified receipt.")
         self.finish_displaced(request, result, witness)
-        if request.legacy_import is None:
+        if not names_its_source(request):
             self.store.checked_replica(request.product_id, replica, build=result.build, data_set=result.data_set)
         witness.tell(REFRESH_CHECK_PASSED + result.build, None)
 
@@ -1668,6 +1682,8 @@ class BedLanes(Lanes):
                 return legacy_snapshot(IMPORT_DIRECTORY, request.legacy_import, request.product, registration, request.generation)
             except LegacyImportError as error:
                 raise RefreshWaiting(str(error), "Storage operator") from error
+        if request.backup is not None:
+            return self.backup_to_open(request, request.backup)
         at = datetime.now(UTC)
         production = self.production_for_testing(request.product)
         with self.production_pbs(request.product) as guest:
@@ -1687,6 +1703,29 @@ class BedLanes(Lanes):
             self.request_refresh_archive(request, production, guest, witness)
         raise RefreshWaiting("Waiting for a fresh checked PBS archive. Testing still serves its previous data.", "Storage operator")
 
+    def backup_to_open(self, request: Request, volume: str) -> Snapshot:
+        production = self.production_for_testing(request.product)
+        if not production.data_set:
+            raise Stopped("The live site has no data to open in Testing.")
+        # The version a scheduled backup held is unknown, so Testing always updates it.
+        expected = BackupFacts(
+            product=request.product,
+            lane="production",
+            data_set=production.data_set,
+            generation="",
+            build="",
+            settings_revision="",
+            files=holds_files(production),
+            registration=request.product_id,
+        )
+        with self.production_pbs(request.product) as guest:
+            snapshot = guest.opened_backup(volume, expected)
+            if snapshot is None:
+                raise Stopped("This backup is gone or damaged. Choose another one.")
+            if not guest.holds_data(snapshot):
+                raise Stopped("This backup is older than the site's current data folder, so it can't be opened. Choose a newer one.")
+            return snapshot
+
     def request_refresh_archive(self, request: Request, serving: RunningInstance, guest: GuestBackup, witness: Witness) -> None:
         if request.build:
             raise InvitationCopyUnavailable("No fresh checked production backup was available for the testing refresh.")
@@ -1703,7 +1742,7 @@ class BedLanes(Lanes):
                 generation=request.generation,
                 build=serving.build,
                 settings_revision=serving.settings_revision,
-                files=any(mount.source == data_volume_name(serving.data_set, True) for mount in serving.mounts),
+                files=holds_files(serving),
                 registration=request.product_id,
             )
             current = self.production_for_testing(request.product)
@@ -1764,6 +1803,8 @@ class BedLanes(Lanes):
             with self.production_pbs(request.product) as guest:
                 self.scratch.restore_data_set(action, guest)
         except (ReplicaDamaged, RefreshWaiting, ContainerHostError, OSError) as error:
+            if request.backup is not None:
+                raise Stopped(f"This backup could not be opened. Try it again or choose another one. {error}") from error
             if isinstance(error, ReplicaDamaged) and request.product_id is not None and replica is not None:
                 self.store.checked_replica(request.product_id, replica, "The replica could not be restored.")
             if request.build:
@@ -1774,9 +1815,9 @@ class BedLanes(Lanes):
     def switch_refresh(
         self, request: Request, replica: Snapshot | None, settings: dict[str, object], action: Switch, witness: Witness
     ) -> HostEvent:
-        if request.legacy_import is not None:
-            if replica is None or replica.facts.lane != LEGACY_SOURCE or replica.guid != request.legacy_import:
-                raise Stopped("The testing copy's checked legacy source could not be confirmed.")
+        if names_its_source(request):
+            if replica is None or not came_from_named_source(request, replica):
+                raise Stopped("The testing copy did not come from the backup this request named.")
             self.bind_refresh_switch(request, settings)
             witness.hold()
             return self.take(action, witness)
@@ -1810,7 +1851,7 @@ class BedLanes(Lanes):
     def refused_restore_check(self, request: Request, action: Update, replica: Snapshot | None, witness: Witness) -> None:
         witness.hold()
         failed = (
-            request.legacy_import is None
+            not names_its_source(request)
             and action.container.endswith("-restore-check")
             and request.product_id is not None
             and replica is not None

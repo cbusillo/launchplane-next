@@ -65,6 +65,7 @@ class DataHealth:
     status: str
     backup_age: str
     before_production: bool = False
+    backup_at: datetime | None = None
 
 
 def before_production(products: Product, observed: inventory.Snapshot | None, backed_up: set[int]) -> set[int]:
@@ -98,7 +99,7 @@ def before_production(products: Product, observed: inventory.Snapshot | None, ba
 def data_health(products: Product, observed: inventory.Snapshot | None) -> dict[int, DataHealth]:
     env, product_ids = products.env, products.ids
     receipts = records(env, Backup).search([("product_id", "in", product_ids)])
-    live = live_backups(receipts, observed) if receipts and observed is not None else {}
+    live = live_backups(products, receipts, observed) if observed is not None else {}
     held = records(env, LaneRegistration).search(
         [("product_id", "in", product_ids), ("name", "=", "testing"), ("hold_since", "!=", False)]
     )
@@ -114,11 +115,11 @@ def data_health(products: Product, observed: inventory.Snapshot | None) -> dict[
         if health is None or (observed is None and product["description"] and product["description"].get("database")):
             result[key] = DataHealth(key in holds, "Backup unread", "")
             continue
-        age = health.verified[0].captured_at if health.verified else None
-        needs_backup = not health.verified or health.testing_replica_missing
+        age = health.opened_at or (health.verified[0].captured_at if health.verified else None)
+        needs_backup = age is None or health.testing_replica_missing
         described: dict[str, Any] = product["description"] or {}
         status = "Backup overdue" if described.get("database") and needs_backup else ""
-        result[key] = DataHealth(key in holds, status, human_age(age) if isinstance(age, datetime) else "")
+        result[key] = DataHealth(key in holds, status, human_age(age) if age else "", backup_at=age)
     return result
 
 

@@ -8,7 +8,7 @@ from odoo.exceptions import UserError
 from odoo.http import request
 
 from launchplane.down_alert import Outcome
-from launchplane.guest_backup import GuestBackupError
+from launchplane.guest_backup import Archive, GuestBackupError
 from launchplane.instance import BACK_SOON
 from launchplane.judge import Work
 from launchplane.record import Asked, Stands
@@ -62,14 +62,19 @@ def site_backups(env: api.Environment, number: JsonValue) -> Reply:
             guest = host.open_guest_backup()
             if not guest:
                 return Reply(status=503, body=None)
-            finished = [archive for archive in guest.archives() if archive.size > 0]
-            newest = max(finished, key=lambda archive: archive.ctime, default=None)
-            if not newest:
-                return Reply(status=200, body={})
-            failed = bool(newest.verification and newest.verification.state == "failed")
-            return Reply(status=200, body={"at": newest.ctime, "failed": failed})
+            return Reply(status=200, body=[kept_backup(archive) for archive in guest.finished_archives()])
     except GuestBackupError, OSError:
         return Reply(status=503, body=None)
+
+
+def kept_backup(archive: Archive) -> dict[str, JsonValue]:
+    release = archive.release()
+    return {
+        "volume": archive.volid,
+        "at": archive.ctime,
+        "check": archive.verification.state if archive.verification else "",
+        "data_set": release.facts.data_set if release else "",
+    }
 
 
 def last_backup(site: Product, snapshot: inventory.Snapshot | None) -> str:
@@ -79,14 +84,14 @@ def last_backup(site: Product, snapshot: inventory.Snapshot | None) -> str:
         return "Could not read its backups"
     if answer.status != HTTPStatus.OK:
         return "Could not read its backups"
-    if isinstance(answer.body, dict):
-        at = answer.body.get("at")
-        if not isinstance(at, int):
+    if isinstance(answer.body, list):
+        if not answer.body:
             return "No backup found"
-        taken = datetime.fromtimestamp(at, UTC)
+        newest = cast(dict[str, Any], answer.body[0])
+        taken = datetime.fromtimestamp(newest["at"], UTC)
         clock = recovery.eastern(taken).removesuffix(" ET")
         when = clock if " at " in clock else f"today at {clock}"
-        if answer.body.get("failed"):
+        if newest["check"] == "failed":
             return f"The backup from {when} failed its check"
         return f"{'Last backup' if datetime.now(UTC) - taken > BACKUP_OVERDUE else 'Backed up'} {when}"
     if not site.backup_binding:
@@ -290,7 +295,8 @@ class Site(models.Model):
             result["site_now"] = "Updating"
         if recovery.is_bot(product):
             result["site_progress"] = result["site_progress"].replace(recovery.SITE_OFFLINE, recovery.BOT_OFFLINE)
-        result["site_age"] = data_health(product, snapshot)[self.ids[0]].backup_age
+        data_from = data_health(product, snapshot)[self.ids[0]].backup_at
+        result["site_age"] = data_from and recovery.day_taken(data_from)
         result["site_refresh"] = bool(product_description(self["description"]).database)
         if self.site_keys:
             pending = worker_settings(self.env, str(self["name"]), "pending").body

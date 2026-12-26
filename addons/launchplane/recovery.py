@@ -2,12 +2,13 @@ from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, cast
+from zoneinfo import ZoneInfo
 
 from odoo import fields, models
 from odoo.exceptions import AccessError, UserError
 from odoo.http import request
 
-from launchplane.down_alert import eastern_time
+from launchplane.down_alert import EASTERN, eastern_time
 from launchplane.instance import Verdict
 from launchplane.judge import Kind, Work
 from launchplane.record import RELEASE_HELD, Refused, Stands
@@ -56,6 +57,14 @@ def is_bot(product: models.BaseModel) -> bool:
 
 def eastern(value: datetime, *, show_date: bool = False) -> str:
     return eastern_time(value.replace(tzinfo=value.tzinfo or UTC), datetime.now(UTC), show_date=show_date)
+
+
+def day_taken(value: datetime) -> str:
+    zone = ZoneInfo(EASTERN)
+    taken, today = value.replace(tzinfo=value.tzinfo or UTC).astimezone(zone), datetime.now(zone).date()
+    day, clock = eastern(value, show_date=True).removesuffix(" ET").rsplit(" at ", 1)
+    named = {today: "today", today - timedelta(days=1): "yesterday"}.get(taken.date(), day)
+    return f"{named} at {clock}"
 
 
 def first_release(row: MoveRequest) -> MoveRequest:

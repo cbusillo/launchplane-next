@@ -11,7 +11,7 @@ from odoo.exceptions import AccessError, UserError
 from odoo.tests import TransactionCase
 
 from launchplane.down_alert import Outcome
-from launchplane.guest_backup import Archive, Verification
+from launchplane.guest_backup import Archive, GuestBackup, Verification
 from launchplane.instance import BACK_SOON
 from launchplane.judge import Work
 
@@ -161,6 +161,7 @@ class TestSites(TransactionCase):
         source = MagicMock()
         guest = source.attached.connect.return_value.open_guest_backup.return_value
         now = int(datetime.now(UTC).timestamp())
+        guest.finished_archives.side_effect = lambda: GuestBackup.finished_archives(guest)
         old = Archive(vmid=1, volid="example", ctime=now - 3 * 86_400, size=12, verification=Verification(state="ok"))
         newest = old.model_copy(update={"ctime": now - 60, "verification": None})
         unfinished = old.model_copy(update={"ctime": now, "size": 0})
@@ -237,7 +238,11 @@ class TestSites(TransactionCase):
                 self.sites,
                 request=True,
                 signed_in_director=lambda: True,
-                call_operation=MagicMock(return_value=self.sites.Reply(status=HTTPStatus.OK, body={"at": 1720000000})),
+                call_operation=MagicMock(
+                    return_value=self.sites.Reply(
+                        status=HTTPStatus.OK, body=[{"volume": "example", "at": 1720000000, "check": "", "data_set": ""}]
+                    )
+                ),
             ),
             patch.object(self.sites.inventory, "read_snapshot", side_effect=unavailable),
         ):

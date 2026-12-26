@@ -359,6 +359,7 @@ def event_lane_allowed(asked: Asked) -> bool:
                 asked.release_source,
                 asked.release_asked_by_id,
                 asked.legacy_import,
+                asked.backup,
             )
         )
         and asked.build is None

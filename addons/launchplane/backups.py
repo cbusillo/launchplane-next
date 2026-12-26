@@ -18,6 +18,7 @@ from launchplane.secret_boundary import JsonValue
 
 if TYPE_CHECKING:
     from .inventory import Snapshot as InventorySnapshot
+    from .reports import Product as ProductRecord
 
 
 @dataclass(frozen=True)
@@ -189,30 +190,41 @@ class BackupReading(BaseModel):
 class BackupHealth(BaseModel):
     verified: list[BackupReading]
     testing_replica_missing: bool
+    opened_at: datetime | None = None
 
 
 BACKUP_HEALTH = TypeAdapter(dict[int, BackupHealth | None])
 
 
-def live_backups(backups: Backup, observed: InventorySnapshot) -> dict[int, BackupHealth | None]:
+def testing_data(product: ProductRecord, observed: InventorySnapshot) -> tuple[int, str] | Unread | None:
     from .hosts import lane_host
+
+    unread = Unread(asked="Testing's data", why="its server did not answer")
+    name = str(product.name)
+    try:
+        target = lane_host(product.env, name, "testing")
+    except ContainerHostError:
+        return unread
+    observation = observed.testing.get(target.id) if target is not None and target.id is not None else None
+    if observation is None or not observation.proxy_runs or target is None or target.id is None:
+        return unread
+    data_set = observation.data_sets.get(name)
+    if isinstance(data_set, str):
+        return (target.id, data_set) if observation.owners.get(name) == product.ids[0] else unread
+    return data_set
+
+
+def live_backups(products: ProductRecord, backups: Backup, observed: InventorySnapshot) -> dict[int, BackupHealth | None]:
     from .operations import OperationsUnavailable, call_operation, is_reader
 
-    result: dict[int, BackupHealth | None] = {}
+    result: dict[int, BackupHealth | None] = dict.fromkeys(backups["product_id"].ids)
     by_host: dict[int, dict[str, JsonValue]] = {}
-    for product in backups.grouped("product_id"):
-        result[product.id] = None
-        try:
-            target = lane_host(backups.env, product.name, "testing")
-        except ContainerHostError:
-            continue
-        observation = observed.testing.get(target.id) if target is not None and target.id is not None else None
-        if observation is None or not observation.proxy_runs or target is None or target.id is None:
-            continue
-        data_set = observation.data_sets.get(product.name)
-        if isinstance(data_set, Unread) or (data_set is not None and observation.owners.get(product.name) != product.id):
-            continue
-        by_host.setdefault(target.id, {})[str(product.id)] = data_set
+    for product in products:
+        found = testing_data(product, observed)
+        if found is None:
+            result.pop(product.ids[0], None)
+        elif not isinstance(found, Unread):
+            by_host.setdefault(found[0], {})[str(product.ids[0])] = found[1]
     for host, data_sets in by_host.items():
         try:
             if is_reader():
@@ -231,6 +243,7 @@ def live_backups(backups: Backup, observed: InventorySnapshot) -> dict[int, Back
 def backup_health_for_actor(env: api.Environment, host_id: JsonValue, requested: JsonValue) -> JsonValue:
     from .boundary import process_secrets
     from .hosts import lane_host
+    from .reports import Product as ProductRecord
     from .requests import records
 
     if not isinstance(requested, dict):
@@ -240,27 +253,31 @@ def backup_health_for_actor(env: api.Environment, host_id: JsonValue, requested:
     result: dict[str, JsonValue] = {}
     storage = None
     with ExitStack() as connections:
-        for product, rows in receipts.grouped("product_id").items():
-            target = lane_host(env, product.name, "testing")
+        for product in records(env, ProductRecord).search([("id", "in", list(by_product))]):
+            number = product.ids[0]
+            rows = receipts.filtered_domain([("product_id", "=", number)])
+            target = lane_host(env, str(product.name), "testing")
             if target is None or target.id != host_id:
                 continue
             if storage is None:
                 host = target.connect(process_secrets, reading=True)
                 connections.callback(host.client.close)
                 storage = host.lane_storage()
-            data_set = by_product[product.id]
+            data_set = by_product[number]
             try:
                 origin = storage.restored_snapshot(data_set) if data_set is not None else None
+                opened = origin is not None and origin.facts.opened and origin.facts.registration == number
                 verified = verified_backups(rows, [origin] if origin is not None else [])
-                result[str(product.id)] = BackupHealth(
+                result[str(number)] = BackupHealth(
                     verified=[
                         BackupReading(
                             receipt_id=backup.receipt_id, captured_at=backup.snapshot.created, received_at=backup.received_at
                         )
                         for backup in verified
                     ],
-                    testing_replica_missing=data_set is not None and not verified,
+                    testing_replica_missing=data_set is not None and not verified and not opened,
+                    opened_at=origin.created if origin is not None and opened else None,
                 ).model_dump(mode="json")
             except ContainerHostError, KeyError, OSError, ValidationError:
-                result[str(product.id)] = None
+                result[str(number)] = None
     return result

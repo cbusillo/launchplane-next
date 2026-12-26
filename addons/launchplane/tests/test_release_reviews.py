@@ -3856,6 +3856,46 @@ class TestReleaseReviews(HttpCase):
             switch.assert_called_once_with(candidate, NOBODY)
             production.assert_not_called()
 
+    def test_an_opened_backup_reaches_testing_but_never_proves_a_release(self) -> None:
+        volume = "pbs:backup/ct/120/scheduled"
+        asked = Asked(product=self.proof.product, lane="testing", work=Work.REFRESH, backup=volume)
+        request = self.store.admit(asked, self.env.uid, "open-backup")
+        self.assertEqual(self.store.admit(asked, self.env.uid, "open-backup").backup, volume)
+        exact = self.snapshot.facts.model_copy(update={"opened": True})
+        opened = replace(self.snapshot, name=volume, guid=volume, facts=exact)
+        lanes = BedLanes(Mock(), Mock(), self.store)
+        guest = Mock()
+        guest.opened_backup.return_value = opened
+        with (
+            patch.object(lanes, "production_for_testing", return_value=self.production_source),
+            patch.object(lanes, "production_pbs", return_value=nullcontext(guest)),
+        ):
+            self.assertEqual(lanes.backup_for_refresh(request, NOBODY), opened)
+            for lost in ("folder", "archive"):
+                guest.holds_data.return_value = lost != "folder"
+                guest.opened_backup.return_value = None if lost == "archive" else opened
+                with cast(TestCase, self).assertRaises(Stopped) as stopped:
+                    lanes.backup_for_refresh(request, NOBODY)
+                self.assertNotIsInstance(stopped.exception, act.Waiting)
+            cast(Mock, lanes.scratch).restore_data_set.side_effect = ContainerHostError("The archive ended early.")
+            action = RestoreDataSet(opened, self.proof.product, "testing", "copy", request.generation)
+            with cast(TestCase, self).assertRaises(Stopped) as unreadable:
+                lanes.restore_refresh_data(request, opened, action)
+            self.assertNotIsInstance(unreadable.exception, act.Waiting)
+            cast(Mock, lanes.scratch).lane_storage.return_value.restored_snapshot.return_value = opened
+            testing = Mock(product=self.proof.product)
+            with patch.object(self_move, "serving_data_set", return_value="copy"):
+                proof = lanes.tested_proof(testing, self.product.ids[0], BUILD, datetime.now(UTC))
+            self.assertIsNone(proof)
+        candidate = Switch("testing.fixture.test", "candidate", request.generation, 1)
+        with patch.object(lanes, "bind_refresh_switch") as bind, patch.object(lanes, "take") as switch:
+            with cast(TestCase, self).assertRaises(Stopped):
+                lanes.switch_refresh(request, self.snapshot, {}, candidate, NOBODY)
+            switch.assert_not_called()
+            lanes.switch_refresh(request, opened, {}, candidate, NOBODY)
+            bind.assert_called_once_with(request, {})
+            switch.assert_called_once_with(candidate, NOBODY)
+
     def _record_testing_pause(self, request: MoveRequest) -> None:
         attempt: AttemptRecord = request["attempt_ids"][-1]
         address = instance.web_address_of(str(request.product), "testing")

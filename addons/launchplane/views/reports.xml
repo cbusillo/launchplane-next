@@ -122,6 +122,10 @@
                             <field name="site_keys"/>
                             <button name="action_production_secrets" type="object" string="Replace a key" class="btn-primary"/>
                         </page>
+                        <page class="px-1 px-md-3 text-wrap" string="Backups" name="backups" groups="base.group_system" invisible="not site_opens_backups">
+                            <field name="site_opens_backups" invisible="1"/>
+                            <widget name="launchplane_site_backups"/>
+                        </page>
                         <page class="px-1 px-md-3 text-wrap" string="Practice copy" name="practice" groups="base.group_system" invisible="not testing_address and not site_refresh">
                             <field name="testing_address" widget="url" invisible="not testing_address"/>
                             <p invisible="not site_age">Data from <field name="site_age"/></p>
