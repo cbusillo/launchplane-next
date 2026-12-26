@@ -181,15 +181,15 @@ def test_only_a_plain_websites_production_gets_its_private_values(tmp_path: Path
     (delivered["saved"] / "next").mkdir(parents=True)
     (delivered["saved"] / "next" / "mail").write_text("fixture-saved")
 
-    def start(lane: str, bundle: str | None) -> tuple[dict[str, str], frozenset[str]]:
+    def start(where: str, version: str | None) -> tuple[dict[str, str], frozenset[str]]:
         docker = RecordingDocker()
         host = ContainerHost(docker.as_client(), "test")
         monkeypatch.setattr(host.images, "ensure", Mock())
-        run = website.model_copy(update={"odoo_bundle": bundle}).run_for(lane)
-        target = TARGET.model_copy(update={"lane": lane, "run": run})
+        run = website.model_copy(update={"odoo_bundle": version}).run_for(where)
+        target = TARGET.model_copy(update={"lane": where, "run": run})
         host.prepare_build(target)
         host.start_instance(target, WEB, None)
-        return given_to(docker, WEB), host.read_secrets()
+        return given_to(docker, WEB), ContainerHost(docker.as_client(), "test").read_secrets()
 
     for bundle, value in ((None, "fixture-operator"), ("next", "fixture-saved")):
         environment, secrets = start("production", bundle)

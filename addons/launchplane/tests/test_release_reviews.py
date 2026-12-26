@@ -5562,7 +5562,7 @@ class TestReleaseReviews(HttpCase):
             }
         )
         env = self.env(user=director.ids[0], su=False)
-        asked = {"product": str(self.product.name), "baseline": serving.ids[0]}
+        asked: dict[str, JsonValue] = {"product": str(self.product.name), "baseline": serving.ids[0]}
         with (
             TemporaryDirectory() as directory,
             patch.object(production_secrets, "odoo_bundle_root", return_value=Path(directory)),
@@ -5579,7 +5579,7 @@ class TestReleaseReviews(HttpCase):
         self.assertNotIn("invented", str(request.read()))
         release = self.store.accepted_release(str(request.generation))
         if release is None:
-            raise AssertionError("The saved values did not reach the release worker.")
+            self.fail("The saved values did not reach the release worker.")
         self.assertEqual(release.description, released.model_copy(update={"odoo_bundle": version}))
         check = Mock()
         BedLanes(Mock(), Mock(), self.store).require_release_start(release, active, str(request.generation), check)

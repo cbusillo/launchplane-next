@@ -882,7 +882,8 @@ class RequestStore:
                 raise Refused("These private settings require a single-instance bot.")
             return description.bot_settings or INITIAL_BOT_SETTINGS
         if bool(description.odoo) != bool(declared.odoo) or not (description.private_names or declared.private_names):
-            raise Refused("Declare the product's private fields before selecting a bundle.")
+            reason = "Declare the product's private fields before selecting a bundle."
+            raise Refused(reason)
         return description.odoo_bundle
 
     @classmethod

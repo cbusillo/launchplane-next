@@ -10,7 +10,7 @@ import pytest
 from pydantic import ValidationError
 
 from launchplane.data_set import DATABASE_NAME
-from launchplane.instance import Mount, Run
+from launchplane.instance import SITE_LANE_VARIABLE, Mount, Run
 from launchplane.job_egress import egress_revision, routes_for
 from launchplane.judge import Kind, Shown
 from launchplane.odoo import CURRENT_SCHEMA, FILES_PATH
@@ -171,6 +171,7 @@ def test_production_settings_stay_out_of_testing_and_away_from_bots_databases_an
         {"database": {"image": "postgres:18"}},
         {"production_settings": {"PATH": "mail"}},
         {"production_settings": {"PGPASSWORD": "mail"}},
+        {"production_settings": {SITE_LANE_VARIABLE: "mail"}},
     ):
         with pytest.raises(ValidationError):
             Product.model_validate(website.model_dump() | refused)

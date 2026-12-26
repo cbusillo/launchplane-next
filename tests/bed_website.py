@@ -21,7 +21,7 @@ from launchplane.container_host import ContainerHost
 from launchplane.instance import LaneBuild, new_generation, web_address_of
 from launchplane.product import Product
 from launchplane.proxy import TraefikProxy, public_ingress
-from launchplane.secret_boundary import cleaned
+from launchplane.record import Gate
 from launchplane.steps import MoveResult, Outcome
 from launchplane.telling import Witness
 
@@ -34,8 +34,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 class Relay(BaseHTTPRequestHandler):
     def do_POST(self):
         body = self.rfile.read(int(self.headers["Content-Length"])).decode()
-        print(body, self.headers["X-Key"], flush=True)
-        self.send_response(204)
+        key = KEYS.get(self.headers["X-Key"])
+        if key:
+            print(body, key, flush=True)
+        self.send_response(204 if key else 401)
         self.end_headers()
 
     def log_message(self, *args):
@@ -87,15 +89,19 @@ class Forms:
     address: str
     told_sent: list[str] = field(default_factory=list[str])
     told_failed: list[str] = field(default_factory=list[str])
+    unanswered: list[str] = field(default_factory=list[str])
 
-    def send(self) -> None:
+    def send(self) -> str:
         message = uuid4().hex
         try:
             answer = requests.post(self.origin, data=message, headers={"Host": self.address}, timeout=10, verify=False)  # noqa: S501
-            arrived = answer.status_code == 200 and answer.text == "sent"
+            told = {(200, "sent"): self.told_sent, (502, "not sent"): self.told_failed}.get(
+                (answer.status_code, answer.text), self.unanswered
+            )
         except requests.RequestException:
-            arrived = False
-        (self.told_sent if arrived else self.told_failed).append(message)
+            told = self.unanswered
+        told.append(message)
+        return message
 
     @contextmanager
     def throughout(self) -> Generator[None]:
@@ -162,13 +168,19 @@ class Website:
     def check_forms(self, build: str, key: str) -> None:
         page = requests.get(self.forms.origin, headers={"Host": self.forms.address}, timeout=10, verify=False)  # noqa: S501
         assert page.text == build, page.text
-        self.forms.send()
+        latest = self.forms.send()
         received = self.received()
         lost = set(self.forms.told_sent) - received.keys()
         assert not lost, f"{len(lost)} visitors were told their form was sent, and it never arrived."
-        assert received.get(self.forms.told_sent[-1]) == key
-        assert self.forms.told_sent[-1] not in self.forms.told_failed
-        report = {"build": build, "sent": len(self.forms.told_sent), "told it failed": len(self.forms.told_failed)}
+        assert latest in self.forms.told_sent
+        assert received[latest] == key
+        report = {
+            "build": build,
+            "key": key,
+            "told sent": len(self.forms.told_sent),
+            "told it failed": len(self.forms.told_failed),
+            "unanswered": len(self.forms.unanswered),
+        }
         print(json.dumps(report), flush=True)  # noqa: T201
 
     def remove(self) -> None:
@@ -189,7 +201,7 @@ def website(base: str) -> Generator[Website]:
         relay_host = socket.gethostbyname(str(urlsplit(host.address).hostname))
         relay = host.client.containers.run(
             base,
-            ["-u", "-c", RELAY.replace("PORT", str(RELAY_PORT))],
+            ["-u", "-c", f"KEYS, PORT = { ({value: name for name, value in KEYS.items()})!r}, {RELAY_PORT}\n{RELAY}"],
             entrypoint=["python3"],
             name=f"{product}-relay",
             ports={f"{RELAY_PORT}/tcp": RELAY_PORT},
@@ -224,36 +236,38 @@ def keep_out_of_sight(site: Website, *shown: str) -> None:
 def exercise_settings(base: str) -> None:
     with TemporaryDirectory() as folder, website(base) as site:
         root = Path(folder).resolve()
-        os.environ |= {
-            "LAUNCHPLANE_PRODUCTION_SETTINGS_DIR": f"{root}/operator",
-            "LAUNCHPLANE_ODOO_SETTINGS_DIR": f"{root}/versions",
-        }
+        os.environ.update(
+            {
+                "LAUNCHPLANE_PRODUCTION_SETTINGS_DIR": f"{root}/operator",
+                "LAUNCHPLANE_ODOO_SETTINGS_DIR": f"{root}/versions",
+            }
+        )
         for path, key in ((f"operator/{site.product}/production", "operator"), (f"versions/{site.product}/next", "saved")):
             (root / path).mkdir(parents=True)
             (root / path / "mail-key").write_text(KEYS[key])
         declared = Product(production_settings={"MAIL_KEY": "mail-key"})
         assert site.move("one", declared, first=True).outcome is Outcome.SWITCHED
-        site.check_forms("one", KEYS["operator"])
+        site.check_forms("one", "operator")
 
         saved = declared.model_copy(update={"odoo_bundle": "next"})
         with site.forms.throughout():
             changed = site.move("one", saved)
             assert changed.outcome is Outcome.SWITCHED, changed
-        site.check_forms("one", KEYS["saved"])
+        site.check_forms("one", "saved")
 
         with site.forms.throughout():
             refused = site.move("leaky", saved)
         assert refused.outcome is Outcome.CHECK_FAILED, refused
-        site.check_forms("one", KEYS["saved"])
-        answer = cleaned(str(refused), site.host.secrets_seen())
-        keep_out_of_sight(site, answer)
-        print(answer, flush=True)  # noqa: T201
+        site.check_forms("one", "saved")
+        assert KEYS["saved"] in str(refused), "The failing build no longer shows its key, so nothing was hidden."
+        recorded = Gate(site.host).clean(refused.model_dump(mode="json"))
+        keep_out_of_sight(site, json.dumps(recorded))
 
         for build, rollback in (("two", False), ("one", True)):
             with site.forms.throughout():
                 moved = site.move(build, saved, rollback=rollback)
                 assert moved.outcome is Outcome.SWITCHED, moved
-            site.check_forms(build, KEYS["saved"])
+            site.check_forms(build, "saved")
 
 
 if __name__ == "__main__":

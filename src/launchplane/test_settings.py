@@ -16,7 +16,8 @@ PrivateVariable = Annotated[str, Field(pattern=r"^[A-Z][A-Z0-9_]{0,127}$")]
 
 def refuse_process_variables(settings: dict[str, str]) -> dict[str, str]:
     if any(key.startswith(("PG", "ODOO_", "LD_", "PYTHON")) or key == "PATH" for key in settings):
-        raise ValueError("Private settings cannot replace database, Odoo or process configuration.")
+        reason = "Private settings cannot replace database, Odoo or process configuration."
+        raise ValueError(reason)
     return settings
 
 
