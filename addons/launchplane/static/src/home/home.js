@@ -1,5 +1,6 @@
 import { BusPlugin } from "@bus/services/bus_plugin";
 import { Component, onMounted, onPatched, onWillDestroy, proxy, useListener, usePlugin } from "@odoo/owl";
+import { ConfirmationDialog } from "@web/core/confirmation_dialog/confirmation_dialog";
 import { registry } from "@web/core/registry";
 import { useService } from "@web/core/utils/hooks";
 
@@ -52,10 +53,11 @@ class Home extends Component {
     setup() {
         this.orm = useService("orm");
         this.action = useService("action");
+        this.dialog = useService("dialog");
         this.ui = useService("ui");
         this.state = proxy({
             rows: [], at: 0, received: 0, now: 0, loading: true, failed: false,
-            questions: null, oldestWake: "", watch: null, look: null, hosts: {},
+            questions: null, oldestWake: "", watch: null, look: null, hosts: {}, canEndHolds: false,
         });
         this.reading = new Map();
         this.changes = new Map();
@@ -171,6 +173,7 @@ class Home extends Component {
             this.noteChanges(data.rows);
             this.state.rows = data.rows;
             this.state.questions = data.questions;
+            this.state.canEndHolds = data.canEndHolds;
             this.state.oldestWake = data.oldestWake || "";
             this.state.watch = data.watch || null;
             this.state.at = Date.parse(data.at);
@@ -336,13 +339,12 @@ class Home extends Component {
     get rows() {
         const questions = this.state.questions;
         return this.state.rows.map((saved) => {
-            const { incidents = [], holds = [], ...row } = this.withReadings(saved);
-            const held = (lane) => holds.some((hold) => hold.lane === lane);
+            const { incidents = [], holds = {}, ...row } = this.withReadings(saved);
             const previews = (row.previews || []).map((lane) => this.cell(lane, "Preview"));
             const preview = previews.length ? worst(previews) : this.cell(row.preview, "Preview");
-            const testing = { ...this.cell(row.testing, "Practice copy"), held: held("testing") };
+            const testing = this.cell(row.testing, "Practice copy");
             const live = row.production.label === "Healthy" ? { ...row.production, ...this.backup({ ...row, ...row.production }) } : row.production;
-            const production = { ...this.cell(live, LIVE), held: held("production") };
+            const production = this.cell(live, LIVE);
             const lanes = [preview, testing, production];
             const state = worst(lanes);
             const openQuestions = questions?.by_product[row.id];
@@ -350,7 +352,7 @@ class Home extends Component {
             return {
                 ...row,
                 incidents,
-                holds: holds.map((hold) => ({ ...hold, place: hold.lane === "testing" ? testing.column : LIVE })),
+                holds: Object.entries(holds).map(([lane, text]) => ({ lane, text, place: lane === "testing" ? "Testing" : LIVE })),
                 previews,
                 testing,
                 production,
@@ -394,7 +396,7 @@ class Home extends Component {
             attention,
             calm: rows.filter((row) => !attention.includes(row)),
             tiles: [
-                { title: this.state.failed ? "Live sites when last read" : "Live sites", value: productionValue, tone: state?.tone },
+                { title: "Live sites", value: productionValue, tone: state?.tone },
                 { title: "Up now", value: liveValue },
                 { title: this.sinceTitle, value: releases, className: "lp_home_release_count" },
                 { title: "Awaiting approval", value: watching ? awaiting : null },
@@ -414,6 +416,22 @@ class Home extends Component {
                 views: action.views.filter(([, type]) => type === "form"),
                 res_id: question,
             }),
+        });
+    }
+
+    endHold(id, lane) {
+        const [method, title, body, confirmLabel] = lane === "testing"
+            ? ["action_end_testing_hold", "End hold?", "Agents can change the version on Testing again, and its data can be refreshed.", "End hold"]
+            : ["action_resume", "Resume updates?", "New versions, going back and key changes can go ahead again.", "Resume"];
+        this.dialog.add(ConfirmationDialog, {
+            title,
+            body,
+            confirmLabel,
+            confirm: async () => {
+                await this.orm.call("launchplane.product", method, [[id]]);
+                this.lastAttempt = -Infinity;
+            },
+            cancel: () => {},
         });
     }
 

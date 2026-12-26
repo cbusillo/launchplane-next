@@ -1,5 +1,5 @@
 import { expect, test } from "@odoo/hoot";
-import { advanceFrame, advanceTime } from "@odoo/hoot-dom";
+import { advanceFrame, advanceTime, click } from "@odoo/hoot-dom";
 import { defineMailModels } from "@mail/../tests/mail_test_helpers";
 import { registry } from "@web/core/registry";
 import { patch } from "@web/core/utils/patch";
@@ -359,7 +359,7 @@ test("Home keeps its last answers with their age when Home itself cannot refresh
         expect(`${cell("Live site")} .lp_home_status`).toHaveText("Up");
         expect(`${cell("Practice copy")} .lp_home_status`).toHaveText("Up");
         expect(`${cell("Live site")} .lp_home_status[data-tone="healthy"]`).toHaveCount(0);
-        expect(".lp_home_page > [role=status]").toHaveText(/could not refresh/);
+        expect(".lp_home_page > [role=status]").toHaveText(/Could not refresh/);
     };
     expect(`${cell("Live site")} .lp_home_status[data-tone="healthy"]`).toHaveCount(1);
 
@@ -387,29 +387,43 @@ test("Home keeps its last answers with their age when Home itself cannot refresh
     expect(".lp_home_page > [role=status]").toHaveCount(0);
 });
 
-test("a held site is counted once, explained beside a site that stays Up, and never hidden by a newer server answer", async () => {
+test("a held site stays Up, is counted once, and its hold ends from Home after one confirmation", async () => {
     const at = "2026-12-04T18:00:00Z";
-    patch(performance, { now: () => 0 });
+    let clock = 0;
+    const holds = { production: "On hold · Pat", testing: "On hold · Sam" };
+    patch(performance, { now: () => clock });
     onRpc("launchplane.product", "home_wake", () => "");
     onRpc("launchplane.product", "home_dashboard", () => {
-        const data = twoServers(at);
-        data.rows[0].holds = [
-            { lane: "production", text: "On hold by Pat.", end: "Resume updates" },
-            { lane: "testing", text: "On hold by Sam.", end: "End practice copy hold" },
-        ];
+        const data = { ...twoServers(at), canEndHolds: true };
+        data.rows[0].holds = { ...holds };
         return data;
     });
     onRpc("launchplane.product", "home_host", ({ args: [id] }) => reading(id / 10, at, { label: "Healthy" }));
+    onRpc("launchplane.product", "action_resume", ({ args }) => {
+        expect(args).toEqual([[1]]);
+        delete holds.production;
+        return null;
+    });
     await mountWithCleanup(registry.category("actions").get("launchplane.home"));
     await advanceFrame();
     const row = (name) => `.lp_home_product[data-product="${name}"]`;
-    expect(".lp_home_holds").toHaveText("1 site on hold");
-    for (const column of ["Live site", "Practice copy"]) {
-        expect(`${row("Quick")} [data-column="${column}"] .lp_home_status:first`).toHaveText("Up");
-        expect(`${row("Quick")} [data-column="${column}"] .lp_home_hold_chip`).toHaveCount(1);
+    const hold = (lane) => `${row("Quick")} .lp_home_hold[data-lane="${lane}"]`;
+    expect(".lp_home_held").toHaveText("1 site on hold");
+    for (const [column, lane, who] of [["Live site", "production", /Pat/], ["Practice copy", "testing", /Sam/]]) {
+        expect(`${row("Quick")} [data-column="${column}"] .lp_home_status`).toHaveText("Up");
+        expect(hold(lane)).toHaveText(who);
     }
-    expect(`${row("Quick")} .lp_home_hold:first`).toHaveText(/On hold by Pat\..*Resume updates/s);
-    expect(`${row("Slow")} :is(.lp_home_hold, .lp_home_hold_chip)`).toHaveCount(0);
+    expect(`${row("Slow")} .lp_home_hold`).toHaveCount(0);
+
+    await click(`${hold("production")} button`);
+    await advanceFrame();
+    expect(hold("production")).toHaveCount(1);
+    await click(".modal-footer .btn-primary");
+    clock = 1000;
+    await advanceTime(1000);
+    await advanceFrame(3);
+    expect(hold("production")).toHaveCount(0);
+    expect(hold("testing")).toHaveCount(1);
 });
 
 test("Home says nothing about holds when there are none", async () => {
@@ -419,5 +433,5 @@ test("Home says nothing about holds when there are none", async () => {
     await mountWithCleanup(registry.category("actions").get("launchplane.home"));
     await advanceFrame();
     expect(".lp_home_product").toHaveCount(2);
-    expect(".lp_home_holds").toHaveCount(0);
+    expect(":is(.lp_home_held, .lp_home_hold)").toHaveCount(0);
 });

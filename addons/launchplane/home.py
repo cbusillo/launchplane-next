@@ -5,7 +5,7 @@ import re
 from ast import literal_eval
 from collections import defaultdict
 from collections.abc import Collection, Mapping
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from os import environ
 from pathlib import Path
@@ -1167,17 +1167,14 @@ class HomeProduct(models.Model):
         since = _since(last_look, self.env) if can_record_look else None
         look, changed = _changes_since(self.env, products.ids, since)
         incidents = open_incidents(self.env, products.ids)
-        director = is_director_session(self.env)
-        holds = {
-            number: [asdict(hold if director else replace(hold, end="")) for hold in found]
-            for number, found in product_holds(products).items()
-        }
+        holds = product_holds(products)
         return {
             "rows": [
                 row | {"changed": row["id"] in changed, "incidents": incidents.get(row["id"], []), "holds": holds[row["id"]]}
                 for row in home_rows(products, None, Observed(pending=True))
             ],
             "hosts": [host.ids[0] for host in inventory.inventory_hosts(self.env, visible_products(self.env))],
+            "canEndHolds": is_director_session(self.env),
             "look": look,
             "lookAt": read_started.isoformat() if can_record_look else None,
             "at": datetime.now(UTC).isoformat(),

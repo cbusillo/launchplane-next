@@ -41,13 +41,12 @@
                     </span>
                     <span class="lp_home_client" t-out="row.client"/>
                 </span>
-                <span t-foreach="group === 'attention' ? [...row.lanes].reverse().filter((lane) => lane.chip or lane.held) : row.lanes"
+                <span t-foreach="group === 'attention' ? [...row.lanes].reverse().filter((lane) => lane.chip) : row.lanes"
                       t-as="cell" t-key="cell.column" class="lp_home_cell" t-att-data-column="cell.column">
                     <span class="lp_home_reading_stack">
                         <span class="lp_home_cell_top">
                             <span class="lp_home_mobile_label" t-out="cell.column"/>
                             <t t-call="launchplane.HomeStatus"/>
-                            <span t-if="cell.held" class="lp_home_status lp_home_chip lp_home_hold_chip" data-tone="waiting">On hold</span>
                             <span class="lp_home_mobile_age" t-out="cell.age"/>
                         </span>
                         <t t-call="launchplane.HomeReading" t-call-context="{cell, withAge: true}"/>
@@ -66,12 +65,14 @@
                     </span>
                 </span>
             </button>
-            <p t-foreach="row.holds" t-as="hold" t-key="hold.lane" class="lp_home_request lp_home_hold">
-                <span class="lp_home_muted" t-out="hold.place"/>
-                <span t-out="hold.text"/>
-                <a t-if="hold.end" t-attf-href="/odoo/launchplane-products/{{row.id}}">To end it, open this site and press <t t-out="hold.end"/></a>
-                <span t-else="" class="lp_home_muted">The Director can end it.</span>
-            </p>
+            <div t-if="row.holds.length" class="lp_home_grid lp_home_holds">
+                <div t-foreach="row.holds" t-as="hold" t-key="hold.lane" class="lp_home_hold" t-att-data-lane="hold.lane">
+                    <span class="lp_home_mobile_label" t-out="hold.place"/>
+                    <span t-out="hold.text"/>
+                    <button t-if="this.state.canEndHolds" type="button" class="btn btn-sm btn-secondary"
+                            t-on-click="() => this.endHold(row.id, hold.lane)" t-out="hold.lane === 'testing' ? 'End hold' : 'Resume'"/>
+                </div>
+            </div>
             <t t-set="problems" t-value="row.lanes.filter((cell) => cell.request)"/>
             <p t-foreach="problems" t-as="cell" t-key="cell.column" class="lp_home_request">
                 <span t-if="group === 'desktop' || problems.length > 1" class="lp_home_muted" t-out="cell.column"/>
@@ -93,7 +94,7 @@
         <main class="lp_home" t-att-class="{lp_home_watch: this.state.watch}">
             <div class="lp_home_page">
                 <p t-if="this.state.loading" role="status" class="lp_home_muted">Checking status…</p>
-                <p t-elif="this.state.failed" role="status" class="lp_home_muted">This page could not refresh. It keeps trying.<t t-if="this.state.rows.length"> Showing what it last read, <t t-out="this.lastRead"/>.</t></p>
+                <p t-elif="this.state.failed" role="status" class="lp_home_muted">Could not refresh<t t-if="this.state.rows.length"> · last read <t t-out="this.lastRead"/></t></p>
                 <t t-if="!this.state.loading and (!this.state.failed or this.state.rows.length)">
                     <t t-set="dashboard" t-value="this.dashboard"/>
                     <p t-foreach="this.warnings" t-as="host" t-key="host.name"
@@ -102,7 +103,7 @@
                         <span> · <t t-out="host.warning"/></span>
                     </p>
                     <p t-if="this.oldestWake" class="lp_home_muted lp_home_wake">Oldest change waiting to be read: <t t-out="this.oldestWake"/></p>
-                    <p t-if="dashboard.held" class="lp_home_holds"><t t-out="dashboard.held"/> <t t-out="dashboard.held === 1 ? 'site' : 'sites'"/> on hold</p>
+                    <p t-if="dashboard.held" class="lp_home_held"><t t-out="dashboard.held"/> <t t-out="dashboard.held === 1 ? 'site' : 'sites'"/> on hold</p>
                     <section t-if="!this.ui.isSmall" class="lp_home_tiles" aria-label="Overview">
                         <article t-foreach="dashboard.tiles" t-as="tile" t-key="tile.title" class="lp_home_tile">
                             <h2 t-out="tile.title"/>
@@ -110,7 +111,7 @@
                         </article>
                     </section>
                     <section t-else="" class="lp_home_summary" aria-label="Overview">
-                        <strong t-att-data-tone="dashboard.tiles[0].tone"><t t-out="dashboard.tiles[0].title"/> · <t t-out="dashboard.tiles[0].value"/></strong>
+                        <strong t-att-data-tone="dashboard.tiles[0].tone">Live sites · <t t-out="dashboard.tiles[0].value"/></strong>
                         <span t-if="dashboard.summaryLive" t-out="dashboard.summaryLive"/>
                         <span t-if="dashboard.summarySince" t-out="dashboard.summarySince"/>
                     </section>

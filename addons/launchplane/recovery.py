@@ -523,7 +523,7 @@ class SiteActions(models.Model):
         self._check_director()
         self["releases_held"] = False
 
-    def action_end_practice_hold(self) -> None:
+    def action_end_testing_hold(self) -> None:
         self._check_director()
         set_testing_hold(self.env, cast(Product, self), keep=False)
 

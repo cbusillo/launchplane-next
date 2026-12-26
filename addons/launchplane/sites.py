@@ -158,7 +158,7 @@ class Site(models.Model):
     site_now = fields.Char(compute="_compute_site", groups="base.group_system")
     site_unread = fields.Char(compute="_compute_check", groups="base.group_system")
     site_hold = fields.Char(compute="_compute_hold", groups="base.group_system")
-    site_practice_hold = fields.Char(compute="_compute_hold", groups="base.group_system")
+    site_testing_hold = fields.Char(compute="_compute_hold", groups="base.group_system")
     site_update = fields.Text(compute="_compute_update", groups="base.group_system")
     site_update_ready = fields.Boolean(compute="_compute_update", groups="base.group_system")
     site_update_request = fields.Integer(compute="_compute_update", groups="base.group_system")
@@ -192,8 +192,8 @@ class Site(models.Model):
     def _compute_hold(self) -> None:
         holds = product_holds(cast(Product, self))
         for site in self:
-            texts = {hold.lane: hold.text for hold in holds.get(site.id, ())}
-            site.site_hold, site.site_practice_hold = texts.get("production"), texts.get("testing")
+            texts = holds.get(site.id, {})
+            site.site_hold, site.site_testing_hold = texts.get("production"), texts.get("testing")
 
     def _compute_check(self) -> None:
         for site in self:

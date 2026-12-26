@@ -85,7 +85,7 @@ class TestSites(TransactionCase):
         for action in (
             site.action_pause,
             site.action_resume,
-            site.action_end_practice_hold,
+            site.action_end_testing_hold,
             site.action_refresh,
             job.with_user(self.client).action_back,
         ):
@@ -213,9 +213,9 @@ class TestSites(TransactionCase):
         site = self.site.with_user(self.admin)
 
         def shown() -> tuple[str, str]:
-            site.invalidate_recordset(["site_hold", "site_practice_hold"])
-            row = site.read(["site_hold", "site_practice_hold"])[0]
-            return row["site_hold"] or "", row["site_practice_hold"] or ""
+            site.invalidate_recordset(["site_hold", "site_testing_hold"])
+            row = site.read(["site_hold", "site_testing_hold"])[0]
+            return row["site_hold"] or "", row["site_testing_hold"] or ""
 
         with patch.multiple(self.recovery, request=True, signed_in_director=lambda: True):
             self.assertEqual(shown(), ("", ""))
@@ -226,7 +226,7 @@ class TestSites(TransactionCase):
             site.action_resume()
             self.assertFalse(shown()[0])
             self.assertIn(self.admin.name, shown()[1])
-            site.action_end_practice_hold()
+            site.action_end_testing_hold()
             self.assertEqual(shown(), ("", ""))
 
     def test_home_does_not_attribute_another_servers_missing_report_to_the_guest(self) -> None:

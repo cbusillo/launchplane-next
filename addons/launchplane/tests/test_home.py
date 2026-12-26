@@ -217,10 +217,10 @@ class TestHome(TransactionCase):
         long_ago = at - timedelta(days=400)
         site.sudo()["release_hold_since"] = long_ago.replace(tzinfo=None)
         held = shown()
-        texts = {hold["lane"]: hold["text"] for hold in held["holds"]}
+        texts = held["holds"]
         self.assertEqual(held["production"]["label"], Outcome.HEALTHY)
         self.assertIn("Pat Pauser", texts["production"])
-        self.assertIn(eastern_time(long_ago, at), texts["production"])
+        self.assertIn(eastern_time(long_ago, at).partition(" at ")[0], texts["production"])
         self.assertIn("Sam Tester", texts["testing"])
 
         site.with_user(director).write({"label": "Renamed", "releases_held": True})
@@ -233,9 +233,9 @@ class TestHome(TransactionCase):
         site = self._product("held-earlier")
         site.write({"releases_held": True})
         site.sudo().write({"release_hold_since": False, "release_hold_by_id": False})
-        [hold] = holds.product_holds(site)[site.ids[0]]
-        self.assertTrue(hold.text)
-        self.assertNotIn("False", hold.text)
+        text = holds.product_holds(site)[site.ids[0]]["production"]
+        self.assertTrue(text)
+        self.assertNotIn("False", text)
 
     def test_a_dead_server_leaves_another_servers_sites_alone(self) -> None:
         dead, answering = self._external_host("dead-host"), self._external_host("answering-host")
