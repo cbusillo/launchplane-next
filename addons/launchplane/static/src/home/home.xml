@@ -23,7 +23,7 @@
     </t>
 
     <t t-name="launchplane.HomeRow">
-        <article class="lp_home_product" t-att-class="{'lp_home_down': row.production.label === 'Down'}"
+        <article class="lp_home_product" t-att-class="{'lp_home_down': row.production.tone === 'danger'}"
                  t-att-id="'lp_home_product_' + row.id" t-att-data-product="row.name" t-att-data-state="row.state.label">
             <button type="button" class="lp_home_grid lp_home_toggle" t-att-disabled="!!this.state.watch"
                     t-on-click="() => this.openSite(row.id)">
@@ -65,6 +65,14 @@
                     </span>
                 </span>
             </button>
+            <div t-if="row.holds.length" class="lp_home_grid lp_home_holds">
+                <div t-foreach="row.holds" t-as="hold" t-key="hold.lane" class="lp_home_hold" t-att-data-lane="hold.lane">
+                    <span class="lp_home_mobile_label" t-out="hold.place"/>
+                    <span t-out="hold.text"/>
+                    <button t-if="this.state.canEndHolds" type="button" class="btn btn-sm btn-secondary"
+                            t-on-click="() => this.endHold(row.id, hold.lane)" t-out="hold.lane === 'testing' ? 'End hold' : 'Resume'"/>
+                </div>
+            </div>
             <t t-set="problems" t-value="row.lanes.filter((cell) => cell.request)"/>
             <p t-foreach="problems" t-as="cell" t-key="cell.column" class="lp_home_request">
                 <span t-if="group === 'desktop' || problems.length > 1" class="lp_home_muted" t-out="cell.column"/>
@@ -86,7 +94,7 @@
         <main class="lp_home" t-att-class="{lp_home_watch: this.state.watch}">
             <div class="lp_home_page">
                 <p t-if="this.state.loading" role="status" class="lp_home_muted">Checking status…</p>
-                <p t-elif="this.state.failed" role="status" class="lp_home_muted">Could not refresh<t t-if="this.state.rows.length">. Showing the last known status</t></p>
+                <p t-elif="this.state.failed" role="status" class="lp_home_muted">Could not refresh<t t-if="this.state.rows.length"> · last read <t t-out="this.lastRead"/></t></p>
                 <t t-if="!this.state.loading and (!this.state.failed or this.state.rows.length)">
                     <t t-set="dashboard" t-value="this.dashboard"/>
                     <p t-foreach="this.warnings" t-as="host" t-key="host.name"
@@ -95,6 +103,7 @@
                         <span> · <t t-out="host.warning"/></span>
                     </p>
                     <p t-if="this.oldestWake" class="lp_home_muted lp_home_wake">Oldest change waiting to be read: <t t-out="this.oldestWake"/></p>
+                    <p t-if="dashboard.held" class="lp_home_held"><t t-out="dashboard.held"/> <t t-out="dashboard.held === 1 ? 'site' : 'sites'"/> on hold</p>
                     <section t-if="!this.ui.isSmall" class="lp_home_tiles" aria-label="Overview">
                         <article t-foreach="dashboard.tiles" t-as="tile" t-key="tile.title" class="lp_home_tile">
                             <h2 t-out="tile.title"/>

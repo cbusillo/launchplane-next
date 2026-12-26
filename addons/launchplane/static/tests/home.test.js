@@ -1,5 +1,6 @@
 import { expect, test } from "@odoo/hoot";
-import { advanceFrame, advanceTime } from "@odoo/hoot-dom";
+import { advanceFrame, advanceTime, click, waitForNone } from "@odoo/hoot-dom";
+import { Component, proxy, xml } from "@odoo/owl";
 import { defineMailModels } from "@mail/../tests/mail_test_helpers";
 import { registry } from "@web/core/registry";
 import { patch } from "@web/core/utils/patch";
@@ -18,7 +19,7 @@ test("an open Home tab stops trusting the backup report when the host reading ex
     onRpc("launchplane.product", "home_dashboard", () => {
         reads++;
         return {
-            at: at.toISOString(),
+            at: new Date(at.getTime() + clock).toISOString(),
             rows: [
                 {
                     id: 1,
@@ -39,11 +40,11 @@ test("an open Home tab stops trusting the backup report when the host reading ex
     await advanceFrame();
     expect('.lp_home_product[data-state="Healthy"]').toHaveCount(1);
 
-    clock = 2000;
+    clock = 31_000;
     await advanceTime(1000);
     await advanceFrame();
     expect('.lp_home_product[data-state="Backup unread"]').toHaveCount(1);
-    expect(reads).toBe(1);
+    expect(reads).toBe(2);
 });
 
 test("an open Home tab follows new, aging and processed source wakes", async () => {
@@ -316,9 +317,7 @@ test("a dash, a backup warning and a removed preview do not outlive the answer t
     };
     await refresh();
     expect(`${cell("Live site")} .lp_home_status`).toHaveText("Backup problem");
-    clock += 10_000;
-    await advanceTime(1000);
-    await advanceFrame();
+    await refresh();
     expect(`${cell("Live site")} .lp_home_status`).toHaveText("Backup unknown");
 
     live = "Deploying";
@@ -330,4 +329,142 @@ test("a dash, a backup warning and a removed preview do not outlive the answer t
     await refresh();
     expect(`${cell("Live site")} .lp_home_status`).toHaveText("Backup unknown");
     expect(`${cell("Practice copy")} .lp_home_status`).toHaveText("Unknown");
+});
+
+test("Home keeps its last answers with their age when Home itself cannot refresh", async () => {
+    const start = Date.parse("2026-12-04T18:00:00Z");
+    let clock = 0;
+    let answer = "good";
+    let late;
+    patch(performance, { now: () => clock });
+    onRpc("launchplane.product", "home_wake", () => "");
+    onRpc("launchplane.product", "home_dashboard", () => {
+        if (answer === "error") {
+            throw new Error("No answer");
+        }
+        const at = new Date(start + clock).toISOString();
+        const checked = new Date(start + clock - 40_000).toISOString();
+        const production = { lane: "production", label: "Healthy", observed: checked, checked };
+        const rows = [{ id: 1, name: "Quick", previews: [], preview: { label: "" }, testing: { lane: "testing", label: "Checking" }, production }];
+        const data = { at, rows, hosts: [10], questions: null };
+        return answer === "silence" ? new Promise((resolve) => { late = () => resolve(data); }) : data;
+    });
+    onRpc("launchplane.product", "home_host", () => reading(1, new Date(start + clock).toISOString(), { label: "Healthy" }));
+    await mountWithCleanup(registry.category("actions").get("launchplane.home"));
+    await advanceFrame();
+    const cell = (column) => `.lp_home_product [data-column="${column}"]`;
+    const wait = async (ms) => {
+        clock += ms;
+        await advanceTime(1000);
+        await advanceFrame();
+    };
+    const expectLastAnswers = () => {
+        expect(`${cell("Live site")} .lp_home_status`).toHaveText("Up");
+        expect(`${cell("Practice copy")} .lp_home_status`).toHaveText("Up");
+        expect(`${cell("Live site")} .lp_home_status[data-tone="healthy"]`).toHaveCount(0);
+        expect(".lp_home_page > [role=status]").toHaveText(/Could not refresh/);
+    };
+    expect(`${cell("Live site")} .lp_home_status[data-tone="healthy"]`).toHaveCount(1);
+
+    answer = "error";
+    await wait(25_000);
+    expect(`${cell("Live site")} .lp_home_status[data-tone="healthy"]`).toHaveCount(1);
+    await wait(6_000);
+    await wait(300_000);
+    expectLastAnswers();
+    expect(`${cell("Live site")} .lp_home_reading`).toHaveText(/6 min ago/);
+
+    answer = "good";
+    await wait(31_000);
+    expect(`${cell("Live site")} .lp_home_status[data-tone="healthy"]`).toHaveCount(1);
+    expect(".lp_home_page > [role=status]").toHaveCount(0);
+
+    answer = "silence";
+    await wait(31_000);
+    const abandoned = late;
+    answer = "error";
+    await wait(120_000);
+    abandoned();
+    await advanceFrame(3);
+    expectLastAnswers();
+
+    answer = "good";
+    await wait(31_000);
+    expect(`${cell("Live site")} .lp_home_status[data-tone="healthy"]`).toHaveCount(1);
+    expect(".lp_home_page > [role=status]").toHaveCount(0);
+});
+
+test("a held site stays Up, is counted once, and its hold ends from Home after one confirmation", async () => {
+    const at = "2026-12-04T18:00:00Z";
+    let clock = 0;
+    const holds = { production: "On hold · Pat", testing: "On hold · Sam" };
+    patch(performance, { now: () => clock });
+    onRpc("launchplane.product", "home_wake", () => "");
+    onRpc("launchplane.product", "home_dashboard", () => {
+        const data = { ...twoServers(at), canEndHolds: true };
+        data.rows[0].holds = { ...holds };
+        return data;
+    });
+    onRpc("launchplane.product", "home_host", ({ args: [id] }) => reading(id / 10, at, { label: "Healthy" }));
+    onRpc("launchplane.product", "action_resume", ({ args }) => {
+        expect(args).toEqual([[1]]);
+        delete holds.production;
+        return true;
+    });
+    await mountWithCleanup(registry.category("actions").get("launchplane.home"));
+    await advanceFrame();
+    const row = (name) => `.lp_home_product[data-product="${name}"]`;
+    const hold = (lane) => `${row("Quick")} .lp_home_hold[data-lane="${lane}"]`;
+    expect(".lp_home_held").toHaveText("1 site on hold");
+    for (const [column, lane, who] of [["Live site", "production", /Pat/], ["Practice copy", "testing", /Sam/]]) {
+        expect(`${row("Quick")} [data-column="${column}"] .lp_home_status`).toHaveText("Up");
+        expect(hold(lane)).toHaveText(who);
+    }
+    expect(`${row("Slow")} .lp_home_hold`).toHaveCount(0);
+
+    await click(`${hold("production")} button`);
+    await advanceFrame();
+    expect(hold("production")).toHaveCount(1);
+    await click(".modal-footer .btn-primary");
+    await advanceFrame(3);
+    clock = 1000;
+    await advanceTime(1000);
+    await advanceFrame(3);
+    expect(hold("production")).toHaveCount(0);
+    expect(hold("testing")).toHaveCount(1);
+});
+
+test("a hold question closes with Home instead of staying open and doing nothing", async () => {
+    class Page extends Component {
+        static components = { Home: registry.category("actions").get("launchplane.home") };
+        static template = xml`<Home t-if="this.state.shown"/>`;
+        setup() {
+            this.state = proxy({ shown: true });
+        }
+    }
+    onRpc("launchplane.product", "home_wake", () => "");
+    onRpc("launchplane.product", "home_dashboard", () => {
+        const data = { ...twoServers("2026-12-04T18:00:00Z"), hosts: [], canEndHolds: true };
+        data.rows[0].holds = { production: "On hold · Pat" };
+        return data;
+    });
+    const page = await mountWithCleanup(Page);
+    await advanceFrame();
+    await click(".lp_home_hold button");
+    await advanceFrame(3);
+    expect(".modal-content").toHaveCount(1);
+    page.state.shown = false;
+    await advanceFrame(3);
+    expect(".lp_home").toHaveCount(0);
+    await waitForNone(".modal-content");
+});
+
+test("Home says nothing about holds when there are none", async () => {
+    patch(performance, { now: () => 0 });
+    onRpc("launchplane.product", "home_wake", () => "");
+    onRpc("launchplane.product", "home_dashboard", () => ({ ...twoServers("2026-12-04T18:00:00Z"), hosts: [] }));
+    await mountWithCleanup(registry.category("actions").get("launchplane.home"));
+    await advanceFrame();
+    expect(".lp_home_product").toHaveCount(2);
+    expect(":is(.lp_home_held, .lp_home_hold)").toHaveCount(0);
 });

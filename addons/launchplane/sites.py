@@ -19,6 +19,7 @@ from . import inventory, recovery
 from .backup_work import ProductionStorage, production_backup_host
 from .boundary import process_secrets
 from .description import product_description
+from .holds import product_holds
 from .home import (
     HomeProduct,
     describe_backup,
@@ -158,6 +159,8 @@ class Site(models.Model):
     site_check = fields.Char(compute="_compute_check", groups="base.group_system")
     site_now = fields.Char(compute="_compute_site", groups="base.group_system")
     site_unread = fields.Char(compute="_compute_check", groups="base.group_system")
+    site_hold = fields.Char(compute="_compute_hold", groups="base.group_system")
+    site_testing_hold = fields.Char(compute="_compute_hold", groups="base.group_system")
     site_update = fields.Text(compute="_compute_update", groups="base.group_system")
     site_update_seen = fields.Text(compute="_compute_update", groups="base.group_system")
     site_update_request = fields.Integer(compute="_compute_update", groups="base.group_system")
@@ -187,6 +190,12 @@ class Site(models.Model):
     site_age = fields.Char(compute="_compute_site")
     site_refresh = fields.Boolean(compute="_compute_site")
     site_pending_key = fields.Boolean(compute="_compute_site")
+
+    def _compute_hold(self) -> None:
+        holds = product_holds(cast(Product, self))
+        for site in self:
+            texts = holds[site.ids[0]] if site.ids else {}
+            site.site_hold, site.site_testing_hold = texts.get("production"), texts.get("testing")
 
     def _compute_check(self) -> None:
         for site in self:
