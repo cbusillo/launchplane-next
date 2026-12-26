@@ -7,15 +7,15 @@
                        t-att-disabled="this.state.busy"/>
             </label>
             <label class="flex-grow-1">
-                Attached host
+                Host
                 <select class="form-select" t-on-change="(ev) => this.state.host = ev.target.value" t-att-disabled="this.state.busy">
-                    <option value="">Choose a host</option>
+                    <option value="">Choose</option>
                     <option t-foreach="this.state.hosts" t-as="host" t-key="host.id" t-att-value="host.name"
                             t-att-selected="host.name === this.state.host" t-out="host.name"/>
                 </select>
             </label>
             <button type="button" class="btn btn-primary" t-on-click="() => this.assign()"
-                    t-att-disabled="this.state.busy or !this.state.host or !this.state.lane.trim()">Assign host</button>
+                    t-att-disabled="this.state.busy or !this.state.host or !this.state.lane.trim()">Assign</button>
             <span t-if="this.state.assigned" class="text-success" role="status" t-out="this.state.assigned"/>
         </div>
     </t>

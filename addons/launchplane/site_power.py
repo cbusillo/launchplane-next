@@ -26,10 +26,10 @@ from .reports import Product
 from .requests import MoveRequest, records
 from .sizing_status import serving_lane
 
-UNREAD = "Launchplane couldn't reach the site's server. Close this and try again in a minute."
-FULL = "This server has no more room for this site. Move the site to a bigger server, or free some room on this one."
+UNREAD = "Couldn't reach the server. Try again in a minute."
+FULL = "No room left on this server."
 
-AT_LIMIT = "This site can already use everything its server has. A faster server is the way to give it more."
+AT_LIMIT = "Already using the whole server."
 
 
 def read_serving_web(env: api.Environment, number: JsonValue, read: Callable[[ContainerHost, str], BaseModel]) -> Reply:
@@ -51,26 +51,21 @@ def read_serving_web(env: api.Environment, number: JsonValue, read: Callable[[Co
 
 
 def describe_offer(power: WebPower) -> dict[str, object]:
-    memory = f"{plain_memory(power.memory_mib)} of memory" if power.memory_mib else "No memory limit"
+    memory = plain_memory(power.memory_mib) if power.memory_mib else "No memory limit"
     limit = Limit(power.cpu_millis, power.memory_mib * 1024**2)
     details = f"Website now: {limit.label} · {power.workers} HTTP workers\nServer room for this website: {power.room_mib} MiB"
-    room = f"Up to {plain_memory(power.room_mib)} for this site."
     shown: dict[str, object] = {
-        "now": f"{memory}. It loads {plain_pages(power.workers)}. Everyone else waits their turn.",
-        "room": room,
+        "now": f"{memory} · {plain_pages(power.workers)}",
+        "room": f"Up to {plain_memory(power.room_mib)}",
         "details": details,
     }
     size = power.suggested
     if not size:
         shown["blocked"] = FULL if power.is_full else AT_LIMIT
         return shown
-    if size.workers > power.workers:
-        gain = f"It loads {plain_pages(size.workers)}, so fewer people wait."
-    else:
-        gain = "Big reports and imports get more space. It won't load more pages at the same time."
+    still = "" if size.workers > power.workers else "still "
     shown.update(
-        room=f"{room} No new server is needed.",
-        suggestion=f"{plain_memory(size.memory_mib)} of memory. {gain}",
+        suggestion=f"{plain_memory(size.memory_mib)} · {still}{plain_pages(size.workers)}",
         details=f"{details}\nSuggested: {size.memory_mib} MiB · {size.workers} HTTP workers",
         workers=size.workers,
         memory_mib=size.memory_mib,
@@ -99,16 +94,16 @@ class PoweredSite(models.Model):
         values: dict[str, object] = {"product_id": self.id, "newest_change": newest_change(self)}
         values.update(read_offer(records(self.env, Product).browse(self.ids)))
         dialog = self.env["launchplane.site.power"].create([values])
-        return open_form("launchplane.site.power", dialog.ids[0], f"More power · {self.display_name}") | {"target": "new"}
+        return open_form("launchplane.site.power", dialog.ids[0], f"Resize · {self.display_name}") | {"target": "new"}
 
 
 class SitePower(models.TransientModel):
     _name = "launchplane.site.power"
-    _description = "More power for a site"
+    _description = "Resize a site"
 
     product_id = fields.Many2one("launchplane.product", required=True, readonly=True, ondelete="cascade")
     now = fields.Char(string="Now", readonly=True)
-    room = fields.Char(string="Room on its server", readonly=True)
+    room = fields.Char(string="Room", readonly=True)
     suggestion = fields.Char(string="Suggested", readonly=True)
     details = fields.Text(readonly=True)
     blocked = fields.Char(readonly=True)
@@ -120,8 +115,8 @@ class SitePower(models.TransientModel):
         self.ensure_one()
         cast(SiteActions, self["product_id"])._check_director()  # pyright: ignore[reportPrivateUsage]
         if not self.memory_mib:
-            raise UserError(self.blocked or self.env._("Open More power again."))  # pyright: ignore[reportUnknownMemberType]
+            raise UserError(self.blocked or self.env._("Open Resize again."))  # pyright: ignore[reportUnknownMemberType]
         if newest_change(self["product_id"]) != self.newest_change:
-            raise UserError(self.env._("The site changed after this window opened. Open More power again."))  # pyright: ignore[reportUnknownMemberType]
+            raise UserError(self.env._("The site changed. Open Resize again."))  # pyright: ignore[reportUnknownMemberType]
         cast(HomeProduct, self["product_id"]).restart_web(workers=self.workers, memory_mib=self.memory_mib)
         return {"type": "ir.actions.act_window_close"}

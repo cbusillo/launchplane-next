@@ -8,7 +8,7 @@ A release that updates installed addons is made on [a copy of the lane's data, u
 
 For testing, previews and initial placement, send `{"sizing":{"cpu_millis":2000,"memory_mib":4096}}` to `POST /lanes/<product>/<lane>/settings`. Send `{"sizing":null}` to clear it. New testing and preview lanes inherit an explicit product default. An uncapped Odoo web starts with one HTTP worker and a checked WebSocket route.
 
-On a Live Odoo site the Director uses **Restart** and **More power** under [Speed and restart](ui.md#sites), or calls `product.restart_web()` to restart, or `product.restart_web(workers=3, memory_mib=4096)` to choose the HTTP worker count and web memory independently. Both return the production request number. The suggested worker count is optional. Allow memory for the Odoo master, the HTTP workers and the WebSocket worker. The web CPU limit stays the same. If the requested memory will not fit, the request reports the available MiB before closing the site.
+On a Live Odoo site the Director uses **Restart** and **Resize** under [Server](ui.md#sites), or calls `product.restart_web()` to restart, or `product.restart_web(workers=3, memory_mib=4096)` to choose the HTTP worker count and web memory independently. Both return the production request number. The suggested worker count is optional. Allow memory for the Odoo master, the HTTP workers and the WebSocket worker. The web CPU limit stays the same. If the requested memory will not fit, the request reports the available MiB before closing the site.
 
 Visitors see Back soon while the web is replaced and checked. The database and scheduled jobs keep running. A failed check brings the original container back. If neither container can pass, check the request, correct the problem and use Restart to retry the original. A later release or rollback takes the web size from the serving container. The product page shows each running part's limits and **Not enforced** when the host or kernel limits cannot be verified.
 
@@ -43,7 +43,7 @@ Testing deploys and existing previews reuse their data if the selection is empty
 
 `database` is as for [any lane with a database](data-sets.md) and must be there. On the addon, create or edit a `launchplane.product` record with the product slug in `name` and the JSON object in `description`. Odoo validates the description. An empty description registers a website that accepts a literal build.
 
-For an Odoo product that serves a public website, set `odoo.website_path` to one public page path, such as `/` or `/shop`. Alongside the homepage check, Deploy and Promote fetch the declared page directly from the updated candidate. The page must answer HTTP 200 and include one canonical link. Testing may keep the production canonical URL. In production the canonical link must use the origin of the product's **Public production address**. App-only products omit `website_path` and use their existing health and Odoo checks. The production rollback and recovery steps use the existing homepage, health and Odoo checks on the current data.
+For an Odoo product that serves a public website, set `odoo.website_path` to one public page path, such as `/` or `/shop`. Alongside the homepage check, Deploy and Promote fetch the declared page directly from the updated candidate. The page must answer HTTP 200 and include one canonical link. Testing may keep the production canonical URL. In production the canonical link must use the origin of the product's **Website**. App-only products omit `website_path` and use their existing health and Odoo checks. The production rollback and recovery steps use the existing homepage, health and Odoo checks on the current data.
 
 ## First start
 
@@ -88,8 +88,8 @@ Odoo keeps its existing declaration under `odoo`. Declare the source once. A web
 
 ### Place an empty testing or preview lane
 
-On a saved Product form, use **Testing and preview placement**. Enter `testing` or a numbered lane
-such as `preview-17`, select an attached host, and choose **Assign host**. This assigns that lane only.
+On a saved Product form, use **Placement**. Enter `testing` or a numbered lane
+such as `preview-17`, select an attached host, and choose **Assign**. This assigns that lane only.
 
 A Seat can assign an empty lane for a held product. Its destinations are hosts already visible through
 its held products or unused hosts. An administrator can perform placements outside that selection.
@@ -106,7 +106,7 @@ For artifact lookups, previews and event intake, mount the existing GitHub App i
 
 ### Merge a change on the bed
 
-Open **Merge a change** from Launchplane and enter the fixture product and change number. A signed-in administrator can also send a CSRF-protected form POST to `/products/<product>/changes/<number>/merge` with `head` and `reason`. For an internal change, include the reason it is internal. For a Client change, supply only the current head. The reply reports the outcome, reason and next actor. After a dropped connection, an open change first shows **Merge outcome unknown**. Refresh after 30 seconds. An unchanged open change can be retried, and a verified landing reports **Already merged**.
+Open `/products/changes` and enter the fixture product and change number. A signed-in administrator can also send a CSRF-protected form POST to `/products/<product>/changes/<number>/merge` with `head` and `reason`. For an internal change, include the reason it is internal. For a Client change, supply only the current head. The reply reports the outcome, reason and next actor. After a dropped connection, an open change first shows **Merge outcome unknown**. Refresh after 30 seconds. An unchanged open change can be retried, and a verified landing reports **Already merged**.
 
 Bed Compose reads `deploy/odoo/private/merge-fixture/`. Enroll the disposable fixture by putting its product slug, repository name and immutable numeric repository ID in `fixture.json` as `product`, `repository` and `repository_id`. The `installation-token` file holds a short-lived installation token restricted to this fixture repository. Its reads must include the list of bypass actors. Internal merges use a website fixture with the Director's standing acceptance and preview lanes only. For preview review, assign the fixture a separate Client. This fixture can also have a throwaway production lane. The bed watch controls edits to its default branch and change targets. The fixture's effective rules must require protected changes and strict up-to-date checks with an empty bypass list.
 
@@ -116,19 +116,19 @@ If the numbered preview records a failed module update for that build, the merge
 
 Merge reads the default branch's classic branch protection when enabled and its rulesets otherwise. Classic protection must require pull requests and include administrators.
 
-For a fixture with a separate Client, wait for the change’s CI to pass and weigh the independent review. Then select **Prepare final Client review**. The numbered preview serves the pull request’s own verified build. Other changes can merge throughout review.
+For a fixture with a separate Client, wait for the change’s CI to pass and weigh the independent review. Then select **Ask Client**. The numbered preview serves the pull request’s own verified build. Other changes can merge throughout review.
 
 Preparing review wakes an idle preview. Retry preparation once the preview serves the verified build. A verified move to an idle preview also wakes it. When the move reports that it is waking, retry with the same idempotency key after it opens. A new pull request build waits for a wake while the preview is idle.
 
-Put the change's name in everyday words on the first line under `## Client test notes` in the pull request. That is the heading the Client sees. For example, write "Order totals now include shipping." Then say where it came from ("Justin asked for this" or "Our idea") and what to try. Launchplane reads the section live, up to the next level-one or level-two heading. A missing or unavailable note leaves both decisions available.
+Put the change's name in everyday words on the first line under `## Client test notes` in the pull request. That is the first line the Client sees. For example, write "Order totals now include shipping." Then say where it came from ("Justin asked for this" or "Our idea") and what to try. Launchplane reads the section live, up to the next level-one or level-two heading. A missing or unavailable note leaves both decisions available.
 
-When a release request names a pull request in its `release_source`, link directly to the pull request in the product's publishing repository. The release screen reads the same first line live. If the linked note is missing or unavailable, it uses the release note's first line. A line used as the heading appears only once. If the release has no name, the screen uses a plain heading.
+When a release request names a pull request in its `release_source`, link directly to the pull request in the product's publishing repository. The release screen reads the same first line live. If the linked note is missing or unavailable, it uses the release note's first line. A line appears only once.
 
-The Client opens **Changes to look at**. When the preview has a web page, **Open the preview** also wakes it after an idle pause.
+The Client opens **Changes**. When the preview has a web page, **Open preview** also wakes it after an idle pause.
 
 Approving records the change number, reviewed head and serving build. A stale tab cannot approve a different build. Approval has no deadline. Declining the reviewed change needs no running preview. Approval still requires the reviewed build to serve. An administrator can prepare the current preview again.
 
-An administrator refreshes the change and selects **Merge change**. If the branch is behind, the author brings it up to date and CI checks the new head. Launchplane compares each version against its own merge base. It checks Git file identities and modes. When the default branch also edits a text file in the change, Launchplane checks whether the same edits still apply to the corresponding lines. A difference, including whitespace or binary content, or an unverified comparison requires a fresh review. Retrying a merge uses the same approval and checks the current test merge. Production still requires acceptance of one exact build and follows the Client’s calendar.
+An administrator refreshes the change and selects **Merge**. If the branch is behind, the author brings it up to date and CI checks the new head. Launchplane compares each version against its own merge base. It checks Git file identities and modes. When the default branch also edits a text file in the change, Launchplane checks whether the same edits still apply to the corresponding lines. A difference, including whitespace or binary content, or an unverified comparison requires a fresh review. Retrying a merge uses the same approval and checks the current test merge. Production still requires acceptance of one exact build and follows the Client’s calendar.
 
 During onboarding, set the calendar and time zone under **Release hours** on the product's Client card. Take the hours from the product's Odoo company calendar and cross-check them with staff hours in People. The test bed uses its own fixture calendars.
 
@@ -336,8 +336,8 @@ A release stops the original jobs before freezing the site and database. If the 
 
 Under `production_jobs.settings`, map each application environment variable to a file name under the executor's
 production settings directory at `<product>/production` before the first managed key change. The Director can replace
-declared values on **Production secrets**. Saving keeps the live values in use. **Apply** takes the production backup
-and checks the candidate before switching web and jobs to the same saved version. **Use previous values** returns both
+declared values on **Keys**. Saving keeps the live values in use. **Apply** takes the production backup
+and checks the candidate before switching web and jobs to the same saved version. **Restore previous** returns both
 parts to the preceding complete set through the same checked request. A file used by both parts must also be named
 in `odoo.production_secrets`. Odoo also reads settings already present in the production database.
 Keep test approvals under `odoo.testing`.

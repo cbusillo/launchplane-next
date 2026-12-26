@@ -139,8 +139,8 @@ on disk and refuses before copying if there is too little room. Keep
 Launchplane's data folder on the site's disk.
 
 The worker loads the copy in isolation, checks its paired data, measures the
-load while the original site keeps serving, and deletes the copy. The review
-shows the measured time and explains why the actual pause includes more work. It binds
+load while the original site keeps serving, and deletes the copy. The Accept
+window shows the measured time and Details explains why the actual pause includes more work. The review binds
 the exact image, settings, visitor route, destination and rehearsal. New leads
 can arrive on the old site after acceptance.
 
@@ -160,7 +160,7 @@ remain available for recovery.
 
 If the public check fails after the switch, the worker puts up Back soon and
 keeps the new data. Once the public address works again, the Director opens
-production recovery and chooses **Try this release again**. The worker checks
+production recovery and chooses **Try again**. The worker checks
 the original writer fence, starts and checks the same new site on its own
 data, and verifies the public address before and after reopening it. If a
 check still fails, Back soon stays in place and the action becomes available

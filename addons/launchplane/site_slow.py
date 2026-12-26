@@ -20,39 +20,38 @@ DATABASE_SHARE = 0.5
 
 
 def slow_part(traffic: Traffic) -> str:
-    slow = f"{traffic.slow:,} of {traffic.requests:,} page loads and clicks took over 2 seconds."
-    return f"{slow} {traffic.server_errors:,} ended in an error page." if traffic.server_errors else slow
+    slow = f"{traffic.slow:,} of {traffic.requests:,} slow"
+    errors = "error" if traffic.server_errors == 1 else "errors"
+    return f"{slow}, {traffic.server_errors:,} {errors}" if traffic.server_errors else slow
 
 
 def period(reading: Slowness, *, whole_day: bool) -> str:
     if reading.covers(DAY if whole_day else HOUR):
-        return "In the last day" if whole_day else "In the last hour"
-    return f"Since {eastern(reading.since, show_date=True)}" if reading.since else "So far"
+        return "Last day" if whole_day else "Last hour"
+    return f"Since {eastern(reading.since)}" if reading.since else "So far"
 
 
 def cause(reading: Slowness, worst: Traffic) -> str:
-    at = f"At its worst, from {eastern(reading.worst_at, show_date=True)}," if reading.worst_at else "At its worst,"
     if reading.was_full:
-        return f"{at} the site was busy almost the whole time, so anyone else had to wait. More power can help."
-    if worst.slow_sql >= DATABASE_SHARE * worst.slow_elapsed:
-        why = "a few pages were slow because they look up a lot of records."
-    else:
-        why = "a few pages were slow on their own."
-    return f"{at} the site wasn't busy: {why} More power may not help. Show the exact numbers to whoever builds the site."
+        when = eastern(reading.worst_at) if reading.worst_at else ""
+        at = f" {when}" if " at " in when else f" at {when}" if when else ""
+        return f"The site was full{at}. Resize can help."
+    many = worst.slow_sql >= DATABASE_SHARE * worst.slow_elapsed
+    why = "A few pages look up many records." if many else "A few pages are slow."
+    return f"The site wasn't full. {why} Resize may not help."
 
 
 def answer(reading: Slowness) -> str:
     hour, worst, when = reading.hour, reading.worst, period(reading, whole_day=False)
     if not hour.requests:
         if hour.unreadable:
-            return "Launchplane can't read this site's visits, so it can't say whether it is slow."
-        return f"{when}, no page finished loading. If people are trying to use the site, it may be frozen. Try Restart."
+            return "Can't read this site's log."
+        return f"{when}: nothing loaded. If people are using it, restart it."
     if hour.slow and worst:
-        return f"Yes, it has been slow. {cause(reading, worst)}"
+        return f"Slow. {cause(reading, worst)}"
     if hour.server_errors:
-        return "It isn't slow, but some pages end in an error. Show the exact numbers to whoever builds the site."
-    calm = f"It looks fine now. {when}, nothing took over 2 seconds."
-    return f"{calm} It was slow earlier. {cause(reading, worst)}" if worst and worst.slow else calm
+        return "Not slow, but some pages fail."
+    return f"Fine now, slow earlier. {cause(reading, worst)}" if worst and worst.slow else "Fine now."
 
 
 def exact(name: str, traffic: Traffic) -> str:
@@ -76,17 +75,17 @@ def describe_slowness(reading: Slowness) -> dict[str, object]:
         shown["day"] = f"{long}: {slow_part(reading.day)}"
         details.append(exact(long, reading.day))
     if reading.worst and reading.worst_at:
-        at = eastern(reading.worst_at, show_date=True)
-        name = "Worst five minutes" if reading.worst_seconds >= PERIOD else "Worst few minutes"
-        shown["worst"] = f"{name}, from {at}: {slow_part(reading.worst)}"
+        at = eastern(reading.worst_at)
+        name = "Worst 5 minutes" if reading.worst_seconds >= PERIOD else "Worst minutes"
+        shown["worst"] = f"{name}, {at}: {slow_part(reading.worst)}"
         details.append(exact(name, reading.worst))
     if reading.peak_mib is not None:
         details.append(f"Web memory with cache: {reading.memory_mib} MiB now · {reading.peak_mib} MiB peak since it started")
     details.append(f"Web pages loaded at once: up to {reading.workers}")
     if reading.since:
-        details.append(f"Log read back to {eastern(reading.since, show_date=True)}")
+        details.append(f"Log read back to {eastern(reading.since)}")
     if reading.since and not reading.covers(DAY):
-        shown["seen"] = f"Launchplane can only see back to {eastern(reading.since, show_date=True)}."
+        shown["seen"] = f"Log starts {eastern(reading.since)}."
     return shown | {"details": "\n".join(details)}
 
 
@@ -99,7 +98,7 @@ class SlowSite(models.Model):
         before = Restart.model_validate(row["applied_settings"]).before if row else None
         if not before or before.since < datetime.now(UTC) - DAY - HOUR:
             return ""
-        return f"Before the last restart, from {eastern(before.since, show_date=True)}: {slow_part(before.traffic)}"
+        return f"Before restart, from {eastern(before.since)}: {slow_part(before.traffic)}"
 
     def action_slow(self) -> dict[str, Any]:
         cast(SiteActions, self)._check_director()  # pyright: ignore[reportPrivateUsage]
@@ -111,7 +110,7 @@ class SlowSite(models.Model):
         shown["before"] = self._before_restart()
         return {
             "type": "ir.actions.act_window",
-            "name": f"Why is it slow? · {self.display_name}",
+            "name": f"Performance · {self.display_name}",
             "res_model": "launchplane.site.slow",
             "views": [(False, "form")],
             "target": "new",

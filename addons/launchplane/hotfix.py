@@ -94,7 +94,7 @@ def keep_hotfix(reading: ReleaseReading, reason: str, digest: str, actor: int, h
     store, proof = reading.store, reading.proof
     with store.transaction() as env:
         if not is_director(env(user=actor, su=False)):
-            raise Refused("Only the signed-in Director can start a hotfix.")
+            raise Refused("Only the Director can do this.")
         lock_request_key(env, digest)
         product = store.registration(env, proof.product, proof.registration)
         review_lock(product)
@@ -130,10 +130,10 @@ def end_closed_failure(product: Product, reading: ReleaseReading) -> str:
             reading.original,
             reading.baseline,
         ):
-            raise Refused("Production changed. Refresh the lane before starting the hotfix.")
+            raise Refused("The site changed. Reload the page.")
         attempt = failed["attempt_ids"][-1:]
         if not attempt.ended_at or (failed.stands == Stands.WORKING and attempt["saved_ended"] != "unfinished"):
-            raise Refused("The earlier release has not finished stopping. Try again after it stops.")
+            raise Refused("Still finishing the last update. Try again in a minute.")
         verdict = lanes.fence(name, "production", str(failed.generation), attempt.ids[0]).verdict
         if holds_current_data(failed):
             require_unchanged_writer(source, failed, lane.data_set(original.data_set))
@@ -186,7 +186,7 @@ def decide_hotfix(env: api.Environment, review: ReleaseReview, decision: str, re
 
 def hotfix_from_session(env: api.Environment, values: dict[str, JsonValue]) -> Reply:
     if not is_director(env):
-        return Reply(status=403, body={"error": "Only the signed-in Director can start a hotfix."})
+        return Reply(status=403, body={"error": "Only the Director can do this."})
     name, build, reason, key = (values.get(field) for field in ("product", "build", "reason", "key"))
     hold_revision = values.get("hold_revision", "")
     if (
@@ -212,14 +212,14 @@ def hotfix_from_session(env: api.Environment, values: dict[str, JsonValue]) -> R
     except (CarriesASecret, ProductError) as error:
         return Reply(status=422, body={"error": str(error)})
     except ContainerHostError, DockerException, ProxyError, RecordError, OSError:
-        return Reply(status=503, body={"error": "Could not confirm the hotfix. Retry with the same key."})
+        return Reply(status=503, body={"error": "No answer. Try again."})
 
 
 class Hotfixes(http.Controller):
     @http.route("/lanes/<product>/production/hotfix", type="http", auth="user", methods=["POST"], csrf=True)
     def hotfix(self, product: str, build: str = "", reason: str = "", hold_revision: str = "", **other: object) -> http.Response:
         if not signed_in_director():
-            return json_response({"error": "Only the signed-in Director can start a hotfix."}, HTTPStatus.FORBIDDEN)
+            return json_response({"error": "Only the Director can do this."}, HTTPStatus.FORBIDDEN)
         if other:
             return json_response({"error": "Supply the tested build and hotfix reason."}, HTTPStatus.UNPROCESSABLE_CONTENT)
         return forward_operation(

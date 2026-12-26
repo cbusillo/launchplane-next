@@ -10,11 +10,11 @@
                     <field name="room" invisible="not room"/>
                     <field name="suggestion" invisible="not suggestion"/>
                 </group>
-                <p invisible="not suggestion">The site restarts to use it. Visitors see “Back soon” for about 20 seconds. Nothing saved is lost.</p>
+                <p invisible="not suggestion">Restarts the site. Visitors see “Back soon” for about 20 seconds.</p>
                 <p role="status" invisible="not blocked"><field name="blocked"/></p>
-                <details invisible="not details"><summary>Exact numbers</summary><field name="details"/></details>
+                <details invisible="not details"><summary>Details</summary><field name="details"/></details>
                 <footer>
-                    <button name="action_apply" type="object" string="Use the suggested power" class="btn-primary" invisible="not memory_mib"/>
+                    <button name="action_apply" type="object" string="Resize" class="btn-primary" invisible="not memory_mib"/>
                     <button special="cancel" string="Cancel" class="btn-secondary" invisible="not memory_mib"/>
                     <button special="cancel" string="Close" class="btn-secondary" invisible="memory_mib"/>
                 </footer>

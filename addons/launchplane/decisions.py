@@ -25,7 +25,7 @@ CAPTURE = "launchplane.group_turn_capture"
 QUESTION_FIELDS = {"subject", "why", "choices", "senior", "you_do", "due", "checked", "product_id", "step"}
 PROPOSAL_FIELDS = {"question_id", "reading", "turn_id"}
 TURNS = [("you", "Needs you"), ("seat", "With a seat"), ("answered", "Answered"), ("withdrawn", "Withdrawn")]
-REFUSED_MESSAGE = "This message looks like it contains a secret. Send it again without the secret."
+REFUSED_MESSAGE = "This looks like it has a secret in it. Remove it and send again."
 POST_FIELDS = {"body", "message_type", "subtype_xmlid"}
 
 
@@ -40,7 +40,7 @@ def _director_session(env: api.Environment) -> None:
     if is_director_session(env):
         return
     # noinspection PyProtectedMember
-    raise AccessError(env._("Only the Director can answer or confirm a decision in a signed-in session."))  # pyright: ignore[reportUnknownMemberType]
+    raise AccessError(env._("Only the Director can answer."))  # pyright: ignore[reportUnknownMemberType]
 
 
 def _hash(value: str) -> str:
@@ -195,7 +195,7 @@ def refuse_secrets(env: api.Environment, *texts: str) -> None:
         found = transcript_matches("\n".join(texts), "")
     except SecretScanUnavailable:
         # noinspection PyProtectedMember
-        unchecked = env._("The words could not be checked for secrets. Send them again when the scanner is available.")  # pyright: ignore[reportUnknownMemberType]
+        unchecked = env._("Couldn't check for secrets. Try again shortly.")  # pyright: ignore[reportUnknownMemberType]
         raise UserError(unchecked) from None
     if found:
         raise UserError(REFUSED_MESSAGE)
@@ -209,7 +209,7 @@ class Question(models.Model):
     _mail_post_access = "read"
 
     subject = fields.Char(
-        "Headline", required=True, help="The decision in one plain sentence. No commit, issue or question numbers."
+        "Question", required=True, help="The decision in one plain sentence. No commit, issue or question numbers."
     )
     why = fields.Text("Why it matters", required=True, help="Two or three sentences on why this needs deciding.")
     choices = fields.Json(
@@ -383,7 +383,7 @@ class Question(models.Model):
         text = plain_text(body)
         if not text.strip():
             # noinspection PyProtectedMember
-            raise UserError(self.env._("Write a message before sending."))  # pyright: ignore[reportUnknownMemberType]
+            raise UserError(self.env._("Write something first."))  # pyright: ignore[reportUnknownMemberType]
         if isinstance(body, str) and not isinstance(body, Markup):
             kwargs["body"] = plaintext2html(body)
         seat = self.env.uid == self.sudo()["create_uid"].id
@@ -476,10 +476,10 @@ class Question(models.Model):
         self.invalidate_recordset(["decision_ids", "current_id", "reading_id", "waiting_on", "withdrawn"])
         if (self["current_id"].id or False) != self._from_page("current_id"):
             # noinspection PyProtectedMember
-            raise UserError(self.env._("The answer changed while this page was open. Reopen the question."))  # pyright: ignore[reportUnknownMemberType]
+            raise UserError(self.env._("This changed. Reopen the question."))  # pyright: ignore[reportUnknownMemberType]
         if (self["reading_id"].id or False) != self._from_page("reading_id"):
             # noinspection PyProtectedMember
-            raise UserError(self.env._("The seat's reading changed while this page was open. Reopen the question."))  # pyright: ignore[reportUnknownMemberType]
+            raise UserError(self.env._("This changed. Reopen the question."))  # pyright: ignore[reportUnknownMemberType]
 
     def _check_choice_open(self) -> None:
         # An answer stays until he chooses Change answer, or a new reading asks him again.
@@ -488,7 +488,7 @@ class Question(models.Model):
             raise UserError(self.env._("This question already has an answer. Choose Change answer to replace it."))  # pyright: ignore[reportUnknownMemberType]
         if self["withdrawn"] and not self["current_id"]:
             # noinspection PyProtectedMember
-            raise UserError(self.env._("The seat withdrew this question. Write back if it still needs an answer."))  # pyright: ignore[reportUnknownMemberType]
+            raise UserError(self.env._("Withdrawn. Write back if it still needs an answer."))  # pyright: ignore[reportUnknownMemberType]
 
     def action_choose(self, choice: object) -> bool:
         self._lock_for_answer()
@@ -496,7 +496,7 @@ class Question(models.Model):
         picked = [row for row in choices_of(self["choices"]) if row.position == choice and type(choice) is int]
         if not picked:
             # noinspection PyProtectedMember
-            raise UserError(self.env._("That choice is not on this question. Reopen the question."))  # pyright: ignore[reportUnknownMemberType]
+            raise UserError(self.env._("This changed. Reopen the question."))  # pyright: ignore[reportUnknownMemberType]
         records(self.env, Decision)._decide(self, picked[0].label)  # pyright: ignore[reportPrivateUsage]
         return True
 
@@ -505,7 +505,7 @@ class Question(models.Model):
         reading = records(self.env, Decision).browse(self["reading_id"].ids)
         if not reading:
             # noinspection PyProtectedMember
-            raise UserError(self.env._("The seat's reading changed while this page was open. Reopen the question."))  # pyright: ignore[reportUnknownMemberType]
+            raise UserError(self.env._("This changed. Reopen the question."))  # pyright: ignore[reportUnknownMemberType]
         records(self.env, Decision)._decide(self, str(reading.reading), reading)  # pyright: ignore[reportPrivateUsage]
         return True
 

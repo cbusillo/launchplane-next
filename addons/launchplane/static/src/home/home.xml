@@ -36,8 +36,7 @@
                         <small t-if="row.stage" class="d-block lp_home_muted" t-out="row.stage"/>
                     </span>
                     <span class="lp_home_kind">
-                        <t t-out="row.kind || 'Kind unrecorded'"/>
-                        <t t-if="row.client"> · <t t-out="row.client"/></t>
+                        <t t-out="row.about"/>
                     </span>
                     <span class="lp_home_client" t-out="row.client"/>
                 </span>
@@ -77,15 +76,15 @@
             <p t-foreach="problems" t-as="cell" t-key="cell.column" class="lp_home_request">
                 <span t-if="group === 'desktop' || problems.length > 1" class="lp_home_muted" t-out="cell.column"/>
                 <a t-attf-href="/odoo/launchplane-requests/{{cell.request.id}}" t-out="cell.request.reason"/>
-                <span t-if="cell.request.actor" class="lp_home_muted"><t t-out="cell.request.actor"/> acts next</span>
+                <span t-if="cell.request.needs" class="lp_home_muted" t-out="cell.request.needs"/>
             </p>
             <p t-foreach="row.incidents || []" t-as="incident" t-key="incident" class="lp_home_request">
-                <a t-attf-href="/odoo/launchplane-requests/{{incident}}">A server did not answer while an update was being turned down</a>
-                <span class="lp_home_muted">Director acts next</span>
+                <a t-attf-href="/odoo/launchplane-requests/{{incident}}">Server didn't answer a rejection</a>
+                <span class="lp_home_muted">Needs you</span>
             </p>
             <button t-if="row.firstQuestion" class="btn btn-link" type="button"
                     t-on-click="() => this.showQuestions(row.id, row.questionCount === 1 ? row.firstQuestion : null)">
-                Open questions
+                Questions
             </button>
         </article>
     </t>
@@ -93,8 +92,8 @@
     <t t-name="launchplane.Home">
         <main class="lp_home" t-att-class="{lp_home_watch: this.state.watch}">
             <div class="lp_home_page">
-                <p t-if="this.state.loading" role="status" class="lp_home_muted">Checking status…</p>
-                <p t-elif="this.state.failed" role="status" class="lp_home_muted">Could not refresh<t t-if="this.state.rows.length"> · last read <t t-out="this.lastRead"/></t></p>
+                <p t-if="this.state.loading" role="status" class="lp_home_muted">Checking…</p>
+                <p t-elif="this.state.failed" role="status" class="lp_home_muted">Couldn't refresh<t t-if="this.state.rows.length"> · last read <t t-out="this.lastRead"/></t></p>
                 <t t-if="!this.state.loading and (!this.state.failed or this.state.rows.length)">
                     <t t-set="dashboard" t-value="this.dashboard"/>
                     <p t-foreach="this.warnings" t-as="host" t-key="host.name"
@@ -102,7 +101,7 @@
                         <a href="/odoo/launchplane-hosts" t-out="host.name"/>
                         <span> · <t t-out="host.warning"/></span>
                     </p>
-                    <p t-if="this.oldestWake" class="lp_home_muted lp_home_wake">Oldest change waiting to be read: <t t-out="this.oldestWake"/></p>
+                    <p t-if="this.oldestWake" class="lp_home_muted lp_home_wake">Unread GitHub change · <t t-out="this.oldestWake"/></p>
                     <p t-if="dashboard.held" class="lp_home_held"><t t-out="dashboard.held"/> <t t-out="dashboard.held === 1 ? 'site' : 'sites'"/> on hold</p>
                     <section t-if="!this.ui.isSmall" class="lp_home_tiles" aria-label="Overview">
                         <article t-foreach="dashboard.tiles" t-as="tile" t-key="tile.title" class="lp_home_tile">
@@ -115,12 +114,12 @@
                         <span t-if="dashboard.summaryLive" t-out="dashboard.summaryLive"/>
                         <span t-if="dashboard.summarySince" t-out="dashboard.summarySince"/>
                     </section>
-                    <p t-if="this.state.questions?.total === null" role="status" class="lp_home_muted">Question counts unavailable</p>
-                    <p t-if="!this.state.rows.length" class="lp_home_muted">No sites registered</p>
+                    <p t-if="this.state.questions?.total === null" role="status" class="lp_home_muted">Questions unavailable</p>
+                    <p t-if="!this.state.rows.length" class="lp_home_muted">No sites</p>
                     <t t-else="">
                         <section t-if="!this.ui.isSmall" class="lp_home_products lp_home_desktop" aria-label="Products">
                             <div class="lp_home_grid lp_home_columns" aria-hidden="true">
-                                <span/><span>Site</span><span>Preview</span><span>Practice copy</span><span>Live site</span><span>Needs you</span>
+                                <span/><span>Site</span><span>Preview</span><span>Testing</span><span>Live site</span><span>Needs you</span>
                             </div>
                             <t t-set="group" t-value="'desktop'"/>
                             <t t-foreach="dashboard.desktop" t-as="row" t-key="row.id" t-call="launchplane.HomeRow"/>

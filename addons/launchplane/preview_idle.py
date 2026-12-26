@@ -50,17 +50,13 @@ class PreviewComment:
     source: Publisher
     build: str = ""
     run: int = 0
-    paused: bool = False
 
     def body(self) -> str:
         link = f"[Open the preview](<{self.link}>)"
         if not self.build:
             return f"{link} · Preview unavailable"
-        status = "It was asleep when we last checked." if self.paused else "It was awake when we last checked."
-        if self.paused:
-            status += " Open it to wake it up."
         digest = self.build.partition("@")[2]
-        return f"{link}\n\n{status}\n\n<details><summary>Technical details</summary>\n\nBuild `{digest}`\n\n</details>"
+        return f"{link}\n\n<details><summary>Details</summary>\n\nBuild `{digest}`\n\n</details>"
 
 
 @dataclass(frozen=True)
@@ -282,7 +278,7 @@ def preview_comments(
 
 
 def preview_comment(env: api.Environment, product: int, source: Publisher, link: str, lane: LaneReading) -> PreviewComment:
-    active, paused = preview_part(env, product, lane)
+    active = preview_part(env, product, lane)
     if active is not None and (build := active.build) and not active.other_image and isinstance(active.generation, str):
         digest = build.removeprefix(f"{source.image}@")
         if re.fullmatch(r"sha256:[0-9a-f]{64}", digest) and build == f"{source.image}@{digest}":
@@ -296,18 +292,18 @@ def preview_comment(env: api.Environment, product: int, source: Publisher, link:
                 limit=1,
             )
             if move.run and str(move.run).isdigit():
-                return PreviewComment(link, source, build, int(move.run), paused)
+                return PreviewComment(link, source, build, int(move.run))
     return PreviewComment(link, source)
 
 
-def preview_part(env: api.Environment, product: int, lane: LaneReading) -> tuple[RunningInstance | None, bool]:
+def preview_part(env: api.Environment, product: int, lane: LaneReading) -> RunningInstance | None:
     if (active := lane.active) and active.state == InstanceState.RUNNING and not active.is_update:
-        return active, False
+        return active
     if lane.in_maintenance and is_paused_preview(env, product, lane.lane):
         instances = [part for part in lane.instances if not part.is_update]
         if len(instances) == 1:
-            return instances[0], True
-    return None, False
+            return instances[0]
+    return None
 
 
 def preview_product(env: api.Environment, product: str, lane: str) -> Product:
@@ -365,13 +361,11 @@ def preview_problem(status: HTTPStatus, body: dict[str, str], *, link: str = "")
     if not prefers_html():
         return json_response(body, status)
     return browser_problem(
-        "Preview unavailable",
-        "We couldn't find that preview."
-        if status == HTTPStatus.NOT_FOUND
-        else "The preview isn't available right now. Try again in a few minutes. If it's still unavailable, tell us in Helpdesk.",
+        "Preview not found" if status == HTTPStatus.NOT_FOUND else "Preview not available",
+        "" if status == HTTPStatus.NOT_FOUND else "Try again in a few minutes, or tell us in Helpdesk.",
         status,
         link=link or "/change-reviews",
-        label="Try the preview again" if link else "Changes to look at",
+        label="Try again" if link else "Changes",
     )
 
 

@@ -1,4 +1,4 @@
-body:has(.lp_preview_entry, .lp_production_secrets) {
+body:has(.lp_preview_entry, .lp_production_secrets, .lp_release_review) {
     @include lp-colors($lp-light);
     background: var(--lp-page);
     color: var(--lp-text);
@@ -9,6 +9,10 @@ body:has(.lp_preview_entry, .lp_production_secrets) {
     }
 
     #wrapwrap { background: var(--lp-page); }
+    #wrapwrap > :is(header, footer), #wrapwrap > :is(header, footer) * {
+        background-color: var(--lp-bar) !important;
+        color: var(--lp-text) !important;
+    }
     :is(.lp_preview_entry, .lp_production_secrets) h1 { color: var(--lp-strong); }
     .lp_preview_entry a { color: var(--lp-link); }
 
@@ -82,21 +86,59 @@ body:has(.lp_preview_entry, .lp_production_secrets) {
         border: 1px solid var(--lp-border);
     }
 
+    @media (max-width: 575.98px) {
+        .lp-secret-columns { grid-template-columns: 1fr auto; }
+        .lp-secret-heading { display: none; }
+        li > strong { grid-column: 1 / -1; }
+    }
+}
+
+:is(.lp_production_secrets, .lp_release_review) {
     dialog {
+        background: var(--lp-card);
         color: var(--lp-text);
         border: 1px solid var(--lp-border);
         border-radius: .5rem;
         padding: 0;
         width: calc(100vw - 2rem);
         max-width: 32rem;
-        > :is(.modal-header, .modal-body, .modal-footer) { padding: .75rem 1rem; }
-        > .modal-footer { border-top: 1px solid var(--lp-border); }
+        :is(.modal-header, .modal-body, .modal-footer) { padding: .75rem 1rem; }
+        .modal-footer { border-top: 1px solid var(--lp-border); }
         &::backdrop { background: rgba(0, 0, 0, .6); }
     }
+}
 
-    @media (max-width: 575.98px) {
-        .lp-secret-columns { grid-template-columns: 1fr auto; }
-        .lp-secret-heading { display: none; }
-        li > strong { grid-column: 1 / -1; }
+.lp_release_review {
+    font-family: $lp-body-font;
+
+    h1, h2, h3 {
+        font-family: $lp-heading-font;
+        color: var(--lp-strong);
+    }
+
+    .text-body-secondary { color: var(--lp-muted) !important; }
+    .form-control, .form-control:focus {
+        background: var(--lp-card);
+        color: var(--lp-text);
+        border-color: var(--lp-border);
+    }
+    .lp_box { background: var(--lp-card); }
+    .border { border-color: var(--lp-border) !important; }
+    .border-primary { border-color: var(--lp-brand) !important; }
+
+    .btn-primary {
+        --portal-primary-color: var(--lp-brand);
+        --portal-text-color: #fff;
+    }
+    .btn-secondary, .btn-secondary:is(:hover, :active) {
+        border-color: transparent;
+        background-color: var(--lp-border);
+        color: var(--lp-strong) !important;
+    }
+
+    dialog:target {
+        display: block;
+        position: static;
+        margin-top: 1rem;
     }
 }
