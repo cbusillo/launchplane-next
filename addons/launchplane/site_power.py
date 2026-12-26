@@ -56,7 +56,7 @@ def describe_offer(power: WebPower) -> dict[str, object]:
     details = f"Website now: {limit.label} · {power.workers} HTTP workers\nServer room for this website: {power.room_mib} MiB"
     shown: dict[str, object] = {
         "now": f"{memory}. It loads {plain_pages(power.workers)}. Everyone else waits their turn.",
-        "room": f"Up to {plain_memory(power.room_mib)} for this site. No new server is needed.",
+        "room": f"Up to {plain_memory(power.room_mib)} for this site.",
         "details": details,
     }
     size = power.suggested
@@ -68,6 +68,7 @@ def describe_offer(power: WebPower) -> dict[str, object]:
         gain = f"It loads {plain_pages(size.workers)}, so it can keep up with as many as {times} times the visitors."
     else:
         gain = "Big reports and imports get more space. It won't load more pages at the same time."
+    shown["room"] = f"{shown['room']} No new server is needed."
     return shown | {
         "suggestion": f"{plain_memory(size.memory_mib)} of memory. {gain}",
         "details": f"{details}\nSuggested: {size.memory_mib} MiB · {size.workers} HTTP workers",
