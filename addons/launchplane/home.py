@@ -758,7 +758,7 @@ def lane_surface(check: LaneCheck | None, unread: bool, move: MoveRequest, data:
 
 
 def lane_card(
-    product: Product, name: str, check: LaneCheck | None, surface: Surface, serving: MoveRequest, repository: str, *, private: bool
+    product: Product, name: str, check: LaneCheck | None, surface: Surface, serving: MoveRequest, *, private: bool
 ) -> dict[str, Any]:
     if check and surface.label == "Healthy" and not fresh_observation(check.at, datetime.now(UTC)):
         surface = Surface("Stuck", "Last check is stale.")
@@ -783,8 +783,6 @@ def lane_card(
         "observed": check.at.isoformat() if check else None,
         "serving": serving.display_name if serving and server else "",
         "url": url,
-        "pr": f"https://github.com/{repository}/pull/{match[1]}" if match and repository else "",
-        "detail": address.error or "" if address else "",
     }
 
 
@@ -842,8 +840,6 @@ def product_row(
     product_id = product.ids[0]
     description = product_description(product["description"])
     kind = "Odoo" if description.odoo or product.name == CONTROL_PRODUCT else "Website" if product["description"] else ""
-    publisher = description.publishing_source
-    repository = publisher.repository if publisher else ""
     checks = {name: value for (owner, name), value in observed.checks.items() if owner == product_id}
     current = {name for owner, name in moves if owner == product_id}
     fallback = records(product.env, MoveRequest)
@@ -859,9 +855,8 @@ def product_row(
         serving = generations.get((product_id, str(active.generation)), fallback) if active else fallback
         failed = last if failed_over_previous(check, last, serving) else None
         surface = lane_surface(check, unread, moves.get(key, fallback), lane_data, failed)
-        cards[name] = lane_card(product, name, check, surface, serving, repository, private=description.single_instance)
+        cards[name] = lane_card(product, name, check, surface, serving, private=description.single_instance)
 
-    last_production = latest.get((product_id, "production"))
     testing, production = cards.pop("testing"), cards.pop("production")
     details = product.sudo() if is_watch_viewer(product.env) else product
     host = details["host_id"]
@@ -905,14 +900,6 @@ def product_row(
         "previews": list(cards.values()),
         "preview": {"label": "Stuck", "reason": "Host check unavailable"} if previews_unread else {"label": "", "reason": ""},
         **backup,
-        "last": {
-            "id": last_production.id,
-            "name": last_production.display_name,
-            "result": str(last_production.stands).capitalize(),
-            "age": human_age(last_production.ended_at) if last_production.ended_at else "",
-        }
-        if last_production
-        else None,
     }
 
 

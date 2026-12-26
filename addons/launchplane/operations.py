@@ -161,7 +161,7 @@ def director_operation(env: api.Environment, call: Call) -> Reply:
     if call.bearer or not call.session_id:
         return Reply(status=403, body={"error": "A signed-in Director session is required."})
     if call.operation == "site_backups":
-        from .sites import site_backups
+        from .sites import site_backups  # noqa: PLC0415, RUF100 - the site form is an operations client
 
         return site_backups(env, call.arguments["product"])
     if call.operation == "store_odoo_secrets":

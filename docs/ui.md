@@ -19,7 +19,7 @@ A site opens on the last check with its age. The current version and recovery ac
 
 **Activity** brings waiting and past updates together. **Review and accept** opens the existing decision page for the person who can accept. **Go back** appears on the eligible earlier version. Check both versions in the confirmation. Visitors see Back soon during the change. **Pause updates** holds new releases until **Resume updates**.
 
-**Backups** shows verified server copies still listed for the assigned guest or a matching backup report for the main server. A server verification does not prove a successful restore. Home leaves the main server’s backup warning out of other live servers. **Keys** lists names and opens the existing replacement page. Refreshing the **Practice copy** replaces changes made there.
+The **Backups** tab shows verified server copies still listed for the assigned guest or a matching backup report for the main server. A server verification does not prove a successful restore. Home leaves the main server’s backup warning out of other live servers. The **Keys** tab lists names and opens the existing replacement page. Refreshing the **Practice copy** replaces changes made there.
 
 The Client can see their own updates and the running version when it can be verified. The public check, private settings and administrative controls stay restricted.
 
@@ -62,11 +62,11 @@ The page focuses no button when it opens. Odoo's read-only forms otherwise focus
 
 Home saves each person's look across devices after the dashboard has been visible for about ten seconds. The tile and blue dots keep comparing with the previous look while Home stays open. The count covers finished production moves, and dots show finished lane moves and public-check changes including gaps long enough to make the last result stale.
 
-For a Live site, set **Public production address** on its product form. Use the final HTTPS address if the site redirects to another host. The public check uses DNS and verifies the HTTPS certificate. It never connects directly to the assigned host. Launchplane checks the site every 30 seconds. Home expires the result at 60 seconds. Open Home tabs read fresh results every 30 seconds.
+For a Live site, set **Public production address** in Administration under Registration. Use the final HTTPS address if the site redirects to another host. The public check uses DNS and verifies the HTTPS certificate. It never connects directly to the assigned host. Launchplane checks the site every 30 seconds. Home expires the result at 60 seconds. Open Home tabs read fresh results every 30 seconds.
 
 An anonymous access refusal or a redirect to a known sign-in page on the same site counts as answering. For a DNS or certificate failure, Launchplane checks an independent HTTPS site before and after the probe. If it cannot verify that connection, Home shows Stuck. An unrelated HTTP 503 counts as Down. Launchplane recognizes its own Back soon page.
 
-With the worker's Discord sender configured, two consecutive Down results send one notice to the Director. One fresh Healthy result confirms recovery. After the production lane is registered, Home combines the public result with the host check. Either route can show Down. Both must pass for recovery. A failure on the second route during the same outage sends no second Down notice. Bots keep their private heartbeat and sites without a public address keep their host check. Routine releases and intentional maintenance or pauses stay quiet. When a Live release waits for a person, the existing Cannot tell notice names the next action. If the reason changes before a healthy check, open the production lane for the current action. A confirmed outage gets its own notice. A waiting release can still be serving. Stale observations cannot count as Down. Launchplane sends one Cannot tell notice after two minutes of consecutive checks that could not verify production from its host. Notices use the product's display name and Eastern time. An outage notice includes the saved release title when the host identifies that release. A recovery notice includes the outage duration when the checks establish it. Managed notices link to the product row on Home. When no check reaches a verdict for a Live product for five minutes, housekeeping sends one Cannot tell notice. It sends another when a fresh verdict returns, even if that verdict is Down. The worker allows five minutes on startup and after the product record changes, including when it becomes Live. Prelaunch stays quiet. If the last check saw production intentionally paused, housekeeping verifies the pause is still in effect before suppressing a gap notice. The outside timer checks Launchplane's own address. It cannot detect a stopped worker or sweep while that address still answers.
+With the worker's Discord sender configured, two consecutive Down results send one notice to the Director. One fresh Healthy result confirms recovery. After the production lane is registered, Home combines the public result with the host check. Either route can show Down. Both must pass for recovery. A failure on the second route during the same outage sends no second Down notice. Bots keep their private heartbeat and sites without a public address keep their host check. Routine releases and intentional maintenance or pauses stay quiet. When a Live release waits for a person, the existing Cannot tell notice names the next action. If the reason changes before a healthy check, open the site for the current action. A confirmed outage gets its own notice. A waiting release can still be serving. Stale observations cannot count as Down. Launchplane sends one Cannot tell notice after two minutes of consecutive checks that could not verify production from its host. Notices use the product's display name and Eastern time. An outage notice includes the saved release title when the host identifies that release. A recovery notice includes the outage duration when the checks establish it. Managed notices link to the site row on Home. When no check reaches a verdict for a Live product for five minutes, housekeeping sends one Cannot tell notice. It sends another when a fresh verdict returns, even if that verdict is Down. The worker allows five minutes on startup and after the product record changes, including when it becomes Live. Prelaunch stays quiet. If the last check saw production intentionally paused, housekeeping verifies the pause is still in effect before suppressing a gap notice. The outside timer checks Launchplane's own address. It cannot detect a stopped worker or sweep while that address still answers.
 
 ## Known limits
 
@@ -79,7 +79,7 @@ A short checker outage can fall entirely between the two HTTPS reference probes.
 ## How a screen gets right
 
 - Write the three questions the screen must answer at a glance first. For the home screen: is anything broken, does anything need me, what changed since I last looked.
-- Design the bad day, not only the good one: something down, a release failed halfway, a stale check, a deploy running, at the same time.
+- Design the bad day, not only the good one: something down, a release failed halfway, a stale check, a deployment running, at the same time.
 - Look at it rendered, at desktop and phone width and in dark mode, before calling it done.
 - Keep what the Director likes unless a review shows it is actually broken. A review can say what is wrong; it cannot say what he likes.
 - Native Odoo views first (list, form, chatter, activities). Custom components only where the native view cannot meet these rules.
@@ -109,7 +109,7 @@ uv run python -m tests.screenshot_view Home --output /path/to/task-evidence
 
 Use the view name from its `/odoo/` URL for another Launchplane screen, such as `launchplane-lanes`. For a view that loads its content separately, pass `--ready` with a CSS selector for that content. The command builds the checkout, creates a disposable Odoo fixture, and saves desktop, phone, and dark-mode PNGs.
 
-The watch instance uses the beds Authentik application. Set `watch_viewer_login` in the trusted guest's `/etc/launchplane-watch/settings.json` to the existing viewer's verified Authentik address. On an already installed slot, run `scripts/configure-watch-viewer SLOT VERIFIED_EMAIL` once from the trusted driver. Subsequent fresh slots prepare the same viewer before taking traffic. A setup refusal keeps the old slot serving. Correct the address in the guest settings and retry the fresh install. Omitting the field leaves viewer setup manual.
+The watch instance uses the beds Authentik application. Set `watch_viewer_login` in the trusted guest's `/etc/launchplane-watch/settings.json` to the existing viewer's verified Authentik address. On an already installed slot, run `scripts/configure-watch-viewer SLOT VERIFIED_EMAIL` once from the trusted driver. Subsequent fresh slots prepare the same viewer before taking traffic. A setup refusal keeps the old slot serving. Correct the address in the guest settings and retry the installation. Omitting the field leaves viewer setup manual.
 
 ## Launchplane theme
 
@@ -119,7 +119,7 @@ Lists, forms, and wizards use Odoo's compact layout with rounded surfaces.
 The addon also styles Odoo's own sign-in form. The watch and production sign-in
 flow opens Authentik's hosted page, whose appearance is set in Authentik.
 
-Rule I applies to Home's decision buttons and the main actions in native Odoo
+The button sizing rule applies to Home's decision buttons and the main actions in native Odoo
 forms and wizards. Buttons are 32 px tall with 6 px corners. The primary action
 has a 1.5 px blue outline and blue text. The secondary action has a 1 px gray
 outline and gray text. On phones the tap area is 44 px tall.

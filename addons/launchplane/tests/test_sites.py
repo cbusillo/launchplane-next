@@ -6,12 +6,13 @@ from typing import Any, cast
 from unittest import TestCase
 from unittest.mock import MagicMock, patch
 
-from odoo import fields
+from odoo import fields, models
 from odoo.exceptions import AccessError, UserError
 from odoo.tests import TransactionCase
 
 from launchplane.down_alert import Outcome
 from launchplane.guest_backup import Archive, Verification
+from launchplane.instance import BACK_SOON
 from launchplane.judge import Work
 
 
@@ -63,10 +64,10 @@ class TestSites(TransactionCase):
             self.assertFalse(row["site_read"])
             self.assertFalse(row["site_live"])
             check.observed = self.now - timedelta(days=1)
-            self.assertNotEqual(self.sites.visitor(site), row["site_check"])
+            self.assertNotEqual(self.sites.visitor(site)[0].split(" · ")[0], row["site_check"].split(" · ")[0])
             check.observed = self.now
             check.address = "https://former.example.com"
-            self.assertNotEqual(self.sites.visitor(site), row["site_check"])
+            self.assertNotEqual(self.sites.visitor(site)[0].split(" · ")[0], row["site_check"].split(" · ")[0])
             read.assert_not_called()
             worker.assert_not_called()
 
@@ -107,9 +108,14 @@ class TestSites(TransactionCase):
         )
         site = self.site.with_user(self.client).with_context(site_reading=self.site.id)
         self.assertTrue(site.site_decide)
+        self.assertEqual(site.site_updates.site_title, review.changes)
         self.assertEqual(site.site_updates.ids, tested.ids)
         self.assertIn(str(review.id), tested.with_user(self.client).action_review()["url"])
         self.assertFalse(review.decision)
+        review.invited_at = self.now - timedelta(days=7)
+        with cast(TestCase, self).assertRaises(UserError):
+            tested.with_user(self.client).action_review()
+        review.invited_at = self.now
         review.decision = "accept"
         with cast(TestCase, self).assertRaises(UserError):
             tested.with_user(self.client).action_review()
@@ -201,3 +207,76 @@ class TestSites(TransactionCase):
         ):
             self.assertTrue(card("local")["backup_status"])
             self.assertFalse(card("elsewhere")["backup_status"])
+
+    def test_missing_inventory_does_not_hide_a_guest_backup_or_claim_to_know_the_version(self) -> None:
+        site = self.site.with_user(self.admin).with_context(site_reading=self.site.id)
+        unavailable = self.sites.inventory.InventoryUnavailable("Read failed")
+        with (
+            patch.multiple(
+                self.sites,
+                request=True,
+                signed_in_director=lambda: True,
+                call_operation=MagicMock(return_value=self.sites.Reply(status=HTTPStatus.OK, body="Verified backup")),
+            ),
+            patch.object(self.sites.inventory, "read_snapshot", side_effect=unavailable),
+        ):
+            self.assertFalse(site.site_live)
+            self.assertEqual(site.site_progress, self.recovery.LIVE_UNKNOWN)
+            self.assertEqual(site.site_backups, "Verified backup")
+
+    def test_rollback_row_survives_a_run_of_newer_failed_attempts(self) -> None:
+        jobs: Any = self.env["launchplane.request"].create(
+            [
+                {"product_id": self.site.id, "product": self.site.name, "work": Work.MOVE, "lane": "production", "stands": state}
+                for state in ("done", *["failed"] * 41)
+            ]
+        )
+        target = jobs[0]
+        reading = MagicMock(return_value={"site_return": target.id})
+        site = self.site.with_user(self.admin).with_context(site_reading=self.site.id)
+        with (
+            patch.multiple(self.sites, request=True, signed_in_director=lambda: True, backups=MagicMock(return_value="")),
+            patch.object(self.sites.inventory, "read_snapshot", return_value=None),
+            patch.object(type(site), "_director_reading", reading),
+        ):
+            self.assertIn(target.id, site.site_updates.ids)
+            self.assertEqual(site.site_return, target.id)
+
+    def test_a_resumed_update_cannot_show_an_earlier_or_unanswered_opening(self) -> None:
+        job: Any = self.env["launchplane.request"].create(
+            {
+                "product_id": self.site.id,
+                "product": self.site.name,
+                "work": Work.MOVE,
+                "stands": "working",
+                "lane": "production",
+                "attempt_ids": [fields.Command.create({"ended_at": self.now}), fields.Command.create({})],
+                "release_switch_sent": True,
+            }
+        )
+        first, current = job.attempt_ids
+
+        def sent(attempt: models.BaseModel, destination: str, *, confirmed: bool) -> models.BaseModel:
+            return self.env["launchplane.event"].create(
+                [
+                    {
+                        "attempt_id": attempt.id,
+                        "did": "Route change",
+                        "action": {"web_address": "example", "to": destination},
+                        "outcome": {"made": True} if confirmed else {},
+                    }
+                ]
+            )
+
+        with patch.multiple(self.recovery, planned=MagicMock(return_value=True)):
+            baseline = self.sites.steps(job)
+            sent(first, BACK_SOON, confirmed=True)
+            sent(first, "earlier", confirmed=True)
+            self.assertEqual(self.sites.steps(job), baseline)
+            sent(current, BACK_SOON, confirmed=True)
+            closed = self.sites.steps(job)
+            self.assertNotEqual(closed, baseline)
+            opening = sent(current, "new", confirmed=False)
+            self.assertEqual(self.sites.steps(job), closed)
+            opening.write({"outcome": {"made": True}})
+            self.assertNotEqual(self.sites.steps(job), closed)

@@ -1,6 +1,6 @@
 from contextlib import suppress
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Any, Literal, cast
 
 from odoo import fields, models
@@ -71,7 +71,9 @@ def version(row: MoveRequest, *, observed_build: str = "") -> str:
             limit=1,
         )
     return release_title(source) or (
-        f"Update from {eastern(row.ended_at, show_date=True)}" if isinstance(row.ended_at, datetime) else "Update without a title"
+        f"Update from {eastern(source.ended_at, show_date=True)}"
+        if isinstance(source.ended_at, datetime)
+        else "Update without a title"
     )
 
 
@@ -317,17 +319,7 @@ class Recovery:
 
     @property
     def should_refresh(self) -> bool:
-        return bool(self.maintenance or self.pending or (self.recently_finished and not self.confirmed))
-
-    @property
-    def recently_finished(self) -> bool:
-        finish = self.latest.ended_at
-        return (
-            self.live.ids == self.latest.ids
-            and self.latest.stands == Stands.DONE
-            and isinstance(finish, datetime)
-            and datetime.now(UTC) - finish.replace(tzinfo=UTC) < timedelta(minutes=2)
-        )
+        return bool(self.maintenance or self.pending or self.latest.stands in ACTIVE)
 
 
 def open_form(model: str, number: int, name: str) -> dict[str, Any]:
@@ -432,6 +424,14 @@ class SiteActions(models.Model):
     def action_resume(self) -> None:
         self._check_director()
         self["releases_held"] = False
+
+    def action_testing(self) -> dict[str, Any]:
+        self._check_director()
+        lane = self.env["launchplane.lane"].search([("product_id", "=", self.id), ("lane", "=", "testing")], limit=1)
+        if not lane:
+            message = "Open Administration to check the practice copy."
+            raise UserError(message)
+        return open_form("launchplane.lane", lane.ids[0], "Practice copy")
 
     def action_hotfix(self) -> dict[str, Any]:
         return self._recovery_dialog("hotfix")

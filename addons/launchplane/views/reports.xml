@@ -17,18 +17,20 @@
                     </div>
                     <div groups="base.group_system" class="mb-2">
                         <field name="site_director" invisible="1"/>
+                        <field name="site_expires" invisible="1"/>
                         <div invisible="not public_address">Website · <field name="public_address" widget="url" class="w-auto"/></div>
                         <div invisible="not site_alias">Second address · <field name="site_alias" widget="url" class="w-auto"/></div>
                     </div>
                     <p invisible="not site_live"><strong>Live version</strong> · <field name="site_live"/></p>
                     <p role="status" invisible="not site_progress"><field name="site_progress"/></p>
                     <div class="d-flex align-items-center gap-2 flex-wrap mb-3"
-                         invisible="not (site_hotfix or site_stop or site_retry or site_details or site_requests)">
+                         invisible="not (site_hotfix or site_stop or site_retry or site_details or site_requests or site_testing)">
                         <button name="action_hotfix" type="object" string="Start hotfix" class="btn-primary" invisible="not site_hotfix"/>
                         <button name="action_cancel_rollback" type="object" string="Cancel rollback" invisible="not site_stop"/>
                         <button name="action_retry_rollback" type="object" class="btn-primary" invisible="not site_retry">
                             <field name="site_retry"/>
                         </button>
+                        <button name="action_testing" type="object" string="Open Testing" invisible="not site_testing"/>
                         <button name="action_details" type="object" string="View details" class="btn-link" invisible="not site_details"/>
                         <button name="action_details" type="object" string="Open Requests" invisible="not site_requests"/>
                         <field name="site_details" invisible="1"/>
@@ -102,7 +104,6 @@
             <form><sheet><group><field name="name"/><field name="label"/>
                 <field name="client_id"/><field name="responsible_id"/>
                 <field name="production_use"/>
-                <field name="releases_held"/>
                 <field name="public_address" groups="base.group_system" placeholder="https://example.com"/>
                 <field name="testing_address" groups="base.group_system" placeholder="https://testing.example.com"/>
                 <field name="backup_binding" groups="base.group_system"/>

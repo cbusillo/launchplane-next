@@ -1,4 +1,4 @@
-import { Component, onMounted, onWillDestroy, signal, t, usePlugin, useProps } from "@odoo/owl";
+import { Component, onMounted, onWillDestroy, signal, t, useListener, usePlugin, useProps } from "@odoo/owl";
 import { BusPlugin } from "@bus/services/bus_plugin";
 import { AlertDialog, ConfirmationDialog } from "@web/core/confirmation_dialog/confirmation_dialog";
 import { Dialog } from "@web/core/dialog/dialog";
@@ -147,6 +147,11 @@ function recoveryAction(env, { params }) {
 }
 
 class WorkForm extends FormController {
+    async onPagerUpdate(params) {
+        await super.onPagerUpdate(params);
+        this.reloadSite();
+    }
+
     setup() {
         super.setup();
         if (this.props.resModel === "launchplane.product" && !(this.props.resIds?.length > 1)) {
@@ -160,14 +165,28 @@ class WorkForm extends FormController {
                 return;
             }
             if (record.resModel === "launchplane.product") {
-                await this.model.load({ context: { ...record.context, site_reading: record.resId } }).catch(() => {});
+                try {
+                    await this.model.load({ context: { ...record.context, site_reading: record.resId } });
+                } catch {
+                    record.data["site_check"] = _t("Could not refresh");
+                    record.data["site_progress"] = _t("Could not refresh this site. Try again.");
+                }
             } else if (["waiting", "working"].includes(record.data["stands"])) {
                 await record.safeLoad().catch(() => {});
             }
         }, 150);
-        let timer, unsubscribe;
+        this.reloadSite = refresh;
+        const expire = () => {
+            const data = this.model.root.data;
+            if (data["site_expires"] && data["site_expires"].toMillis() <= Date.now()) {
+                data["site_check"] = _t("Check expired");
+            }
+        };
+        useListener(document, "visibilitychange", () => { expire(); refresh(); });
+        let timer, expiry, unsubscribe;
         onMounted(() => {
             if (this.model.root.resModel === "launchplane.product") {
+                expiry = setInterval(expire, 1000);
                 refresh();
             }
             unsubscribe = bus.subscribe("launchplane.progress", (ids) => {
@@ -183,6 +202,7 @@ class WorkForm extends FormController {
         onWillDestroy(() => {
             unsubscribe?.();
             clearInterval(timer);
+            clearInterval(expiry);
         });
     }
 }
