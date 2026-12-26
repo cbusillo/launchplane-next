@@ -25,6 +25,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
 from cryptography.x509.oid import NameOID
 from docker.models.containers import Container
+from docker.types import EndpointSpec
 
 from launchplane import steps
 from launchplane.act import Cancelled, Lanes, ReleaseWriteCheck, Scope
@@ -476,8 +477,13 @@ def exercise_takeover(base: str) -> None:
         (root / site.product / "production").mkdir(parents=True)
         (root / site.product / "production" / "mail-key").write_text(KEYS["operator"])
         publish(site)
+        # A container guest may not use Swarm's kernel load balancer, so the service's name leads to its container.
         client.services.create(  # pyright: ignore[reportUnknownMemberType]
-            site.images["one"], name=OLD, networks=[INGRESS], env=[f"MAIL_KEY={KEYS['operator']}"]
+            site.images["one"],
+            name=OLD,
+            networks=[INGRESS],
+            env=[f"MAIL_KEY={KEYS['operator']}"],
+            endpoint_spec=EndpointSpec(mode="dnsrr"),
         )
         for _ in range(60):
             if requests.get(site.forms.origin, headers={"Host": ADDRESS}, timeout=10, verify=False).ok:  # noqa: S501
