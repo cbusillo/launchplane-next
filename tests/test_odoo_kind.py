@@ -7,9 +7,10 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
 import pytest
+from pydantic import ValidationError
 
 from launchplane.data_set import DATABASE_NAME
-from launchplane.instance import Mount, Run
+from launchplane.instance import SITE_LANE_VARIABLE, Mount, Run
 from launchplane.job_egress import egress_revision, routes_for
 from launchplane.judge import Kind, Shown
 from launchplane.odoo import CURRENT_SCHEMA, FILES_PATH
@@ -158,6 +159,22 @@ SETTINGS = TK.run.environment
 
 def test_a_product_that_is_no_odoo_starts_as_its_build_says_and_is_checked_by_its_web_answer_alone() -> None:
     assert (Product().run, WITH_DATA.check("web")) == (Run(), Check("web", "/health"))
+
+
+def test_production_settings_stay_out_of_testing_and_away_from_bots_databases_and_the_process() -> None:
+    plain = Product(health_path="/health")
+    website = Product(health_path="/health", production_settings={"MAIL_KEY": "mail"})
+    assert website.settings_revision_for("testing") == plain.settings_revision_for("testing")
+    assert website.settings_revision != plain.settings_revision
+    for refused in (
+        {"single_instance": True},
+        {"database": {"image": "postgres:18"}},
+        {"production_settings": {"PATH": "mail"}},
+        {"production_settings": {"PGPASSWORD": "mail"}},
+        {"production_settings": {SITE_LANE_VARIABLE: "mail"}},
+    ):
+        with pytest.raises(ValidationError):
+            Product.model_validate(website.model_dump() | refused)
 
 
 def test_odoo_looks_for_its_database_in_the_one_database_its_login_may_connect_to() -> None:

@@ -1162,6 +1162,37 @@ def test_data_release_requires_the_exact_snapshot_even_without_a_schema_update(
     assert (proxy.loaded_to(initial.web_address) == old) == bool(reason)
 
 
+def test_a_plain_websites_new_private_values_replace_the_serving_container_of_the_same_build() -> None:
+    original = Product(production_settings={"MAIL_KEY": "mail"}, odoo_bundle="old")
+    selected = original.model_copy(update={"odoo_bundle": "next"})
+    target = LaneBuild(product="site", lane="production", build="site:1", settings_revision=original.settings_revision)
+    lanes, proxy, old = serving(target, product=original)
+    active = proxy.host.instances[old]
+
+    def description(_name: str) -> Product:
+        return selected
+
+    lanes.read_product = description
+    request = target.model_copy(update={"settings_revision": selected.settings_revision})
+
+    result = lanes.move_with_backup(
+        request,
+        GENERATION,
+        1,
+        first(1),
+        backup=(11, lambda _action: None),
+        check_host_backup=lambda: None,
+        original=original,
+        original_instance=active,
+        writes=ReleaseWriteCheck(lambda _: None, lambda _: None),
+    )
+
+    assert result.outcome == Outcome.SWITCHED, result
+    assert old not in proxy.host.instances
+    (now,) = proxy.host.instances.values()
+    assert (now.build, now.settings_revision) == (target.build, selected.settings_revision)
+
+
 @pytest.mark.parametrize("destination", ["accepted", "refused", "unread_after_restart"])
 def test_same_build_settings_require_the_private_check_and_restore_the_old_bundle_on_refusal(
     destination: str, monkeypatch: pytest.MonkeyPatch

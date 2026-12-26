@@ -177,13 +177,14 @@ class Site(models.Model):
             site.site_director = director
             site.site_alias = f"https://{description.production_alias}" if description.production_alias else False
             keys: list[str] = []
-            if director and (odoo := description.odoo):
-                for key in sorted(odoo.production_key_names):
+            for key in sorted(description.private_names) if director else ():
+                usage = ""
+                if odoo := description.odoo:
                     service = odoo.production_destinations.get(key)
                     usage = service.endpoint.hostname if service and service.endpoint else ""
                     if odoo.production_jobs and key in odoo.production_jobs.settings.values():
                         usage = usage or "Scheduled jobs"
-                    keys.append(f"{key} · {usage}" if usage else key)
+                keys.append(f"{key} · {usage}" if usage else key)
             site.site_keys = "\n".join(keys)
 
     @api.depends_context("site_reading", "uid")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]

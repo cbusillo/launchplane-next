@@ -171,6 +171,52 @@ def test_web_and_production_jobs_read_the_same_selected_private_version(tmp_path
         assert account in host.secrets_seen()
 
 
+def test_only_a_plain_websites_production_gets_its_private_values(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LAUNCHPLANE_ODOO_SETTINGS_DIR", str(tmp_path / "versions"))
+    monkeypatch.setenv("LAUNCHPLANE_PRODUCTION_SETTINGS_DIR", str(tmp_path / "operator"))
+    website = Product(production_settings={"MAIL_KEY": "mail"})
+    delivered = {"operator": tmp_path / "operator" / TARGET.product / "production", "saved": tmp_path / "versions" / TARGET.product}
+    delivered["operator"].mkdir(parents=True)
+    (delivered["operator"] / "mail").write_text("fixture-operator\n")
+    (delivered["saved"] / "next").mkdir(parents=True)
+    (delivered["saved"] / "next" / "mail").write_text("fixture-saved")
+
+    def start(where: str, version: str | None) -> tuple[dict[str, str], frozenset[str]]:
+        docker = RecordingDocker()
+        host = ContainerHost(docker.as_client(), "test")
+        monkeypatch.setattr(host.images, "ensure", Mock())
+        run = website.model_copy(update={"odoo_bundle": version}).run_for(where)
+        target = TARGET.model_copy(update={"lane": where, "run": run})
+        host.prepare_build(target)
+        host.start_instance(target, WEB, None)
+        return given_to(docker, WEB), ContainerHost(docker.as_client(), "test").read_secrets()
+
+    for bundle, value in ((None, "fixture-operator"), ("next", "fixture-saved")):
+        environment, secrets = start("production", bundle)
+        assert environment["MAIL_KEY"] == value
+        assert value in secrets
+    for lane in ("testing", "preview-1"):
+        environment, secrets = start(lane, None)
+        assert "MAIL_KEY" not in environment
+        assert not secrets
+
+
+def test_a_missing_private_value_stops_a_plain_website_before_anything_starts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LAUNCHPLANE_ODOO_SETTINGS_DIR", str(tmp_path / "versions"))
+    monkeypatch.setenv("LAUNCHPLANE_PRODUCTION_SETTINGS_DIR", str(tmp_path / "operator"))
+    (tmp_path / "versions" / TARGET.product / "next").mkdir(parents=True)
+    docker = RecordingDocker()
+    host = ContainerHost(docker.as_client(), "test")
+    monkeypatch.setattr(host.images, "ensure", Mock())
+    for bundle in (None, "next"):
+        website = Product(production_settings={"MAIL_KEY": "mail"}, odoo_bundle=bundle)
+        target = TARGET.model_copy(update={"lane": "production", "run": website.run_for("production")})
+        with pytest.raises(ContainerHostRefused, match="mail"):
+            host.prepare_build(target)
+
+
 def test_a_hosts_restart_does_not_expose_logs_from_a_private_odoo_container(monkeypatch: pytest.MonkeyPatch) -> None:
     host = ContainerHost(RecordingDocker().as_client(), "test")
     mounted = Mock(labels={container_host.ODOO_PRIVATE_VOLUME: "owned-private-volume"})
