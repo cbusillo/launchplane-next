@@ -42,8 +42,6 @@ from .requests import MoveRequest, records
 from .reviews import ReleaseReview, client_reviews, current_review
 from .rollback import signed_in_director
 
-SHOWN_CHANGES = 3
-
 
 def actionable(review: ReleaseReview) -> bool:
     return bool(review and not review.decision and (review.temporary_hotfix or not review_expired(review)))
@@ -62,43 +60,34 @@ def site_backups(env: api.Environment, number: JsonValue) -> Reply:
             guest = host.open_guest_backup()
             if not guest:
                 return Reply(status=503, body=None)
-            found = sorted(guest.archives(), key=lambda item: item.ctime, reverse=True)
-            copies = [
-                datetime.fromtimestamp(item.ctime, UTC)
-                for item in found
-                if item.size > 0 and item.verification and item.verification.state == "ok"
-            ]
-            dates = "\n".join(recovery.eastern(at, show_date=True) for at in copies[:3])
-            return Reply(status=200, body=f"The backup server checked these copies and found no damage.\n{dates}" if dates else "")
+            newest = max((archive.ctime for archive in guest.archives() if archive.size > 0), default=0)
+            return Reply(status=200, body=newest)
     except GuestBackupError, OSError:
         return Reply(status=503, body=None)
 
 
-def backups(site: Product, snapshot: inventory.Snapshot | None) -> str:
+def last_backup(site: Product, snapshot: inventory.Snapshot | None) -> str:
     try:
         answer = call_operation(site.env, "site_backups", {"product": site.ids[0]}, seconds=15)
     except OperationsUnavailable:
-        return "Could not check backups."
+        return "Could not read its backups"
     if answer.status != HTTPStatus.OK:
-        return "Could not check backups."
-    if isinstance(answer.body, str):
-        return answer.body or "No server backup has passed the check."
+        return "Could not read its backups"
+    if isinstance(answer.body, int):
+        when = recovery.eastern(datetime.fromtimestamp(answer.body, UTC)).removesuffix(" ET")
+        return f"Backed up {when if ' at ' in when else f'today at {when}'}" if answer.body else "No backup found"
     if not site.backup_binding:
         return ""
     result = describe_backup(str(site.backup_binding), snapshot.production_subjects.get(site.ids[0]) if snapshot else None)
     if not result["backup"]:
         return result.get("backup_reason") or result["backup_status"]
-    return f"Main server · {result['backup']} · {result['backup_status'] or 'This backup matches the live data.'}"
+    return f"{'Last backup' if result['backup_status'] else 'Backed up'} {result['backup']}"
 
 
 def describe_update(release: dict[str, Any]) -> str:
-    changes = str(release.get("changes") or "").splitlines()
-    if not release.get("newest"):
+    if not release.get("run"):
         return str(release["blocked"])
-    if not changes:
-        return "A new version is ready.\nLaunchplane can't tell what's new in it."
-    more = [f"And {len(changes) - SHOWN_CHANGES} more."] if len(changes) > SHOWN_CHANGES else []
-    return "\n".join(("A new version is ready.", *changes[:SHOWN_CHANGES], *more))
+    return "\n".join(f"• {change}" for change in str(release["changes"]).splitlines())
 
 
 def steps(job: MoveRequest) -> str:
@@ -157,7 +146,7 @@ class Site(models.Model):
     site_now = fields.Char(compute="_compute_site", groups="base.group_system")
     site_unread = fields.Char(compute="_compute_check", groups="base.group_system")
     site_update = fields.Text(compute="_compute_update", groups="base.group_system")
-    site_update_ready = fields.Boolean(compute="_compute_update", groups="base.group_system")
+    site_update_run = fields.Char(compute="_compute_update", groups="base.group_system")
     site_update_request = fields.Integer(compute="_compute_update", groups="base.group_system")
     site_alias = fields.Char(compute="_compute_check", groups="base.group_system")
     site_keys = fields.Text(compute="_compute_check", groups="base.group_system")
@@ -181,7 +170,7 @@ class Site(models.Model):
     site_hotfix = fields.Boolean(compute="_compute_site")
     site_stop = fields.Boolean(compute="_compute_site")
     site_retry = fields.Char(compute="_compute_site")
-    site_backups = fields.Text(compute="_compute_site")
+    site_backup = fields.Char(compute="_compute_site")
     site_age = fields.Char(compute="_compute_site")
     site_refresh = fields.Boolean(compute="_compute_site")
     site_pending_key = fields.Boolean(compute="_compute_site")
@@ -218,13 +207,14 @@ class Site(models.Model):
         row = latest_public_checks(self.env, [number]).get(number)
         if not target or not row or not same_target(row, target) or not row.observed:
             return "Not checked yet"
+        at = recovery.eastern(row.observed).removesuffix(" ET")
         if not fresh_observation(row.observed, datetime.now(UTC)):
-            return f"Checks stopped at {recovery.eastern(row.observed)}"
+            return f"Checks stopped at {at}"
         restarted = self._last_restart().ended_at
         if isinstance(restarted, datetime) and row.observed < restarted:
             return "Checking after the restart"
         state = {Outcome.HEALTHY: "Up", Outcome.DOWN: "Down"}.get(Outcome(row.outcome), "Could not check")
-        return f"{state} · Checked {recovery.eastern(row.observed)}"
+        return f"{state} · Checked {at}"
 
     def _last_restart(self) -> MoveRequest:
         return records(self.env, MoveRequest).search(
@@ -250,7 +240,7 @@ class Site(models.Model):
                 if not values["site_progress"] and not values["site_live"]:
                     values["site_progress"] = recovery.LIVE_UNKNOWN
                 if director:
-                    values["site_backups"] = backups(product, snapshot)
+                    values["site_backup"] = last_backup(product, snapshot)
                 shown = [number for number in (values["site_running"], values["site_return"]) if number]
                 values["site_updates"] |= records(self.env, MoveRequest).browse(shown)
             site.update(values)
@@ -260,12 +250,12 @@ class Site(models.Model):
         for site in self:
             director = bool(request and signed_in_director())
             site.site_update = "Checking for a new version…" if director else False
-            site.site_update_ready = site.site_update_request = False
+            site.site_update_run = site.site_update_request = False
             if director and self.env.context.get("site_update_reading") == site.id:  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
                 release = read_release(records(self.env, Product).browse(site.ids))
                 working = records(self.env, MoveRequest).browse(release.get("request_id") or [])
                 site.site_update = False if working.lane == "production" else describe_update(release)
-                site.site_update_ready = bool(release.get("run"))
+                site.site_update_run = release.get("run")
                 site.site_update_request = working.id
 
     def _visible_version(self, product: Product, snapshot: inventory.Snapshot) -> dict[str, Any]:

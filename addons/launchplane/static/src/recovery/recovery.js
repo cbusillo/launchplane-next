@@ -182,11 +182,11 @@ class WorkForm extends FormController {
             update = asked;
             let values;
             try {
-                [values] = await orm.silent.read("launchplane.product", [id], ["site_update", "site_update_ready", "site_update_request"], {
+                [values] = await orm.silent.read("launchplane.product", [id], ["site_update", "site_update_run", "site_update_request"], {
                     context: { site_update_reading: id },
                 });
             } catch {
-                values = { site_update: _t("Launchplane can't tell if a new version is ready. Reload this page."), site_update_ready: false, site_update_request: 0 };
+                values = { site_update: _t("Launchplane can't tell if a new version is ready. Reload this page."), site_update_run: false, site_update_request: 0 };
             }
             if (update === asked) {
                 delete values.id;
@@ -216,8 +216,8 @@ class WorkForm extends FormController {
             if (!("site_update" in this.model.root.data)) {
                 return;
             }
-            const { site_running, site_review, site_work, releases_held } = this.model.root.data;
-            const state = [site_running, site_review, site_work, releases_held].join();
+            const { site_running, site_review, site_work } = this.model.root.data;
+            const state = [site_running, site_review, site_work].join();
             update.state ??= state;
             if (update.id !== id || update.state !== state) {
                 void lookForUpdate(id, state);

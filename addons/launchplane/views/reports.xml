@@ -26,15 +26,24 @@
                         <div invisible="not public_address">Website · <field name="public_address" widget="url" class="w-auto"/></div>
                         <div invisible="not site_alias">Second address · <field name="site_alias" widget="url" class="w-auto"/></div>
                     </div>
-                    <p invisible="not site_live">Running the <strong><field name="site_live"/></strong></p>
+                    <p invisible="not site_live and not site_backup">
+                        <strong invisible="not site_live"><field name="site_live"/></strong>
+                        <span invisible="not site_live or not site_backup"> · </span>
+                        <field name="site_backup" invisible="not site_backup" groups="base.group_system"
+                               decoration-warning="site_backup and ('Last backup' in site_backup or 'No backup' in site_backup)"/>
+                    </p>
                     <p role="status" invisible="not site_progress"><field name="site_progress"/></p>
-                    <div groups="base.group_system" class="mb-3" role="status" invisible="not site_update">
+                    <div groups="base.group_system" class="mb-3" role="status" invisible="not site_update or site_update_run">
                         <field name="site_update" class="mb-2"/>
-                        <field name="site_update_ready" invisible="1"/>
-                        <button name="action_release_update" type="object" string="Release an update" class="btn-primary"
-                                invisible="not site_update_ready"/>
                         <field name="site_update_request" invisible="1"/>
                         <button name="action_update_progress" type="object" string="View progress" invisible="not site_update_request"/>
+                    </div>
+                    <div groups="base.group_system" class="alert alert-info" role="status" invisible="not site_update_run">
+                        <strong>New version ready</strong>
+                        <field name="site_update" class="mb-2"/>
+                        <field name="site_update_run" invisible="1"/>
+                        <button name="action_release_update" type="object" string="Release" class="btn-primary"
+                                context="{'seen_run': site_update_run}" invisible="releases_held"/>
                     </div>
                     <div class="d-flex align-items-center gap-2 flex-wrap mb-3"
                          invisible="not (site_hotfix or site_stop or site_retry or site_details or site_requests or site_testing)">
@@ -108,11 +117,6 @@
                                 <button name="action_power" type="object" string="More power"/>
                                 <span class="text-muted">Lets the site keep up with more visitors at once.</span>
                             </div>
-                        </page>
-                        <page class="px-1 px-md-3 text-wrap" string="Backups" name="backups" groups="base.group_system" invisible="not site_director">
-                            <p>Going back keeps today’s data. You can’t restore a backup from this page.</p>
-                            <field name="site_backups" invisible="not site_backups"/>
-                            <p invisible="site_backups or not site_read">No checked backups to show.</p>
                         </page>
                         <page class="px-1 px-md-3 text-wrap" string="Passwords and keys" name="keys" groups="base.group_system" invisible="not site_keys">
                             <p invisible="not site_pending_key"><field name="site_pending_key" invisible="1"/>A saved key change is waiting.</p>

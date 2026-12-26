@@ -332,6 +332,10 @@ def notified_outcomes(row: PublicCheck) -> set[str]:
     return set((row.notified_outcome or "").split(",")) & {Outcome.DOWN, Outcome.STUCK}
 
 
+def serving_name(move: MoveRequest) -> str:
+    return move["site_note"] or f"the {move['site_title']} version"
+
+
 def live_release_title(env: api.Environment, number: int, generation: str | None) -> str:
     if generation is None:
         return ""
@@ -884,7 +888,7 @@ def product_row(
             else lane_surface(check, unread, move, lane_data, failed)
         )
         cards[name] = lane_card(product, name, check, surface, private=description.single_instance)
-        cards[name]["serving"] = (serving["site_note"] or serving["site_title"]) if serving and check and check.serving else ""
+        cards[name]["serving"] = serving_name(serving) if serving and check and check.serving else ""
 
     testing, production = cards.pop("testing"), cards.pop("production")
     details = product.sudo() if is_watch_viewer(product.env) else product
