@@ -1,3 +1,5 @@
+from datetime import UTC, datetime
+from io import BytesIO
 from unittest.mock import Mock
 
 import pytest
@@ -67,6 +69,7 @@ class Website:
         item.remove.side_effect = remove
         item.stop.side_effect = stop
         item.start.side_effect = start
+        item.logs.side_effect = lambda **_kw: BytesIO(b"")  # pyright: ignore[reportUnknownLambdaType]
         return item
 
     def find(self, name: str) -> Mock | None:
@@ -146,6 +149,26 @@ def test_an_interruption_finishes_the_one_replacement(interruption: str) -> None
     assert site.proxy.loaded_to(ADDRESS) == NAME
     assert site.parts == [site.find(NAME)]
     assert site.original not in site.parts
+
+
+def test_the_restart_keeps_the_numbers_from_the_log_it_replaces() -> None:
+    site = Website()
+    line = b' 2026-12-26 10:00:00,000 1 INFO shop odoo.http.server: - "GET /customer HTTP/1.1" 200 1 2 2.0 1.0 rw'
+    site.original.logs.side_effect = lambda **_kw: BytesIO(  # pyright: ignore[reportUnknownLambdaType]
+        datetime.now(UTC).isoformat().encode() + line
+    )
+    assert site.restart().outcome == MaintenanceOutcome.ENDED
+    assert site.plan.before
+    assert site.plan.before.traffic.slow == 1
+    assert Restart.model_validate(site.plan.model_dump(mode="json")) == site.plan
+    assert "customer" not in site.plan.model_dump_json()
+
+
+def test_an_unreadable_log_never_stops_a_restart() -> None:
+    site = Website()
+    site.original.logs.side_effect = APIError("No log.")
+    assert site.restart().outcome == MaintenanceOutcome.ENDED
+    assert site.plan.before is None
 
 
 def test_a_shortage_leaves_the_website_open() -> None:

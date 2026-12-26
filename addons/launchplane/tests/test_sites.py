@@ -405,4 +405,69 @@ class TestSites(TransactionCase):
                 self.assertTrue(refused["blocked"])
                 with cast(TestCase, self).assertRaises(UserError):
                     refused.action_apply()
-        self.assertEqual(powered.power_for_director(self.env(user=self.client.ids[0]), site.id).status, HTTPStatus.FORBIDDEN)
+        reads = powered.read_serving_web(self.env(user=self.client.ids[0]), site.id, MagicMock())
+        self.assertEqual(reads.status, HTTPStatus.FORBIDDEN)
+
+    def test_why_is_it_slow_names_the_period_it_saw_and_keeps_the_hour_before_a_restart(self) -> None:
+        site: Any = self._live_odoo_site()
+        slow = import_module("odoo.addons.launchplane.site_slow")
+        now = datetime.now(UTC)
+        traffic = slow.Traffic(requests=10, slow=4, slow_elapsed=20_000, slow_sql=18_000)
+        started = now - timedelta(minutes=20)
+        reading = slow.Slowness(read_at=now, since=started, hour=traffic, day=traffic, worst_at=started, worst=traffic)
+        before = slow.Restart(before={"since": now - timedelta(hours=1), "traffic": traffic})
+        self.env["launchplane.request"].create(
+            [
+                {
+                    "product_id": site.id,
+                    "product": site.name,
+                    "work": Work.RESTART,
+                    "lane": "production",
+                    "stands": "done",
+                    "applied_settings": before.model_dump(mode="json"),
+                }
+            ]
+        )
+
+        def opened(body: object, status: HTTPStatus = HTTPStatus.OK) -> dict[str, str]:
+            reader = MagicMock(return_value=self.sites.Reply(status=status, body=body))
+            with (
+                patch.multiple(self.recovery, request=True, signed_in_director=lambda: True),
+                patch.multiple(slow, call_operation=reader),
+            ):
+                context = site.action_slow()["context"]
+            return {name.removeprefix("default_"): text for name, text in context.items()}
+
+        shown = opened(reading.model_dump(mode="json"))
+        self.assertIn(self.recovery.eastern(started, show_date=True), shown["hour"])
+        self.assertNotIn("day", shown)
+        self.assertTrue(shown["worst"] and shown["before"])
+        whole = opened(reading.model_copy(update={"since": now - timedelta(days=2)}).model_dump(mode="json"))
+        self.assertTrue(whole["day"])
+        self.assertNotIn("seen", whole)
+        self._restart(site, stands="failed")
+        unread = opened(None, HTTPStatus.SERVICE_UNAVAILABLE)
+        self.assertEqual(unread["before"], shown["before"])
+        self.assertNotIn("hour", unread)
+        self.assertFalse(self.env["launchplane.site.slow"].search_count([]))
+
+    def test_the_answer_offers_power_only_to_a_full_site_and_never_calls_errors_fine(self) -> None:
+        slow = import_module("odoo.addons.launchplane.site_slow")
+        now = datetime.now(UTC)
+
+        def answer(**counts: int) -> str:
+            traffic = slow.Traffic(**counts)
+            worst = traffic if traffic.slow else None
+            return slow.answer(
+                slow.Slowness(read_at=now, since=now - timedelta(days=2), hour=traffic, day=traffic, worst_at=now, worst=worst)
+            )
+
+        full = answer(requests=80, slow=80, elapsed=290_000, slow_elapsed=290_000)
+        heavy = answer(requests=80, slow=1, elapsed=9_000, slow_elapsed=5_000)
+        self.assertIn("More power can help", full)
+        self.assertNotIn("More power can help", heavy)
+        calm = answer(requests=80)
+        self.assertIn("fine", calm)
+        self.assertNotIn("fine", answer(requests=80, server_errors=80))
+        self.assertIn("Restart", answer())
+        self.assertNotIn("Restart", answer(unreadable=80))

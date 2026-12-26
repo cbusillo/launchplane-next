@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from contextlib import closing
 from http import HTTPStatus
 from typing import Any, cast
@@ -5,11 +6,12 @@ from typing import Any, cast
 from docker.errors import DockerException
 from odoo import api, fields, models
 from odoo.exceptions import UserError
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
+from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import ContainerHostError
 from launchplane.instance import InstanceState
-from launchplane.power import WebPower, plain_memory, plain_pages, read_power
+from launchplane.power import WebPower, plain_memory, plain_pages
 from launchplane.proxy import ProxyError
 from launchplane.secret_boundary import JsonValue
 from launchplane.sizing import Limit
@@ -30,7 +32,7 @@ FULL = "This server has no more room for this site. Move the site to a bigger se
 AT_LIMIT = "This site can already use everything its server has. A faster server is the way to give it more."
 
 
-def power_for_director(env: api.Environment, number: JsonValue) -> Reply:
+def read_serving_web(env: api.Environment, number: JsonValue, read: Callable[[ContainerHost, str], BaseModel]) -> Reply:
     if not is_director(env) or type(number) is not int:
         return Reply(status=HTTPStatus.FORBIDDEN, body=None)
     product = records(env, Product).browse(number)
@@ -43,7 +45,7 @@ def power_for_director(env: api.Environment, number: JsonValue) -> Reply:
             web = serving_lane(host, source.proxy(host), product, "production").active
             if not web or web.state != InstanceState.RUNNING or web.is_update:
                 return Reply(status=HTTPStatus.SERVICE_UNAVAILABLE, body=None)
-            return Reply(status=HTTPStatus.OK, body=read_power(host, web.container).model_dump())
+            return Reply(status=HTTPStatus.OK, body=read(host, web.container).model_dump(mode="json"))
     except ContainerHostError, DockerException, OSError, ProxyError, ValueError:
         return Reply(status=HTTPStatus.SERVICE_UNAVAILABLE, body=None)
 

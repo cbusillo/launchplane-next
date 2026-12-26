@@ -550,6 +550,16 @@ class ContainerHost:
         except ContainerHostError, ValidationError:
             return None
 
+    def observe_memory(self, name: str) -> tuple[int, int] | None:
+        root = "/sys/fs/cgroup"
+        try:
+            with attempting("Reading container memory", self.address):
+                answer = self.command_result_in(name, ["cat", f"{root}/memory.current", f"{root}/memory.peak"])
+            current, peak = (int(value) // MIB for value in answer.output.split())
+        except ContainerHostError, ValueError:
+            return None
+        return current, peak
+
     # One pass over one lane, or over every lane: each container is listed once and described, and that list says what
     # each one holds.
     def read(self, lane: Lane | None = None) -> OnHost:

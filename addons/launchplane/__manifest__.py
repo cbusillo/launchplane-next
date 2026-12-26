@@ -53,6 +53,7 @@
         "views/decisions.xml",
         "views/release_reviews.xml",
         "views/site_power.xml",
+        "views/site_slow.xml",
         "views/release_start.xml",
         "views/merges.xml",
         "views/preview_idle.xml",
