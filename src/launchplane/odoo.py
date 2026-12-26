@@ -185,6 +185,11 @@ parameters = env["ir.config_parameter"].sudo()
 if parameters.get_str("database.is_neutralized") != "True":
     raise SystemExit("The restored database has not been neutralized.")
 
+for site in public_websites():
+    bundle = site.with_context(website_id=site.id).env["ir.qweb"]._get_asset_bundle("web.assets_frontend", js=False)
+    bundle.preprocess_css()
+    if bundle.css_errors:
+        raise SystemExit("web.assets_frontend: Odoo could not build the website stylesheet.")
 credential = re.compile(settings["credential_pattern"], re.I)
 local_keys = {"database.secret"}
 parameter_problem = any(
@@ -617,9 +622,15 @@ if store.is_symlink():
 PUBLIC_PICTURES: Final = """\
 def public_binary(site, attachment):
     model, number, field = attachment.res_model, attachment.res_id, attachment.res_field
+    if model == "ir.ui.menu" and field == "web_icon_data":
+        menu = env[model].browse(number).exists()
+        return menu and bytes(menu._compute_web_icon_data(menu.web_icon) or b"") == bytes(attachment.raw)
+    if model == "ir.module.module":
+        return attachment.type == "url" and not field and bool(env[model].browse(number).exists())
     if model in ("website", "res.company") and field:
         return (number == site.id and field in ("logo", "favicon", "social_default_image") if model == "website"
-                else number == site.company_id.id and field == "logo_web")
+                else number == site.company_id.id and field in site.company_id._fields
+                and field in ("logo_web", "favicon", "appbar_image", "background_image"))
     if model in ("website.page", "ir.ui.view") and not field:
         page_field = "id" if model == "website.page" else "view_id"
         return attachment.public and bool(rows("website.page").with_context(website_id=site.id).search_count([
@@ -679,6 +690,29 @@ def picture_digest(picture):
     data = bytes(picture.raw) if picture.raw else b""
     return hashlib.sha256(data).hexdigest() if guess_mimetype(data).startswith("image/") else None
 
+def theme_files(site, private, observed):
+    site = site.with_context(website_id=site.id)
+    def keep(item):
+        if (item.id not in private and not item.res_id and not item.res_field and item.type == "binary"
+            and (not item.website_id or item.website_id == site) and item.res_model in (False, "ir.attachment")):
+            observed[str(item.id)] = hashlib.sha256(bytes(item.raw)).hexdigest()
+            return True
+    assets = env["ir.asset"].search([("website_id", "=", site.id), ("directive", "=", "replace")])
+    paths = [a.path for a in assets if a.path.startswith("/_custom/") and a.target and a.path.endswith(a.target)]
+    for style in site.env["website.assets"]._get_custom_attachment(paths, "in"):
+        if not style.res_model and style.name == style.url.rsplit("/", 1)[-1] and style.mimetype.startswith("text/"):
+            keep(style)
+    ids = {int(m[1]) for url in site._get_font_urls() if (m := re.match(r"/web/content/([0-9]+)/", url))}
+    for family in attachments.browse(ids).exists():
+        if not (family.public and family.mimetype == "text/css" and keep(family)):
+            continue
+        for ref in re.findall(r"/web/content/([a-zA-Z0-9_.]+)/", family.raw.decode()):
+            face = attachments.browse(int(ref)).exists() if ref.isdigit() else env.ref(ref, raise_if_not_found=False)
+            if (face and face._name == "ir.attachment" and face.public and face.mimetype.startswith("font/")
+                and bytes(face.raw)[:4] in (b"wOF2", b"wOFF", b"OTTO", bytes([0, 1, 0, 0]))
+                and (face.original_id == family or (face.url or "").startswith(f"/web/font/{face.id}/"))):
+                keep(face)
+
 def public_pictures():
     public = env.ref("base.public_user")
     custom = product_pictures(sites)
@@ -691,6 +725,8 @@ def public_pictures():
     env.cr.execute("SELECT res_model, res_id, res_field FROM ir_attachment WHERE res_field <> '' GROUP BY 1,2,3 HAVING count(*) > 1")
     ambiguous = set(env.cr.fetchall())
     observed = {}
+    for site in sites:
+        theme_files(site, private_files, observed)
     for attachment in attachments.search(["|", ("type", "=", "url"), ("mimetype", "=like", "image/%")]):
         model = attachment.res_model or ""
         key = model, attachment.res_id, attachment.res_field
