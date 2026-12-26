@@ -25,8 +25,7 @@
     }
 
     :is(.o_control_panel_main_buttons, .o_statusbar_buttons, .modal .modal-footer) :is(.btn-primary, .btn-secondary),
-    .o_statusbar_buttons .dropdown-toggle-split,
-    .lp_home_fact button {
+    .o_statusbar_buttons .dropdown-toggle-split {
         @include lp-action;
     }
 
@@ -39,8 +38,7 @@
         }
     }
 
-    :is(.o_control_panel_main_buttons, .o_statusbar_buttons, .modal .modal-footer) .btn-primary,
-    .lp_home_fact .lp_home_primary {
+    :is(.o_control_panel_main_buttons, .o_statusbar_buttons, .modal .modal-footer) .btn-primary {
         @include lp-primary-action;
     }
 }

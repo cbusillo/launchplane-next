@@ -1,6 +1,6 @@
 from contextlib import suppress
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Any, Literal, cast
 
 from odoo import fields, models
@@ -70,7 +70,11 @@ def version(row: MoveRequest, *, observed_build: str = "") -> str:
             order="ended_at desc, id desc",
             limit=1,
         )
-    return release_title(source) or build.rsplit(":", 1)[-1][:12]
+    return release_title(source) or (
+        f"Update from {eastern(source.ended_at, show_date=True)}"
+        if isinstance(source.ended_at, datetime)
+        else "Update without a title"
+    )
 
 
 def production_version(row: MoveRequest) -> str:
@@ -146,12 +150,12 @@ def work_line(row: MoveRequest, *, serving: bool = False) -> str:
         if isinstance(row.cancel_asked_at, datetime) and not row.cancel_refused and row.stands in ACTIVE:
             return f"Asked to stop at {eastern(row.cancel_asked_at)}. The request has not stopped yet."
         visible = row.sudo(flag=False)
-        reason = "Releases are on hold." if visible.wait_reason == RELEASE_HELD else visible.wait_reason or visible.client_progress
+        reason = "Updates are paused." if visible.wait_reason == RELEASE_HELD else visible.wait_reason or visible.client_progress
         return f"{reason} ({visible.next_actor})" if visible.next_actor else str(reason)
     if not serving and isinstance(row.release_pause_observed_at, datetime):
         return f"Visitors have seen “Back soon” since {eastern(row.release_pause_observed_at)} while the site updates."
     if row.release_switch_sent:
-        return "Opening the site and checking that it answers."
+        return "Checking that visitors can open the site."
     backup = "The site is open while the backup runs." if serving else "Backing up before changing versions."
     return backup if row.release_backup_task else "Preparing the update."
 
@@ -236,12 +240,12 @@ def maintenance_request(owner: MoveRequest, latest: MoveRequest) -> MoveRequest:
     return owner
 
 
-REPLACE_THIS_BUILD = "Put a fix that keeps today's data on Testing. Once it passes its checks, start a hotfix."
+REPLACE_THIS_BUILD = "Try a fix that keeps today's data on the practice copy. Once it passes its checks, start a hotfix."
 
 
 def offline_guidance(row: MoveRequest, *, handover: bool) -> tuple[str, bool]:
     if handover:
-        return "No tested fix is ready. Put a fix on Testing and let it pass its checks.", True
+        return "No tested fix is ready. Check a fix on the practice copy first.", True
     if not row:
         return "Open Requests to check why production is in maintenance.", False
     if planned(row) or (committed_release(row) and row.stands in ACTIVE and not row.needs_operator):
@@ -267,14 +271,14 @@ def outcome_line(row: MoveRequest, live: MoveRequest, confirmed_at: datetime | N
     rollback = bool(row["rollback_to_id"])
     if not is_recovery_request(row):
         return "Production change failed." if recovery_failed(row) else ""
-    action = "Rollback" if rollback else "Hotfix"
+    action = "Going back" if rollback else "Hotfix"
     if recovery_failed(row):
         previous = row["rollback_of_id"] or row["release_review_id"]["baseline_id"]
         reason = request_problem(
             "Release failed", row, failure_summary=True, target=version(row), previous=version(previous) if previous else ""
         ).reason
         if rollback and not maintenance and confirmed_at and live == previous:
-            return f"Rollback failed. {reason} {version(live)} is still live."
+            return f"Couldn't go back. {reason} {version(live)} is still live."
         closed = rollback and maintenance and not row.release_switch_sent and failed_to_reopen(row)
         return (
             f"Site closed. Retry {version(previous)} or start a tested hotfix. {reason}" if closed else f"{action} failed. {reason}"
@@ -315,17 +319,7 @@ class Recovery:
 
     @property
     def should_refresh(self) -> bool:
-        return bool(self.maintenance or self.pending or (self.recently_finished and not self.confirmed))
-
-    @property
-    def recently_finished(self) -> bool:
-        finish = self.latest.ended_at
-        return (
-            self.live.ids == self.latest.ids
-            and self.latest.stands == Stands.DONE
-            and isinstance(finish, datetime)
-            and datetime.now(UTC) - finish.replace(tzinfo=UTC) < timedelta(minutes=2)
-        )
+        return bool(self.maintenance or self.pending or self.latest.stands in ACTIVE)
 
 
 def open_form(model: str, number: int, name: str) -> dict[str, Any]:
@@ -334,30 +328,6 @@ def open_form(model: str, number: int, name: str) -> dict[str, Any]:
 
 class LaneRecovery(models.Model):
     _inherit = "launchplane.lane"
-
-    recovery_can_rollback = fields.Boolean(compute="_compute_recovery")
-    recovery_can_hotfix = fields.Boolean(compute="_compute_recovery")
-    recovery_can_stop = fields.Boolean(compute="_compute_recovery")
-    recovery_retry_label = fields.Char(compute="_compute_recovery")
-    recovery_live = fields.Char(compute="_compute_recovery")
-    recovery_health = fields.Char(compute="_compute_recovery")
-    recovery_health_good = fields.Boolean(compute="_compute_recovery")
-    recovery_progress = fields.Char(compute="_compute_recovery")
-    recovery_request_id = fields.Many2one("launchplane.request", compute="_compute_recovery")
-    recovery_hide_version = fields.Boolean(compute="_compute_recovery")
-    recovery_refresh = fields.Boolean(compute="_compute_recovery")
-    recovery_open_testing = fields.Boolean(compute="_compute_recovery")
-    recovery_open_requests = fields.Boolean(compute="_compute_recovery")
-    recovery_held = fields.Boolean(compute="_compute_recovery")
-    recovery_secrets_waiting = fields.Boolean(compute="_compute_secrets_waiting", groups="base.group_system")
-
-    def _compute_secrets_waiting(self) -> None:
-        for lane in self:
-            lane.recovery_secrets_waiting = bool(lane["lane"] == "production" and lane["product_id"]["production_secrets_waiting"])
-
-    def action_recovery_production_secrets(self) -> dict[str, object]:
-        self.ensure_one()
-        return self["product_id"].action_production_secrets()
 
     def _recovery(self) -> Recovery:
         product = self["product_id"].sudo()
@@ -403,7 +373,7 @@ class LaneRecovery(models.Model):
             hotfix = tested if tested and can_replace_with(closed, tested.build) else None
         retry_label = ""
         if pending and release_can_retry(pending):
-            retry_label = "this release"
+            retry_label = "this update"
         elif closed and closed.ids == pending.ids and rollback_can_retry(pending):
             retry_label = version(pending["rollback_of_id"])
         elif not pending and live and fresh and fresh.serving and jobs_off(fresh) and release_can_retry(live):
@@ -432,78 +402,36 @@ class LaneRecovery(models.Model):
             retry_label,
         )
 
-    def _compute_recovery(self) -> None:
-        computed = self.env.registry.field_computed[self._fields["recovery_live"]]  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
-        for lane in self:
-            values: dict[str, Any] = {field.name: False for field in computed}  # pyright: ignore[reportUnknownVariableType]
-            if request and signed_in_director() and lane["lane"] == "production" and lane["product_id"]:
-                reading = lane._recovery()
-                live, latest = reading.live, reading.latest
-                confirmed = reading.confirmed
-                route = f"Live now: {production_version(live)}" if live and confirmed else LIVE_UNKNOWN
-                recovered = bool(confirmed and reading.recently_finished)
-                health = ""
-                if recovered and confirmed:
-                    health = f"Back online. Checked at {eastern(confirmed)}."
-                elif reading.maintenance and not (planned(latest) and latest.release_pause_observed_at):
-                    health = SITE_OFFLINE
-                elif reading.down:
-                    health = "Down. The site is not answering."
-                line = progress(latest, live, confirmed, reading.maintenance) if latest else ""
-                if reading.maintenance_next_step:
-                    line = f"{line} {reading.maintenance_next_step}".strip()
-                values.update(
-                    recovery_live=route,
-                    recovery_health=health,
-                    recovery_health_good=bool(recovered),
-                    recovery_hide_version=reading.maintenance or (not confirmed and planned(latest)),
-                    recovery_progress=line,
-                    recovery_request_id=(latest if line else live).id,
-                    recovery_can_rollback=bool(reading.rollback),
-                    recovery_can_hotfix=bool(reading.hotfix),
-                    recovery_can_stop=reading.can_stop,
-                    recovery_retry_label=f"Try {reading.retry_label} again" if reading.retry_label else False,
-                    recovery_refresh=reading.should_refresh or latest.stands in ACTIVE,
-                    recovery_open_requests=reading.maintenance and not latest,
-                    recovery_open_testing=reading.open_testing
-                    or bool(check_failed(latest) and not latest["rollback_to_id"] and not reading.maintenance),
-                    recovery_held=lane["product_id"].releases_held,
-                )
-            lane.update(values)
 
-    def _check_director_lane(self) -> None:
+class SiteActions(models.Model):
+    _inherit = "launchplane.product"
+
+    def _check_director(self) -> None:
         self.ensure_one()
         self.check_access("read")
-        if not request or not signed_in_director() or self["lane"] != "production" or not self["product_id"]:
+        if not request or not signed_in_director():
             message = "Only the signed-in Director can change production."
             raise AccessError(message)
 
-    def action_recovery_details(self) -> dict[str, Any]:
-        self._check_director_lane()
-        row = self["recovery_request_id"]
-        row.check_access("read")
-        return open_form("launchplane.request", row.ids[0], "Release details")
+    def _production(self) -> LaneRecovery:
+        # noinspection PyTypeChecker
+        return records(self.env, LaneRecovery).new({"product_id": self.id, "lane": "production", "product": self["name"]})
 
-    def action_recovery_requests(self) -> dict[str, Any]:
-        self._check_director_lane()
-        return {
-            "type": "ir.actions.act_window",
-            "name": "Requests",
-            "res_model": "launchplane.request",
-            "domain": [("product_id", "=", self["product_id"].id), ("lane", "=", "production")],
-            "views": [(False, "list"), (False, "form")],
-        }
+    def action_pause(self) -> None:
+        self._check_director()
+        self["releases_held"] = True
 
-    def action_recovery_testing(self) -> dict[str, Any]:
-        self._check_director_lane()
-        lane = self.search([("product_id", "=", self["product_id"].id), ("lane", "=", "testing")], limit=1)
+    def action_resume(self) -> None:
+        self._check_director()
+        self["releases_held"] = False
+
+    def action_testing(self) -> dict[str, Any]:
+        self._check_director()
+        lane = self.env["launchplane.lane"].search([("product_id", "=", self.id), ("lane", "=", "testing")], limit=1)
         if not lane:
-            message = "Open Lanes to check Testing. Its status is unavailable."
+            message = "Open Administration to check the practice copy."
             raise UserError(message)
-        return open_form("launchplane.lane", lane.ids[0], "Testing")
-
-    def action_rollback(self) -> dict[str, Any]:
-        return self._recovery_dialog("rollback")
+        return open_form("launchplane.lane", lane.ids[0], "Practice copy")
 
     def action_hotfix(self) -> dict[str, Any]:
         return self._recovery_dialog("hotfix")
@@ -514,18 +442,20 @@ class LaneRecovery(models.Model):
     def action_retry_rollback(self) -> dict[str, Any]:
         return self._recovery_dialog("retry")
 
-    def _recovery_dialog(self, action: Literal["rollback", "hotfix", "stop", "retry"]) -> dict[str, Any]:
-        self._check_director_lane()
-        reading = self._recovery()
+    def _recovery_dialog(
+        self, action: Literal["rollback", "hotfix", "stop", "retry"], previous: int | None = None
+    ) -> dict[str, Any]:
+        self._check_director()
+        reading = self._production()._recovery()  # pyright: ignore[reportPrivateUsage]
         live, pending = reading.live, reading.pending
-        name = str(self["product"])
+        name = str(self["name"])
         params: dict[str, Any] = {
             "csrf": current.csrf_token(),
             "decision": action,
-            "live": version(live) if live and reading.confirmed else "",
+            "live": version(live) if live and (reading.confirmed or action == "rollback") else "",
             "maintenance": reading.maintenance,
         }
-        if action == "rollback" and (target := reading.rollback):
+        if action == "rollback" and (target := reading.rollback) and target.id == previous:
             params.update(
                 url=f"/lanes/{name}/production/rollback",
                 number=live.id,
@@ -537,7 +467,7 @@ class LaneRecovery(models.Model):
                 url=f"/lanes/{name}/production/hotfix",
                 build=target.build,
                 target=target.title,
-                hold_revision=release_hold_revision(self["product_id"]),
+                hold_revision=release_hold_revision(cast(Product, self)),
             )
         elif action == "stop" and reading.can_stop:
             params.update(url=f"/requests/{pending.id}/rollback/cancel", target=version(pending))
@@ -546,6 +476,6 @@ class LaneRecovery(models.Model):
             kind = "release" if release_can_retry(pending) else "rollback"
             params.update(url=f"/requests/{pending.id}/{kind}/retry", target=reading.retry_label)
         else:
-            message = "This action is no longer available. Refresh the production lane."
+            message = "This action is no longer available. Reload the site page."
             raise UserError(message)
         return {"type": "ir.actions.client", "tag": "launchplane.recovery", "params": params}

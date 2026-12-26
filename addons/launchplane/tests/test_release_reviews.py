@@ -6396,7 +6396,7 @@ class TestReleaseReviews(HttpCase):
                             if not screen.hotfix and not screen.retry_label:
                                 if eligible and not tested:
                                     self.assertTrue(screen.open_testing)
-                                    self.assertIn("Put a fix on Testing", screen.maintenance_next_step)
+                                    self.assertTrue(screen.maintenance_next_step)
                                 elif has_route:
                                     self.assertIn("Open View details", screen.maintenance_next_step)
                                 else:

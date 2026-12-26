@@ -1,4 +1,4 @@
-import { Component, onMounted, onWillDestroy, signal, t, usePlugin, useProps } from "@odoo/owl";
+import { Component, onMounted, onWillDestroy, signal, t, useListener, usePlugin, useProps } from "@odoo/owl";
 import { BusPlugin } from "@bus/services/bus_plugin";
 import { AlertDialog, ConfirmationDialog } from "@web/core/confirmation_dialog/confirmation_dialog";
 import { Dialog } from "@web/core/dialog/dialog";
@@ -6,6 +6,7 @@ import { _t } from "@web/core/l10n/translation";
 import { registry } from "@web/core/registry";
 import { useService } from "@web/core/utils/hooks";
 import { useDebounced } from "@web/core/utils/timing";
+import { usePager } from "@web/search/pager_hook";
 import { FormController } from "@web/views/form/form_controller";
 import { formView } from "@web/views/form/form_view";
 
@@ -44,8 +45,8 @@ function recoveryAction(env, { params }) {
 
     function showError(message, code) {
         const title = code === "cancel_too_late"
-            ? _t("Too late to cancel")
-            : params.decision === "stop" ? _t("Could not cancel rollback")
+            ? _t("Too late to stop")
+            : params.decision === "stop" ? _t("Could not stop going back")
                 : params.decision === "retry" ? _t("Could not start retry") : _t("Could not start production request");
         dialogs.add(AlertDialog, {
             title,
@@ -80,7 +81,7 @@ function recoveryAction(env, { params }) {
         }
         if (!reply.ok) {
             showError(
-                result.error || _t("Launchplane refused the request. Refresh the production lane."),
+                result.error || _t("Launchplane refused the request. Reload the site page."),
                 result.code,
             );
             return result.code === "cancel_too_late";
@@ -113,12 +114,12 @@ function recoveryAction(env, { params }) {
         const check = params.copy_data
             ? _t("Launchplane tests %s on a copy of today's data first. Your current data is kept.", params.target)
             : _t("Launchplane tests %s first.", params.target);
-        const visitors = _t("Visitors may see the maintenance page during the switch.");
+        const visitors = _t("Visitors will see “Back soon” during the switch.");
         dialogs.add(ConfirmationDialog, {
-            title: _t("Roll back to %s?", params.target),
-            body: `${live} ${check} ${visitors}`,
+            title: _t("Go back to %s?", params.target),
+            body: _t("Replace %s with %s? %s %s", params.live, params.target, check, visitors),
             confirm: submit,
-            confirmLabel: _t("Roll back to %s", params.target),
+            confirmLabel: _t("Go back to %s", params.target),
             cancel: () => {},
             cancelLabel: cancel,
         });
@@ -133,35 +134,65 @@ function recoveryAction(env, { params }) {
         });
     } else {
         dialogs.add(ConfirmationDialog, {
-            title: _t("Cancel rollback"),
-            body: `${current}\n${_t("Rollback target: %s.", params.target)}\n\n${_t(
-                "If the rollback stops in time, the current version and today’s data stay in place."
+            title: _t("Stop going back"),
+            body: `${current}\n${_t("Going back to %s.", params.target)}\n\n${_t(
+                "If you stop in time, the current version and today’s data stay in place."
             )}`,
             confirm: submit,
-            confirmLabel: _t("Cancel rollback"),
+            confirmLabel: _t("Stop going back"),
             cancel: () => {},
-            cancelLabel: _t("Keep rolling back"),
+            cancelLabel: cancel,
         });
     }
 }
 
-class RecoveryLane extends FormController {
+class WorkForm extends FormController {
+    async onPagerUpdate(params) {
+        await super.onPagerUpdate(params);
+        this.reloadSite();
+    }
+
     setup() {
         super.setup();
+        if (this.props.resModel === "launchplane.product" && !(this.props.resIds?.length > 1)) {
+            // noinspection JSCheckFunctionSignatures
+            usePager(() => null);
+        }
         const bus = usePlugin(BusPlugin);
         const refresh = useDebounced(async () => {
             const record = this.model.root;
-            const active = record.data["recovery_refresh"] || ["waiting", "working"].includes(record.data["stands"]);
-            if (active && !document.hidden && !document.querySelector(".modal.show")) {
+            if (document.hidden || document.querySelector(".o_dialog")) {
+                return;
+            }
+            if (record.resModel === "launchplane.product") {
+                try {
+                    await this.model.load({ context: { ...record.context, site_reading: record.resId } });
+                } catch {
+                    record.data["site_check"] = _t("Could not refresh");
+                    record.data["site_progress"] = _t("Could not refresh this site. Try again.");
+                }
+            } else if (["waiting", "working"].includes(record.data["stands"])) {
                 await record.safeLoad().catch(() => {});
             }
         }, 150);
-        let timer, unsubscribe;
+        this.reloadSite = refresh;
+        const expire = () => {
+            const data = this.model.root.data;
+            if (data["site_expires"] && data["site_expires"].toMillis() <= Date.now()) {
+                data["site_check"] = _t("Check expired");
+            }
+        };
+        useListener(document, "visibilitychange", () => { expire(); refresh(); });
+        let timer, expiry, unsubscribe;
         onMounted(() => {
+            if (this.model.root.resModel === "launchplane.product") {
+                expiry = setInterval(expire, 1000);
+                refresh();
+            }
             unsubscribe = bus.subscribe("launchplane.progress", (ids) => {
                 const record = this.model.root;
-                const id = record.resModel === "launchplane.request" ? record.resId : record.data["recovery_request_id"]?.id;
-                if (ids.includes(id)) {
+                const current = record.resModel === "launchplane.request" ? [record.resId] : record.data["site_updates"]?.resIds || [];
+                if (current.some((id) => ids.includes(id))) {
                     refresh();
                 }
             });
@@ -171,9 +202,10 @@ class RecoveryLane extends FormController {
         onWillDestroy(() => {
             unsubscribe?.();
             clearInterval(timer);
+            clearInterval(expiry);
         });
     }
 }
 
 registry.category("actions").add("launchplane.recovery", recoveryAction);
-registry.category("views").add("launchplane_recovery_lane", { ...formView, Controller: RecoveryLane });
+registry.category("views").add("launchplane_work", { ...formView, Controller: WorkForm });

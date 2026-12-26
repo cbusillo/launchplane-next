@@ -51,7 +51,7 @@ class Home extends Component {
         this.ui = useService("ui");
         this.state = proxy({
             rows: [], at: 0, received: 0, now: 0, loading: true, failed: false,
-            open: null, questions: null, oldestWake: "", watch: null, look: null,
+            questions: null, oldestWake: "", watch: null, look: null,
             certificateWarnings: [],
         });
         useListener(document, "visibilitychange", () => {
@@ -61,7 +61,7 @@ class Home extends Component {
         });
         this.linkedProduct = Number(new URLSearchParams(window.location.search).get("product"));
         onPatched(() => {
-            if (this.linkedProduct && this.state.open === this.linkedProduct) {
+            if (this.linkedProduct && this.state.rows.length) {
                 document.getElementById(`lp_home_product_${this.linkedProduct}`)?.scrollIntoView({ block: "nearest" });
                 this.linkedProduct = 0;
             }
@@ -149,9 +149,6 @@ class Home extends Component {
             this.lookAt = data.lookAt;
             this.state.look = data.look || null;
             this.state.rows = data.rows;
-            if (this.linkedProduct && data.rows.some((row) => row.id === this.linkedProduct)) {
-                this.state.open = this.linkedProduct;
-            }
             this.state.questions = data.questions;
             this.state.certificateWarnings = data.certificateWarnings || [];
             this.state.oldestWake = data.oldestWake || "";
@@ -188,14 +185,14 @@ class Home extends Component {
     }
 
     cell(value, column) {
-        const stale = value.observed && this.age(value.observed) >= MINUTE;
+        const stale = value["observed"] && this.age(value["observed"]) >= MINUTE;
         const label = stale ? "Stuck" : value.label;
         const serving = label === "Release failed" && value.serving ? `${value.serving} still live` : value.serving;
         return {
             ...value,
             column,
             label,
-            reason: stale ? `Check ${humanAge(this.age(value.observed))}` : value.reason,
+            reason: stale ? `Check ${humanAge(this.age(value["observed"]))}` : value.reason,
             tone: statuses[label]?.tone,
             chip: rank({ label }) <= 4,
             what: value.what ?? (column === "Preview" ? value.name : serving),
@@ -209,8 +206,8 @@ class Home extends Component {
             const previews = (row.previews || []).map((lane) => this.cell(lane, "Preview"));
             const preview = previews.length ? worst(previews) : this.cell(row.preview, "Preview");
             const testing = this.cell(row.testing, "Testing");
-            const backupExpired = row.backup_valid_until && this.age(row.backup_valid_until) >= 0;
-            const backupStatus = backupExpired ? "Backup unread" : row.backup_status;
+            const backupExpired = row["backup_valid_until"] && this.age(row["backup_valid_until"]) >= 0;
+            const backupStatus = backupExpired ? "Backup unread" : row["backup_status"];
             const production = this.cell(
                 row.production.label === "Healthy" && backupStatus
                     ? { ...row.production, label: backupStatus }
@@ -232,9 +229,6 @@ class Home extends Component {
                 questionCount,
                 questionTone: state.tone === "danger" ? "danger" : state.tone === "warning" ? "warning" : "waiting",
                 firstQuestion: openQuestions?.first,
-                backup_reason: backupExpired ? "Host status expired." : row.backup_reason,
-                backup_status: backupStatus,
-                backup: backupExpired ? "" : row.backup,
             };
         });
     }
@@ -248,16 +242,17 @@ class Home extends Component {
         const checked = production.filter((cell) => cell.label && cell.label !== "Not live");
         const down = checked.filter((cell) => cell.label === "Down").length;
         const state = checked.length ? worst(checked) : null;
-        const unavailable = "Unavailable";
         const watching = this.state.watch;
-        const serving = checked.filter((cell) => !["Down", "Stuck"].includes(cell.label)).length;
+        const live = watching ? checked : rows.filter((row) => !row.stage).map((row) => row.production);
+        const counted = watching || live.every((cell) => cell["observed"] && ["Healthy", "Down"].includes(cell.label));
+        const serving = live.filter((cell) => watching ? !["Down", "Stuck"].includes(cell.label) : cell.label === "Healthy").length;
         const notLive = production.length - checked.length;
         const allHealthy = checked.length && production.every((cell) => ["Healthy", "Not live"].includes(cell.label));
         const productionValue = down ? `${down} Down` : allHealthy ? "All healthy" :
             state?.label === "Healthy" ? `${checked.length} Healthy` : state?.label || "No production check yet";
-        const liveValue = watching ? `${serving} of ${checked.length}` : unavailable;
+        const liveValue = counted && live.length ? `${serving} of ${live.length}` : null;
         const look = this.state.look;
-        const total = look ? `${look.releases} ${look.releases === 1 ? "release" : "releases"}` : unavailable;
+        const total = look ? `${look.releases} ${look.releases === 1 ? "release" : "releases"}` : null;
         const releases = watching?.releases || (look?.failed ? `${total} · ${look.failed} failed` : total);
         const awaiting = rows.filter((row) => row.testing.label === "Awaiting approval").length;
         return {
@@ -268,15 +263,11 @@ class Home extends Component {
                 { title: "Production", value: productionValue, tone: state?.tone },
                 { title: "Live and serving", value: liveValue },
                 { title: this.sinceTitle, value: releases, className: "lp_home_release_count" },
-                { title: "Awaiting approval", value: watching ? awaiting : unavailable },
-            ],
+                { title: "Awaiting approval", value: watching ? awaiting : null },
+            ].filter((tile) => tile.value !== null),
             summaryLive: watching ? `${liveValue} live and serving · ${notLive} not live` : "",
             summarySince: watching || look ? `${this.sinceTitle} · ${releases}` : "",
         };
-    }
-
-    toggle(id) {
-        this.state.open = this.state.open === id ? null : id;
     }
 
     showQuestions(product, question = null) {
@@ -291,18 +282,8 @@ class Home extends Component {
         });
     }
 
-    showRecords(model, product, id = null) {
-        const lane = model === "launchplane.lane";
-        this.action.doAction({
-            type: "ir.actions.act_window",
-            name: lane ? "Lanes" : "Production history",
-            res_model: model,
-            views: id ? [[false, "form"]] : [[false, "list"], [false, "form"]],
-            res_id: id,
-            domain: lane ? [["product_id", "=", product]] : [
-                ["product_id", "=", product], ["lane", "=", "production"], ["work", "=", "moving"],
-            ],
-        });
+    openSite(id) {
+        return this.action.doAction("launchplane.action_products", { props: { resId: id }, viewType: "form" });
     }
 }
 

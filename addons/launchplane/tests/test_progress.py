@@ -88,6 +88,7 @@ class TestReleaseProgress(TransactionCase):
     def test_an_ordinary_update_and_an_inherited_closure_are_visible_without_changing_actions(self) -> None:
         job = self.job
         job.write({"rollback_to_id": False, "rollback_of_id": False})
+        sites = import_module("odoo.addons.launchplane.sites")
         lane: Any = self.env["launchplane.lane"].new({"product_id": job.product_id.id, "lane": "production", "product": job.product})
         with (
             patch.multiple(self.recovery, request=True, signed_in_director=lambda: True),
@@ -95,18 +96,16 @@ class TestReleaseProgress(TransactionCase):
         ):
             reading = lane._recovery()
             self.assertFalse(reading.pending)
-            self.assertEqual(lane.recovery_request_id, job)
-            self.assertTrue(lane.recovery_refresh)
-            self.assertFalse(lane.recovery_can_stop)
-            self.assertEqual(lane.recovery_progress, job.work_progress)
+            shown = sites.recovery_values(reading)
+            self.assertEqual(shown["site_details"], job.id)
+            self.assertFalse(shown["site_stop"])
+            self.assertEqual(shown["site_progress"], job.work_progress)
             closed = replace(reading, maintenance=True, pending=job, latest=job)
-            with patch.object(type(lane), "_recovery", return_value=closed):
-                lane._compute_recovery()
-                self.assertTrue(lane.recovery_health)
-                job.release_pause_observed_at = self.started
-                lane._compute_recovery()
-                self.assertFalse(lane.recovery_health)
-                self.assertIn(self.recovery.eastern(self.started), lane.recovery_progress)
+            self.assertIn(self.recovery.SITE_OFFLINE, sites.recovery_values(closed)["site_progress"])
+            job.release_pause_observed_at = self.started
+            observed = sites.recovery_values(closed)["site_progress"]
+            self.assertNotIn(self.recovery.SITE_OFFLINE, observed)
+            self.assertIn(self.recovery.eastern(self.started), observed)
 
     def test_an_operator_wait_beats_the_last_observed_stage(self) -> None:
         self.job.attempt_ids[-1].ended_at = self.started

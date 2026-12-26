@@ -1,5 +1,5 @@
 import { expect, test } from "@odoo/hoot";
-import { advanceFrame, advanceTime, click } from "@odoo/hoot-dom";
+import { advanceFrame, advanceTime } from "@odoo/hoot-dom";
 import { defineMailModels } from "@mail/../tests/mail_test_helpers";
 import { registry } from "@web/core/registry";
 import { patch } from "@web/core/utils/patch";
@@ -10,7 +10,7 @@ defineMailModels();
 
 test("an open Home tab shows Backup unread when the host reading expires", async () => {
     const at = new Date("2026-12-04T18:00:00Z");
-    const lane = { label: "" };
+    const lane = { label: "Healthy" };
     let clock = 0;
     let reads = 0;
     onRpc("launchplane.product", "home_wake", () => "");
@@ -37,14 +37,12 @@ test("an open Home tab shows Backup unread when the host reading expires", async
     });
     await mountWithCleanup(registry.category("actions").get("launchplane.home"));
     await advanceFrame();
-    await click(".lp_home_desktop .lp_home_toggle");
-    await advanceFrame();
-    expect(".lp_home_desktop .lp_home_detail dd:nth-of-type(2)").toHaveText("3 min ago");
+    expect('.lp_home_product[data-state="Healthy"]').toHaveCount(1);
 
     clock = 2000;
     await advanceTime(1000);
     await advanceFrame();
-    expect(".lp_home_desktop .lp_home_detail dd:nth-of-type(2)").toHaveText("Backup unread");
+    expect('.lp_home_product[data-state="Backup unread"]').toHaveCount(1);
     expect(reads).toBe(1);
 });
 
