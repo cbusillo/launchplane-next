@@ -34,6 +34,7 @@ from launchplane.adoption import (
     check_destination,
     check_serving_route,
     digest,
+    read_old_site,
     source_layout,
     source_parts,
     stopped_pair,
@@ -52,6 +53,7 @@ from launchplane.instance import (
     LaneBuild,
     LaneReading,
     LaneRoute,
+    OldSite,
     PageState,
     RunningInstance,
     Unread,
@@ -460,6 +462,12 @@ class BedLanes(Lanes):
             raise ReleaseRecoveryWaiting(refusal)
         return pairs[0].data_set, permission
 
+    @staticmethod
+    def old_site_refusal(source: ContainerHost, lane: LaneReading, accepted: AcceptedRelease) -> str | None:
+        if accepted.old_site and read_old_site(source, lane, accepted.invitation.build) != accepted.old_site:
+            return "The old site or its route changed since the review. Request a new release review."
+        return None
+
     def move_accepted_release(self, target: LaneBuild, accepted: AcceptedRelease, witness: Witness) -> MoveResult:
         proof = accepted.invitation
         connection = ProductionStorage.for_product(self.store, target.product)
@@ -518,6 +526,7 @@ class BedLanes(Lanes):
 
             recovering = (wait if not reopened else None) or self.interrupted_backup_wait(route, verdict, witness, check_host_backup)
             if recovering is None and self.release_can_start(route, verdict, witness):
+                self.require_release_close(self.old_site_refusal(source, lane, accepted))
                 if addresses and (addresses.previous_host, addresses.previous_alias) != (route.public_host, route.alias):
                     raise Stopped("The serving production address changed. Request a new release review.")
                 proof = self.require_release_start(
@@ -528,6 +537,10 @@ class BedLanes(Lanes):
                     resuming=(not reopened and route.installed_by.partition(" ")[0] == witness.generation)
                     or (description.single_instance and production.resuming_bot(serving, witness)),
                 )
+
+            def may_switch() -> str | None:
+                current = production.read(Scope(lane=(target.product, target.lane), storage=False))
+                return self.old_site_refusal(source, current.lane(target.product, target.lane), accepted) or forward()
 
             def verify(action: VerifyReleaseBackup) -> None:
                 self.verify_release_copy(action, proof, check_host_backup, settings_only=odoo_settings)
@@ -543,6 +556,7 @@ class BedLanes(Lanes):
                     backup=(proof.registration, verify),
                     first_production=first and not placed,
                     placed_data=placed,
+                    old_site=accepted.old_site,
                     public_address=accepted.public_address,
                     previous_public_host=addresses.previous_host if addresses else False,
                     check_website=not accepted.rollback,
@@ -566,7 +580,7 @@ class BedLanes(Lanes):
                         else None
                     ),
                     writes=writes,
-                    forward=forward,
+                    forward=may_switch if accepted.old_site else forward,
                     destination_checks=destination_checks,
                     destination_refusal=destination_refusal,
                     settings_only=odoo_settings,
@@ -578,6 +592,12 @@ class BedLanes(Lanes):
                     clear_unpublished_copy(source, restored, serving.container if serving else "", witness.generation)
                     save_wait(error.refusal, reopened=True)
                 raise
+            old_site = accepted.old_site
+            if old_site and (result.outcome, result.container_receiving_visitors) == (
+                Outcome.PUBLIC_CHECK_FAILED,
+                old_site.container,
+            ):
+                self.store.record_old_site_back(witness.generation)
             return result
 
     def move_adoption(self, target: LaneBuild, accepted: AcceptedRelease, proof: Adoption, witness: Witness) -> MoveResult:
@@ -1145,7 +1165,9 @@ class BedLanes(Lanes):
     def release_source(self, accepted: AcceptedRelease, lane: LaneReading, verdict: Verdict, witness: Witness) -> ReleaseSource:
         original = accepted.temporary_hotfix and lane.route.in_maintenance and not self.owns_maintenance(lane.route, witness)
         if not original or verdict != Verdict.NONE or witness.cancel_asked():
-            instance, writes = self.original_release_instance(lane, verdict, witness, first=accepted.first_production)
+            instance, writes = self.original_release_instance(
+                lane, verdict, witness, first=accepted.first_production, old_site=accepted.old_site
+            )
             return ReleaseSource(instance, writes, "")
 
         with self.store.transaction() as env:
@@ -1164,9 +1186,10 @@ class BedLanes(Lanes):
         witness: Witness,
         *,
         first: bool = False,
+        old_site: OldSite | None = None,
     ) -> tuple[RunningInstance | None, ReleaseWriteCheck]:
         if first:
-            if verdict is Verdict.NONE and not lane.is_unopened(witness.generation):
+            if verdict is Verdict.NONE and not lane.is_unopened(witness.generation, old_site):
                 raise Stopped("Production is no longer empty. Request a new Prelaunch release from its serving build.")
             return None, self.store.release_recovery(witness.generation)[1]
         active = lane.active
@@ -1247,7 +1270,7 @@ class BedLanes(Lanes):
             raise Stopped("Production changed since the release was reviewed.")
         self.require_release_close(self.store.release_permission(generation, starting=not resuming))
         stateless = isinstance(invitation, WebsiteInvitation) or (accepted.rollback and accepted.description.guest_backup_only)
-        if stateless and not (accepted.settings_change and accepted.description.odoo):
+        if stateless and not accepted.first_production and not (accepted.settings_change and accepted.description.odoo):
             if serving is None or serving.data_set is not None:
                 raise Stopped("Production has a data set. Request a new release review.")
         elif accepted.rollback and (serving is None or not serving.data_set or accepted.description.database is None):

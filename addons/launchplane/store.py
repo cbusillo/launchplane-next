@@ -31,6 +31,7 @@ from launchplane.instance import (
     InstanceState,
     LaneBuild,
     LaneReading,
+    OldSite,
     Reading,
     RunningInstance,
     Unread,
@@ -81,6 +82,7 @@ from .backups import (
     ReleaseAddresses,
     ReleaseInvitation,
     RollbackProof,
+    TakeoverInvitation,
     VerifiedBackup,
     WebsiteInvitation,
     receipt,
@@ -996,7 +998,13 @@ class RequestStore:
         backup: Backup = row["accepted_backup_id"]
         if row["rollback_of_id"]:
             return RollbackProof(registration, product, build, invited)
-        if raw_adoption := review.sudo()["adoption"]:
+        raw_adoption = review.sudo()["adoption"]
+        if raw_adoption and description.guest_backup_only:
+            if review["baseline_id"] or review.temporary_hotfix or review.production_use != LIVE:
+                reason = "The accepted takeover does not match this live website release."
+                raise Refused(reason)
+            return TakeoverInvitation(registration, product, build, invited, OldSite.model_validate(raw_adoption))
+        if raw_adoption:
             proof = Adoption.model_validate(raw_adoption)
             if (
                 review["baseline_id"]
@@ -1342,6 +1350,12 @@ class RequestStore:
                 release.release_rollback_verified = True
 
         return name, ReleaseWriteCheck(save, verify, verified)
+
+    # The old site serves again and the new one is gone, so this release left nothing that serves.
+    def record_old_site_back(self, generation: str) -> None:
+        with self.transaction() as env:
+            row = records(env, MoveRequest).search([("generation", "=", generation)], limit=1).ensure_one()
+            row.release_rollback_verified = True
 
     def staged_refresh_settings(self, request: Request, product: Product) -> Product:
         with self.transaction() as env:

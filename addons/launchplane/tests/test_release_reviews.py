@@ -142,6 +142,7 @@ from ..backups import (
     ReleaseAddresses,
     ReleaseInvitation,
     RollbackProof,
+    TakeoverInvitation,
     WebsiteInvitation,
     receipt,
 )
@@ -1165,6 +1166,98 @@ class TestReleaseReviews(HttpCase):
         next_request = records(self.env, MoveRequest).search([("release_review_id", "=", second.ids[0])]).ensure_one()
         self._finish_production(next_request, data_set="adopted-fixture")
         self.assertEqual(self.store.rollback_target(next_request), request)
+
+    def test_a_plain_takeover_is_the_clients_first_release_and_can_be_asked_again_after_it_went_back(self) -> None:
+        self.product["description"] = {}
+        self.product["production_use"] = LIVE
+        records(self.env, ReleaseReview).browse(self.number).unlink()
+        testing = self._testing_request(BUILD, requested=False)
+        testing.stands = Stands.DONE
+        old_site = instance.OldSite(container="old-web", port=3000, route="1" * 64)
+        invitation = TakeoverInvitation(self.product.ids[0], str(self.product.name), BUILD, self.proof.invited_at, old_site)
+        addresses = ReleaseAddresses(url="https://site.example.invalid", previous_host="site.example.invalid")
+        self.product.public_address = addresses.url
+        reading = ReleaseReading(self.store, invitation, str(testing.generation), "", "", (0, 0), addresses=addresses)
+
+        def accept() -> tuple[MoveRequest, AcceptedRelease]:
+            with patch.object(release_reviews, "try_lane_turn", return_value=True):
+                review = release_reviews.publish_review(self.env, self.product, reading, "Move the website")
+            moved = replace(invitation, old_site=old_site.model_copy(update={"route": "2" * 64}))
+            with cast(TestCase, self).assertRaisesRegex(Refused, "adoption changed"):
+                release_reviews.match_review(review, replace(reading, proof=moved))
+            decided = release_reviews.save_decision(self.store, self.client.ids[0], review.ids[0], "accept", "", reading)
+            self.assertEqual(decided.status, 202, decided.body)
+            row = records(self.env, MoveRequest).search([("release_review_id", "=", review.ids[0])]).ensure_one()
+            release = self.store.resolve_release(row)
+            if release is None:
+                self.fail("The worker could not resolve the accepted takeover.")
+            return row, release
+
+        def worker_ends(row: MoveRequest, release: AcceptedRelease, outcome: Outcome, seen: instance.OldSite) -> None:
+            source, production = Mock(spec=ContainerHost), Mock()
+            route = WrittenRoute("old-web", datetime.now(UTC), public_host=addresses.previous_host)
+            lane = LaneReading(release.invitation.product, "production", LaneRoute(None, route))
+            production.read.return_value.lane.return_value = lane
+
+            def move(*_: object, forward: Callable[[], str | None], writes: act.ReleaseWriteCheck, **options: object) -> MoveResult:
+                self.assertEqual((options["old_site"], options["first_production"]), (old_site, True))
+                with patch.object(self_move, "read_old_site", return_value=seen):
+                    if refusal := forward():
+                        raise Stopped(refusal)
+                self.assertIsNone(writes.save(""))
+                return MoveResult(
+                    product=release.invitation.product,
+                    lane="production",
+                    build=BUILD,
+                    web_address="fixture",
+                    outcome=outcome,
+                    container_receiving_visitors="old-web",
+                )
+
+            production.move_with_backup.side_effect = move
+            connection = Mock(spec=self_move.ProductionStorage)
+            connection.open.return_value = nullcontext(source)
+            connection.proxy.return_value = TraefikProxy(source)
+            lanes = BedLanes(Mock(spec=ContainerHost), Mock(), self.store)
+            taken = self.store.take_up(row.ids[0])
+            if taken is None:
+                self.fail("The accepted takeover did not start.")
+            with (
+                patch.object(self_move.ProductionStorage, "for_product", return_value=connection),
+                patch.object(lanes, "release_lanes", return_value=production),
+                patch.object(lanes, "release_verdict", return_value=Verdict.NONE),
+                patch.object(lanes, "check_release_backup") as backup,
+                patch.object(self_move, "read_old_site", return_value=old_site),
+            ):
+                target = LaneBuild(product=release.invitation.product, lane="production", build=BUILD)
+                lanes.accepted_move(target, release, Witness(generation=str(row.generation), attempt=taken.attempt))
+            backup.assert_called()
+            self.store.end(taken.attempt, Stands.FAILED, {"outcome": outcome, "build": BUILD}, "Fixture", decided=Verdict.COMMITTED)
+
+        def may_reject() -> bool:
+            with patch.object(release_reviews, "try_lane_turn", return_value=True):
+                review = release_reviews.publish_review(self.env, self.product, reading, "Move the website again")
+            return not review._refusal(accepting=False)  # pyright: ignore[reportPrivateUsage]
+
+        row, release = accept()
+        self.assertEqual((release.invitation, release.old_site, release.first_production), (invitation, old_site, True))
+        with cast(TestCase, self).assertRaisesRegex(Stopped, "changed since the review"):
+            worker_ends(row, release, Outcome.SWITCHED, old_site.model_copy(update={"port": 1}))
+        self.assertFalse(row.release_switch_sent)
+        row.record_end(Stands.FAILED, {"release_verdict": Verdict.NONE})
+
+        row, release = accept()
+        worker_ends(row, release, Outcome.PUBLIC_CHECK_FAILED, old_site)
+        self.assertTrue(may_reject())
+        self.assertFalse(production_secrets.release_rows(self.product))
+        row.release_rollback_verified = False
+        self.assertFalse(may_reject())
+        row.release_verdict = Verdict.NONE
+        self.assertTrue(may_reject())
+        again, _ = accept()
+        self._finish_production(again, data_set=None)
+        with cast(TestCase, self).assertRaisesRegex(Refused, "no earlier verified release"):
+            self.store.rollback_target(again)
 
     def test_a_stateless_retry_interrupted_in_maintenance_can_return_to_its_predecessor(self) -> None:
         invitation = WebsiteInvitation(self.product.ids[0], self.proof.product, BUILD, datetime.now(UTC))

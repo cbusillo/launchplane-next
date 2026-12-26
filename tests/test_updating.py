@@ -41,6 +41,7 @@ from launchplane.instance import (
     LaneReading,
     LaneRoute,
     LoadedRoute,
+    OldSite,
     PageFailure,
     PageState,
     RunningInstance,
@@ -1160,6 +1161,115 @@ def test_data_release_requires_the_exact_snapshot_even_without_a_schema_update(
     assert reason in (result.error or "")
     assert (result.data_set == initial.data_set) == bool(reason)
     assert (proxy.loaded_to(initial.web_address) == old) == bool(reason)
+
+
+class PlainTakeover:
+    target = LaneBuild(
+        product="site",
+        lane="production",
+        build="site:1",
+        public_host="site.example",
+        settings_revision=Product().settings_revision,
+    )
+    address = web_address_of(target.product, target.lane)
+
+    def __init__(self, fault: str = "", *, routed_to: str = "old-web", killed_after: int | None = None) -> None:
+        self.fault = fault
+        self.reviewed = "old-web"
+        self.proxy = PretendProxy(PretendHost())
+        self.host = self.proxy.host
+        self.lanes = lanes_on(self.proxy, Product())
+        self.proxy.route(self.address, routed_to, public_host=self.target.public_host)
+        self.proxy.while_checking = self.fail
+        self.took, self.host.record = self.host.record, self.record
+        self.host.killed_after = killed_after
+
+    def record(self, action: str) -> None:
+        assert self.proxy.written[self.address] != BACK_SOON, f"{action} closed the site"
+        self.took(action)
+
+    def fail(self, container: str) -> None:
+        if self.fault == "private check":
+            self.proxy.failing.add(container)
+        elif self.fault == "public check":
+            self.proxy.not_answering[str(self.target.public_host)] = "The public check failed."
+
+    def run(self, attempt: int) -> steps.MoveResult:
+        return self.lanes.move_with_backup(
+            self.target,
+            GENERATION,
+            attempt,
+            first(attempt, cancel_asked=lambda: self.fault == "cancel" and attempt > 1),
+            backup=(11, lambda _: None),
+            check_host_backup=lambda: None,
+            first_production=True,
+            old_site=OldSite(container="old-web", port=80, route=self.reviewed),
+            previous_public_host=self.target.public_host,
+            writes=ReleaseWriteCheck(lambda _: None, lambda _: None),
+        )
+
+    def run_again_after_a_kill(self) -> Outcome | None:
+        try:
+            return self.run(1).outcome
+        except LaunchplaneKilled:
+            self.host.killed_after = None
+        try:
+            return self.run(2).outcome
+        except Cancelled:
+            return None
+
+
+@pytest.mark.parametrize(
+    ("fault", "ends"),
+    [
+        ("", {Outcome.SWITCHED}),
+        ("private check", {Outcome.CHECK_FAILED}),
+        ("public check", {Outcome.PUBLIC_CHECK_FAILED}),
+        # A cancel wins until the gate commits the switch, and is too late after it.
+        ("cancel", {None, Outcome.SWITCHED}),
+    ],
+)
+def test_a_plain_takeover_killed_after_any_step_finishes_or_returns_and_never_closes_the_site(
+    fault: str, ends: set[Outcome | None]
+) -> None:
+    whole = PlainTakeover(fault)
+    whole.run(1)
+    seen: set[Outcome | None] = set()
+    for after in range(1, len(whole.host.actions) + 1):
+        takeover = PlainTakeover(fault, killed_after=after)
+        outcome = takeover.run_again_after_a_kill()
+        seen.add(outcome)
+        serving = takeover.proxy.loaded_to(takeover.address)
+        assert takeover.proxy.public_hosts[takeover.address] == takeover.target.public_host
+        if outcome is Outcome.SWITCHED:
+            assert [serving] == list(takeover.host.instances)
+        else:
+            assert (serving, takeover.host.instances) == ("old-web", {})
+    assert seen == ends
+
+
+def test_a_plain_takeover_keeps_the_new_site_when_the_old_one_no_longer_answers() -> None:
+    takeover = PlainTakeover("public check")
+    takeover.proxy.failing.add("old-web")
+    result = takeover.run(1)
+    assert result.outcome is Outcome.PUBLIC_CHECK_FAILED
+    assert [takeover.proxy.loaded_to(takeover.address)] == list(takeover.host.instances)
+
+
+def test_a_plain_takeover_never_switches_a_route_that_differs_from_the_reviewed_one() -> None:
+    takeover = PlainTakeover()
+    takeover.reviewed = "old-web on another port"
+    result = takeover.run(1)
+    assert result.outcome is Outcome.CHECK_FAILED
+    assert (takeover.proxy.loaded_to(takeover.address), takeover.host.instances) == ("old-web", {})
+
+
+def test_a_plain_takeover_leaves_a_route_it_was_not_accepted_for() -> None:
+    takeover = PlainTakeover(routed_to="another-web")
+    with pytest.raises(Stopped, match="gained a route"):
+        takeover.run(1)
+    assert takeover.proxy.loaded_to(takeover.address) == "another-web"
+    assert not takeover.host.instances
 
 
 def test_a_plain_websites_new_private_values_replace_the_serving_container_of_the_same_build() -> None:

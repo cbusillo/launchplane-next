@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from contextlib import suppress
 from datetime import UTC, datetime
 from hashlib import sha256
 from json import dumps
@@ -6,12 +7,14 @@ from pathlib import PurePosixPath
 from time import monotonic
 from typing import Annotated, Final
 
+from docker.errors import NotFound
+from docker.models.containers import Container
 from pydantic import AwareDatetime, BaseModel, Field, StringConstraints, TypeAdapter
 
 from launchplane.container_host import ContainerHost
 from launchplane.data_set import variable_value
-from launchplane.docker_answers import ContainerHostRefused, attempting
-from launchplane.instance import LaneReading, WrittenRoute, new_generation
+from launchplane.docker_answers import PRODUCT_LABEL, ContainerHostRefused, attempting
+from launchplane.instance import LaneReading, OldSite, WrittenRoute, new_generation
 from launchplane.judge import is_loaded_as_written
 from launchplane.legacy_load import StoppedPair, copy_serving_pair, fence_loader, load_stopped_pair
 from launchplane.public_check import lane_public_host
@@ -23,6 +26,7 @@ type Slug = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9_-]*$")]
 OBJECT: Final = TypeAdapter(dict[str, object])
 ROWS: Final = TypeAdapter(list[dict[str, object]])
 ENVIRONMENT: Final = TypeAdapter(list[str])
+SWARM_SERVICE_LABEL: Final = "com.docker.swarm.service.name"
 
 
 class RestartPolicy(BaseModel, extra="forbid", frozen=True):
@@ -78,6 +82,50 @@ class Adoption(BaseModel, extra="forbid", frozen=True):
     @property
     def stage(self) -> str:
         return f"adopt-{self.product}"
+
+
+# A Swarm service keeps its name while its containers are replaced, so a route names the service.
+def serving_container(host: ContainerHost, name: str) -> Container:
+    with suppress(NotFound):
+        found = host.client.containers.get(name)
+        if found.name == name:
+            if service := found.labels.get(SWARM_SERVICE_LABEL):
+                reason = f"Name the Swarm service {service} instead of its container."
+                raise ContainerHostRefused(reason)
+            return found
+    running = host.client.containers.list(filters={"label": f"{SWARM_SERVICE_LABEL}={name}"})
+    if len(running) != 1:
+        reason = f"{name} must be one container on this host, or a Swarm service that runs one here."
+        raise ContainerHostRefused(reason)
+    return running[0]
+
+
+def read_old_site(host: ContainerHost, lane: LaneReading, build: str) -> OldSite | None:
+    file = lane.route.file
+    if (
+        not isinstance(file, WrittenRoute)
+        or lane.route.in_maintenance
+        or any(part.container == file.container for part in lane.instances)
+    ):
+        return None
+    name, reason = file.container, ""
+    with attempting(f"Reading the old site {name}", host.address):
+        web = serving_container(host, name)
+        kept = [mount["Destination"] for mount in web.attrs["Mounts"] if mount["RW"]]
+        if not is_loaded_as_written(lane.route) or file.events or file.private:
+            reason = f"The staged route to {name} is not the plain website route the proxy serves."
+        elif web.status != "running" or PRODUCT_LABEL in web.labels:
+            reason = f"{name} is not a running site that Launchplane could take over."
+        elif kept:
+            reason = (
+                f"The old site keeps files in {', '.join(kept)}, and a website with no database takes none over. "
+                "Move what it needs out of them first."
+            )
+        elif build not in (host.client.images.get(web.attrs["Image"]).attrs.get("RepoDigests") or ()):
+            reason = "Put the build the old site runs on Testing, so the takeover changes only who runs it."
+    if reason:
+        raise ContainerHostRefused(reason)
+    return OldSite(container=name, port=file.port, route=lane.route.installed.rstrip("\n"))
 
 
 def digest(value: object) -> str:
