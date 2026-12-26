@@ -109,6 +109,10 @@ class TestSites(TransactionCase):
         site = self.site.with_user(self.client).with_context(site_reading=self.site.id)
         self.assertTrue(site.site_decide)
         self.assertEqual(site.site_updates.site_title, review.changes)
+        with patch.multiple(self.sites, request=True, signed_in_director=lambda: True):
+            state = tested.with_user(self.admin).site_state
+            self.assertIn(self.client["partner_id"]["name"], state)
+            self.assertNotEqual(state, site.site_updates.site_state)
         self.assertEqual(site.site_updates.ids, tested.ids)
         self.assertIn(str(review.id), tested.with_user(self.client).action_review()["url"])
         self.assertFalse(review.decision)
@@ -162,7 +166,10 @@ class TestSites(TransactionCase):
             with patch.multiple(self.sites, is_director=MagicMock(return_value=True)):
                 result = self.sites.site_backups(self.env, self.site.id)
                 self.assertEqual(result.status, HTTPStatus.OK)
-                self.assertEqual(result.body.count(source.attached.guest.storage), 1)
+                self.assertEqual(
+                    result.body.count(self.recovery.eastern(datetime.fromtimestamp(good.ctime, UTC), show_date=True)), 1
+                )
+                self.assertNotIn(source.attached.guest.storage, result.body)
                 guest.archives.return_value = []
                 self.assertFalse(self.sites.site_backups(self.env, self.site.id).body)
                 source.attached.connect.return_value.close.assert_called()

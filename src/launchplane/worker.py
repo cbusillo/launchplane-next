@@ -77,6 +77,7 @@ type Lane = tuple[str, str]
 
 class Carries(Protocol):
     def move(self, target: LaneBuild, generation: str, attempt: int, witness: Witness, /) -> MoveResult: ...
+    def restart(self, request: Request, witness: Witness, /) -> MaintenanceResult: ...
     def refresh(self, request: Request, attempt: int, witness: Witness, /) -> MoveResult: ...
     def clean_up(self, product: str, lane: str, generation: str, attempt: int, by: Witness, /, *, logins: bool) -> list[str]: ...
     def fence(self, product: str, lane: str, generation: str, attempt: int, by: Witness = NOBODY, /) -> GateAnswer: ...
@@ -116,6 +117,8 @@ def carried_out(lanes: Carries, request: Request, attempt: int, witness: Witness
             return lanes.begin_maintenance(product, lane, witness)
         case Work.END_MAINTENANCE:
             return lanes.end_maintenance(product, lane, witness)
+        case Work.RESTART:
+            return lanes.restart(request, witness)
         case Work.COPY:
             return lanes.copy(product, lane, request.generation, witness)
 
@@ -465,7 +468,7 @@ class Worker:
             # Every secret a container holds is known before the record is given anything about this request to clean.
             self.secrets.read_secrets()
             # A change of the route an earlier attempt sent may still arrive: it is fenced before this one reads the lane.
-            if again and request.work is not Work.MOVE:
+            if again and request.work not in (Work.MOVE, Work.RESTART):
                 self.lanes.fence(request.product, request.lane, request.generation, attempt - 1)
             answer = carried_out(self.lanes, request, attempt, witness)
         except Cancelled as cancelled:
