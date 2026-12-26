@@ -21,7 +21,7 @@ from .operations import OperationsUnavailable, Reply, call_operation
 from .people import is_director
 from .recovery import SiteActions, open_form
 from .reports import Product
-from .requests import records
+from .requests import MoveRequest, records
 from .sizing_status import serving_lane
 
 UNREAD = "Launchplane couldn't reach the site's server. Close this and try again in a minute."
@@ -62,8 +62,7 @@ def describe_offer(power: WebPower) -> dict[str, object]:
         shown["blocked"] = FULL if power.is_full else AT_LIMIT
         return shown
     if size.workers > power.workers:
-        times = f"{size.workers / power.workers:.2g}"
-        gain = f"It loads {plain_pages(size.workers)}, so it can keep up with as many as {times} times the visitors."
+        gain = f"It loads {plain_pages(size.workers)}, so fewer people wait."
     else:
         gain = "Big reports and imports get more space. It won't load more pages at the same time."
     shown["room"] = f"{shown['room']} No new server is needed."
@@ -83,12 +82,17 @@ def read_offer(product: Product) -> dict[str, object]:
         return {"blocked": UNREAD}
 
 
+def newest_change(site: models.BaseModel) -> int:
+    domain = fields.Domain([("product_id", "=", site.ids[0]), ("lane", "=", "production")])
+    return sum(records(site.env, MoveRequest).search(domain, order="id desc", limit=1).ids)
+
+
 class PoweredSite(models.Model):
     _inherit = "launchplane.product"
 
     def action_power(self) -> dict[str, Any]:
         cast(SiteActions, self)._check_director()  # pyright: ignore[reportPrivateUsage]
-        values: dict[str, object] = {"product_id": self.id}
+        values: dict[str, object] = {"product_id": self.id, "newest_change": newest_change(self)}
         values.update(read_offer(records(self.env, Product).browse(self.ids)))
         dialog = self.env["launchplane.site.power"].create([values])
         return open_form("launchplane.site.power", dialog.ids[0], f"More power · {self.display_name}") | {"target": "new"}
@@ -106,11 +110,14 @@ class SitePower(models.TransientModel):
     blocked = fields.Char(readonly=True)
     workers = fields.Integer(readonly=True)
     memory_mib = fields.Integer(readonly=True)
+    newest_change = fields.Integer(readonly=True)
 
     def action_apply(self) -> dict[str, Any]:
         self.ensure_one()
         cast(SiteActions, self["product_id"])._check_director()  # pyright: ignore[reportPrivateUsage]
         if not self.memory_mib:
             raise UserError(self.blocked or self.env._("Open More power again."))  # pyright: ignore[reportUnknownMemberType]
+        if newest_change(self["product_id"]) != self.newest_change:
+            raise UserError(self.env._("The site changed after this window opened. Open More power again."))  # pyright: ignore[reportUnknownMemberType]
         cast(HomeProduct, self["product_id"]).restart_web(workers=self.workers, memory_mib=self.memory_mib)
         return {"type": "ir.actions.act_window_close"}
