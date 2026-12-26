@@ -12,6 +12,7 @@ from pydantic import BaseModel
 
 from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import ContainerHostError
+from launchplane.power import serving_workers
 from launchplane.sizing import MIB
 
 PERIOD: Final = 300
@@ -21,6 +22,7 @@ MAX_LINES: Final = 20_000
 MAX_BYTES: Final = 8 * MIB
 LOG_SECONDS: Final = 8
 SLOW_MS: Final = 2000
+CROWDED_SHARE: Final = 0.7
 # Only the numeric tail is parsed. The rest of the line can hold a session identifier and private request data.
 RESPONSE: Final = re.compile(rb' HTTP/[0-9.?]+" ([1-5][0-9]{2}) (?:[0-9]+|stream|-) [0-9]+ ([0-9.]+) ([0-9.]+) (?:ro|rw|ro->rw|-)$')
 LOGGED_ERROR: Final = re.compile(rb"^\d{4}-\d\d-\d\d \S+ \d+ (?:ERROR|CRITICAL) ")
@@ -76,11 +78,16 @@ class Slowness(BaseModel, frozen=True):
     day: Traffic
     worst_at: datetime | None = None
     worst: Traffic | None = None
+    workers: int = 1
     memory_mib: int | None = None
     peak_mib: int | None = None
 
     def covers(self, span: timedelta) -> bool:
         return self.since is not None and self.since <= self.read_at - span
+
+    @property
+    def crowded(self) -> bool:
+        return self.worst is not None and self.worst.elapsed >= CROWDED_SHARE * self.workers * PERIOD * 1000
 
     @property
     def last_hour(self) -> LastHour | None:
@@ -136,7 +143,8 @@ def read_log(web: Container) -> bytes:
 
 
 def read_slowness(host: ContainerHost, name: str) -> Slowness:
-    found = summarize(read_log(host.client.containers.get(name)), datetime.now(UTC))
+    web = host.client.containers.get(name)
+    found = summarize(read_log(web), datetime.now(UTC)).model_copy(update={"workers": serving_workers(web)})
     answer = host.command_result_in(name, ["cat", "/sys/fs/cgroup/memory.current", "/sys/fs/cgroup/memory.peak"])
     used = answer.output.split()
     if not answer.succeeded or len(used) != 2 or not all(value.isdecimal() for value in used):

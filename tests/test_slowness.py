@@ -7,7 +7,7 @@ import pytest
 
 from launchplane import slowness
 from launchplane.docker_answers import CommandResult, ContainerHostError
-from launchplane.slowness import DAY, HOUR, Slowness, Traffic, read_log, read_slowness, summarize
+from launchplane.slowness import DAY, HOUR, Traffic, read_log, read_slowness, summarize
 
 NOW = datetime(2026, 12, 26, 18, tzinfo=UTC)
 PRIVATE = (
@@ -44,6 +44,13 @@ def test_each_window_counts_its_own_answers_and_the_worst_five_minutes_is_the_sl
     assert found.worst.slow == 2
     assert timedelta() <= NOW - morning - found.worst_at < timedelta(seconds=slowness.PERIOD)
     assert found.covers(DAY)
+
+
+def test_the_same_rush_is_crowded_only_for_a_site_that_loads_few_pages_at_once() -> None:
+    found = summarize(log_of(*[(timedelta(minutes=2), SLOW)] * 80), NOW)
+    assert found.crowded
+    assert not found.model_copy(update={"workers": 4}).crowded
+    assert not summarize(log_of((timedelta(minutes=2), SLOW)), NOW).crowded
 
 
 def test_a_log_that_starts_late_never_counts_as_a_day_or_an_hour() -> None:
@@ -96,6 +103,8 @@ def test_a_log_cut_off_by_the_deadline_is_refused(monkeypatch: pytest.MonkeyPatc
 @pytest.mark.parametrize("result", [CommandResult(1, "no such file"), CommandResult(0, "max")])
 def test_missing_memory_figures_do_not_hide_the_log(result: CommandResult) -> None:
     host = Mock()
-    host.client.containers.get.return_value.logs.return_value = BytesIO(b"")
+    web = host.client.containers.get.return_value
+    web.logs.return_value = BytesIO(b"")
+    web.attrs = {"Config": {"Cmd": ["odoo", "--workers=3"]}}
     host.command_result_in.return_value = result
-    assert isinstance(read_slowness(host, "web"), Slowness)
+    assert read_slowness(host, "web").workers == 3

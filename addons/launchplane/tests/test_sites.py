@@ -318,6 +318,7 @@ class TestSites(TransactionCase):
             site.action_restart()
             job = self.env["launchplane.request"].search([("product_id", "=", site.id), ("work", "=", Work.RESTART)])
             seen: list[str] = []
+            busy: list[bool] = []
             for change in (
                 {},
                 {"stands": "working", "release_pause_observed_at": self.now},
@@ -328,7 +329,9 @@ class TestSites(TransactionCase):
                 job.write(change)
                 site.invalidate_recordset()
                 seen.append(site.site_restart)
+                busy.append(site.site_restarting)
             self.assertEqual(len(set(seen)), len(seen))
+            self.assertEqual(busy, [True, True, False, False, False])
             self.site.production_use = "prelaunch"
             site.invalidate_recordset()
             self.assertFalse(site.site_can_restart)
@@ -412,5 +415,8 @@ class TestSites(TransactionCase):
             unread = dialogs.browse(site.action_slow()["res_id"])
             self.assertFalse(unread.hour)
             self.assertTrue(unread.answer and unread.before)
-        database = slow.Traffic(slow=1, slow_elapsed=3000, slow_sql=2500)
-        self.assertNotEqual(slow.cause(database), slow.cause(slow.Traffic(slow=1, slow_elapsed=3000, slow_sql=100)))
+        records_heavy = slow.Traffic(slow=1, elapsed=3000, slow_elapsed=3000, slow_sql=2500)
+        page_heavy = records_heavy.model_copy(update={"slow_sql": 100})
+        packed = records_heavy.model_copy(update={"elapsed": 290_000})
+        causes = {slow.cause(reading.model_copy(update={"worst": each}), each) for each in (records_heavy, page_heavy, packed)}
+        self.assertEqual(len(causes), 3)

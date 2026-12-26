@@ -53,15 +53,16 @@ def describe_offer(power: WebPower) -> dict[str, object]:
     limit = Limit(power.cpu_millis, power.memory_mib * 1024**2)
     details = f"Website now: {limit.label} · {power.workers} HTTP workers\nServer room for this website: {power.room_mib} MiB"
     shown: dict[str, object] = {
-        "now": f"{memory}. It can load {plain_pages(power.workers)}.",
-        "room": f"Up to {plain_memory(power.room_mib)} of memory for this site.",
+        "now": f"{memory}. It loads {plain_pages(power.workers)}. Everyone else waits their turn.",
+        "room": f"Up to {plain_memory(power.room_mib)} for this site. The server already has it.",
         "details": details,
     }
     size = power.suggested
     if not size:
         return shown | {"blocked": FULL}
     if size.workers > power.workers:
-        gain = f"It could load {plain_pages(size.workers)}."
+        times = f"{size.workers / power.workers:.2g}"
+        gain = f"It loads {plain_pages(size.workers)}, so it can keep up with as many as {times} times the visitors."
     else:
         gain = "Big reports and imports get more space. It won't load more pages at the same time."
     return shown | {

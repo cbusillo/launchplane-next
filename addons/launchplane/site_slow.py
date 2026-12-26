@@ -18,7 +18,7 @@ DATABASE_SHARE = 0.5
 
 def slow_part(traffic: Traffic) -> str:
     slow = f"{traffic.slow:,} of {traffic.requests:,} page loads and clicks took over 2 seconds."
-    return f"{slow} {traffic.server_errors:,} failed." if traffic.server_errors else slow
+    return f"{slow} {traffic.server_errors:,} ended in an error page." if traffic.server_errors else slow
 
 
 def period(reading: Slowness, *, whole_day: bool) -> str:
@@ -27,20 +27,24 @@ def period(reading: Slowness, *, whole_day: bool) -> str:
     return f"Since {eastern(reading.since, show_date=True)}" if reading.since else "So far"
 
 
-def cause(traffic: Traffic) -> str:
-    if traffic.slow_sql >= DATABASE_SHARE * traffic.slow_elapsed:
-        return "Most of the wait was the site looking things up in its records. More power may not help with that."
-    return "Most of the wait was the site building the pages. More power can help when several people use it at once."
+def cause(reading: Slowness, worst: Traffic) -> str:
+    if reading.crowded:
+        return "It was crowded: people opened more pages at once than it can load, so they waited in line. More power should help."
+    if worst.slow_sql >= DATABASE_SHARE * worst.slow_elapsed:
+        why = "A few pages were slow because they look up a lot of records."
+    else:
+        why = "A few pages were slow on their own."
+    return f"It wasn't crowded. {why} More power may not help. Show the exact numbers to whoever builds the site."
 
 
 def answer(reading: Slowness) -> str:
-    hour, when = reading.hour, period(reading, whole_day=False)
+    hour, worst, when = reading.hour, reading.worst, period(reading, whole_day=False)
     if not hour.requests:
         return f"{when}, no page finished loading. If people are trying to use the site, it may be frozen. Try Restart."
-    if hour.slow:
-        return f"Yes, it has been slow. {cause(hour)}"
+    if hour.slow and worst:
+        return f"Yes, it has been slow. {cause(reading, worst)}"
     calm = f"It looks fine now. {when}, nothing took over 2 seconds."
-    return f"{calm} It was slow earlier. {cause(reading.worst)}" if reading.worst and reading.worst.slow else calm
+    return f"{calm} It was slow earlier. {cause(reading, worst)}" if worst and worst.slow else calm
 
 
 def exact(name: str, traffic: Traffic) -> str:
@@ -69,8 +73,9 @@ def describe_slowness(reading: Slowness) -> dict[str, object]:
         details.append(exact("Worst five minutes", reading.worst))
     if reading.peak_mib is not None:
         details.append(f"Web memory with cache: {reading.memory_mib} MiB now · {reading.peak_mib} MiB peak since it started")
-    if reading.since:
-        shown["seen"] = f"This looks back to {eastern(reading.since, show_date=True)}. Pages still loading are not counted."
+    details.append(f"Web pages loaded at once: up to {reading.workers}")
+    if reading.since and not reading.covers(DAY):
+        shown["seen"] = f"Launchplane can only see back to {eastern(reading.since, show_date=True)}."
     return shown | {"details": "\n".join(details)}
 
 
