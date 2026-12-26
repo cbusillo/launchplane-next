@@ -285,7 +285,7 @@ class TestHome(TransactionCase):
         move.waiting_since = datetime.now(UTC).replace(tzinfo=None) - timedelta(hours=1)
         with patch.object(home, "executor_running", return_value=True):
             surface = home.lane_surface(None, False, move, home.DataHealth(False, "", ""), move.browse())
-        self.assertEqual(surface, home.Surface("Waiting", reason, move.ids[0], HOST_OPERATOR))
+        self.assertEqual(surface, home.Surface("Waiting", reason, move.ids[0], HOST_OPERATOR, internal=True))
 
     def test_home_shows_a_release_waiting_for_hours_after_a_preclose_attempt(self) -> None:
         product = self._product("after-hours-release")
