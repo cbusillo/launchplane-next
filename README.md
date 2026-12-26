@@ -230,6 +230,8 @@ If an integration stores credentials in its own Odoo model, clear those fields t
 
 Scrub removes copied passwords, API keys, OAuth tokens, two-factor secrets, trusted devices, IAP accounts, session files and queued notifications. It removes tokens from copied links and embedded JSON, and replaces copied live-chat guest tokens. The filestore stays with the database.
 
+A plain update of a checked testing copy or preview also clears sign-in credentials, trusted devices, passkeys, API keys, sharing and invitation tokens, browser push subscriptions and queued bus and push notifications before checking the copy. Testers may need to sign in again and request new links. Leads, messages, inbox read state, files and visitor history stay on the copy. Anonymous visitor and chat guest identifiers change.
+
 When a product's migration leaves retired columns containing old text or binary data, declare the exact table and column names under `odoo.testing.retired_columns`. The scrub removes those columns from the disposable copy. A declaration that matches an active Odoo field stops the scrub.
 
 On an allocated throwaway bed, `setup-bed-tests` uses the scratch guest's data folder. For testing refresh, prepare the invented production LXC with its [scoped Proxmox token and PBS binding](docs/copying.md#attach-a-disposable-bed). Lanes and Requests show testing-copy status, holds and reasons for waiting. Home reads the host's published scheduled-backup status separately.
