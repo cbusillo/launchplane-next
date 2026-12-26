@@ -303,7 +303,6 @@ class MergedChange:
 class Update:
     run: int
     build: str
-    ready_at: datetime
     newer: bool = True
     changes: tuple[MergedChange, ...] = ()
 
@@ -326,7 +325,7 @@ def newest_update(source: Publisher, live_run: int | None) -> Update | None:
                     )
                 except NotABuild:
                     continue
-                update = Update(run.id, build, run.updated_at)
+                update = Update(run.id, build)
                 if live_run is None:
                     return update
                 try:

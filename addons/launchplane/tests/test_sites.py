@@ -166,28 +166,33 @@ class TestSites(TransactionCase):
     def test_the_newest_backup_counts_before_the_server_has_verified_it(self) -> None:
         source = MagicMock()
         guest = source.attached.connect.return_value.open_guest_backup.return_value
-        old = Archive(vmid=1, volid="example", ctime=1720000000, size=12, verification=Verification(state="ok"))
-        newest = old.model_copy(update={"ctime": old.ctime + 90_000, "verification": None})
-        unfinished = old.model_copy(update={"ctime": old.ctime + 180_000, "size": 0})
+        now = int(datetime.now(UTC).timestamp())
+        old = Archive(vmid=1, volid="example", ctime=now - 3 * 86_400, size=12, verification=Verification(state="ok"))
+        newest = old.model_copy(update={"ctime": now - 60, "verification": None})
+        unfinished = old.model_copy(update={"ctime": now, "size": 0})
         guest.archives.return_value = [old, newest, unfinished]
         with patch.object(self.sites.ProductionStorage, "for_registration", return_value=source) as binding:
             self.assertEqual(self.sites.site_backups(self.env(user=self.client.ids[0]), self.site.id).status, HTTPStatus.FORBIDDEN)
             binding.assert_not_called()
             with patch.multiple(self.sites, is_director=MagicMock(return_value=True)):
                 found = self.sites.site_backups(self.env, self.site.id)
-                self.assertEqual((found.status, found.body), (HTTPStatus.OK, newest.ctime))
+                self.assertEqual(found.status, HTTPStatus.OK)
+                guest.archives.return_value = [old, newest.model_copy(update={"verification": Verification(state="failed")})]
+                failed = self.sites.site_backups(self.env, self.site.id)
+                guest.archives.return_value = [old]
+                overdue = self.sites.site_backups(self.env, self.site.id)
                 guest.archives.return_value = []
                 empty = self.sites.site_backups(self.env, self.site.id)
                 guest.archives.side_effect = self.sites.GuestBackupError("No answer")
                 unread = self.sites.site_backups(self.env, self.site.id)
                 source.attached.connect.return_value.close.assert_called()
         lines: list[str] = []
-        for reply in (found, empty, unread):
+        for reply in (found, failed, overdue, empty, unread):
             with patch.multiple(self.sites, call_operation=MagicMock(return_value=reply)):
                 lines.append(self.sites.last_backup(self.site, None))
         at = datetime.fromtimestamp(newest.ctime, UTC)
         self.assertIn(self.recovery.eastern(at).removesuffix(" ET"), lines[0])
-        self.assertEqual(len(set(lines)), len(lines))
+        self.assertEqual(len({line.split(" at ")[0].split(" today")[0] for line in lines}), len(lines))
 
     def test_practice_refresh_uses_normal_admission_and_preserves_the_hold(self) -> None:
         job = self.env["launchplane.request"].create(
@@ -259,7 +264,7 @@ class TestSites(TransactionCase):
                 self.sites,
                 request=True,
                 signed_in_director=lambda: True,
-                call_operation=MagicMock(return_value=self.sites.Reply(status=HTTPStatus.OK, body=1720000000)),
+                call_operation=MagicMock(return_value=self.sites.Reply(status=HTTPStatus.OK, body={"at": 1720000000})),
             ),
             patch.object(self.sites.inventory, "read_snapshot", side_effect=unavailable),
         ):

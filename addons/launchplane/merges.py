@@ -744,7 +744,7 @@ def review_note(review: MergeReceipt) -> str | None:
 
 
 def note_title(note: str | None) -> str:
-    return without_form_words((note or "").partition("\n")[0].strip())
+    return without_form_words((note or "").strip()).partition("\n")[0].strip()
 
 
 def show_review(review: MergeReceipt, result: Result | None = None) -> http.Response:

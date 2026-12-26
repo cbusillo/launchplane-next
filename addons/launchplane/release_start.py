@@ -35,6 +35,8 @@ from .store import RequestStore, was_review_testing_replaced
 
 RELEASE_LANES = ("testing", "production")
 NOTHING_TO_TEST = "nothing for the client to test"
+FIRST_LIVE = "First live release of the version already running."
+DESCRIBE_IT = "Ask an agent to start this release with a description of what changed."
 UNSURE = "Launchplane can't tell if a new version is ready."
 
 
@@ -65,7 +67,7 @@ def read_live(product: Product) -> LiveVersion:
 
 
 def summarize(changes: tuple[MergedChange, ...]) -> str:
-    titles = [note_title(client_note(change.body)) or change.title for change in changes]
+    titles = [note_title(client_note(change.body)) or note_title(change.title) for change in changes]
     seen = [title for title in titles if not title.casefold().startswith(NOTHING_TO_TEST)]
     text = "\n".join(seen) or ("Behind-the-scenes work only." if titles else "No description of what changed.")
     return text if len(text) <= REVIEW_LIMIT else text[:REVIEW_LIMIT].rpartition("\n")[0]
@@ -120,11 +122,13 @@ def gives_way(row: MoveRequest) -> bool:
     return bool(queued and row.agent_move and not release_bound(row))
 
 
-def offer(product: Product, update: Update) -> dict[str, object]:
+def offer(product: Product, live: LiveVersion, update: Update) -> dict[str, object]:
     latest = records(product.env, MoveRequest).search(on_release_lanes(product), order="id desc", limit=1)
+    changes = FIRST_LIVE if update.build == live.build else summarize(update.changes)
     return {
         "run": str(update.run),
-        "changes": summarize(update.changes),
+        "seen": f"{live.build} {update.build}\n{changes}",
+        "changes": changes,
         "next_step": describe_next_step(product),
         "key": f"release-from-screen:{product.id}:{update.run}:{latest.id or 0}",
     }
@@ -152,8 +156,11 @@ def newest_release(product: Product, live: LiveVersion) -> dict[str, object]:
         return {"blocked": f"The {'bot' if is_bot(product) else 'site'} is up to date."}
     if answered := client_answer(product, update.build):
         return answered
+    if not update.changes and update.build != live.build and not has_standing_acceptance(product):
+        client = product["client_id"].display_name
+        return {"blocked": f"A new version is ready, but Launchplane can't tell what changed, and {client} decides. {DESCRIBE_IT}"}
     held = {"blocked": "Updates are paused. Resume updates first."} if product.releases_held else {}
-    return offer(product, update) | held
+    return offer(product, live, update) | held
 
 
 def read_release(product: Product) -> dict[str, Any]:
@@ -174,8 +181,8 @@ class ReleaseProduct(models.Model):
         dialogs.check_access("create")
         product = records(self.env, Product).browse(self.ids)
         release = read_release(product)
-        if release.get("run") and release["run"] != self.env.context.get("seen_run"):  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
-            release["blocked"] = "A newer version was just built. Reload this page to see what's new."
+        if release.get("run") and release["seen"] != self.env.context.get("seen"):  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
+            release["blocked"] = "This changed since the page was read. Reload it to see what's new."
         shown = {name: release.get(name) for name in ("run", "changes", "next_step", "blocked", "key")}
         dialog = dialogs.create([{"product_id": self.id, **shown}])
         return open_form("launchplane.release.start", dialog.ids[0], "Release this version?") | {"target": "new"}
