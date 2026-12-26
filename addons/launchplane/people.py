@@ -59,7 +59,7 @@ def is_director(env: api.Environment) -> bool:
     return env.uid == production_id(env, "admin") and has_group(env, "base.group_system") and bool(env.user["active"])
 
 
-def who_is_needed(env: api.Environment, actor: str | None) -> str:
+def who_is_needed(env: api.Environment, actor: str | Literal[False] | None) -> str:
     if not actor or actor in AUTOMATIC:
         return ""
     if actor == "Director":

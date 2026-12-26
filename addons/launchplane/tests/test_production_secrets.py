@@ -153,6 +153,11 @@ class TestProductionSecrets(TransactionCase):
         request = records(self.env, MoveRequest)
         return Settings(product, root, frozenset({"account", "shipping", "unset"}), request, live, waiting, request, None)
 
+    def test_the_keys_page_opens_before_the_first_release(self) -> None:
+        with TemporaryDirectory() as folder:
+            settings = Settings.read(self.product, Path(folder), frozenset({"account"}), None)
+        self.assertFalse(settings.source)
+
     def test_save_preserves_unchanged_values_and_reads_only_status_for_the_page(self) -> None:
         live = Version({"account": b"fixture-old", "shipping": b"fixture-existing", "historical": b"fixture-retained"})
         with TemporaryDirectory() as folder:

@@ -113,6 +113,14 @@ class TestReleaseProgress(TransactionCase):
         self.assertFalse(self.recovery.planned(self.job))
         self.assertTrue(self.job.needs_operator)
 
+    def test_an_agents_error_stays_in_details_but_still_says_who_is_needed(self) -> None:
+        self.job.attempt_ids[-1].ended_at = self.started
+        self.job.write({"needs_operator": True, "waiting_for": "Storage operator"})
+        self.assertNotIn(self.wait, self.job.work_progress)
+        self.assertIn("agent", self.job.work_progress)
+        self.job.waiting_for = "Director"
+        self.assertIn(self.wait, self.job.work_progress)
+
     def test_cancel_hold_and_stopped_worker_keep_their_own_explanations(self) -> None:
         job = self.job
         self.executor.return_value = False

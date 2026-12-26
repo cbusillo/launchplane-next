@@ -324,7 +324,7 @@ class Settings:
         history = release_rows(product)
         model = records(product.env, MoveRequest)
         if not history:
-            return cls(product, root, names, model.browse(), Version(), waiting, model.browse(), None, None)
+            return cls(product, root, names, model.browse(), Version(), waiting, model.browse(), None)
         reading = read_production(product.env, product)
         description = RequestStore.released_description(product.env, reading.active, product.ids[0])
         source = model.search([("generation", "=", reading.active.generation)], limit=1)

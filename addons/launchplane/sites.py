@@ -35,7 +35,7 @@ from .moves import Moves
 from .operations import OperationsUnavailable, Reply, call_operation
 from .people import is_director
 from .production_secrets import worker_settings
-from .release_reviews import review_expired
+from .release_reviews import bullets, review_expired
 from .release_start import RELEASE_LANES, read_release
 from .reports import LIVE, Product
 from .requests import MoveRequest, records
@@ -100,7 +100,7 @@ def last_backup(site: Product, snapshot: inventory.Snapshot | None) -> str:
 def describe_update(release: dict[str, Any]) -> str:
     if not release.get("run"):
         return str(release["blocked"])
-    return "\n".join(f"• {change}" for change in str(release["changes"]).splitlines())
+    return bullets(str(release["changes"]))
 
 
 def steps(job: MoveRequest) -> str:

@@ -1574,6 +1574,10 @@ def offline_line(row: ReleaseReview, *, was_paused: bool) -> str:
     return "The site is offline briefly." if was_paused or goes_offline(row["product_id"]) else ""
 
 
+def bullets(changes: str) -> str:
+    return "\n".join(f"• {change.strip()}" for change in changes.splitlines() if change.strip())
+
+
 def human_name(user: models.BaseModel) -> str:
     if not user or user.id == SUPERUSER_ID or is_seat(user.env(user=user, su=False)):
         return ""
@@ -1621,7 +1625,7 @@ def render_review(*, number: int | None = None, reply: Reply | None = None) -> h
     decided = {row.id: decision_request(row) for row in shown if row.decision}
     context = {
         "reviews": shown,
-        "notes": {row.ids[0]: release_note(row) for row in shown},
+        "changes": {row.ids[0]: bullets(f"{note.title}\n{note.summary}") for row in shown if (note := release_note(row))},
         "adoption_pauses": {
             row.id: round(Adoption.model_validate(raw).pause_seconds, 1)
             for row in shown

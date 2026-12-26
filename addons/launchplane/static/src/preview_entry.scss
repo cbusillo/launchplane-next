@@ -100,3 +100,25 @@ body:has(.lp_preview_entry, .lp_production_secrets) {
         li > strong { grid-column: 1 / -1; }
     }
 }
+
+.lp_release_review {
+    @include lp-colors($lp-light);
+    font-family: $lp-body-font;
+
+    h1, h2 {
+        font-family: $lp-heading-font;
+        color: var(--lp-strong);
+    }
+
+    details[open]:has(> .btn) { flex-basis: 100%; }
+
+    .btn-primary {
+        --portal-primary-color: var(--lp-link);
+        --portal-text-color: var(--lp-card);
+    }
+    .btn-secondary, .btn-secondary:is(:hover, :active) {
+        border-color: transparent;
+        background-color: var(--lp-border);
+        color: var(--lp-strong);
+    }
+}
