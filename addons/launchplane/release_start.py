@@ -109,10 +109,8 @@ def client_answer(product: Product, build: str) -> dict[str, object]:
     return {"blocked": f"{product['client_id'].display_name} has the review for this build.", "request_id": asked.id}
 
 
-def lane_requests(product: Product) -> MoveRequest:
-    return records(product.env, MoveRequest).search(
-        [("product_id", "=", product.id), ("lane", "in", RELEASE_LANES)], order="id desc"
-    )
+def on_release_lanes(product: Product) -> fields.Domain:
+    return fields.Domain([("product_id", "=", product.id), ("lane", "in", RELEASE_LANES)])
 
 
 def gives_way(row: MoveRequest) -> bool:
@@ -121,7 +119,7 @@ def gives_way(row: MoveRequest) -> bool:
 
 
 def offer(product: Product, update: Update) -> dict[str, object]:
-    latest = lane_requests(product)[:1]
+    latest = records(product.env, MoveRequest).search(on_release_lanes(product), order="id desc", limit=1)
     return {
         "run": str(update.run),
         "newest": f"Ready since {eastern(update.ready_at, show_date=True)}",
@@ -132,8 +130,9 @@ def offer(product: Product, update: Update) -> dict[str, object]:
 
 
 def waiting_work(product: Product) -> dict[str, object]:
-    active = lane_requests(product).filtered(lambda row: row.stands in ACTIVE and not gives_way(row))
-    if pending := active.sorted("lane")[:1]:
+    unfinished = on_release_lanes(product) & fields.Domain("stands", "in", ACTIVE)
+    active = records(product.env, MoveRequest).search(unfinished, order="lane, id desc")
+    if pending := active.filtered(lambda row: not gives_way(row))[:1]:
         return {"blocked": f"Work is already under way. {pending['work_progress']}", "request_id": pending.id}
     return {"blocked": "Updates are paused. Resume updates on this site first."} if product.releases_held else {}
 
