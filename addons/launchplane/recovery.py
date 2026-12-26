@@ -41,7 +41,7 @@ from .reports import LIVE, Product, release_hold_revision
 from .requests import MoveRequest, records
 from .reviews import RELEASE_REJECTED
 from .rollback import signed_in_director
-from .store import RequestStore
+from .store import RequestStore, set_testing_hold
 
 ACTIVE = (Stands.WAITING, Stands.WORKING)
 USUAL_RESTART = timedelta(minutes=1)
@@ -514,6 +514,10 @@ class SiteActions(models.Model):
     def action_resume(self) -> None:
         self._check_director()
         self["releases_held"] = False
+
+    def action_end_testing_hold(self) -> None:
+        self._check_director()
+        set_testing_hold(self.env, cast(Product, self), keep=False)
 
     def action_testing(self) -> dict[str, Any]:
         self._check_director()

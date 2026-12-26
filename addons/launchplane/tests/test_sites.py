@@ -82,7 +82,13 @@ class TestSites(TransactionCase):
         self.assertEqual(site.site_updates.ids, job.ids)
         self.assertTrue({"site_check", "site_keys", "public_address", "testing_address"}.isdisjoint(site.fields_get()))
         self.assertFalse(site.site_return or site.site_retry or site.site_refresh or site.site_backup)
-        for action in (site.action_pause, site.action_resume, site.action_refresh, job.with_user(self.client).action_back):
+        for action in (
+            site.action_pause,
+            site.action_resume,
+            site.action_end_testing_hold,
+            site.action_refresh,
+            job.with_user(self.client).action_back,
+        ):
             with cast(TestCase, self).assertRaises(AccessError):
                 action()
 
@@ -212,6 +218,27 @@ class TestSites(TransactionCase):
             response.get_json.return_value = {"error": "held"}
             with cast(TestCase, self).assertRaises(UserError):
                 self.site.action_refresh()
+
+    def test_the_site_page_shows_each_hold_and_the_director_ends_it_there(self) -> None:
+        set_testing_hold = import_module("odoo.addons.launchplane.store").set_testing_hold
+        site = self.site.with_user(self.admin)
+
+        def shown() -> tuple[str, str]:
+            site.invalidate_recordset(["site_hold", "site_testing_hold"])
+            row = site.read(["site_hold", "site_testing_hold"])[0]
+            return row["site_hold"] or "", row["site_testing_hold"] or ""
+
+        with patch.multiple(self.recovery, request=True, signed_in_director=lambda: True):
+            self.assertEqual(shown(), ("", ""))
+            site.action_pause()
+            self.assertIn(self.admin["name"], shown()[0])
+            self.assertFalse(shown()[1])
+            set_testing_hold(self.env(user=self.admin.ids[0]), site, True)
+            site.action_resume()
+            self.assertFalse(shown()[0])
+            self.assertIn(self.admin["name"], shown()[1])
+            site.action_end_testing_hold()
+            self.assertEqual(shown(), ("", ""))
 
     def test_home_does_not_attribute_another_servers_missing_report_to_the_guest(self) -> None:
         home = import_module("odoo.addons.launchplane.home")

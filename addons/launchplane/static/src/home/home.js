@@ -1,5 +1,6 @@
 import { BusPlugin } from "@bus/services/bus_plugin";
 import { Component, onMounted, onPatched, onWillDestroy, proxy, useListener, usePlugin } from "@odoo/owl";
+import { ConfirmationDialog } from "@web/core/confirmation_dialog/confirmation_dialog";
 import { registry } from "@web/core/registry";
 import { useService } from "@web/core/utils/hooks";
 
@@ -19,7 +20,6 @@ const statuses = {
     Waiting: { rank: 3, tone: "waiting" },
     Scheduled: { rank: 2, tone: "info" },
     "Awaiting approval": { rank: 3, tone: "waiting" },
-    "Staff testing": { rank: 4, tone: "waiting" },
     "Not live": { rank: 5, tone: "idle" },
     Paused: { rank: 5, tone: "idle" },
     Healthy: { rank: 6, tone: "healthy", text: "Up" },
@@ -53,10 +53,11 @@ class Home extends Component {
     setup() {
         this.orm = useService("orm");
         this.action = useService("action");
+        this.dialog = useService("dialog");
         this.ui = useService("ui");
         this.state = proxy({
             rows: [], at: 0, received: 0, now: 0, loading: true, failed: false,
-            questions: null, oldestWake: "", watch: null, look: null, hosts: {},
+            questions: null, oldestWake: "", watch: null, look: null, hosts: {}, canEndHolds: false,
         });
         this.reading = new Map();
         this.changes = new Map();
@@ -79,6 +80,7 @@ class Home extends Component {
         onWillDestroy(() => {
             window.clearInterval(timer);
             unsubscribe();
+            this.closeQuestion?.();
         });
         onMounted(() => this.refresh());
     }
@@ -88,7 +90,12 @@ class Home extends Component {
             return;
         }
         this.checkLook();
-        if (!this.refreshing && performance.now() - this.lastAttempt >= DASHBOARD_INTERVAL) {
+        const waited = performance.now() - this.lastAttempt;
+        if (this.refreshing && performance.now() - this.refreshing.at >= DASHBOARD_INTERVAL) {
+            this.missRefresh();
+            this.refreshing = null;
+        }
+        if (!this.refreshing && waited >= DASHBOARD_INTERVAL) {
             void this.refresh();
             return;
         }
@@ -152,32 +159,46 @@ class Home extends Component {
         if (this.refreshing) {
             return;
         }
-        this.refreshing = true;
-        this.lastAttempt = performance.now();
+        const attempt = this.refreshing = { at: performance.now() };
+        this.lastAttempt = attempt.at;
         try {
             const args = this.lookBaseline === undefined ? [] : [this.lookBaseline];
             const data = await this.orm.call("launchplane.product", "home_dashboard", args);
+            if (this.refreshing !== attempt) {
+                return;
+            }
             this.lookBaseline ??= data.look?.at || false;
             this.lookAt = data.lookAt;
             this.state.look = data.look || null;
             this.noteChanges(data.rows);
             this.state.rows = data.rows;
             this.state.questions = data.questions;
+            this.state.canEndHolds = data.canEndHolds;
             this.state.oldestWake = data.oldestWake || "";
             this.state.watch = data.watch || null;
             this.state.at = Date.parse(data.at);
             this.state.received = performance.now();
             this.state.failed = false;
+            this.state.loading = false;
             this.tick();
             this.readHosts(data.hosts || []);
         } catch {
-            this.state.failed = true;
-            this.visibleSince = undefined;
+            if (this.refreshing === attempt) {
+                this.missRefresh();
+            }
         } finally {
-            this.state.loading = false;
-            this.refreshing = false;
+            if (this.refreshing === attempt) {
+                this.refreshing = null;
+            }
             this.checkLook();
         }
+    }
+
+    missRefresh() {
+        this.state.failed = true;
+        this.state.loading = false;
+        this.visibleSince = undefined;
+        this.tick();
     }
 
     noteChanges(rows) {
@@ -234,10 +255,11 @@ class Home extends Component {
     }
 
     // A server's answer counts for a minute, unless the recorded state changed after it was asked for.
+    // Answers are judged as of the last refresh, so Home's own silence never becomes a site's problem.
     fresher(id, saved, answers) {
         const counted = answers.filter(({ asked, card }) => card && asked >= (this.changes.get(`${id}/${card.lane}`) || 0));
         const good = counted.find(({ read }) => read);
-        const recent = ({ at, card }) => this.state.now - at < MINUTE && !(card["observed"] && this.age(card["observed"]) >= MINUTE);
+        const recent = ({ at, card }) => this.state.received - at < MINUTE && !(card["observed"] && this.expired(card["observed"]));
         const fresh = good && recent(good);
         const card = (fresh ? good : counted.find(({ read }) => !read) || good)?.card;
         const checked = saved?.["observed"] && !(fresh && card["observed"]);
@@ -263,6 +285,14 @@ class Home extends Component {
         };
     }
 
+    expired(value, limit = MINUTE) {
+        return this.state.at - Date.parse(value) >= limit;
+    }
+
+    get lastRead() {
+        return humanAge(this.state.now - this.state.received);
+    }
+
     get sinceTitle() {
         if (this.state.watch) {
             return "Since 8:15 AM";
@@ -281,8 +311,9 @@ class Home extends Component {
     }
 
     cell(value, column) {
-        const stale = value["observed"] && this.age(value["observed"]) >= MINUTE;
+        const stale = value["observed"] && this.expired(value["observed"]);
         const label = stale ? "Unknown" : value.label;
+        const chip = rank({ label }) <= 3;
         const serving = label === "Release failed" && value.serving ? `Still up on ${value.serving}` : value.serving;
         return {
             ...value,
@@ -290,15 +321,15 @@ class Home extends Component {
             label,
             text: statuses[label]?.text || label,
             reason: stale ? `Checked ${humanAge(this.age(value["observed"]))}` : value.reason,
-            tone: statuses[label]?.tone,
-            chip: rank({ label }) <= 4,
+            tone: this.state.failed && statuses[label] ? (chip ? "waiting" : "idle") : statuses[label]?.tone,
+            chip,
             what: value.what ?? (column === "Preview" ? value.name : serving),
             age: value.age ?? (value.checked ? humanAge(this.age(value.checked)) : ""),
         };
     }
 
     backup(row) {
-        if (row["backup_valid_until"] && this.age(row["backup_valid_until"]) >= 0) {
+        if (row["backup_valid_until"] && this.expired(row["backup_valid_until"], 0)) {
             return { label: "Backup unread", reason: "Up. No backup report." };
         }
         const reason = row["backup_reason"] || (row.backup ? `Last backup ${row.backup}.` : "No backup.");
@@ -308,7 +339,7 @@ class Home extends Component {
     get rows() {
         const questions = this.state.questions;
         return this.state.rows.map((saved) => {
-            const { incidents = [], ...row } = this.withReadings(saved);
+            const { incidents = [], holds = {}, ...row } = this.withReadings(saved);
             const previews = (row.previews || []).map((lane) => this.cell(lane, "Preview"));
             const preview = previews.length ? worst(previews) : this.cell(row.preview, "Preview");
             const testing = this.cell(row.testing, "Testing");
@@ -322,6 +353,7 @@ class Home extends Component {
                 ...row,
                 incidents,
                 about: [row.kind, row.client].filter(Boolean).join(" · "),
+                holds: Object.entries(holds).map(([lane, text]) => ({ lane, text, place: lane === "testing" ? "Testing" : LIVE })),
                 previews,
                 testing,
                 production,
@@ -366,6 +398,7 @@ class Home extends Component {
                 { title: this.sinceTitle, value: releases, className: "lp_home_release_count" },
                 { title: "Awaiting approval", value: watching ? awaiting : null },
             ].filter((tile) => tile.value !== null),
+            held: rows.filter((row) => row.holds.length).length,
             summaryLive: watching ? `${serving} of ${checked.length} up · ${notLive} not live` : "",
             summarySince: watching || look ? `${this.sinceTitle} · ${releases}` : "",
         };
@@ -380,6 +413,23 @@ class Home extends Component {
                 views: action.views.filter(([, type]) => type === "form"),
                 res_id: question,
             }),
+        });
+    }
+
+    endHold(id, lane) {
+        const [method, title, body, confirmLabel] = lane === "testing"
+            ? ["action_end_testing_hold", "End hold?", "Agents can change the version on Testing again, and its data can be refreshed.", "End hold"]
+            : ["action_resume", "Resume updates?", "New versions, going back and key changes can go ahead again.", "Resume"];
+        this.closeQuestion = this.dialog.add(ConfirmationDialog, {
+            title,
+            body,
+            confirmLabel,
+            cancelLabel: "Cancel",
+            confirm: async () => {
+                await this.orm.call("launchplane.product", method, [[id]]);
+                this.lastAttempt = -Infinity;
+            },
+            cancel: () => {},
         });
     }
 

@@ -273,14 +273,14 @@ class TestReleaseStart(HttpCase):
             self.assertNotIn(client, self._open(self.site)["next_step"])
 
     def test_the_window_says_offline_only_for_a_site_that_goes_offline(self) -> None:
+        self.site.sudo().production_use = "prelaunch"
+        with self._live(self.site):
+            self.assertIn("offline", self._open(self.site)["next_step"])
+            plain = {name: value for name, value in self.bot["description"].items() if name != "single_instance"}
+            self.site.sudo()["description"] = plain
+            self.assertNotIn("offline", self._open(self.site)["next_step"])
         with self._live(self.bot):
             self.assertIn("offline", self._open(self.bot)["next_step"])
-        site = self.site.sudo()
-        site.production_use = "prelaunch"
-        with self._live(self.site):
-            self.assertNotIn("offline", self._open(self.site)["next_step"])
-            site.description = site.description | {"database": {"image": "postgres:18"}}
-            self.assertIn("offline", self._open(self.site)["next_step"])
 
     def test_no_offer_while_nothing_can_start(self) -> None:
         with self._live(self.bot) as newest:

@@ -144,6 +144,12 @@
         .lp_home_muted { flex: none; white-space: nowrap; }
     }
 
+    .lp_home_held { margin: 0; color: var(--lp-strong); font-weight: 600; }
+    .lp_home_holds { align-items: start; padding-top: 0; font-size: 13px; }
+    .lp_home_hold { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; grid-row: 1; }
+    .lp_home_hold[data-lane="testing"] { grid-column: 4; }
+    .lp_home_hold[data-lane="production"] { grid-column: 5; }
+
     .lp_home_status {
         display: inline-flex;
         align-items: center;
@@ -200,6 +206,8 @@
 
         .lp_home_grid { display: flex; flex-direction: column; align-items: stretch; min-height: 0; gap: 6px; padding: 12px; }
         .lp_home_request { padding-inline: 12px; }
+        .lp_home_holds { padding-top: 0; }
+        .lp_home_hold .lp_home_mobile_label { flex-basis: auto; }
         .lp_home_identity { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
         .lp_home_identity strong { font: 600 15px $lp-body-font; }
         .lp_home_client, .lp_home_mobile_label, .lp_home_mobile_age { display: inline; }
@@ -216,10 +224,10 @@
         .lp_home_calm {
             border-radius: $lp-detail-radius;
 
-            .lp_home_grid { height: 48px; flex-direction: row; align-items: center; gap: 10px; }
+            .lp_home_toggle { height: 48px; flex-direction: row; align-items: center; gap: 10px; }
             .lp_home_identity { flex: 1 1 auto; margin-inline-start: 17px; }
             .lp_home_identity strong { font-size: 14px; }
-            .lp_home_client, .lp_home_mobile_label, .lp_home_mobile_age { display: none; }
+            .lp_home_client, .lp_home_toggle .lp_home_mobile_label, .lp_home_mobile_age { display: none; }
             .lp_home_cell:not([data-column="Live site"]) { display: none; }
             .lp_home_cell { min-width: 0; }
             .lp_home_reading_stack { display: flex; gap: 10px; }

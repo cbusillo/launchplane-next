@@ -101,7 +101,7 @@ def test_staff_set_testing_holds_and_people_with_testing_access_can_clear_them(p
             with signed_in(people["second"]) as other:
                 assert other.post(url, json={"keep": False}, timeout=15).status_code == 404
             [lane] = rpc(client, "launchplane.lane", "search_read", [domain, ["staff_testing"]])["result"]
-            assert lane["staff_testing"] == "Staff testing"
+            assert lane["staff_testing"] == "On hold"
             [hold] = rpc(operator, "launchplane.lane.registration", "search_read", [registration, ["hold_by_id", "write_uid"]])[
                 "result"
             ]

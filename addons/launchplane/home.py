@@ -47,6 +47,7 @@ from .decisions import Question, is_director_session
 from .description import product_description
 from .event_intake import oldest_wake
 from .executor import executor_running
+from .holds import product_holds
 from .hosts import HostRecord, default_host_record, host_connection
 from .merges import note_title
 from .models import DataHealth, data_health, human_age, latest_moves
@@ -727,12 +728,12 @@ def move_surface(move: MoveRequest) -> Surface | None:
     return None
 
 
-def saved_surface(move: MoveRequest, *, registered: bool, held: bool) -> Surface:
+def saved_surface(move: MoveRequest, *, registered: bool) -> Surface:
     # Reading saved error text as the viewer asks the host which secrets to mask.
     surface = move_surface(move.sudo())
     if surface and surface.request_id and surface.label != "Scheduled":
         return replace(surface, reason="Details", internal=False)
-    return surface or Surface("Staff testing" if held else CHECKING if registered else "")
+    return surface or Surface(CHECKING if registered else "")
 
 
 def address_down(check: LaneCheck | None) -> bool:
@@ -763,8 +764,6 @@ def lane_surface(check: LaneCheck | None, unread: bool, move: MoveRequest, data:
         return Surface(UNKNOWN, "Running version unknown")
     if check and check.lane.condition != Condition.GOOD:
         return Surface("Stuck", "Server check failed")
-    if data.held:
-        return Surface("Staff testing")
     return surface or Surface("Healthy" if check else "")
 
 
@@ -881,7 +880,7 @@ def product_row(
         failed = last if failed_over_previous(check, last, serving) else None
         move = moves.get(key, fallback)
         surface = (
-            saved_surface(move, registered=name in registered, held=lane_data.held)
+            saved_surface(move, registered=name in registered)
             if observed.pending
             else lane_surface(check, unread, move, lane_data, failed)
         )
@@ -1170,12 +1169,14 @@ class HomeProduct(models.Model):
         since = _since(last_look, self.env) if can_record_look else None
         look, changed = _changes_since(self.env, products.ids, since)
         incidents = open_incidents(self.env, products.ids)
+        holds = product_holds(products)
         return {
             "rows": [
-                row | {"changed": row["id"] in changed, "incidents": incidents.get(row["id"], [])}
+                row | {"changed": row["id"] in changed, "incidents": incidents.get(row["id"], []), "holds": holds[row["id"]]}
                 for row in home_rows(products, None, Observed(pending=True))
             ],
             "hosts": [host.ids[0] for host in inventory.inventory_hosts(self.env, visible_products(self.env))],
+            "canEndHolds": is_director_session(self.env),
             "look": look,
             "lookAt": read_started.isoformat() if can_record_look else None,
             "at": datetime.now(UTC).isoformat(),

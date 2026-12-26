@@ -154,8 +154,11 @@ class TestProductionSecrets(TransactionCase):
         return Settings(product, root, frozenset({"account", "shipping", "unset"}), request, live, waiting, request, None)
 
     def test_the_keys_page_opens_before_the_first_release(self) -> None:
+        product = records(self.env, Registration).create(
+            {"name": "unreleased-keys", "client_id": self.env.user["partner_id"].id, "responsible_id": self.env.uid}
+        )
         with TemporaryDirectory() as folder:
-            settings = Settings.read(self.product, Path(folder), frozenset({"account"}), None)
+            settings = Settings.read(product, Path(folder), frozenset({"account"}), None)
         self.assertFalse(settings.source)
 
     def test_save_preserves_unchanged_values_and_reads_only_status_for_the_page(self) -> None:
