@@ -88,8 +88,7 @@ class Version:
 
 
 def declared_names(product: Product) -> frozenset[str]:
-    odoo = RequestStore.description(product).odoo
-    return odoo.production_key_names if odoo else frozenset()
+    return RequestStore.description(product).private_names
 
 
 def version_folder(root: Path, version: str) -> Path:
@@ -252,15 +251,13 @@ def release_rows(product: Product) -> list[tuple[MoveRequest, str | None]]:
     return [(row, row["accepted_description"].get("odoo_bundle") if row["accepted_description"] else None) for row in rows]
 
 
-def jobs_files(row: MoveRequest) -> frozenset[str]:
+def operator_files(row: MoveRequest) -> frozenset[str]:
     if not row or not row["accepted_description"]:
         return frozenset()
-    description = product_description(row["accepted_description"])
-    jobs = description.odoo.production_jobs if description.odoo else None
-    return frozenset[str](jobs.settings.values()) if jobs else frozenset[str]()
+    return frozenset(product_description(row["accepted_description"]).private_variables.values())
 
 
-def jobs_baseline(product: Product, names: frozenset[str]) -> Version:
+def operator_baseline(product: Product, names: frozenset[str]) -> Version:
     folder = private_files("production") / str(product.name) / "production"
     files: dict[str, bytes] = {}
     for name in names:
@@ -348,7 +345,7 @@ class Settings:
             root,
             names,
             source,
-            read_version(root, live) if live else jobs_baseline(product, jobs_files(source)),
+            read_version(root, live) if live else operator_baseline(product, operator_files(source)),
             waiting,
             recent,
             prior,
@@ -428,8 +425,8 @@ class Settings:
     def baseline_files(self) -> dict[str, bytes]:
         historical = self.live.values
         if self.source and not product_description(self.source["accepted_description"]).odoo_bundle:
-            names = frozenset(name for row, version in release_rows(self.product) if version is None for name in jobs_files(row))
-            historical = jobs_baseline(self.product, names).values | historical
+            names = frozenset(name for row, version in release_rows(self.product) if version is None for name in operator_files(row))
+            historical = operator_baseline(self.product, names).values | historical
             baseline = legacy_version(self.source)
             if historical and not version_folder(self.root, baseline).exists():
                 write_version(self.root, baseline, Version(historical))
@@ -567,7 +564,7 @@ def save_from_session(env: api.Environment, arguments: dict[str, JsonValue]) -> 
             return Reply(status=200, body=key_reminders(env(su=True)))
         entry = Entry.model_validate(arguments)
         if not SLUG.fullmatch(entry.product):
-            raise Refused("Choose a registered Odoo product.")
+            raise Refused("Choose a registered product.")
         product = RequestStore.registration(env(su=True), entry.product)
         names = declared_names(product)
         if not names:

@@ -1,6 +1,6 @@
 import json
 import shlex
-from typing import Annotated, Final, Self
+from typing import Final, Self
 
 from pydantic import Base64Bytes, BaseModel, Field, model_validator
 
@@ -10,6 +10,7 @@ from launchplane.steps import Update
 from launchplane.test_settings import (
     CREDENTIAL,
     ModelName,
+    PrivateVariables,
     SecretName,
     TestEndpoint,
     TestingPolicy,
@@ -21,7 +22,6 @@ from launchplane.workflow import Publisher
 # What every build of the kind is, as its shared base makes it: the server, who runs it and where it keeps its files.
 SERVER, USER, FILES_PATH = "/odoo/odoo-bin", "ubuntu", "/volumes/data"
 JOBS_COMMAND: Final = (SERVER, "--no-http", "--max-cron-threads=1")
-JobsVariable = Annotated[str, Field(pattern=r"^[A-Z][A-Z0-9_]{0,127}$")]
 SCRUB_FILES: Final = """\
 import shutil
 import sys
@@ -874,13 +874,7 @@ class FirstStart(BaseModel, extra="forbid", frozen=True):
 
 
 class ProductionJobs(BaseModel, extra="forbid", frozen=True):
-    settings: dict[JobsVariable, SecretName] = {}
-
-    @model_validator(mode="after")
-    def check_inputs(self) -> Self:
-        if any(key.startswith(("PG", "ODOO_", "LD_", "PYTHON")) or key == "PATH" for key in self.settings):
-            raise ValueError("Production jobs settings cannot replace database, Odoo or process configuration.")
-        return self
+    settings: PrivateVariables = {}
 
 
 # What a product of the kind declares for itself. Its builds are runs of `workflow` in `repository`, published to `image`.
