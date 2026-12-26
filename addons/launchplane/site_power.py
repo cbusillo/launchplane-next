@@ -52,9 +52,10 @@ def describe_offer(power: WebPower) -> dict[str, object]:
     memory = f"{plain_memory(power.memory_mib)} of memory" if power.memory_mib else "No memory limit"
     limit = Limit(power.cpu_millis, power.memory_mib * 1024**2)
     details = f"Website now: {limit.label} · {power.workers} HTTP workers\nServer room for this website: {power.room_mib} MiB"
+    room = f"Up to {plain_memory(power.room_mib)} for this site."
     shown: dict[str, object] = {
         "now": f"{memory}. It loads {plain_pages(power.workers)}. Everyone else waits their turn.",
-        "room": f"Up to {plain_memory(power.room_mib)} for this site.",
+        "room": room,
         "details": details,
     }
     size = power.suggested
@@ -65,13 +66,14 @@ def describe_offer(power: WebPower) -> dict[str, object]:
         gain = f"It loads {plain_pages(size.workers)}, so fewer people wait."
     else:
         gain = "Big reports and imports get more space. It won't load more pages at the same time."
-    shown["room"] = f"{shown['room']} No new server is needed."
-    return shown | {
-        "suggestion": f"{plain_memory(size.memory_mib)} of memory. {gain}",
-        "details": f"{details}\nSuggested: {size.memory_mib} MiB · {size.workers} HTTP workers",
-        "workers": size.workers,
-        "memory_mib": size.memory_mib,
-    }
+    shown.update(
+        room=f"{room} No new server is needed.",
+        suggestion=f"{plain_memory(size.memory_mib)} of memory. {gain}",
+        details=f"{details}\nSuggested: {size.memory_mib} MiB · {size.workers} HTTP workers",
+        workers=size.workers,
+        memory_mib=size.memory_mib,
+    )
+    return shown
 
 
 def read_offer(product: Product) -> dict[str, object]:
