@@ -1549,7 +1549,9 @@ def client_release_message(reason: JsonValue, actor: JsonValue, *, decision_stat
             "Release window": "Another release is scheduled first.",
             "Launchplane": "Still being checked.",
         }.get(actor, "Waiting for us.")
-    return "Something went wrong. Go back to Releases."
+    if decision_status is not None:
+        return "Your answer was not recorded. Go back to Releases."
+    return "Couldn't check this release. Go back to Releases."
 
 
 def linked_release_title(row: ReleaseReview) -> str:

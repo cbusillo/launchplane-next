@@ -439,7 +439,7 @@ def release_retry_refusal(store: RequestStore, row: MoveRequest) -> str | None:
     try:
         active = read_production(row.env, row["product_id"]).active
     except ContainerHostError, DockerException, ProxyError, Refused, Stopped, ProductError, RecordError, OSError:
-        return "The site changed. Reload the page."
+        return "Couldn't read the site. Try again."
     if (active.generation, active.build) != (row.generation, row.build):
         return "The site changed. Reload the page."
     return store.check_release(row)
@@ -520,7 +520,7 @@ def late_rollback_cancel(row: MoveRequest, kept: Kept, *, committed: bool) -> ht
     from .recovery import version
 
     row = row.sudo()
-    reason = "It already switched."
+    reason = "It already switched." if committed else "Too late to stop."
     if kept.stands == Stands.WORKING and row.needs_operator and (earlier := row["rollback_of_id"]):
         if product_description(row["accepted_description"]).single_instance and committed:
             label = version(earlier)

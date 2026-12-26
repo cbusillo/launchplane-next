@@ -574,18 +574,18 @@ def save_from_session(env: api.Environment, arguments: dict[str, JsonValue]) -> 
             settings.change(entry, env.uid)
             return Reply(status=200, body={})
     except ValidationError, UnicodeError:
-        return Reply(status=422, body={"error": "Couldn't read the keys. Try again."})
+        return Reply(status=422, body={"error": "Check the keys and try again."})
     except (Refused, ProductError) as error:
         return Reply(status=409, body={"error": str(error)})
     except RecordError, Stopped, ContainerHostError, DockerException, ProxyError, OSError:
-        return Reply(status=503, body={"error": "Couldn't read the keys. Try again."})
+        return Reply(status=503, body={"error": "No answer. Check the keys before you try again."})
 
 
 def worker_settings(env: api.Environment, product: str, action: str, **arguments: JsonValue) -> Reply:
     try:
         return call_operation(env, "store_odoo_secrets", {"product": product, "action": action, **arguments}, seconds=20)
     except OperationsUnavailable:
-        return Reply(status=503, body={"error": "Couldn't read the keys. Try again."})
+        return Reply(status=503, body={"error": "No answer. Check the keys before you try again."})
 
 
 async def private_server(registry: Registry, stopped: Event) -> None:
@@ -653,7 +653,7 @@ class ProductionSecrets(http.Controller):
             or not re.fullmatch(r"[0-9]{1,10}", baseline)
             or any(not key.startswith(("value_", "end_")) for key in fields)
         ):
-            return Reply(status=422, body={"error": "Couldn't read the keys. Try again."})
+            return Reply(status=422, body={"error": "Check the keys and try again."})
         values = dict[str, JsonValue](
             (key.removeprefix("value_"), value) for key, value in fields.items() if key.startswith("value_") and value
         )
