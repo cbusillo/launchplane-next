@@ -163,7 +163,7 @@ def next_release_request(row: MoveRequest) -> MoveRequest:
 def release_step(row: MoveRequest) -> str:
     step = opened_release(row)
     if next_release_request(row):
-        return "The release continues in the next request."
+        return "The update continues in the next request."
     if step.get("decision") == "reject":
         return RELEASE_REJECTED
     if waiting := step.get("waiting"):

@@ -257,7 +257,7 @@ When adding a key to a running product, declare it first. On **Production secret
 
 ## Request a release
 
-On a site’s **Activity** tab, the Director presses **Release an update**. The dialog reads production and the git host when it opens. It shows what is live, the newest build that passed on the default branch, and the changes merged between them. Edit the summary, then press **Start release**. This opens the same request as the API call below and shows its progress. **Follow the release** on that page leads to the next step. When nothing newer is ready, work is under way, or releases are on hold, the dialog says so and offers no start button. A product without a publishing workflow starts its release through the API.
+On a site’s **Activity** tab, the Director presses **Release an update**. The dialog reads production and the git host when it opens. It shows what is live, the newest build that passed on the default branch, and the changes merged between them. Edit the summary, then press **Start update**. This opens the same request as the API call below and shows its progress. **Follow the update** on that page leads to the next step. When nothing newer is ready, work is under way, or updates are paused, the dialog says so and offers no start button. A product without a publishing workflow starts its release through the API.
 
 Routine Testing work that has never started stays queued when a Client accepts or the Director starts a hotfix. Work already underway still blocks them. A completed move retrying its invitation leaves Testing available for a newer deployment. Staff holds and open Client reviews still apply.
 

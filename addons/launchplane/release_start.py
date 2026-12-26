@@ -11,7 +11,7 @@ from launchplane.docker_answers import ContainerHostError
 from launchplane.git_host import GitHostError, MergedChange, Update, newest_update
 from launchplane.judge import Work
 from launchplane.product import ProductError
-from launchplane.record import RELEASES_ON_HOLD, Asked, Stands
+from launchplane.record import Asked, Stands
 
 from .home import observe
 from .hosts import lane_host
@@ -71,7 +71,7 @@ def summarize(changes: tuple[MergedChange, ...]) -> str:
 
 def describe_next_step(product: Product) -> str:
     client = product["client_id"]
-    first = "Testing gets this build first."
+    first = "The practice copy gets this build first."
     if not has_standing_acceptance(product):
         return f"{first} When its checks pass, {client.display_name} gets the review. The live site changes only after they accept."
     after_hours = product.production_use != PRELAUNCH and client["launchplane_release_calendar_id"]
@@ -86,8 +86,9 @@ def client_answer(product: Product, build: str) -> dict[str, object]:
     review = current_review(records(product.env(su=True), ReleaseReview), product, client)
     if has_standing_acceptance(product) or review.build != build:
         return {}
+    answer: dict[str, object] = {"blocked": RELEASE_REJECTED}
     if review.decision == "reject":
-        return {"blocked": RELEASE_REJECTED}
+        return answer
     if review.decision or review_expired(review):
         return {}
     asked = records(product.env(su=True), MoveRequest).search(
@@ -124,7 +125,7 @@ def offer(product: Product, update: Update) -> dict[str, object]:
 def waiting_work(product: Product) -> dict[str, object]:
     if pending := latest_request(product, *ACTIVE):
         return {"blocked": f"Work is already under way. {pending['work_progress']}", "request_id": pending.id}
-    return {"blocked": RELEASES_ON_HOLD} if product.releases_held else {}
+    return {"blocked": "Updates are paused. Resume updates on this site first."} if product.releases_held else {}
 
 
 def newest_release(product: Product, live: LiveVersion) -> dict[str, object]:
@@ -134,7 +135,7 @@ def newest_release(product: Product, live: LiveVersion) -> dict[str, object]:
     update = newest_update(source, live.run)
     first_live = product.production_use == FIRST_LIVE_RELEASE
     if update is None or not (first_live or (update.newer and update.build != live.build)):
-        return {"blocked": "Nothing newer is ready to release."}
+        return {"blocked": "No newer update is ready."}
     return client_answer(product, update.build) or offer(product, update)
 
 
@@ -170,7 +171,7 @@ class ReleaseStart(models.TransientModel):
     live = fields.Char(string="Live now", readonly=True)
     newest = fields.Char(string="Newest build", readonly=True)
     run = fields.Char(readonly=True)
-    changes = fields.Text(string="What changed", help="The first line names the release.")
+    changes = fields.Text(string="What changed", help="The first line names the update.")
     next_step = fields.Text(readonly=True)
     blocked = fields.Text(readonly=True)
     request_id = fields.Many2one("launchplane.request", readonly=True, ondelete="cascade")
@@ -187,11 +188,11 @@ class ReleaseStart(models.TransientModel):
         answer = json.loads(reply.get_data())  # pyright: ignore[reportUnknownMemberType]
         if reply.status_code != HTTPStatus.ACCEPTED:  # pyright: ignore[reportUnknownMemberType]
             raise UserError(answer["error"])
-        return open_form("launchplane.request", answer["id"], "Release progress")
+        return open_form("launchplane.request", answer["id"], "Update progress")
 
     def action_view_progress(self) -> dict[str, Any]:
         self.ensure_one()
-        return open_form("launchplane.request", self["request_id"].ids[0], "Release progress")
+        return open_form("launchplane.request", self["request_id"].ids[0], "Update progress")
 
 
 class ReleaseRequest(models.Model):
@@ -208,4 +209,5 @@ class ReleaseRequest(models.Model):
 
     def action_follow_release(self) -> dict[str, Any]:
         self.ensure_one()
-        return open_form("launchplane.request", self["release_next_id"].ids[0], "Release progress")
+        # noinspection PyUnresolvedReferences
+        return open_form("launchplane.request", self["release_next_id"].ids[0], "Update progress")
