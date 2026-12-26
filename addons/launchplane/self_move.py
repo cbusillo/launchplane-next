@@ -462,6 +462,12 @@ class BedLanes(Lanes):
             raise ReleaseRecoveryWaiting(refusal)
         return pairs[0].data_set, permission
 
+    @staticmethod
+    def old_site_refusal(source: ContainerHost, lane: LaneReading, accepted: AcceptedRelease) -> str | None:
+        if accepted.old_site and read_old_site(source, lane, accepted.invitation.build) != accepted.old_site:
+            return "The old site or its route changed since the review. Request a new release review."
+        return None
+
     def move_accepted_release(self, target: LaneBuild, accepted: AcceptedRelease, witness: Witness) -> MoveResult:
         proof = accepted.invitation
         connection = ProductionStorage.for_product(self.store, target.product)
@@ -520,9 +526,7 @@ class BedLanes(Lanes):
 
             recovering = (wait if not reopened else None) or self.interrupted_backup_wait(route, verdict, witness, check_host_backup)
             if recovering is None and self.release_can_start(route, verdict, witness):
-                if accepted.old_site and read_old_site(source, lane, target.build) != accepted.old_site:
-                    reason = "The old site or its route changed since the review. Request a new release review."
-                    raise Stopped(reason)
+                self.require_release_close(self.old_site_refusal(source, lane, accepted))
                 if addresses and (addresses.previous_host, addresses.previous_alias) != (route.public_host, route.alias):
                     raise Stopped("The serving production address changed. Request a new release review.")
                 proof = self.require_release_start(
@@ -533,6 +537,10 @@ class BedLanes(Lanes):
                     resuming=(not reopened and route.installed_by.partition(" ")[0] == witness.generation)
                     or (description.single_instance and production.resuming_bot(serving, witness)),
                 )
+
+            def may_switch() -> str | None:
+                current = production.read(Scope(lane=(target.product, target.lane), storage=False))
+                return self.old_site_refusal(source, current.lane(target.product, target.lane), accepted) or forward()
 
             def verify(action: VerifyReleaseBackup) -> None:
                 self.verify_release_copy(action, proof, check_host_backup, settings_only=odoo_settings)
@@ -572,7 +580,7 @@ class BedLanes(Lanes):
                         else None
                     ),
                     writes=writes,
-                    forward=forward,
+                    forward=may_switch if accepted.old_site else forward,
                     destination_checks=destination_checks,
                     destination_refusal=destination_refusal,
                     settings_only=odoo_settings,

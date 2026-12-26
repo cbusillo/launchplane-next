@@ -452,8 +452,7 @@ def finish_release_rollback(move: Move) -> Decided:
             public_host=route.public_host,
         )
     if move.old_site and route.written == move.old_site.container:
-        own = next((part for part in lane.instances if part.generation == move.generation), None)
-        return steps.Retire(own.container) if own else Done(move.answer(outcome=Outcome.PUBLIC_CHECK_FAILED, error=OLD_SITE_BACK))
+        return leave_old_site_serving(move)
     if not move.first_production and move.product.guest_backup_only and (refusal := guest_recovery_refusal(move)):
         return refusal
     if not route.in_maintenance:
@@ -481,6 +480,14 @@ def finish_release_rollback(move: Move) -> Decided:
     if not move.product.guest_backup_only and not move.rollback_verified:
         return verify_rollback(move)
     return reopen_original(move)
+
+
+def leave_old_site_serving(move: Move) -> Decided:
+    if own := next((part for part in move.lane.instances if part.generation == move.generation), None):
+        return steps.Retire(own.container)
+    failure = move.lane.web_address_failure
+    still = f" It does not answer there yet: {failure.why}" if failure else ""
+    return Done(move.answer(outcome=Outcome.PUBLIC_CHECK_FAILED, error=OLD_SITE_BACK + still))
 
 
 def guest_recovery_refusal(move: Move) -> steps.OperatorWait | None:
