@@ -44,7 +44,7 @@ from ..store import RequestStore
 
 
 class TestRunning(TransactionCase):
-    def test_production_sizing_stays_pending_and_reports_uncapped_background_service(self) -> None:
+    def test_production_reports_the_serving_size_and_uncapped_background_service(self) -> None:
         old = Size(cpu_millis=2000, memory_mib=4096)
         saved = Size(cpu_millis=3000, memory_mib=4096)
         state = InstanceState.RUNNING
@@ -93,12 +93,12 @@ class TestRunning(TransactionCase):
         status = sizing_label(lane, parts, serving, saved)
         self.assertIn(f"Web {web.label}", status)
         self.assertIn("Background service Uncapped", status)
-        self.assertIn(f"Pending until an accepted release changes the build · {saved.label}", status)
+        self.assertNotIn(saved.label, status)
         self.assertNotIn("Next deploy", status)
         web, db = saved.parts(database=True)
         updated = {"web": web, "db": db, "jobs": Limit(0, 0)}
         self.assertNotIn("Pending", sizing_label(lane, parts, updated, saved))
-        self.assertIn("Pending", sizing_label(lane, parts, updated | {"db": None}, saved))
+        self.assertIn("PostgreSQL Not enforced", sizing_label(lane, parts, updated | {"db": None}, saved))
 
     def test_admin_lists_follow_each_read_and_allow_no_writes(self) -> None:
         admin = self.env.ref("base.user_admin")

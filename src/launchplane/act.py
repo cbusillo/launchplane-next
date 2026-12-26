@@ -804,6 +804,11 @@ class Lanes:
         source_stays_closed: bool = False,
     ) -> MoveResult:
         product = self.operation_product(target.product, generation)
+        product = (
+            product.model_copy(update={"sizing": original.sizing})
+            if backup and original and original.odoo and target.lane == "production"
+            else product
+        )
         write_barrier = self.control_barrier(target, generation, backed=backup is not None)
         self.require_control_barrier(
             write_barrier,
@@ -1477,6 +1482,17 @@ class Lanes:
             if active.data_set and not protected:
                 database = None
         demand = app if database is None else Limit(app.cpu_millis + database.cpu_millis, app.memory + database.memory)
+        # The checked copy starts only after the serving web has stopped. Both databases still need room.
+        if (
+            protected
+            and lane == "production"
+            and description.odoo
+            and active
+            and active.data_set
+            and active.state == InstanceState.RUNNING
+            and active.size_mark == size.mark
+        ):
+            demand = database or Limit(0, 0)
         self.host.deployment_room(demand, by, first=found.route.file is None and found.route.loaded is None)
         by.tell(checked, None)
 
@@ -1677,6 +1693,10 @@ class Lanes:
             earlier_problems=by.earlier_problems,
             previous_starts=by.commanded("start"),
         )
+
+    def restart(self, _request: Request, _witness: Witness, /) -> MaintenanceResult:
+        reason = "Restart requires the production worker."
+        raise Stopped(reason)
 
     def refresh(self, request: Request, attempt: int, witness: Witness = NOBODY) -> MoveResult:
         raise Stopped("No backup storage is configured for testing refresh.")
