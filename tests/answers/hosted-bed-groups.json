@@ -26,10 +26,6 @@
     "tests/test_bed_backup.py::test_the_private_fixture_answers_through_its_route_and_its_direct_address_stays_closed",
     "tests/test_bed_data_set.py::test_a_bring_up_killed_at_this_point_reaches_the_same_end_when_asked_again[the instance exists]",
     "tests/test_bed_data_set.py::test_a_bring_up_killed_at_this_point_reaches_the_same_end_when_asked_again[the instance receives visitors]",
-    "tests/test_bed_data_set.py::test_a_release_killed_at_this_point_reaches_the_same_end_on_the_same_data_when_asked_again[the new instance exists]",
-    "tests/test_bed_data_set.py::test_a_release_killed_at_this_point_reaches_the_same_end_on_the_same_data_when_asked_again[the new instance receives visitors]",
-    "tests/test_bed_data_set.py::test_a_release_killed_at_this_point_reaches_the_same_end_on_the_same_data_when_asked_again[the old background service is gone]",
-    "tests/test_bed_data_set.py::test_a_release_killed_at_this_point_reaches_the_same_end_on_the_same_data_when_asked_again[the new background service exists]",
     "tests/test_bed_data_set.py::test_only_an_instances_own_login_opens_its_database_from_its_network_and_nothing_does_from_outside",
     "tests/test_bed_data_set.py::test_after_a_release_the_retired_instances_login_is_gone_and_its_password_opens_nothing",
     "tests/test_bed_data_set.py::test_two_instances_write_at_once_each_changes_what_the_other_made_and_all_of_it_belongs_to_app",
@@ -73,7 +69,6 @@
     "tests/test_bed_hosts.py::test_rollover_reconciles_after_an_interruption[prove_roles]",
     "tests/test_bed_hosts.py::test_rollover_reconciles_after_an_interruption[mark]",
     "tests/test_bed_hosts.py::test_staff_and_agent_see_stopped_renewal_and_history_is_scrubbed_during_an_outage",
-    "tests/test_bed_hosts.py::test_host_card_reports_a_stopped_background_service_and_unregistered_product",
     "tests/test_bed_hosts.py::test_revocation_survives_stale_trust_and_closes_in_flight_calls[other]",
     "tests/test_bed_hosts.py::test_revocation_survives_stale_trust_and_closes_in_flight_calls[current]",
     "tests/test_bed_hosts.py::test_the_timer_renews_with_both_roles_and_refuses_the_old_key_without_interrupting_two_sites",
@@ -83,11 +78,6 @@
     "tests/test_bed_interruptions.py::test_a_cancel_before_the_rename_wins_visitors_get_the_old_build_throughout_and_data_is_kept[M3, before the gate: a cancel, then a kill]",
     "tests/test_bed_interruptions.py::test_a_cancel_before_the_rename_wins_visitors_get_the_old_build_throughout_and_data_is_kept[ledger: M1, the network of a new data set made: a cancel]",
     "tests/test_bed_interruptions.py::test_a_cancel_before_the_rename_wins_visitors_get_the_old_build_throughout_and_data_is_kept[ledger: M1, the database server of a new data set made: a cancel, then a kill]",
-    "tests/test_bed_interruptions.py::test_a_kill_with_no_cancel_finishes_the_release_and_the_gate_says_it_is_committed_to_the_one_instance_left[M0, waiting for its lane's turn: a kill]",
-    "tests/test_bed_interruptions.py::test_a_kill_with_no_cancel_finishes_the_release_and_the_gate_says_it_is_committed_to_the_one_instance_left[M1, candidate created and not started: a kill]",
-    "tests/test_bed_interruptions.py::test_a_kill_with_no_cancel_finishes_the_release_and_the_gate_says_it_is_committed_to_the_one_instance_left[M1, candidate started and not yet checked: a kill]",
-    "tests/test_bed_interruptions.py::test_a_kill_with_no_cancel_finishes_the_release_and_the_gate_says_it_is_committed_to_the_one_instance_left[M2, check passed: a kill]",
-    "tests/test_bed_interruptions.py::test_a_kill_with_no_cancel_finishes_the_release_and_the_gate_says_it_is_committed_to_the_one_instance_left[M3, before the gate: a kill]",
     "tests/test_bed_interruptions.py::test_a_kill_with_no_cancel_finishes_the_release_and_the_gate_says_it_is_committed_to_the_one_instance_left[M3, staged and armed, not yet renamed: a kill]",
     "tests/test_bed_interruptions.py::test_a_kill_with_no_cancel_finishes_the_release_and_the_gate_says_it_is_committed_to_the_one_instance_left[ledger: M1, the volume of a new data set made: a kill]",
     "tests/test_bed_interruptions.py::test_a_kill_with_no_cancel_finishes_the_release_and_the_gate_says_it_is_committed_to_the_one_instance_left[M4, renamed, its reply not yet had, proxy still on A: a kill]",
@@ -102,9 +92,6 @@
     "tests/test_bed_maintenance.py::test_ending_maintenance_killed_at_this_point_is_finished_by_asking_again[the web address is switched back]",
     "tests/test_bed_maintenance.py::test_a_stopped_proxy_makes_maintenance_unconfirmed_until_begin_restarts_it",
     "tests/test_bed_maintenance.py::test_ending_maintenance_removes_a_login_no_container_holds_so_asking_again_answers_over_nothing_left",
-    "tests/test_bed_maintenance.py::test_retirement_recovers_the_gone_route_parts_and_pair_after_a_lost_reply[after.proxy.edit]",
-    "tests/test_bed_maintenance.py::test_retirement_recovers_the_gone_route_parts_and_pair_after_a_lost_reply[after.container.remove]",
-    "tests/test_bed_maintenance.py::test_retirement_recovers_the_gone_route_parts_and_pair_after_a_lost_reply[after.host.delete_data_set]",
     "tests/test_bed_maintenance.py::test_inventory_waits_for_route_delivery_and_stopped_writers_before_reporting_maintenance"
   ],
   "ordinary-5": [
@@ -112,19 +99,6 @@
     "tests/test_bed_gate.py::test_a_switch_accepted_and_held_before_the_lock_renames_nothing_once_its_candidate_was_discarded_meanwhile",
     "tests/test_bed_gate.py::test_a_cancel_that_wins_is_answered_abandoned_however_often_it_and_the_switch_are_sent_again_and_nothing_renames",
     "tests/test_bed_gate.py::test_nothing_done_for_one_generation_of_a_lane_changes_what_the_other_is_answered",
-    "tests/test_bed_interruptions.py::test_a_cancel_before_the_rename_wins_visitors_get_the_old_build_throughout_and_data_is_kept[M0, waiting for its lane's turn: a cancel]",
-    "tests/test_bed_interruptions.py::test_a_cancel_before_the_rename_wins_visitors_get_the_old_build_throughout_and_data_is_kept[M0, waiting for its lane's turn: a kill, then a cancel]",
-    "tests/test_bed_interruptions.py::test_a_cancel_before_the_rename_wins_visitors_get_the_old_build_throughout_and_data_is_kept[M0, waiting for its lane's turn: a cancel, then a kill]",
-    "tests/test_bed_interruptions.py::test_a_cancel_before_the_rename_wins_visitors_get_the_old_build_throughout_and_data_is_kept[M0, taken up, before its first action: a cancel]",
-    "tests/test_bed_interruptions.py::test_a_cancel_before_the_rename_wins_visitors_get_the_old_build_throughout_and_data_is_kept[M1, candidate started and not yet checked: a cancel]",
-    "tests/test_bed_interruptions.py::test_a_cancel_before_the_rename_wins_visitors_get_the_old_build_throughout_and_data_is_kept[M1, candidate started and not yet checked: a kill, then a cancel]",
-    "tests/test_bed_interruptions.py::test_a_cancel_before_the_rename_wins_visitors_get_the_old_build_throughout_and_data_is_kept[M1, candidate started and not yet checked: a cancel, then a kill]",
-    "tests/test_bed_interruptions.py::test_a_cancel_before_the_rename_wins_visitors_get_the_old_build_throughout_and_data_is_kept[M2, its check under way: a kill, then a cancel]",
-    "tests/test_bed_interruptions.py::test_a_cancel_before_the_rename_wins_visitors_get_the_old_build_throughout_and_data_is_kept[M2, check passed: a cancel]",
-    "tests/test_bed_interruptions.py::test_a_cancel_before_the_rename_wins_visitors_get_the_old_build_throughout_and_data_is_kept[M2, check passed: a kill, then a cancel]",
-    "tests/test_bed_interruptions.py::test_a_cancel_before_the_rename_wins_visitors_get_the_old_build_throughout_and_data_is_kept[M2, check passed: a cancel, then a kill]",
-    "tests/test_bed_interruptions.py::test_a_cancel_before_the_rename_wins_visitors_get_the_old_build_throughout_and_data_is_kept[M3, before the gate: a cancel]",
-    "tests/test_bed_interruptions.py::test_a_cancel_before_the_rename_wins_visitors_get_the_old_build_throughout_and_data_is_kept[M3, before the gate: a kill, then a cancel]",
     "tests/test_bed_interruptions.py::test_case_2_a_rename_whose_reply_alone_is_lost_ends_done_and_switched_on_the_same_candidate_with_one_rename",
     "tests/test_bed_interruptions.py::test_case_3_a_release_renamed_and_held_from_loading_across_four_kills_stays_working_and_is_finished_once_it_loads",
     "tests/test_bed_interruptions.py::test_a_move_held_before_its_switch_and_killed_four_times_is_still_at_work_and_finishes_as_asked_once_the_hold_is_let_go",
@@ -192,19 +166,12 @@
     "tests/test_bed_host_answers.py::test_beginning_maintenance_whose_first_read_behind_back_soon_fails_stays_working_and_ends_with_every_part_stopped",
     "tests/test_bed_host_answers.py::test_two_routers_on_one_web_address_show_as_one_conflict_naming_both_and_a_move_changes_nothing_until_there_is_one[listed first, to the instance that serves]",
     "tests/test_bed_host_answers.py::test_two_routers_on_one_web_address_show_as_one_conflict_naming_both_and_a_move_changes_nothing_until_there_is_one[listed last, to another container]",
-    "tests/test_bed_interruptions.py::test_a_cancel_from_the_rename_on_is_told_too_late_names_the_rename_and_the_release_is_finished_as_asked[Z, before its result is saved: a cancel]",
-    "tests/test_bed_interruptions.py::test_a_cancel_from_the_rename_on_is_told_too_late_names_the_rename_and_the_release_is_finished_as_asked[Z, before its result is saved: a kill, then a cancel]",
-    "tests/test_bed_interruptions.py::test_a_cancel_from_the_rename_on_is_told_too_late_names_the_rename_and_the_release_is_finished_as_asked[Z, before its result is saved: a cancel, then a kill]",
-    "tests/test_bed_interruptions.py::test_a_cancel_from_the_rename_on_is_told_too_late_names_the_rename_and_the_release_is_finished_as_asked[ledger: M5, before the old background service is retired: a kill, then a cancel]",
-    "tests/test_bed_interruptions.py::test_a_cancel_from_the_rename_on_is_told_too_late_names_the_rename_and_the_release_is_finished_as_asked[ledger: M5, the new background service started: a cancel, then a kill]",
-    "tests/test_bed_interruptions.py::test_a_cancel_from_the_rename_on_is_told_too_late_names_the_rename_and_the_release_is_finished_as_asked[ledger: M6, before the logins no container holds are removed: a cancel]",
     "tests/test_bed_interruptions.py::test_a_result_already_saved_stands_whatever_comes_after_it[Z, result saved: a cancel]",
     "tests/test_bed_interruptions.py::test_a_result_already_saved_stands_whatever_comes_after_it[Z, result saved: a kill]",
     "tests/test_bed_interruptions.py::test_a_result_already_saved_stands_whatever_comes_after_it[Z, result saved: a kill, then a cancel]",
     "tests/test_bed_interruptions.py::test_a_result_already_saved_stands_whatever_comes_after_it[Z, result saved: a cancel, then a kill]",
     "tests/test_bed_interruptions.py::test_a_move_held_before_its_switch_finishes_as_asked_then_the_newest_waiting_runs_and_one_that_waited_between_never_starts",
     "tests/test_bed_interruptions.py::test_a_move_to_the_build_already_active_cancelled_before_its_result_is_saved_ends_as_cancelled",
-    "tests/test_bed_interruptions.py::test_case_1_a_rename_that_lands_between_recoverys_reading_of_the_routes_file_and_of_the_proxy_ends_done_and_switched",
     "tests/test_bed_move.py::test_moving_to_a_new_build_switches_the_name_without_failing_a_request",
     "tests/test_bed_move.py::test_a_build_that_fails_its_check_switches_nothing_and_leaves_no_copy",
     "tests/test_bed_move.py::test_an_unrouted_candidate_left_on_the_host_can_be_finished_by_asking_for_its_build",
@@ -217,6 +184,43 @@
     "tests/test_bed_people.py::test_the_creating_request_keeps_an_unstamped_volume_visible_after_a_later_move",
     "tests/test_bed_people.py::test_a_replacement_description_cannot_change_which_build_staff_see_serving",
     "tests/test_bed_people.py::test_request_chatter_and_files_follow_the_registered_product"
+  ],
+  "ordinary-9": [
+    "tests/test_bed_interruptions.py::test_a_kill_with_no_cancel_finishes_the_release_and_the_gate_says_it_is_committed_to_the_one_instance_left[M0, waiting for its lane's turn: a kill]",
+    "tests/test_bed_interruptions.py::test_a_kill_with_no_cancel_finishes_the_release_and_the_gate_says_it_is_committed_to_the_one_instance_left[M1, candidate created and not started: a kill]",
+    "tests/test_bed_interruptions.py::test_a_kill_with_no_cancel_finishes_the_release_and_the_gate_says_it_is_committed_to_the_one_instance_left[M1, candidate started and not yet checked: a kill]",
+    "tests/test_bed_interruptions.py::test_a_kill_with_no_cancel_finishes_the_release_and_the_gate_says_it_is_committed_to_the_one_instance_left[M2, check passed: a kill]",
+    "tests/test_bed_interruptions.py::test_a_kill_with_no_cancel_finishes_the_release_and_the_gate_says_it_is_committed_to_the_one_instance_left[M3, before the gate: a kill]",
+    "tests/test_bed_interruptions.py::test_a_cancel_from_the_rename_on_is_told_too_late_names_the_rename_and_the_release_is_finished_as_asked[Z, before its result is saved: a cancel]",
+    "tests/test_bed_interruptions.py::test_a_cancel_from_the_rename_on_is_told_too_late_names_the_rename_and_the_release_is_finished_as_asked[Z, before its result is saved: a kill, then a cancel]",
+    "tests/test_bed_interruptions.py::test_a_cancel_from_the_rename_on_is_told_too_late_names_the_rename_and_the_release_is_finished_as_asked[Z, before its result is saved: a cancel, then a kill]",
+    "tests/test_bed_interruptions.py::test_a_cancel_from_the_rename_on_is_told_too_late_names_the_rename_and_the_release_is_finished_as_asked[ledger: M5, before the old background service is retired: a kill, then a cancel]",
+    "tests/test_bed_interruptions.py::test_a_cancel_from_the_rename_on_is_told_too_late_names_the_rename_and_the_release_is_finished_as_asked[ledger: M5, the new background service started: a cancel, then a kill]",
+    "tests/test_bed_interruptions.py::test_a_cancel_from_the_rename_on_is_told_too_late_names_the_rename_and_the_release_is_finished_as_asked[ledger: M6, before the logins no container holds are removed: a cancel]",
+    "tests/test_bed_interruptions.py::test_case_1_a_rename_that_lands_between_recoverys_reading_of_the_routes_file_and_of_the_proxy_ends_done_and_switched"
+  ],
+  "ordinary-10": [
+    "tests/test_bed_data_set.py::test_a_release_killed_at_this_point_reaches_the_same_end_on_the_same_data_when_asked_again[the new instance exists]",
+    "tests/test_bed_data_set.py::test_a_release_killed_at_this_point_reaches_the_same_end_on_the_same_data_when_asked_again[the new instance receives visitors]",
+    "tests/test_bed_data_set.py::test_a_release_killed_at_this_point_reaches_the_same_end_on_the_same_data_when_asked_again[the old background service is gone]",
+    "tests/test_bed_data_set.py::test_a_release_killed_at_this_point_reaches_the_same_end_on_the_same_data_when_asked_again[the new background service exists]",
+    "tests/test_bed_hosts.py::test_host_card_reports_a_stopped_background_service_and_unregistered_product",
+    "tests/test_bed_interruptions.py::test_a_cancel_before_the_rename_wins_visitors_get_the_old_build_throughout_and_data_is_kept[M0, waiting for its lane's turn: a cancel]",
+    "tests/test_bed_interruptions.py::test_a_cancel_before_the_rename_wins_visitors_get_the_old_build_throughout_and_data_is_kept[M0, waiting for its lane's turn: a kill, then a cancel]",
+    "tests/test_bed_interruptions.py::test_a_cancel_before_the_rename_wins_visitors_get_the_old_build_throughout_and_data_is_kept[M0, waiting for its lane's turn: a cancel, then a kill]",
+    "tests/test_bed_interruptions.py::test_a_cancel_before_the_rename_wins_visitors_get_the_old_build_throughout_and_data_is_kept[M0, taken up, before its first action: a cancel]",
+    "tests/test_bed_interruptions.py::test_a_cancel_before_the_rename_wins_visitors_get_the_old_build_throughout_and_data_is_kept[M1, candidate started and not yet checked: a cancel]",
+    "tests/test_bed_interruptions.py::test_a_cancel_before_the_rename_wins_visitors_get_the_old_build_throughout_and_data_is_kept[M1, candidate started and not yet checked: a kill, then a cancel]",
+    "tests/test_bed_interruptions.py::test_a_cancel_before_the_rename_wins_visitors_get_the_old_build_throughout_and_data_is_kept[M1, candidate started and not yet checked: a cancel, then a kill]",
+    "tests/test_bed_interruptions.py::test_a_cancel_before_the_rename_wins_visitors_get_the_old_build_throughout_and_data_is_kept[M2, its check under way: a kill, then a cancel]",
+    "tests/test_bed_interruptions.py::test_a_cancel_before_the_rename_wins_visitors_get_the_old_build_throughout_and_data_is_kept[M2, check passed: a cancel]",
+    "tests/test_bed_interruptions.py::test_a_cancel_before_the_rename_wins_visitors_get_the_old_build_throughout_and_data_is_kept[M2, check passed: a kill, then a cancel]",
+    "tests/test_bed_interruptions.py::test_a_cancel_before_the_rename_wins_visitors_get_the_old_build_throughout_and_data_is_kept[M2, check passed: a cancel, then a kill]",
+    "tests/test_bed_interruptions.py::test_a_cancel_before_the_rename_wins_visitors_get_the_old_build_throughout_and_data_is_kept[M3, before the gate: a cancel]",
+    "tests/test_bed_interruptions.py::test_a_cancel_before_the_rename_wins_visitors_get_the_old_build_throughout_and_data_is_kept[M3, before the gate: a kill, then a cancel]",
+    "tests/test_bed_maintenance.py::test_retirement_recovers_the_gone_route_parts_and_pair_after_a_lost_reply[after.proxy.edit]",
+    "tests/test_bed_maintenance.py::test_retirement_recovers_the_gone_route_parts_and_pair_after_a_lost_reply[after.container.remove]",
+    "tests/test_bed_maintenance.py::test_retirement_recovers_the_gone_route_parts_and_pair_after_a_lost_reply[after.host.delete_data_set]"
   ],
   "isolated-1": [
     "tests/test_bed_hosts.py::test_host_card_names_a_worker_which_is_still_stopped_after_restart"
@@ -233,6 +237,9 @@
   "isolated-5": [
     "tests/test_bed_requests.py::test_a_crash_loop_leaves_the_executor_stopped_and_the_request_explains_who_can_restart_it"
   ],
+  "production-release-checks": [
+    "tests/test_bed_production_release.py::test_tip_release_refuses_unqualified_builds_and_reopens_after_failed_checks"
+  ],
   "production-release-preflight": [
     "tests/test_bed_production_release.py::test_tip_release_keeps_data_and_recovers_before_activation"
   ],
@@ -245,9 +252,7 @@
   "public-odoo-start-1": [
     "tests/test_bed_odoo.py::test_first_start_recovers_from_the_committed_row[before-launchplane]",
     "tests/test_bed_odoo.py::test_first_start_recovers_from_the_committed_row[before-initializer]",
-    "tests/test_bed_odoo.py::test_first_start_recovers_from_the_committed_row[after-launchplane]",
-    "tests/test_bed_odoo.py::test_first_start_recovers_from_the_committed_row[before-cancel]",
-    "tests/test_bed_odoo.py::test_first_start_recovers_from_the_committed_row[after-cancel]"
+    "tests/test_bed_odoo.py::test_first_start_recovers_from_the_committed_row[before-cancel]"
   ],
   "public-odoo-start-2": [
     "tests/test_bed_odoo.py::test_first_start_preserves_existing_contents[row-and-file]",
@@ -255,11 +260,15 @@
     "tests/test_bed_odoo.py::test_first_start_preserves_existing_contents[another-database]",
     "tests/test_bed_odoo.py::test_first_start_preserves_existing_contents[empty-schema]",
     "tests/test_bed_odoo.py::test_first_start_cancel_before_postgres_shows_the_set_aside_pair",
-    "tests/test_bed_odoo.py::test_first_start_replaces_a_cluster_restarted_during_postgres_setup[postgres]",
-    "tests/test_bed_odoo.py::test_first_start_replaces_a_cluster_restarted_during_postgres_setup[rules]",
     "tests/test_bed_odoo.py::test_first_start_killed_during_initdb_opens_on_a_fresh_pair[before-version-odoo0]",
     "tests/test_bed_odoo.py::test_first_start_killed_during_initdb_opens_on_a_fresh_pair[after-version-odoo0]",
     "tests/test_bed_odoo.py::test_first_start_killed_during_initdb_opens_on_a_fresh_pair[legacy-odoo0]",
     "tests/test_bed_odoo.py::test_first_start_served_pair_without_witness_is_not_replaced[odoo0]"
+  ],
+  "public-odoo-start-3": [
+    "tests/test_bed_odoo.py::test_first_start_recovers_from_the_committed_row[after-launchplane]",
+    "tests/test_bed_odoo.py::test_first_start_recovers_from_the_committed_row[after-cancel]",
+    "tests/test_bed_odoo.py::test_first_start_replaces_a_cluster_restarted_during_postgres_setup[postgres]",
+    "tests/test_bed_odoo.py::test_first_start_replaces_a_cluster_restarted_during_postgres_setup[rules]"
   ]
 }

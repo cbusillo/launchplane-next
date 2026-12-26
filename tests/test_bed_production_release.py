@@ -212,10 +212,15 @@ def check_release_data_and_backups() -> None:
     assert release_result("good")
 
 
-def test_tip_release_keeps_data_and_recovers_before_activation(door: requests.Session) -> None:
+def test_tip_release_refuses_unqualified_builds_and_reopens_after_failed_checks(door: requests.Session) -> None:
     original = seed_release_data()
     assert_refuses_unqualified_release(door, original)
-    check_candidates(door, original, ("failed-check", "good", "failed-reader", "failed-worker", "pulled", *INTERRUPTED_RELEASES))
+    check_candidates(door, original, ("failed-check", "good", "failed-reader", "failed-worker"))
+    check_release_data_and_backups()
+
+
+def test_tip_release_keeps_data_and_recovers_before_activation(door: requests.Session) -> None:
+    check_candidates(door, seed_release_data(), ("good", "pulled", *INTERRUPTED_RELEASES))
     check_release_data_and_backups()
 
 
