@@ -250,7 +250,7 @@ class TestReleaseStart(HttpCase):
         waiting = testing["work_progress"]
         self.assertIn(self.site["client_id"].display_name, waiting)
         self.assertTrue(testing["release_unsettled"])
-        self.assertEqual(testing.action_follow_release()["res_id"], testing.id)
+        self.assertEqual(cast(Any, testing).action_follow_release()["res_id"], testing.id)
         with patch.object(boundary, "mask_history", return_value={}):
             testing.invalidate_recordset()
             self.assertTrue(testing.with_user(self.people["admin"])["release_unsettled"])
