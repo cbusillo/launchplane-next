@@ -177,8 +177,9 @@ release, made while the old site's route already serves.
 2. Put the lane proxy in front of the old site, as above, with `web_port`, `health` and `"events": false`
    for its own listener. Rerun `stage` if someone changes the staged route.
 3. Register the site as **Live**, the default for a site already in use, with **Host** set to the production server.
-   Set the public production address, and any `production_alias`, exactly as staged. Then an administrator posts `{"sizing": null}` to `/lanes/<product>/production/settings`. That records where
-   production runs, and nothing moves it afterward, so check **Host** first.
+   Set the public production address, and any `production_alias`, exactly as staged. Then an administrator posts
+   `{"sizing": null}` to `/lanes/<product>/production/settings`. That records where production runs, and nothing
+   moves it afterward, so check **Host** first.
 4. Assign Testing to another server, because `stage` refuses one that already has a lane. Request the release by
    putting the build the old site runs on Testing: post `{"run": <number>, "release_changes": "<what changes>"}` to
    `/lanes/<product>/testing/move`.
@@ -188,8 +189,9 @@ missing. It cannot know about a variable nobody declared, and the page can pass 
 
 GitHub keeps a run's publishing manifest for 90 days by default. After that Launchplane cannot verify the run. For an
 older build, leave `publisher` out of the description until the takeover is done and send
-`"build": "<image>@<digest>"` in place of `run`. Launchplane signs in to the registry only for a run, so have the host operator pull a
-private image on the Testing server first. After adding `publisher`, start the next release through the API too. The site page cannot tell what changed since a build it never saw a run for.
+`"build": "<image>@<digest>"` in place of `run`. Launchplane signs in to the registry only for a run, so have the host
+operator pull a private image on the Testing server first. After adding `publisher`, start the next release through the
+API too. The site page cannot tell what changed since a build it never saw a run for.
 
 A production host without `uv` can run `stage` and `check` from Launchplane's own image:
 
