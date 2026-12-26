@@ -5596,11 +5596,11 @@ class TestReleaseReviews(HttpCase):
             patch.object(production_secrets, "read_production", return_value=rollback.ProductionReading(active, True, 0)),
             patch.object(production_secrets, "lane_host", return_value=Mock(id=False, is_default=True)),
         ):
-            saved = production_secrets.save_from_session(env, asked | {"action": "save", "values": {"mail": "invented"}})
+            saved = production_secrets.save_from_session(env, {**asked, "action": "save", "values": {"mail": "invented"}})
             self.assertEqual(saved.status, 200, saved.body)
             path = Path(directory) / str(self.product.name) / production_secrets.WAITING
             version = production_secrets.Waiting.model_validate_json(path.read_bytes()).version
-            applied = production_secrets.save_from_session(env, asked | {"action": "apply", "expected": version})
+            applied = production_secrets.save_from_session(env, {**asked, "action": "apply", "expected": version})
             self.assertEqual(applied.status, 200, applied.body)
         request = records(self.env, MoveRequest).search([("settings_source_id", "=", serving.id)]).ensure_one()
         self.assertNotIn("invented", str(request.read()))
