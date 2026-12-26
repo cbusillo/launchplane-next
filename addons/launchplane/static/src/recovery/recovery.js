@@ -153,6 +153,7 @@ const LOOK_AGAIN_AFTER = 30 * 60_000;
 
 class WorkForm extends FormController {
     async onPagerUpdate(params) {
+        this.buttonWorking = false;
         await super.onPagerUpdate(params);
         this.reloadSite();
     }
