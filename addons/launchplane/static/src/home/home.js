@@ -163,10 +163,9 @@ class Home extends Component {
         try {
             const args = this.lookBaseline === undefined ? [] : [this.lookBaseline];
             const data = await this.orm.call("launchplane.product", "home_dashboard", args);
-            if (attempt.at < this.answeredAttempt) {
+            if (this.refreshing !== attempt) {
                 return;
             }
-            this.answeredAttempt = attempt.at;
             this.lookBaseline ??= data.look?.at || false;
             this.lookAt = data.lookAt;
             this.state.look = data.look || null;

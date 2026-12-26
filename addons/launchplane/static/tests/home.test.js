@@ -334,6 +334,7 @@ test("Home keeps its last answers with their age when Home itself cannot refresh
     const start = Date.parse("2026-12-04T18:00:00Z");
     let clock = 0;
     let answer = "good";
+    let late;
     patch(performance, { now: () => clock });
     onRpc("launchplane.product", "home_wake", () => "");
     onRpc("launchplane.product", "home_dashboard", () => {
@@ -344,7 +345,8 @@ test("Home keeps its last answers with their age when Home itself cannot refresh
         const checked = new Date(start + clock - 40_000).toISOString();
         const production = { lane: "production", label: "Healthy", observed: checked, checked };
         const rows = [{ id: 1, name: "Quick", previews: [], preview: { label: "" }, testing: { lane: "testing", label: "Checking" }, production }];
-        return answer === "silence" ? new Promise(() => {}) : { at, rows, hosts: [10], questions: null };
+        const data = { at, rows, hosts: [10], questions: null };
+        return answer === "silence" ? new Promise((resolve) => { late = () => resolve(data); }) : data;
     });
     onRpc("launchplane.product", "home_host", () => reading(1, new Date(start + clock).toISOString(), { label: "Healthy" }));
     await mountWithCleanup(registry.category("actions").get("launchplane.home"));
@@ -378,7 +380,11 @@ test("Home keeps its last answers with their age when Home itself cannot refresh
 
     answer = "silence";
     await wait(31_000);
+    const abandoned = late;
+    answer = "error";
     await wait(120_000);
+    abandoned();
+    await advanceFrame(3);
     expectLastAnswers();
 
     answer = "good";
