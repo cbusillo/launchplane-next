@@ -260,8 +260,11 @@ truncate -s 0 /etc/machine-id
         pool.finish(*(pool.ask("POST", f"{pool.node}/lxc/{guest}/status/stop") for guest in self.guests))
         for guest in self.guests:
             pool.ask("POST", f"{pool.node}/lxc/{guest}/template")
-            if pool.config(guest).get("template") != 1:
-                raise RuntimeError(f"CT {guest} did not become a stopped run template.")
+        deadline = time.monotonic() + 60
+        while any(pool.config(guest).get("template") != 1 for guest in self.guests):
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"Bed {self.control} did not become a run template.")
+            time.sleep(0.5)
 
     def check_owned(self, guest: int, config: dict[str, Any]) -> None:
         if {name: str(config.get(name, "")).strip() for name in ("hostname", "description")} != self.identity(guest):
@@ -331,9 +334,9 @@ class Run:
     sealed: bool = False
 
     def prepare_seed(self) -> None:
-        self.seed = Pair(self.pool.free_pair())
-        sys.stderr.write(f"Preparing image template {self.seed.control} ({self.seed.label}).\n")
-        reply = self.seed.build(self.pool)
+        self.seed = seed = Pair(self.pool.free_pair())
+        sys.stderr.write(f"Preparing image template {seed.control} ({seed.label}).\n")
+        reply = seed.build(self.pool)
         self.guests = [Guest(**reply[role]) for role in ("control", "scratch")]  # pyright: ignore[reportCallIssue]
         emit(reply)
 
