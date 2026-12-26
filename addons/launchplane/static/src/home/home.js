@@ -237,10 +237,11 @@ class Home extends Component {
     fresher(id, saved, answers) {
         const counted = answers.filter(({ asked, card }) => card && asked >= (this.changes.get(`${id}/${card.lane}`) || 0));
         const good = counted.find(({ read }) => read);
-        const fresh = good && this.state.now - good.at < MINUTE;
+        const recent = ({ at, card }) => this.state.now - at < MINUTE && !(card["observed"] && this.age(card["observed"]) >= MINUTE);
+        const fresh = good && recent(good);
         const card = (fresh ? good : counted.find(({ read }) => !read) || good)?.card;
         const checked = saved?.["observed"] && !(fresh && card["observed"]);
-        return card && !checked ? { ...card, serving: good?.card.serving } : saved && { ...saved, serving: good?.card.serving };
+        return (card || saved) && { ...card, ...(checked || !card ? saved : {}), serving: good?.card.serving };
     }
 
     withReadings(saved) {

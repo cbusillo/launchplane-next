@@ -1189,10 +1189,14 @@ class HomeProduct(models.Model):
         host = next((row for row in inventory.inventory_hosts(self.env, seen) if row.ids[0] == number), None)
         if host is None:
             return {"read": True, "name": "", "warning": "", "rows": []}
+        snapshot = None
+        # noinspection PyBroadException
         try:
             snapshot = inventory.read_from_host(self.env, seen, host_connection(host))
         except ContainerHostError, inventory.InventoryUnavailable:
-            snapshot = None
+            pass
+        except Exception:
+            _logger.exception("Could not read host %s for Home.", number)
         return {
             "read": snapshot is not None,
             "name": host.name,

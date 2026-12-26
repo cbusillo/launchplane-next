@@ -281,7 +281,7 @@ test("a dash, a backup warning and a removed preview do not outlive the answer t
         rows: [{
             id: 1, previews: [{ lane: "preview-7", name: "PR #7", label: "Healthy" }], testing: { lane: "testing", label: "" },
             production: {
-                lane: "production", label: "Healthy", observed: new Date(at).toISOString(),
+                lane: "production", label: "Healthy", observed: new Date(at - 20_000).toISOString(),
                 backup: "2 days ago", backup_status: "Backup overdue",
             },
         }],
@@ -307,7 +307,20 @@ test("a dash, a backup warning and a removed preview do not outlive the answer t
     expect(`${cell("Practice copy")} .lp_home_status`).toHaveText("—");
     expect(cell("Preview")).toHaveText(/PR #7/);
 
-    answer = { ...answer, read: false, rows: [{ id: 1, previews: [], testing: { lane: "testing", label: "Unknown" } }] };
+    answer = {
+        ...answer, read: false,
+        rows: [{
+            id: 1, previews: [], testing: { lane: "testing", label: "Unknown" },
+            production: { lane: "production", label: "Unknown", backup_status: "Backup unread" },
+        }],
+    };
+    await refresh();
+    expect(`${cell("Live site")} .lp_home_status`).toHaveText("Backup problem");
+    clock += 10_000;
+    await advanceTime(1000);
+    await advanceFrame();
+    expect(`${cell("Live site")} .lp_home_status`).toHaveText("Backup unknown");
+
     live = "Deploying";
     previews = [];
     await refresh();
@@ -315,6 +328,6 @@ test("a dash, a backup warning and a removed preview do not outlive the answer t
     expect(cell("Preview")).not.toHaveText(/PR #7/);
     live = "Healthy";
     await refresh();
-    expect(`${cell("Live site")} .lp_home_status`).toHaveText("Up");
+    expect(`${cell("Live site")} .lp_home_status`).toHaveText("Backup unknown");
     expect(`${cell("Practice copy")} .lp_home_status`).toHaveText("Unknown");
 });
