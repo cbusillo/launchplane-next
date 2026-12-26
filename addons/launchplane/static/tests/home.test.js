@@ -270,3 +270,51 @@ test("newer recorded news wins until its server answers again, and a dead server
     await advanceFrame(3);
     expect(site).toHaveText("Unknown");
 });
+
+test("a dash, a backup warning and a removed preview do not outlive the answer they came from", async () => {
+    const at = Date.parse("2026-12-04T18:00:00Z");
+    let clock = 0;
+    let live = "Healthy";
+    let previews = [{ lane: "preview-7", name: "PR #7", label: "Checking" }];
+    let answer = {
+        read: true, name: "host-10", warning: "",
+        rows: [{
+            id: 1, previews: [{ lane: "preview-7", name: "PR #7", label: "Healthy" }], testing: { lane: "testing", label: "" },
+            production: {
+                lane: "production", label: "Healthy", observed: new Date(at).toISOString(),
+                backup: "2 days ago", backup_status: "Backup overdue",
+            },
+        }],
+    };
+    patch(performance, { now: () => clock });
+    onRpc("launchplane.product", "home_wake", () => "");
+    onRpc("launchplane.product", "home_dashboard", () => {
+        const data = twoServers(new Date(at + clock).toISOString());
+        data.rows = [{ ...data.rows[0], previews, production: { ...data.rows[0].production, label: live } }];
+        data.hosts = [10];
+        return data;
+    });
+    onRpc("launchplane.product", "home_host", () => answer);
+    await mountWithCleanup(registry.category("actions").get("launchplane.home"));
+    await advanceFrame();
+    const cell = (column) => `.lp_home_product [data-column="${column}"]`;
+    const refresh = async () => {
+        clock += 31_000;
+        await advanceTime(1000);
+        await advanceFrame();
+    };
+    expect(`${cell("Live site")} .lp_home_status`).toHaveText("Backup problem");
+    expect(`${cell("Practice copy")} .lp_home_status`).toHaveText("—");
+    expect(cell("Preview")).toHaveText(/PR #7/);
+
+    answer = { ...answer, read: false, rows: [{ id: 1, previews: [], testing: { lane: "testing", label: "Unknown" } }] };
+    live = "Deploying";
+    previews = [];
+    await refresh();
+    expect(`${cell("Live site")} .lp_home_status`).toHaveText("Updating");
+    expect(cell("Preview")).not.toHaveText(/PR #7/);
+    live = "Healthy";
+    await refresh();
+    expect(`${cell("Live site")} .lp_home_status`).toHaveText("Up");
+    expect(`${cell("Practice copy")} .lp_home_status`).toHaveText("Unknown");
+});

@@ -182,14 +182,14 @@ class Home extends Component {
 
     noteChanges(rows) {
         this.refreshes++;
-        const cards = (row) => [row.testing, row.production, ...(row.previews || [])];
-        const recorded = (card) => `${card.label}/${card.request?.id}`;
-        for (const row of rows) {
-            const known = this.state.rows.find(({ id }) => id === row.id);
-            const before = new Map((known ? cards(known) : []).map((card) => [card.lane, recorded(card)]));
-            for (const card of cards(row)) {
-                if (known && before.get(card.lane) !== recorded(card)) {
-                    this.changes.set(`${row.id}/${card.lane}`, this.refreshes);
+        const recorded = (row) => new Map([row.testing, row.production, row.preview, ...(row.previews || [])]
+            .map((card) => [card?.lane, `${card?.label}/${card?.request?.id}`]));
+        for (const known of this.state.rows) {
+            const row = rows.find(({ id }) => id === known.id);
+            const [before, now] = [recorded(known), recorded(row || {})];
+            for (const lane of new Set([...before.keys(), ...now.keys()])) {
+                if (before.get(lane) !== now.get(lane)) {
+                    this.changes.set(`${known.id}/${lane}`, this.refreshes);
                 }
             }
         }
@@ -211,12 +211,12 @@ class Home extends Component {
             return;
         }
         this.reading.set(id, false);
-        const asked = this.refreshes;
+        const [asked, at] = [this.refreshes, performance.now()];
         try {
             const { name, warning, read, rows } = await this.orm.silent.call("launchplane.product", "home_host", [id]);
             if (this.attached.includes(id)) {
                 const good = read ? [] : (this.state.hosts[id]?.answers || []).filter((answer) => answer.read);
-                this.state.hosts[id] = { name, warning, answers: [...good, { asked, read, rows }] };
+                this.state.hosts[id] = { name, warning, answers: [...good, { asked, at, read, rows }] };
             }
         } catch {
             // The last answer stays on screen and ages until this host answers again.
@@ -233,33 +233,30 @@ class Home extends Component {
         return Object.values(this.state.hosts).filter((host) => host.warning);
     }
 
-    // An answer asked for before the recorded state last changed no longer counts.
-    fresher(row, saved, reads) {
-        const read = reads.find(({ asked, card }) => card && asked >= (this.changes.get(`${row.id}/${card.lane}`) || 0))?.card;
-        if (!saved || !read) {
-            return read || saved;
-        }
-        const known = saved.label && saved.label !== "Checking";
-        const aged = read["observed"] ? known && this.age(read["observed"]) >= MINUTE : saved["observed"];
-        return aged ? { ...saved, serving: read.serving } : read;
+    // A server's answer counts for a minute, unless the recorded state changed after it was asked for.
+    fresher(id, saved, answers) {
+        const counted = answers.filter(({ asked, card }) => card && asked >= (this.changes.get(`${id}/${card.lane}`) || 0));
+        const good = counted.find(({ read }) => read);
+        const fresh = good && this.state.now - good.at < MINUTE;
+        const card = (fresh ? good : counted.find(({ read }) => !read) || good)?.card;
+        const checked = saved?.["observed"] && !(fresh && card["observed"]);
+        return card && !checked ? { ...card, serving: good?.card.serving } : saved && { ...saved, serving: good?.card.serving };
     }
 
     withReadings(saved) {
-        const parts = Object.values(this.state.hosts)
-            .flatMap(({ answers }) => answers)
+        const answers = Object.values(this.state.hosts)
+            .flatMap((host) => host.answers)
             .map((answer) => ({ ...answer, part: answer.rows.find(({ id }) => id === saved.id) }))
             .filter(({ part }) => part)
-            .sort((a, b) => b.read - a.read || b.asked - a.asked);
-        const pick = (card, find) => this.fresher(saved, card, parts.map(({ asked, part }) => ({ asked, card: find(part) })));
-        const previews = [...(saved.previews || []), ...parts.flatMap(({ part }) => part.previews)];
-        const live = parts.find(({ part }) => part.production)?.part;
+            .sort((a, b) => b.asked - a.asked);
+        const pick = (card, find) => this.fresher(saved.id, card, answers.map((answer) => ({ ...answer, card: find(answer.part) })));
+        const known = saved.previews || [];
+        const lanes = new Set([...known, ...answers.flatMap(({ part }) => part.previews)].map(({ lane }) => lane));
+        const named = (lane) => (card) => card.lane === lane;
         return {
             ...saved,
-            ...live,
-            preview: parts.find(({ part }) => part.preview)?.part.preview || saved.preview,
-            previews: [...new Set(previews.map(({ lane }) => lane))].map((lane) =>
-                pick(saved.previews.find((card) => card.lane === lane), (part) => part.previews.find((card) => card.lane === lane))
-            ),
+            preview: pick(saved.preview, (part) => part.preview),
+            previews: [...lanes].map((lane) => pick(known.find(named(lane)), (part) => part.previews.find(named(lane)))).filter(Boolean),
             testing: pick(saved.testing, (part) => part.testing),
             production: pick(saved.production, (part) => part.production),
         };
@@ -314,7 +311,7 @@ class Home extends Component {
             const previews = (row.previews || []).map((lane) => this.cell(lane, "Preview"));
             const preview = previews.length ? worst(previews) : this.cell(row.preview, "Preview");
             const testing = this.cell(row.testing, "Practice copy");
-            const live = row.production.label === "Healthy" ? { ...row.production, ...this.backup(row) } : row.production;
+            const live = row.production.label === "Healthy" ? { ...row.production, ...this.backup({ ...row, ...row.production }) } : row.production;
             const production = this.cell(live, LIVE);
             const lanes = [preview, testing, production];
             const state = worst(lanes);

@@ -904,11 +904,11 @@ def product_row(
         )
     ):
         production = public_card(production, target, public)
-    preview = {"label": "", "reason": ""}
+    preview = {"lane": "preview", "label": "", "reason": ""}
     if not cards and host and observed.pending:
-        preview = {"label": CHECKING, "reason": ""}
+        preview["label"] = CHECKING
     elif not cards and host and observed.unavailable:
-        preview = {"label": UNKNOWN, "reason": HOST_UNREAD}
+        preview |= {"label": UNKNOWN, "reason": HOST_UNREAD}
     backup = (
         describe_backup(
             details.backup_binding or "",
@@ -957,7 +957,7 @@ def home_rows(
     current = requests.search([("product_id", "in", products.ids), ("stands", "in", ["working", "waiting"])], order="id")
     if here is not None:
         # A request on another host would ask that host which secrets to mask.
-        current = current.filtered(lambda row: row.lane in here[row["product_id"].id])
+        current = current.browse([row.ids[0] for row in current if row.lane in here[row["product_id"].id]])
     moves = {(row["product_id"].id, str(row.lane)): row for row in current if row.stands == Stands.WORKING}
     for row in current:
         moves.setdefault((row["product_id"].id, str(row.lane)), row)
@@ -1005,7 +1005,7 @@ def host_rows(products: Product, host: HostRecord, snapshot: inventory.Snapshot 
         part = {"id": row["id"], "previews": [card for card in row["previews"] if card["lane"] in lanes]}
         part |= {name: row[name] for name in ("testing", "production") if name in lanes}
         if "production" in lanes:
-            part |= {name: value for name, value in row.items() if name.startswith("backup")}
+            part["production"] = row["production"] | {name: value for name, value in row.items() if name.startswith("backup")}
         if row["id"] in placed:
             part["preview"] = row["preview"]
         rows.append(part)
