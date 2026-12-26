@@ -152,8 +152,12 @@ class ReleaseReview(models.Model):
         )
 
 
+def has_standing_acceptance(row: models.BaseModel) -> bool:
+    return row["production_use"] == PRELAUNCH or is_director_client(row["client_id"])
+
+
 def uses_standing_acceptance(review: ReleaseReview) -> bool:
-    return review.production_use == PRELAUNCH or (not review.temporary_hotfix and is_director_client(review["client_id"]))
+    return has_standing_acceptance(review) and (not review.temporary_hotfix or review.production_use == PRELAUNCH)
 
 
 def open_rejection_incidents(env: api.Environment, products: list[int] | None = None) -> list[ReleaseReview]:
