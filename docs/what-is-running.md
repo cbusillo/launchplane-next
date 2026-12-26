@@ -12,13 +12,13 @@ For the JSON inventory at `GET /running`, use a signed-in browser or an authoriz
 
 ## Site performance
 
-Administrators can open a Live product to see its last complete five minutes and the worst five minutes of each Eastern day in the last seven days. The list below shows the individual readings. The page reads Launchplane's database. An independent thread in the lane worker samples the serving containers every 30 seconds, outside the availability check and alert loop.
+Administrators can open a Live product to see its last complete five minutes and the worst five minutes of each Eastern day in the last seven days. The list below shows the individual readings. The page reads Launchplane's database. A separate thread per host in the lane worker samples the serving containers every 30 seconds, outside the availability check and alert loop.
 
-For Odoo sites, response time adds SQL time to the rest of the time Odoo reports. It excludes work in the browser. “Worst” ranks intervals by total seconds beyond two seconds per request, then by server errors, logged errors and average response time. HTTP 4xx, HTTP 5xx and logged application errors are separate counts. A failed RPC can return HTTP 200. An error can produce more than one log entry. No requests means there was no timing to report.
+For Odoo sites, response time adds SQL time to the rest of the time Odoo reports. It excludes work in the browser. “Worst” ranks intervals by total seconds beyond two seconds per request, then by server errors, logged errors and average response time. HTTP 4xx, HTTP 5xx and logged application errors are separate counts. A failed RPC can return HTTP 200. An error can produce more than one log entry. A request appears only when it finishes. Held requests can leave an empty interval and a killed worker can lose the timing entirely.
 
 CPU means average cores used. Memory is the largest working set sampled in the interval, excluding inactive file cache. A second number after a slash is the web, database or job container's memory limit when the Docker sample confirms it. These are observations, not reservations. A peak can fall between samples. Plain websites have container measurements only.
 
-An incomplete interval means measurements were missed, a container changed, the log could not be read or its five minutes exceeded 20,000 lines. A gap does not establish an outage. The summary says when readings stopped. The collector keeps numbers, not log lines, visitor addresses, request targets, session identifiers or error messages. It does not change the site's own Docker log policy.
+An incomplete interval means measurements were missed, a container changed, the log could not be read or its five minutes exceeded 20,000 lines or 8 MiB. A gap does not establish an outage. The summary says when readings stopped. The collector keeps numbers, not log lines, visitor addresses, request targets, session identifiers or error messages. It does not change the site's own Docker log policy.
 
 ## Labels
 

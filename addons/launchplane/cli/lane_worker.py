@@ -132,13 +132,13 @@ class LaneWorker(Command):
                 Thread(target=run_housekeeping, args=(registry, stopped), name="housekeeping", daemon=True),
             )
             background: tuple[Thread, ...] = processors
-            if os.getenv("LAUNCHPLANE_PRIVATE_WORKER_CHECK") != "1":
+            monitoring = os.getenv("LAUNCHPLANE_PRIVATE_WORKER_CHECK") != "1"
+            if monitoring:
                 public_checks = Thread(target=run_public_checks, args=(registry, stopped), name="public-checks", daemon=True)
                 private_settings = Thread(
                     target=serve_private_settings, args=(registry, stopped), name="private-settings", daemon=True
                 )
-                measurements = Thread(target=run_measurements, args=(registry, stopped), name="site-performance", daemon=True)
-                background = (*processors, public_checks, private_settings, measurements)
+                background = (*processors, public_checks, private_settings)
             start_processors(background, stopped, shutdown)
             workers: dict[int | None, list[Thread]] = {}
             credentials: dict[tuple[int | None, Path], tuple[int, int, int, int] | None] = {}
@@ -161,6 +161,10 @@ class LaneWorker(Command):
                     proxy = TraefikProxy(host, attached_address=None if target.is_default else target.address)
                     lanes = BedLanes(host, proxy, store)
                     worker = Worker(store, lanes, host)
+                    measurements = Thread(
+                        target=run_measurements, args=(registry, target, stopped), name="site-performance", daemon=True
+                    )
+                    start_processors((measurements,) if monitoring else (), stopped, shutdown)
                     threads = worker.start()
                     for thread in threads:
                         shutdown.callback(thread.join)

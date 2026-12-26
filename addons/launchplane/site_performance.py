@@ -2,7 +2,7 @@ from collections.abc import Iterable
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from threading import Event
-from time import time
+from time import monotonic, time
 from zoneinfo import ZoneInfo
 
 from odoo import api, fields, models
@@ -13,27 +13,26 @@ from odoo.tools import SQL
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.down_alert import EASTERN, eastern_time
 from launchplane.instance import InstanceState, LaneReading
-from launchplane.performance import INTERVAL, STEP, IncompleteReading, Performance, Reading, read_period, sample
+from launchplane.performance import INTERVAL, STEP, IncompleteReadingError, Performance, Reading, read_period, sample
 from launchplane.proxy import TraefikProxy
 
 from .backup_work import ProductionStorage
 from .boundary import process_secrets
 from .description import product_description
-from .hosts import lane_host
+from .hosts import Host, lane_host
 from .reports import LIVE, Product
 from .requests import LaneRegistration, records
 from .sizing_status import serving_lane
 
 type History = dict[int, list[dict[str, Reading]]]
 WEEK = timedelta(days=7)
-LOCK = SQL("SELECT pg_try_advisory_xact_lock(3, 3)")
 PERIOD = timedelta(seconds=INTERVAL)
 
 
 def describe(data: Performance, *, brief: bool = False) -> str:
     parts = [f"{name} {load.description()}" for name, load in data.parts.items()]
     if requests := data.traffic:
-        response = f"{requests.requests} requests · {requests.log_errors} log errors"
+        response = f"{requests.requests} completed requests · {requests.log_errors} log errors"
         if requests.requests:
             response += (
                 f" · {requests.average} ms average ({requests.sql / requests.requests:.0f} ms SQL)"
@@ -85,31 +84,31 @@ def summary(history: Iterable[SiteWindow], now: datetime) -> str:
         day = start.astimezone(ZoneInfo(EASTERN)).date().isoformat()
         if day not in days or data.severity > days[day][1].severity:
             days[day] = start, data
-    if latest and now - latest > PERIOD + timedelta(seconds=STEP) and (not failed or failed > latest + PERIOD):
+    if latest and (failed or now - latest > PERIOD + timedelta(seconds=STEP)):
         failed = latest
     if failed:
-        lines.insert(0, f"Measurements unavailable since {eastern_time(failed, now, show_date=True)}.")
+        lines.insert(0, f"No complete readings since {eastern_time(failed, now, show_date=True)}.")
     if any(data.traffic for _, data in days.values()):
         lines.append("Worst five minutes each day by total time beyond two seconds per request")
         lines.extend(f"{eastern_time(start, now, show_date=True)} · {describe(data, brief=True)}" for start, data in days.values())
-    return "\n".join(lines) or "No measurements yet."
+    return "\n".join(lines) or f"No measurements recorded since {eastern_time(now - WEEK, now, show_date=True)}."
 
 
 def components(lane: LaneReading) -> dict[str, str]:
     web = lane.active
     if not web or web.state != InstanceState.RUNNING or web.is_update:
-        raise IncompleteReading
+        raise IncompleteReadingError
     names = {"Web": web.container}
     if web.data_set:
         pair = lane.data_set(web.data_set)
         if not pair:
-            raise IncompleteReading
+            raise IncompleteReadingError
         [database] = pair.databases
         names["Database"] = database.container
     if lane.background_services:
         [jobs] = lane.background_services
         if jobs.instance != web.container:
-            raise IncompleteReading
+            raise IncompleteReadingError
         names["Jobs"] = jobs.container
     return names
 
@@ -119,8 +118,9 @@ def measure(product: Product, history: History, tick: int) -> Performance | None
     previous = history.pop(number, []) if not tick % INTERVAL else []
     target = lane_host(product.env, str(product.name), "production")
     if target is None:
-        raise IncompleteReading
+        raise IncompleteReadingError
     with closing(target.connect(process_secrets, reading=True)) as host:
+        host.inventory_deadline = monotonic() + STEP / 2
         storage = ProductionStorage.for_registration(product)
         proxy = (
             storage.proxy(host) if storage else TraefikProxy(host, attached_address=None if target.is_default else target.address)
@@ -138,8 +138,6 @@ def measure(product: Product, history: History, tick: int) -> Performance | None
 def collect(env: api.Environment, numbers: list[int], history: History, tick: int, stopped: Event) -> None:
     windows = records(env, SiteWindow)
     start = datetime.fromtimestamp((tick - 1) // INTERVAL * INTERVAL, UTC).replace(tzinfo=None)
-    if tick % INTERVAL == 0:
-        windows.search([("started", "<", start + PERIOD - WEEK)]).unlink()
     for product in records(env, Product).browse(numbers):
         if stopped.is_set():
             return
@@ -153,19 +151,31 @@ def collect(env: api.Environment, numbers: list[int], history: History, tick: in
                 values = {"measurements": result.model_dump(mode="json")}
         except Exception:  # noqa: BLE001 a failed guest must not prevent reads of other sites
             # Host errors can contain request text. Keep only when collection failed.
-            values = {"failed_at": datetime.fromtimestamp(tick, UTC).replace(tzinfo=None)}
+            previous = windows.search([("product_id", "=", number)], limit=1)
+            values = {"failed_at": previous.failed_at or start}
         if not windows.search_count([("product_id", "=", number), ("started", "=", start)], limit=1):
             windows.create([{"product_id": number, "started": start, **values}])
 
 
-def sweep(registry: Registry, history: History, tick: int, stopped: Event) -> None:
+def expire(env: api.Environment, tick: int) -> None:
+    before = datetime.fromtimestamp(tick, UTC).replace(tzinfo=None) - WEEK
+    records(env, SiteWindow).search([("started", "<", before)]).unlink()
+
+
+def sweep(registry: Registry, target: Host, history: History, tick: int, stopped: Event) -> None:
     with registry.cursor() as cursor:
         env = api.Environment(cursor, SUPERUSER_ID, {})
-        cursor.execute(LOCK)  # pyright: ignore[reportUnknownMemberType]
+        cursor.execute(SQL("SELECT pg_try_advisory_xact_lock(4, %s)", target.id or 0))  # pyright: ignore[reportUnknownMemberType]
         if cursor.fetchone() != (True,):
             return
+        hosts = [target.id, False] if target.is_default else [target.id]
         lanes = records(env, LaneRegistration).search(
-            [("name", "=", "production"), ("product_id.production_use", "=", LIVE), ("product_id.name", "!=", CONTROL_PRODUCT)]
+            [
+                ("host_id", "in", hosts),
+                ("name", "=", "production"),
+                ("product_id.production_use", "=", LIVE),
+                ("product_id.name", "!=", CONTROL_PRODUCT),
+            ]
         )
         numbers = {
             lane["product_id"].id
@@ -175,9 +185,14 @@ def sweep(registry: Registry, history: History, tick: int, stopped: Event) -> No
         for removed in history.keys() - numbers:
             del history[removed]
         collect(env, sorted(numbers), history, tick, stopped)
+    if not tick % INTERVAL:
+        with registry.cursor() as cursor:
+            cursor.execute("SELECT pg_try_advisory_xact_lock(3, 3)")  # pyright: ignore[reportUnknownMemberType]
+            if cursor.fetchone() == (True,):
+                expire(api.Environment(cursor, SUPERUSER_ID, {}), tick)
 
 
-def run_measurements(registry: Registry, stopped: Event) -> None:
+def run_measurements(registry: Registry, target: Host, stopped: Event) -> None:
     history: History = {}
     previous = 0
     while not stopped.is_set():
@@ -187,7 +202,7 @@ def run_measurements(registry: Registry, stopped: Event) -> None:
         previous = tick
         # noinspection PyBroadException
         try:
-            sweep(registry, history, tick, stopped)
+            sweep(registry, target, history, tick, stopped)
         except Exception:  # noqa: BLE001 never let the optional reader stop the worker or log raw host errors
             history.clear()
         stopped.wait(max(0, tick + STEP - time()))
@@ -208,4 +223,4 @@ class SitePerformance(models.Model):
                     ("started", ">=", (now - WEEK).replace(tzinfo=None)),
                 ]
             )
-            product.performance_lines = summary(windows, now)
+            product.performance_lines = summary(iter(windows), now)

@@ -1,9 +1,12 @@
 """Aggregate a site's completed requests and container use without keeping the log."""
 
 import re
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
 from http import HTTPStatus
+from threading import Timer
+from time import monotonic
 from typing import Final
 
 from docker.models.containers import Container
@@ -15,12 +18,14 @@ from launchplane.sizing import MIB
 INTERVAL: Final = 300
 STEP: Final = 30
 MAX_LINES: Final = 20_000
+MAX_BYTES: Final = 8 * MIB
+LOG_SECONDS: Final = 5
 SLOW_MS: Final = 2000
 # Parse only the numeric suffix. The other end can contain a session identifier and private request data.
-RESPONSE: Final = re.compile(rb' HTTP/[0-9.]+" ([1-5][0-9]{2}) (?:[0-9]+|stream|-) [0-9]+ ([0-9.]+) ([0-9.]+) (?:ro|rw|ro->rw|-)$')
+RESPONSE: Final = re.compile(rb' HTTP/[0-9.?]+" ([1-5][0-9]{2}) (?:[0-9]+|stream|-) [0-9]+ ([0-9.]+) ([0-9.]+) (?:ro|rw|ro->rw|-)$')
 
 
-class IncompleteReading(ValueError):
+class IncompleteReadingError(ValueError):
     """No reliable figure for this interval."""
 
 
@@ -48,7 +53,7 @@ def traffic(log: bytes) -> Traffic:
     totals = Traffic()
     lines = log.splitlines()
     if len(lines) > MAX_LINES:
-        raise IncompleteReading
+        raise IncompleteReadingError
     for line in lines:
         if re.search(rb"^\d{4}-\d\d-\d\d \S+ \d+ (ERROR|CRITICAL) ", line):
             totals.log_errors += 1
@@ -57,7 +62,7 @@ def traffic(log: bytes) -> Traffic:
         match = RESPONSE.search(line)
         if not match:
             if b" HTTP/" in line:
-                raise IncompleteReading
+                raise IncompleteReadingError
             continue
         status = int(match[1])
         sql = round(float(match[2]) * 1000)
@@ -102,7 +107,7 @@ def sample(container: Container) -> Reading:
     cap = configured_limit(container).memory
     identity = container.id
     if not identity or not isinstance(usage.cpu_stats.cpu_usage.get("total_usage"), int):
-        raise IncompleteReading
+        raise IncompleteReadingError
     return Reading(
         (identity, str(container.attrs["State"]["StartedAt"])),
         usage.read,
@@ -121,8 +126,8 @@ class Load(BaseModel):
     def during(cls, samples: list[Reading]) -> Load:
         first, last = samples[0], samples[-1]
         elapsed = (last.at - first.at).total_seconds()
-        if elapsed <= 0 or last.cpu < first.cpu or any(item.identity != first.identity for item in samples):
-            raise IncompleteReading
+        if abs(elapsed - INTERVAL) >= STEP or last.cpu < first.cpu or any(item.identity != first.identity for item in samples):
+            raise IncompleteReadingError
         return cls(cores=round((last.cpu - first.cpu) / 1e9 / elapsed, 2), peak=max(s.memory for s in samples), limit=last.limit)
 
     def description(self) -> str:
@@ -137,7 +142,7 @@ class Performance(BaseModel):
     @classmethod
     def measure(cls, samples: list[dict[str, Reading]], requests: Traffic | None) -> Performance:
         if len(samples) != INTERVAL // STEP + 1 or any(row.keys() != samples[0].keys() for row in samples):
-            raise IncompleteReading
+            raise IncompleteReadingError
         return cls(traffic=requests, parts={name: Load.during([row[name] for row in samples]) for name in samples[0]})
 
     @property
@@ -148,6 +153,20 @@ class Performance(BaseModel):
 def read_period(web: Container, start: int, samples: list[dict[str, Reading]], *, odoo: bool) -> Performance:
     requests = None
     if odoo:
-        log = web.logs(since=start, until=start + INTERVAL, tail=MAX_LINES + 1)
-        requests = traffic(log)
+        # Docker applies tail before until. Newer lines could silently displace the entire interval.
+        with closing(web.logs(since=start, until=start + INTERVAL, stream=True, follow=False)) as stream:
+            deadline = monotonic() + LOG_SECONDS
+            timeout = Timer(LOG_SECONDS, stream.close)
+            timeout.start()
+            log = bytearray()
+            try:
+                for block in stream:
+                    if len(log) + len(block) > MAX_BYTES:
+                        raise IncompleteReadingError
+                    log.extend(block)
+                if monotonic() >= deadline:
+                    raise IncompleteReadingError
+            finally:
+                timeout.cancel()
+            requests = traffic(bytes(log))
     return Performance.measure(samples, requests)

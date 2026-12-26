@@ -1,4 +1,6 @@
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
+from io import BytesIO
 from threading import Event
 from unittest.mock import Mock, patch
 
@@ -9,8 +11,8 @@ from launchplane.instance import InstanceState
 from launchplane.performance import INTERVAL, STEP, Load, Performance, Traffic
 
 from .. import site_performance as metrics
-from ..reports import Product
-from ..requests import records
+from ..reports import PRELAUNCH, Product
+from ..requests import LaneRegistration, records
 
 
 class TestPerformance(TransactionCase):
@@ -54,15 +56,15 @@ class TestPerformance(TransactionCase):
         with patch.object(metrics, "measure", side_effect=read):
             for at in (tick - INTERVAL, tick, tick):
                 metrics.collect(self.env, [broken.ids[0], fine.ids[0]], {}, at, Event())
-        self.assertIn(eastern_time(now - metrics.PERIOD, now, show_date=True), broken["performance_lines"])
+        self.assertIn(eastern_time(now - 2 * metrics.PERIOD, now, show_date=True), broken["performance_lines"])
         self.assertNotIn("private", broken["performance_lines"])
         self.assertIn("83 ms", fine["performance_lines"])
         self.assertEqual(len(fine["performance_ids"]), 2)
         with patch.object(metrics, "measure", return_value=value):
             metrics.collect(self.env, [broken.ids[0]], {}, tick + INTERVAL, Event())
         windows = records(self.env, metrics.SiteWindow).search([("product_id", "=", broken.id)])
-        self.assertNotIn("unavailable", metrics.summary(windows, now + metrics.PERIOD))
-        self.assertIn("unavailable", metrics.summary(windows, now + 3 * metrics.PERIOD))
+        self.assertNotIn("No complete readings", metrics.summary(windows, now + metrics.PERIOD))
+        self.assertIn("No complete readings", metrics.summary(windows, now + 3 * metrics.PERIOD))
 
     def test_expiry_removes_a_week_old_reading_even_after_the_site_leaves(self) -> None:
         product = self._product("retired")
@@ -72,7 +74,7 @@ class TestPerformance(TransactionCase):
         before, kept = history.create(
             [{"product_id": product.id, "started": start, "failed_at": start} for start in (cutoff - metrics.PERIOD, cutoff)]
         )
-        metrics.collect(self.env, [], {}, tick, Event())
+        metrics.expire(self.env, tick)
         self.assertFalse(before.exists())
         self.assertTrue(kept.exists())
 
@@ -96,10 +98,11 @@ class TestPerformance(TransactionCase):
         lane.background_services = [Mock(container="jobs", instance="web")]
         containers = {name: Mock(id=name, attrs={"State": {"StartedAt": "original"}}) for name in ("web", "db", "jobs")}
         host.client.containers.get.side_effect = containers.__getitem__
-        containers["web"].logs.return_value = (
+        log = (
             b"2026-12-25 10:00:00,000 1 INFO sample odoo.http.server: 192.0.2.3 - - [date] "
             b'"GET /?private HTTP/1.1" 200 50 1 2.1 0.3 rw'
         )
+        containers["web"].logs.side_effect = [BytesIO(log), BytesIO(log)]
         stop = int(datetime.now(UTC).timestamp()) // INTERVAL * INTERVAL
         history: metrics.History = {}
         with (
@@ -125,4 +128,33 @@ class TestPerformance(TransactionCase):
         self.assertNotIn("private", str(success.measurements))
         self.assertNotIn("192.0.2.3", str(success.measurements))
         self.assertIn("2400 ms", product["performance_lines"])
-        self.assertNotIn("unavailable", product["performance_lines"])
+        self.assertNotIn("No complete readings", product["performance_lines"])
+
+    def test_failed_collection_keeps_its_start_when_the_first_failed_interval_expires(self) -> None:
+        product = self._product("unreachable")
+        tick = int(datetime.now(UTC).timestamp()) // INTERVAL * INTERVAL
+        first = tick - int(metrics.WEEK.total_seconds()) - INTERVAL
+        with patch.object(metrics, "measure", side_effect=OSError):
+            for when in (first, tick - INTERVAL, tick):
+                metrics.collect(self.env, product.ids, {}, when, Event())
+        metrics.expire(self.env, tick)
+        start = datetime.fromtimestamp(first - INTERVAL, UTC)
+        self.assertIn(eastern_time(start, datetime.now(UTC), show_date=True), product["performance_lines"])
+
+    def test_a_host_sweep_excludes_other_hosts_and_prelaunch(self) -> None:
+        prepared = [Mock(address=f"https://{label}.example.invalid") for label in ("east", "west")]
+        for n, item in enumerate(prepared):
+            item.name = f"sample-{n}"
+        with patch.object(metrics.Host, "prepared", side_effect=prepared):
+            host, other = self.env["launchplane.host"].create([{"name": item.name} for item in prepared])
+        first, second, staging = [self._product(name) for name in ("live-a", "live-b", "before-launch")]
+        staging["production_use"] = PRELAUNCH
+        for product, owner in ((first, host), (second, other), (staging, host)):
+            records(self.env, LaneRegistration).create([{"product_id": product.id, "host_id": owner.id, "name": "production"}])
+        # The worker normally opens a separate transaction, which cannot see this test's uncommitted registrations.
+        self.env.flush_all()
+        registry = Mock()
+        registry.cursor.return_value = nullcontext(self.env.cr)
+        with patch.object(metrics, "collect") as collect:
+            metrics.sweep(registry, Mock(id=host.id, is_default=False), {}, INTERVAL + STEP, Event())
+            self.assertEqual(collect.call_args.args[1], first.ids)
