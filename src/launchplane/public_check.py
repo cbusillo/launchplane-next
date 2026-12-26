@@ -2,17 +2,19 @@ import asyncio
 import re
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from http import HTTPStatus
 from ipaddress import IPv6Address, ip_address
 from socket import AF_INET, AddressFamily
 from typing import Final
 from urllib.parse import SplitResult, urljoin, urlsplit
 
-from aiohttp import ClientError, ClientSession, ClientTimeout, DummyCookieJar, TCPConnector, ThreadedResolver
+from aiohttp import ClientError, ClientResponse, ClientSession, ClientTimeout, DummyCookieJar, TCPConnector, ThreadedResolver
 from aiohttp.abc import ResolveResult
 
 from launchplane.down_alert import Outcome as Outcome
 from launchplane.instance import DNS_NAME, LANE_DOMAIN
 from launchplane.proxy import (
+    BACK_SOON_BODY,
     access_refused,
     health_status_ok,
     health_url,
@@ -108,6 +110,12 @@ def leads_to_sign_in(destination: SplitResult | None) -> bool:
     return destination is not None and destination.path.rstrip("/") in SIGN_IN_PATHS
 
 
+async def unavailable(response: ClientResponse, page: str) -> Result:
+    if response.status == HTTPStatus.SERVICE_UNAVAILABLE and await page_text(response) == BACK_SOON_BODY.strip():
+        return Result(Outcome.STUCK, "Public address shows Back soon")
+    return Result(Outcome.DOWN, f"{page} returned HTTP {response.status}")
+
+
 async def read_health(visitor: ClientSession, url: SplitResult) -> Result | None:
     async with visitor.get(url.geturl(), allow_redirects=False) as response:
         location = response.headers.get("Location")
@@ -115,7 +123,7 @@ async def read_health(visitor: ClientSession, url: SplitResult) -> Result | None
             if not leads_to_sign_in(redirect_destination(url, location)):
                 return Result(Outcome.DOWN, "Health path redirected")
         elif not (health_status_ok(response.status) or access_refused(response.status)):
-            return Result(Outcome.DOWN, f"Health path returned HTTP {response.status}")
+            return await unavailable(response, "Health path")
     return None
 
 
@@ -141,7 +149,7 @@ async def read_public_page(visitor: ClientSession, target: Target) -> Result:
             if access_refused(response.status):
                 return Result(Outcome.HEALTHY)
             if response.status != 200:
-                return Result(Outcome.DOWN, f"Site returned HTTP {response.status}")
+                return await unavailable(response, "Site")
             if product_page_identity(await page_text(response)) is None:
                 return Result(Outcome.DOWN, "Empty or default web page")
             return Result(Outcome.HEALTHY)
@@ -153,10 +161,10 @@ async def check_product(visitor: ClientSession, target: Target, slots: asyncio.S
         try:
             async with asyncio.timeout(CHECK_SECONDS):
                 return await read_public_page(visitor, target)
+        except ClientError, OSError:
+            return None
         except ValueError:
             return Result(Outcome.STUCK, "Public address or health path unavailable")
-        except ClientError, TimeoutError, OSError:
-            return None
 
 
 async def check_products(targets: dict[int, Target]) -> dict[int, Result]:

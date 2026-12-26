@@ -1,14 +1,16 @@
 import asyncio
 import socket
+import ssl
 from collections.abc import AsyncGenerator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from unittest.mock import MagicMock, patch
 
 import pytest
-from aiohttp import ClientResponse, ClientSession, ThreadedResolver
+from aiohttp import ClientConnectorCertificateError, ClientResponse, ClientSession, ThreadedResolver
 from aiohttp.abc import ResolveResult
 
+from launchplane.proxy import BACK_SOON_BODY
 from launchplane.public_check import REFERENCE, Outcome, PublicAddressError, PublicResolver, Target, check_products
 
 SITE = "https://example.com"
@@ -60,6 +62,23 @@ def test_transport_failure_uses_an_independent_reference_even_for_one_product(fa
     targets = {1: Target(SITE, "/")}
     assert run_checks({SITE: failure, REFERENCE: Page(204)}, targets) == {1: (Outcome.DOWN, "Site unreachable")}
     assert run_checks({SITE: failure, REFERENCE: TimeoutError()}, targets) == {1: (Outcome.STUCK, "Internet check unavailable")}
+
+
+def test_an_invalid_site_certificate_is_down_even_if_the_name_resolves() -> None:
+    pages = {SITE: ClientConnectorCertificateError(MagicMock(), ssl.SSLCertVerificationError()), REFERENCE: Page(204)}
+    targets = {1: Target(SITE, "/")}
+    assert run_checks(pages, targets)[1][0] is Outcome.DOWN
+    assert run_checks(pages, targets, later_reference=ssl.SSLCertVerificationError())[1][0] is Outcome.STUCK
+
+
+@pytest.mark.parametrize("path", ["/", "/ready"])
+def test_back_soon_is_distinct_from_an_unrelated_503(path: str) -> None:
+    targets = {1: Target(SITE, path)}
+    url = SITE if path == "/" else SITE + path
+    pages = {url: Page(503, body=BACK_SOON_BODY.encode()), REFERENCE: Page(204)}
+    assert run_checks(pages, targets)[1][0] is Outcome.STUCK
+    pages[url] = Page(503)
+    assert run_checks(pages, targets)[1][0] is Outcome.DOWN
 
 
 def test_a_rejected_public_address_gives_no_site_verdict() -> None:
