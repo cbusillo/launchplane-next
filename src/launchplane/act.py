@@ -804,6 +804,11 @@ class Lanes:
         source_stays_closed: bool = False,
     ) -> MoveResult:
         product = self.operation_product(target.product, generation)
+        product = (
+            product.model_copy(update={"sizing": original.sizing})
+            if backup and original and original.odoo and target.lane == "production"
+            else product
+        )
         write_barrier = self.control_barrier(target, generation, backed=backup is not None)
         self.require_control_barrier(
             write_barrier,
@@ -1677,6 +1682,9 @@ class Lanes:
             earlier_problems=by.earlier_problems,
             previous_starts=by.commanded("start"),
         )
+
+    def restart(self, request: Request, witness: Witness) -> MaintenanceResult:
+        raise Stopped("Restart requires the production worker.")
 
     def refresh(self, request: Request, attempt: int, witness: Witness = NOBODY) -> MoveResult:
         raise Stopped("No backup storage is configured for testing refresh.")

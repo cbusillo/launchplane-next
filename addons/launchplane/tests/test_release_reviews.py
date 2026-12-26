@@ -25,7 +25,7 @@ from zoneinfo import ZoneInfo
 
 from lxml.html import document_fromstring
 from odoo import api, fields, http, models
-from odoo.exceptions import AccessError, ValidationError
+from odoo.exceptions import AccessError, UserError, ValidationError
 from odoo.orm.utils import SUPERUSER_ID
 from odoo.tests import HttpCase
 from odoo.tests.common import new_test_user  # pyright: ignore[reportUnknownVariableType]
@@ -1181,6 +1181,31 @@ class TestReleaseReviews(HttpCase):
         row = self._accept_release()
         self._sign_in(self._director())
         self._retry_jobs(row)
+
+    def test_web_restart_is_the_directors_and_serial_with_a_production_change(self) -> None:
+        self.product["description"] = ODOO_DESCRIPTION
+        serving = self._checked_release(records(self.env, ReleaseReview).browse(self.number), self.proof, "production")
+        with cast(TestCase, self).assertRaises(AccessError):
+            self.product.with_user(self.client).restart_web()
+        product = self.product.with_user(self._director())
+        with cast(TestCase, self).assertRaises(UserError):
+            product.restart_web(workers=0, memory_mib=2048)
+        number = product.restart_web(workers=3, memory_mib=2048)
+        restart = records(self.env, MoveRequest).browse(number)
+        self.assertEqual(restart["lane_id"], serving["lane_id"])
+        self.assertFalse(restart.build)
+        self.assertEqual(restart["applied_settings"]["workers"], 3)
+        self.assertEqual(restart["applied_settings"]["memory_mib"], 2048)
+        with cast(TestCase, self).assertRaises(UserError):
+            product.restart_web()
+        self.assertIn(number, [row.id for row in self.store.next_up()])
+        taken = self.store.take_up(number)
+        if not taken:
+            raise AssertionError("The restart should have a production turn.")
+        self.store.leave_open(taken[0], "Both web checks failed.", needs_operator=True)
+        self.assertNotIn(number, [row.id for row in self.store.next_up()])
+        self.assertEqual(product.restart_web(), number)
+        self.assertIn(number, [row.id for row in self.store.next_up()])
 
     def _odoo_settings_change(self, director: models.BaseModel) -> MoveRequest:
         self.product["description"] = ODOO_DESCRIPTION | {

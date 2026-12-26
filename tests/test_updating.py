@@ -56,6 +56,7 @@ from launchplane.plan import FreshNames, Move, lane_data_set
 from launchplane.product import BackgroundService, Database, Product
 from launchplane.proxy import CheckFailed, kind_check_failure
 from launchplane.record import RELEASE_HELD, RELEASE_HOLD_CHANGED, Event, Kept, Reply, Stands
+from launchplane.sizing import WebSize
 from launchplane.steps import CloneDataSet, Outcome, Stop, Update
 from launchplane.telling import BOT_RESTART_REFUSED, CHECK_SAVED_FIELDS, EARLIER_CHECK, EARLIER_PROBLEM, NOBODY, Witness
 from launchplane.test_settings import TestingPolicy as Policy
@@ -198,6 +199,33 @@ def live_release(request: pytest.FixtureRequest) -> LiveRelease:
     lanes, proxy, web = serving(old, product=product)
     target = old.model_copy(update={"build": BUILD_B.build, "settings_revision": product.settings_revision})
     return LiveRelease(lanes, proxy, web, target)
+
+
+@pytest.mark.parametrize("rollback", [False, True], ids=["release", "rollback"])
+def test_production_keeps_the_web_size_that_was_serving(monkeypatch: pytest.MonkeyPatch, rollback: bool) -> None:
+    current = BUILD_A.model_copy(update={"lane": "production"})
+    lanes, proxy, old = serving(current)
+    mount_release_overlays(monkeypatch, proxy)
+    size = WebSize(workers=3, memory_mib=3584)
+    original = lanes.read_product(current.product).model_copy(update={"sizing": size})
+    instance = proxy.host.instances[old].model_copy(update={"size_mark": size.mark})
+    proxy.host.instances[old] = instance
+    target = BUILD_B.model_copy(update={"lane": "production", "settings_revision": original.settings_revision})
+    result = lanes.move_with_backup(
+        target,
+        GENERATION,
+        1,
+        first(),
+        backup=(1, Mock()),
+        original=original,
+        original_instance=instance,
+        writes=ReleaseWriteCheck(Mock(return_value=None), Mock()),
+        requested_rollback=rollback,
+        replacing_unhealthy=rollback,
+    )
+    assert result.outcome is Outcome.SWITCHED
+    replacement = proxy.loaded_to(result.web_address)
+    assert replacement != old and proxy.host.instances[replacement].size_mark == size.mark
 
 
 def test_a_refused_gate_and_failed_restart_leave_the_unswitched_build_available(monkeypatch: pytest.MonkeyPatch) -> None:
