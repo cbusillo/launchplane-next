@@ -411,7 +411,7 @@ def retry_rollback(env: api.Environment, number: int, *, director_session: bool,
                 or route.installed_by.partition(" ")[0] != row.generation
             ):
                 return error_response("Refresh the production lane before trying the earlier version.", HTTPStatus.CONFLICT)
-            label = version(row["rollback_of_id"])
+            label = f"the {version(row['rollback_of_id'])}"
             host.read_secrets()
             if (reason := lanes.abandon(str(row.product), str(row.lane), str(row.generation))) and not row.cancel_refused:
                 row.cancel_refused = store.gate.clean(reason)
@@ -527,12 +527,12 @@ def late_rollback_cancel(row: MoveRequest, kept: Kept, *, committed: bool) -> ht
         if product_description(row["accepted_description"]).single_instance and committed:
             label = version(earlier)
             reason = (
-                f"Launchplane already tried to restart {label}."
+                f"Launchplane already tried to restart the {label}."
                 if failed_bot_restarts(kept)
-                else f"Launchplane will check whether it can restart {label}."
+                else f"Launchplane will check whether it can restart the {label}."
             )
         elif failed_to_reopen(row):
-            reason = f"Launchplane will check whether it can reopen {version(earlier)}."
+            reason = f"Launchplane will check whether it can reopen the {version(earlier)}."
     return json_response({"error": reason, "code": "cancel_too_late"}, HTTPStatus.CONFLICT)
 
 

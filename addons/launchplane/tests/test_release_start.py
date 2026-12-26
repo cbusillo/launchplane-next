@@ -1,7 +1,7 @@
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest import TestCase
@@ -20,7 +20,7 @@ from ..boundary import process_secrets
 from ..home import Observed
 from ..inventory import InventoryUnavailable
 from ..merges import without_form_words
-from ..recovery import eastern, version
+from ..recovery import version
 from ..reports import Product
 from ..requests import MoveRequest, records
 from ..reviews import RELEASE_REJECTED
@@ -176,7 +176,6 @@ class TestReleaseStart(HttpCase):
             self._press(dialog)
         release = self._releases(self.site)
         self.assertEqual(without_form_words(release.saved_release_changes), "Shipping totals")
-        self.assertEqual(version(release), "Shipping totals")
 
     def _top_line(self, product: Product) -> dict[str, Any]:
         params: dict[str, Any] = {
@@ -241,18 +240,29 @@ class TestReleaseStart(HttpCase):
             self.assertTrue(left_out)
             self.assertIn(str(len(left_out)), shown.splitlines()[-1])
 
-    def test_only_a_title_about_the_change_names_a_version(self) -> None:
-        ended: Any = fields.Datetime.now()  # pyright: ignore[reportUnknownMemberType]
-        told, untold = (
+    def test_a_version_is_named_by_its_date_and_by_its_time_only_beside_another_that_day(self) -> None:
+        noon = datetime(2026, 12, 21, 17, tzinfo=UTC).replace(tzinfo=None)
+        alone, early, late = (
             self._request(self.bot, "production", saved_release_changes=note, ended_at=ended)
-            for note in (f"Client change: {WHAT_CHANGED}", WRITTEN_FOR_A_RELEASE)
+            for note, ended in (
+                (WRITTEN_FOR_A_RELEASE, noon + timedelta(days=1)),
+                (f"Client change: {WHAT_CHANGED}", noon),
+                ("Bridge delivery on launchplane-next", noon + timedelta(hours=2)),
+            )
         )
-        self.assertEqual(version(told), WHAT_CHANGED)
-        self.assertIn(eastern(ended, show_date=True), version(untold))
-        self.assertNotIn(WRITTEN_FOR_A_RELEASE, version(untold))
+        back = self._request(self.bot, "production", rollback_to_id=alone.id, ended_at=noon + timedelta(days=9))
+        rekeyed = self._request(self.bot, "production", settings_source_id=back.id, ended_at=noon + timedelta(days=10))
+        for later in (back, rekeyed):
+            self.assertEqual(version(later), version(alone))
+        self.assertNotRegex(version(alone), r"[AP]M")
+        self.assertNotEqual(version(early), version(late))
         with patch.multiple(sites, request=True, signed_in_director=lambda: True):
-            self.assertEqual(untold["site_note"], WRITTEN_FOR_A_RELEASE)
-            self.assertEqual(told["site_note"], told["site_title"])
+            self.assertEqual(alone["site_note"], WRITTEN_FOR_A_RELEASE)
+            self.assertEqual(early["site_note"], WHAT_CHANGED)
+            self.assertIn(WRITTEN_FOR_A_RELEASE, back["site_note"])
+            self.assertNotIn(WRITTEN_FOR_A_RELEASE, rekeyed["site_note"])
+            refreshed = self._request(self.bot, "testing", work=Work.REFRESH, build=False)
+            self.assertTrue(refreshed["site_title"])
 
     def test_the_dialog_names_a_client_who_decides_and_nobody_under_standing_acceptance(self) -> None:
         client = self.people["client"]["partner_id"].display_name

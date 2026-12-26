@@ -97,9 +97,9 @@ def describe_update(release: dict[str, Any]) -> str:
     if not release.get("newest"):
         return str(release["blocked"])
     if not changes:
-        return "An update is ready. Launchplane can't tell what it changes."
+        return "A new version is ready.\nLaunchplane can't tell what's new in it."
     more = [f"And {len(changes) - SHOWN_CHANGES} more."] if len(changes) > SHOWN_CHANGES else []
-    return "\n".join(("An update is ready.", *changes[:SHOWN_CHANGES], *more))
+    return "\n".join(("A new version is ready.", *changes[:SHOWN_CHANGES], *more))
 
 
 def steps(job: MoveRequest) -> str:
@@ -136,7 +136,7 @@ def recovery_values(reading: recovery.Recovery) -> dict[str, Any]:
     if reading.maintenance and not (under_way and job.release_pause_observed_at):
         line = f"{recovery.SITE_OFFLINE} {line}"
     return {
-        "site_live": recovery.production_version(live) if live and reading.confirmed else "",
+        "site_live": recovery.version(live) if live and reading.confirmed else "",
         "site_running": live.id if reading.confirmed else False,
         "site_return": reading.rollback.id,
         "site_progress": f"{line} {reading.maintenance_next_step}".strip(),
@@ -268,7 +268,7 @@ class Site(models.Model):
     def _compute_update(self) -> None:
         for site in self:
             director = bool(request and signed_in_director())
-            site.site_update = "Checking for an update…" if director else False
+            site.site_update = "Checking for a new version…" if director else False
             site.site_update_ready = site.site_update_request = False
             if director and self.env.context.get("site_update_reading") == site.id:  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
                 release = read_release(records(self.env, Product).browse(site.ids))
@@ -284,7 +284,7 @@ class Site(models.Model):
             if live and isinstance(live.ended_at, datetime):
                 return {
                     "site_running": live.id,
-                    "site_live": f"{live['site_title']} · since {recovery.eastern(live.ended_at, show_date=True)}",
+                    "site_live": recovery.version(live.sudo()),
                 }
         return {}
 
@@ -363,7 +363,6 @@ class SiteUpdate(models.Model):
     _inherit = "launchplane.request"
 
     site_title = fields.Char(compute="_compute_title")
-    site_when = fields.Datetime(compute="_compute_title")
     site_note = fields.Char(compute="_compute_title")
     site_state = fields.Char(compute="_compute_state")
 
@@ -371,18 +370,21 @@ class SiteUpdate(models.Model):
     def _compute_title(self) -> None:
         for row in self:
             job = cast(MoveRequest, row)
-            row.site_when = row["ended_at"] or row["create_date"]
             director = bool(request and signed_in_director())
-            title = recovery.version(job.sudo()) if director else note_title(str(job.release_changes or ""))
-            saved = release_title(recovery.version_source(job.sudo())) if director else ""
             if job.work == Work.RESTART:
                 plan = Restart.model_validate(job.sudo()["applied_settings"] or {})
-                title, saved = "More power" if plan.memory_mib else "Restart", ""
+                row.site_title = recovery.day_and_time(recovery.went_live(job))[1]
+                row.site_note = "More power" if plan.memory_mib else "Restart"
+                continue
+            row.site_title = recovery.version_date(job.sudo())
+            note = release_title(recovery.version_source(job.sudo())) if director else note_title(str(job.release_changes or ""))
             if review := row._open_review():
-                title, saved = note_title(str(review.changes)) or title, ""
-            row.site_title, row.site_note = (
-                (f"Return to {name}" if name and row["rollback_to_id"] else name) or "Update" for name in (title, saved or title)
-            )
+                note = note_title(str(review.changes)) or note
+            if row["rollback_to_id"]:
+                note = f"Return to {note or f'the {row.site_title} version'}"
+            elif job.sudo()["settings_source_id"]:
+                note = "Password or key change"
+            row.site_note = note
 
     @api.depends_context("site_reading", "uid")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
     def _compute_state(self) -> None:

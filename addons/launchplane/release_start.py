@@ -22,13 +22,13 @@ from .people import visible_products
 from .recovery import (
     ACTIVE,
     LIVE_UNKNOWN,
-    eastern,
+    day_and_time,
     is_bot,
     next_release_request,
     observed_move,
     open_form,
     opened_release,
-    production_version,
+    version_date,
 )
 from .release_reviews import REVIEW_LIMIT, last_switch, review_expired
 from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
@@ -38,8 +38,7 @@ from .store import RequestStore, was_review_testing_replaced
 
 RELEASE_LANES = ("testing", "production")
 NOTHING_TO_TEST = "nothing for the client to test"
-CHANGE_LABEL = "Client change: "
-UNSURE = "Launchplane can't tell if an update is ready."
+UNSURE = "Launchplane can't tell if a new version is ready."
 
 
 @dataclass(frozen=True)
@@ -65,15 +64,14 @@ def read_live(product: Product) -> LiveVersion:
         order="id desc",
         limit=1,
     )
-    return LiveVersion(production_version(live), str(live.build), int(published.run) if published.run else None)
+    return LiveVersion(version_date(live), str(live.build), int(published.run) if published.run else None)
 
 
 def summarize(changes: tuple[MergedChange, ...]) -> str:
     titles = [note_title(client_note(change.body)) or change.title for change in changes]
     seen = [title for title in titles if not title.casefold().startswith(NOTHING_TO_TEST)]
     text = "\n".join(seen) or ("Behind-the-scenes work only." if titles else "")
-    limit = REVIEW_LIMIT - len(CHANGE_LABEL)
-    return text if len(text) <= limit else text[:limit].rpartition("\n")[0]
+    return text if len(text) <= REVIEW_LIMIT else text[:REVIEW_LIMIT].rpartition("\n")[0]
 
 
 def describe_next_step(product: Product) -> str:
@@ -129,7 +127,7 @@ def offer(product: Product, update: Update) -> dict[str, object]:
     latest = records(product.env, MoveRequest).search(on_release_lanes(product), order="id desc", limit=1)
     return {
         "run": str(update.run),
-        "newest": f"Ready since {eastern(update.ready_at, show_date=True)}",
+        "newest": f"built {day_and_time(update.ready_at)[0]}",
         "changes": summarize(update.changes),
         "next_step": describe_next_step(product),
         "key": f"release-from-screen:{product.id}:{update.run}:{latest.id or 0}",
@@ -191,10 +189,10 @@ class ReleaseStart(models.TransientModel):
     _description = "Release an update"
 
     product_id = fields.Many2one("launchplane.product", required=True, readonly=True, ondelete="cascade")
-    live = fields.Char(string="Running now", readonly=True)
-    newest = fields.Char(string="New update", readonly=True)
+    live = fields.Char(string="Current version", readonly=True)
+    newest = fields.Char(string="New version", readonly=True)
     run = fields.Char(readonly=True)
-    changes = fields.Text(string="What changed")
+    changes = fields.Text(string="What's new")
     next_step = fields.Text(readonly=True)
     blocked = fields.Text(readonly=True)
     request_id = fields.Many2one("launchplane.request", readonly=True, ondelete="cascade")
@@ -204,8 +202,9 @@ class ReleaseStart(models.TransientModel):
         self.ensure_one()
         if not self.run or not self.key:
             raise UserError(self.blocked or self.env._("Open Release an update again."))  # pyright: ignore[reportUnknownMemberType]
-        changes = f"{CHANGE_LABEL}{self.changes.strip()}" if self.changes and self.changes.strip() else ""
-        asked = Asked(product=self["product_id"].name, lane="testing", work=Work.MOVE, run=int(self.run), release_changes=changes)
+        asked = Asked(
+            product=self["product_id"].name, lane="testing", work=Work.MOVE, run=int(self.run), release_changes=self.changes or ""
+        )
         reply = admit_request(self.env, asked, self.key)
         answer = json.loads(reply.get_data())  # pyright: ignore[reportUnknownMemberType]
         if reply.status_code != HTTPStatus.ACCEPTED:  # pyright: ignore[reportUnknownMemberType]
