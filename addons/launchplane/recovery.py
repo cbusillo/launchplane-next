@@ -143,16 +143,20 @@ def planned(row: MoveRequest) -> bool:
     )
 
 
+def is_restarting(row: MoveRequest) -> bool:
+    return row.work == Work.RESTART and row.stands in ACTIVE and not row.needs_operator
+
+
 def restart_line(row: MoveRequest) -> str:
     if row.needs_operator:
         return "The restart got stuck. Press Restart to try again."
-    if row.stands in ACTIVE:
+    if is_restarting(row):
         visitors = "Visitors see “Back soon” for about 20 seconds." if row.release_pause_observed_at else "The site is still open."
         return f"Restarting. {visitors}"
     when = eastern(row.ended_at, show_date=True) if isinstance(row.ended_at, datetime) else ""
     if row.stands == Stands.DONE:
         return f"Last restarted {when}."
-    return f"The restart at {when} didn't work. Open it under Activity to see why."
+    return f"The restart on {when} didn't work. Open it under Activity to see why."
 
 
 def work_line(row: MoveRequest, *, serving: bool = False) -> str:

@@ -134,8 +134,7 @@ def steps(job: MoveRequest) -> str:
 def recovery_values(reading: recovery.Recovery) -> dict[str, Any]:
     live, job = reading.live, reading.latest
     line = recovery.progress(job, live, reading.confirmed, reading.maintenance) if job else ""
-    restarting = job.work == Work.RESTART and job.stands in recovery.ACTIVE and not job.needs_operator
-    if reading.maintenance and not restarting and not (recovery.planned(job) and job.release_pause_observed_at):
+    if reading.maintenance and not recovery.is_restarting(job) and not (recovery.planned(job) and job.release_pause_observed_at):
         line = f"{recovery.SITE_OFFLINE} {line}"
     return {
         "site_live": recovery.production_version(live) if live and reading.confirmed else "",
@@ -163,6 +162,7 @@ class Site(models.Model):
     site_director = fields.Boolean(compute="_compute_check", groups="base.group_system")
     site_can_restart = fields.Boolean(compute="_compute_check", groups="base.group_system")
     site_restart = fields.Char(compute="_compute_check", groups="base.group_system")
+    site_restarting = fields.Boolean(compute="_compute_check", groups="base.group_system")
     site_read = fields.Boolean(compute="_compute_site")
     site_updates = fields.Many2many("launchplane.request", compute="_compute_site")
     site_review = fields.Integer(compute="_compute_site")
@@ -204,6 +204,7 @@ class Site(models.Model):
             )
             restarted = site._last_restart() if site.site_can_restart else None
             site.site_restart = recovery.restart_line(restarted) if restarted else False
+            site.site_restarting = bool(restarted and recovery.is_restarting(restarted))
 
     def _last_restart(self) -> MoveRequest:
         return records(self.env, MoveRequest).search(

@@ -318,6 +318,7 @@ class TestSites(TransactionCase):
             site.action_restart()
             job = self.env["launchplane.request"].search([("product_id", "=", site.id), ("work", "=", Work.RESTART)])
             seen: list[str] = []
+            busy: list[bool] = []
             for change in (
                 {},
                 {"stands": "working", "release_pause_observed_at": self.now},
@@ -328,7 +329,9 @@ class TestSites(TransactionCase):
                 job.write(change)
                 site.invalidate_recordset()
                 seen.append(site.site_restart)
+                busy.append(site.site_restarting)
             self.assertEqual(len(set(seen)), len(seen))
+            self.assertEqual(busy, [True, True, False, False, False])
             self.site.production_use = "prelaunch"
             site.invalidate_recordset()
             self.assertFalse(site.site_can_restart)
