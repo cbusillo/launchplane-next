@@ -363,10 +363,53 @@ class TestReleaseReviews(HttpCase):
         (accept,) = review.findall(".//button[@value='accept']")
         self.assertNotIn("disabled", accept.attrib)
         self.assertFalse(review.findall(".//button[@value='release_now']"))
-        (section,) = review.findall(".//section")
-        shown = section.text_content().partition(str(accept.text_content()))[0]
+        (window,) = (dialog for dialog in review.findall(".//dialog") if accept in dialog.iter())
+        shown = window.text_content()
         self.assertIn("as soon as you accept", shown)
         self.assertIn("offline", shown)
+
+    def test_the_card_says_the_old_version_runs_only_when_the_release_recorded_that(self) -> None:
+        closed = datetime.now(UTC).replace(tzinfo=None, microsecond=0)
+        review = records(self.env, ReleaseReview).browse(self.number)
+        review.write({"decision": "accept", "decided_by_id": self.client.ids[0], "decided_at": closed})
+        move = records(self.env, MoveRequest).create(
+            {
+                "product": self.product.name,
+                "product_id": self.product.id,
+                "lane": "production",
+                "work": Work.MOVE,
+                "build": BUILD,
+                "stands": Stands.WORKING,
+                "release_review_id": review.id,
+                "release_original": "old-web",
+            }
+        )
+        kept, live = "old version is still running", "Live since"
+        with patch.object(requests, "executor_running", return_value=True):
+            outcome = partial(release_reviews.release_outcome, review, move)
+            self.assertIn("Going live now", outcome())
+            move.release_pause_observed_at = closed
+            self.assertIn("offline", outcome())
+            for verdict, paused, verified, shown in (
+                (Verdict.NONE, False, False, True),
+                (Verdict.NONE, closed, False, False),
+                (Verdict.COMMITTED, False, False, False),
+                (Verdict.COMMITTED, False, True, True),
+            ):
+                with self.subTest(verdict=verdict, paused=paused, verified=verified):
+                    move.write(
+                        {
+                            "stands": Stands.FAILED,
+                            "ended_at": closed,
+                            "release_verdict": verdict,
+                            "release_pause_observed_at": paused,
+                            "release_rollback_verified": verified,
+                        }
+                    )
+                    self.assertEqual(kept in outcome(), shown)
+                    self.assertNotIn(live, outcome())
+            move.write({"stands": Stands.DONE, "release_verdict": Verdict.COMMITTED, "release_pause_observed_at": False})
+            self.assertIn(live, outcome())
 
     def test_testing_completion_does_not_show_a_live_release_time(self) -> None:
         review = records(self.env, ReleaseReview).browse(self.number)
@@ -436,10 +479,10 @@ class TestReleaseReviews(HttpCase):
             ordinary = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
         (card,) = document_fromstring(page.content).findall(".//section")
         (ordinary_card,) = document_fromstring(ordinary.content).findall(".//section")
-        self.assertTrue(card.findall(f"./p/time[@datetime='PT{measured}S']"))
-        (accept,) = card.findall("./form/button[@value='accept']")
+        self.assertTrue(card.findall(f".//dialog//time[@datetime='PT{measured}S']"))
+        (accept,) = card.findall(".//dialog//button[@value='accept']")
         self.assertNotIn("disabled", accept.attrib)
-        self.assertTrue(card.findall(f"./p/time[@datetime='{opening.isoformat(timespec='seconds')}']"))
+        self.assertTrue(card.findall(f".//dialog//time[@datetime='{opening.isoformat(timespec='seconds')}']"))
         for control, attribute in (("a", "href"), ("button", "value"), ("form", "action")):
             self.assertEqual(
                 [element.get(attribute) for element in card.findall(f".//{control}")],
@@ -515,7 +558,7 @@ class TestReleaseReviews(HttpCase):
             self.assertIsNotNone(proof)
             self.assertTrue(row.retry_at)
             page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
-            (form,) = document_fromstring(page.content).xpath(".//form[button[@value='release_now']]")
+            (form,) = document_fromstring(page.content).xpath(".//form[.//button[@value='release_now']]")
             self.assertIsNotNone(form.find(".//textarea[@name='reason'][@required]"))
             reason = "The store closed early."
             with patch.object(release_reviews, "observe") as observe:
@@ -586,7 +629,7 @@ class TestReleaseReviews(HttpCase):
             with patch.object(ReleaseReview, "_release_at", return_value=opening):
                 self.assertIsNone(self.store.take_up(retry.ids[0]))
             page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
-            (form,) = document_fromstring(page.content).xpath(".//form[button[@value='release_now']]")
+            (form,) = document_fromstring(page.content).xpath(".//form[.//button[@value='release_now']]")
             self.assertEqual(self._post("release_now", reason="Stale form.").status_code, 409)
             reply = self.url_open(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
                 form.action,
@@ -1124,7 +1167,8 @@ class TestReleaseReviews(HttpCase):
             raise AssertionError("The Client page did not render a release review.")
         text = review_section.text_content()
         self.assertIn(f"took {proof.pause_seconds:.1f} seconds", text)
-        shown = text.partition("Accept")[0]
+        (window,) = document.xpath("//dialog[.//button[@value='accept']]")
+        shown = window.text_content()
         self.assertIn(f"longer than {proof.pause_seconds:.1f} seconds", shown)
         self.assertIn("go back to the old one", shown)
         with (
@@ -6840,7 +6884,7 @@ class TestReleaseReviews(HttpCase):
             }
         )
         before = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
-        self.assertTrue(document_fromstring(before.content).xpath("//form[not(ancestor::details)]/button[@value='reject']"))
+        self.assertTrue(document_fromstring(before.content).xpath("//form[not(ancestor::dialog)]/button[@value='reject']"))
         with (
             patch.object(release_reviews, "call_operation", self._socket),
             patch.object(rollback, "read_production", return_value=rollback.ProductionReading(fixture.active, True)),
@@ -6865,7 +6909,7 @@ class TestReleaseReviews(HttpCase):
             after_switch = self._post("reject", number=review.ids[0], reason=reason.replace("\n", "\r\n"))
             self.assertEqual(after_switch.json()["request"], second.id)
         after = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
-        self.assertFalse(document_fromstring(after.content).xpath("//form[not(ancestor::details)]/button[@value='reject']"))
+        self.assertFalse(document_fromstring(after.content).xpath("//form[not(ancestor::dialog)]/button[@value='reject']"))
 
     def test_second_hotfix_can_follow_an_unreviewed_one_and_keeps_the_accepted_fallback(self) -> None:
         fixture = self._rollback_fixture()

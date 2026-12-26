@@ -48,12 +48,14 @@
                         <field name="site_update_request" invisible="1"/>
                         <button name="action_update_progress" type="object" string="Progress" invisible="not site_update_request"/>
                     </div>
-                    <div groups="base.group_system" class="alert alert-info" role="status" invisible="not site_update_seen">
-                        <strong>New version ready</strong>
-                        <field name="site_update" class="mb-2"/>
-                        <field name="site_update_seen" invisible="1"/>
-                        <button name="action_release_update" type="object" string="Release" class="btn-primary"
-                                context="{'seen': site_update_seen}" invisible="releases_held"/>
+                    <div groups="base.group_system" class="border rounded overflow-hidden mb-3" role="status" invisible="not site_update_seen">
+                        <div class="border-start border-3 border-primary p-3">
+                            <strong>New version ready</strong>
+                            <field name="site_update" class="mb-2"/>
+                            <field name="site_update_seen" invisible="1"/>
+                            <button name="action_release_update" type="object" string="Release" class="btn-primary"
+                                    context="{'seen': site_update_seen}" invisible="releases_held"/>
+                        </div>
                     </div>
                     <div class="d-flex align-items-center gap-2 flex-wrap mb-3"
                          invisible="not (site_hotfix or site_stop or site_retry or site_details or site_requests or site_testing)">

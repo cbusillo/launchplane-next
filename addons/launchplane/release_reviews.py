@@ -44,7 +44,14 @@ from launchplane.secret_boundary import JsonValue
 from launchplane.worker import SECONDS_BEFORE_TAKING_UP_AGAIN
 
 from . import store as request_store
-from .backup_work import ProductionStorage, can_replace_with, closed_release, current_production
+from .backup_work import (
+    ProductionStorage,
+    can_replace_with,
+    closed_release,
+    current_production,
+    failed_to_reopen,
+    never_switched,
+)
 from .backups import (
     AdoptionInvitation,
     Backup,
@@ -1578,6 +1585,36 @@ def bullets(changes: str) -> str:
     return "\n".join(f"• {change.strip()}" for change in changes.splitlines() if change.strip())
 
 
+def kept_the_old_version(move: MoveRequest) -> bool:
+    returned = never_switched(move) or move.release_rollback_verified
+    return bool(returned and move.release_original and not move.release_pause_observed_at and not failed_to_reopen(move))
+
+
+def release_outcome(review: ReleaseReview, move: MoveRequest) -> str:
+    going_back = review.decision == "reject"
+    if not move or (going_back and not move["rollback_to_id"]):
+        return ""
+    at = move.release_pause_observed_at or move.ended_at
+    since = client_time(review["client_id"], at, compact=True) if isinstance(at, datetime) else ""
+    if move.stands == Stands.DONE:
+        if going_back:
+            return f"Went back {since}."
+        return "We went back to an earlier version." if review._superseded() else f"Live since {since}."  # pyright: ignore[reportPrivateUsage]
+    offline = f"The site has been offline since {since}." if move.release_pause_observed_at else ""
+    if move.stands in (Stands.WAITING, Stands.WORKING):
+        if move.waiting_for == "Release window" and isinstance(move.retry_at, datetime):
+            return f"Goes live {client_time(review['client_id'], move.retry_at)}."
+        if move["blocked_by_id"]:
+            return "Waiting its turn."
+        by_itself = not move.needs_operator and move.next_actor in (False, "Lane worker", "Launchplane")
+        now = "Waiting for us." if not by_itself else "Going back now." if going_back else "Going live now."
+        return f"{now} {offline}".strip()
+    if kept_the_old_version(move):
+        running = "The urgent fix is still running." if going_back else "The old version is still running."
+        return f"{'Cancelled' if move.stands == Stands.CANCELLED else 'It failed'}. {running}"
+    return f"It failed. Waiting for us. {offline}".strip()
+
+
 def human_name(user: models.BaseModel) -> str:
     if not user or user.id == SUPERUSER_ID or is_seat(user.env(user=user, su=False)):
         return ""
@@ -1655,6 +1692,10 @@ def render_review(*, number: int | None = None, reply: Reply | None = None) -> h
             if row["baseline_id"] and not row.temporary_hotfix and RequestStore.description(row["product_id"].sudo()).odoo
         },
         "release_pauses": {row.id: row._last_release_pause() for row in pending},  # pyright: ignore[reportPrivateUsage]
+        "outcomes": {
+            row.id: release_outcome(row, decided[row.id]) for row in shown if row.decision and row.id not in release_now_times
+        },
+        "under_way": any(move.stands in (Stands.WAITING, Stands.WORKING) for move in decided.values()),
         "offline_lines": {row.id: offline_line(row, was_paused=bool(row._last_release_pause())) for row in shown},  # pyright: ignore[reportPrivateUsage]
         "review_limit": REVIEW_LIMIT,
     }

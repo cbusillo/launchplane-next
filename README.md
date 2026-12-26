@@ -271,7 +271,7 @@ The review reads the contact card when it opens. The same rules apply to website
 
 - With a calendar, the review shows the planned time. Accepting schedules the exact build for outside business hours or starts it right away when outside those hours. Choose **Release now** and give a reason to start sooner. The Client who accepted the release can also do this while it waits for its scheduled time, including an unstarted replacement after a safe interruption. Reopen the page to act on the current request. The site goes offline briefly and Launchplane saves the reason.
 - With **Any time**, **Accept** starts the release immediately.
-- With neither choice set, the review says the release starts immediately, even during the workday. Administrators can open the contact card from **Set hours**. This never blocks acceptance. To change it, set the calendar or choose **Any time** on the card.
+- With neither choice set, the Accept window says the release starts immediately, even during the workday. Administrators can open the contact card from **Set hours**. This never blocks acceptance. To change it, set the calendar or choose **Any time** on the card.
 
 The review shows how long the last successful release paused the site. It records who decided, their choice and any reason. The same release checks apply in every case.
 
