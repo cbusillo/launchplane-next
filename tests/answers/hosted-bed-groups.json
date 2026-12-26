@@ -241,5 +241,25 @@
     "tests/test_bed_production_release.py::test_final_release_keeps_the_attachment_and_recent_backups",
     "tests/test_bed_production_release.py::test_release_retries_the_same_revision_after_the_backup_releases_its_lock",
     "tests/test_bed_production_release.py::test_a_public_digest_with_wrong_attempt_labels_waits_under_the_lookup_limit"
+  ],
+  "public-odoo-start-1": [
+    "tests/test_bed_odoo.py::test_first_start_recovers_from_the_committed_row[before-launchplane]",
+    "tests/test_bed_odoo.py::test_first_start_recovers_from_the_committed_row[before-initializer]",
+    "tests/test_bed_odoo.py::test_first_start_recovers_from_the_committed_row[after-launchplane]",
+    "tests/test_bed_odoo.py::test_first_start_recovers_from_the_committed_row[before-cancel]",
+    "tests/test_bed_odoo.py::test_first_start_recovers_from_the_committed_row[after-cancel]"
+  ],
+  "public-odoo-start-2": [
+    "tests/test_bed_odoo.py::test_first_start_preserves_existing_contents[row-and-file]",
+    "tests/test_bed_odoo.py::test_first_start_preserves_existing_contents[files-only]",
+    "tests/test_bed_odoo.py::test_first_start_preserves_existing_contents[another-database]",
+    "tests/test_bed_odoo.py::test_first_start_preserves_existing_contents[empty-schema]",
+    "tests/test_bed_odoo.py::test_first_start_cancel_before_postgres_shows_the_set_aside_pair",
+    "tests/test_bed_odoo.py::test_first_start_replaces_a_cluster_restarted_during_postgres_setup[postgres]",
+    "tests/test_bed_odoo.py::test_first_start_replaces_a_cluster_restarted_during_postgres_setup[rules]",
+    "tests/test_bed_odoo.py::test_first_start_killed_during_initdb_opens_on_a_fresh_pair[before-version-odoo0]",
+    "tests/test_bed_odoo.py::test_first_start_killed_during_initdb_opens_on_a_fresh_pair[after-version-odoo0]",
+    "tests/test_bed_odoo.py::test_first_start_killed_during_initdb_opens_on_a_fresh_pair[legacy-odoo0]",
+    "tests/test_bed_odoo.py::test_first_start_served_pair_without_witness_is_not_replaced[odoo0]"
   ]
 }

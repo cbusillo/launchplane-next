@@ -12,7 +12,6 @@ on:
         default: hosted
         options:
           - hosted
-          - public-odoo
           - production-release
       group:
         description: Run one group from the committed hosted plan
@@ -37,7 +36,6 @@ jobs:
         run: |
           case "$BED_SUITE" in
             hosted) groups=$(jq -c 'keys' tests/answers/hosted-bed-groups.json) ;;
-            public-odoo) groups='["public-odoo-story","public-odoo-start-1","public-odoo-start-2"]' ;;
             production-release) groups=$(jq -c 'keys | map(select(startswith("production-release-")))' tests/answers/hosted-bed-groups.json) ;;
             *) printf 'Unknown bed suite: %s\n' "$BED_SUITE" >&2; exit 2 ;;
           esac
