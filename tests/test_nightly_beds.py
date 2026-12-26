@@ -132,10 +132,10 @@ def test_host_retires_a_failed_allocation_and_preserves_the_booking_for_another_
     label = "65f587fd-40f0-4c17-a93b-5b6b4180d2c0"
     seed = bed_host.Pair(410)
     pool.hold(seed, template=1)
-    run = bed_host.Run(pool, seed=seed, guests=[Guest(410, "lp-tb410", "192.0.2.1", "key")], sealed=True)
+    run = bed_host.Run(pool, seed=seed, sealed=True)
     attempts = iter([RuntimeError("allocating interrupted"), None])
 
-    def clone(pair: bed_host.Pair, _pool: bed_host.Pool, _source: bed_host.Pair, _key: str) -> dict[str, object]:
+    def clone(pair: bed_host.Pair, _pool: bed_host.Pool, _sources: list[Guest]) -> dict[str, object]:
         pool.hold(pair)
         if problem := next(attempts):
             raise problem

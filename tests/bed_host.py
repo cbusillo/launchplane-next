@@ -134,9 +134,9 @@ class Pool:
         guest = Guest(number, hostname, self.address(number), key)
         shell = self.shell(guest)
         deadline = time.monotonic() + 60
-        while subprocess.run([*shell, "true"], capture_output=True, check=False).returncode:  # noqa: S603
+        while (tried := subprocess.run([*shell, "true"], capture_output=True, text=True, check=False)).returncode:  # noqa: S603
             if time.monotonic() >= deadline:
-                raise RuntimeError(f"CT {number} did not accept SSH with its expected host key.")
+                raise RuntimeError(f"CT {number} did not accept SSH: {tried.stderr.strip()}")
             time.sleep(0.5)
         return guest
 
@@ -220,15 +220,21 @@ class Pair:
         on_bed(pool.shell(guests[1]), "cat > /etc/docker/daemon.json; systemctl restart docker", given='{"live-restore": true}\n')
         return self.configure(pool, *guests)
 
-    def clone(self, pool: Pool, source: Pair, key: str) -> dict[str, object]:
+    def clone(self, pool: Pool, sources: list[Guest]) -> dict[str, object]:
         pool.finish(
             *(
-                pool.ask("POST", f"{pool.node}/lxc/{origin}/clone", newid=guest, pool=pool.settings.pool, **self.identity(guest))
-                for origin, guest in zip(source.guests, self.guests, strict=True)
+                pool.ask(
+                    "POST", f"{pool.node}/lxc/{source.number}/clone", newid=guest, pool=pool.settings.pool, **self.identity(guest)
+                )
+                for source, guest in zip(sources, self.guests, strict=True)
             )
         )
         self.start(pool)
-        return self.configure(pool, *(pool.ready_guest(guest, self.hostname(guest), key) for guest in self.guests))
+        # A clone keeps the host key of the guest it came from.
+        ready = (
+            pool.ready_guest(guest, self.hostname(guest), source.ssh_key) for source, guest in zip(sources, self.guests, strict=True)
+        )
+        return self.configure(pool, *ready)
 
     def start(self, pool: Pool) -> None:
         pool.finish(*(pool.ask("POST", f"{pool.node}/lxc/{guest}/status/start") for guest in self.guests))
@@ -340,7 +346,7 @@ class Run:
         self.guests = [Guest(**reply[role]) for role in ("control", "scratch")]  # pyright: ignore[reportCallIssue]
         emit(reply)
 
-    def make_pair(self, seed: Pair) -> None:
+    def make_pair(self) -> None:
         try:
             pair = Pair(self.pool.free_pair())
         except CapacityUnavailable as error:
@@ -351,7 +357,7 @@ class Run:
         self.active[pair.control] = pair
         sys.stderr.write(f"Allocating bed {pair.control} ({pair.label}) under the booking.\n")
         try:
-            emit(pair.clone(self.pool, seed, self.guests[0].ssh_key))
+            emit(pair.clone(self.pool, self.guests))
         except FAILURES as error:
             pair.retire(self.pool)
             self.active.pop(pair.control)
@@ -376,8 +382,8 @@ class Run:
                 self.seed.seal(self.pool, self.guests)
                 self.sealed = True
                 emit("sealed")
-            case ["allocate"] if self.seed is not None and self.sealed and len(self.active) < ACTIVE_PAIRS:
-                self.make_pair(self.seed)
+            case ["allocate"] if self.sealed and len(self.active) < ACTIVE_PAIRS:
+                self.make_pair()
             case ["retire", number, label]:
                 self.retire_pair(int(number), label)
             case _:
