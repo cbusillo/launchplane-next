@@ -127,11 +127,12 @@ that expects single-host routes, clear the extra addresses through lane moves.
 - Traefik's API listens on `127.0.0.1:8080` inside its container only. Launchplane asks it by running `wget` inside the proxy container. No new port is opened.
 - Its restart policy is `always`.
 
-### Put the lane proxy in front of a serving Compose site
+### Put the lane proxy in front of a serving site
 
 Rehearse on a disposable host. A Live cut needs the Director's window. The
 host operator runs the preparation with the current Docker ID, the registered
-production address and the names read from the host. The ingress and Compose
+production address and the names read from the host. For a Swarm service give the service's
+name as `web`, not the name of its container, which changes. The ingress and the
 web container must already share an attachable overlay. Give every rule name
 shown for this site by the ingress's existing Traefik API, including its events rule if
 it has a separate WebSocket listener. Set `"events": false` if the web listener
@@ -166,6 +167,25 @@ or path policies, the ingress operator must preserve those in the override.
    only the Launchplane proxy, keeping its routes and gate volume. Rerun
    preparation, the cut and both checks. Once takeover starts, leave the
    override in place and use Launchplane's release recovery.
+
+### Take over a plain website
+
+A website with no database needs no copy and no pause. Its takeover is an ordinary first production
+release, made while the old site's route already serves.
+
+1. Declare its [private settings](../README.md#move-production-settings) and have the host operator place the files.
+2. Put the lane proxy in front of the old site, as above, with `web_port`, `health` and `"events": false`
+   for its own listener. Rerun `stage` if someone changes the staged route.
+3. Set **Production use** to **Live**, put the build the old site runs on Testing and request the release.
+
+The review holds the exact route and build of the old site. If either changes, request a new review. Launchplane refuses
+an old site that keeps files in a writable mount, because the new one would start without them.
+
+The old container never stops. The worker starts and checks the new one beside it, then switches the route. If the
+public check fails, the route goes straight back to the old container, and the release can be requested again.
+After a good takeover the old container still runs without visitors. Until it is removed, the operator can take the override
+file out of the ingress to lead the address straight to it, and put the file back to return. Send one form after
+each change. Remove the old container once the Client is happy. The next release can roll back to the build taken over.
 
 ### Keep a second production name
 

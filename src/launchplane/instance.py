@@ -439,6 +439,14 @@ class PageFailure:
         return None if self.state in (PageState.UNREAD, PageState.NOT_CHECKED) else self.state is not PageState.DOWN
 
 
+# A plain website Launchplane did not start, which the lane's staged route already serves. It keeps running through its
+# takeover, so the route can go back to it.
+class OldSite(BaseModel, extra="forbid", frozen=True):
+    container: str
+    port: int
+    route: str
+
+
 @dataclass(frozen=True)
 class LaneReading:
     product: str
@@ -456,10 +464,10 @@ class LaneReading:
         source = self.data_set(item.copy_of) if self.lane == "production" and item.copy_of else None
         return bool(source and source.set_aside and item.is_offline_release_copy(source.data_set))
 
-    def is_unopened(self, generation: str | None = None) -> bool:
+    def is_unopened(self, generation: str | None = None, old_site: OldSite | None = None) -> bool:
         return (
-            self.route.file is None
-            and self.route.loaded is None
+            self.route.names == ({old_site.container} if old_site else set())
+            and not isinstance(self.route.file, Unread)
             and all(
                 generation is not None and part.generation == generation for part in (*self.instances, *self.background_services)
             )

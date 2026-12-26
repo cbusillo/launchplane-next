@@ -28,6 +28,7 @@ MOST_DELETIONS: Final = 2
 COPIED_FROM: Final = "Kept: the lane's data was copied from it by an earlier release."
 MODULE_UPDATE_SUFFIX: Final = "-update"
 FAILED_TO_REOPEN: Final = "The previous version couldn't run on today's data."
+OLD_SITE_BACK: Final = "The public check failed. The old site never stopped, and its address leads to it again."
 STAYS_CLOSED: Final = "The site stays closed on its current data. Start a hotfix from the production lane."
 type Decided = plan.Step[MoveResult] | plan.StepBack | steps.CannotPutBack
 
@@ -409,6 +410,15 @@ def finish_step(move: Move, cancel: steps.Cancel | None) -> Decided:
     step = plan.decide_move(move, cancel)
     if isinstance(step, Done) and isinstance(step.answer, MoveResult) and step.answer.outcome is Outcome.PUBLIC_CHECK_FAILED:
         serving = move.instance(move.gate.candidate)
+        if protected and move.old_site:
+            return steps.EditRoute(
+                move.lane.web_address,
+                move.old_site.container,
+                route.installed,
+                was=route.written,
+                port=move.old_site.port,
+                public_host=move.previous_public_host,
+            )
         if protected and not (serving and plan.jobs_require_service(move, serving)):
             return steps.EditRoute(
                 move.lane.web_address,
@@ -436,6 +446,9 @@ def finish_release_rollback(move: Move) -> Decided:
             private=route.private,
             public_host=route.public_host,
         )
+    if move.old_site and route.written == move.old_site.container:
+        own = next((part for part in lane.instances if part.generation == move.generation), None)
+        return steps.Retire(own.container) if own else Done(move.answer(outcome=Outcome.PUBLIC_CHECK_FAILED, error=OLD_SITE_BACK))
     if not move.first_production and move.product.guest_backup_only and (refusal := guest_recovery_refusal(move)):
         return refusal
     if not route.in_maintenance:

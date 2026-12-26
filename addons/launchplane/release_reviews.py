@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta
 from functools import partial
 from http import HTTPStatus
 from threading import Event
+from typing import Literal
 
 from docker.errors import DockerException
 from markupsafe import Markup
@@ -18,7 +19,7 @@ from psycopg2 import Error as DatabaseError
 from werkzeug.exceptions import Forbidden, NotFound
 
 from launchplane.act import Lanes, RefreshWaiting, Scope, Stopped
-from launchplane.adoption import Adoption, prepare_rehearsal, read_adoption
+from launchplane.adoption import Adoption, prepare_rehearsal, read_adoption, read_old_site
 from launchplane.container_host import ContainerHost
 from launchplane.control_release import DIGEST
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused
@@ -51,6 +52,7 @@ from .backups import (
     InvitationBackup,
     ReleaseAddresses,
     ReleaseInvitation,
+    TakeoverInvitation,
     WebsiteInvitation,
 )
 from .boundary import process_secrets
@@ -146,6 +148,7 @@ def observe(
     hosts = assignments(env, product)
     observed_after = last_switch(product)
     adoption_candidate = not hotfix and not observed_after and product["production_use"] == LIVE and description.odoo is not None
+    plain_takeover = stateless and not description.single_instance and not hotfix and product["production_use"] == LIVE
     adopted_settings = adoption_settings(env, product, description).settings_revision if adoption_candidate else ""
     use = product["production_use"]
     first_production = inviting and use == PRELAUNCH
@@ -175,9 +178,8 @@ def observe(
                 alias=description.production_alias,
                 previous_alias=lane.route.alias,
             )
-            adoption = observe_adoption(source, lane, registration, build, addresses, adopted_settings)
-            if adoption is not None:
-                proof = AdoptionInvitation(registration, name, build, invited_at or datetime.now(UTC), adoption)
+            proof = observe_old_site(source, lane, registration, build, addresses, invited_at, adopted_settings, plain_takeover)
+            if proof is not None:
                 return ReleaseReading(store, proof, str(active.generation), "", "", hosts, addresses=addresses)
         if first_production and lane.is_unopened():
             check_prelaunch_testing(lanes, description.odoo, serving)
@@ -231,6 +233,37 @@ def observe_adoption(
         reason = "Stage the production alias before takeover."
         raise ReviewNotReady(reason, "Production operator")
     return proof
+
+
+def observe_old_site(
+    source: ContainerHost,
+    lane: LaneReading,
+    registration: int,
+    build: str,
+    addresses: ReleaseAddresses,
+    invited_at: datetime | None,
+    adopted_settings: str,
+    plain: bool,
+) -> TakeoverInvitation | AdoptionInvitation | None:
+    at = invited_at or datetime.now(UTC)
+    if not plain:
+        adoption = observe_adoption(source, lane, registration, build, addresses, adopted_settings)
+        return AdoptionInvitation(registration, lane.product, build, at, adoption) if adoption else None
+    try:
+        old_site = read_old_site(source, lane, build)
+    except ContainerHostError as error:
+        raise ReviewNotReady(str(error), "Production operator") from error
+    if old_site and addresses.changed:
+        reason = "Stage the old site's route for the product's public address and alias before its takeover."
+        raise ReviewNotReady(reason, "Production operator")
+    return TakeoverInvitation(registration, lane.product, build, at, old_site) if old_site else None
+
+
+# What a review binds of a site Launchplane did not start.
+def taken_over(proof: ReleaseInvitation) -> dict[str, object] | Literal[False]:
+    if isinstance(proof, TakeoverInvitation):
+        return proof.old_site.model_dump(mode="json")
+    return proof.adoption.model_dump(mode="json") if isinstance(proof, AdoptionInvitation) else False
 
 
 def release_origin(product: Product, lane: LaneReading, build: str, *, hotfix: bool) -> tuple[RunningInstance, str]:
@@ -316,6 +349,8 @@ def check_original(row: MoveRequest, generation: str, build: str, observed_after
 
 def review_baseline(env: api.Environment, product: Product, reading: ReleaseReading, hotfix: bool) -> MoveRequest:
     model = records(env, MoveRequest)
+    if isinstance(reading.proof, TakeoverInvitation):
+        return model.browse()
     if isinstance(reading.proof, AdoptionInvitation):
         if hotfix or product["production_use"] != LIVE or last_switch(product):
             raise ReviewNotReady("Production already has a release. Confirm the serving build.", "Production operator")
@@ -343,7 +378,7 @@ def publish_review(
 ) -> ReleaseReview:
     proof = reading.proof
     addresses = reading.addresses.model_dump(mode="json") if reading.addresses else False
-    adoption = proof.adoption.model_dump(mode="json") if isinstance(proof, AdoptionInvitation) else False
+    adoption = taken_over(proof)
     if (hotfix_actor is not None and product["production_use"] != LIVE) or (
         product["production_use"] == PRELAUNCH and intent is None
     ):
@@ -1127,7 +1162,7 @@ def match_review(review: ReleaseReview, reading: ReleaseReading) -> ReleaseInvit
         raise ReviewNotReady("The build or tested backup changed. A new release review is needed.", "Testing operator")
     if review["addresses"] and (not reading.addresses or review["addresses"] != reading.addresses.model_dump(mode="json")):
         raise ReviewNotReady("The production address changed. Request a new release review.", "Release requester")
-    adoption = proof.adoption.model_dump(mode="json") if isinstance(proof, AdoptionInvitation) else False
+    adoption = taken_over(proof)
     if adoption != review.sudo()["adoption"]:
         raise ReviewNotReady("The staged live adoption changed. Request a new release review.", "Production operator")
     invited = invitation_time(review)
@@ -1597,7 +1632,9 @@ def render_review(*, number: int | None = None, reply: Reply | None = None) -> h
         "reviews": shown,
         "notes": {row.ids[0]: release_note(row) for row in shown},
         "adoption_pauses": {
-            row.id: round(Adoption.model_validate(raw).pause_seconds, 1) for row in shown if (raw := row.sudo()["adoption"])
+            row.id: round(Adoption.model_validate(raw).pause_seconds, 1)
+            for row in shown
+            if (raw := row.sudo()["adoption"]) and "pause_seconds" in raw
         },
         "requesters": {row.ids[0]: human_name(row["asked_by_id"]) for row in shown},
         "senders": {row.ids[0]: human_name(row["relayed_by_id"]) for row in shown},

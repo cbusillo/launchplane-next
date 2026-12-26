@@ -31,6 +31,7 @@ from launchplane.instance import (
     InstanceState,
     LaneBuild,
     LaneReading,
+    OldSite,
     Reading,
     RunningInstance,
     Unread,
@@ -81,6 +82,7 @@ from .backups import (
     ReleaseAddresses,
     ReleaseInvitation,
     RollbackProof,
+    TakeoverInvitation,
     VerifiedBackup,
     WebsiteInvitation,
     receipt,
@@ -996,7 +998,12 @@ class RequestStore:
         backup: Backup = row["accepted_backup_id"]
         if row["rollback_of_id"]:
             return RollbackProof(registration, product, build, invited)
-        if raw_adoption := review.sudo()["adoption"]:
+        raw_adoption = review.sudo()["adoption"]
+        if raw_adoption and description.guest_backup_only:
+            if review["baseline_id"] or review.temporary_hotfix or review.production_use != LIVE:
+                raise Refused("The accepted takeover does not match this live website release.")
+            return TakeoverInvitation(registration, product, build, invited, OldSite.model_validate(raw_adoption))
+        if raw_adoption:
             proof = Adoption.model_validate(raw_adoption)
             if (
                 review["baseline_id"]

@@ -19,8 +19,9 @@ from docker.models.containers import Container
 from docker.models.networks import Network
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
+from launchplane.adoption import SWARM_SERVICE_LABEL, containers_serving
 from launchplane.container_host import ContainerHost
-from launchplane.docker_answers import ContainerHostError
+from launchplane.docker_answers import PRODUCT_LABEL, ContainerHostError
 from launchplane.gate import LOST
 from launchplane.instance import LaneRoute, RouteStatus, WebAlias, WrittenRoute, events_port_for, new_generation, web_address_of
 from launchplane.judge import is_loaded_as_written
@@ -136,23 +137,31 @@ def overlay_ip(container: Container, overlay: Network) -> IPv4Address:
     return IPv4Address(address)
 
 
+# A Swarm service keeps its name while its containers are replaced, so the route names the service.
+def serving_web(host: ContainerHost, site: Site) -> Container:
+    found = containers_serving(host, site.web)
+    if len(found) != 1:
+        refuse(f"{site.web} must be one running container, or a Swarm service that runs one.")
+    if (service := found[0].labels.get(SWARM_SERVICE_LABEL)) and service != site.web:
+        refuse(f"Name the Swarm service {service} instead of its container.")
+    return found[0]
+
+
 def read_site(host: ContainerHost, site: Site) -> tuple[Network, Container, Container]:
     info = host.client.info()
     if info.get("ID") != site.docker_id or info.get("Swarm", {}).get("LocalNodeState") != "active":
         refuse("Docker did not identify the expected Swarm host.")
-    web = host.client.containers.get(site.web)
+    web = serving_web(host, site)
     ingress = host.client.containers.get(site.ingress)
     network = host.client.networks.get(site.overlay)
     if (
-        web.name != site.web
-        or ingress.name != site.ingress
+        ingress.name != site.ingress
         or web.id == ingress.id
-        or not web.labels.get("com.docker.compose.project")
-        or web.labels.get("com.docker.swarm.service.id")
+        or PRODUCT_LABEL in web.labels
         or network.attrs.get("Driver") != "overlay"
         or not network.attrs.get("Attachable")
     ):
-        refuse("The source must be a Compose web container and a separate ingress on an attachable overlay.")
+        refuse("The source must be the old web container and a separate ingress on an attachable overlay.")
     return network, web, ingress
 
 
@@ -260,7 +269,7 @@ def router_policy(
             or target.fragment
             or target.username is not None
         ):
-            refuse(f"{name} does not serve the intended Compose listener.")
+            refuse(f"{name} does not serve the intended web listener.")
         if (
             not router.listeners
             or router.listeners != web_router.listeners
@@ -432,7 +441,7 @@ def prepare(host: ContainerHost, site: Site, worker: str | None) -> None:
     if worker is not None:
         check_page(TraefikProxy(host, direct_origin=worker), site, "Worker origin")
         check_outside(site)
-    if host.client.containers.get(site.web).id != web.id:
+    if serving_web(host, site).id != web.id:
         refuse("The legacy web container was replaced during preparation.")
     web.reload()
     ingress.reload()

@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 from launchplane.adoption import Adoption
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.docker_answers import ContainerHostError
-from launchplane.instance import Unread
+from launchplane.instance import OldSite, Unread
 from launchplane.product import Product
 from launchplane.public_check import lane_public_host
 from launchplane.secret_boundary import JsonValue
@@ -44,6 +44,12 @@ class FirstProductionInvitation:
     product: str
     build: str
     invited_at: datetime
+
+
+# The first release of a plain website whose old container already serves its address.
+@dataclass(frozen=True)
+class TakeoverInvitation(WebsiteInvitation):
+    old_site: OldSite
 
 
 @dataclass(frozen=True)
@@ -103,8 +109,12 @@ class AcceptedRelease:
         return isinstance(self.invitation, RollbackProof)
 
     @property
+    def old_site(self) -> OldSite | None:
+        return self.invitation.old_site if isinstance(self.invitation, TakeoverInvitation) else None
+
+    @property
     def first_production(self) -> bool:
-        return not self.baseline and isinstance(self.invitation, FirstProductionInvitation)
+        return not self.baseline and isinstance(self.invitation, FirstProductionInvitation | TakeoverInvitation)
 
 
 @dataclass(frozen=True)
