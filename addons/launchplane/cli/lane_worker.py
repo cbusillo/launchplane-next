@@ -104,6 +104,7 @@ class LaneWorker(Command):
             from ..hosts import discover_hosts
             from ..production_secrets import serve_private_settings
             from ..self_move import BedLanes
+            from ..site_performance import run_measurements
             from ..store import RequestStore
         else:
             from odoo.addons.launchplane.boundary import process_secrets
@@ -113,6 +114,7 @@ class LaneWorker(Command):
             from odoo.addons.launchplane.hosts import discover_hosts
             from odoo.addons.launchplane.production_secrets import serve_private_settings
             from odoo.addons.launchplane.self_move import BedLanes
+            from odoo.addons.launchplane.site_performance import run_measurements
             from odoo.addons.launchplane.store import RequestStore
 
         from launchplane.docker_answers import ContainerHostError
@@ -135,7 +137,8 @@ class LaneWorker(Command):
                 private_settings = Thread(
                     target=serve_private_settings, args=(registry, stopped), name="private-settings", daemon=True
                 )
-                background = (*processors, public_checks, private_settings)
+                measurements = Thread(target=run_measurements, args=(registry, stopped), name="site-performance", daemon=True)
+                background = (*processors, public_checks, private_settings, measurements)
             start_processors(background, stopped, shutdown)
             workers: dict[int | None, list[Thread]] = {}
             credentials: dict[tuple[int | None, Path], tuple[int, int, int, int] | None] = {}

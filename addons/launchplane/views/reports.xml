@@ -21,7 +21,19 @@
                 <widget name="launchplane_lane_placement" colspan="2"/>
             </group><group string="Lane sizing" groups="base.group_system" invisible="not sizing_lines">
                 <field name="sizing_lines" nolabel="1" readonly="1"/>
-            </group></sheet></form>
+            </group>
+            <group string="Site performance" groups="base.group_system" invisible="production_use != 'live'">
+                <field name="performance_lines" nolabel="1" readonly="1" colspan="2"/>
+            </group>
+            <details groups="base.group_system" invisible="production_use != 'live'">
+                <summary>All five-minute readings for the past week</summary>
+                <field name="performance_ids" readonly="1" nolabel="1">
+                    <list create="0" edit="0" delete="0" limit="12">
+                        <field name="started"/>
+                        <field name="summary"/>
+                    </list>
+                </field>
+            </details></sheet></form>
         </field>
     </record>
     <record id="product_list" model="ir.ui.view">

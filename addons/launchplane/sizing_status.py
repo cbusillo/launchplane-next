@@ -70,8 +70,14 @@ def line_for(env: api.Environment, product: Product, row: LaneRegistration) -> s
 
 
 def lane_line(host: ContainerHost, proxy: TraefikProxy, product: Product, lane: str, pending: Size | None) -> str:
+    observed = serving_lane(host, proxy, product, lane)
+    parts = lane_parts(observed)
+    return sizing_label(observed, parts, host.observed_sizing(parts) if parts else {}, pending)
+
+
+def serving_lane(host: ContainerHost, proxy: TraefikProxy, product: Product, lane: str) -> LaneReading:
     name = str(product.name)
-    observed = (
+    return (
         Lanes(host, proxy)
         .read(
             Scope(lane=(name, lane), storage=False),
@@ -79,8 +85,6 @@ def lane_line(host: ContainerHost, proxy: TraefikProxy, product: Product, lane: 
         )
         .lane(name, lane)
     )
-    parts = lane_parts(observed)
-    return sizing_label(observed, parts, host.observed_sizing(parts) if parts else {}, pending)
 
 
 def lane_parts(lane: LaneReading) -> dict[str, str]:
