@@ -227,31 +227,46 @@ test("a server that stops answering leaves its last answer on screen until it is
     expect(copy).toHaveText(/Spring prices/);
 });
 
-test("newer recorded news shows at once while that site's server is still being asked", async () => {
+test("newer recorded news wins until its server answers again, and a dead server ends as unknown", async () => {
     const at = "2026-12-04T18:00:00Z";
     let clock = 0;
-    let live = "Healthy";
-    let slow = false;
+    let copy = "Checking";
+    let held = false;
+    const waiting = [];
     patch(performance, { now: () => clock });
     onRpc("launchplane.product", "home_wake", () => "");
     onRpc("launchplane.product", "home_dashboard", () => {
         const data = twoServers(at);
-        data.rows[0].production.label = live;
+        data.rows[0].testing.label = copy;
         return data;
     });
-    onRpc("launchplane.product", "home_host", ({ args: [id] }) => {
-        const answer = reading(id / 10, at, { label: "Healthy" });
-        answer.rows[0].production = { lane: "production", label: "Healthy", observed: at };
-        return slow ? new Promise(() => {}) : answer;
-    });
+    onRpc("launchplane.product", "home_host", ({ args: [id] }) =>
+        held ? new Promise((resolve) => waiting.push(resolve)) : reading(id / 10, at, { label: "Healthy" })
+    );
     await mountWithCleanup(registry.category("actions").get("launchplane.home"));
     await advanceFrame();
-    const site = '.lp_home_product[data-product="Quick"] [data-column="Live site"] .lp_home_status';
+    const site = '.lp_home_product[data-product="Quick"] [data-column="Practice copy"] .lp_home_status';
+    const refresh = async () => {
+        clock += 31_000;
+        await advanceTime(1000);
+        await advanceFrame();
+    };
     expect(site).toHaveText("Up");
-    slow = true;
-    live = "Paused";
-    clock = 31_000;
-    await advanceTime(1000);
-    await advanceFrame();
-    expect(site).toHaveText("Paused");
+
+    held = true;
+    copy = "Deploying";
+    await refresh();
+    expect(site).toHaveText("Updating");
+    copy = "Checking";
+    await refresh();
+    expect(site).toHaveText("Checking…");
+
+    held = false;
+    onRpc("launchplane.product", "home_host", ({ args: [id] }) => ({
+        ...reading(id / 10, at, {}), read: false,
+        rows: [{ id: id / 10, previews: [], testing: { lane: "testing", label: "Unknown" } }],
+    }));
+    waiting.forEach((resolve, index) => resolve(reading(index + 1, at, { label: "Healthy" })));
+    await advanceFrame(3);
+    expect(site).toHaveText("Unknown");
 });

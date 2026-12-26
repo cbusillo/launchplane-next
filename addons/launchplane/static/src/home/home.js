@@ -59,6 +59,8 @@ class Home extends Component {
             questions: null, oldestWake: "", watch: null, look: null, hosts: {},
         });
         this.reading = new Map();
+        this.changes = new Map();
+        this.refreshes = 0;
         useListener(document, "visibilitychange", () => {
             this.visibleSince = undefined;
             this.lookSaved = false;
@@ -158,6 +160,7 @@ class Home extends Component {
             this.lookBaseline ??= data.look?.at || false;
             this.lookAt = data.lookAt;
             this.state.look = data.look || null;
+            this.noteChanges(data.rows);
             this.state.rows = data.rows;
             this.state.questions = data.questions;
             this.state.oldestWake = data.oldestWake || "";
@@ -177,6 +180,21 @@ class Home extends Component {
         }
     }
 
+    noteChanges(rows) {
+        this.refreshes++;
+        const cards = (row) => [row.testing, row.production, ...(row.previews || [])];
+        const recorded = (card) => `${card.label}/${card.request?.id}`;
+        for (const row of rows) {
+            const known = this.state.rows.find(({ id }) => id === row.id);
+            const before = new Map((known ? cards(known) : []).map((card) => [card.lane, recorded(card)]));
+            for (const card of cards(row)) {
+                if (known && before.get(card.lane) !== recorded(card)) {
+                    this.changes.set(`${row.id}/${card.lane}`, this.refreshes);
+                }
+            }
+        }
+    }
+
     readHosts(hosts) {
         this.attached = hosts;
         for (const id of Object.keys(this.state.hosts)) {
@@ -193,13 +211,12 @@ class Home extends Component {
             return;
         }
         this.reading.set(id, false);
-        const asked = this.state.rows;
+        const asked = this.refreshes;
         try {
-            const answer = await this.orm.silent.call("launchplane.product", "home_host", [id]);
-            const known = this.state.hosts[id];
+            const { name, warning, read, rows } = await this.orm.silent.call("launchplane.product", "home_host", [id]);
             if (this.attached.includes(id)) {
-                this.state.hosts[id] = known?.read && !answer.read
-                    ? { ...known, warning: answer.warning } : { ...answer, asked };
+                const good = read ? [] : (this.state.hosts[id]?.answers || []).filter((answer) => answer.read);
+                this.state.hosts[id] = { name, warning, answers: [...good, { asked, read, rows }] };
             }
         } catch {
             // The last answer stays on screen and ages until this host answers again.
@@ -216,13 +233,11 @@ class Home extends Component {
         return Object.values(this.state.hosts).filter((host) => host.warning);
     }
 
-    // An answer counts only while the recorded state is the one its server was asked about.
-    fresher(saved, read, asked) {
+    // An answer asked for before the recorded state last changed no longer counts.
+    fresher(row, saved, reads) {
+        const read = reads.find(({ asked, card }) => card && asked >= (this.changes.get(`${row.id}/${card.lane}`) || 0))?.card;
         if (!saved || !read) {
             return read || saved;
-        }
-        if (asked && (asked.label !== saved.label || asked.request?.id !== saved.request?.id)) {
-            return saved;
         }
         const known = saved.label && saved.label !== "Checking";
         const aged = read["observed"] ? known && this.age(read["observed"]) >= MINUTE : saved["observed"];
@@ -230,25 +245,24 @@ class Home extends Component {
     }
 
     withReadings(saved) {
-        const row = { ...saved };
-        for (const host of Object.values(this.state.hosts)) {
-            const read = host.rows.find(({ id }) => id === row.id);
-            if (!read) {
-                continue;
-            }
-            const asked = host.asked.find(({ id }) => id === row.id);
-            const previews = new Map((row.previews || []).map((card) => [card.lane, card]));
-            for (const card of read.previews) {
-                const before = asked?.previews.find(({ lane }) => lane === card.lane);
-                previews.set(card.lane, this.fresher(previews.get(card.lane), card, before));
-            }
-            Object.assign(row, read, {
-                previews: [...previews.values()],
-                testing: this.fresher(row.testing, read.testing, asked?.testing),
-                production: this.fresher(row.production, read.production, asked?.production),
-            });
-        }
-        return row;
+        const parts = Object.values(this.state.hosts)
+            .flatMap(({ answers }) => answers)
+            .map((answer) => ({ ...answer, part: answer.rows.find(({ id }) => id === saved.id) }))
+            .filter(({ part }) => part)
+            .sort((a, b) => b.read - a.read || b.asked - a.asked);
+        const pick = (card, find) => this.fresher(saved, card, parts.map(({ asked, part }) => ({ asked, card: find(part) })));
+        const previews = [...(saved.previews || []), ...parts.flatMap(({ part }) => part.previews)];
+        const live = parts.find(({ part }) => part.production)?.part;
+        return {
+            ...saved,
+            ...live,
+            preview: parts.find(({ part }) => part.preview)?.part.preview || saved.preview,
+            previews: [...new Set(previews.map(({ lane }) => lane))].map((lane) =>
+                pick(saved.previews.find((card) => card.lane === lane), (part) => part.previews.find((card) => card.lane === lane))
+            ),
+            testing: pick(saved.testing, (part) => part.testing),
+            production: pick(saved.production, (part) => part.production),
+        };
     }
 
     get sinceTitle() {
