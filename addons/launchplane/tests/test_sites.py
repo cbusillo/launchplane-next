@@ -33,7 +33,7 @@ class TestSites(TransactionCase):
                     "client_id": self.client["partner_id"].id,
                     "responsible_id": self.admin.id,
                     "public_address": "https://site.example.com",
-                    "description": {"health_path": "/"},
+                    "description": {"health_path": "/", "production_settings": {"MAIL_KEY": "mail-key"}},
                 }
             ]
         )
@@ -61,6 +61,7 @@ class TestSites(TransactionCase):
         ):
             row = site.read(["site_read", "site_check", "site_keys", "site_updates", "site_live"])[0]
             self.assertTrue(row["site_check"])
+            self.assertEqual(row["site_keys"], "mail-key")
             self.assertFalse(row["site_read"])
             self.assertFalse(row["site_live"])
             check.observed = self.now - timedelta(days=1)

@@ -969,7 +969,7 @@ class BedLanes(Lanes):
         *,
         settings_only: bool,
     ) -> tuple[dict[str, DestinationCheck], str | None]:
-        if description.odoo_bundle is None or verdict is not Verdict.NONE or witness.cancel_asked():
+        if description.odoo is None or description.odoo_bundle is None or verdict is not Verdict.NONE or witness.cancel_asked():
             return {}, None
         try:
             declared = self.store.product(target.product).odoo if settings_only else None
@@ -994,9 +994,9 @@ class BedLanes(Lanes):
         if previous is not None and previous.odoo is not None:
             original = target.model_copy(update={"run": previous.run_for(target.lane)})
             old = host.odoo_private_values(original, names=previous.odoo.production_key_names)
-            if previous.odoo_bundle is None and (jobs := original.run.jobs) is not None:
-                variables = host.odoo_jobs_inputs(original, jobs)
-                old.update({name: variables[variable].encode() for variable, name in jobs.settings.items()})
+            if previous.odoo_bundle is None:
+                variables = host.read_private_variables(original, previous.private_variables)
+                old.update({name: variables[variable].encode() for variable, name in previous.private_variables.items()})
         new = host.odoo_private_values(
             target.model_copy(update={"run": description.run}),
             validate_empty=declared is not None,
