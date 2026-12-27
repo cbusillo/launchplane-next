@@ -833,11 +833,15 @@ def saved_invitation(intent: MoveRequest) -> dict[str, JsonValue]:
     return invitation if isinstance(invitation, dict) else {}
 
 
-def is_request_open(intent: MoveRequest) -> bool:
+def saved_review(intent: MoveRequest) -> JsonValue:
     invitation = saved_invitation(intent)
-    if was_released_since(intent) or invitation.get("standing_acceptance"):
+    return invitation.get("review") or invitation.get("earlier_review")
+
+
+def is_request_open(intent: MoveRequest) -> bool:
+    if was_released_since(intent) or saved_invitation(intent).get("standing_acceptance"):
         return False
-    number = invitation.get("review") or invitation.get("earlier_review")
+    number = saved_review(intent)
     if type(number) is not int:
         return True
     review = invitation_review(intent, number)
@@ -892,7 +896,7 @@ def save_opening(row: MoveRequest, opening: Opening, store: RequestStore, *, cla
     intent = records(row.env, MoveRequest).browse(opening.intent)
     if intent.stands != Stands.DONE or intent["product_id"] != row["product_id"] or (row != intent and not is_request_open(intent)):
         return
-    earlier = saved_invitation(intent)
+    earlier = saved_review(intent)
     result = opening_result(store, opening, intent)
     if (
         claimed_retry is not None
@@ -900,8 +904,8 @@ def save_opening(row: MoveRequest, opening: Opening, store: RequestStore, *, cla
         and not {"review", "standing_acceptance", "refresh"} & result.keys()
     ):
         return
-    if "review" not in result and (review := earlier.get("review") or earlier.get("earlier_review")):
-        result |= {"earlier_review": review}
+    if earlier and "review" not in result:
+        result |= {"earlier_review": earlier}
     result = store.gate.clean(result)
     client = intent["release_client_id"]
     intent.retry_at = (
