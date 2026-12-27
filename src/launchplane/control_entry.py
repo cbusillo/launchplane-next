@@ -36,7 +36,7 @@ ADDRESS: Final = web_address_of(*LANE)
 STATE: Final = DEPLOYMENT / "private/control-release.json"
 REPLY: Final = "CONTROL-REQUEST "
 HOST_RETRY: Final = (Waiting, ContainerHostError, ProxyError, *NO_REPLY)
-REQUEST_UNANSWERED: Final = (Stopped, CouldNotPutBack, ContainerHostError, ProxyError, *NO_REPLY)
+REQUEST_UNANSWERED: Final = (Stopped, CouldNotPutBack, ContainerHostError, ProxyError, OSError, ValueError, *NO_REPLY)
 
 
 class Publication(BaseModel, extra="forbid", frozen=True):
@@ -49,6 +49,10 @@ class Publication(BaseModel, extra="forbid", frozen=True):
 class ControlPermission(BaseModel, extra="forbid", frozen=True):
     refusal: str | None
     cancelled: bool
+
+
+class ControlCancelRequested(Exception):
+    pass
 
 
 @dataclass(frozen=True)
@@ -225,14 +229,19 @@ def resume(control: InstalledControl) -> int:
         nonlocal cancelled
         reply = control.request(handoff.original.container, "permission", {"generation": generation})
         decision = ControlPermission.model_validate(reply)
-        cancelled = decision.cancelled
-        return None if cancelled else decision.refusal
+        if decision.cancelled:
+            cancelled = True
+            raise ControlCancelRequested
+        return decision.refusal
 
     witness = Witness(cancel_asked=lambda: cancelled)
 
     def move() -> tuple[ControlResult, Verdict]:
         try:
-            return pending.move(lanes, witness, permission=permission)
+            try:
+                return pending.move(lanes, witness, permission=permission)
+            except ControlCancelRequested:
+                return pending.move(lanes, witness, permission=permission)
         except Waiting:
             raise
         except (Stopped, Cancelled, ContainerHostRefused) as error:
@@ -282,7 +291,7 @@ def record_wait(control: InstalledControl, generation: str, error: Exception) ->
         serving = control.serving()
         _, actor = next_action(error)
         control.request(serving.container, "wait", {"generation": generation, "reason": control.clean(str(error)), "actor": actor})
-    except (Stopped, ContainerHostError, ProxyError, *NO_REPLY):
+    except REQUEST_UNANSWERED:
         sys.stderr.write("Could not record the control wait in Odoo. The host still has the saved release.\n")
 
 

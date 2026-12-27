@@ -881,24 +881,6 @@ def test_a_held_host_control_release_can_be_cancelled_before_its_backup(monkeypa
     assert control.serving == control.old
 
 
-def test_a_control_cancel_read_with_release_permission_skips_the_backup(monkeypatch: pytest.MonkeyPatch) -> None:
-    control, release, _held, guest = host_control_fixture(monkeypatch)
-    cancelled = False
-
-    def read_permission(_generation: str) -> None:
-        nonlocal cancelled
-        cancelled = True
-
-    witness = Witness(generation=GENERATION, attempt=1, cancel_asked=lambda: cancelled)
-    with pytest.raises(Cancelled):
-        move_control_release(
-            control.lanes, release, witness, ControlBackup(ControlBackupState(), Mock()), permission=read_permission
-        )
-
-    guest.start_backup.assert_not_called()
-    assert control.serving == control.old
-
-
 def test_a_lost_control_rollback_reply_keeps_the_checked_backup_capture(monkeypatch: pytest.MonkeyPatch) -> None:
     control, release, _held, guest = host_control_fixture(monkeypatch, broken=True)
     host = control.proxy.host

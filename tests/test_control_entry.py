@@ -1,4 +1,5 @@
 import json
+from collections.abc import Callable
 from os import EX_TEMPFAIL
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -193,6 +194,40 @@ def test_control_cancel_keeps_retrying_if_docker_times_out_during_readback() -> 
         control_entry.resume(control)
     assert failure.value is error
     pending.save.assert_not_called()
+
+
+@pytest.mark.parametrize("permission_reads", [1, 3])
+def test_control_cancel_seen_at_the_close_check_never_calls_the_close(tmp_path: Path, permission_reads: int) -> None:
+    state = tmp_path / "control-release.json"
+    state.touch()
+    pending = Mock()
+    control = Mock()
+    control.request.side_effect = [
+        *({"refusal": None, "cancelled": False} for _ in range(permission_reads - 1)),
+        {"refusal": RELEASE_HELD, "cancelled": True},
+    ]
+    close = Mock()
+    result = ControlResult(Mock(outcome=Outcome.NOT_UPDATED), None)
+
+    def move(_lanes: object, witness: Witness, *, permission: Callable[[str], str | None]) -> tuple[ControlResult, Verdict]:
+        if not witness.cancel_asked():
+            for _ in range(permission_reads):
+                permission(pending.handoff.generation)
+            close()
+        return result, Verdict.ABANDONED
+
+    pending.move.side_effect = move
+    with (
+        patch.object(control_entry, "STATE", state),
+        patch.object(control_entry, "PendingControlMove", return_value=pending),
+        patch.object(control_entry, "Lanes"),
+        patch.object(control_entry, "record_result", return_value={"request": 42}) as record,
+    ):
+        assert control_entry.resume(control)
+
+    close.assert_not_called()
+    record.assert_called_once_with(control, pending.handoff.generation, result, Verdict.ABANDONED)
+    assert not state.exists()
 
 
 def test_a_cancel_crossing_writeback_returns_to_the_shared_move_after_an_interruption() -> None:
