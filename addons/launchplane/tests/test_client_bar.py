@@ -304,8 +304,13 @@ class TestClientBar(HttpCase):
             self.assertFalse(mails.search([("email_to", "=", "client@bikes.example")]))
             self.review["notice_id"] = False
             self.env["ir.mail_server"].create({"name": "Fixture", "smtp_host": "mail.example.invalid"})
-            for _again in range(2):
-                release_reviews.opened_review(self.review, asked)
+            self.client["partner_id"].email = "client@bikes.example, someone@else.example"
+            release_reviews.opened_review(self.review, asked)
+            self.assertFalse(mails.search([("email_to", "like", "bikes.example")]), "An email went to two addresses.")
+            self.client["partner_id"].email, self.review["notice_id"] = "client@bikes.example", False
+            refreshed = self.review.copy({"notice_id": False})
+            for review in (self.review, self.review, refreshed):
+                release_reviews.opened_review(review, asked)
         mail = mails.search([("email_to", "=", "client@bikes.example")])
         self.assertEqual(len(mail), 1)
         self.assertIn(self.product.display_name, mail["subject"])
@@ -314,6 +319,10 @@ class TestClientBar(HttpCase):
         self.assertNotIn("/odoo/parts", str(mail["body_html"]))
         address = f"{self.base_url()}/release-reviews/{self.review.id}/testing"
         self.assertEqual([link.get("href") for link in body.iter("a")], [address])
+        followed = self._open(self.client, urlsplit(address).path).headers["Location"]
+        self.assertEqual(urlsplit(followed).path, f"/release-reviews/{refreshed.id}/testing")
+        refreshed.build = BASELINE
+        self.assertNotIn(str(refreshed.id), urlsplit(self._open(self.client, urlsplit(address).path).headers["Location"]).path)
 
     def test_the_bar_ends_with_the_review(self) -> None:
         changes: tuple[dict[str, Any], ...] = (

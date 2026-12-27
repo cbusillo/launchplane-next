@@ -15,6 +15,7 @@ from odoo.exceptions import AccessError
 from odoo.http import request
 from odoo.orm.registry import Registry
 from odoo.orm.utils import SUPERUSER_ID
+from odoo.tools import email_normalize  # pyright: ignore[reportUnknownVariableType]
 from psycopg2 import Error as DatabaseError
 from werkzeug.exceptions import Forbidden, NotFound
 
@@ -847,10 +848,21 @@ def own_origin(env: api.Environment) -> str:
     return str(env(su=True)["ir.config_parameter"].get_str("web.base.url")).rstrip("/")  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownArgumentType]
 
 
-# Launchplane has no mail server until the Director lets a Client in, so until then this sends nothing.
+# A refresh of Testing opens a new review of the same build. The Client already has the email about it.
+def was_emailed(review: ReleaseReview) -> bool:
+    earlier = [
+        ("product_id", "=", review["product_id"].id),
+        ("client_id", "=", review["client_id"].id),
+        ("build", "=", review.build),
+        ("id", "<", review.id),
+        ("notice_id", "!=", False),
+    ]
+    return bool(review.search_count(fields.Domain(earlier), limit=1))
+
+
 def email_client(review: ReleaseReview) -> None:
-    env, address = review.env, review["client_id"]["email"]
-    if not address or not env["ir.mail_server"].search_count([], limit=1):
+    env, address = review.env, email_normalize(review["client_id"]["email"])  # pyright: ignore[reportUnknownVariableType]
+    if not address or was_emailed(review) or not env["ir.mail_server"].search_count([], limit=1):
         return
     name = review["product_id"].display_name
     shown = {"changes": listed_changes(review), "link": f"{own_origin(env)}/release-reviews/{review.ids[0]}/testing"}
