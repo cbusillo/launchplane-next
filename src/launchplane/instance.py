@@ -407,6 +407,12 @@ def lane_at_address(address: str) -> tuple[str, str] | None:
     return None
 
 
+def lane_visited_at(host: str) -> tuple[str, str] | None:
+    lane, _, rest = host.partition(".")
+    product, _, parent = rest.partition(".")
+    return (product, lane) if product and parent and PREVIEW.fullmatch(lane) else lane_at_address(host)
+
+
 @dataclass(frozen=True)
 class OnHost:
     instances: list[RunningInstance]
