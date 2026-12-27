@@ -338,7 +338,7 @@ def final_candidate(move: Move, judged: Judgement, candidate: RunningInstance, s
         candidate,
         merged_from=merged_from if candidate.data_set == source else None,
     )
-    return replace(step, after_merge=True) if isinstance(step, steps.Switch) else step
+    return replace(step, after_merge=True) if isinstance(step, steps.Switch | steps.Check) else step
 
 
 def check_testing_update(

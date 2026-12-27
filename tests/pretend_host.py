@@ -763,8 +763,19 @@ class PretendProxy:
                     raise CheckFailed(failure)
 
     def check_instance(
-        self, container: str, health_path: str, command: Sequence[str] = (), port: int = 80, *, events: bool = False
+        self,
+        container: str,
+        health_path: str,
+        command: Sequence[str] = (),
+        port: int = 80,
+        *,
+        events: bool = False,
+        updated_copy: bool = False,
+        merged: bool = False,
     ) -> None:
+        if updated_copy or merged:
+            pair = self.host.instances[container].data_set
+            assert pair is not None and (self.host.data_sets[pair].copy_of is None) == merged
         self.ports[container] = port
         self.host.record(f"check {container}{health_path}")
         self.while_checking(container)

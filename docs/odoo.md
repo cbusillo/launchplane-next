@@ -157,7 +157,7 @@ Defined once for the kind, in `src/launchplane/odoo.py`. The product declares on
 
 ## The check
 
-A candidate must answer `health_path` with success for 3 s, as any instance. While it starts, Odoo’s own shell checks the registry and files, and the proxy checks the live-update port. If either refuses, it is asked again once the page is steady, and that answer counts. On an updated copy every check must pass on the candidate’s first process. The shell loads the registry for the lane's database as the server does, and the check fails unless:
+A candidate must answer `health_path` with success for 3 s, as any instance. On an updated copy, the update has already completed, so Odoo’s own shell can check the registry and files while the proxy checks HTTP. Both must pass on the candidate’s first process. The restart on merged plain files overlaps them too. If that shell fails while the site is starting, it runs again once the page is steady and that answer counts. On other moves the shell runs after the steady HTTP check. The shell loads the registry for the lane's database as the server does, and the check fails unless:
 
 - every declared module is installed
 - no more than one in ten of the files the database's attachment rows name is absent from the files volume, where Odoo keeps them
