@@ -35,6 +35,9 @@ expires the executor, removes the fixture's PBS archives and binding, and
 checks that the control guest is out of the pool. Retire the pair through
 the allocator to remove its LXC snapshot.
 
+The rehearsal's pair must be on the Proxmox host its private configuration
+names. The full test run makes its pairs in the testing pool, not on that host.
+
 The prior trials measured overlay setup, refusals, merge-back and restores on invented data. See the step issue for the full-size proof on restored OPW data. [Overlay trial](https://github.com/cbusillo/launchplane-next/issues/178) · [Merge-back trial](https://github.com/cbusillo/launchplane-next/issues/179) · [Step 66](https://github.com/cbusillo/launchplane-next/issues/191)
 
 

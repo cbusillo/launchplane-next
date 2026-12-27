@@ -25,7 +25,8 @@ from launchplane.storage import DATA
 from tests.backup_fixture import ALLOCATION
 from tests.bed_dns import write_guest_wrapper
 
-PAIR_NUMBERS = range(410, 500, 2)
+TEST_GUESTS = range(410, 500)
+PAIR_NUMBERS = TEST_GUESTS[::2]
 BED_TAG = "lp-throwaway"
 OWNER = "Launchplane bed "
 ACTIVE_PAIRS = 8
@@ -93,11 +94,13 @@ class Pool:
     def log(self, job: str) -> list[str]:
         return [line["t"] for line in self.ask("GET", f"{self.node}/tasks/{job}/log", limit=500)]
 
-    def settle(self, *guests: int) -> None:
+    # Proxmox names a clone's task after the template, so this waits for every test server, not one pair.
+    def settle(self) -> None:
+        ours = {str(guest) for guest in TEST_GUESTS}
         deadline = time.monotonic() + 120
-        while {str(guest) for guest in guests} & {task.id for task in self.host.active_tasks()}:
+        while ours & {task.id for task in self.host.active_tasks()}:
             if time.monotonic() >= deadline:
-                raise RuntimeError(f"Proxmox is still working on CT {guests[0]} to {guests[-1]}.")
+                raise RuntimeError("Proxmox is still working on the test servers.")
             time.sleep(0.5)
 
     def members(self) -> set[int]:
@@ -183,8 +186,8 @@ class Pair:
     label: str = field(default_factory=lambda: str(uuid4()))
 
     def __post_init__(self) -> None:
-        if self.control not in PAIR_NUMBERS or str(UUID(self.label)) != self.label:
-            raise ValueError("Use a throwaway bed number and its exact allocation ID.")
+        if str(UUID(self.label)) != self.label:
+            raise ValueError("Use the pair's exact allocation ID.")
 
     @property
     def scratch(self) -> int:
@@ -232,7 +235,7 @@ class Pair:
             installed = [installs.submit(pool.tell, guest, "bash -s", INSTALL.read_text()) for guest in guests]
         for guest in installed:
             guest.result()
-        pool.tell(guests[1], "cat > /etc/docker/daemon.json; systemctl restart docker", given='{"live-restore": true}\n')
+        pool.tell(guests[1], "cat > /etc/docker/daemon.json && systemctl restart docker", given='{"live-restore": true}\n')
         return self.configure(pool, *guests)
 
     def clone(self, pool: Pool, sources: list[Guest]) -> dict[str, object]:
@@ -259,7 +262,7 @@ class Pair:
         pool.tell(control, label, given=self.label + "\n")
         pool.tell(control, "cat >> /etc/hosts", given=f"\n{scratch.address} {scratch.hostname}.shiny\n")
         pool.tell(scratch, label, given=self.label + "\n")
-        pool.tell(scratch, f"install -d -m 0700 {DATA}; systemctl is-active docker")
+        pool.tell(scratch, f"install -d -m 0700 {DATA} && systemctl start docker")
         return {"label": self.label, "control": asdict(control), "scratch": asdict(scratch)}
 
     def seal(self, pool: Pool, guests: list[Guest]) -> None:
@@ -292,8 +295,10 @@ truncate -s 0 /etc/machine-id
             raise RuntimeError(f"Refusing to retire CT {guest}: allocation ownership could not be proved.")
 
     def retire(self, pool: Pool) -> None:
+        if self.control not in PAIR_NUMBERS:
+            raise ValueError(f"CT {self.control} is not one of the pool's test servers.")
         with finish_retirement():
-            pool.settle(*self.guests)
+            pool.settle()
             guests = [guest for guest in self.guests if guest in pool.members()]
             for guest in guests:
                 self.check_owned(guest, pool.config(guest))
@@ -307,10 +312,9 @@ truncate -s 0 /etc/machine-id
 
 # The caller holds the only booking, so every marked pair already in the pool was left by a run that died.
 def retire_abandoned(pool: Pool) -> None:
-    ours = range(PAIR_NUMBERS.start, PAIR_NUMBERS.stop)
-    pool.settle(*ours)
+    pool.settle()
     found: dict[tuple[bool, int], Pair] = {}
-    for guest in sorted(pool.members() & set(ours)):
+    for guest in sorted(pool.members() & set(TEST_GUESTS)):
         config = pool.config(guest)
         owner = str(config.get("description", "")).strip()
         if owner.startswith(OWNER):

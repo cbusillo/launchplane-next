@@ -14,13 +14,15 @@ from tests.recorded_git_host import LATER_RUN, RUN, build_of
 from tests.website_builds import prepare_websites
 
 CONTROL_COMPOSE = Path("deploy/odoo/compose.yaml")
+PRETEND_PRODUCT = Path("tests/pretend_product/Dockerfile")
 
 
-# Docker Hub limits downloads by address, and live sites share this one. A pair downloads any image missing here itself.
+# Docker Hub limits downloads by address, and live sites share this one. A pair still downloads an image missing here.
 def store_public_images(bed: Bed) -> None:
     assert TK.database is not None
     on_bed([bed.control], "docker compose -f - pull --quiet db", given=CONTROL_COMPOSE.read_text())
-    scratch = (OVERLAY_IMAGE, EXCHANGE_IMAGE, TK.database.image, TRAEFIK_IMAGE, BACK_SOON_PAGE.image)
+    pretend_base = next(line.split()[1] for line in PRETEND_PRODUCT.read_text().splitlines() if line.startswith("FROM "))
+    scratch = (pretend_base, OVERLAY_IMAGE, EXCHANGE_IMAGE, TK.database.image, TRAEFIK_IMAGE, BACK_SOON_PAGE.image)
     for shell, images in ((bed.control, TAKEOVER_IMAGES), (bed.scratch, scratch)):
         on_bed([shell], "\n".join(["set -e", *(shlex.join(["docker", "pull", "--quiet", image]) for image in images)]))
 

@@ -99,6 +99,7 @@ class PretendPool(bed_host.Pool):
         self.settings = Mock(spec=bed_host.PoolSettings, pool="tests", storage="disks")
         self.guests: dict[int, dict[str, object]] = {}
         self.deleted: list[int] = []
+        self.stopped: set[int] = set()
         self.memory, self.load = 1024**4, 1.0
         self.host = Mock(active_tasks=Mock(return_value=[]))
 
@@ -119,7 +120,11 @@ class PretendPool(bed_host.Pool):
                 return self.guests[int(guest)]
             case "GET", ["lxc", _, "status", "current"]:
                 return {"status": "running"}
+            case "POST", ["lxc", guest, "status", "stop"]:
+                self.stopped.add(int(guest))
             case "DELETE", ["lxc", guest]:
+                assert int(guest) in self.stopped
+                self.stopped.remove(int(guest))
                 del self.guests[int(guest)]
                 self.deleted.append(int(guest))
             case _:
@@ -156,12 +161,12 @@ def test_host_retires_a_failed_allocation_and_preserves_the_booking_for_another_
 
 def test_retirement_waits_for_a_clone_that_proxmox_is_still_making(monkeypatch: pytest.MonkeyPatch) -> None:
     pool, pair = PretendPool(), bed_host.Pair(412)
+    cloning = iter([[GuestTask(id="410", type="vzclone")]] * 2)
 
     def active_tasks() -> list[GuestTask]:
-        if pool.guests:
-            return []
-        pool.hold(pair)
-        return [GuestTask(id="412", type="vzclone")]
+        if not (running := next(cloning, list[GuestTask]())):
+            pool.hold(pair)
+        return running
 
     pool.host = Mock(active_tasks=active_tasks)
     monkeypatch.setattr(bed_host.time, "sleep", Mock())
@@ -175,7 +180,15 @@ def test_retirement_refuses_to_touch_any_guest_when_the_other_guest_lost_ownersh
     pool.guests[411]["description"] = "Another allocation"
     with pytest.raises(RuntimeError, match="ownership"):
         pair.retire(pool)
-    assert not pool.deleted
+    assert not pool.deleted and not pool.stopped
+
+
+def test_retirement_refuses_the_standing_guests_beside_the_test_servers() -> None:
+    pool, pair = PretendPool(), bed_host.Pair(400)
+    pool.hold(pair)
+    with pytest.raises(ValueError, match="400"):
+        pair.retire(pool)
+    assert not pool.deleted and not pool.stopped
 
 
 def test_a_new_run_removes_a_dead_runs_pairs_before_their_template_and_leaves_every_other_guest(

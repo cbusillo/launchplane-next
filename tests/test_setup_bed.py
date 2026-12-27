@@ -616,7 +616,7 @@ def test_cleanup_can_read_parts_with_unread_routes_but_waits_for_missing_hosts(m
     ],
 )
 def test_the_recorded_git_host_has_stopped_only_once_it_refuses_connections(
-    monkeypatch: pytest.MonkeyPatch, answers: list[type[OSError] | None], stops: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answers: list[type[OSError] | None], stops: bool
 ) -> None:
     replies, clock = chain(answers, repeat(answers[-1])), count()
 
@@ -632,5 +632,6 @@ def test_the_recorded_git_host_has_stopped_only_once_it_refuses_connections(
     monkeypatch.setattr("time.monotonic", lambda: next(clock))
     monkeypatch.setattr("time.sleep", Mock())
     monkeypatch.setattr(bed_odoo, "odoo_exec", run)
+    monkeypatch.setattr(bed_odoo, "PUBLISHER", str(tmp_path))
     with nullcontext() if stops else pytest.raises(SystemExit, match="did not stop"):
         bed_odoo.stop_recorded_git_host()
