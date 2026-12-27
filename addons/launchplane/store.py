@@ -20,8 +20,8 @@ from launchplane.act import DATA_UPDATE_EXIT, NeedsOperator, ReleaseRecoveryWait
 from launchplane.adoption import Adoption
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.container_host import position_at_switch
+from launchplane.control_release import CONTROL_ACTOR, RELEASES_ITSELF, is_control
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
-from launchplane.control_release import RELEASES_ITSELF, is_control
 from launchplane.docker_answers import inventory_time_left
 from launchplane.git_host import GitHostError, NotABuild
 from launchplane.host_backup import BackupRefusal
@@ -111,7 +111,7 @@ from .requests import (
     wait_fingerprint,
     with_history,
 )
-from .reviews import RELEASE_REJECTED, ReleaseReview, current_review, review_lock, uses_standing_acceptance
+from .reviews import RELEASE_REJECTED, ReleaseReview, current_review, has_standing_acceptance, review_lock, uses_standing_acceptance
 from .status import lane_owners
 
 NO_EARLIER_ACCEPTANCE = "There is no earlier verified release accepted by the current Client."
@@ -434,6 +434,10 @@ def active_lane_request_domain(product: str, lane: str) -> fields.Domain:
     return fields.Domain([("product", "=", product), ("lane", "=", lane), ("stands", "in", [Stands.WORKING, Stands.WAITING])])
 
 
+def is_host_control_request(row: MoveRequest) -> bool:
+    return (row.product, row.lane, row.work, row.asked_by) == (CONTROL_PRODUCT, "production", Work.MOVE, CONTROL_ACTOR)
+
+
 def check_event_requests(active: MoveRequest) -> None:
     if any(not automatic_request(row) for row in active):
         raise Refused("Waiting for the existing human or release-bound lane request.")
@@ -673,8 +677,7 @@ class RequestStore:
             if not row or row.replica_problem or not self.matches_testing(row, proof):
                 raise Refused("The tested backup could not be confirmed for this acceptance.")
             backup_id = row.id
-        settings = self.production_lane_settings(env, proof.registration, serving=serving)
-        description = self.with_production_private_settings(description.with_lane_size(settings), settings)
+        description = self.with_production_release_settings(env, proof.registration, description, serving=serving)
         if isinstance(proof, AdoptionInvitation) and (
             not description.odoo or not description.database or proof.adoption.settings != description.settings_revision
         ):
@@ -686,6 +689,12 @@ class RequestStore:
             "invited_at": proof.invited_at.astimezone(UTC).replace(tzinfo=None),
             "accepted_description": description.model_dump(mode="json"),
         }
+
+    def with_production_release_settings(
+        self, env: api.Environment, registration: int, description: Product, *, serving: MoveRequest | None = None
+    ) -> Product:
+        settings = self.production_lane_settings(env, registration, serving=serving)
+        return self.with_production_private_settings(description.with_lane_size(settings), settings)
 
     @staticmethod
     def production_lane_settings(
@@ -1132,7 +1141,15 @@ class RequestStore:
     def release_permission(self, generation: str, *, starting: bool = True) -> str | None:
         with self.transaction() as env:
             row = records(env, MoveRequest).search([("generation", "=", generation)], limit=1)
-            refusal = self.check_release(row)
+            if is_host_control_request(row):
+                review_lock(row["product_id"])
+                refusal = (
+                    "This control release already ended."
+                    if row.stands in ENDED
+                    else self.control_standing_refusal(row["product_id"])
+                )
+            else:
+                refusal = self.check_release(row)
             if refusal or not starting or self.owns_closed_site(row):
                 return refusal
             hotfix = not row["rollback_of_id"] and row["release_review_id"].temporary_hotfix
@@ -1166,6 +1183,12 @@ class RequestStore:
         if row.stands == Stands.REPLACED:
             return "A newer accepted release replaced this request."
         return self.address_refusal(release, product) or self.review_refusal(product, review)
+
+    @staticmethod
+    def control_standing_refusal(product: ProductRecord) -> str | None:
+        if not has_standing_acceptance(product):
+            return "This request needs the Director's standing acceptance for Launchplane."
+        return None
 
     @staticmethod
     def address_refusal(release: AcceptedRelease, product: ProductRecord) -> str | None:
@@ -1757,7 +1780,7 @@ class RequestStore:
             rows = records(env, MoveRequest).search([*self.on_host(), ("stands", "in", ["working", "waiting"])], order="id")
             now = datetime.now(UTC).replace(tzinfo=None)
             heads = [next_on_lane(lane) for lane in rows.grouped(lambda r: (r.product, r.lane)).values()]
-            ready = [row for row in heads if self.ready_for_turn(row, now)]
+            ready = [row for row in heads if not is_host_control_request(row) and self.ready_for_turn(row, now)]
             ready.sort(key=lambda row: (row.retry_at or row["create_date"], row.id))
             return [as_request(row) for row in ready]
 
@@ -1794,7 +1817,7 @@ class RequestStore:
     def take_up(self, request: int) -> Taken | None:
         with self.transaction() as env:
             row = records(env, MoveRequest).browse(request)
-            if another_production_request_goes_first(row):
+            if is_host_control_request(row) or another_production_request_goes_first(row):
                 return None
             waiting_for = None
             if row.agent_move and row.stands == Stands.WAITING:
