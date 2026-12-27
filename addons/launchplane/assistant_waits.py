@@ -5,7 +5,7 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from threading import Event
-from typing import Any, Final, cast
+from typing import Any, Final
 from urllib.parse import urlsplit
 
 from docker.errors import DockerException
@@ -102,9 +102,8 @@ class ListeningSeat(models.Model):
 
 def site_url(lane: LaneRegistration) -> str:
     product = lane["product_id"].sudo()
-    if lane.name == "testing" and (host := lane_public_host(product.testing_address or None)):
-        return public_lane_url(host)
-    return public_lane_url(web_address_of(product.name, str(lane.name)))
+    own_address = lane_public_host(product.testing_address or None) if lane.name == "testing" else None
+    return public_lane_url(own_address or web_address_of(product.name, str(lane.name)))
 
 
 def describe_wait(wait: AssistantWait) -> dict[str, Any]:
@@ -114,7 +113,7 @@ def describe_wait(wait: AssistantWait) -> dict[str, Any]:
         "id": wait.ids[0],
         "who": wait.who,
         "place": f"PR #{change[1]}" if change else "Testing",
-        "since": cast(datetime, wait.since).replace(tzinfo=UTC).isoformat(),
+        "since": wait.since.replace(tzinfo=UTC).isoformat() if wait.since else "",
         "url": site_url(lane),
     }
 
