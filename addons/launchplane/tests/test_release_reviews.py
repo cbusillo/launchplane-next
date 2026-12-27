@@ -422,8 +422,9 @@ class TestReleaseReviews(HttpCase):
         self.assertEqual(
             finish_control_request(self.store, self.env, request.generation, move, Verdict.COMMITTED, archive), request.number
         )
+        reread = move.model_copy(update={"did": ["Read the committed route."]})
         self.assertEqual(
-            finish_control_request(self.store, self.env, request.generation, move, Verdict.COMMITTED, archive), request.number
+            finish_control_request(self.store, self.env, request.generation, reread, Verdict.COMMITTED, archive), request.number
         )
         self.assertEqual(row.stands, Stands.DONE)
         different = move.model_copy(update={"container_receiving_visitors": "unrelated-container"})

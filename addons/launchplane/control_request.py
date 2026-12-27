@@ -2,6 +2,7 @@ from typing import NamedTuple
 
 from odoo import api
 from odoo.orm.utils import SUPERUSER_ID
+from pydantic import JsonValue
 
 from launchplane.act import Lanes
 from launchplane.backup import Snapshot
@@ -104,7 +105,13 @@ def finish_control_request(
             answer["control_snapshot"] = facts.snapshot_name
     saved = store.gate.clean(answer)
     if row.stands in ENDED:
-        if row.release_verdict != verdict or row["saved_answer"] != saved:
+        previous: dict[str, JsonValue] = row["saved_answer"] or {}
+        identity = ("outcome", "container_receiving_visitors", "data_set", "control_backup", "control_snapshot")
+        if (
+            row.release_verdict != verdict
+            or not isinstance(saved, dict)
+            or any(previous.get(key) != saved.get(key) for key in identity)
+        ):
             raise Refused("This request already records a different control release result.")
         return row.ids[0]
     stands = Stands.FAILED if move.outcome in NOT_A_SUCCESS else Stands.DONE
