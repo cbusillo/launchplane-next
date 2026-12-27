@@ -657,12 +657,15 @@ class ContainerHost:
         return [self.read_folder_data(item, options, row) for item, row in zip(found, observed, strict=True)]
 
     def read_folder_data(self, data: DataSet, options: dict[str, dict[str, str] | None], observed: FolderRead) -> DataSet:
+        def unread(reason: str) -> DataSet:
+            return data.model_copy(update={"storage_ready": False, "storage_error": reason})
+
+        if observed.error is not None:
+            return unread(observed.error)
         try:
-            if observed.error is not None:
-                raise ContainerHostError(observed.error)
             restored = read_snapshot(observed.receipt) is not None
         except ContainerHostError as error:
-            return data.model_copy(update={"storage_ready": False, "storage_error": str(error)})
+            return unread(str(error))
         ready = observed.owner == f"{data.product}/{data.lane}" if data.copy_of is None else observed.state in ("mounted", "plain")
         return data.model_copy(
             update={

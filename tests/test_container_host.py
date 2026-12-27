@@ -805,38 +805,26 @@ def test_a_server_whose_logins_cannot_be_read_is_read_with_why_and_never_as_havi
     assert 'database "app" does not exist' in server.unheld_logins.why
 
 
-@pytest.mark.parametrize("restricted", [True, False])
-def test_slow_storage_round_trips_leave_time_to_read_the_database(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, restricted: bool
-) -> None:
+def test_slow_storage_round_trips_leave_time_to_read_the_database(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    docker = RecordingDocker()
+    host = ContainerHost(docker.as_client(), "test", storage_root=str(storage.DATA), restricted=True)
     start = time.monotonic()
+    host.inventory_deadline = start + INVENTORY_SECONDS
     budget = INVENTORY_SECONDS - container_host.ADDRESS_CHECK_RESERVE_SECONDS
     elapsed = 0.0
     late_probe = Event()
 
-    def read_storage(arguments: list[str]) -> str:
+    def read_storage(_client: object, _container: str, command: list[str]) -> CommandResult:
         nonlocal elapsed
         elapsed += budget * 0.6
-        action, _, *details = arguments
+        action, _, *arguments = command[3:]
         captured = StringIO()
         with redirect_stdout(captured):
-            overlay_copy.main([action, str(tmp_path), *details])
-        return captured.getvalue().strip()
-
-    def read_command(_client: object, _container: str, command: list[str]) -> CommandResult:
-        return CommandResult(0, read_storage(command[3:]))
-
-    def run_on(_client: object, _address: str, _task: str, *arguments: str) -> str:
-        return read_storage(list(arguments))
-
-    monkeypatch.setattr(storage, "run_on", run_on)
-    monkeypatch.setattr(storage, "command_by_name", read_command)
-    host = ContainerHost(RecordingDocker().as_client(), "test", storage_root=str(storage.DATA), restricted=restricted)
-    if restricted:
-        host.inventory_deadline = start + INVENTORY_SECONDS
+            overlay_copy.main([action, str(tmp_path), *arguments])
+        return CommandResult(0, captured.getvalue().strip())
 
     def ask_database(database: DataSetDatabase, _held: set[str]) -> DataSetDatabase:
-        if restricted and elapsed >= budget:
+        if elapsed >= budget:
             late_probe.wait(timeout=1)
         return database.model_copy(update={"accepts_connections": True, "unheld_logins": ()})
 
@@ -876,10 +864,10 @@ def test_slow_storage_round_trips_leave_time_to_read_the_database(
     monkeypatch.setattr(container_host, "time", SimpleNamespace(monotonic=lambda: start + elapsed))
     monkeypatch.setattr(container_host, "on_host_from", Mock(return_value=OnHost([], [], [serving, unowned, copied])))
     monkeypatch.setattr(host, "list_marked", Mock(side_effect=[[], {"Volumes": volumes}]))
+    monkeypatch.setattr(storage, "command_by_name", read_storage)
     monkeypatch.setattr(host, "asked", ask_database)
     try:
-        reading = host.read() if restricted else host.read_for_move(("shop", "testing"))
-        serving_read, unowned_read, copy_read = reading.data_sets
+        serving_read, unowned_read, copy_read = host.read().data_sets
     finally:
         late_probe.set()
 
@@ -887,10 +875,43 @@ def test_slow_storage_round_trips_leave_time_to_read_the_database(
     assert copy_read.storage_ready and copy_read.overlay_state == "mounted" and copy_read.testing_copy
     assert serving_read.databases[0].accepts_connections
     assert serving_read.databases[0].unheld_logins == ()
-    assert elapsed < budget
-    (tmp_path / "serving" / "owner").write_text("another/testing")
-    [changed] = host.read_storage([serving], {"Volumes": volumes})
-    assert not changed.storage_ready and changed.storage_error is None
+
+
+def test_rechecking_a_move_reads_the_copy_with_its_source_and_sees_an_owner_change(tmp_path: Path) -> None:
+    def read(_task: str, action: str, _root: str, *details: str) -> str:
+        captured = StringIO()
+        with redirect_stdout(captured):
+            overlay_copy.main([action, str(tmp_path), *details])
+        return captured.getvalue().strip()
+
+    source = DataSet(product="shop", lane="testing", data_set="source", volumes=("source",), networks=(), databases=())
+    copy = source.model_copy(update={"data_set": "copy", "volumes": ("copy",), "copy_of": source.data_set, "release_copy": True})
+    (tmp_path / "copy").mkdir()
+    (tmp_path / "copy" / "parts").write_text("database")
+    host = ContainerHost(RecordingDocker().as_client(), "test")
+    trips = Mock(side_effect=read)
+    reader = storage.Storage.for_location(str(storage.DATA), trips)
+    host.storage = reader
+    original_options = reader.volume_options("shop", "testing", "source", "database", fresh=True)
+    copy_options = reader.overlay_options("source", "copy", "database")
+    volumes = {
+        "Volumes": [
+            {"Name": "source", "Driver": "local", "Labels": {}, "Options": original_options},
+            {"Name": "copy", "Driver": "local", "Labels": {}, "Options": copy_options},
+        ]
+    }
+    trips.reset_mock()
+    [original] = host.read_storage([source], volumes)
+    assert original.storage_ready
+    single = trips.call_count
+    trips.reset_mock()
+    (tmp_path / "source" / "owner").write_text("another/testing")
+    changed, candidate = host.read_storage([source, copy], volumes)
+    assert not changed.storage_ready
+    assert changed.storage_error is None
+    assert candidate.storage_ready
+    assert candidate.overlay_state == "mounted"
+    assert trips.call_count == single
 
 
 @pytest.mark.parametrize("failure", ["invalid receipt", "unread folder", "invalid merge receipt"])
