@@ -169,7 +169,8 @@ if [[ $(git rev-parse HEAD) != "$sha" || -n $(git status --porcelain) ]]; then
     exit 1
 fi
 blob=$(git hash-object -w --stdin < "$run/receipt.json")
-tree=$(printf '100644 blob %s\tbed-suite-pass\n' "$blob" | git mktree)
+image=$(print -r -- "$build" | git hash-object -w --stdin)
+tree=$(printf '100644 blob %s\tbed-suite-pass\n100644 blob %s\tbed-suite-image\n' "$blob" "$image" | git mktree)
 parents=(-p "$sha")
 if [[ -n $previous ]] && ! git merge-base --is-ancestor "$previous" "$sha"; then
     parents+=(-p "$previous")

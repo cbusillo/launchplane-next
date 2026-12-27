@@ -18,7 +18,7 @@ def plain_memory(mib: int) -> str:
 
 
 def plain_pages(workers: int) -> str:
-    return "1 page at a time" if workers == 1 else f"{workers} pages at the same time"
+    return "1 page at once" if workers == 1 else f"{workers} pages at once"
 
 
 class WebPower(BaseModel, frozen=True):

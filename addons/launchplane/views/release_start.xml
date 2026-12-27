@@ -22,7 +22,7 @@
             <xpath expr="//header" position="inside">
                 <field name="release_next_id" groups="base.group_system" invisible="1"/>
                 <field name="release_unsettled" groups="base.group_system" invisible="1"/>
-                <button name="action_follow_release" type="object" string="Follow the update" class="btn-primary"
+                <button name="action_follow_release" type="object" string="Next step" class="btn-primary"
                         groups="base.group_system" invisible="not release_next_id"/>
             </xpath>
         </field>

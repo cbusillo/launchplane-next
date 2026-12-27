@@ -417,8 +417,7 @@ def print_production_build() -> None:
 class PublicationTarget:
     repository_id: int
     head: str
-    branch: str
-    change: int | None
+    change: int
     attempt: int
 
     def matches(self, run: WorkflowRun) -> bool:
@@ -432,8 +431,6 @@ class PublicationTarget:
             or run.conclusion != "success"
         ):
             return False
-        if self.change is None:
-            return run.event == "push" and run.head_branch == self.branch
         return run.event == "pull_request" and matches_preview(run, self.change, self.repository_id)
 
 
@@ -467,7 +464,6 @@ class EventSource:
         repository = client.rest.repos.get(self.owner, self.name).parsed_data
         if repository.id != repository_id or repository.full_name != source.repository:
             raise GitHostError("The repository identity changed. Nothing was admitted.")
-        self.branch = repository.default_branch
 
     def previews(self, registered: set[int]) -> PreviewChanges:
         opened: list[PreviewChange] = []
@@ -494,7 +490,7 @@ class EventSource:
                 unconfirmed.add(number)
         return PreviewChanges(opened, closed, unconfirmed)
 
-    def publication(self, head: str, change: int | None) -> Publication | None:
+    def publication(self, head: str, change: int) -> Publication | None:
         # noinspection PyTypeChecker
         runs = self.client.rest.paginate(
             self.client.rest.actions.list_workflow_runs,
@@ -503,14 +499,14 @@ class EventSource:
             self.name,
             self.source.workflow.rsplit("/", 1)[-1],
             head_sha=head,
-            event="push" if change is None else "pull_request",
+            event="pull_request",
             status="success",
             per_page=100,
         )
         for run in sorted(runs, key=lambda row: (row.id, row.run_attempt or 0), reverse=True):
             if not isinstance(run.run_attempt, int) or run.run_attempt < 1:
                 continue
-            expected = PublicationTarget(self.repository_id, head, self.branch, change, run.run_attempt)
+            expected = PublicationTarget(self.repository_id, head, change, run.run_attempt)
             if not expected.matches(run):
                 continue
             try:
@@ -519,20 +515,6 @@ class EventSource:
                 continue
             return Publication(run.id, run.run_attempt, f"{self.source.image}@{manifest.digest}")
         return None
-
-    def testing(self) -> Publication | None:
-        branch = self.client.rest.repos.get_branch(self.owner, self.name, self.branch).parsed_data
-        head = branch.commit.sha
-        for _ in range(100):
-            if publication := self.publication(head, None):
-                return publication
-            commit = self.client.rest.repos.get_commit(self.owner, self.name, head).parsed_data
-            if commit.sha != head:
-                raise GitHostError("The git host returned a different revision.")
-            if not commit.parents:
-                return None
-            head = commit.parents[0].sha
-        raise GitHostError("No verified publication was found in the first 100 default-branch commits.")
 
 
 if __name__ == "__main__":
@@ -845,7 +827,7 @@ class MergeHost:
                 continue
             try:
                 if preview:
-                    target = PublicationTarget(self.fixture.repository_id, change.head, change.target, change.number, attempt)
+                    target = PublicationTarget(self.fixture.repository_id, change.head, change.number, attempt)
                     manifest = verified_manifest(self.client, source, run.id, expected=target)
                 else:
                     manifest = verified_manifest(self.client, source, run.id)

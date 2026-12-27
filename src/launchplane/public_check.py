@@ -25,7 +25,7 @@ from launchplane.proxy import (
 )
 
 REFERENCE: Final = "https://www.google.com/generate_204"
-SITE_UNREACHABLE: Final = "Site unreachable"
+SITE_UNREACHABLE: Final = "No answer"
 CHECK_SECONDS: Final = 5
 SWEEP_SECONDS: Final = 20
 PARALLEL_CHECKS: Final = 8

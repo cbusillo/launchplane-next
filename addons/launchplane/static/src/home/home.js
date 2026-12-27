@@ -151,7 +151,7 @@ class Home extends Component {
 
     get oldestWake() {
         return this.state.oldestWake === null
-            ? "Status unavailable"
+            ? "Unknown"
             : this.state.oldestWake ? humanAge(this.age(this.state.oldestWake)) : "";
     }
 
@@ -314,13 +314,13 @@ class Home extends Component {
         const stale = value["observed"] && this.expired(value["observed"]);
         const label = stale ? "Unknown" : value.label;
         const chip = rank({ label }) <= 3;
-        const serving = label === "Release failed" && value.serving ? `Site is still up on ${value.serving}` : value.serving;
+        const serving = label === "Release failed" && value.serving ? `Still up on ${value.serving}` : value.serving;
         return {
             ...value,
             column,
             label,
             text: statuses[label]?.text || label,
-            reason: stale ? `Check ${humanAge(this.age(value["observed"]))}` : value.reason,
+            reason: stale ? `Checked ${humanAge(this.age(value["observed"]))}` : value.reason,
             tone: this.state.failed && statuses[label] ? (chip ? "waiting" : "idle") : statuses[label]?.tone,
             chip,
             what: value.what ?? (column === "Preview" ? value.name : serving),
@@ -330,10 +330,10 @@ class Home extends Component {
 
     backup(row) {
         if (row["backup_valid_until"] && this.expired(row["backup_valid_until"], 0)) {
-            return { label: "Backup unread", reason: "Site is up. The server has no current backup report." };
+            return { label: "Backup unread", reason: "Up. No backup report." };
         }
-        const reason = row["backup_reason"] || (row.backup ? `Last backup ${row.backup}.` : "No backup is recorded.");
-        return row["backup_status"] ? { label: row["backup_status"], reason: `Site is up. ${reason}` } : {};
+        const reason = row["backup_reason"] || (row.backup ? `Last backup ${row.backup}.` : "No backup.");
+        return row["backup_status"] ? { label: row["backup_status"], reason: `Up. ${reason}` } : {};
     }
 
     get rows() {
@@ -342,7 +342,7 @@ class Home extends Component {
             const { incidents = [], holds = {}, ...row } = this.withReadings(saved);
             const previews = (row.previews || []).map((lane) => this.cell(lane, "Preview"));
             const preview = previews.length ? worst(previews) : this.cell(row.preview, "Preview");
-            const testing = this.cell(row.testing, "Practice copy");
+            const testing = this.cell(row.testing, "Testing");
             const live = row.production.label === "Healthy" ? { ...row.production, ...this.backup({ ...row, ...row.production }) } : row.production;
             const production = this.cell(live, LIVE);
             const lanes = [preview, testing, production];
@@ -352,6 +352,7 @@ class Home extends Component {
             return {
                 ...row,
                 incidents,
+                about: [row.kind, row.client].filter(Boolean).join(" · "),
                 holds: Object.entries(holds).map(([lane, text]) => ({ lane, text, place: lane === "testing" ? "Testing" : LIVE })),
                 previews,
                 testing,
@@ -379,14 +380,11 @@ class Home extends Component {
         const trouble = [...count("Down", "down"), ...count("Unknown", "unknown")].join(" · ");
         const state = checked.length ? worst(checked) : null;
         const watching = this.state.watch;
-        const live = watching ? checked : rows.filter((row) => !row.stage).map((row) => row.production);
-        const counted = watching || live.every((cell) => cell["observed"] && ["Healthy", "Down"].includes(cell.label));
-        const serving = live.filter((cell) => watching ? !["Down", "Stuck"].includes(cell.label) : cell.label === "Healthy").length;
         const notLive = production.length - checked.length;
         const allHealthy = checked.length && production.every((cell) => ["Healthy", "Not live"].includes(cell.label));
         const productionValue = trouble || (allHealthy ? "All up" :
             state?.label === "Healthy" ? `${checked.length} up` : state?.text || "No check yet");
-        const liveValue = counted && live.length && !this.state.failed ? `${serving} of ${live.length}` : null;
+        const serving = checked.filter((cell) => !["Down", "Stuck"].includes(cell.label)).length;
         const look = this.state.look;
         const total = look ? `${look.releases} ${look.releases === 1 ? "update" : "updates"}` : null;
         const releases = watching?.releases || (look?.failed ? `${total} · ${look.failed} failed` : total);
@@ -397,12 +395,11 @@ class Home extends Component {
             calm: rows.filter((row) => !attention.includes(row)),
             tiles: [
                 { title: "Live sites", value: productionValue, tone: state?.tone },
-                { title: "Up now", value: liveValue },
                 { title: this.sinceTitle, value: releases, className: "lp_home_release_count" },
                 { title: "Awaiting approval", value: watching ? awaiting : null },
             ].filter((tile) => tile.value !== null),
             held: rows.filter((row) => row.holds.length).length,
-            summaryLive: watching ? `${liveValue} up · ${notLive} not live` : "",
+            summaryLive: watching ? `${serving} of ${checked.length} up · ${notLive} not live` : "",
             summarySince: watching || look ? `${this.sinceTitle} · ${releases}` : "",
         };
     }

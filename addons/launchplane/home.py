@@ -32,7 +32,7 @@ from launchplane.instance import InstanceState, background_service_container_of,
 from launchplane.judge import Condition, Kind, Standing, Work
 from launchplane.proxy import public_lane_url
 from launchplane.public_check import SITE_UNREACHABLE, Outcome, Result, Target, check_products
-from launchplane.record import ATTEMPTED, COMMAND_HISTORY_PREFIX, Stands
+from launchplane.record import ATTEMPTED, COMMAND_HISTORY_PREFIX, RELEASE_HELD, Stands
 from launchplane.running import InstanceAnswer, LaneAnswer, WebAddressJudged
 from launchplane.steps import PREVIOUS_CHECK_PROBLEM
 from launchplane.steps import Outcome as MoveOutcome
@@ -51,7 +51,7 @@ from .holds import product_holds
 from .hosts import HostRecord, default_host_record, host_connection
 from .merges import note_title
 from .models import DataHealth, data_health, human_age, latest_moves
-from .people import has_group, is_watch_viewer, visible_products
+from .people import has_group, is_watch_viewer, visible_products, who_acts, who_is_needed
 from .preview_idle import is_idle_pause, latest_preview_move, preview_link
 from .reports import LIVE, PRODUCTION_USES, Product
 from .requests import PREVIEW, LaneRegistration, MoveRequest, records
@@ -65,9 +65,9 @@ CHECK_FRESHNESS = timedelta(seconds=2 * PUBLIC_CHECK_INTERVAL)
 CHECK_GAP_GRACE = timedelta(seconds=10 * PUBLIC_CHECK_INTERVAL)
 UNREAD_NOTICE_AFTER = timedelta(minutes=2)
 PAUSED_CHECK = "Production is intentionally paused."
-HOST_UNREAD = "The server did not answer."
-JOBS_OFF = "The website is answering, but scheduled jobs are off."
-LANE_UNVERIFIED = "The server answered, but Launchplane could not confirm the live site."
+HOST_UNREAD = "Server didn't answer."
+JOBS_OFF = "Up, but scheduled jobs are off."
+LANE_UNVERIFIED = "Live site not confirmed."
 UNKNOWN = "Unknown"
 CHECKING = "Checking"
 REQUEST_NUMBER = re.compile(r"(?i)\brequest #?\d+")
@@ -265,13 +265,13 @@ def check_gap_notice(product: Product, check: PublicCheck | None, started: datet
         elif check.observed and fresh_observation(check.observed, now) and Outcome.STUCK in notified_outcomes(check):
             return None
     elif verdict is not None and fresh_observation(verdict, now):
-        return (Outcome.HEALTHY, f"Launchplane is checking {product.display_name} again.") if notified else None
+        return (Outcome.HEALTHY, f"{product.display_name} is being checked again.") if notified else None
 
     changed = product["write_date"]
     since = max(started, changed.replace(tzinfo=UTC) if isinstance(changed, datetime) else started, last or started)
     if notified or now - since < CHECK_GAP_GRACE or (paused and production_is_still_paused(product)):
         return None
-    return Outcome.STUCK, f"Launchplane cannot tell whether {product.display_name} is up. No recent check reached a verdict."
+    return Outcome.STUCK, f"Can't check {product.display_name}. No result for {CHECK_GAP_GRACE // timedelta(minutes=1)} minutes."
 
 
 def record_check_gap_notice(registry: Registry, number: int, notified: bool) -> None:
@@ -365,12 +365,10 @@ def deliver_production_notice(
     reason = ""
     title = ""
     if result.outcome is Outcome.DOWN:
-        if managed or result.reason == SITE_UNREACHABLE:
-            reason = "It stopped answering."
         if isinstance(result, ManagedCheck):
             title = live_release_title(env, number, result.generation)
     elif result.outcome is Outcome.STUCK and result.reason == HOST_UNREAD:
-        reason = f"It can't reach the server {product.display_name} runs on."
+        reason = "Its server isn't answering."
     elif managed and result.outcome is Outcome.STUCK:
         reason = result.reason or ""
     since = (row.previous_observed or result.at).replace(tzinfo=UTC)
@@ -378,7 +376,7 @@ def deliver_production_notice(
         product.display_name, result.outcome, since, datetime.now(UTC), reason=reason, title=title, down_for=down_for
     )
     if managed and result.reason == JOBS_OFF:
-        message = f"{product.display_name}. {JOBS_OFF} Open production to try again or choose another release."
+        message = f"{product.display_name} is up, but scheduled jobs are off."
     return post_notice(webhook, product.display_name, result.outcome, link=urljoin(origin, path) if origin else "", message=message)
 
 
@@ -428,7 +426,7 @@ def combined_check(managed: ManagedCheck, public: Result | None) -> ManagedCheck
     if managed.outcome == Outcome.DOWN or (managed.outcome == Outcome.STUCK and not check_unread(managed.reason)):
         return managed
     if not public or not fresh_observation(public.at, datetime.now(UTC)):
-        return replace(managed, outcome=Outcome.STUCK, reason=managed.reason or "Public check unavailable")
+        return replace(managed, outcome=Outcome.STUCK, reason=managed.reason or "No public check")
     if public.outcome == Outcome.DOWN or managed.outcome == Outcome.HEALTHY:
         return replace(managed, outcome=public.outcome, reason=public.reason, at=min(public.at, managed.at))
     return managed
@@ -454,7 +452,7 @@ def sample_public_checks(registry: Registry, stopped: Event, previous_sweep: dat
             return asyncio.run(check_products({number: public[number] for number in order}))
         except Exception:
             _logger.exception("The public production sweep failed.")
-            return {number: Result(Outcome.STUCK, "Public check unavailable") for number in numbers}
+            return {number: Result(Outcome.STUCK, "No public check") for number in numbers}
 
     external = [n for n in public if not isinstance(targets[n], ManagedTarget)]
     record_production_checks(registry, public, probe(external), stopped)
@@ -511,6 +509,7 @@ class Surface:
     reason: str = ""
     request_id: int | None = None
     next_actor: str = ""
+    internal: bool = False
 
 
 @dataclass
@@ -613,11 +612,11 @@ def read_managed_checks(env: api.Environment, host_id: int, lanes: Collection[in
     )
     for move in waiting:
         if release_can_retry(move):
-            reason = "The release is waiting for you. Open production and choose Try this release again."
+            reason = "Needs you. Open the site."
         elif move.waiting_for == HOST_OPERATOR:
-            reason = "The release is waiting for the host operator. Open the request for the next step."
+            reason = "Needs an agent."
         else:
-            reason = "Production is waiting for you. Open production for the next step."
+            reason = "Needs you. Open the site."
         reasons[move["product_id"].id] = reason
     if snapshot is None:
         return {number: ManagedCheck(Outcome.STUCK, reasons.get(number, HOST_UNREAD), now) for number in lanes}
@@ -675,32 +674,24 @@ def recovery_failure_reason(move: MoveRequest, target: str, previous: str) -> st
     if answer.get("reopened_with_previous_problem") is True:
         attempted = target or "requested version"
         failed = (
-            f"The {attempted} didn't pass its checks."
+            f"The {attempted} failed its checks."
             if answer.get("outcome") == MoveOutcome.CHECK_FAILED
-            else problem or f"The update to the {attempted} did not finish."
+            else problem or f"The {attempted} didn't finish."
         )
-        return f"{failed} The {previous or 'previous version'} still has a check problem from before maintenance."
+        return f"{failed} The {previous or 'previous version'} still has an earlier problem."
     match answer.get("outcome"):
         case MoveOutcome.PUBLIC_CHECK_FAILED:
-            return f"The {target or 'requested version'} didn't pass the public check."
+            return f"The {target or 'requested version'} failed the public check."
         case MoveOutcome.CHECK_FAILED:
-            return (
-                f"The {target or 'requested version'} didn't pass its checks."
-                if move["rollback_to_id"]
-                else "It didn't pass its checks."
-            )
+            return f"The {target or 'requested version'} failed its checks." if move["rollback_to_id"] else "It failed its checks."
         case MoveOutcome.BACKGROUND_SERVICE_FAILED:
-            return (
-                f"A background service for the {target} didn't start correctly."
-                if target
-                else "A background service didn't start correctly."
-            )
+            return "Scheduled jobs didn't start."
         case _:
             if missing_installed_addon(move, error):
                 return f"{target or 'The earlier version'} is missing an installed add-on."
             if problem or (move["rollback_to_id"] and answer.get("outcome") == MoveOutcome.NOT_UPDATED):
-                return str(problem or "The earlier version couldn't keep today's data and changes. Test a fix and start a hotfix.")
-            return "Launchplane couldn't tell why."
+                return str(problem or "The earlier version can't keep today's data. Start a hotfix.")
+            return "Reason unknown."
 
 
 def request_problem(
@@ -708,14 +699,19 @@ def request_problem(
 ) -> Surface:
     if cancelled_with_earlier_problem(move):
         who = "Director" if move.lane == "production" else "Testing operator"
-        return Surface(label, "The serving version still has a check problem from before maintenance.", move.ids[0], who)
+        return Surface(label, "The running version still has an earlier problem.", move.ids[0], who)
     recovery = move.lane == "production" and (move["rollback_to_id"] or move["release_review_id"].temporary_hotfix)
-    reason = (
-        recovery_failure_reason(move, target, previous)
-        if failure_summary or (recovery and (recovery_failed(move) or move.needs_operator))
-        else move.wait_reason or move.error or "Reason unavailable."
+    actor = move.next_actor or "Control administrator"
+    if failure_summary or (recovery and (recovery_failed(move) or move.needs_operator)):
+        return Surface(label, recovery_failure_reason(move, target, previous), move.ids[0], actor)
+    reason = move.wait_reason or move.error or "Reason unknown."
+    return Surface(
+        label,
+        reason,
+        move.ids[0],
+        actor,
+        internal=reason == move.error and move.stands != Stands.FAILED and who_acts(actor) == "agent",
     )
-    return Surface(label, reason, move.ids[0], move.next_actor or "Control administrator")
 
 
 def move_surface(move: MoveRequest) -> Surface | None:
@@ -724,7 +720,9 @@ def move_surface(move: MoveRequest) -> Surface | None:
     if not move:
         return None
     if move.waiting_for == HOST_OPERATOR and executor_running():
-        return Surface("Waiting", move.error or "", move.ids[0], HOST_OPERATOR)
+        return Surface("Waiting", move.error or "", move.ids[0], HOST_OPERATOR, internal=True)
+    if move.error == RELEASE_HELD:
+        return Surface("Waiting", "Updates are paused.", move.ids[0], "Director")
     if move.overdue or move.needs_operator:
         return request_problem("Stuck", move)
     if waits_for_release_window(move) and isinstance(move.retry_at, datetime):
@@ -740,7 +738,7 @@ def saved_surface(move: MoveRequest, *, registered: bool) -> Surface:
     # Reading saved error text as the viewer asks the host which secrets to mask.
     surface = move_surface(move.sudo())
     if surface and surface.request_id and surface.label != "Scheduled":
-        return replace(surface, reason="See what happened")
+        return replace(surface, reason="Details", internal=False)
     return surface or Surface(CHECKING if registered else "")
 
 
@@ -754,7 +752,7 @@ def lane_surface(check: LaneCheck | None, unread: bool, move: MoveRequest, data:
     if check and check.paused and not failed:
         return Surface("Paused")
     if address_down(check):
-        return Surface("Down", "Site unreachable")
+        return Surface("Down", SITE_UNREACHABLE)
     surface = move_surface(move)
     if surface and surface.label != "Scheduled":
         return surface
@@ -767,17 +765,17 @@ def lane_surface(check: LaneCheck | None, unread: bool, move: MoveRequest, data:
         return request_problem(label, failed)
     if data.status:
         unread = data.status == "Backup unread"
-        return Surface(data.status, "Could not check its backup." if unread else "No checked backup is ready for this copy.")
+        return Surface(data.status, "Backup unknown" if unread else "No checked backup for testing")
     if check and not check.serving:
-        return Surface(UNKNOWN, "Could not confirm which version is running.")
+        return Surface(UNKNOWN, "Running version unknown")
     if check and check.lane.condition != Condition.GOOD:
-        return Surface("Stuck", "A server check failed.")
+        return Surface("Stuck", "Server check failed")
     return surface or Surface("Healthy" if check else "")
 
 
 def lane_card(product: Product, name: str, check: LaneCheck | None, surface: Surface, *, private: bool) -> dict[str, Any]:
     if check and surface.label == "Healthy" and not fresh_observation(check.at, datetime.now(UTC)):
-        surface = Surface(UNKNOWN, "Last check is stale.")
+        surface = Surface(UNKNOWN, "Last check too old")
     address = check.address if check else None
     match = PREVIEW.fullmatch(name)
     url = (
@@ -795,7 +793,13 @@ def lane_card(product: Product, name: str, check: LaneCheck | None, surface: Sur
         "name": f"PR #{match[1]}" if match else name.capitalize(),
         "label": surface.label,
         "reason": reason if surface.request_id is None else "",
-        "request": {"id": surface.request_id, "reason": reason, "actor": surface.next_actor} if surface.request_id else None,
+        "request": {
+            "id": surface.request_id,
+            "reason": "Details" if surface.internal else reason,
+            "needs": who_is_needed(product.env, surface.next_actor),
+        }
+        if surface.request_id
+        else None,
         "checked": check.at.isoformat() if address and address.answers is not None and check else None,
         "observed": check.at.isoformat() if check else None,
         "url": url,
@@ -804,7 +808,7 @@ def lane_card(product: Product, name: str, check: LaneCheck | None, surface: Sur
 
 def check_surface(check: PublicCheck) -> Surface:
     if not check.observed or not fresh_observation(check.observed, datetime.now(UTC)):
-        return Surface(UNKNOWN, "Last check is stale.")
+        return Surface(UNKNOWN, "Last check too old")
     if check.outcome != Outcome.STUCK:
         return Surface(str(check.outcome), check.reason or "")
     if check.reason == PAUSED_CHECK:
@@ -816,7 +820,7 @@ def public_card(card: dict[str, Any], target: Target, check: PublicCheck | None)
     card = {**card, "url": "" if target.address.startswith("host:") else target.address}
     if not check or not same_target(check, target):
         if card["label"] == Outcome.HEALTHY:
-            return card | {"label": UNKNOWN, "reason": "Public check unavailable"}
+            return card | {"label": UNKNOWN, "reason": "No public check"}
         return card
     surface = check_surface(check)
     return card | {
@@ -831,18 +835,18 @@ def describe_backup(binding: str, subject: str | None) -> dict[str, str]:
     at = datetime.now(UTC)
     status = read_status(binding, at)
     if status is None:
-        return {"backup_status": "Backup unread", "backup": "", "backup_reason": "The server has no current backup report."}
+        return {"backup_status": "Backup unread", "backup": "", "backup_reason": "No backup report."}
     if subject is None:
         return {
             "backup_status": "Backup unread",
             "backup": "",
-            "backup_reason": "Could not tell which data the live site uses.",
+            "backup_reason": "Backup can't be matched to the site.",
         }
     if status.subject != subject:
         return {
             "backup_status": "Backup unread",
             "backup": "",
-            "backup_reason": "The backup report covers different data.",
+            "backup_reason": "Backup report is for other data.",
         }
     age = human_age(status.newest_at.astimezone(UTC)) if status.newest_at is not None else ""
     return {
