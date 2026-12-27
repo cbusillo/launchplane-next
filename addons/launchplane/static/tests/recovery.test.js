@@ -11,6 +11,7 @@ class Site extends models.Model {
     site_unread = fields.Char();
     site_update = fields.Text();
     site_update_seen = fields.Text();
+    site_update_again = fields.Boolean();
     site_running = fields.Integer();
     site_now = fields.Char();
     site_work = fields.Char();
@@ -21,6 +22,7 @@ class Site extends models.Model {
     site_release_kept = fields.Boolean();
     site_release_changes = fields.Text();
     site_release_request = fields.Integer();
+    site_release_cancel = fields.Boolean();
     site_release_busy = fields.Boolean();
     _records = [{ id: 1, site_check: "Up · Checked 3:00 PM ET", site_unread: false, site_update: "Checking", site_update_seen: false, site_running: 7, site_now: "Not answering", site_work: "7/done", site_update_request: 0 }];
 }
@@ -31,7 +33,7 @@ defineModels([Site]);
 const arch = /* language=XML */ `<form js_class="launchplane_work" edit="0">
     <field name="site_check"/><field name="site_unread"/><field name="site_running"/><field name="site_now"/><field name="site_work"/><field name="site_update_request"/>
     <field name="site_update"/><button name="start" type="object" string="Start" invisible="not site_update_seen"/>
-    <field name="site_update_seen" invisible="1"/>
+    <field name="site_update_seen" invisible="1"/><field name="site_update_again" invisible="1"/>
 </form>`;
 
 function answerReads(answer) {
@@ -162,7 +164,7 @@ test("a release under way shows each step as soon as it is recorded", async () =
     await mountView({
         type: "form", resModel: "launchplane.product", resId: 1,
         arch: arch.replace("</form>", /* language=XML */ `<field name="site_release"/><field name="site_release_line"/><field name="site_release_kept"/><field name="site_release_changes"/>
-            <field name="site_release_request"/><field name="site_release_busy"/></form>`),
+            <field name="site_release_request"/><field name="site_release_cancel"/><field name="site_release_busy"/></form>`),
     });
     await advanceTime(1_000);
     expect(".o_field_widget[name=site_release_line]").toHaveText(line);

@@ -2,21 +2,25 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from http import HTTPStatus
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
-from odoo import fields, models
+from lxml.etree import fromstring
+from odoo import api, fields, http, models
 from odoo.tests import HttpCase, new_test_user  # pyright: ignore[reportUnknownVariableType]
 
 import launchplane.git_host as git_host
 from launchplane.git_host import GitHostError, MergedChange, NotABuild, Update
 from launchplane.judge import Work
 from launchplane.record import Gate, Stands
+from launchplane.steps import Outcome
 
 from .. import boundary, home, moves, release_start, requests, sites, store
 from ..boundary import process_secrets
+from ..controllers import json_response
 from ..home import Observed
 from ..inventory import InventoryUnavailable
 from ..recovery import eastern, version
@@ -216,7 +220,7 @@ class TestReleaseStart(HttpCase):
         params: dict[str, Any] = {
             "model": "launchplane.product",
             "method": "read",
-            "args": [product.ids, ["site_update", "site_update_seen", "site_update_request"]],
+            "args": [product.ids, ["site_update", "site_update_seen", "site_update_again", "site_update_request"]],
             "kwargs": {"context": {"site_update_reading": product.ids[0]}},
         }
         payload: dict[str, Any] = {"jsonrpc": "2.0", "method": "call", "id": 1, "params": params}
@@ -548,6 +552,7 @@ class TestReleaseStart(HttpCase):
             "site_release_kept",
             "site_release_changes",
             "site_release_request",
+            "site_release_cancel",
             "site_release_busy",
         ]
         params: dict[str, Any] = {"model": "launchplane.product", "method": "read", "args": [product.ids, names], "kwargs": {}}
@@ -683,3 +688,79 @@ class TestReleaseStart(HttpCase):
             self._press(self._open(self.bot))
         surface = home.move_surface(self._releases(self.bot))
         self.assertEqual(surface and surface.label, "Deploying")
+
+    def test_a_failed_release_says_why_in_short_and_offers_the_same_version_again(self) -> None:
+        raw = "candidate: the heartbeat shows no recent Discord acknowledgement."
+        with self._live(self.bot) as newest:
+            self._press(self._open(self.bot))
+            release = self._releases(self.bot)
+            release.record_end(Stands.FAILED, {"error": raw, "release_verdict": "none"})
+            unknown = self._box(self.bot)["site_release_line"]
+            release.write({"answer": {"outcome": Outcome.CHECK_FAILED, "error": raw}})
+            known = self._box(self.bot)["site_release_line"]
+            self.assertNotEqual(known, unknown)
+            self.assertNotIn(raw, known + unknown)
+            self.assertNotIn(home.REASON_UNKNOWN, unknown)
+            self.assertTrue(self._top_line(self.bot)["site_update_again"])
+            self.bot.releases_held = True
+            self.assertTrue(self._open(self.bot)["blocked"])
+            self.bot.releases_held = False
+            newest.return_value = replace(UPDATE, build="fixture@sha256:" + "d" * 64)
+            self.assertFalse(self._top_line(self.bot)["site_update_again"])
+
+    def _scheduled(self) -> MoveRequest:
+        release = self._releases(self.bot)
+        release["release_review_id"] = self._review(product_id=self.bot.id, client_id=self.bot["client_id"].id, decision="accept")
+        later = datetime.now(UTC).replace(tzinfo=None, microsecond=0) + timedelta(hours=3)
+        release.write({"waiting_for": "Release window", "retry_at": later, "error": "After hours."})
+        return release
+
+    def test_a_waiting_release_is_cancelled_through_the_existing_cancel_and_offered_again(self) -> None:
+        with self._live(self.bot):
+            self._press(self._open(self.bot))
+            self.assertFalse(self._box(self.bot)["site_release_cancel"])
+            release = self._scheduled()
+            self.assertTrue(self._box(self.bot)["site_release_cancel"])
+
+            def cancel(env: api.Environment, operation: str, values: dict[str, Any]) -> http.Response:
+                self.assertEqual((operation, values), ("cancel", {"number": release.id}))
+                RequestStore(self.env.registry, Gate(process_secrets)).cancel(release.ids[0], env.uid)
+                return json_response({"stands": release.stands}, HTTPStatus.OK)
+
+            with patch.object(moves, "forward_operation", side_effect=cancel):
+                self.assertNotIn("error", self._call("launchplane.product", "action_cancel_release", self.bot.ids[0]))
+            self.env.invalidate_all()
+            self.assertEqual(release.stands, Stands.CANCELLED)
+            self.assertFalse(self._box(self.bot)["site_release"])
+            self.assertFalse(self._open(self.bot)["blocked"])
+
+    def test_a_release_that_started_is_never_reported_as_cancelled(self) -> None:
+        with self._live(self.bot):
+            self._press(self._open(self.bot))
+        release = self._scheduled()
+        started = json_response({"stands": Stands.WORKING.value}, HTTPStatus.ACCEPTED)
+        with patch.object(moves, "forward_operation", return_value=started) as forward:
+            self.assertIn("error", self._call("launchplane.product", "action_cancel_release", self.bot.ids[0]))
+            forward.assert_called_once()
+            release.stands = Stands.WORKING
+            self.env.flush_all()
+            self.assertIn("error", self._call("launchplane.product", "action_cancel_release", self.bot.ids[0]))
+            forward.assert_called_once()
+        self.assertFalse(self._box(self.bot)["site_release_cancel"])
+
+    def test_trying_an_accepted_release_again_asks_nobody(self) -> None:
+        with self._live(self.site):
+            review = self._review(decision="accept", decided_by_id=self.people["client"].id)
+            accepted = self._request(self.site, "production", build=BUILD, stands="failed", release_verdict="none")
+            accepted["release_review_id"] = review
+            self.assertFalse(self._open(self.site)["asks_client"])
+            accepted["release_switch_sent"] = True
+            self.assertTrue(self._open(self.site)["asks_client"])
+
+    def test_set_hours_opens_the_contact_on_its_release_hours(self) -> None:
+        with self._live(self.bot):
+            opened = self._call("launchplane.release.start", "action_hours", self._open(self.bot).ids[0])["result"]
+        [(view, _)] = opened["views"]
+        contacts = cast(Any, self.env["res.partner"].with_user(self.people["admin"]))
+        [page] = fromstring(contacts.get_view(view, "form")["arch"]).findall(".//page[@autofocus='autofocus']")
+        self.assertIsNotNone(page.find(".//field[@name='launchplane_release_calendar_id']"))

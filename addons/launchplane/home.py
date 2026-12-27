@@ -66,6 +66,7 @@ CHECK_GAP_GRACE = timedelta(seconds=10 * PUBLIC_CHECK_INTERVAL)
 UNREAD_NOTICE_AFTER = timedelta(minutes=2)
 PAUSED_CHECK = "Production is intentionally paused."
 HOST_UNREAD = "Server didn't answer."
+REASON_UNKNOWN = "Reason unknown."
 JOBS_OFF = "Up, but scheduled jobs are off."
 LANE_UNVERIFIED = "Live site not confirmed."
 UNKNOWN = "Unknown"
@@ -691,7 +692,7 @@ def recovery_failure_reason(move: MoveRequest, target: str, previous: str) -> st
                 return f"{target or 'The earlier version'} is missing an installed add-on."
             if problem or (move["rollback_to_id"] and answer.get("outcome") == MoveOutcome.NOT_UPDATED):
                 return str(problem or "The earlier version can't keep today's data. Start a hotfix.")
-            return "Reason unknown."
+            return REASON_UNKNOWN
 
 
 def request_problem(
@@ -704,7 +705,7 @@ def request_problem(
     actor = move.next_actor or "Control administrator"
     if failure_summary or (recovery and (recovery_failed(move) or move.needs_operator)):
         return Surface(label, recovery_failure_reason(move, target, previous), move.ids[0], actor)
-    reason = move.wait_reason or move.error or "Reason unknown."
+    reason = move.wait_reason or move.error or REASON_UNKNOWN
     return Surface(
         label,
         reason,

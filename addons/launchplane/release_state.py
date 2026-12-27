@@ -139,7 +139,7 @@ def tell_release(state: ReleaseState, thing: str, waiting: str) -> str:
         Stage.LIVE: f"Live since {since}.",
         Stage.WENT_BACK: f"Went back {since}.",
         Stage.JOBS_OFF: f"{'Went back' if state.going_back else 'Live'}, but scheduled jobs are off.",
-        Stage.FAILED: f"It failed. {offline}",
+        Stage.FAILED: f"{waiting or 'It failed.'} {offline}",
         Stage.CANCELLED: f"Cancelled. {offline}",
         Stage.UNDONE: "We went back to an earlier version.",
     }.get(state.stage, "")

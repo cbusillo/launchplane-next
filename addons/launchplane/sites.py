@@ -36,6 +36,7 @@ from .moves import Moves
 from .operations import OperationsUnavailable, Reply, call_operation
 from .people import is_director
 from .production_secrets import worker_settings
+from .release_box import failed_build
 from .release_reviews import bullets, review_expired
 from .release_start import RELEASE_LANES, read_release
 from .reports import LIVE, Product
@@ -161,6 +162,7 @@ class Site(models.Model):
     site_testing_hold = fields.Char(compute="_compute_hold", groups="base.group_system")
     site_update = fields.Text(compute="_compute_update", groups="base.group_system")
     site_update_seen = fields.Text(compute="_compute_update", groups="base.group_system")
+    site_update_again = fields.Boolean(compute="_compute_update", groups="base.group_system")
     site_update_request = fields.Integer(compute="_compute_update", groups="base.group_system")
     site_alias = fields.Char(compute="_compute_check", groups="base.group_system")
     site_keys = fields.Text(compute="_compute_check", groups="base.group_system")
@@ -270,9 +272,11 @@ class Site(models.Model):
         for site in self:
             director = bool(request and signed_in_director())
             site.site_update = "Checking for a new version…" if director else False
-            site.site_update_seen = site.site_update_request = False
+            site.site_update_seen = site.site_update_again = site.site_update_request = False
             if director and self.env.context.get("site_update_reading") == site.id:  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
-                release = read_release(records(self.env, Product).browse(site.ids))
+                product = records(self.env, Product).browse(site.ids)
+                release = read_release(product)
+                site.site_update_again = bool(release.get("run") and release["build"] == failed_build(product))
                 site.site_update = describe_update(release)
                 site.site_update_seen = release.get("seen")
                 site.site_update_request = release.get("request_id")

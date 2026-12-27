@@ -30,7 +30,7 @@ from .recovery import (
     open_form,
     opened_release,
 )
-from .release_reviews import REVIEW_LIMIT, last_switch, review_expired
+from .release_reviews import REVIEW_LIMIT, can_retry_before_switch, decision_request, last_switch, review_expired
 from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
 from .requests import MoveRequest, records
 from .reviews import RELEASE_REJECTED, ReleaseReview, current_review, has_standing_acceptance
@@ -88,8 +88,18 @@ def planned_release(product: Product) -> datetime | None:
     return at if at > now else None
 
 
-def describe_press(product: Product, *, running: bool) -> str:
-    if not has_standing_acceptance(product):
+# A Client's answer still counts when their release stopped before it changed anything. Trying again asks nobody.
+def asks_client(product: Product, build: str) -> bool:
+    if has_standing_acceptance(product):
+        return False
+    review = current_review(records(product.env(su=True), ReleaseReview), product, product["client_id"])
+    answered = review.decision == "accept" and review.build == build and not review.temporary_hotfix
+    unchanged = last_switch(product) <= (review["baseline_id"].id or 0)
+    return not (answered and unchanged and can_retry_before_switch(decision_request(review)))
+
+
+def describe_press(product: Product, build: str, *, running: bool) -> str:
+    if asks_client(product, build):
         return f"Asks {product['client_id'].name} to accept it."
     offline = offline_line(product) if running else ""
     try:
@@ -103,8 +113,8 @@ def describe_press(product: Product, *, running: bool) -> str:
 
 
 # What the window tells about pressing. If it no longer holds, the press starts nothing.
-def press_terms(product: Product) -> dict[str, object]:
-    asks = not has_standing_acceptance(product)
+def press_terms(product: Product, build: str) -> dict[str, object]:
+    asks = asks_client(product, build)
     try:
         at = None if asks else planned_release(product)
     except Refused:
@@ -200,7 +210,7 @@ def offer(product: Product, live: LiveVersion, update: Update) -> dict[str, obje
         "build": update.build,
         "seen": f"{live.build} {update.build}\n{changes}",
         "changes": changes,
-        "next_step": describe_press(product, running=bool(live.build)),
+        "next_step": describe_press(product, update.build, running=bool(live.build)),
         "key": f"release-from-screen:{product.id}:{update.run}:{latest.id or 0}",
     }
 
@@ -256,7 +266,7 @@ class ReleaseProduct(models.Model):
         if release.get("run") and release["seen"] != self.env.context.get("seen"):  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
             release["blocked"] = "This changed. Reload the page."
         shown = {name: release.get(name) for name in ("run", "build", "changes", "next_step", "blocked", "key")}
-        dialog = dialogs.create([{"product_id": self.id, **shown, **press_terms(product)}])
+        dialog = dialogs.create([{"product_id": self.id, **shown, **press_terms(product, str(release.get("build") or ""))}])
         return open_form("launchplane.release.start", dialog.ids[0], "Release this version?") | {"target": "new"}
 
 
@@ -277,14 +287,15 @@ class ReleaseStart(models.TransientModel):
 
     def action_hours(self) -> dict[str, Any]:
         self.ensure_one()
-        return open_form("res.partner", self["product_id"]["client_id"].id, "Release hours")
+        view = self.env.ref("launchplane.contact_release_hours").id
+        return open_form("res.partner", self["product_id"]["client_id"].id, "Release hours") | {"views": [(view, "form")]}
 
     def action_start(self) -> dict[str, Any]:
         self.ensure_one()
         if self.blocked or not self.run or not self.key:
             raise UserError(self.blocked or self.env._("Reload the page and press Release."))  # pyright: ignore[reportUnknownMemberType]
         product = records(self.env, Product).browse(self["product_id"].id)
-        if any(self[name] != value for name, value in press_terms(product).items()):
+        if any(self[name] != value for name, value in press_terms(product, str(self.build)).items()):
             raise UserError(self.env._("This changed while the window was open. Press Release again."))  # pyright: ignore[reportUnknownMemberType]
         try:
             check = read_lane(product, "testing")
