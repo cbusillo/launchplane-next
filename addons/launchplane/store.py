@@ -273,12 +273,19 @@ def replace_waiting(active: MoveRequest, work: Work, *, agent: bool, actor: int 
         and active.filtered(lambda row: row.work == Work.REFRESH and row.stands == Stands.WORKING and row["asked_by_id"].id != actor)
     ):
         raise Refused("Another operator has a testing refresh in progress. Nothing was changed.")
-    waiting = active.filtered(lambda row: row.stands == "waiting" and (row.work == Work.REFRESH) == (work == Work.REFRESH))
+    # A new move makes the data pass Launchplane queued for the last one pointless.
+    waiting = active.filtered(
+        lambda row: (
+            row.stands == "waiting"
+            and ((row.work == Work.REFRESH) == (work == Work.REFRESH) or (work == Work.MOVE and automatic_request(row)))
+        )
+    )
     if agent and waiting.filtered(protects_release):
         raise Refused("Release work is waiting. The release requester acts next. Nothing was changed.")
     if agent and waiting.filtered(
         lambda row: (
             row["asked_by_id"].id != actor
+            and not automatic_request(row)
             and (is_disposable_copy_operation(work, str(row.lane)) or is_disposable_copy_operation(str(row.work), str(row.lane)))
         )
     ):
@@ -410,6 +417,30 @@ def last_testing_move(env: api.Environment, product: int, build: str) -> MoveReq
     return records(env, MoveRequest).search(domain, order="id desc", limit=1)
 
 
+# Each new version gets one pass on fresh production data. Nothing repeats it as that data ages.
+def awaits_fresh_data(env: api.Environment, product: ProductRecord, build: str, description: Product) -> bool:
+    from .release_reviews import last_switch
+
+    requests = records(env, MoveRequest)
+    released = requests.browse(last_switch(product) or ())
+    first_live = product.production_use == FIRST_LIVE_RELEASE
+    if description.odoo is None or released.work != Work.MOVE or (released.build == build and not first_live):
+        return False
+    if requests.search_count(active_lane_request_domain(str(product.name), "testing"), limit=1):
+        return False
+    ran = records(env, AttemptRecord).search(
+        [
+            ("request_id.product_id", "=", product.id),
+            ("request_id.lane", "=", "testing"),
+            ("request_id.work", "in", [Work.MOVE, Work.REFRESH]),
+            ("request_id.saved_release_changes", "=", False),
+        ],
+        order="id desc",
+        limit=1,
+    )["request_id"]
+    return (ran.work, ran.stands, ran.build) == (Work.MOVE, Stands.DONE, build)
+
+
 def preview_update_failed(env: api.Environment, product: int, change: int, build: str) -> bool:
     events = records(env, EventRecord).sudo()
     outcome = fields.Domain("saved_error", "=", False) | fields.Domain("saved_error", "=like", f"{DATA_UPDATE_EXIT}%")
@@ -477,7 +508,7 @@ def check_event(
     check_paused_preview(env, product.ids[0], observed, publication.build)
     serving = observed.active
     if (
-        not active
+        not active.filtered(lambda row: row.work != Work.REFRESH)
         and serving
         and serving.state == InstanceState.RUNNING
         and serving.build == publication.build
@@ -1611,6 +1642,15 @@ class RequestStore:
             if event is None:
                 records(env, RequestKey).create({"digest": digest, "request_id": matching.id})
             return as_request(matching)
+
+    def load_fresh_data(self, name: str, product_id: int, build: str) -> None:
+        with self.transaction() as env:
+            product = self.registration(env, name, product_id)
+            lock_testing_admission(env, product)
+            description = self.description(product)
+            if awaits_fresh_data(env, product, build, description):
+                asked = Asked(product=name, lane="testing", work=Work.REFRESH)
+                self.new_request(env, asked, product, description, SUPERUSER_ID, None, event=True, agent_move=True)
 
     def observe_event(
         self, asked: Asked, product_id: int | None, event: EventAdmission

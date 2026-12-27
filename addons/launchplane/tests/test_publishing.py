@@ -2,10 +2,11 @@ from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from typing import cast
 from unittest import TestCase
-from unittest.mock import create_autospec, patch
+from unittest.mock import MagicMock, Mock, create_autospec, patch
 
+from odoo import fields, models
 from odoo.exceptions import ValidationError
-from odoo.tests import TransactionCase
+from odoo.tests import TransactionCase, new_test_user  # pyright: ignore[reportUnknownVariableType]
 
 import launchplane.git_host as git_host
 from launchplane.git_host import GitHostError, NotABuild
@@ -19,6 +20,7 @@ from launchplane.workflow import Publisher
 from .. import store
 from ..reports import Product as ProductRecord
 from ..requests import applied_to_lane, records
+from .test_release_reviews import ODOO_DESCRIPTION
 
 
 class TestPublishing(TransactionCase):
@@ -560,14 +562,15 @@ class TestPublishing(TransactionCase):
     def _follow(self, newest: git_host.Update | None, observed: LaneReading | None = None) -> None:
         from .. import event_intake
 
-        def deliver(_registry: object, _name: str, _number: int, _source: Publisher, lane: str, build: git_host.Update) -> None:
-            self.event_move(lane, run=build.run, build=build.build, observed=observed)
-
+        reading = Mock(lane=Mock(return_value=observed or self._serving("older")))
         with (
             patch.object(self.env.registry, "cursor", return_value=nullcontext(self.env.cr)),
             patch.object(git_host, "has_reader", return_value=True),
             patch.object(git_host, "newest_update", return_value=newest),
-            patch.object(event_intake, "admit_event", side_effect=deliver),
+            patch.object(event_intake, "lane_host", return_value=MagicMock(is_default=True)),
+            patch.object(event_intake, "TraefikProxy"),
+            patch.object(event_intake, "Reading", return_value=reading),
+            patch.object(event_intake, "RequestStore", return_value=self.store, description=self.store.description),
         ):
             event_intake.follow_main(self.env.registry, self.site.ids[0])
 
@@ -596,6 +599,75 @@ class TestPublishing(TransactionCase):
         row.record_end(Stands.DONE)
         self._follow(git_host.Update(7, self.image), self._serving(self.image, refresh.generation))
         self.assertEqual(self._testing_moves(), row)
+
+    def _released(self) -> None:
+        self.site.write({"description": ODOO_DESCRIPTION})
+        publisher = self.store.product("site").publishing_source
+        if publisher is None:
+            self.fail("The fixture product has no publisher.")
+        self.source = {"repository": publisher.repository, "workflow": publisher.workflow, "image": publisher.image}
+        records(self.env, store.MoveRequest).create(
+            {
+                "product": "site",
+                "product_id": self.site.id,
+                "lane": "production",
+                "work": Work.MOVE,
+                "build": "released",
+                "stands": "done",
+                "release_verdict": Verdict.COMMITTED,
+            }
+        )
+
+    def _pass_ran(self, row: store.MoveRequest, stands: Stands) -> None:
+        records(self.env, store.AttemptRecord).create({"request_id": row.id, "ended": stands.value})
+        row.record_end(stands)
+        row.flush_recordset()
+
+    def test_each_new_version_gets_one_pass_on_fresh_data_and_nothing_repeats_it(self) -> None:
+        self._released()
+        newest = git_host.Update(7, self.image)
+        self._follow(newest)
+        moved = self._testing_moves().ensure_one()
+        self._pass_ran(moved, Stands.DONE)
+        serving = self._serving(self.image, str(moved.generation))
+        self._follow(newest, serving)
+        self._follow(newest, serving)
+        fresh = (self._testing_moves() - moved).ensure_one()
+        self.assertEqual((fresh.work, fresh.build, fresh["asked_by_id"].id), (Work.REFRESH, False, False))
+        for ended in (Stands.FAILED, Stands.DONE):
+            self._pass_ran(fresh, ended)
+            self._follow(newest, self._serving(self.image, str(fresh.generation)))
+            self.assertEqual(self._testing_moves(), moved | fresh)
+
+    def test_a_version_already_live_and_a_product_never_released_take_no_backup(self) -> None:
+        self._released()
+        released = records(self.env, store.MoveRequest).search([("product_id", "=", self.site.id), ("lane", "=", "production")])
+        moved = records(self.env, store.MoveRequest).browse(self.event_move("testing").id)
+        self._pass_ran(moved, Stands.DONE)
+        for change in ({"build": self.image}, {"build": "released", "release_verdict": False}):
+            released.write(change)
+            self.store.load_fresh_data("site", self.site.ids[0], self.image)
+            self.assertEqual(self._testing_moves(), moved)
+
+    def test_a_newer_version_or_a_person_goes_ahead_of_a_waiting_pass(self) -> None:
+        self._released()
+        seat = cast(models.BaseModel, new_test_user(self.env, login="pass-seat", groups="launchplane.group_agent"))
+        seat.write({"launchplane_seat_product_ids": [fields.Command.link(self.site.ids[0])]})
+        newer = git_host.Update(8, self.image[:-64] + "b" * 64)
+        for ahead in ("version", "person"):
+            moved = records(self.env, store.MoveRequest).browse(self.event_move("testing").id)
+            self._pass_ran(moved, Stands.DONE)
+            self.store.load_fresh_data("site", self.site.ids[0], self.image)
+            fresh = self._testing_moves()[-1:]
+            self.assertEqual((fresh.work, fresh.stands), (Work.REFRESH, "waiting"))
+            if ahead == "version":
+                self._follow(newer, self._serving(self.image, str(moved.generation)))
+            else:
+                self.store.admit(Asked(product="site", lane="testing", work=Work.REFRESH), seat.ids[0], "person", agent=True)
+            following = self._testing_moves()[-1:]
+            self.assertEqual((fresh.stands, fresh["replaced_by_id"]), ("replaced", following))
+            following.record_end(Stands.DONE)
+            following.flush_recordset()
 
     def test_a_build_that_failed_or_was_stopped_is_not_sent_again_but_the_next_one_is(self) -> None:
         for run, ended in enumerate((Stands.FAILED, Stands.CANCELLED), 7):

@@ -11,11 +11,14 @@ from odoo import fields, models
 from odoo.tests import HttpCase, new_test_user  # pyright: ignore[reportUnknownVariableType]
 
 import launchplane.git_host as git_host
+from launchplane.backup import BackupFacts, Snapshot
 from launchplane.git_host import GitHostError, MergedChange, NotABuild, Update
+from launchplane.instance import new_generation
 from launchplane.judge import Work
 from launchplane.record import Gate, Stands
 
 from .. import boundary, moves, release_start, requests, sites, store
+from ..backups import Backup, receipt
 from ..boundary import process_secrets
 from ..home import Observed
 from ..inventory import InventoryUnavailable
@@ -105,7 +108,7 @@ class TestReleaseStart(HttpCase):
     def _live(self, product: Product, update: Update | None = UPDATE, *, tested: str = BUILD, unfit: str = "") -> Generator[Mock]:
         live = self._request(product, "production", release_verdict="committed", ended_at=fields.Datetime.now())  # pyright: ignore[reportUnknownMemberType]
         self._request(product, "testing", run="77")
-        testing = self._request(product, "testing", build=tested)
+        testing = self._request(product, "testing", build=tested, ended_at=fields.Datetime.now())  # pyright: ignore[reportUnknownMemberType]
         checks = {
             (product.ids[0], row.lane): SimpleNamespace(
                 serving=True,
@@ -117,10 +120,13 @@ class TestReleaseStart(HttpCase):
                     generation=row.generation,
                     build=row.build,
                     other_image=None,
+                    data_set=f"{row.lane}-data",
+                    settings_revision="live-settings",
                 ),
             )
             for row in (live, testing)
         }
+        self._passed_backup(product, tested)
         observed = Observed(checks=cast(Any, checks))
         with (
             patch.object(release_start, "lane_host", return_value=Mock()),
@@ -132,6 +138,25 @@ class TestReleaseStart(HttpCase):
             patch.object(git_host, "published_build", return_value=BUILD),
         ):
             yield newest
+
+    def _passed_backup(self, product: Product, tested: str) -> Backup:
+        facts = BackupFacts(
+            product=str(product.name),
+            lane="production",
+            data_set="production-data",
+            generation=new_generation(),
+            build=BASELINE,
+            settings_revision="live-settings",
+            files=True,
+            registration=product.ids[0],
+        )
+        now = datetime.now(UTC)
+        model = records(self.env, Backup)
+        model.search([("product_id", "=", product.id)]).unlink()
+        return model.create(
+            receipt(product.ids[0], Snapshot(facts.generation, facts.generation, now, facts))
+            | {"testing_build": tested, "testing_data_set": "testing-data", "checked_at": now.replace(tzinfo=None)}
+        )
 
     def _call(self, model: str, method: str, number: int, **keywords: object) -> dict[str, Any]:
         params: dict[str, Any] = {"model": model, "method": method, "args": [[number]], "kwargs": keywords}
@@ -421,6 +446,51 @@ class TestReleaseStart(HttpCase):
     def test_a_version_is_not_ready_while_a_part_of_testing_is_wrong(self) -> None:
         with self._live(self.site, unfit="The background service is stopped"):
             self._not_ready(self.site)
+
+    def test_release_is_offered_only_after_a_pass_on_production_data_from_the_last_day(self) -> None:
+        with self._live(self.site):
+            backup = records(self.env, Backup).search([("product_id", "=", self.site.id)]).ensure_one()
+            opened = self._open(self.site)
+            self.assertFalse(opened["blocked"])
+            captured, facts = backup.captured_at, dict(backup["facts"])
+            shown: dict[str, dict[str, Any]] = {}
+            for why, change in (
+                ("over a day old", {"captured_at": datetime.now(UTC).replace(tzinfo=None) - timedelta(hours=25)}),
+                ("another copy", {"testing_data_set": "displaced"}),
+                ("another build", {"testing_build": BASELINE}),
+                ("damaged", {"replica_problem": "The replica could not be restored."}),
+                ("production changed", {"facts": facts | {"settings_revision": "earlier"}}),
+            ):
+                with self.subTest(why=why):
+                    backup.write(change)
+                    shown[why] = self._not_ready(self.site)
+                    self.assertIn("error", self._press(opened))
+                    backup.write(
+                        {
+                            "captured_at": captured,
+                            "facts": facts,
+                            "testing_data_set": "testing-data",
+                            "testing_build": BUILD,
+                            "replica_problem": False,
+                        }
+                    )
+            self.assertNotEqual(shown["over a day old"]["site_update"], shown["another copy"]["site_update"])
+            failed = self._request(
+                self.site,
+                "testing",
+                work=Work.REFRESH,
+                build=False,
+                stands="failed",
+                ended_at=fields.Datetime.now() + timedelta(seconds=1),  # pyright: ignore[reportUnknownMemberType]
+            )
+            self.assertEqual(self._not_ready(self.site)["site_update_request"], failed.id)
+            self.assertIn("error", self._press(opened))
+        self.assertFalse(self._releases(self.site))
+
+    def test_a_product_with_no_data_is_not_held_for_a_data_pass(self) -> None:
+        with self._live(self.bot):
+            records(self.env, Backup).search([("product_id", "=", self.bot.id)]).unlink()
+            self.assertFalse(self._open(self.bot)["blocked"])
 
     def _not_ready(self, product: Product) -> dict[str, Any]:
         self.env.invalidate_all()

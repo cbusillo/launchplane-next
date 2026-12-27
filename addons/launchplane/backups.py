@@ -169,6 +169,22 @@ def tested_backup(verified: list[VerifiedBackup], build: str, data_set: str, at:
     )
 
 
+def passed_backup(rows: Backup, product: int, build: str, data_set: object) -> Snapshot | None:
+    row = rows.search(
+        [
+            ("product_id", "=", product),
+            ("testing_build", "=", build),
+            ("testing_data_set", "=", data_set),
+            ("replica_problem", "=", False),
+        ],
+        limit=1,
+    )
+    captured = row.captured_at
+    if not isinstance(captured, datetime):
+        return None
+    return Snapshot(str(row.snapshot), str(row.guid), captured.replace(tzinfo=UTC), BackupFacts.model_validate(row["facts"]))
+
+
 def receipt(product: int, snapshot: Snapshot) -> dict[str, object]:
     return {
         "product_id": product,

@@ -194,15 +194,20 @@ def admit_event(
         def read_lane() -> LaneReading:
             return Reading(datetime.now(UTC), proxy.read(), host.read_for_move((product, lane))).lane(product, lane)
 
-        store.keep(
-            asked,
-            SUPERUSER_ID,
-            None,
-            publication.build if publication else None,
-            source,
-            product_id,
-            event=EventAdmission(publication, read_lane),
-        )
+        try:
+            store.keep(
+                asked,
+                SUPERUSER_ID,
+                None,
+                publication.build if publication else None,
+                source,
+                product_id,
+                event=EventAdmission(publication, read_lane),
+            )
+        except EventUnchanged:
+            if publication and lane == "testing":
+                store.load_fresh_data(product, product_id, publication.build)
+            raise
 
 
 def open_preview_publication(
