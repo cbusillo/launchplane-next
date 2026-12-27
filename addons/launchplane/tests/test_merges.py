@@ -216,7 +216,8 @@ class TestMerges(TransactionCase):
         review.repository = "43"
         self.assertEqual(self._merge().status, HTTPStatus.CONFLICT)
         review.repository = str(FIXTURE.repository_id)
-        self.product.copy({"name": "shop"})
+        capitals = replace(SOURCE, repository=SOURCE.repository.upper())
+        self.product.copy({"name": "shop", "description": {"publisher": asdict(capitals)}})
         with patch.object(merges, "merge_host") as host:
             self.assertEqual(self._merge().status, HTTPStatus.CONFLICT)
         host.assert_not_called()
