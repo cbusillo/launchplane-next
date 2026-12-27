@@ -2,7 +2,6 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from http import HTTPStatus
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest import TestCase
@@ -20,7 +19,6 @@ from launchplane.steps import Outcome
 
 from .. import boundary, home, moves, release_start, requests, sites, store
 from ..boundary import process_secrets
-from ..controllers import json_response
 from ..home import Observed
 from ..inventory import InventoryUnavailable
 from ..recovery import eastern, version
@@ -706,7 +704,10 @@ class TestReleaseStart(HttpCase):
             self.assertTrue(self._open(self.bot)["blocked"])
             self.bot.releases_held = False
             newest.return_value = replace(UPDATE, build="fixture@sha256:" + "d" * 64)
-            self.assertFalse(self._top_line(self.bot)["site_update_again"])
+            with patch.object(release_start, "passed_on_testing", return_value=True):
+                offered = self._top_line(self.bot)
+            self.assertTrue(offered["site_update_seen"])
+            self.assertFalse(offered["site_update_again"])
 
     def _scheduled(self) -> MoveRequest:
         release = self._releases(self.bot)
@@ -722,38 +723,81 @@ class TestReleaseStart(HttpCase):
             release = self._scheduled()
             self.assertTrue(self._box(self.bot)["site_release_cancel"])
 
-            def cancel(env: api.Environment, operation: str, values: dict[str, Any]) -> http.Response:
-                self.assertEqual((operation, values), ("cancel", {"number": release.id}))
-                RequestStore(self.env.registry, Gate(process_secrets)).cancel(release.ids[0], env.uid)
-                return json_response({"stands": release.stands}, HTTPStatus.OK)
-
-            with patch.object(moves, "forward_operation", side_effect=cancel):
-                self.assertNotIn("error", self._call("launchplane.product", "action_cancel_release", self.bot.ids[0]))
+            with patch.object(moves, "forward_operation", side_effect=self._cancel_on_server):
+                self.assertNotIn("error", self._cancel(release))
             self.env.invalidate_all()
             self.assertEqual(release.stands, Stands.CANCELLED)
             self.assertFalse(self._box(self.bot)["site_release"])
             self.assertFalse(self._open(self.bot)["blocked"])
 
-    def test_a_release_that_started_is_never_reported_as_cancelled(self) -> None:
+    def _cancel(self, release: MoveRequest) -> dict[str, Any]:
+        return self._call("launchplane.product", "action_cancel_release", self.bot.ids[0], context={"release": release.id})
+
+    def _cancel_on_server(self, env: api.Environment, operation: str, values: dict[str, Any]) -> http.Response:
+        self.assertEqual(operation, "cancel")
+        store = RequestStore(self.env.registry, Gate(process_secrets))
+        with patch.object(moves, "execution") as execution:
+            execution.return_value.__enter__.return_value = (Mock(), store, Mock())
+            row = records(env, MoveRequest).browse(values["number"])
+            return moves.cancel_on_host(env, row, unless_started=values.get("unless_started") is True)
+
+    def test_a_release_that_started_is_never_cancelled_or_reported_so(self) -> None:
         with self._live(self.bot):
             self._press(self._open(self.bot))
         release = self._scheduled()
-        started = json_response({"stands": Stands.WORKING.value}, HTTPStatus.ACCEPTED)
-        with patch.object(moves, "forward_operation", return_value=started) as forward:
-            self.assertIn("error", self._call("launchplane.product", "action_cancel_release", self.bot.ids[0]))
-            forward.assert_called_once()
-            release.stands = Stands.WORKING
-            self.env.flush_all()
-            self.assertIn("error", self._call("launchplane.product", "action_cancel_release", self.bot.ids[0]))
-            forward.assert_called_once()
-        self.assertFalse(self._box(self.bot)["site_release_cancel"])
 
-    def test_trying_an_accepted_release_again_asks_nobody(self) -> None:
+        def start_first(env: api.Environment, operation: str, values: dict[str, Any]) -> http.Response:
+            release.write({"stands": Stands.WORKING, "attempt_ids": [fields.Command.create({})]})
+            self.env.flush_all()
+            reply = self._cancel_on_server(env, operation, values)
+            self.assertEqual((release.stands, release.cancel_asked_at), (Stands.WORKING, False))
+            return reply
+
+        with patch.object(moves, "forward_operation", side_effect=start_first):
+            refused = self._cancel(release)
+        self.assertEqual(refused["error"]["data"]["message"], moves.ALREADY_STARTED)
+
+    def test_an_old_page_never_cancels_a_newer_release(self) -> None:
+        with self._live(self.bot):
+            self._press(self._open(self.bot))
+        shown = self._releases(self.bot)
+        shown.record_end(Stands.CANCELLED)
+        newer = self._request(self.bot, "production", build=BUILD, stands="waiting", saved_release_changes="Next")
+        newer.write({"waiting_for": "Release window", "retry_at": datetime.now(UTC).replace(tzinfo=None) + timedelta(hours=3)})
+        with patch.object(moves, "forward_operation", side_effect=self._cancel_on_server) as forward:
+            self.assertIn("error", self._cancel(shown))
+            forward.assert_not_called()
+        self.assertEqual(newer.stands, Stands.WAITING)
+
+    def test_a_rejected_version_is_not_offered_after_another_one_was_reviewed(self) -> None:
         with self._live(self.site):
-            review = self._review(decision="accept", decided_by_id=self.people["client"].id)
+            self._review(decision="reject")
+            self._review(build=BASELINE)
+            self.assertEqual(self._refuses_to_start(self.site)["blocked"], RELEASE_REJECTED)
+
+    def test_trying_an_accepted_release_again_asks_nobody_and_keeps_its_time(self) -> None:
+        with self._live(self.site):
+            decided = {"decided_by_id": self.people["client"].id, "decided_at": fields.Datetime.now()}  # pyright: ignore[reportUnknownMemberType]
+            review = self._review(decision="accept", release_now=True, **decided)
             accepted = self._request(self.site, "production", build=BUILD, stands="failed", release_verdict="none")
-            accepted["release_review_id"] = review
-            self.assertFalse(self._open(self.site)["asks_client"])
+            accepted.write(
+                {
+                    "release_review_id": review.id,
+                    "asked_by_id": self.people["client"].id,
+                    "accepted_build": BUILD,
+                    "invited_at": review["invited_at"],
+                    "accepted_description": self.site["description"],
+                    "accepted_testing_data_set": "testing",
+                }
+            )
+            opens = datetime.now(UTC) + timedelta(hours=3)
+
+            def closes(row: ReleaseReview, now: datetime) -> datetime:
+                return now if row.release_now else opens
+
+            with patch.object(ReleaseReview, "_release_at", autospec=True, side_effect=closes):
+                again = self._open(self.site)
+            self.assertEqual((again["asks_client"], again["planned_for"]), (False, False))
             accepted["release_switch_sent"] = True
             self.assertTrue(self._open(self.site)["asks_client"])
 

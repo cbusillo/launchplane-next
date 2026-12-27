@@ -59,7 +59,8 @@
                                 <strong><field name="site_release_line" class="w-auto"/><span invisible="not site_release_kept or not site_live"> The <field name="site_live" class="w-auto"/> version is still running.</span></strong>
                                 <field name="site_release_changes" class="mb-2" invisible="not site_release_changes or (site_update_seen and not site_release_busy)"/>
                                 <div class="mb-2" invisible="not site_release_request"><button name="action_release_details" type="object" string="Details" class="btn-link p-0"/>
-                                    <button name="action_cancel_release" type="object" string="Cancel" class="btn-secondary ms-3" invisible="not site_release_cancel"/></div>
+                                    <button name="action_cancel_release" type="object" string="Cancel" class="btn-secondary ms-3"
+                                            context="{'release': site_release_request}" invisible="not site_release_cancel"/></div>
                             </div>
                             <div invisible="not site_update_seen or site_release_busy">
                                 <strong>New version ready</strong>

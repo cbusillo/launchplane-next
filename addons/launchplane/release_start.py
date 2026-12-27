@@ -81,21 +81,33 @@ def summarize(changes: tuple[MergedChange, ...]) -> str:
     return text if len(text) <= REVIEW_LIMIT else text[:REVIEW_LIMIT].rpartition("\n")[0]
 
 
-def planned_release(product: Product) -> datetime | None:
+# A Client's answer still counts when their release stopped before it changed anything. Trying again asks nobody.
+def standing_answer(product: Product, build: str) -> ReleaseReview:
+    reviews = records(product.env(su=True), ReleaseReview)
+    review = current_review(reviews, product, product["client_id"])
+    move = decision_request(review) if review else records(reviews.env, MoveRequest)
+    answered = review.decision == "accept" and review.build == build and not review.temporary_hotfix
+    if has_standing_acceptance(product) or not answered or not can_retry_before_switch(move):
+        return reviews.browse()
+    try:
+        release = RequestStore.resolve_release(move)
+        moved = release is None or RequestStore.address_refusal(release, product)
+    except Refused:
+        return reviews.browse()
+    unchanged = last_switch(product) <= (review["baseline_id"].id or 0) and not moved
+    return review if unchanged else reviews.browse()
+
+
+def asks_client(product: Product, build: str) -> bool:
+    return not has_standing_acceptance(product) and not standing_answer(product, build)
+
+
+def planned_release(product: Product, build: str) -> datetime | None:
     planned = {"product_id": product.id, "client_id": product["client_id"].id, "production_use": product.production_use}
     now = datetime.now(UTC)
-    at = records(product.env(su=True), ReleaseReview).new(planned)._release_at(now)  # pyright: ignore[reportPrivateUsage]
+    review = standing_answer(product, build) or records(product.env(su=True), ReleaseReview).new(planned)
+    at = review._release_at(now)  # pyright: ignore[reportPrivateUsage]
     return at if at > now else None
-
-
-# A Client's answer still counts when their release stopped before it changed anything. Trying again asks nobody.
-def asks_client(product: Product, build: str) -> bool:
-    if has_standing_acceptance(product):
-        return False
-    review = current_review(records(product.env(su=True), ReleaseReview), product, product["client_id"])
-    answered = review.decision == "accept" and review.build == build and not review.temporary_hotfix
-    unchanged = last_switch(product) <= (review["baseline_id"].id or 0)
-    return not (answered and unchanged and can_retry_before_switch(decision_request(review)))
 
 
 def describe_press(product: Product, build: str, *, running: bool) -> str:
@@ -103,7 +115,7 @@ def describe_press(product: Product, build: str, *, running: bool) -> str:
         return f"Asks {product['client_id'].name} to accept it."
     offline = offline_line(product) if running else ""
     try:
-        at = planned_release(product)
+        at = planned_release(product, build)
     except Refused as refusal:
         return str(refusal)
     if at is None:
@@ -116,7 +128,7 @@ def describe_press(product: Product, build: str, *, running: bool) -> str:
 def press_terms(product: Product, build: str) -> dict[str, object]:
     asks = asks_client(product, build)
     try:
-        at = None if asks else planned_release(product)
+        at = None if asks else planned_release(product, build)
     except Refused:
         at = None
     planned = at.replace(tzinfo=None, microsecond=0) if at else False
@@ -134,14 +146,16 @@ def can_still_answer(review: ReleaseReview) -> bool:
     return bool(review["notice_id"]) and not review.decision and not review_expired(review) and not changed
 
 
+def was_rejected(product: Product, build: str) -> bool:
+    asked = {"product_id": product.id, "client_id": product["client_id"].id, "production_use": product.production_use}
+    return records(product.env(su=True), ReleaseReview).new(asked | {"build": build})._was_rejected()  # pyright: ignore[reportPrivateUsage]
+
+
 def client_answer(product: Product, build: str) -> dict[str, object]:
     model = records(product.env(su=True), ReleaseReview)
     review = current_review(model, product, product["client_id"])
     if has_standing_acceptance(product) or review.build != build:
         return {}
-    answer: dict[str, object] = {"blocked": RELEASE_REJECTED}
-    if review.decision == "reject":
-        return answer
     if not can_still_answer(review):
         return {}
     asked = records(model.env, MoveRequest).search(
@@ -234,6 +248,8 @@ def newest_release(product: Product, live: LiveVersion) -> dict[str, object]:
     first_live = product.production_use == FIRST_LIVE_RELEASE
     if not (first_live or (update.newer and update.build != live.build)):
         return {"blocked": "Up to date"}
+    if was_rejected(product, update.build):
+        return {"blocked": RELEASE_REJECTED}
     if answered := client_answer(product, update.build):
         return answered
     if waiting := untested(product, update.build):

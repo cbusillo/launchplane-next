@@ -1,7 +1,6 @@
 import json
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from http import HTTPStatus
 from typing import Any, cast
 
 from odoo import fields, models
@@ -167,17 +166,14 @@ class ReleasedProduct(models.Model):
 
     def action_cancel_release(self) -> None:
         cast(SiteActions, self)._check_director()  # pyright: ignore[reportPrivateUsage]
-        row = records(self.env, MoveRequest).browse(self.site_release_request)
-        if not can_cancel_release(row):
-            raise UserError(self.env._("It has already started, so it wasn't cancelled."))  # pyright: ignore[reportUnknownMemberType]
-        reply = cancel_request(self.env, row.ids[0], forward=True)
+        # The page names the release it shows. A newer one is never cancelled in its place.
+        row = records(self.env, MoveRequest).browse(self.env.context.get("release") or []).exists()  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType, reportAttributeAccessIssue]
+        if row["product_id"] != self or not can_cancel_release(row):
+            raise UserError(self.env._("This changed. Reload the page."))  # pyright: ignore[reportUnknownMemberType]
+        reply = cancel_request(self.env, row.ids[0], forward=True, unless_started=True)
         answer = json.loads(reply.get_data())  # pyright: ignore[reportUnknownMemberType]
-        if answer.get("stands") == Stands.CANCELLED:
-            return
-        # It started between the page and the server. The same cancel then stops it only if it still can.
-        started = reply.status_code == HTTPStatus.ACCEPTED  # pyright: ignore[reportUnknownMemberType]
-        problem = "It has already started. Launchplane will stop it if it still can." if started else str(answer["error"])
-        raise UserError(problem)
+        if answer.get("stands") != Stands.CANCELLED:
+            raise UserError(answer["error"])
 
 
 class DecidedReview(models.Model):
