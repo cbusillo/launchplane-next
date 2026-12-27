@@ -633,7 +633,7 @@ def review_host(repository: str, known_id: int | None = None) -> Generator[Merge
 
 
 def refusal_status(error: GitHubException) -> int | None:
-    refusal = cast(Exception, error.exc) if isinstance(error, RequestError) else error
+    refusal = cast(RequestError[Exception], error).exc if isinstance(error, RequestError) else error
     return refusal.response.status_code if isinstance(refusal, RequestFailed) else None
 
 
