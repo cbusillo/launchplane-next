@@ -101,6 +101,7 @@ from launchplane.instance import (
     BOT_STATE,
     INITIAL_BOT_SETTINGS,
     LANE_NETWORK,
+    LAUNCHPLANE_ORIGIN_VARIABLE,
     ODOO_PRIVATE_FILES,
     SITE_LANE_VARIABLE,
     DataSet,
@@ -307,6 +308,12 @@ def part_options(target: LaneBuild, container: str, part: Part, networks: list[s
     if target.settings_revision is not None:
         labels[SETTINGS_LABEL] = target.settings_revision
     return RunOptions(target.build, container, labels, {network: [] for network in networks}, command)
+
+
+# Only Testing learns where Launchplane is, so its release bar can never show on the live site.
+def site_environment(lane: str) -> dict[str, str]:
+    origin = os.environ.get("LAUNCHPLANE_NOTICE_ORIGIN") if lane == "testing" else None
+    return {SITE_LANE_VARIABLE: site_lane(lane)} | ({LAUNCHPLANE_ORIGIN_VARIABLE: origin} if origin else {})
 
 
 def on_data_set(options: RunOptions, use: DataSetUse, login: dict[str, str]) -> RunOptions:
@@ -849,7 +856,7 @@ class ContainerHost:
         ready = options if use is None else on_data_set(options, use, login_on(use))
         self.client.images.get(ready.image)
         with self.with_odoo_private_mount(ready, target) as mounted, sent(by, "make", ready.container):
-            environment = mounted.environment | {SITE_LANE_VARIABLE: site_lane(mounted.labels[LANE_LABEL])}
+            environment = mounted.environment | site_environment(mounted.labels[LANE_LABEL])
             made = self.create(replace(mounted, environment=environment))
         if prepare is not None:
             prepare(made)

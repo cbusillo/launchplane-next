@@ -30,7 +30,7 @@ from .recovery import (
     open_form,
     opened_release,
 )
-from .release_reviews import REVIEW_LIMIT, can_retry_before_switch, decision_request, last_switch, review_expired
+from .release_reviews import can_retry_before_switch, decision_request, last_switch, review_expired
 from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
 from .requests import MoveRequest, records
 from .reviews import RELEASE_REJECTED, ReleaseReview, current_review, has_standing_acceptance
@@ -77,8 +77,7 @@ def read_live(product: Product) -> LiveVersion:
 def summarize(changes: tuple[MergedChange, ...]) -> str:
     titles = [note_title(client_note(change.body)) or note_title(change.title) for change in changes]
     seen = [title for title in titles if not title.casefold().startswith(NOTHING_TO_TEST)]
-    text = "\n".join(seen) or ("Behind-the-scenes work only." if titles else "No description.")
-    return text if len(text) <= REVIEW_LIMIT else text[:REVIEW_LIMIT].rpartition("\n")[0]
+    return "\n".join(seen) or ("Behind-the-scenes work only." if titles else "No description.")
 
 
 # A Client's answer still counts when their release stopped before it changed anything. Trying again asks nobody.
@@ -141,9 +140,13 @@ def lacks_release_hours(product: Product) -> bool:
     return has_standing_acceptance(product) and product.production_use != PRELAUNCH and not chosen
 
 
-def can_still_answer(review: ReleaseReview) -> bool:
+def is_unchanged(review: ReleaseReview) -> bool:
     changed = was_review_testing_replaced(review) or last_switch(review["product_id"]) > (review["baseline_id"].id or 0)
-    return bool(review["notice_id"]) and not review.decision and not review_expired(review) and not changed
+    return not review.decision and not review_expired(review) and not changed
+
+
+def can_still_answer(review: ReleaseReview) -> bool:
+    return bool(review["notice_id"]) and is_unchanged(review)
 
 
 def was_rejected(product: Product, build: str) -> bool:

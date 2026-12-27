@@ -722,15 +722,21 @@ def theme_files(site, private, observed):
                 and (face.original_id == family or (face.url or "").startswith(f"/web/font/{face.id}/"))):
                 keep(face)
 
-def public_pictures():
+def private_document_links():
+    for model in ("documents.document", "sign.document", "sign.template", "sign.request", "sign.completed.document"):
+        if model not in env:
+            continue
+        records = rows(model).with_context(skip_res_field_check=True)
+        for field in records._fields.values():
+            if field.store and field.type in ("many2one", "many2many") and field.comodel_name == "ir.attachment":
+                yield records, field.name
+
+def public_pictures(private_files, private_checksums):
     public = env.ref("base.public_user")
     custom = product_pictures(sites)
     message_field = rows("mail.message")._fields["attachment_ids"]
     env.cr.execute(SQL("SELECT DISTINCT %s FROM %s", SQL.identifier(message_field.column2), SQL.identifier(message_field.relation)))
-    private_files = {number for (number,) in env.cr.fetchall()}
-    for model in ("documents.document", "sign.template", "sign.request"):
-        if model in env and "attachment_id" in env[model]._fields:
-            private_files.update(rows(model).attachment_id.ids)
+    private_files.update(number for (number,) in env.cr.fetchall())
     env.cr.execute("SELECT res_model, res_id, res_field FROM ir_attachment WHERE res_field <> '' GROUP BY 1,2,3 HAVING count(*) > 1")
     ambiguous = set(env.cr.fetchall())
     observed = {}
@@ -739,7 +745,8 @@ def public_pictures():
     for attachment in attachments.search(["|", ("type", "=", "url"), ("mimetype", "=like", "image/%")]):
         model = attachment.res_model or ""
         key = model, attachment.res_id, attachment.res_field
-        if attachment.id in private_files or private_owner(model) or key in ambiguous:
+        if (attachment.id in private_files or attachment.checksum in private_checksums
+            or private_owner(model) or key in ambiguous):
             continue
         direct = not attachment.res_id and model in ("", "ir.ui.view", "website")
         if key not in custom and not (
@@ -759,12 +766,16 @@ sites = public_websites()
 if sites and not image_detail:
     raise SystemExit("Set a testing image detail path before importing a website.")
 manifest = store.parent / ".launchplane-public-pictures"
-observed = public_pictures()
+original = {} if initial_picture_scrub else json.loads(manifest.read_text())
+linked = attachments.browse()
+for records, field in private_document_links():
+    linked |= records.search([(field, "!=", False)]).mapped(field)
+private_checksums = set(original.get("private_checksums", ())) | set(filter(None, linked.mapped("checksum")))
+observed = public_pictures(set(linked.ids), private_checksums)
 names = {str(partner.id): hashlib.sha256(partner.name.encode()).hexdigest() for partner in website_company_contacts(sites)}
 if initial_picture_scrub:
-    manifest.write_text(json.dumps({"pictures": observed, "names": names}))
+    manifest.write_text(json.dumps({"pictures": observed, "names": names, "private_checksums": sorted(private_checksums)}))
 else:
-    original = json.loads(manifest.read_text())
     observed = {key: value for key, value in observed.items() if value is None or original["pictures"].get(key) == value}
     names = {number: digest for number, digest in names.items() if number in original["names"]}
     if any(digest != original["names"][number] for number, digest in names.items()):
@@ -776,6 +787,9 @@ kept_files = {store / filename for filename in retained.mapped("store_fname") if
 
 
 SCRUB_LEGACY_RECORDS: Final = """\
+if not initial_picture_scrub and not private_checksums.issubset(original.get("private_checksums", ())):
+    original["private_checksums"] = sorted(private_checksums)
+    manifest.write_text(json.dumps(original))
 banks.search([]).write(bank_details)
 anonymize(rules, keep_names)
 for model in private_models:
@@ -789,7 +803,9 @@ for path in store.rglob("*"):
     if path not in kept_files and (path.is_symlink() or not path.is_dir()):
         path.unlink()
 for menu in rows("ir.ui.menu").search([("web_icon", "like", ","), ("web_icon_data", "=", False)]) if sites else ():
-    menu.web_icon_data = menu._compute_web_icon_data(menu.web_icon)
+    icon = menu._compute_web_icon_data(menu.web_icon)
+    if attachments._compute_checksum(icon) not in private_checksums:
+        menu.web_icon_data = icon
 """
 
 CHECK_LEGACY_RECORDS: Final = """\
@@ -800,7 +816,15 @@ for records, name, pattern in anonymization(rules, keep_names):
         raise SystemExit("The legacy testing copy still contains contact or account details.")
 if any((account[field] or False) != value for account in banks.search([]) for field, value in bank_details.items()):
     raise SystemExit("The legacy testing copy still contains bank details or allows outgoing payments.")
-if attachments.search([]) - retained or any(
+remaining = attachments.search([])
+remaining_ids = remaining.ids
+if any(records.search_count([(field, "in", remaining_ids)], limit=1) for records, field in private_document_links()) or (
+    attachments.search_count([
+        ("mimetype", "=like", "image/%"), ("checksum", "in", original.get("private_checksums", ())),
+    ], limit=1)
+):
+    raise SystemExit("The legacy testing copy still contains a private attachment linked to a document or signature.")
+if remaining - retained or any(
     path.is_symlink() or (path not in kept_files and not path.is_dir()) for path in store.rglob("*")
 ):
     raise SystemExit("The legacy testing copy still contains private attachment rows or files.")

@@ -246,9 +246,14 @@ def admit_allowed_request(env: api.Environment, asked: Asked, key: str, *, shown
 def name_release_request(env: api.Environment, asked: Asked) -> tuple[Asked, tuple[int, int] | None]:
     if asked.release_changes is None and asked.release_source is None:
         return asked, None
-    from .release_reviews import valid_text
+    from .release_reviews import valid_release_notes
 
-    if asked.work is not Work.MOVE or asked.lane != "testing" or not asked.release_changes or not valid_text(asked.release_changes):
+    if (
+        asked.work is not Work.MOVE
+        or asked.lane != "testing"
+        or not asked.release_changes
+        or not valid_release_notes(asked.release_changes)
+    ):
         raise ProductError("A release request needs plain-text changes on its testing move.")
     if asked.release_source is not None:
         try:

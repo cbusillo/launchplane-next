@@ -1,0 +1,219 @@
+from datetime import UTC, datetime, timedelta
+from typing import Any, cast
+from unittest import TestCase
+from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
+
+from odoo import models
+from odoo.tests import HttpCase, new_test_user  # pyright: ignore[reportUnknownVariableType]
+from odoo.tools.misc import hash_sign  # pyright: ignore[reportUnknownVariableType]
+from requests import Response
+
+from launchplane.judge import Work
+from launchplane.public_check import Outcome
+from launchplane.record import Stands
+
+from .. import client_bar, requests
+from ..reports import Product
+from ..requests import MoveRequest, records
+from ..reviews import ReleaseReview
+from .test_release_reviews import BASELINE, BUILD, ODOO_DESCRIPTION
+
+TESTING = "https://testing.bikes.example"
+
+
+class TestClientBar(HttpCase):
+    @classmethod
+    def _user(cls, login: str) -> models.BaseModel:
+        return new_test_user(cls.env, login=login, groups="launchplane.group_client")  # pyright: ignore[reportUnknownVariableType]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        cls.client = cls._user("bar-client")
+        cls.other = cls._user("bar-other")
+        cls.product = records(cls.env, Product).create(
+            [
+                {
+                    "name": "bar-fixture",
+                    "client_id": cls.client["partner_id"].id,
+                    "responsible_id": cls.env.uid,
+                    "public_address": "https://bikes.example",
+                    "testing_address": TESTING,
+                    "description": ODOO_DESCRIPTION,
+                }
+            ]
+        )
+        cls.baseline = cls._request("production", BASELINE, release_verdict="committed")
+        cls.review = records(cls.env, ReleaseReview).create(
+            {
+                "product_id": cls.product.id,
+                "client_id": cls.client["partner_id"].id,
+                "testing_id": cls._request("testing", BUILD).id,
+                "baseline_id": cls.baseline.id,
+                "build": BUILD,
+                "baseline": BASELINE,
+                "changes": "Client change: Each part shows which bikes it fits.\n• Search parts by bike.\n-10% on clearance.",
+                "invited_at": cls._ago(hours=1),
+            }
+        )
+
+    def setUp(self) -> None:
+        super().setUp()
+        running = patch.object(requests, "executor_running", return_value=True)
+        running.start()
+        cast(TestCase, self).addCleanup(running.stop)
+
+    @staticmethod
+    def _ago(**passed: int) -> datetime:
+        return datetime.now(UTC).replace(tzinfo=None, microsecond=0) - timedelta(**passed)
+
+    @classmethod
+    def _request(cls, lane: str, build: str, **values: object) -> MoveRequest:
+        place = {"product": cls.product.name, "product_id": cls.product.id, "lane": lane}
+        return records(cls.env, MoveRequest).create(place | {"work": Work.MOVE, "build": build, "stands": "done"} | values)
+
+    def _accept(self, stands: Stands, **values: object) -> MoveRequest:
+        self.review.write({"decision": "accept", "decided_by_id": self.client.id, "decided_at": self._ago(minutes=5)})
+        return self._request("production", BUILD, release_review_id=self.review.id, stands=stands.value, **values)
+
+    def _see(self, outcome: Outcome, checked: datetime) -> None:
+        model = self.env["launchplane.public.check"]
+        model.search([("product_id", "=", self.product.id)]).unlink()
+        place = {"product_id": self.product.id, "address": self.product.public_address, "health_path": "/", "latest": True}
+        model.create([place | {"outcome": outcome, "observed": checked, "checked": checked}])
+
+    def _ask(self, signed: str) -> Response:
+        return self.url_open("/client-bar", headers={"Authorization": f"Bearer {signed}", "Origin": TESTING})  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+
+    def _shown(self) -> dict[str, Any]:
+        return self._ask(client_bar.sign_pass(self.review)).json()
+
+    def _open(self, person: models.BaseModel, path: str) -> Response:
+        self.authenticate(person["login"], person["login"])  # pyright: ignore[reportUnknownMemberType]
+        return self.url_open(path, allow_redirects=False)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+
+    def test_only_the_asked_client_gets_a_pass_and_it_never_reaches_a_server(self) -> None:
+        sent = self._open(self.client, f"/release-reviews/{self.review.id}/testing")
+        landing = urlsplit(sent.headers["Location"])
+        self.assertEqual(f"{landing.scheme}://{landing.netloc}", TESTING)
+        self.assertFalse(landing.query)
+        sent_on = parse_qs(landing.fragment)
+        self.assertEqual(sent_on["to"], ["/odoo"])
+        self.assertEqual(self._ask(sent_on["pass"][0]).json()["stage"], "ready")
+        refused = self._open(self.other, f"/release-reviews/{self.review.id}/testing")
+        self.assertEqual((refused.status_code, "Location" in refused.headers), (404, False))
+
+    def test_only_the_reviewed_testing_site_can_read_the_answer(self) -> None:
+        answer = self._ask(client_bar.sign_pass(self.review))
+        self.assertEqual(answer.headers["Access-Control-Allow-Origin"], TESTING)
+        self.assertNotIn("Access-Control-Allow-Credentials", answer.headers)
+        self.assertEqual(
+            [change["text"] for change in answer.json()["changes"]],
+            ["Each part shows which bikes it fits.", "Search parts by bike.", "-10% on clearance."],
+        )
+
+    def test_a_browser_may_send_the_pass_from_another_site(self) -> None:
+        asked = {"Origin": TESTING, "Access-Control-Request-Method": "GET", "Access-Control-Request-Headers": "authorization"}
+        answer = self.opener.options(f"{self.base_url()}/client-bar", headers=asked)
+        self.assertEqual((answer.status_code, answer.text), (204, ""))
+        self.assertEqual(answer.headers["Access-Control-Allow-Headers"], "Authorization")
+
+    def test_a_forged_expired_or_borrowed_pass_reads_as_ended(self) -> None:
+        good = client_bar.sign_pass(self.review)
+        env = self.env(su=True)
+        expired = hash_sign(env, client_bar.BAR_SCOPE, self.review.id, expiration=timedelta(seconds=-1))
+        borrowed = hash_sign(env, "another-purpose", self.review.id, expiration_hours=1)
+        for signed in ("", "x", "not a pass", good[:-4] + "AAAA", expired, borrowed):
+            with self.subTest(signed=signed[:12]):
+                answer = self._ask(signed)
+                self.assertEqual((answer.status_code, answer.json()), (200, {"version": 1, "stage": "ended"}))
+
+    def test_a_pass_cannot_decide_or_open_the_window(self) -> None:
+        signed = {"Authorization": f"Bearer {client_bar.sign_pass(self.review)}"}
+        window = f"/release-reviews/{self.review.id}"
+        for path, data in ((window, None), (f"{window}/decision", {"decision": "accept"})):
+            answer = self.url_open(path, data=data, headers=signed, allow_redirects=False)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+            self.assertNotEqual(answer.status_code, 200)
+        self.env.invalidate_all()
+        self.assertFalse(self.review.decision)
+
+    def test_live_is_said_only_while_the_released_site_is_seen_answering(self) -> None:
+        row = self._accept(Stands.WORKING, release_switch_sent=True)
+        self.assertEqual(self._shown()["stage"], "going")
+        row.write({"stands": "done", "release_verdict": "committed", "ended_at": self._ago(minutes=1)})
+        self._see(Outcome.HEALTHY, self._ago(minutes=2))
+        self.assertEqual(self._shown()["stage"], "going")
+        self._see(Outcome.HEALTHY, self._ago(seconds=5))
+        shown = self._shown()
+        self.assertEqual((shown["stage"], datetime.fromisoformat(shown["at"]).replace(tzinfo=None)), ("live", row.ended_at))
+        row.ended_at = self._ago(minutes=30)
+        for outcome, checked in ((Outcome.DOWN, self._ago(seconds=5)), (Outcome.HEALTHY, self._ago(minutes=5))):
+            self._see(outcome, checked)
+            self.assertEqual(self._shown()["stage"], "waiting")
+        self._see(Outcome.HEALTHY, self._ago(seconds=5))
+        address = str(self.product.public_address)
+        self.product.sudo().public_address = "https://new.bikes.example"
+        self.assertEqual(self._shown()["stage"], "waiting")
+        self.product.sudo().public_address = address
+        self.assertEqual(self._shown()["stage"], "live")
+        later = self._request("production", BASELINE, stands="working")
+        for stands in ("working", "failed"):
+            later.stands = stands
+            self.assertEqual(self._shown()["stage"], "ended")
+
+    def test_the_old_version_is_claimed_only_while_it_is_seen_answering(self) -> None:
+        row = self._accept(Stands.FAILED, release_verdict="none", ended_at=self._ago(minutes=1))
+        self.assertEqual(self._shown()["stage"], "waiting")
+        self._see(Outcome.HEALTHY, self._ago(seconds=5))
+        self.assertEqual(self._shown()["stage"], "failed")
+        row.write({"release_verdict": "committed", "release_switch_sent": True})
+        self.assertEqual(self._shown()["stage"], "waiting")
+
+    def test_a_release_parked_partway_is_not_going_live(self) -> None:
+        later = self._ago(hours=-3)
+        row = self._accept(Stands.WORKING, waiting_for="Release window", retry_at=later, saved_error="Waiting for release hours.")
+        shown = self._shown()
+        self.assertEqual((shown["stage"], datetime.fromisoformat(shown["at"]).replace(tzinfo=None)), ("scheduled", later))
+        self.product.releases_held = True
+        self.assertEqual(self._shown()["stage"], "waiting")
+        self.product.releases_held = False
+        row.retry_at = self._ago(minutes=1)
+        self.assertEqual(self._shown()["stage"], "waiting")
+        row.write({"waiting_for": "Director", "retry_at": False, "saved_error": "Releases are on hold."})
+        self.assertEqual(self._shown()["stage"], "waiting")
+
+    def test_the_bar_never_describes_a_build_testing_no_longer_runs(self) -> None:
+        self.assertTrue(self._shown()["changes"])
+        self._request("testing", BASELINE, release_verdict="committed", ended_at=self._ago(minutes=1))
+        self.assertEqual(self._shown()["stage"], "ended")
+        self._accept(Stands.WAITING)
+        self.assertEqual(self._shown()["changes"], [])
+        sent = self._open(self.client, f"/release-reviews/{self.review.id}/testing")
+        self.assertEqual(urlsplit(sent.headers["Location"]).path, f"/release-reviews/{self.review.id}")
+        self.assertNotIn(TESTING, sent.headers["Location"])
+
+    def test_a_site_without_the_odoo_banner_opens_the_release_page(self) -> None:
+        self.product.sudo().description = {"database": {"image": "postgres:18"}}
+        sent = self._open(self.client, f"/release-reviews/{self.review.id}/testing")
+        self.assertEqual(urlsplit(sent.headers["Location"]).path, f"/release-reviews/{self.review.id}")
+
+    def test_a_testing_address_with_a_path_still_matches_the_browser(self) -> None:
+        self.product.sudo().testing_address = "https://Testing.Bikes.example:443/shop/"
+        self.assertEqual(self._ask(client_bar.sign_pass(self.review)).headers["Access-Control-Allow-Origin"], TESTING)
+        sent = self._open(self.client, f"/release-reviews/{self.review.id}/testing")
+        self.assertTrue(sent.headers["Location"].startswith(f"{TESTING}/environment_banner/review#"))
+
+    def test_the_bar_ends_with_the_review(self) -> None:
+        changes: tuple[dict[str, Any], ...] = (
+            {"decision": "reject", "reason": "Wrong bike"},
+            {"invited_at": self._ago(hours=25)},
+            {"client_id": self.other["partner_id"].id},
+            {"temporary_hotfix": True},
+        )
+        for change in changes:
+            before = {name: self.review[name] for name in change}
+            with self.subTest(change=change):
+                self.review.write(change)
+                self.assertEqual(self._shown(), {"version": 1, "stage": "ended"})
+            self.review.write({name: getattr(value, "id", value) for name, value in before.items()})
