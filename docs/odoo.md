@@ -415,7 +415,7 @@ A seat asks who is waiting on the products it holds with `POST /json/2/launchpla
 `POST /json/2/launchplane.assistant.wait/answer` with `{"ids": [<id>], "read": <read>, "text": "<answer>"}` posts plain text in the same chat as the House Assistant. It takes a few seconds, because the site's own Odoo posts it.
 
 - If the person wrote again after the seat read the chat, nothing is posted. Read it again first.
-- Sending the same answer twice posts it once. The second reply says `"posted": false`.
+- Sending an answer again never posts a second one. If the reply was lost, ask who is waiting: a person no longer listed has their answer.
 - An answer that looks like it holds a secret is refused.
 - A sleeping preview is woken, and the reply says to try again in a minute.
 - A seat reaches only people who wait on products it holds. Once a chat is answered, it is closed to seats until the person writes again.

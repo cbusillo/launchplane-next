@@ -51,7 +51,7 @@ def read_waits(host: ContainerHost, database: str, written_from: datetime) -> li
 
 
 CHAT: Final = """SELECT coalesce(json_agg(newest ORDER BY id), '[]')
-  FROM (SELECT m.id, p.name AS who, m.author_id = a.res_id AS answers, coalesce(m.body, '') AS body,
+  FROM (SELECT m.id, coalesce(p.name, 'Someone') AS who, m.author_id = a.res_id AS answers, coalesce(m.body, '') AS body,
                to_char(m.create_date, 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS at,
                (SELECT count(*) FROM message_attachment_rel file WHERE file.message_id = m.id) AS files
           FROM ir_model_data a

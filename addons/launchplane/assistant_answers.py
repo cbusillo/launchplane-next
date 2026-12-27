@@ -29,6 +29,7 @@ REFUSALS: Final = {
     Answered.CHANGED: "They wrote again. Read the chat, then answer.",
     Answered.GONE: "This chat is no longer on the site.",
 }
+ALREADY_ANSWERED: Final = "This person already has an answer."
 
 
 class AnsweredWait(models.Model):
@@ -39,7 +40,9 @@ class AnsweredWait(models.Model):
         try:
             reply = call_operation(self.env, "house_assistant", {"wait": self.ids[0], **arguments}, seconds=seconds)
         except OperationsUnavailable as error:
-            raise UserError(_lt("Launchplane could not confirm this. Read the chat before trying again.")) from error
+            raise UserError(
+                _lt("No reply from the site. Ask who is waiting: a person no longer listed has their answer.")
+            ) from error
         body = cast(dict[str, Any], reply.body)
         if reply.status != HTTPStatus.OK:
             raise UserError(str(body["error"]))
@@ -79,7 +82,7 @@ def describe_message(message: ChatMessage) -> dict[str, JsonValue]:
 
 def describe_chat(wait: AssistantWait, messages: list[ChatMessage]) -> dict[str, JsonValue]:
     said: list[JsonValue] = [describe_message(message) for message in messages]
-    return {**describe_wait(wait), "note": A_QUESTION, "read": messages[-1].id if messages else None, "messages": said}
+    return {**describe_wait(wait), "note": A_QUESTION, "read": messages[-1].id, "messages": said}
 
 
 def house_assistant(env: api.Environment, arguments: dict[str, JsonValue]) -> Reply:
@@ -94,7 +97,10 @@ def house_assistant(env: api.Environment, arguments: dict[str, JsonValue]) -> Re
     try:
         with open_site(lane) as site:
             if type(read) is not int or not isinstance(text, str):
-                return Reply(status=HTTPStatus.OK, body=describe_chat(wait, read_chat(site.host, site.database, chat)))
+                messages = read_chat(site.host, site.database, chat)
+                if not messages or messages[-1].answers:
+                    return Reply(status=HTTPStatus.CONFLICT, body={"error": ALREADY_ANSWERED})
+                return Reply(status=HTTPStatus.OK, body=describe_chat(wait, messages))
             odoo = RequestStore.description(lane["product_id"]).odoo
             if not odoo:
                 raise ValueError("The product no longer describes an Odoo site.")
