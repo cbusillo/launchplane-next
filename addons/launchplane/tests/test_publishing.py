@@ -682,6 +682,18 @@ class TestPublishing(TransactionCase):
         self.store.leave_open(taken.attempt, "The backup server did not answer.", waiting_for="Storage operator")
         self.assertEqual((fresh.stands, fresh["replaced_by_id"]), ("replaced", newer))
 
+    def test_a_person_who_changes_their_mind_or_retired_testing_does_not_confuse_the_pass(self) -> None:
+        self._released()
+        moved = records(self.env, store.MoveRequest).browse(self.event_move("testing").id)
+        self._pass_ran(moved, Stands.DONE)
+        self._follow(git_host.Update(7, self.image), LaneReading("site", "testing", LaneRoute(None, None)))
+        self.assertEqual(self._testing_moves(), moved)
+        asked = self.store.admit(Asked(product="site", lane="testing", work=Work.REFRESH), self.env.uid, "mistake")
+        self.store.cancel(asked.id, self.env.uid)
+        self._follow(git_host.Update(7, self.image), self._serving(self.image, str(moved.generation)))
+        fresh = self._testing_moves()[-1:]
+        self.assertEqual((fresh.stands, fresh["asked_by_id"].id), ("waiting", False))
+
     def test_a_version_already_live_and_a_product_never_released_take_no_backup(self) -> None:
         self._released()
         released = records(self.env, store.MoveRequest).search([("product_id", "=", self.site.id), ("lane", "=", "production")])

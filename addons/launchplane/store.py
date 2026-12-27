@@ -332,6 +332,10 @@ class EventUnchanged(Exception):
     pass
 
 
+class AlreadyServing(EventUnchanged):
+    pass
+
+
 class PreviewPaused(EventUnchanged):
     def __init__(self, newer_build: bool) -> None:
         self.newer_build = newer_build
@@ -451,8 +455,9 @@ def awaits_fresh_data(env: api.Environment, product: ProductRecord, build: str, 
     if moved.build != build or busy or not switches:
         return False
     ended = fields.Domain([("work", "=", Work.REFRESH), ("stands", "in", [Stands.DONE, Stands.FAILED, Stands.CANCELLED])])
-    since = requests.search(on_testing & ended & fields.Domain("ended_at", ">=", max(switches)))
-    return not any(started_at(row) >= max(switches) for row in since)
+    ended &= fields.Domain("ended_at", ">=", max(switches))
+    since = requests.search(on_testing & ended).filtered(lambda row: row["attempt_ids"] or automatic_request(row))
+    return not any(row.stands == Stands.DONE or started_at(row) >= max(switches) for row in since)
 
 
 def preview_update_failed(env: api.Environment, product: int, change: int, build: str) -> bool:
@@ -530,7 +535,7 @@ def check_event(
     ):
         proof = requests.search(domain & fields.Domain("generation", "=", serving.generation), limit=1)
         if proof and (testing or str(proof.run) == str(publication.run)):
-            raise EventUnchanged()
+            raise AlreadyServing()
     if PREVIEW.fullmatch(asked.lane):
         if last.stands == Stands.CANCELLED and (last.run, last.build) == (str(publication.run), publication.build):
             raise EventUnchanged()

@@ -33,6 +33,7 @@ from .hosts import lane_host
 from .reports import Product
 from .requests import PREVIEW, MoveRequest, records
 from .store import (
+    AlreadyServing,
     EventAdmission,
     EventUnchanged,
     PreviewPaused,
@@ -204,7 +205,7 @@ def admit_event(
                 product_id,
                 event=EventAdmission(publication, read_lane),
             )
-        except EventUnchanged:
+        except AlreadyServing:
             if publication and lane == "testing":
                 store.load_fresh_data(product, product_id, publication.build)
             raise
