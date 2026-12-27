@@ -1,5 +1,6 @@
+import os
 from contextlib import nullcontext
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from http import HTTPStatus
 from pathlib import Path
@@ -18,7 +19,6 @@ from launchplane.act import run_update
 from launchplane.docker_answers import CommandResult
 from launchplane.git_host import (
     Change,
-    CheckedChange,
     Commit,
     GitHostError,
     MergeFixture,
@@ -26,6 +26,8 @@ from launchplane.git_host import (
     MergeReadiness,
     MergeRefused,
     Publication,
+    RepositoryIdentity,
+    merge_fixture,
 )
 from launchplane.instance import DataSetUse, LaneBuild
 from launchplane.judge import Condition, Work
@@ -78,14 +80,13 @@ class TestMerges(TransactionCase):
         )
         self.host = Mock(spec=MergeHost)
         self.host.target = "main"
-        self.host.fixture = FIXTURE
+        self.host.identity = FIXTURE
         self.host.change.return_value = CHANGE
         self.host.commit.return_value = Commit(CANDIDATE, TREE, (BASE, HEAD))
         self.host.preview.return_value = Publication(1, 1, BUILD)
         self.host.merge_base.return_value = BASE
         self.host.same_change.return_value = True
         self.host.checks_passed.return_value = True
-        self.host.candidate_publication.return_value = CheckedChange(Commit(CANDIDATE, TREE, (BASE, HEAD)), Publication(1, 1, BUILD))
         self.receipts = records(self.env, merges.MergeReceipt)
         self.request = SimpleNamespace(session=SimpleNamespace(uid=self.admin.ids[0]), httprequest=SimpleNamespace(headers={}))
         TestCase.enterContext(self, patch.object(self.env.registry, "cursor", return_value=nullcontext(self.env.cr)))
@@ -93,6 +94,7 @@ class TestMerges(TransactionCase):
         for target, value in (
             ("merge_fixture", Mock(return_value=FIXTURE)),
             ("fixture_host", Mock(return_value=nullcontext(self.host))),
+            ("review_host", Mock(return_value=nullcontext(self.host))),
             ("current", self.request),
             ("http", SimpleNamespace(request=self.request)),
         ):
@@ -139,6 +141,72 @@ class TestMerges(TransactionCase):
         result = merges.prepare_client_review(self.env(user=self.admin.ids[0], su=False), FIXTURE.product, CHANGE.number)
         self.assertIsNone(result.review)
         self.assertEqual(result.status, HTTPStatus.CONFLICT)
+
+    def test_production_asks_and_records_answers_for_each_registered_product_but_never_merges(self) -> None:
+        client = self._assign_client()
+        other = replace(SOURCE, repository="fixture/shop")
+        shop = self.product.copy({"name": "shop", "description": {"publisher": asdict(other)}})
+        shop_host = Mock(spec=MergeHost, identity=RepositoryIdentity(repository=other.repository, repository_id=43))
+        for answer in ("change", "preview", "merge_base", "same_change"):
+            getattr(shop_host, answer).return_value = getattr(self.host, answer).return_value
+        hosts_by_name = {SOURCE.repository: self.host, other.repository: shop_host}
+
+        def open_host(repository: str, _known_id: int | None = None) -> nullcontext[Mock]:
+            return nullcontext(hosts_by_name[repository])
+
+        with (
+            patch.dict(os.environ, {"PLATFORM_INSTANCE": "prod"}),
+            patch.object(merges, "merge_fixture", merge_fixture),
+            patch.object(merges, "review_host", side_effect=open_host),
+            patch.object(merges, "read_preview", return_value=PreviewReading(BUILD)),
+        ):
+            for product, approve in ((self.product, True), (shop, False)):
+                self.request.session.uid = self.admin.ids[0]
+                admin = self.env(user=self.admin.ids[0], su=False)
+                asked = merges.prepare_client_review(admin, str(product.name), CHANGE.number)
+                if asked.review is None:
+                    raise AssertionError(asked.reason)
+                review = self.receipts.browse(asked.review)
+                self.assertEqual(review["product_id"], product)
+                self.assertEqual(merges.run(admin, str(product.name), CHANGE.number).review, review.id)
+                self._decide(client, review, approve=approve)
+                self.assertEqual(bool(review["approved_by_id"]), approve)
+                self.assertEqual(bool(review["declined_by_id"]), not approve)
+                self.request.session.uid = self.admin.ids[0]
+                after = merges.run(admin, str(product.name), CHANGE.number, HEAD)
+                self.assertEqual(after.status, HTTPStatus.CONFLICT)
+                self.assertEqual(HEAD[:12] in after.reason, approve)
+        self.host.merge.assert_not_called()
+        shop_host.merge.assert_not_called()
+
+    def test_products_sharing_a_repository_keep_each_clients_own_review(self) -> None:
+        self._assign_client()
+        first = self._open_review()
+        neighbor = review_client(self.env, "neighbor-review-fixture")
+        shop = self.product.copy({"name": "shop", "client_id": neighbor["partner_id"].id})
+        admin = self.env(user=self.admin.ids[0], su=False)
+        with patch.object(merges, "read_preview", return_value=PreviewReading(BUILD)):
+            second = merges.prepare_client_review(admin, str(shop.name), CHANGE.number)
+        self.assertNotEqual(second.review, first.id)
+        self.assertFalse(first.finished)
+        self.assertEqual(merges.run(admin, FIXTURE.product, CHANGE.number).review, first.id)
+
+    def test_a_behind_change_never_borrows_another_repositorys_checks(self) -> None:
+        self._assign_client()
+        self.host.change.return_value = replace(CHANGE, readiness=MergeReadiness.BEHIND)
+        other = replace(SOURCE, repository="fixture/other")
+        self.product.write({"description": {"publisher": asdict(other)}})
+        result = merges.prepare_client_review(self.env(user=self.admin.ids[0], su=False), FIXTURE.product, CHANGE.number)
+        self.assertIsNone(result.review)
+        self.host.checks_passed.assert_not_called()
+
+    def test_production_never_asks_about_a_behind_change_whose_checks_it_cannot_read(self) -> None:
+        self._assign_client()
+        self.host.change.return_value = replace(CHANGE, readiness=MergeReadiness.BEHIND)
+        with patch.dict(os.environ, {"PLATFORM_INSTANCE": "prod"}), patch.object(merges, "merge_fixture", merge_fixture):
+            result = merges.prepare_client_review(self.env(user=self.admin.ids[0], su=False), FIXTURE.product, CHANGE.number)
+        self.assertIsNone(result.review)
+        self.assertEqual(result.next_actor, "Change author")
 
     def test_a_bots_change_asks_the_director_instead_of_waiting_for_a_preview(self) -> None:
         self._assign_client()
@@ -369,9 +437,8 @@ class TestMerges(TransactionCase):
             other = merges.prepare_client_review(admin, FIXTURE.product, later.number)
             if other.review is None:
                 raise AssertionError(other.reason)
-            self.assertEqual(
-                self._decide(client, merges.current_review(self.env, FIXTURE.repository_id, later.number)).outcome, "approved"
-            )
+            waiting = merges.current_review(self.env, self.product, later.number, FIXTURE.repository_id)
+            self.assertEqual(self._decide(client, waiting).outcome, "approved")
         self.request.session.uid = self.admin.ids[0]
         self.host.change.side_effect = [later, replace(later, merged=True, candidate=LANDED)]
         self.host.landed.return_value = Commit(LANDED, TREE, (BASE, HEAD))
@@ -417,7 +484,7 @@ class TestMerges(TransactionCase):
         self.assertEqual(self._merge(new.head).status, HTTPStatus.CONFLICT)
         self.host.merge.assert_not_called()
         self.host.commit.return_value = Commit(CANDIDATE, TREE, (new.base, new.head))
-        self.host.candidate_publication.return_value = CheckedChange(self.host.commit.return_value, Publication(2, 1, "new"))
+        self.host.preview.return_value = Publication(2, 1, "new")
         self.host.merge.side_effect = MergeRefused("Git host refused.")
         self.assertEqual(self._merge(new.head).status, HTTPStatus.CONFLICT)
         self.host.merge.side_effect = None
@@ -519,11 +586,17 @@ class TestMerges(TransactionCase):
         self.assertFalse(merges.admin_session(self.env(user=self.admin.ids[0], su=False)))
         self.host.merge.assert_not_called()
 
-    def test_build_of_a_different_test_merge_waits_even_if_host_is_green(self) -> None:
-        self.host.candidate_publication.return_value = None
+    def test_a_change_without_its_own_verified_build_waits_even_if_host_is_green(self) -> None:
+        self.host.preview.return_value = None
         result = merges.run(self.env(user=self.admin.ids[0], su=False), FIXTURE.product, 42, HEAD, "Internal")
-        self.assertEqual(result.status, HTTPStatus.CONFLICT)
-        self.assertIn("build manifest for this test merge", result.reason)
+        self.assertEqual((result.status, result.next_actor), (HTTPStatus.CONFLICT, "CI"))
+        self.host.merge.assert_not_called()
+
+    def test_a_merge_that_would_land_other_files_than_the_change_waits(self) -> None:
+        commits = {CANDIDATE: Commit(CANDIDATE, "f" * 40, (BASE, HEAD)), HEAD: Commit(HEAD, TREE, (BASE,))}
+        self.host.commit.side_effect = commits.__getitem__
+        result = merges.run(self.env(user=self.admin.ids[0], su=False), FIXTURE.product, 42, HEAD, "Internal")
+        self.assertEqual((result.status, result.next_actor), (HTTPStatus.CONFLICT, "Change author"))
         self.host.merge.assert_not_called()
 
     def test_merge_uses_the_checked_candidate_after_mergeability_settles(self) -> None:
@@ -533,7 +606,7 @@ class TestMerges(TransactionCase):
         result = merges.run(self.env(user=self.admin.ids[0], su=False), FIXTURE.product, 42, HEAD, "Internal")
         self.assertEqual(result.landed, LANDED, result.reason)
         self.host.rules.assert_called_once_with(BASE)
-        self.host.candidate_publication.assert_called_once_with(SOURCE, CHANGE, Commit(CANDIDATE, TREE, (BASE, HEAD)), preview=False)
+        self.host.preview.assert_called_once_with(SOURCE, CHANGE)
         self.host.merge.assert_called_once_with(CHANGE)
 
     def test_merge_waits_when_the_reread_is_still_unknown(self) -> None:
@@ -768,7 +841,14 @@ class TestPreviewReview(HttpCase):
     def _review_fixture(self, login: str) -> merges.MergeReceipt:
         client = review_client(self.env, login)
         partner = client["partner_id"].id
-        product = records(self.env, Product).create({"name": FIXTURE.product, "client_id": partner, "responsible_id": self.env.uid})
+        product = records(self.env, Product).create(
+            {
+                "name": FIXTURE.product,
+                "client_id": partner,
+                "responsible_id": self.env.uid,
+                "description": {"publisher": asdict(SOURCE)},
+            }
+        )
         return records(self.env, merges.MergeReceipt).create(
             {
                 "repository": str(FIXTURE.repository_id),
@@ -793,8 +873,7 @@ class TestPreviewReview(HttpCase):
         host = MergeHost(Mock(), FIXTURE)
         pull: dict[str, object] = {"number": CHANGE.number, "base": {"repo": {"id": FIXTURE.repository_id}}, "head": {"sha": HEAD}}
         with (
-            patch.object(merges, "merge_fixture", return_value=FIXTURE),
-            patch.object(merges, "fixture_host", return_value=nullcontext(host)),
+            patch.object(merges, "review_host", return_value=nullcontext(host)),
             patch.object(host, "read", return_value=pull) as read,
         ):
             note = "Open the order <details>."
@@ -848,10 +927,9 @@ class TestPreviewReview(HttpCase):
         review = self._review_fixture(login)
         path = f"/change-reviews/{review.id}"
         self.authenticate(login, login)  # pyright: ignore[reportUnknownMemberType]
-        host = Mock(spec=MergeHost)
+        host = Mock(spec=MergeHost, identity=FIXTURE)
         with (
-            patch.object(merges, "merge_fixture", return_value=FIXTURE),
-            patch.object(merges, "fixture_host", return_value=nullcontext(host)),
+            patch.object(merges, "review_host", return_value=nullcontext(host)),
             patch.object(merges, "read_preview", return_value=PreviewReading(BUILD)),
         ):
             form = {"csrf_token": self.csrf_token(), "head": HEAD, "build": BUILD}
