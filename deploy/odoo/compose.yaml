@@ -79,6 +79,7 @@ services:
       - operations:/run/launchplane-operations
       - *host_backups
       - ./private/alerts:/run/secrets/launchplane-alerts:ro
+      - ./private/mail:/run/secrets/launchplane-mail:ro
       - *reader
       - ./private/merge-fixture:/run/launchplane/merge:ro
     env_file:
