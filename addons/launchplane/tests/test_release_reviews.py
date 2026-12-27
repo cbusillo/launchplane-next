@@ -53,6 +53,7 @@ from launchplane.act import (
 from launchplane.adoption import Adoption, LegacyPart, RestartPolicy
 from launchplane.backup import FRESHNESS, BackupFacts, Snapshot
 from launchplane.container_host import ContainerHost
+from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, DockerVolumeSummary, data_sets_from
 from launchplane.guest_backup import GuestBackup, GuestBackupError, GuestBackupTaskFailed, GuestSnapshotPending
 from launchplane.host_backup import BackupRefusal
@@ -148,6 +149,7 @@ from ..backups import (
     receipt,
 )
 from ..boundary import process_secrets
+from ..control_request import begin_control_request, finish_control_request
 from ..controllers import current
 from ..home import HomeProduct, LaneCheck, Observed, request_problem
 from ..hosts import Host
@@ -368,6 +370,64 @@ class TestReleaseReviews(HttpCase):
         shown = window.text_content()
         self.assertIn("as soon as you accept", shown)
         self.assertIn("offline", shown)
+
+    def test_control_release_finishes_the_original_request_after_a_lost_reply(self) -> None:
+        product = self.product
+        product.name = CONTROL_PRODUCT
+        product.production_use = PRELAUNCH
+        previous = records(self.env, MoveRequest).create(
+            {
+                "product": CONTROL_PRODUCT,
+                "product_id": product.id,
+                "lane": "production",
+                "work": Work.MOVE,
+                "build": BASELINE,
+                "stands": Stands.DONE,
+            }
+        )
+        description = self.store.description(product)
+        original = self.production_source.model_copy(
+            update={
+                "product": CONTROL_PRODUCT,
+                "generation": previous.generation,
+                "settings_revision": description.settings_revision,
+            },
+        )
+        request = begin_control_request(self.store, self.env, original, BUILD, 22)
+        self.assertEqual(begin_control_request(self.store, self.env, original, BUILD, 22), request)
+        with self.assertRaises(Refused):
+            begin_control_request(self.store, self.env, original, BASELINE, 23)
+        self.assertIsNone(self.store.take_up(request.number))
+        self.assertNotIn(request.number, [entry.id for entry in self.store.next_up()])
+        row = records(self.env, MoveRequest).browse(request.number)
+        self.assertEqual(row.stands, Stands.WORKING)
+
+        move = MoveResult(
+            product=CONTROL_PRODUCT,
+            lane="production",
+            build=BUILD,
+            web_address=instance.web_address_of(CONTROL_PRODUCT, "production"),
+            outcome=Outcome.SWITCHED,
+            container_receiving_visitors="control-candidate",
+            data_set=original.data_set,
+        )
+        facts = self.snapshot.facts.model_copy(
+            update={"product": CONTROL_PRODUCT, "generation": request.generation, "release_build": BUILD},
+        )
+        archive = replace(self.snapshot, facts=facts)
+        self.assertEqual(
+            finish_control_request(self.store, self.env, request.generation, move, Verdict.COMMITTED, archive), request.number
+        )
+        self.assertEqual(
+            finish_control_request(self.store, self.env, request.generation, move, Verdict.COMMITTED, archive), request.number
+        )
+        self.assertEqual(row.stands, Stands.DONE)
+        different = move.model_copy(update={"container_receiving_visitors": "unrelated-container"})
+        with self.assertRaises(Refused):
+            finish_control_request(self.store, self.env, request.generation, different, Verdict.COMMITTED, archive)
+        self.assertEqual(row["saved_answer"]["control_backup"], archive.name)
+        self.assertEqual(row["saved_answer"]["control_snapshot"], facts.snapshot_name)
+        self.assertEqual(records(self.env, MoveRequest).search_count([("product", "=", CONTROL_PRODUCT)]), 2)
 
     def test_the_card_says_the_old_version_runs_only_when_the_release_recorded_that(self) -> None:
         closed = datetime.now(UTC).replace(tzinfo=None, microsecond=0)

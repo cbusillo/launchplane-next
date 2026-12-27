@@ -2,6 +2,7 @@ import re
 from typing import Final
 
 PRODUCT: Final = "launchplane"
+CONTROL_ACTOR: Final = "Launchplane control host"
 RELEASES_ITSELF: Final = "Launchplane updates itself."
 DIGEST: Final = re.compile(r"sha256:[0-9a-f]{64}")
 

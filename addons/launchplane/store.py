@@ -20,8 +20,8 @@ from launchplane.act import DATA_UPDATE_EXIT, NeedsOperator, ReleaseRecoveryWait
 from launchplane.adoption import Adoption
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.container_host import position_at_switch
+from launchplane.control_release import CONTROL_ACTOR, RELEASES_ITSELF, is_control
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
-from launchplane.control_release import RELEASES_ITSELF, is_control
 from launchplane.docker_answers import inventory_time_left
 from launchplane.git_host import GitHostError, NotABuild
 from launchplane.host_backup import BackupRefusal
@@ -432,6 +432,10 @@ def preview_update_failed(env: api.Environment, product: int, change: int, build
 
 def active_lane_request_domain(product: str, lane: str) -> fields.Domain:
     return fields.Domain([("product", "=", product), ("lane", "=", lane), ("stands", "in", [Stands.WORKING, Stands.WAITING])])
+
+
+def is_host_control_request(row: MoveRequest) -> bool:
+    return (row.product, row.lane, row.work, row.asked_by) == (CONTROL_PRODUCT, "production", Work.MOVE, CONTROL_ACTOR)
 
 
 def check_event_requests(active: MoveRequest) -> None:
@@ -1788,7 +1792,7 @@ class RequestStore:
             rows = records(env, MoveRequest).search([*self.on_host(), ("stands", "in", ["working", "waiting"])], order="id")
             now = datetime.now(UTC).replace(tzinfo=None)
             heads = [next_on_lane(lane) for lane in rows.grouped(lambda r: (r.product, r.lane)).values()]
-            ready = [row for row in heads if self.ready_for_turn(row, now)]
+            ready = [row for row in heads if not is_host_control_request(row) and self.ready_for_turn(row, now)]
             ready.sort(key=lambda row: (row.retry_at or row["create_date"], row.id))
             return [as_request(row) for row in ready]
 
@@ -1825,7 +1829,7 @@ class RequestStore:
     def take_up(self, request: int) -> Taken | None:
         with self.transaction() as env:
             row = records(env, MoveRequest).browse(request)
-            if another_production_request_goes_first(row):
+            if is_host_control_request(row) or another_production_request_goes_first(row):
                 return None
             waiting_for = None
             if row.agent_move and row.stands == Stands.WAITING:
