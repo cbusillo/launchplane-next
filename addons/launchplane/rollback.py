@@ -26,7 +26,6 @@ from .moves import (
     release_work,
     retry_committed_release,
     retry_rollback,
-    set_aside_unopened_releases,
 )
 from .operations import Reply, forward_operation
 from .people import is_director
@@ -215,7 +214,6 @@ def keep_rollback(
             raise ReviewNotReady("Waiting for the production lane worker to finish.", "Lane worker")
         if blocker := rollback_blocker(review, original, rejected_hotfix=rejection is not None):
             raise lane_work_wait(blocker, env)
-        set_aside_unopened_releases(product)
         check_original(
             original,
             str(reading.active.generation),

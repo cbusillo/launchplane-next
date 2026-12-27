@@ -50,7 +50,6 @@ from .people import can_hold_testing, can_operate, can_work_on, is_director
 from .reports import Product as ProductRecord
 from .requests import (
     LANE_WORK,
-    UNOPENED_RELEASE,
     MoveRequest,
     is_disposable_copy_operation,
     is_routine_lane,
@@ -323,13 +322,6 @@ def keep_held_releases(pending: MoveRequest) -> MoveRequest:
     return pending - held
 
 
-# A hotfix or a rollback goes ahead of a release that has not opened, so it cannot open over them later.
-def set_aside_unopened_releases(product: ProductRecord) -> None:
-    waiting = records(product.env, MoveRequest).search(fields.Domain("product_id", "=", product.id) & UNOPENED_RELEASE)
-    lock_requests(waiting)
-    waiting.filtered(is_unopened_release).record_end(Stands.REPLACED)
-
-
 def admit_accepted(
     store: RequestStore,
     review: ReleaseReview,
@@ -343,8 +335,6 @@ def admit_accepted(
     from .release_reviews import require_no_failed_copy
 
     pending = review_work(review, lock=True)
-    if not asked:
-        set_aside_unopened_releases(review["product_id"])
     if hold_revision:
         if blocker := keep_held_releases(pending)[:1]:
             raise Refused(f"Request {blocker.id} is still waiting or working. Check it before starting the hotfix.")
