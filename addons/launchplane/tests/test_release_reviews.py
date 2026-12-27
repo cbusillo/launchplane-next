@@ -397,7 +397,7 @@ class TestReleaseReviews(HttpCase):
     def test_control_release_finishes_the_original_request_after_a_lost_reply(self) -> None:
         original = self._serving_control()
         request = control_request.begin_control_request(self.store, self.env, original, BUILD, 22)
-        payload = {
+        payload: dict[str, JsonValue] = {
             "original": original.model_dump(mode="json") | {"settings_revision": original.settings_revision},
             "run": 22,
             "build": BUILD,
