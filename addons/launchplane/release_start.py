@@ -31,7 +31,7 @@ from .recovery import (
 )
 from .release_reviews import REVIEW_LIMIT, last_switch, review_expired
 from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
-from .requests import MoveRequest, records, release_bound
+from .requests import MoveRequest, records
 from .reviews import RELEASE_REJECTED, ReleaseReview, current_review, has_standing_acceptance
 from .store import RequestStore, automatic_request, is_testing_held, last_testing_move, was_review_testing_replaced
 
@@ -123,11 +123,6 @@ def on_release_lanes(product: Product) -> fields.Domain:
     return fields.Domain([("product_id", "=", product.id), ("lane", "in", RELEASE_LANES)])
 
 
-def gives_way(row: MoveRequest) -> bool:
-    queued = row.lane == "testing" and row.stands == Stands.WAITING and not row["attempt_ids"]
-    return bool(queued and row.agent_move and not release_bound(row))
-
-
 def passed_on_testing(product: Product, build: str, check: LaneCheck | None) -> bool:
     active = check.active if check and check.serving and not check.lane.unfit else None
     if active is None or active.build != build or active.other_image:
@@ -163,17 +158,9 @@ def held_off_testing(product: Product) -> dict[str, object]:
 
 
 def on_its_way(product: Product, build: str, active: InstanceAnswer) -> dict[str, object]:
-    testing = records(product.env(su=True), MoveRequest).search(
-        [("product_id", "=", product.id), ("lane", "=", "testing")], order="id"
-    )
-    ahead = testing.filtered(lambda row: row.stands in ACTIVE)
-    if asked := ahead.filtered(lambda row: not automatic_request(row))[:1]:
-        return {"blocked": f"A new version waits. {asked['work_progress']}", "request_id": asked.id}
-    if ahead:
-        return {"blocked": moving_line(ahead[:1]), "request_id": ahead[:1].id}
     if active.build != build:
         return {"blocked": f"The new version isn't on Testing yet. {product.sudo().testing_refused or ''}".strip()}
-    serving = testing.filtered(lambda row: row.generation == active.generation)
+    serving = records(product.env(su=True), MoveRequest).search([("generation", "=", active.generation)], limit=1)
     return {"blocked": "The new version isn't working on Testing.", "request_id": serving.id}
 
 
@@ -191,8 +178,7 @@ def offer(product: Product, live: LiveVersion, update: Update) -> dict[str, obje
 
 def waiting_work(product: Product) -> dict[str, object]:
     unfinished = on_release_lanes(product) & fields.Domain("stands", "in", ACTIVE)
-    active = records(product.env, MoveRequest).search(unfinished, order="lane, id desc")
-    if pending := active.filtered(lambda row: not gives_way(row))[:1]:
+    if pending := records(product.env, MoveRequest).search(unfinished, order="lane, id desc", limit=1):
         return {"blocked": moving_line(pending), "request_id": pending.id}
     return {}
 

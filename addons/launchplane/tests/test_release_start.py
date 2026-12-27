@@ -353,12 +353,15 @@ class TestReleaseStart(HttpCase):
             self._request(self.site, "production", release_verdict="committed", ended_at=fields.Datetime.now())  # pyright: ignore[reportUnknownMemberType]
             self.assertFalse(self._open(self.site)["blocked"])
 
-    def test_a_parked_automatic_testing_move_gives_way_to_a_person(self) -> None:
+    def test_no_offer_while_any_work_waits_for_testing(self) -> None:
         with self._live(self.site):
-            parked = self._request(self.site, "testing", stands="waiting", agent_move=True)
+            for work, build in ((Work.MOVE, BASELINE), (Work.REFRESH, False)):
+                with self.subTest(work=work):
+                    waiting = self._request(self.site, "testing", work=work, build=build, stands="waiting", agent_move=True)
+                    self.assertEqual(self._not_ready(self.site)["site_update_request"], waiting.id)
+                    waiting.stands = "done"
+                    self.env.flush_all()
             self.assertFalse(self._open(self.site)["blocked"])
-            parked.saved_release_changes = "A seat asked for this one"
-            self.assertEqual(self._top_line(self.site)["site_update_request"], parked.id)
 
     def test_a_version_is_ready_only_when_testing_runs_that_build_and_passed(self) -> None:
         earlier = "fixture@sha256:" + "e" * 64
@@ -373,11 +376,9 @@ class TestReleaseStart(HttpCase):
             self.site.sudo().testing_refused = "GitHub did not answer."
             shown["refused"] = self._not_ready(self.site)
             self.assertIn("GitHub did not answer.", shown["refused"]["site_update"])
-            refresh = self._request(self.site, "testing", work=Work.REFRESH, build=False, stands="waiting", agent_move=True)
-            shown["behind a refresh"] = self._not_ready(self.site)
-            self.assertEqual(shown["behind a refresh"]["site_update_request"], refresh.id)
-            refresh.stands = "done"
-            self.env.flush_all()
+            store.set_testing_hold(self.env, self.site, True)
+            shown["on hold"] = self._not_ready(self.site)
+            store.set_testing_hold(self.env, self.site, False)
             automatic = {"build": BUILD, "asked_by": EVENT_ACTOR, "agent_move": True}
             move = self._request(self.site, "testing", stands="waiting", **automatic)
             with patch.object(requests, "executor_running", return_value=True):
@@ -388,10 +389,6 @@ class TestReleaseStart(HttpCase):
                 shown["being tested"] = self._not_ready(self.site)
             self.assertEqual(shown["being tested"], waiting)
             self.assertEqual(waiting["site_update_request"], move.id)
-            move.stands = "waiting"
-            store.set_testing_hold(self.env, self.site, True)
-            shown["on hold"] = self._not_ready(self.site)
-            store.set_testing_hold(self.env, self.site, False)
             move.record_end(Stands.FAILED)
             shown["failed"] = self._not_ready(self.site)
             self.assertEqual(shown["failed"]["site_update_request"], move.id)

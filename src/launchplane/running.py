@@ -53,8 +53,14 @@ class RunningAnswer(HostInventory):
 
 def unfit_to_serve(judged: Judgement) -> list[str]:
     serving = judged.lane.active
-    left = left_for_a_move(judged, serving) if serving else []
-    return [finding.sentence for finding in left if finding.kind is not Kind.PAGE_NOT_CHECKED]
+    if serving is None:
+        return []
+    beside = {instance.container for instance in judged.lane.instances} - {serving.container}
+    return [
+        finding.sentence
+        for finding in left_for_a_move(judged, serving)
+        if finding.kind is not Kind.PAGE_NOT_CHECKED and finding.subject not in beside
+    ]
 
 
 def lane_answer(judged: Judgement) -> LaneAnswer:
