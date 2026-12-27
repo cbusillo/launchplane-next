@@ -15,7 +15,7 @@ from launchplane.worker import NOT_A_SUCCESS
 
 from .description import product_description
 from .requests import MoveRequest, records
-from .reviews import has_standing_acceptance, review_lock
+from .reviews import review_lock
 from .store import RequestStore, active_lane_request_domain, is_host_control_request, lock_lane, lock_requests
 
 
@@ -37,8 +37,6 @@ def begin_control_request(
     product = store.registration(env, PRODUCT)
     review_lock(product)
     lock_lane(env, PRODUCT, lane)
-    if not has_standing_acceptance(product):
-        raise Refused("This request needs the Director's standing acceptance for Launchplane.")
     registration = product.ids[0]
     earlier = store.released_product(original, registration)
     active = records(env, MoveRequest).search(active_lane_request_domain(PRODUCT, lane))
@@ -52,7 +50,7 @@ def begin_control_request(
             raise Refused("Finish the existing production request before starting another control release.")
         description = product_description(active["accepted_description"])
         return ControlRequest(active.ids[0], str(active.generation), registration, description, earlier)
-    Lanes.require_release_close(store.hold_refusal(product))
+    Lanes.require_release_close(store.control_standing_refusal(product) or store.hold_refusal(product))
     description = store.with_production_release_settings(env, registration, store.description(product))
     asked = Asked(product=PRODUCT, lane=lane, work=Work.MOVE, build=build, run=run)
     row = store.new_request(env, asked, product, description, SUPERUSER_ID, build, event=False, agent_move=False)

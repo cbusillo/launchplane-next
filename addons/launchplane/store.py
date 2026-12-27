@@ -1143,7 +1143,11 @@ class RequestStore:
             row = records(env, MoveRequest).search([("generation", "=", generation)], limit=1)
             if is_host_control_request(row):
                 review_lock(row["product_id"])
-                refusal = self.control_request_refusal(row)
+                refusal = (
+                    "This control release already ended."
+                    if row.stands in ENDED
+                    else self.control_standing_refusal(row["product_id"])
+                )
             else:
                 refusal = self.check_release(row)
             if refusal or not starting or self.owns_closed_site(row):
@@ -1181,10 +1185,8 @@ class RequestStore:
         return self.address_refusal(release, product) or self.review_refusal(product, review)
 
     @staticmethod
-    def control_request_refusal(row: MoveRequest) -> str | None:
-        if row.stands in ENDED:
-            return "This control release already ended."
-        if not has_standing_acceptance(row["product_id"]):
+    def control_standing_refusal(product: ProductRecord) -> str | None:
+        if not has_standing_acceptance(product):
             return "This request needs the Director's standing acceptance for Launchplane."
         return None
 

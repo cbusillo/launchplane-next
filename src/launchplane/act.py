@@ -927,6 +927,7 @@ class Lanes:
         replacing_unhealthy: bool = False,
         closed_generation: str = "",
         source_stays_closed: bool = False,
+        control_permission: Callable[[str], str | None] | None = None,
     ) -> MoveResult:
         product = self.operation_product(target.product, generation)
         product = (
@@ -1043,7 +1044,15 @@ class Lanes:
         def take_step(action: Action, by: Witness) -> Event:
             nonlocal deferred
             if isinstance(action, steps.EditRoute) and action.to == BACK_SOON and action.was is None:
-                return self.take_release_close(take, action, by, check_host_backup, resume_backup, control=write_barrier is not None)
+                return self.take_release_close(
+                    take,
+                    action,
+                    by,
+                    check_host_backup,
+                    resume_backup,
+                    control=write_barrier is not None,
+                    control_permission=control_permission,
+                )
             self.invalidate_backup_before_reopening(action, deferred, release_reopening, by)
             event = self.try_release_step(
                 take, action, by, check_copy_room, record_start_refusal=requested_rollback and product.guest_backup_only
@@ -1078,7 +1087,6 @@ class Lanes:
             return None
         if self.control_door is None or not isinstance(self.host, ContainerHost) or not isinstance(self.proxy, TraefikProxy):
             raise Stopped("Run the production control release on its host with the NGINX write barrier.")
-        self.control_release_permission()
         try:
             return self.control_door.barrier(self.host, self.proxy, generation)
         except BarrierUnproven as error:
@@ -1455,7 +1463,7 @@ class Lanes:
 
     def pause_writer(self, current: RunningInstance | None, previous: RunningInstance | None, action: Action, by: Witness) -> None:
         if isinstance(action, steps.StartInstance) and not self.resuming_bot(current or previous, by):
-            self.check_release_close(by.generation)
+            self.check_release_close(by.generation, self.release_start)
         if current is None or current.lane is None:
             return
         by.hold()
@@ -1582,22 +1590,24 @@ class Lanes:
         resume_backup: Callable[[], None] | None,
         *,
         control: bool,
+        control_permission: Callable[[str], str | None] | None,
     ) -> Event:
-        self.check_release_close(by.generation, control=control)
+        permission = self.require_control_permission(control_permission) if control else self.release_start
+        self.check_release_close(by.generation, permission)
         if check_host_backup is not None:
             check_host_backup()
         if resume_backup is not None:
             resume_backup()
-        self.check_release_close(by.generation, control=control)
+        self.check_release_close(by.generation, permission)
         return take(action, by)
 
-    def control_release_permission(self) -> Callable[[str], str | None]:
-        if self.release_start is None:
+    @staticmethod
+    def require_control_permission(check: Callable[[str], str | None] | None) -> Callable[[str], str | None]:
+        if check is None:
             raise Stopped("The control release needs Launchplane's hold check before it can start.")
-        return self.release_start
+        return check
 
-    def check_release_close(self, generation: str, *, control: bool = False) -> None:
-        check = self.control_release_permission() if control else self.release_start
+    def check_release_close(self, generation: str, check: Callable[[str], str | None] | None) -> None:
         if check is not None:
             self.require_release_close(check(generation))
 

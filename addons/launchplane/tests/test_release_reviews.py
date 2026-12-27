@@ -451,7 +451,6 @@ class TestReleaseReviews(HttpCase):
         release = ControlRelease(target, original, request.earlier, request.registration)
         host, proxy = Mock(), Mock()
         lanes = Lanes(host, proxy, self.store.product)
-        lanes.release_start = self.store.release_permission
         route = instance.LaneRoute(
             instance.LoadedRoute(original.container, instance.RouteStatus.ENABLED),
             instance.WrittenRoute(original.container, datetime.now(UTC)),
@@ -468,7 +467,9 @@ class TestReleaseReviews(HttpCase):
             patch.object(lanes, "gate", return_value=gate),
             cast(TestCase, self).assertRaisesRegex(RefreshWaiting, escape(RELEASE_HELD)),
         ):
-            move_control_release(lanes, release, witness, ControlBackup(ControlBackupState(), Mock()))
+            move_control_release(
+                lanes, release, witness, ControlBackup(ControlBackupState(), Mock()), permission=self.store.release_permission
+            )
         host.open_guest_backup.assert_not_called()
         proxy.edit.assert_not_called()
         self.assertEqual(records(self.env, MoveRequest).browse(request.number).stands, Stands.WORKING)
@@ -1717,7 +1718,7 @@ class TestReleaseReviews(HttpCase):
         _, writes = self.store.release_recovery(generation)
         self.product.releases_held = True
         with cast(TestCase, self).assertRaisesRegex(RefreshWaiting, escape(RELEASE_HELD)):
-            production.check_release_close(generation)
+            production.check_release_close(generation, production.release_start)
         self.assertIsNone(permission())
         self.assertIsNone(writes.save("production 42|1.0|99"))
         self.assertEqual(row.release_write_position, "production 42|1.0|99")

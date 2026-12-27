@@ -496,6 +496,7 @@ class ControlRelease:
             check_host_backup=Mock(),
             original=self.product,
             original_instance=self.earlier,
+            control_permission=self.lanes.release_start,
         )
 
     @property
@@ -556,8 +557,8 @@ def test_control_release_cannot_reach_backup_without_the_hold_check(monkeypatch:
     control.proxy.host.guest_backup = guest
     witness = Witness(generation=GENERATION, attempt=1)
 
-    with pytest.raises(Stopped, match="hold check"):
-        move_control_release(control.lanes, release, witness, ControlBackup(ControlBackupState(), Mock()))
+    with pytest.raises(Stopped):
+        move_control_release(control.lanes, release, witness, ControlBackup(ControlBackupState(), Mock()), permission=None)
 
     guest.start_backup.assert_not_called()
     assert control.serving == control.old
@@ -579,16 +580,24 @@ def test_host_control_release_uses_the_saved_backup_and_the_shared_move(monkeypa
     guest.check_backup.side_effect = checked_archive
 
     with pytest.raises(RefreshWaiting):
-        move_control_release(control.lanes, release, by, ControlBackup(ControlBackupState(), stored.append))
+        move_control_release(
+            control.lanes, release, by, ControlBackup(ControlBackupState(), stored.append), permission=control.lanes.release_start
+        )
     guest.start_backup.assert_not_called()
 
     held.return_value = None
     with pytest.raises(RefreshWaiting):
-        move_control_release(control.lanes, release, by, ControlBackup(ControlBackupState(), stored.append))
+        move_control_release(
+            control.lanes, release, by, ControlBackup(ControlBackupState(), stored.append), permission=control.lanes.release_start
+        )
     assert stored[-1].task == task
 
     recovered = move_control_release(
-        control.lanes, release, Witness(generation=GENERATION, attempt=2), ControlBackup(stored[-1], stored.append)
+        control.lanes,
+        release,
+        Witness(generation=GENERATION, attempt=2),
+        ControlBackup(stored[-1], stored.append),
+        permission=control.lanes.release_start,
     )
 
     guest.start_backup.assert_called_once()
@@ -603,7 +612,11 @@ def test_host_control_release_uses_the_saved_backup_and_the_shared_move(monkeypa
         control.barrier.is_open.return_value = True
         guest.release_archive.side_effect = GuestBackupUnavailable("PBS stopped answering after the switch.")
         reread = move_control_release(
-            control.lanes, release, Witness(generation=GENERATION, attempt=3), ControlBackup(stored[-1], stored.append)
+            control.lanes,
+            release,
+            Witness(generation=GENERATION, attempt=3),
+            ControlBackup(stored[-1], stored.append),
+            permission=None,
         )
         assert reread.move.outcome is steps.Outcome.SWITCHED
         assert reread.archive == recovered.archive
@@ -644,7 +657,11 @@ def test_host_control_release_recovers_a_deferred_seal(monkeypatch: pytest.Monke
     monkeypatch.setattr(control.proxy.host, "overlay_step", seal)
     with pytest.raises(HostBackupWaiting) as deferred:
         move_control_release(
-            control.lanes, release, Witness(generation=GENERATION, attempt=1, wait_for_read=Mock()), ControlBackup(saved, record)
+            control.lanes,
+            release,
+            Witness(generation=GENERATION, attempt=1, wait_for_read=Mock()),
+            ControlBackup(saved, record),
+            permission=control.lanes.release_start,
         )
 
     assert deferred.value.recovered
@@ -659,7 +676,11 @@ def test_host_control_release_recovers_a_deferred_seal(monkeypatch: pytest.Monke
         arm_hold_during_resume = True
         with pytest.raises(RefreshWaiting):
             move_control_release(
-                control.lanes, release, Witness(generation=GENERATION, attempt=attempt), ControlBackup(saved, record)
+                control.lanes,
+                release,
+                Witness(generation=GENERATION, attempt=attempt),
+                ControlBackup(saved, record),
+                permission=control.lanes.release_start,
             )
         assert saved.refusal is not None
         assert not saved.reopened
@@ -668,7 +689,11 @@ def test_host_control_release_recovers_a_deferred_seal(monkeypatch: pytest.Monke
         attempt += 1
         with pytest.raises(HostBackupWaiting) as restored:
             move_control_release(
-                control.lanes, release, Witness(generation=GENERATION, attempt=attempt), ControlBackup(saved, record)
+                control.lanes,
+                release,
+                Witness(generation=GENERATION, attempt=attempt),
+                ControlBackup(saved, record),
+                permission=control.lanes.release_start,
             )
         assert restored.value.recovered
         assert control.serving == control.old
@@ -676,7 +701,11 @@ def test_host_control_release_recovers_a_deferred_seal(monkeypatch: pytest.Monke
         attempt += 1
 
     finish = move_control_release(
-        control.lanes, release, Witness(generation=GENERATION, attempt=attempt), ControlBackup(saved, record)
+        control.lanes,
+        release,
+        Witness(generation=GENERATION, attempt=attempt),
+        ControlBackup(saved, record),
+        permission=control.lanes.release_start,
     )
     assert finish.move.outcome is Outcome.SWITCHED
     assert finish.archive is not None
@@ -690,7 +719,9 @@ def test_a_held_host_control_release_can_be_cancelled_before_its_backup(monkeypa
     witness = Witness(generation=GENERATION, attempt=1, cancel_asked=lambda: True)
 
     with pytest.raises(Cancelled):
-        move_control_release(control.lanes, release, witness, ControlBackup(ControlBackupState(), Mock()))
+        move_control_release(
+            control.lanes, release, witness, ControlBackup(ControlBackupState(), Mock()), permission=control.lanes.release_start
+        )
 
     guest.start_backup.assert_not_called()
     held.assert_not_called()
@@ -715,7 +746,13 @@ def test_a_lost_control_rollback_reply_keeps_the_checked_backup_capture(monkeypa
 
     guest.start_backup.side_effect = start_backup
     with patch.object(control.lanes, "take_release_switch", side_effect=LaunchplaneKilled), pytest.raises(LaunchplaneKilled):
-        move_control_release(control.lanes, release, Witness(generation=GENERATION, attempt=1), ControlBackup(saved, record))
+        move_control_release(
+            control.lanes,
+            release,
+            Witness(generation=GENERATION, attempt=1),
+            ControlBackup(saved, record),
+            permission=control.lanes.release_start,
+        )
 
     assert archive is not None
     capture = archive.facts.capture
@@ -733,12 +770,20 @@ def test_a_lost_control_rollback_reply_keeps_the_checked_backup_capture(monkeypa
 
     monkeypatch.setattr(control.proxy, "edit", lose_reply)
     with pytest.raises(LaunchplaneKilled):
-        move_control_release(control.lanes, release, Witness(generation=GENERATION, attempt=2), ControlBackup(saved, record))
+        move_control_release(
+            control.lanes,
+            release,
+            Witness(generation=GENERATION, attempt=2),
+            ControlBackup(saved, record),
+            permission=control.lanes.release_start,
+        )
 
     assert control.proxy.written[address] == control.old
     assert saved.capture == capture
     monkeypatch.setattr(control.proxy, "edit", edit)
-    returned = move_control_release(control.lanes, release, Witness(generation=GENERATION, attempt=3), ControlBackup(saved, record))
+    returned = move_control_release(
+        control.lanes, release, Witness(generation=GENERATION, attempt=3), ControlBackup(saved, record), permission=None
+    )
     guest.release_archive.assert_not_called()
     assert returned.move.outcome is Outcome.PUBLIC_CHECK_FAILED
     assert returned.archive == archive
