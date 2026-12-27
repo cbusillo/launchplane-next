@@ -42,6 +42,10 @@ if [[ $timer != inactive || $timer_install == enabled* || ( $service != inactive
     echo 'Finish legacy recovery and disable its timer before using the shared control move.' >&2
     exit 1
 fi
+if [[ $(systemctl show --value --property=UnitFileState launchplane-control-move.service) != enabled ]]; then
+    echo 'Install and enable launchplane-control-move.service before requesting a control release.' >&2
+    exit 1
+fi
 
 mapfile -t web < <(docker ps -q --filter label=launchplane.product=launchplane \
     --filter label=launchplane.lane=production --filter label=launchplane.part=web)

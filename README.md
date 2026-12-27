@@ -94,7 +94,7 @@ Home reads the file again on refresh and compares its subject with the serving p
 
 A build that passed the full suite is Launchplane's only ordinary self-release. Use the installed offline recovery for an emergency on the recorded image. Adopting the gated move ends this release path. As part of adoption, run `systemctl disable --now launchplane-production-release.timer` so that a newer qualified build never upgrades production outside the gated move. The move to checked snapshots and PBS backups of the control LXC follows TK's stage 1. [Control backup transition](https://github.com/cbusillo/direction/issues/194#issuecomment-7465689406)
 
-From a clean checkout carrying the release tooling, run `sudo ./scripts/enable-production-release` once on the installed guest. The guest reads public GitHub run and job results without a credential. The publishing job records the digest for its successful attempt. Launchplane pulls it by digest and checks the image labels against that run, attempt and commit. The container package `ghcr.io/cbusillo/launchplane-next` needs public visibility after its first publish.
+For a guest still using the legacy path, run `sudo ./scripts/enable-production-release` once from a clean checkout carrying the release tooling. The guest reads public GitHub run and job results without a credential. The publishing job records the digest for its successful attempt. Launchplane pulls it by digest and checks the image labels against that run, attempt and commit. The container package `ghcr.io/cbusillo/launchplane-next` needs public visibility after its first publish.
 
 The Launchplane seat turns off the scheduled start and installs the Studio launcher from the clean landed checkout under its existing lock. The launcher checks the GitHub results before booking any beds. Each Studio run takes one host booking before allocation and holds it through the last verified retirement. The runner builds a clean image template once from the tested commit. The runner balances the remaining ordinary cases by module into two batches using the available case timings. Untimed cases still join the run. Each scenario marked `isolated_bed` keeps its own group. Two workers take the longest remaining batch or isolated group and give each a fresh pair. The template carries images and packages. Each pair sets up its own database, credentials and fixtures. Before setup, the runner waits up to 30 seconds for both guests to answer SSH from the runner and prove their allocation. A test group that fails before its first test starts gets one fresh pair after verified retirement. A final group failure stops new groups while active groups finish.
 
@@ -143,6 +143,21 @@ To verify the installed runner, use the clean checkout proven on the bed. On the
 If a check fails, leave qualification on hold. Finish any pending recovery first. At the approved release, rerun `sudo ./scripts/enable-production-release` from that checkout and repeat the checks before qualification. The timer keeps the enabled tools until a different revision serves, including across failed releases. The release still performs the migration and checks the paired archive.
 
 The Studio advances the protected `bed-suite-passed` branch after the hosted and Studio checks pass. The receipt's first parent is the tested main commit. `bed-suite-pass` accounts for all collected cases, including each allowed fixture skip. `bed-suite-image` names the run, attempt and image digest the Studio verified before the tests. The host pulls that digest and checks those labels. Older full receipts without the image record use the existing lookup by commit. An older count-only receipt, a hand push of a main commit, or an invalid receipt leaves the site open and records the reason in the journal and on `/launchplane/release-status`.
+
+### Start a qualified release on the adopted control host
+
+After [adopting and checking the control lane](docs/copying.md#copying-a-lanes-data), run these commands from `/opt/launchplane-odoo/deploy/odoo`. Finish any pending legacy recovery and disable its timer before enabling the boot service.
+
+```sh
+sudo systemctl disable --now launchplane-production-release.timer
+sudo install -m 0644 production/launchplane-control-move.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now launchplane-control-move.service
+```
+
+When the Studio publishes the full-suite receipt, run `sudo ./production/control-move MAIN_COMMIT` on the adopted guest. Use the full commit ID from the receipt. The command checks the publication, saves the Odoo request and starts the service. The service resumes saved work at boot. Read the result with `journalctl -u launchplane-control-move.service`. To resume a saved request after fixing its reported problem, start that same service.
+
+### Legacy timer during the transition
 
 The timer reads the revision label from the local Odoo service container, even when it is stopped. It ignores one-off commands and requires exactly one service container. The candidate must still be on main and descend from that local revision. After pulling the image, the timer checks the current marker and main again. None of these checks needs the public door or a running Odoo process.
 

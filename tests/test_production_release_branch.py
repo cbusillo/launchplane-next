@@ -100,6 +100,35 @@ def executable(path: Path, code: str) -> None:
     path.chmod(0o755)
 
 
+def test_control_release_does_not_begin_without_boot_recovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    deployment = tmp_path / "odoo"
+    production = deployment / "production"
+    production.mkdir(parents=True)
+    (deployment / "private").mkdir()
+    command = production / "control-move"
+    shutil.copy2(RELEASE.with_name("control-move"), command)
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    docker_called = tmp_path / "docker-called"
+    monkeypatch.setenv("PATH", f"{tools}:{os.environ['PATH']}")
+    monkeypatch.setenv("DOCKER_CALLED", str(docker_called))
+    executable(tools / "docker", 'touch "$DOCKER_CALLED"; exit 1')
+    executable(
+        tools / "systemctl",
+        """case "$*" in
+    *ActiveState*) echo inactive ;;
+    *UnitFileState*) echo disabled ;;
+    *) exit 1 ;;
+esac""",
+    )
+
+    result = subprocess.run([command, "1" * 40], capture_output=True, text=True, check=False)  # noqa: S603
+
+    assert result.returncode != 0
+    assert "launchplane-control-move.service" in result.stderr
+    assert not docker_called.exists()
+
+
 @pytest.mark.parametrize("main_after_pull", ["unchanged", "advanced", "rewritten", "publishing_rerun"])
 def test_only_the_passed_main_commit_reaches_the_release(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, main_after_pull: str
