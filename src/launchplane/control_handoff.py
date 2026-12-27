@@ -26,7 +26,7 @@ class RecoveryEvent(Event):
 @dataclass(frozen=True)
 class FinishedControlMove:
     move: MoveResult
-    verdict: Verdict
+    verdict: Verdict | None = None
 
 
 class ControlHandoff(BaseModel, extra="forbid", frozen=True):
@@ -118,6 +118,9 @@ class PendingControlMove:
 
     def start_attempt(self, by: Witness) -> Witness:
         self.save(self.handoff.model_copy(update={"attempt": self.handoff.attempt + 1}))
+        return self.witness(by)
+
+    def witness(self, by: Witness) -> Witness:
         handoff = self.handoff
         witness = replace(
             by,
@@ -132,30 +135,36 @@ class PendingControlMove:
     def save_backup(self, backup: ControlBackupState) -> None:
         self.save(self.handoff.model_copy(update={"backup": backup}))
 
-    def move(self, lanes: Lanes, witness: Witness, *, permission: Callable[[str], str | None]) -> tuple[ControlResult, Verdict]:
-        if finished := self.handoff.finished:
-            self.confirm_result(lanes, finished)
-            return ControlResult(finished.move, self.handoff.backup.archive), finished.verdict
-        witness = self.start_attempt(witness)
-        backup = ControlBackup(self.handoff.backup, self.save_backup)
-        result = move_control_release(lanes, self.handoff.release(), witness, backup, permission=permission)
-        move = result.move
-        safe = move.model_copy(
+    def move(self, lanes: Lanes, by: Witness, *, permission: Callable[[str], str | None]) -> tuple[ControlResult, Verdict]:
+        finished = self.handoff.finished
+        if finished is None:
+            witness = self.start_attempt(by)
+            backup = ControlBackup(self.handoff.backup, self.save_backup)
+            result = move_control_release(lanes, self.handoff.release(), witness, backup, permission=permission)
+            finished = FinishedControlMove(self.clean_result(result.move))
+            self.save(self.handoff.model_copy(update={"finished": finished}))
+        verdict = finished.verdict
+        if verdict is None:
+            finished, verdict = self.finish_move(lanes, self.witness(by), finished.move)
+            self.save(self.handoff.model_copy(update={"finished": finished}))
+        self.confirm_result(lanes, finished)
+        return ControlResult(finished.move, self.handoff.backup.archive), verdict
+
+    def clean_result(self, move: MoveResult) -> MoveResult:
+        return move.model_copy(
             update={
                 "did": [self.clean(line) for line in move.did],
                 "not_answered": [self.clean(line) for line in move.not_answered],
+                "logins_not_read": [self.clean(line) for line in move.logins_not_read],
                 "error": self.clean(move.error) if move.error else None,
             },
         )
-        finished = self.finish_move(lanes, witness, safe)
-        self.save(self.handoff.model_copy(update={"finished": finished}))
-        return ControlResult(finished.move, self.handoff.backup.archive), finished.verdict
 
-    def finish_move(self, lanes: Lanes, witness: Witness, move: MoveResult) -> FinishedControlMove:
+    def finish_move(self, lanes: Lanes, witness: Witness, move: MoveResult) -> tuple[FinishedControlMove, Verdict]:
         address = web_address_of(PRODUCT, "production")
         verdict = lanes.gate(witness).verdict(address, witness.generation).verdict
         if verdict is not Verdict.NONE:
-            return FinishedControlMove(move, verdict)
+            return FinishedControlMove(move, verdict), verdict
         lane = (PRODUCT, "production", witness.generation, witness.attempt)
         if lanes.fence(*lane, witness).verdict is not Verdict.NONE:
             reason = "The gate changed after the control move. Read the committed route before finishing the request."
@@ -169,7 +178,7 @@ class PendingControlMove:
                 move = move.model_copy(
                     update={"error": self.clean(f"{move.error or ''} Clean-up did not finish: {missing}".strip())}
                 )
-        return FinishedControlMove(move, Verdict.NONE)
+        return FinishedControlMove(move, Verdict.NONE), Verdict.NONE
 
     def confirm_result(self, lanes: Lanes, finished: FinishedControlMove) -> None:
         handoff = self.handoff
@@ -187,8 +196,10 @@ class PendingControlMove:
         if active is None or active.state is not InstanceState.RUNNING:
             reason = "Waiting for the control instance to return before recording the release."
             raise Waiting(reason)
+        build = handoff.original.build if active.container == handoff.original.container else handoff.build
         if (
             active.other_image
+            or active.build != build
             or (active.container, active.data_set) != (finished.move.container_receiving_visitors, finished.move.data_set)
             or lanes.gate(witness).verdict(lane.web_address, handoff.generation).verdict is not finished.verdict
         ):

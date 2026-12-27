@@ -1249,7 +1249,12 @@ class Lanes:
 
     @staticmethod
     def finish_control_barrier(barrier: ControlWriteBarrier | None, result: MoveResult, earlier: RunningInstance | None) -> None:
-        if barrier is None or result.outcome not in (steps.Outcome.SWITCHED, steps.Outcome.PUBLIC_CHECK_FAILED):
+        if barrier is None:
+            return
+        if result.outcome is steps.Outcome.BACKGROUND_SERVICE_FAILED:
+            reason = "The control worker failed to start. The control site is still in maintenance."
+            raise Waiting(reason)
+        if result.outcome not in (steps.Outcome.SWITCHED, steps.Outcome.PUBLIC_CHECK_FAILED):
             return
         returned = result.outcome is steps.Outcome.PUBLIC_CHECK_FAILED
         if returned and (

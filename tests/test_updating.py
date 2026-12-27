@@ -12,7 +12,7 @@ from unittest.mock import Mock, call, patch
 import pytest
 from docker.errors import APIError
 
-from launchplane import refreshing, steps, updating
+from launchplane import control_handoff, refreshing, steps, updating
 from launchplane.act import (
     Cancelled,
     HostBackupWaiting,
@@ -28,7 +28,7 @@ from launchplane.backup import BackupFacts, Snapshot
 from launchplane.container_host import ContainerHost
 from launchplane.control_barrier import BarrierReceipt, BarrierUnproven
 from launchplane.control_handoff import ControlHandoff, PendingControlMove
-from launchplane.control_move import ControlBackup, ControlBackupState, move_control_release
+from launchplane.control_move import ControlBackup, ControlBackupState, ControlResult, move_control_release
 from launchplane.control_move import ControlRelease as HostControlRelease
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.control_release import save_control_file
@@ -550,15 +550,7 @@ def host_control_fixture(
     return control, HostControlRelease(target, control.earlier, control.product, 11), held, guest
 
 
-@pytest.mark.parametrize("broken", [False, True])
-def test_control_handoff_carries_the_same_request_through_process_replacement(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    *,
-    broken: bool,
-) -> None:
-    control, release, held, guest = host_control_fixture(monkeypatch, broken=broken)
-    file = tmp_path / "control-release.json"
+def keep_control_handoff(file: Path, control: ControlRelease, release: HostControlRelease) -> ControlHandoff:
     handoff = ControlHandoff(
         generation=GENERATION,
         working_image="sha256:" + "a" * 64,
@@ -570,6 +562,20 @@ def test_control_handoff_carries_the_same_request_through_process_replacement(
         hostname="control.example.invalid",
     )
     save_control_file(file, handoff.model_dump_json())
+
+    return handoff
+
+
+@pytest.mark.parametrize("broken", [False, True])
+def test_control_handoff_carries_the_same_request_through_process_replacement(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    broken: bool,
+) -> None:
+    control, release, held, guest = host_control_fixture(monkeypatch, broken=broken)
+    file = tmp_path / "control-release.json"
+    handoff = keep_control_handoff(file, control, release)
 
     def checked_archive(facts: BackupFacts) -> Snapshot:
         return Snapshot("fixture-archive", "fixture-id", datetime.now(UTC), facts)
@@ -610,22 +616,68 @@ def test_control_handoff_carries_the_same_request_through_process_replacement(
         restart.move(control.lanes, NOBODY, permission=held)
 
 
-def test_control_handoff_keeps_the_earlier_release_settings_revision(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_control_handoff_resumes_failed_release_cleanup_without_trying_the_build_again(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    control, release, held, _guest = host_control_fixture(monkeypatch)
+    file = tmp_path / "control-release.json"
+    keep_control_handoff(file, control, release)
+    expected = steps.MoveResult(
+        product=CONTROL_PRODUCT,
+        lane="production",
+        build=release.target.build,
+        web_address=web_address_of(CONTROL_PRODUCT, "production"),
+        outcome=Outcome.CHECK_FAILED,
+        container_receiving_visitors=control.old,
+        data_set=release.original.data_set,
+        error="The candidate did not pass its check.",
+    )
+    mover = Mock(return_value=ControlResult(expected, None))
+    monkeypatch.setattr(control_handoff, "move_control_release", mover)
+    with patch.object(control.lanes, "clean_up", side_effect=[LaunchplaneKilled, []]) as cleanup:
+        with pytest.raises(LaunchplaneKilled):
+            PendingControlMove(file, str).move(control.lanes, NOBODY, permission=held)
+        result, verdict = PendingControlMove(file, str).move(control.lanes, NOBODY, permission=held)
+    mover.assert_called_once()
+    assert cleanup.call_count == 2
+    assert verdict is Verdict.NONE
+    assert result.move == expected
+
+
+def test_control_worker_start_failure_leaves_the_move_open_for_recovery(monkeypatch: pytest.MonkeyPatch) -> None:
+    control = ControlRelease(monkeypatch)
+    facts = control.product.model_dump(mode="json")
+    facts["odoo"]["production_jobs"] = {}
+    control.product = Product.model_validate(facts)
+    control.earlier = control.earlier.model_copy(update={"settings_revision": control.product.settings_revision})
+    control.proxy.host.instances[control.old] = control.earlier
+    control.target = control.target.model_copy(update={"settings_revision": control.product.settings_revision})
+
+    host = control.proxy.host
+    refused = Mock(wraps=host.start_background_service, side_effect=ContainerHostRefused)
+    monkeypatch.setattr(host, "start_background_service", refused)
+    with pytest.raises(Waiting):
+        control.release()
+    assert control.receipt is not None
+    control.barrier.open_door.assert_not_called()
+
+    refused.side_effect = None
+    assert control.release(2).outcome is Outcome.SWITCHED
+    control.barrier.open_door.assert_called_once_with(returned=False)
+
+
+def test_control_handoff_keeps_the_earlier_release_settings_revision(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
     control, release, _held, _guest = host_control_fixture(monkeypatch)
     fixture = Path(__file__).resolve().parents[1] / "addons/launchplane/tests/released_odoo.json"
     released: dict[str, object] = loads(fixture.read_text())
     original = Product.model_validate(released["description"])
     description = control.product.model_copy(update={"testing_settings": {"fixture": True}})
-    handoff = ControlHandoff(
-        generation=GENERATION,
-        working_image="sha256:" + "a" * 64,
-        build=release.target.build,
-        original=release.original,
-        original_product=original,
-        description=description,
-        registration=release.registration,
-        hostname="control.example.invalid",
-    )
+    handoff = keep_control_handoff(tmp_path / "control-release.json", control, release)
+    handoff = handoff.model_copy(update={"original_product": original, "description": description})
     resumed = ControlHandoff.model_validate_json(handoff.model_dump_json())
     assert resumed.original_product.matches_revision(str(released["revision"]), "production")
     assert resumed.description.settings_revision == description.settings_revision
