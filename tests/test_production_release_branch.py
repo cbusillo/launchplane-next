@@ -2,9 +2,12 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
+
+from deploy.odoo.production.bed_pass import BedPass
 
 RELEASE = Path(__file__).resolve().parents[1] / "deploy/odoo/production/release"
 PASSED = "refs/heads/bed-suite-passed"
@@ -39,6 +42,57 @@ def test_reader_refuses_a_count_only_one_case_receipt(tmp_path: Path) -> None:
 
     assert result.returncode == 1
     assert not result.stdout
+
+
+def qualify(folder: Path, revision: str, publication: str) -> str:
+    test = "tests/test_bed_example.py::test_the_site_works"
+    details: BedPass = {
+        "revision": revision,
+        "run": "nightly-run-fixture1",
+        "collection": {test: []},
+        "passed": [test],
+        "skipped": {},
+    }
+    marker = receipt(folder, revision, json.dumps(details), publication)
+    git(folder, "update-ref", PASSED, marker)
+    return marker
+
+
+@pytest.mark.parametrize(
+    "invalid", [None, "different_request", "missing_digest", "marker_on_main", "rewritten_main", "newer_serving", "same_build"]
+)
+def test_a_host_request_selects_the_published_image_of_the_exact_passed_build(tmp_path: Path, invalid: str | None) -> None:
+    git(tmp_path, "init", "-b", "main")
+    serving = commit(tmp_path, "Serving build")
+    test = tmp_path / "tests" / "test_bed_example.py"
+    test.parent.mkdir()
+    test.touch()
+    git(tmp_path, "add", test.relative_to(tmp_path).as_posix())
+    tested = commit(tmp_path, "Tested build")
+    newer = commit(tmp_path, "A newer build")
+    registry = "ghcr.io/example/control"
+    image = f"{registry}@sha256:{'a' * 64}"
+    run_number, attempt_number = 304, 2
+    marker = qualify(tmp_path, tested, "" if invalid == "missing_digest" else f"{run_number} {attempt_number} {image}")
+    if invalid == "marker_on_main":
+        git(tmp_path, "update-ref", "refs/heads/main", marker)
+    if invalid == "rewritten_main":
+        git(tmp_path, "update-ref", "refs/heads/main", serving)
+    requested = newer if invalid == "different_request" else tested
+    original = {"newer_serving": newer, "same_build": tested}.get(invalid or "", serving)
+
+    result = subprocess.run(  # noqa: S603
+        [sys.executable, RELEASE.with_name("bed_pass.py"), "--requested-build", tmp_path, registry, requested, original],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if invalid is None:
+        assert result.returncode == 0
+        assert result.stdout.split() == [tested, str(run_number), str(attempt_number), image]
+    else:
+        assert result.returncode == 1
+        assert not result.stdout
 
 
 def executable(path: Path, code: str) -> None:

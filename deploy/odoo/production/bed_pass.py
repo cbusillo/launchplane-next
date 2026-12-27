@@ -78,16 +78,61 @@ def publication_for(repository: Path, marker: str, registry: str) -> str:
     return record
 
 
+def precedes(repository: Path, earlier: str, later: str) -> bool:
+    if not all(re.fullmatch(r"[0-9a-f]{40}", revision) for revision in (earlier, later)):
+        reason = "Supply the full commit IDs of the installed and requested builds."
+        raise ValueError(reason)
+    try:
+        git_read(repository, "merge-base", "--is-ancestor", earlier, later)
+    except subprocess.CalledProcessError as error:
+        if error.returncode == 1:
+            return False
+        raise
+    return True
+
+
+def requested_build(repository: Path, registry: str, requested: str, serving: str) -> str:
+    main_tip = git_read(repository, "rev-parse", "refs/heads/main").strip()
+    marker = git_read(repository, "rev-parse", "refs/heads/bed-suite-passed").strip()
+    revision = passed_revision(repository, marker)
+    if revision != requested:
+        reason = "This request does not name the build that passed the full bed suite."
+        raise ValueError(reason)
+    if precedes(repository, marker, main_tip) or not precedes(repository, requested, main_tip):
+        reason = "The full-suite receipt must be separate from main and cover a commit on main."
+        raise ValueError(reason)
+    if requested == serving or not precedes(repository, serving, requested):
+        reason = "Request a tested descendant of the installed control build."
+        raise ValueError(reason)
+    publication = publication_for(repository, marker, registry)
+    if not publication:
+        reason = "The full-suite receipt must identify the exact published attempt and image."
+        raise ValueError(reason)
+    return f"{revision} {publication}"
+
+
 def main(repository: Path, marker: str, registry: str = "") -> None:
     revision = passed_revision(repository, marker)
     publication = publication_for(repository, marker, registry) if registry else ""
     sys.stdout.write(f"{revision} {publication}\n" if publication else f"{revision}\n")
 
 
+def cli(arguments: list[str]) -> None:
+    match arguments:
+        case ["--requested-build", repository, registry, requested, serving]:
+            sys.stdout.write(requested_build(Path(repository), registry, requested, serving) + "\n")
+        case ["--requested-build", *_]:
+            sys.exit("Supply the release repository, image registry, requested commit and installed commit.")
+        case [repository, *selector]:
+            main(Path(repository), *selector)
+        case _:
+            sys.exit("Supply the release repository and full-suite marker commit.")
+
+
 if __name__ == "__main__":
     try:
-        main(Path(sys.argv[1]), *sys.argv[2:])
+        cli(sys.argv[1:])
     except subprocess.CalledProcessError:
         sys.exit("Git could not read the nightly bed receipt or its tested commit.")
-    except (KeyError, AttributeError, TypeError, ValueError, OSError) as error:
-        sys.exit(f"Could not verify the nightly bed receipt: {error}")
+    except (KeyError, AttributeError, TypeError, ValueError, OSError) as failure:
+        sys.exit(f"Could not verify the nightly bed receipt: {failure}")
