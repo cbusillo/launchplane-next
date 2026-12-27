@@ -102,13 +102,14 @@ class TestReleaseStart(HttpCase):
         )
 
     @contextmanager
-    def _live(self, product: Product, update: Update | None = UPDATE, *, tested: str = BUILD) -> Generator[Mock]:
+    def _live(self, product: Product, update: Update | None = UPDATE, *, tested: str = BUILD, unfit: str = "") -> Generator[Mock]:
         live = self._request(product, "production", release_verdict="committed", ended_at=fields.Datetime.now())  # pyright: ignore[reportUnknownMemberType]
         self._request(product, "testing", run="77")
         testing = self._request(product, "testing", build=tested)
         checks = {
             (product.ids[0], row.lane): SimpleNamespace(
                 serving=True,
+                lane=SimpleNamespace(unfit=[unfit] if unfit else []),
                 active=SimpleNamespace(
                     product=product.name,
                     lane=row.lane,
@@ -382,7 +383,10 @@ class TestReleaseStart(HttpCase):
             review = self._review(build=earlier, testing_id=self._request(self.site, "testing", build=earlier).id)
             shown["reviewing the last one"] = self._not_ready(self.site)
             review["notice_id"] = False
-            coming = self._not_ready(self.site)
+            shown["not there yet"] = self._not_ready(self.site)
+            self.site.sudo().testing_refused = "GitHub did not answer."
+            shown["refused"] = self._not_ready(self.site)
+            self.assertIn("GitHub did not answer.", shown["refused"]["site_update"])
             refresh = self._request(self.site, "testing", work=Work.REFRESH, build=False, stands="waiting", agent_move=True)
             shown["behind a refresh"] = self._not_ready(self.site)
             self.assertEqual(shown["behind a refresh"]["site_update_request"], refresh.id)
@@ -391,12 +395,13 @@ class TestReleaseStart(HttpCase):
             automatic = {"build": BUILD, "asked_by": EVENT_ACTOR, "agent_move": True}
             move = self._request(self.site, "testing", stands="waiting", **automatic)
             with patch.object(requests, "executor_running", return_value=True):
-                self.assertEqual(self._not_ready(self.site)["site_update"], coming["site_update"])
+                waiting = self._not_ready(self.site)
             move.stands = "working"
             shown["worker stopped"] = self._not_ready(self.site)
             with patch.object(requests, "executor_running", return_value=True):
                 shown["being tested"] = self._not_ready(self.site)
-            self.assertEqual(shown["being tested"], coming | {"site_update_request": move.id})
+            self.assertEqual(shown["being tested"], waiting)
+            self.assertEqual(waiting["site_update_request"], move.id)
             move.stands = "waiting"
             store.set_testing_hold(self.env, self.site, True)
             shown["on hold"] = self._not_ready(self.site)
@@ -415,6 +420,10 @@ class TestReleaseStart(HttpCase):
         self.assertEqual(len({each["site_update"] for each in shown.values()}), len(shown))
         with self._live(self.site):
             self.assertTrue(self._top_line(self.site)["site_update_seen"])
+
+    def test_a_version_is_not_ready_while_a_part_of_testing_is_wrong(self) -> None:
+        with self._live(self.site, unfit="The background service is stopped"):
+            self._not_ready(self.site)
 
     def _not_ready(self, product: Product) -> dict[str, Any]:
         self.env.invalidate_all()
