@@ -176,7 +176,7 @@ class HouseAssistant(http.Controller):
         try:
             lane = lane_of_origin(current.env, current.httprequest.headers.get("Origin", ""))
         except ProductError, ValueError:
-            lane = None
+            lane = records(current.env, LaneRegistration)
         if lane:
             keep_ring(lane)
         listening = bool(lane) and is_listened_for(lane["product_id"])
