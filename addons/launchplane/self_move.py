@@ -1332,9 +1332,13 @@ class BedLanes(Lanes):
             or not self.store.passed_on_testing(target.product, active.generation)
         ):
             raise Stopped("Testing isn't running this build, or it didn't pass there. Put it on Testing, then request the release.")
-        if unfit := unfit_to_serve(judge(testing, self.operation_product(target.product, generation), None)):
-            raise Stopped(f"Testing runs this build, but something there is wrong: {'; '.join(unfit)}.")
+        self.require_fit_testing(testing, self.operation_product(target.product, generation))
         return testing
+
+    @staticmethod
+    def require_fit_testing(testing: LaneReading, product: Product) -> None:
+        if unfit := unfit_to_serve(judge(testing, product, None)):
+            raise Stopped(f"Testing runs this build, but something there is wrong: {'; '.join(unfit)}.")
 
     def move_preview(self, target: LaneBuild, generation: str, attempt: int, witness: Witness) -> MoveResult:
         try:

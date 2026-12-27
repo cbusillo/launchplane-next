@@ -19,7 +19,15 @@ from .backup_work import ProductionStorage, current_production, production_backu
 from .boundary import process_secrets
 from .controllers import current, has_browser_session, json_response
 from .description import product_description
-from .moves import SLUG, cancel_request, keep_held_releases, release_work, retry_committed_release, retry_rollback
+from .moves import (
+    SLUG,
+    cancel_request,
+    keep_held_releases,
+    release_work,
+    retry_committed_release,
+    retry_rollback,
+    set_aside_unopened_releases,
+)
 from .operations import Reply, forward_operation
 from .people import is_director
 from .release_reviews import (
@@ -171,7 +179,7 @@ def admit_rollback(env: api.Environment, name: str, number: int, digest: str, ac
 
 
 def rollback_blocker(review: ReleaseReview, original: MoveRequest, *, rejected_hotfix: bool) -> MoveRequest:
-    pending = release_work(review, lock=True, lanes=("production",))
+    pending = set_aside_unopened_releases(release_work(review, lock=True, lanes=("production",)))
     if rejected_hotfix and original["hotfix_hold_revision"]:
         pending = keep_held_releases(pending)
     return pending[:1]

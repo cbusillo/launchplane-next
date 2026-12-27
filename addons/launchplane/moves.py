@@ -48,7 +48,15 @@ from .hosts import Host, default_host, host_connection, lane_host
 from .operations import forward_operation
 from .people import can_hold_testing, can_operate, can_work_on, is_director
 from .reports import Product as ProductRecord
-from .requests import MoveRequest, is_disposable_copy_operation, is_routine_lane, records, release_bound, with_history
+from .requests import (
+    MoveRequest,
+    is_disposable_copy_operation,
+    is_routine_lane,
+    is_unopened_release,
+    records,
+    release_bound,
+    with_history,
+)
 from .reviews import ReleaseReview, review_lock
 from .self_move import BedLanes
 from .store import (
@@ -314,18 +322,28 @@ def keep_held_releases(pending: MoveRequest) -> MoveRequest:
     return pending - held
 
 
+# Nothing has run for an unopened release, so a hotfix or a rollback goes ahead of it.
+def set_aside_unopened_releases(pending: MoveRequest) -> MoveRequest:
+    unopened = pending.filtered(is_unopened_release)
+    unopened.record_end(Stands.REPLACED)
+    unopened.flush_recordset(["stands"])
+    return pending - unopened
+
+
 def admit_accepted(
     store: RequestStore,
     review: ReleaseReview,
     proof: ReleaseInvitation,
     actor: int,
     *,
+    asked: MoveRequest | None = None,
     hold_revision: str = "",
     closed_handover: bool = False,
 ) -> MoveRequest:
     from .release_reviews import require_no_failed_copy
 
     pending = review_work(review, lock=True)
+    pending = pending - asked if asked else set_aside_unopened_releases(pending)
     if hold_revision:
         if blocker := keep_held_releases(pending)[:1]:
             raise Refused(f"Request {blocker.id} is still waiting or working. Check it before starting the hotfix.")
@@ -339,7 +357,7 @@ def admit_accepted(
         require_no_failed_copy(store, proof)
     parked.record_end(Stands.REPLACED)
     parked.flush_recordset(["stands"])
-    replacement = store.keep_accepted(review, proof, actor)
+    replacement = store.keep_accepted(review, proof, actor, asked=asked)
     pending.record_end(Stands.REPLACED, {"replaced_by_id": replacement.id})
     return replacement
 
@@ -545,7 +563,7 @@ def cancellation_permission(env: api.Environment, row: MoveRequest, *, director_
             if env.is_admin() or row["asked_by_id"].id == env.uid
             else "Only the requesting agent or administrator can cancel retirement."
         )
-    if row.lane == "production" and (not env.is_admin() or not row["release_review_id"]):
+    if row.lane == "production" and (not env.is_admin() or not (row["release_review_id"] or is_unopened_release(row))):
         return "Only an administrator can cancel an accepted production release."
     if not env.is_admin():
         if owns_disposable_request(env, row):

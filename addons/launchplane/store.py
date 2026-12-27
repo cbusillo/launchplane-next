@@ -105,13 +105,21 @@ from .requests import (
     as_request,
     is_disposable_copy_operation,
     is_routine_lane,
+    is_unopened_release,
     readable_links,
     records,
     release_bound,
     wait_fingerprint,
     with_history,
 )
-from .reviews import RELEASE_REJECTED, ReleaseReview, current_review, review_lock, uses_standing_acceptance
+from .reviews import (
+    RELEASE_REJECTED,
+    ReleaseReview,
+    current_review,
+    has_standing_acceptance,
+    review_lock,
+    uses_standing_acceptance,
+)
 from .status import lane_owners
 
 NO_EARLIER_ACCEPTANCE = "There is no earlier verified release accepted by the current Client."
@@ -1189,38 +1197,77 @@ class RequestStore:
             return "The product no longer declares Odoo."
         return None
 
-    def keep_accepted(self, review: ReleaseReview, proof: ReleaseInvitation, actor: int, *, hold_revision: str = "") -> MoveRequest:
+    def production_place(self, product: ProductRecord) -> dict[str, object]:
+        lanes = records(product.env, LaneRegistration)
+        lane = lanes.search([("product_id", "=", product.id), ("name", "=", "production")], limit=1)
+        if not lane:
+            host = self.is_bot(product) and product["host_id"].id
+            lane = lanes.create({"product_id": product.id, "name": "production", "host_id": host})
+        return {
+            "product": str(product.name),
+            "product_id": product.id,
+            "lane": "production",
+            "lane_id": lane.id,
+            "host_id": self.host_id,
+            "work": Work.MOVE.value,
+        }
+
+    def keep_accepted(
+        self,
+        review: ReleaseReview,
+        proof: ReleaseInvitation,
+        actor: int,
+        *,
+        asked: MoveRequest | None = None,
+        hold_revision: str = "",
+    ) -> MoveRequest:
         env = review.env
         product = self.registration(env, proof.product, proof.registration)
-        model = records(env, MoveRequest)
-        lane = records(env, LaneRegistration).search([("product_id", "=", product.id), ("name", "=", "production")], limit=1)
-        if not lane:
-            lane = records(env, LaneRegistration).create(
-                {
-                    "product_id": product.id,
-                    "name": "production",
-                    "host_id": self.is_bot(product) and product["host_id"].id,
-                }
-            )
-        row = model.create(
-            self.accepted_values(env, proof, self.description(product), serving=review["baseline_id"])
-            | {
-                "product": proof.product,
-                "product_id": product.id,
-                "lane": "production",
-                "lane_id": lane.id,
-                "host_id": self.host_id,
-                "build": proof.build,
-                "work": Work.MOVE.value,
-                "release_review_id": review.id,
-                "hotfix_hold_revision": hold_revision or False,
-                "release_client_id": review["client_id"].id,
-                "asked_by_id": actor,
-                "asked_by": self.gate.clean(env["res.users"].browse(actor)["name"]),
-            }
-        )
+        accepted = self.accepted_values(env, proof, self.description(product), serving=review["baseline_id"]) | {
+            "build": proof.build,
+            "release_review_id": review.id,
+            "hotfix_hold_revision": hold_revision or False,
+            "release_client_id": review["client_id"].id,
+            "asked_by_id": actor,
+            "asked_by": self.gate.clean(env["res.users"].browse(actor)["name"]),
+        }
+        if asked:
+            row = asked
+            row.write(accepted | CLEAR_RELEASE_WINDOW | {"retry_at": False, "answer": False})
+        else:
+            row = records(env, MoveRequest).create(accepted | self.production_place(product))
         self.wait_for_release_hours(row, datetime.now(UTC).replace(tzinfo=None))
         return row
+
+    def ask_for_release(self, product: ProductRecord, asked: Asked, by: int, build: str | None, testing: MoveRequest) -> MoveRequest:
+        from .moves import release_blocker
+
+        env = product.env
+        require_idle_testing(testing, asked)
+        lock_lane(env, asked.product, "production")
+        pending = records(env, MoveRequest).search(active_lane_request_domain(asked.product, "production"), order="id")
+        lock_requests(pending)
+        pending = pending.filtered(lambda row: row.stands in (Stands.WAITING, Stands.WORKING))
+        wanted = asked.model_copy(update={"lane": "production", "build": build})
+        same = pending.filtered(
+            lambda row: is_unopened_release(row) and row["asked_by_id"].id == by and as_request(row).asked() == wanted
+        )
+        if same:
+            return same
+        blocker = pending.filtered(lambda row: row.stands == Stands.WAITING)[:1] or release_blocker(pending, str(build))
+        if blocker:
+            raise Refused(f"Production is busy. Request the release once request {blocker.id} has finished.")
+        return records(env, MoveRequest).create(
+            wanted.model_dump(mode="json")
+            | self.production_place(product)
+            | {
+                "run": str(asked.run) if asked.run is not None else False,
+                "asked_by_id": by,
+                "asked_by": self.gate.clean(actor_label(env, by)),
+                "release_client_id": product["client_id"].id,
+                "release_production_use": product.production_use,
+            }
+        )
 
     def bind_retry_backup(self, generation: str, proof: InvitationBackup) -> None:
         with self.transaction() as env:
@@ -1236,10 +1283,14 @@ class RequestStore:
             return None
         if row["product_id"] != product:
             raise Refused("This key belongs to a different product registration. Use a new key.")
-        if asked.release_changes and (row["release_client_id"] != product["client_id"] or row["asked_by_id"].id != by):
+        # An accepted release belongs to whoever accepted it. Its review keeps who asked.
+        asker = row["release_review_id"]["asked_by_id"] or row["asked_by_id"]
+        if asked.release_changes and (row["release_client_id"] != product["client_id"] or asker.id != by):
             raise Refused("This key belongs to an earlier release request. Use a new key.")
         kept = as_request(row)
-        if kept.asked().named() != asked.named():
+        # A release is asked for on Testing, and its request can be on Production.
+        wanted = asked.model_copy(update={"lane": kept.lane}) if asked.release_changes else asked
+        if kept.asked().named() != wanted.named():
             raise key_reused(kept)
         return kept
 
@@ -1254,6 +1305,18 @@ class RequestStore:
                 settings = self.move_settings(request)
                 sizing = settings if request.work == Work.REFRESH else request["applied_settings"] or {}
                 return description.with_testing_settings(settings).with_lane_size(sizing)
+            except ValueError as error:
+                raise ProductError(str(error)) from error
+
+    def product_on_testing(self, generation: str) -> Product:
+        with self.transaction() as env:
+            row = records(env, MoveRequest).search([("generation", "=", generation)], limit=1)
+            try:
+                return (
+                    self.description(row["product_id"])
+                    .with_testing_settings(applied_to_lane(row))
+                    .with_lane_size(row["applied_settings"] or {})
+                )
             except ValueError as error:
                 raise ProductError(str(error)) from error
 
@@ -1595,6 +1658,8 @@ class RequestStore:
                 if self.event_attempt(product, asked.lane) != attempt:
                     raise Refused("The lane changed while checking the source event. Waiting to read it again.")
                 check_event(env, product, asked, publication, lane, active)
+            if asked.release_changes and has_standing_acceptance(product):
+                return self.answer(self.ask_for_release(product, asked, by, build, active), digest)
             verified = asked.model_copy(update={"build": build})
             testing_settings_move = self.selects_testing_settings(asked, description, event=event is not None)
             picked = self.testing_move_selection(product, description) if testing_settings_move else None
@@ -1635,9 +1700,13 @@ class RequestStore:
                     testing_selection=picked,
                 )
                 waiting.filtered(lambda r: r["product_id"] == product).replaced_by_id = matching
-            if event is None:
-                records(env, RequestKey).create({"digest": digest, "request_id": matching.id})
-            return as_request(matching)
+            return self.answer(matching, digest)
+
+    @staticmethod
+    def answer(row: MoveRequest, digest: str | None) -> Request:
+        if digest is not None:
+            records(row.env, RequestKey).create({"digest": digest, "request_id": row.id})
+        return as_request(row)
 
     def observe_event(
         self, asked: Asked, product_id: int | None, event: EventAdmission
@@ -1774,6 +1843,8 @@ class RequestStore:
 
     @staticmethod
     def ready_for_turn(row: MoveRequest, now: datetime) -> bool:
+        if is_unopened_release(row):
+            return False
         if row.needs_operator and (row.work == Work.RESTART or row.error == PREVIOUS_RESTART_EXHAUSTED or release_can_retry(row)):
             return False
         if row.needs_operator and failed_to_reopen(row):

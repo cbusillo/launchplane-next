@@ -388,7 +388,7 @@ class MoveRequest(models.Model):
                     deadline = max(since, ahead) + window if ahead else since + window
                     if actor == "Release window" and isinstance(row.retry_at, datetime):
                         deadline = row.retry_at
-                    elif actor == "Director" and not row.retry_at:
+                    elif actor in ("Director", "Launchplane") and not row.retry_at:
                         deadline = None
             row.wait_reason = reason or False
             row.wait_since = since or False
@@ -530,6 +530,16 @@ def release_bound(row: MoveRequest) -> bool:
         or row["accepted_backup_id"]
         or row.release_backup_reopened
         or (row.work == Work.REFRESH.value and row.build)
+    )
+
+
+def is_unopened_release(row: MoveRequest) -> bool:
+    return bool(
+        row.lane == "production"
+        and row.work == Work.MOVE
+        and row.stands == Stands.WAITING
+        and row.sudo()["saved_release_changes"]
+        and not row["release_review_id"]
     )
 
 
