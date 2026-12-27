@@ -241,8 +241,24 @@ def record_wait(control: InstalledControl, generation: str, error: Exception) ->
         serving = control.serving()
         _, actor = next_action(error)
         control.request(serving.container, "wait", {"generation": generation, "reason": control.clean(str(error)), "actor": actor})
-    except (Stopped, ContainerHostError, ProxyError, *NO_REPLY) as failure:
-        sys.stderr.write(control.clean(f"Could not record the control wait: {failure}\n"))
+    except (Stopped, ContainerHostError, ProxyError, *NO_REPLY):
+        sys.stderr.write("Could not record the control wait in Odoo. The host still has the saved release.\n")
+
+
+def journal_reason(error: Exception) -> str:
+    match error:
+        case BarrierUnproven():
+            return "The control write barrier could not be verified."
+        case CouldNotPutBack():
+            return "The earlier control build could not be reopened."
+        case RefreshWaiting(actor="Storage operator"):
+            return "The outside release backup could not be confirmed."
+        case RefreshWaiting(actor="Control administrator"):
+            return "The control release is waiting for permission to continue."
+        case NeedsOperator():
+            return "The control site could not confirm a safe way to resume."
+        case _:
+            return "The host could not confirm the control release step. Read the control request and host state."
 
 
 def installed_control(host: ContainerHost, *, resuming: bool) -> InstalledControl:
@@ -285,10 +301,8 @@ def main() -> None:
         host = connected
         run_entry(connected, args)
     except (BarrierUnproven, Stopped, CouldNotPutBack, OSError, ValueError, *HOST_RETRY) as error:
-        recorded = host.secrets_seen() if host is not None else frozenset[str]()
-        reason = cleaned(str(error), recorded)
         retry, actor = next_action(error)
-        sys.stderr.write(f"{reason} Next actor is {actor}.\n")
+        sys.stderr.write(f"{journal_reason(error)} Next actor is {actor}.\n")
         raise SystemExit(EX_TEMPFAIL if retry else 1) from None
     finally:
         if host is not None:

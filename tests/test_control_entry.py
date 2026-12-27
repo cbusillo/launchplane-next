@@ -46,7 +46,9 @@ def test_control_backup_never_connects_using_a_different_guests_binding(tmp_path
 
 
 @pytest.mark.parametrize("error", [ProxyError("Proxy did not answer."), Timeout("Docker response timed out.")])
-def test_control_unit_retries_a_transient_host_failure(tmp_path: Path, error: Exception) -> None:
+def test_control_unit_retries_without_logging_host_error_details(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], error: Exception
+) -> None:
     state = tmp_path / "control-release.json"
     state.touch()
     with (
@@ -60,6 +62,19 @@ def test_control_unit_retries_a_transient_host_failure(tmp_path: Path, error: Ex
     ):
         control_entry.main()
     assert failure.value.code == EX_TEMPFAIL
+    assert str(error) not in capsys.readouterr().err
+
+
+def test_wait_writeback_failure_omits_host_error_details(capsys: pytest.CaptureFixture[str]) -> None:
+    failure = ContainerHostRefused("A private value from the writeback response")
+    control = Mock(clean=str)
+    control.request.side_effect = failure
+
+    control_entry.record_wait(control, "fixture-request", Waiting("The proxy is still checking the route."))
+
+    journal = capsys.readouterr().err
+    assert journal
+    assert str(failure) not in journal
 
 
 def test_refused_cleanup_does_not_replace_the_saved_control_result() -> None:
