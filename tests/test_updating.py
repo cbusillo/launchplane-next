@@ -456,8 +456,10 @@ class ControlRelease:
     def read_product(self, _name: str) -> Product:
         return self.product
 
-    def arm(self, database: str) -> None:
-        self.receipt = BarrierReceipt(generation=GENERATION, database=database, proof=("1", "start", None, 0), phase="fenced")
+    def arm(self, database: str, attempt: int) -> None:
+        self.receipt = BarrierReceipt(
+            generation=GENERATION, database=database, proof=("1", "start", None, 0), phase="fenced", attempt=attempt
+        )
 
     def post_switch(self, _address: str, container: str, _port: int, _health: str) -> PageFailure | None:
         if container == self.old or self.receipt is None:
@@ -471,12 +473,12 @@ class ControlRelease:
             raise BarrierUnproven("The database opened during the failed switch.")
         self.receipt = self.receipt.model_copy(update={"phase": "returning" if returning else "checked"})
 
-    def release(self) -> steps.MoveResult:
+    def release(self, attempt: int = 1) -> steps.MoveResult:
         return self.lanes.move_with_backup(
             self.target,
             GENERATION,
-            1,
-            first(),
+            attempt,
+            Witness(generation=GENERATION, attempt=attempt),
             backup=(11, Mock()),
             check_host_backup=Mock(),
             original=self.product,
@@ -544,14 +546,15 @@ def test_a_retry_after_an_interrupted_arming_lifts_the_barrier_instead_of_spinni
     host, proxy = control.proxy.host, control.proxy
     fenced = Mock(side_effect=control.arm)
 
-    def interrupted(database: str) -> None:
+    def interrupted(database: str, _attempt: int) -> None:
         control.receipt = BarrierReceipt(generation=GENERATION, database=database)
         proxy.failing.update(name for name, part in host.instances.items() if part.generation == GENERATION)
         control.barrier.arm.side_effect = fenced
         raise BarrierUnproven("PostgreSQL did not confirm the control write barrier.")
 
-    def disarm(database: str) -> None:
+    def disarm(database: str, *, fenced_attempt: int | None = None) -> None:
         assert control.receipt is not None and control.receipt.database == database
+        assert fenced_attempt is None
         control.receipt = None
         proxy.failing.clear()
 
@@ -565,6 +568,71 @@ def test_a_retry_after_an_interrupted_arming_lifts_the_barrier_instead_of_spinni
     assert result.outcome is Outcome.SWITCHED
     control.barrier.disarm.assert_called_once()
     fenced.assert_called_once()
+
+
+@pytest.mark.parametrize("interruption", ["before switch", "staged switch", "late commit", "lost unfence reply"])
+def test_a_retry_after_fencing_but_before_switching_rechecks_current_data(
+    monkeypatch: pytest.MonkeyPatch, interruption: str
+) -> None:
+    control = ControlRelease(monkeypatch)
+    gate = control.proxy.gate
+    address = web_address_of(CONTROL_PRODUCT, "production")
+    candidate = ""
+
+    def interrupted(database: str, attempt: int) -> None:
+        nonlocal candidate
+        control.arm(database, attempt)
+        [candidate] = [part.container for part in control.proxy.host.instances.values() if part.generation == GENERATION]
+        if interruption == "staged switch":
+            gate.of(GENERATION).armed = attempt, candidate
+        raise LaunchplaneKilled
+
+    control.barrier.arm.side_effect = interrupted
+    with pytest.raises(LaunchplaneKilled):
+        control.release()
+    assert gate.verdict(address, GENERATION).verdict is Verdict.NONE
+    assert control.serving == BACK_SOON
+
+    discard = gate.discard
+
+    def discard_after_fencing(web: str, generation: str, attempt: int, container: str) -> GateAnswer:
+        if container == candidate:
+            assert gate.switch(web, generation, attempt - 1, candidate).verdict is Verdict.NONE
+        return discard(web, generation, attempt, container)
+
+    def disarm(_database: str, *, fenced_attempt: int | None) -> None:
+        assert control.serving == BACK_SOON
+        assert candidate not in control.proxy.host.instances
+        if interruption == "lost unfence reply" and fenced_attempt is not None:
+            assert control.receipt is not None
+            control.receipt = control.receipt.model_copy(update={"phase": "arming"})
+            raise LaunchplaneKilled
+        control.receipt = None
+
+    control.barrier.arm.side_effect = control.arm
+    control.barrier.disarm.side_effect = disarm
+    monkeypatch.setattr(gate, "discard", discard_after_fencing)
+
+    if interruption == "late commit":
+        fence = gate.fence
+
+        def fence_after_commit(web: str, generation: str, attempt: int) -> GateAnswer:
+            assert gate.switch(web, generation, attempt, candidate).verdict is Verdict.COMMITTED
+            return fence(web, generation, attempt)
+
+        monkeypatch.setattr(gate, "fence", fence_after_commit)
+        with pytest.raises(Waiting):
+            control.release(attempt=2)
+        control.barrier.disarm.assert_not_called()
+    elif interruption == "lost unfence reply":
+        with pytest.raises(LaunchplaneKilled):
+            control.release(attempt=2)
+
+    result = control.release(attempt=3 if interruption in ("late commit", "lost unfence reply") else 2)
+
+    assert result.outcome is Outcome.SWITCHED
+    assert result.data_set == control.earlier.data_set
+    assert control.serving == result.container_receiving_visitors
 
 
 def test_a_control_writer_that_will_not_stay_up_after_the_switch_is_stopped_in_maintenance(

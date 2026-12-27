@@ -149,6 +149,44 @@ def test_a_missing_receipt_cannot_authorize_a_return(tmp_path: Path) -> None:
     assert barrier.closed.is_file()
 
 
+def test_an_interrupted_switch_can_only_disarm_its_own_unchanged_fence(tmp_path: Path) -> None:
+    barrier, host = installed(tmp_path)
+    barrier.arm(DATABASE, attempt=1)
+    with pytest.raises(BarrierUnproven):
+        barrier.disarm(DATABASE, fenced_attempt=2)
+    proving(host, WARNING)
+    with pytest.raises(BarrierUnproven):
+        barrier.disarm(DATABASE, fenced_attempt=1)
+
+    assert barrier.closed.is_file()
+    assert all(call.args[-1] != UNFENCE for call in host.logins.answer.call_args_list)
+
+    proving(host, PROOF_AT_SWITCH)
+    barrier.disarm(DATABASE, fenced_attempt=1)
+
+    assert host.logins.answer.call_args.args[-1] == UNFENCE
+    assert not barrier.closed.exists()
+
+
+def test_losing_the_reply_when_unfencing_an_unswitched_release_can_resume(tmp_path: Path) -> None:
+    barrier, host = installed(tmp_path)
+    barrier.arm(DATABASE, attempt=1)
+
+    def lost_reply(_database: str, _message: str, ask: object) -> str:
+        if ask == UNFENCE:
+            raise BarrierUnproven
+        return PROOF_AT_SWITCH
+
+    host.logins.answer.side_effect = lost_reply
+    with pytest.raises(BarrierUnproven):
+        barrier.disarm(DATABASE, fenced_attempt=1)
+    proving(host, "")
+
+    barrier.disarm(DATABASE)
+
+    assert not barrier.closed.exists()
+
+
 def test_a_second_attempt_does_not_change_a_barrier_during_a_transition(tmp_path: Path) -> None:
     barrier, host = installed(tmp_path)
     competing, _ = installed(tmp_path)

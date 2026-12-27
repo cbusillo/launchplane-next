@@ -66,6 +66,7 @@ class BarrierReceipt(BaseModel, extra="forbid", frozen=True):
     database: str
     proof: Proof | None = None
     phase: Literal["arming", "fenced", "checked", "returning"] = "arming"
+    attempt: int | None = None
 
 
 @dataclass(frozen=True)
@@ -203,11 +204,11 @@ class ControlWriteBarrier:
                 raise BarrierBusy("Another operation is changing the control write barrier.") from error
             yield
 
-    def arm(self, database: str) -> None:
+    def arm(self, database: str, attempt: int | None = None) -> None:
         with self.transition():
-            self._fence_database(database)
+            self._fence_database(database, attempt)
 
-    def _fence_database(self, database: str) -> None:
+    def _fence_database(self, database: str, attempt: int | None) -> None:
         identity = self.database_id(database)
         receipt = self.receipt()
         if receipt is None:
@@ -226,15 +227,23 @@ class ControlWriteBarrier:
         proof = self.read_proof(database)
         if proof is None:
             raise BarrierUnproven("PostgreSQL still has an application connection, a subscription or prepared writes.")
-        self.save(receipt.model_copy(update={"phase": "fenced", "proof": proof}))
+        self.save(receipt.model_copy(update={"phase": "fenced", "proof": proof, "attempt": attempt}))
 
-    # Arming stopped before the switch was sent, so the database goes back to how the checked candidate found it.
-    def disarm(self, database: str) -> None:
+    def disarm(self, database: str, *, fenced_attempt: int | None = None) -> None:
         with self.transition():
             receipt = self.receipt()
             if receipt is None:
+                if fenced_attempt is not None:
+                    reason = "The interrupted control switch lost its write-barrier receipt."
+                    raise BarrierUnproven(reason)
                 return
-            if receipt.phase != "arming" or receipt.database != self.database_id(database):
+            if fenced_attempt is not None:
+                if receipt.attempt != fenced_attempt:
+                    reason = "The write barrier belongs to another control release attempt."
+                    raise BarrierUnproven(reason)
+                self.verify(database, receipt)
+                self.save(receipt.model_copy(update={"phase": "arming"}))
+            elif receipt.phase != "arming" or receipt.database != self.database_id(database):
                 raise BarrierUnproven("The write barrier to lift was not the unfinished one on this control database.")
             self.query(database, UNFENCE)
             try:
