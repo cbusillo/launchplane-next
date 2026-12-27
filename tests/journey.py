@@ -192,7 +192,7 @@ def release_tested(
 def exercise(
     api: JourneyAPI, git: FixtureGit, bed: BedHost, name: str, description: dict[str, Any], source: str, *, odoo: bool
 ) -> None:
-    start, wanted = f"{name}-before", f"{name}-after"
+    start, wanted, entered = f"{name}-before", f"{name}-after", f"{name}-entered-on-testing"
     outside = f"https://{bed.name}.{bed.settings['guest_domain']}"
     path = str(description["health_path"])
     _, _, baseline = published_change(git, "baseline", start, odoo=odoo)
@@ -229,13 +229,14 @@ def exercise(
     verified = api.await_testing(name, tested)
     page(api.receipt, name, "testing", str(bed.settings["scratch_origin"]), path, wanted)
     if odoo:
-        refresh(api, name)
+        witness(api.receipt, name, verified, bed, "testing", write=entered)
     accepted, active = release_tested(
         api, bed, name, tested, build=str(verified["build"]), changes="Release the tested website change.", source=source
     )
     page(api.receipt, name, "production", outside, path, wanted, live=True)
     if odoo:
         witness(api.receipt, name, active, bed, "production", write=wanted, expect=(start,))
+        witness(api.receipt, name, verified, bed, "testing", expect=(entered,))
 
     move(api, name, "testing", baseline)
     if odoo:
