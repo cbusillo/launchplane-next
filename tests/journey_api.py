@@ -100,7 +100,7 @@ class JourneyAPI:
             self.images.add(build)
         return oid(answer.get("id"))
 
-    def wait(self, step: str, number: int, *, storage: Callable[[], None] | None = None, timeout: float = 600) -> dict[str, Any]:
+    def wait(self, step: str, number: int, *, timeout: float = 600) -> dict[str, Any]:
         started = monotonic()
         prior = None
         while monotonic() < started + timeout:
@@ -118,8 +118,6 @@ class JourneyAPI:
             if phase[0] in {"failed", "cancelled", "replaced"}:
                 self.receipt.record(step, body, started=started)
                 raise RuntimeError(f"{step} ended as {phase[0]}. See the receipt.")
-            if storage:
-                storage()
             sleep(2)
         raise TimeoutError(f"Launchplane did not finish {step} in {timeout:g} seconds.")
 

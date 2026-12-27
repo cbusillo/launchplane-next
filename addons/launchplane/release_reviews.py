@@ -167,7 +167,6 @@ def observe(
     *,
     inviting: bool = False,
     invited_at: datetime | None = None,
-    without_backup: bool = False,
     hotfix: bool = False,
     check_parts: bool = False,
 ) -> ReleaseReading:
@@ -235,7 +234,7 @@ def observe(
             stateless=stateless,
             inviting=inviting,
             invited_at=invited_at,
-            without_backup=without_backup,
+            hotfix=hotfix,
         )
         return ReleaseReading(
             store,
@@ -332,14 +331,14 @@ def invitation_evidence(
     stateless: bool,
     inviting: bool,
     invited_at: datetime | None,
-    without_backup: bool = False,
+    hotfix: bool = False,
 ) -> ReleaseInvitation:
     at = invited_at or datetime.now(UTC)
     if stateless:
         if production.data_set is not None:
             raise ReviewNotReady("Production still has a data set. Verify the product's release configuration.", "Testing operator")
         return WebsiteInvitation(registration, production.product, build, at)
-    if without_backup:
+    if hotfix:
         data_set = serving_data_set(testing)
         if not isinstance(data_set, str):
             raise ReviewNotReady("Confirm the data serving testing.", "Testing operator")
@@ -348,7 +347,7 @@ def invitation_evidence(
         return lanes.invitation_backup(production.product, build, at, defer=True, testing=testing, production=production)
     proof = lanes.tested_proof(testing, registration, build, at, production=production)
     if proof is None:
-        raise ReviewNotReady("Refresh testing from a fresh, verified backup of the data serving production.", "Testing operator")
+        raise ReviewNotReady("Refresh testing from a fresh backup of the data serving production.", "Testing operator")
     return proof
 
 
@@ -433,8 +432,6 @@ def publish_review(
     testing = completed(model, product, "testing", reading.testing)
     baseline = review_baseline(env, product, reading, hotfix_actor is not None)
     description = reading.store.description(product)
-    if hotfix_actor is None:
-        require_no_failed_copy(reading.store, proof)
     values = reading.store.accepted_values(env, proof, description, serving=baseline)
     reading.store.gate.refuse(changes)
     opener = intent["asked_by_id"] if intent is not None else env.user
@@ -554,7 +551,7 @@ class Opening:
     retry: bool = False
 
 
-def requested_release(row: MoveRequest, build: str, *, linked: bool = False) -> MoveRequest:
+def requested_release(row: MoveRequest, build: str) -> MoveRequest:
     if row.lane != "testing" or not row["product_id"] or not build:
         return row.browse()
     if row.work == Work.MOVE:
@@ -579,38 +576,36 @@ def requested_release(row: MoveRequest, build: str, *, linked: bool = False) -> 
     )
     if not intent or not is_request_open(intent):
         return row.browse()
-    if (linked or has_standing_acceptance(row["product_id"])) and saved_invitation(intent).get("refresh") != row.id:
+    if has_standing_acceptance(row["product_id"]) and saved_invitation(intent).get("refresh") != row.id:
         return row.browse()
     return intent
 
 
-def plan_opening(
-    store: RequestStore, attempt: int, build: str, decided: Verdict | None, *, unavailable: bool = False
-) -> Opening | None:
+def plan_opening(store: RequestStore, attempt: int, build: str, decided: Verdict | None) -> Opening | None:
     with store.transaction() as env:
         attempt_row = records(env, AttemptRecord).browse(attempt)
         row: MoveRequest = attempt_row["request_id"]
         if attempt_row.ended or row.stands != Stands.WORKING or row.cancel_asked_at:
             return None
-        if row.work == Work.REFRESH and decided is not Verdict.COMMITTED and not unavailable:
+        if row.work == Work.REFRESH and decided is not Verdict.COMMITTED:
             return None
-        intent = requested_release(row, build, linked=unavailable)
+        intent = requested_release(row, build)
         if not intent:
             return None
-        return read_opening(intent, build, inviting=row.work == Work.MOVE, unavailable=unavailable)
+        return read_opening(intent, build, inviting=row.work == Work.MOVE)
 
 
-def read_opening(intent: MoveRequest, build: str, *, inviting: bool, unavailable: bool = False) -> Opening:
+def read_opening(intent: MoveRequest, build: str, *, inviting: bool) -> Opening:
     number = intent.ids[0]
     product: Product = intent["product_id"]
     if refusal := opening_refusal(intent, product):
         return Opening(number, reason=refusal, actor="Release requester")
     try:
-        if inviting and not unavailable:
+        if inviting:
             rehearse_if_needed(intent.env, product, build)
         # A request on testing had its parts checked by the move itself.
         parts = intent.lane == "production"
-        return Opening(number, observe(intent.env, product, build, inviting=inviting, without_backup=unavailable, check_parts=parts))
+        return Opening(number, observe(intent.env, product, build, inviting=inviting, check_parts=parts))
     except InvitationRefresh as error:
         return Opening(number, refresh=error.asked)
     except (RefreshWaiting, ReviewNotReady) as error:
@@ -769,8 +764,7 @@ def read_due_opening(row: MoveRequest) -> Opening:
     if refresh.stands != Stands.DONE:
         reason = f"Testing's data could not be refreshed. {refresh.error or ''}".strip()
         return Opening(row.ids[0], reason=reason, actor="Testing operator")
-    answer: dict[str, JsonValue] = refresh["saved_answer"] or {}
-    return read_opening(row, str(row.build), inviting=False, unavailable=answer.get("outcome") == Outcome.REFRESH_UNAVAILABLE)
+    return read_opening(row, str(row.build), inviting=False)
 
 
 def wait_to_open(
@@ -1285,7 +1279,6 @@ def observe_review(review: ReleaseReview) -> ReleaseReading:
         review["product_id"],
         str(review.build),
         invited_at=invitation_time(review),
-        without_backup=not review["backup_id"],
     )
 
 
@@ -1318,15 +1311,6 @@ def match_review(review: ReleaseReview, reading: ReleaseReading) -> ReleaseInvit
     elif not same_testing:
         raise ReviewNotReady("The build serving testing changed. Request a new release review.", "Testing operator")
     return replace(proof, invited_at=invited)
-
-
-def require_no_failed_copy(store: RequestStore, proof: ReleaseInvitation) -> None:
-    if (
-        isinstance(proof, InvitationBackup)
-        and proof.snapshot is None
-        and store.invitation_copy_failed(proof.registration, proof.build)
-    ):
-        raise ReviewNotReady("The testing copy failed its update or check. Request the release again.", "Testing operator")
 
 
 def invitation_time(review: ReleaseReview) -> datetime:
@@ -1506,7 +1490,7 @@ def review_status(env: api.Environment, number: int, *, from_request: bool = Fal
         reading = observe_review(review)
         if from_request and review.decision:
             return Reply(status=200, body=decision_state(review, env))
-        require_no_failed_copy(reading.store, match_review(review, reading))
+        match_review(review, reading)
         ready: dict[str, JsonValue] = {"next_actor": str(review["client_id"].name)}
         return Reply(status=200, body=ready | {"review": review.ids[0]} if from_request else ready)
     except NotFound as error:

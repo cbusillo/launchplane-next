@@ -53,8 +53,10 @@ from launchplane.act import (
 from launchplane.adoption import Adoption, LegacyPart, RestartPolicy
 from launchplane.backup import FRESHNESS, BackupFacts, Snapshot
 from launchplane.container_host import ContainerHost
-from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, DockerVolumeSummary, data_sets_from
-from launchplane.guest_backup import GuestBackup, GuestBackupError, GuestBackupTaskFailed, GuestSnapshotPending
+from launchplane.control_move import ControlBackup, ControlBackupState, ControlRelease, ControlResult, move_control_release
+from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
+from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, DockerVolumeSummary, ReplicaDamaged, data_sets_from
+from launchplane.guest_backup import GuestArchiveDamaged, GuestBackup, GuestBackupError, GuestBackupTaskFailed, GuestSnapshotPending
 from launchplane.host_backup import BackupRefusal
 from launchplane.instance import (
     DataSet,
@@ -99,8 +101,6 @@ from launchplane.running import InstanceAnswer
 from launchplane.secret_boundary import JsonValue
 from launchplane.sizing import SIZE_SETTING
 from launchplane.steps import (
-    Check,
-    CheckRefused,
     MoveResult,
     Outcome,
     PrepareBuild,
@@ -117,6 +117,7 @@ from launchplane.updating import FAILED_TO_REOPEN, NOT_FINISHED
 from launchplane.worker import Worker, of_every_attempt
 
 from .. import (
+    control_request,
     event_intake,
     hotfix,
     moves,
@@ -368,6 +369,117 @@ class TestReleaseReviews(HttpCase):
         shown = window.text_content()
         self.assertIn("as soon as you accept", shown)
         self.assertIn("offline", shown)
+
+    def _serving_control(self) -> RunningInstance:
+        product = self.product
+        product.name = CONTROL_PRODUCT
+        product.production_use = PRELAUNCH
+        previous = records(self.env, MoveRequest).create(
+            {
+                "product": CONTROL_PRODUCT,
+                "product_id": product.id,
+                "lane": "production",
+                "work": Work.MOVE,
+                "build": BASELINE,
+                "stands": Stands.DONE,
+            }
+        )
+        description = self.store.description(product)
+        return self.production_source.model_copy(
+            update={
+                "product": CONTROL_PRODUCT,
+                "generation": previous.generation,
+                "settings_revision": description.settings_revision,
+            },
+        )
+
+    def test_control_release_finishes_the_original_request_after_a_lost_reply(self) -> None:
+        original = self._serving_control()
+        request = control_request.begin_control_request(self.store, self.env, original, BUILD, 22)
+        self.assertEqual(control_request.begin_control_request(self.store, self.env, original, BUILD, 22), request)
+        with cast(TestCase, self).assertRaises(Refused):
+            control_request.begin_control_request(self.store, self.env, original, BASELINE, 23)
+        self.assertIsNone(self.store.take_up(request.number))
+        self.assertNotIn(request.number, [entry.id for entry in self.store.next_up()])
+        row = records(self.env, MoveRequest).browse(request.number)
+        self.assertEqual(row.stands, Stands.WORKING)
+
+        move = MoveResult(
+            product=CONTROL_PRODUCT,
+            lane="production",
+            build=BUILD,
+            web_address=instance.web_address_of(CONTROL_PRODUCT, "production"),
+            outcome=Outcome.SWITCHED,
+            container_receiving_visitors="control-candidate",
+            data_set=original.data_set,
+        )
+        facts = self.snapshot.facts.model_copy(
+            update={"product": CONTROL_PRODUCT, "generation": request.generation, "release_build": BUILD},
+        )
+        archive = replace(self.snapshot, facts=facts)
+        self.assertEqual(
+            control_request.finish_control_request(
+                self.store, self.env, request.generation, ControlResult(move, archive), Verdict.COMMITTED
+            ),
+            request.number,
+        )
+        reread = move.model_copy(update={"did": ["Read the committed route."]})
+        self.assertEqual(
+            control_request.finish_control_request(
+                self.store, self.env, request.generation, ControlResult(reread, archive), Verdict.COMMITTED
+            ),
+            request.number,
+        )
+        self.assertEqual(row.stands, Stands.DONE)
+        different = move.model_copy(update={"container_receiving_visitors": "unrelated-container"})
+        with cast(TestCase, self).assertRaises(Refused):
+            control_request.finish_control_request(
+                self.store, self.env, request.generation, ControlResult(different, archive), Verdict.COMMITTED
+            )
+        self.assertEqual(row["saved_answer"]["control_backup"], archive.name)
+        self.assertEqual(row["saved_answer"]["control_snapshot"], facts.snapshot_name)
+        self.assertEqual(records(self.env, MoveRequest).search_count([("product", "=", CONTROL_PRODUCT)]), 2)
+
+    def test_control_move_reads_the_saved_hold_before_contacting_storage(self) -> None:
+        original = self._serving_control()
+        self.product.releases_held = True
+        with cast(TestCase, self).assertRaisesRegex(RefreshWaiting, escape(RELEASE_HELD)):
+            control_request.begin_control_request(self.store, self.env, original, BUILD, 22)
+
+        self.product.releases_held = False
+        request = control_request.begin_control_request(self.store, self.env, original, BUILD, 22)
+        target = LaneBuild(
+            product=CONTROL_PRODUCT,
+            lane="production",
+            build=BUILD,
+            published=True,
+            settings_revision=request.description.settings_revision,
+        )
+        release = ControlRelease(target, original, request.earlier, request.registration)
+        host, proxy = Mock(), Mock()
+        lanes = Lanes(host, proxy, self.store.product)
+        route = instance.LaneRoute(
+            instance.LoadedRoute(original.container, instance.RouteStatus.ENABLED),
+            instance.WrittenRoute(original.container, datetime.now(UTC)),
+        )
+        proxy.read.return_value.route_of.return_value = route
+        reading = Mock()
+        reading.lane.return_value.data_set.return_value = SimpleNamespace(data_set=original.data_set, files=())
+        gate = Mock()
+        gate.verdict.return_value.verdict = Verdict.NONE
+        self.product.releases_held = True
+        witness = Witness(generation=request.generation, attempt=1)
+        with (
+            patch.object(lanes, "read", return_value=reading),
+            patch.object(lanes, "gate", return_value=gate),
+            cast(TestCase, self).assertRaisesRegex(RefreshWaiting, escape(RELEASE_HELD)),
+        ):
+            move_control_release(
+                lanes, release, witness, ControlBackup(ControlBackupState(), Mock()), permission=self.store.release_permission
+            )
+        host.open_guest_backup.assert_not_called()
+        proxy.edit.assert_not_called()
+        self.assertEqual(records(self.env, MoveRequest).browse(request.number).stands, Stands.WORKING)
 
     def test_the_card_says_the_old_version_runs_only_when_the_release_recorded_that(self) -> None:
         closed = datetime.now(UTC).replace(tzinfo=None, microsecond=0)
@@ -1732,7 +1844,8 @@ class TestReleaseReviews(HttpCase):
         _, permission = lanes.release_permission(lanes.scratch, lane, accepted, Witness(generation=generation), Verdict.NONE)
         _, writes = self.store.release_recovery(generation)
         self.product.releases_held = True
-        self.assertEqual(production.release_start(generation), RELEASE_HELD)
+        with cast(TestCase, self).assertRaisesRegex(RefreshWaiting, escape(RELEASE_HELD)):
+            production.check_release_close(generation, production.release_start)
         self.assertIsNone(permission())
         self.assertIsNone(writes.save("production 42|1.0|99"))
         self.assertEqual(row.release_write_position, "production 42|1.0|99")
@@ -2609,7 +2722,7 @@ class TestReleaseReviews(HttpCase):
             page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType]
         self.assertIn("Tested on a copy of your data", page.text)
 
-    def test_failed_invitation_refresh_can_be_retried_and_an_unavailable_copy_does_not_block_release(self) -> None:
+    def test_a_failed_or_waiting_refresh_never_opens_the_review(self) -> None:
         self.product.description = ODOO_DESCRIPTION
         reviews = records(self.env, ReleaseReview)
         reviews.browse(self.number).unlink()
@@ -2629,30 +2742,34 @@ class TestReleaseReviews(HttpCase):
         attempt = self.store.take_up(refresh.ids[0])
         if attempt is None:
             raise AssertionError("Refresh was not taken up.")
-        reading = replace(self.reading, proof=replace(self.proof, snapshot=None), testing=str(retry.generation))
-        with patch.object(release_reviews, "observe", return_value=reading):
-            self.assertTrue(self.store.end(attempt.attempt, Stands.DONE, {"build": BUILD, "outcome": "refresh unavailable"}, None))
-            retry.invalidate_recordset()
-            number = retry["answer"]["release_review"]["review"]
-            self.assertFalse(reviews.browse(number)["backup_id"])
-            self._sign_in(self.client)
-            with patch.object(release_reviews, "call_operation", self._socket):
-                page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType]
-                self.assertIn("Not tested on a copy of your data", page.text)
-                reply = self._post("accept", number=number)
-            self.assertEqual(reply.status_code, 202, reply.text)
+        self.store.leave_open(attempt.attempt, "The backup server did not answer.", waiting_for="Storage operator")
+        refresh.invalidate_recordset()
+        self.assertEqual(refresh.stands, Stands.WAITING)
+        with patch.object(requests, "executor_running", return_value=True):
+            state = release_reviews.refresh_wait(retry, retry["answer"]["release_review"])
+        self.assertEqual((state["waiting"], state["next_actor"]), ("The backup server did not answer.", "Storage operator"))
+        self.assertFalse(reviews.search([("product_id", "=", self.product.id)]))
 
-        row = records(self.env, MoveRequest).browse(reply.json()["request"])
-        accepted = self.store.accepted_release(str(row.generation))
-        if accepted is None:
-            raise AssertionError("The worker could not resolve the accepted request.")
+    def test_a_release_accepted_without_a_pass_on_fresh_data_does_not_start(self) -> None:
+        proof = replace(self.proof, snapshot=None)
+        accepted = AcceptedRelease(proof, RequestStore.description(self.product), str(self.production_source.build), retry=False)
         lanes = BedLanes(Mock(), Mock(), self.store)
         backup = Mock()
-        with patch.object(lanes, "require_release_window"):
-            lanes.require_release_start(accepted, self.production_source, str(row.generation), backup)
+        with (
+            patch.object(self.store, "release_permission", return_value=None),
+            patch.object(lanes, "require_release_window"),
+        ):
+            with cast(TestCase, self).assertRaisesRegex(Stopped, "fresh production data"):
+                lanes.require_release_start(accepted, self.production_source, "release", backup)
+            backup.assert_not_called()
+            with patch.object(lanes, "retest_release", return_value=self.proof):
+                retried = lanes.require_release_start(replace(accepted, retry=True), self.production_source, "retry", Mock())
+            self.assertEqual(retried, self.proof)
+            hotfix = replace(accepted, temporary_hotfix=True)
+            self.assertEqual(lanes.require_release_start(hotfix, self.production_source, "release", backup), proof)
         backup.assert_called_once()
 
-    def test_invitation_candidate_is_retired_before_waiting_or_reporting_the_copy_unavailable(self) -> None:
+    def test_a_refresh_candidate_is_retired_before_the_refresh_waits_or_fails(self) -> None:
         row = self._testing_request(BUILD, refresh=True)
         request = requests.as_request(row)
         proxy = Mock()
@@ -2661,7 +2778,6 @@ class TestReleaseReviews(HttpCase):
         candidate: list[str] = []
         proxy.gate.fence.return_value.verdict = Verdict.NONE
         proxy.gate.verdict.return_value.verdict = Verdict.NONE
-        reading = LaneReading(request.product, request.lane, LaneRoute(None, None))
 
         def retire(*_args: object, **_kwargs: object) -> list[str]:
             candidate.clear()
@@ -2683,19 +2799,6 @@ class TestReleaseReviews(HttpCase):
             cleanup.assert_called_once()
             self.assertFalse(candidate)
 
-        candidate.append(target.build)
-        with (
-            patch.object(lanes, "refresh_testing", side_effect=self_move.InvitationCopyUnavailable("No archive.")),
-            patch.object(lanes, "read", return_value=Mock(lane=Mock(return_value=reading))),
-            patch.object(lanes, "clean_up", side_effect=retire) as cleanup,
-            patch.object(lanes.scratch, "discard_restores") as discard,
-        ):
-            reply = lanes.refresh(request, 2)
-        cleanup.assert_called_once_with(request.product, request.lane, request.generation, 2, NOBODY, logins=False)
-        discard.assert_called_once_with(request.product, request.lane, request.generation)
-        self.assertFalse(candidate)
-        self.assertEqual(reply.outcome, Outcome.REFRESH_UNAVAILABLE)
-
     def test_unconfirmed_candidate_retirement_cannot_be_replaced_or_cancelled_as_waiting(self) -> None:
         row = self._testing_request(BUILD, refresh=True)
         attempt = self.store.take_up(row.ids[0])
@@ -2708,7 +2811,7 @@ class TestReleaseReviews(HttpCase):
         lanes = BedLanes(host, proxy, self.store)
         worker = Worker(self.store, lanes, host)
         with (
-            patch.object(lanes, "refresh_testing", side_effect=self_move.InvitationCopyUnavailable("No archive.")),
+            patch.object(lanes, "refresh_testing", side_effect=RefreshWaiting("No archive.", "Storage operator")),
             patch.object(lanes, "clean_up", side_effect=ContainerHostError("Testing host could not be read.")),
         ):
             worker.ended_or_left_open(requests.as_request(row), attempt.attempt, NOBODY, again=False)
@@ -2733,57 +2836,6 @@ class TestReleaseReviews(HttpCase):
         ):
             lanes.refresh(requests.as_request(row), 2)
         cleanup.assert_not_called()
-
-    def test_a_refresh_that_fails_during_acceptance_blocks_an_unavailable_invitation(self) -> None:
-        reading = replace(self.reading, proof=replace(self.proof, snapshot=None))
-        with patch.object(release_reviews, "observe", return_value=reading):
-            number = release_reviews.prepare_review(self.env, self.product, BUILD, "Test the invoice update")
-        refresh = self._testing_request(BUILD, refresh=True)
-        refresh.build = False
-        taken = self.store.take_up(refresh.ids[0])
-        if taken is None:
-            raise AssertionError("The administrator's refresh was not taken up.")
-        lanes = BedLanes(Mock(), Mock(), self.store)
-        witness = Witness(tell=partial(self.store.note, taken.attempt))
-        release_work = moves.release_work
-
-        def finish_refresh(review: ReleaseReview, *, lock: bool = False) -> MoveRequest:
-            if lock:
-                with patch.object(lanes, "take", return_value=CheckRefused("fixture", "The restored candidate check failed.")):
-                    lanes.take_refresh(
-                        requests.as_request(refresh), self.snapshot, {}, Check("fixture"), witness, tested_build=BUILD
-                    )
-                self.store.end(taken.attempt, Stands.FAILED, None, "The restored candidate check failed.", decided=Verdict.NONE)
-            return release_work(review, lock=lock)
-
-        self._sign_in(self.client)
-        with (
-            patch.object(release_reviews, "call_operation", self._socket),
-            patch.object(release_reviews, "observe", return_value=reading),
-            patch.object(moves, "release_work", side_effect=finish_refresh),
-        ):
-            reply = self._post("accept", number=number)
-        self.assertEqual(reply.status_code, 409, reply.text)
-        self.assertIn("failed its update or check", reply.text)
-        self.assertFalse(records(self.env, ReleaseReview).browse(number).decision)
-
-    def test_an_unavailable_retry_cannot_open_after_an_administrator_refresh_definitively_failed(self) -> None:
-        refresh = self._testing_request(BUILD, refresh=True)
-        refresh.build = False
-        taken = self.store.take_up(refresh.ids[0])
-        if taken is None:
-            raise AssertionError("The administrator's refresh was not taken up.")
-        lanes = BedLanes(Mock(), Mock(), self.store)
-        witness = Witness(tell=partial(self.store.note, taken.attempt))
-        with patch.object(lanes, "take", return_value=CheckRefused("fixture", "The restored candidate check failed.")):
-            lanes.take_refresh(requests.as_request(refresh), self.snapshot, {}, Check("fixture"), witness, tested_build=BUILD)
-        retry = requests.as_request(refresh).model_copy(update={"build": BUILD})
-        with (
-            patch.object(lanes, "refresh_testing", side_effect=self_move.InvitationCopyUnavailable("PBS is down.")),
-            patch.object(lanes, "retire_refresh_candidate"),
-            cast(TestCase, self).assertRaisesRegex(Stopped, "did not pass"),
-        ):
-            lanes.refresh(retry, 2)
 
     def test_review_opening_retries_while_another_lane_is_working(self) -> None:
         records(self.env, ReleaseReview).browse(self.number).unlink()
@@ -3689,7 +3741,7 @@ class TestReleaseReviews(HttpCase):
             set_testing_hold(self.env, self.product, False)
             self.assertEqual(self._run_move(headers, run=125).status_code, 202)
 
-    def test_seat_refresh_preserves_release_review_and_invitation_authority(self) -> None:
+    def test_a_release_waits_for_a_seats_refresh_which_stays_the_seats_to_cancel(self) -> None:
         model = records(self.env, MoveRequest)
         review = records(self.env, ReleaseReview).browse(self.number)
         route = f"/lanes/{self.product.name}/testing/refresh"
@@ -3716,23 +3768,18 @@ class TestReleaseReviews(HttpCase):
             self.assertEqual(refresh.stands, Stands.WAITING)
             self.assertIn("Release work", refresh.error or "")
 
-            # An identical build-less request must still be owned by the release path.
             required = self.store.invitation_refresh(
                 self.env, Asked(product=str(self.product.name), lane="testing", work=Work.REFRESH), self.product.ids[0]
             )
             request_id = required["refresh"]
             if type(request_id) is not int:
                 raise AssertionError("The invitation did not return its refresh request.")
-            release_refresh = model.browse(request_id)
-            self.assertNotEqual(release_refresh, refresh)
-            self.assertFalse(release_refresh.legacy_import)
-            self.assertFalse(release_refresh.build)
-            self.assertTrue(release_refresh["asked_by_id"].id == SUPERUSER_ID)
-            refusal = self.url_open(f"/requests/{request_id}/cancel", headers=headers, json={}, method="POST")  # pyright: ignore[reportUnknownMemberType]
-            self.assertEqual(refusal.status_code, 403, refusal.text)
-            self.assertEqual(moves.give_up_operation(self.env(user=seat.ids[0], su=False), request_id).status_code, 403)
-            blocked = self.url_open(route, headers=headers, json={}, method="POST")  # pyright: ignore[reportUnknownMemberType]
-            self.assertEqual(blocked.status_code, 409, blocked.text)
+            self.assertEqual(request_id, refresh.id)
+            self.assertEqual((refresh.stands, refresh["asked_by_id"]), (Stands.WAITING, seat))
+            self.assertFalse(moves.cancellation_permission(self.env(user=seat.ids[0], su=False), refresh))
+            self.store.cancel(refresh.ids[0], seat.ids[0])
+            refresh.invalidate_recordset()
+            self.assertEqual(release_reviews.refresh_wait(refresh, required)["next_actor"], "Release requester")
             self.assertEqual(release.stands, Stands.WAITING)
 
     def test_a_release_waits_for_a_seat_refresh_and_never_replaces_it(self) -> None:
@@ -3750,7 +3797,7 @@ class TestReleaseReviews(HttpCase):
             release = self._run_move(headers, release_changes="Fixture release")
             self.assertEqual(release.status_code, 202, release.text)
 
-    def test_release_invitation_does_not_reuse_a_working_seat_refresh(self) -> None:
+    def test_a_release_uses_a_seats_refresh_that_is_under_way(self) -> None:
         records(self.env, ReleaseReview).browse(self.number).decision = "reject"
         route = f"/lanes/{self.product.name}/testing/refresh"
         with self._routine_publisher() as (_, headers):
@@ -3761,7 +3808,7 @@ class TestReleaseReviews(HttpCase):
         required = self.store.invitation_refresh(
             self.env, Asked(product=str(self.product.name), lane="testing", work=Work.REFRESH), self.product.ids[0]
         )
-        self.assertNotEqual(required["refresh"], seat_id)
+        self.assertEqual(required["refresh"], seat_id)
         seat_request = records(self.env, MoveRequest).browse(seat_id)
         self.assertEqual(seat_request.stands, Stands.WORKING)
 
@@ -4071,6 +4118,57 @@ class TestReleaseReviews(HttpCase):
             lanes.invitation_backup(self.proof.product, BUILD, datetime.now(UTC), defer=True, testing=testing, production=newer)
         self.assertEqual(waiting.exception.asked.build, BUILD)
 
+    def test_a_release_takes_a_new_backup_when_the_newest_is_too_old_and_restores_it_unverified(self) -> None:
+        request = self.store.admit(
+            Asked(product=self.proof.product, lane="testing", work=Work.REFRESH, build=BUILD), self.env.uid, "for-a-release"
+        )
+        self.assertIsNotNone(self.store.take_up(request.id))
+        witness = Witness(generation=request.generation, attempt=1)
+        stale = replace(self.snapshot, created=datetime.now(UTC) - FRESHNESS - timedelta(seconds=1))
+        lanes = BedLanes(Mock(), Mock(), self.store)
+        guest = Mock()
+        guest.restorable_archives.return_value = [stale]
+        guest.start_backup.return_value = None
+        with (
+            patch.object(lanes, "production_for_testing", return_value=self.production_source),
+            patch.object(lanes, "production_pbs", return_value=nullcontext(guest)),
+        ):
+            with cast(TestCase, self).assertRaises(RefreshWaiting):
+                lanes.backup_for_refresh(request, witness)
+            [facts] = guest.start_backup.call_args.args
+            taken = replace(self.snapshot, name="taken", guid="taken", created=datetime.now(UTC), facts=facts)
+            guest.restorable_archives.return_value = [taken, stale]
+            self.assertEqual(lanes.backup_for_refresh(request, witness), taken)
+        guest.start_backup.assert_called_once()
+
+    def test_a_damaged_backup_stops_the_refresh_and_an_unanswered_server_only_delays_it(self) -> None:
+        row = self._testing_request(BUILD, refresh=True)
+        request = requests.as_request(row).model_copy(update={"product_id": self.product.ids[0]})
+        lanes = BedLanes(Mock(), Mock(), self.store)
+        action = RestoreDataSet(self.snapshot, str(self.product.name), "testing", "copy", str(row.generation), scrub_odoo_files=True)
+        for error, raised, problem in (
+            (GuestBackupError("PBS did not answer."), RefreshWaiting, False),
+            (GuestArchiveDamaged("The archive has no filesystem."), ReplicaDamaged, True),
+        ):
+            source = Mock(address="production", open=Mock(return_value=nullcontext(Mock())))
+            with (
+                patch.object(self_move.ProductionStorage, "for_product", return_value=source),
+                patch.object(lanes, "require_separate_production"),
+                patch.object(lanes.scratch, "restore_data_set", side_effect=error),
+                patch.object(self.store, "checked_replica") as marked,
+                cast(TestCase, self).assertRaises(raised),
+            ):
+                lanes.restore_refresh_data(request, self.snapshot, action)
+            self.assertEqual(marked.called, problem)
+        registration = self.product.ids[0]
+        healthy = replace(self.snapshot, name="older", guid="older", created=self.snapshot.created - timedelta(hours=1))
+        self.store.checked_replica(registration, self.snapshot, "Its check failed.", restore_failed=True)
+        self.store.checked_replica(registration, self.snapshot, "The replica could not be restored.")
+        for copy in (self.snapshot, healthy):
+            self.store.record_replica(registration, copy)
+        self.assertEqual(self.store.eligible_replica(registration, [self.snapshot, healthy]), healthy)
+        self.assertIsNone(self.store.replica_to_recheck(registration, [self.snapshot], datetime.now(UTC) + timedelta(minutes=1)))
+
     def test_refresh_ends_after_its_own_archive_fails_but_can_use_another_checked_copy(self) -> None:
         request = self.store.admit(Asked(product=self.proof.product, lane="testing", work=Work.REFRESH), self.env.uid, "damaged")
         failed = replace(
@@ -4081,7 +4179,7 @@ class TestReleaseReviews(HttpCase):
         )
         lanes = BedLanes(Mock(), Mock(), self.store)
         guest = Mock()
-        guest.checked_archives.return_value = [failed]
+        guest.restorable_archives.return_value = [failed]
         self.store.record_replica(self.product.ids[0], failed)
         self.store.checked_replica(self.product.ids[0], failed, "Data check failed", restore_failed=True)
         with (
@@ -4093,7 +4191,7 @@ class TestReleaseReviews(HttpCase):
                 lanes.backup_for_refresh(request, NOBODY)
             self.assertNotIsInstance(stopped.exception, act.Waiting)
             capture.assert_not_called()
-            guest.checked_archives.return_value = [failed, self.snapshot]
+            guest.restorable_archives.return_value = [failed, self.snapshot]
             self.assertEqual(lanes.backup_for_refresh(request, NOBODY), self.snapshot)
 
     def test_a_refresh_cannot_switch_after_its_testing_registration_is_replaced(self) -> None:
@@ -4462,7 +4560,7 @@ class TestReleaseReviews(HttpCase):
         lanes.store = self.store
         lanes.scratch = Mock()
         guest = Mock()
-        guest.checked_archives.return_value = [fresh, self.snapshot]
+        guest.restorable_archives.return_value = [fresh, self.snapshot]
         with (
             patch.object(lanes, "production_for_testing", return_value=newer),
             patch.object(lanes, "production_pbs", return_value=nullcontext(guest)),
@@ -5577,7 +5675,7 @@ class TestReleaseReviews(HttpCase):
         lanes.store = self.store
         lanes.scratch = Mock()
         guest = Mock()
-        guest.checked_archives.return_value = [stale]
+        guest.restorable_archives.return_value = [stale]
         with (
             patch.object(lanes, "production_pbs", return_value=nullcontext(guest)),
             patch.object(lanes, "production_for_testing", return_value=self.production_source),
@@ -5585,7 +5683,7 @@ class TestReleaseReviews(HttpCase):
             with cast(TestCase, self).assertRaises(Stopped) as stopped:
                 lanes.backup_for_refresh(request, NOBODY)
             self.assertNotIsInstance(stopped.exception, act.Waiting)
-            guest.checked_archives.return_value = [stale, self.snapshot]
+            guest.restorable_archives.return_value = [stale, self.snapshot]
             self.assertEqual(lanes.backup_for_refresh(request, NOBODY), self.snapshot)
             guest.start_backup.assert_not_called()
 
@@ -5597,7 +5695,7 @@ class TestReleaseReviews(HttpCase):
         lanes = object.__new__(BedLanes)
         lanes.store = self.store
         guest = Mock()
-        guest.checked_archives.return_value = []
+        guest.restorable_archives.return_value = []
         with patch.object(lanes, "production_pbs", return_value=nullcontext(guest)):
             lanes.require_invitation_backup(proof)
             self.backup["replica_problem"] = "The testing restore failed its data check."
@@ -6451,7 +6549,7 @@ class TestReleaseReviews(HttpCase):
             reply = hotfix.hotfix_from_session(
                 actor, {"product": str(self.product.name), "build": BASELINE, "reason": "Checkout unavailable", "key": "repair"}
             )
-        observed.assert_called_once_with(ANY, self.product, BASELINE, without_backup=True, hotfix=True)
+        observed.assert_called_once_with(ANY, self.product, BASELINE, hotfix=True)
         self.assertEqual(reply.status, 202, reply.body)
         if not isinstance(reply.body, dict):
             raise AssertionError("No hotfix receipt.")
