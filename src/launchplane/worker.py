@@ -109,7 +109,7 @@ def carried_out(lanes: Carries, request: Request, attempt: int, witness: Witness
                 raise Stopped("The request names no build to move to. Nothing was changed.")
             target = LaneBuild(product=product, lane=lane, build=request.build, published=request.run is not None)
             return lanes.move(target, request.generation, attempt, witness)
-        case Work.REFRESH:
+        case Work.REFRESH | Work.CHECK:
             return lanes.refresh(request, attempt, witness)
         case Work.RETIRE:
             return lanes.retire(product, lane, request.delete_data_set, witness)

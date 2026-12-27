@@ -147,7 +147,7 @@ def private_import_command(stage: str, command: tuple[str, ...]) -> tuple[str, .
     return "python3", "-c", PRIVATE_IMPORT, stage, *command
 
 
-def prepare_copy(move: plan.Move, snapshot: Snapshot) -> Action | Stop:
+def prepare_copy(move: plan.Move, snapshot: Snapshot, *, private: bool) -> Action | Stop:
     product = move.product
     if product.odoo is None or product.database is None:
         return Stop("This product does not declare how to scrub a restored data set.")
@@ -158,7 +158,7 @@ def prepare_copy(move: plan.Move, snapshot: Snapshot) -> Action | Stop:
     copy = move.lane.data_set(data_set)
     if copy is None or not copy.storage_ready or not copy.testing_copy or len(copy.files) != 1:
         return Stop("The restored database and files could not be verified. Testing still serves its previous data.")
-    if (save := checked_preview_source(move, snapshot, copy, product.odoo)) is not None:
+    if not private and (save := checked_preview_source(move, snapshot, copy, product.odoo)) is not None:
         return save
     use = plan.prepared(move.judged, data_set, None, product, move.done, move.generation)
     if not isinstance(use, DataSetUse):
@@ -203,7 +203,8 @@ def checked_preview_source(move: plan.Move, snapshot: Snapshot, copy: DataSet, o
     return save if database.state == InstanceState.STOPPED else steps.StopDatabase(database.container)
 
 
-def decide(move: plan.Move, cancel: steps.Cancel | None, snapshot: Snapshot | None) -> Decision:
+# A private copy takes every step up to the switch. Nobody is sent to it and no preview starts from it.
+def decide(move: plan.Move, cancel: steps.Cancel | None, snapshot: Snapshot | None, *, private: bool = False) -> Decision:
     if move.gate.verdict is not Verdict.NONE or plan.is_turned_back(cancel):
         return plan.decide_move(move, cancel)
     if snapshot is None:
@@ -214,11 +215,12 @@ def decide(move: plan.Move, cancel: steps.Cancel | None, snapshot: Snapshot | No
         if isinstance(failure, steps.UpdateRefused | steps.CheckRefused | steps.StartRefused):
             return Stop(failure.report)
     if (candidate := move.candidate) is not None:
-        return plan.switch_or_check(
+        step = plan.switch_or_check(
             replace(move, replacement_data_set=move.fresh.data_set), candidate, legacy=snapshot.facts.lane == LEGACY_SOURCE
         )
+        return plan.Done(move.answer(outcome=steps.Outcome.CHECKED)) if private and isinstance(step, steps.Switch) else step
     if (left := plan.own_part_step(move, repairs=False)) is not None:
         return left
     if steps.PrepareBuild(move.target) not in move.done:
         return steps.PrepareBuild(move.target)
-    return prepare_copy(move, snapshot)
+    return prepare_copy(move, snapshot, private=private)
