@@ -29,7 +29,7 @@ from .recovery import (
     open_form,
     opened_release,
 )
-from .release_reviews import REVIEW_LIMIT, last_switch, review_expired
+from .release_reviews import last_switch, review_expired
 from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
 from .requests import MoveRequest, records
 from .reviews import RELEASE_REJECTED, ReleaseReview, current_review, has_standing_acceptance
@@ -226,9 +226,6 @@ class ReleaseProduct(models.Model):
         if release.get("run") and release["seen"] != self.env.context.get("seen"):  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
             release["blocked"] = "This changed. Reload the page."
         shown = {name: release.get(name) for name in ("run", "build", "changes", "next_step", "blocked", "key")}
-        changes = str(shown["changes"] or "")
-        if len(changes) > REVIEW_LIMIT:
-            shown["changes"] = changes[:REVIEW_LIMIT].rpartition("\n")[0]
         dialog = dialogs.create([{"product_id": self.id, **shown}])
         return open_form("launchplane.release.start", dialog.ids[0], "Release this version?") | {"target": "new"}
 
