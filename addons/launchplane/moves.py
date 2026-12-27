@@ -323,8 +323,6 @@ def admit_accepted(
     hold_revision: str = "",
     closed_handover: bool = False,
 ) -> MoveRequest:
-    from .release_reviews import require_no_failed_copy
-
     pending = review_work(review, lock=True)
     if hold_revision:
         if blocker := keep_held_releases(pending)[:1]:
@@ -335,8 +333,6 @@ def admit_accepted(
     parked = pending.filtered(lambda row: closed_handover and row.stands == Stands.WAITING and can_park_held_release(row))
     if release_blocker(blockers - parked, proof.build):
         raise Refused("An operation is already waiting or working on testing or production.")
-    if not review.temporary_hotfix:
-        require_no_failed_copy(store, proof)
     parked.record_end(Stands.REPLACED)
     parked.flush_recordset(["stands"])
     replacement = store.keep_accepted(review, proof, actor)

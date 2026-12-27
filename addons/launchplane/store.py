@@ -67,7 +67,7 @@ from launchplane.record import (
 from launchplane.secret_boundary import JsonValue
 from launchplane.sizing import SIZE_SETTING, Size
 from launchplane.steps import Command, Initialize, Outcome, PutBack, Sent, Stop
-from launchplane.telling import PREVIOUS_RESTART_EXHAUSTED, REFRESH_CHECK_FAILED, REFRESH_CHECK_PASSED, UPDATE_DATA_LINE, named
+from launchplane.telling import PREVIOUS_RESTART_EXHAUSTED, UPDATE_DATA_LINE, named
 from launchplane.updating import MODULE_UPDATE_SUFFIX, NOT_FINISHED
 from launchplane.worker import SECONDS_BEFORE_TAKING_UP_AGAIN
 from launchplane.workflow import Publisher
@@ -1510,32 +1510,6 @@ class RequestStore:
 
         return self.keep(asked, by, digest, build, source, verified_product_id, release_client=release_client, agent=agent)
 
-    def invitation_copy_failed(self, product: int | None, build: str | None) -> bool:
-        if not product or not build:
-            return False
-        with self.transaction() as env:
-            failure = REFRESH_CHECK_FAILED + build
-            result = (
-                records(env, EventRecord)
-                .sudo()
-                .search(
-                    [
-                        ("attempt_id.request_id.product_id", "=", product),
-                        ("attempt_id.request_id.work", "=", Work.REFRESH),
-                        "|",
-                        ("saved_did", "in", [failure, REFRESH_CHECK_PASSED + build]),
-                        "&",
-                        "&",
-                        ("attempt_id.request_id.build", "=", build),
-                        ("saved_did", "=like", f"{UPDATE_DATA_LINE}%"),
-                        ("saved_error", "=like", f"{DATA_UPDATE_EXIT}%"),
-                    ],
-                    order="id desc",
-                    limit=1,
-                )
-            )
-            return bool(result.saved_error)
-
     def invitation_refresh(
         self, env: api.Environment, asked: Asked, registration: int, *, re_request_release: bool = False
     ) -> dict[str, JsonValue]:
@@ -1544,14 +1518,13 @@ class RequestStore:
         if lane.hold_since:
             resume = "request the release again" if re_request_release else "request a testing refresh"
             return {"waiting": f"Staff testing. Clear the hold and {resume}.", "next_actor": "Tester"}
-        # A release must own its refresh so that a Seat cannot cancel its proof.
+        # A refresh somebody already asked for serves the release too, and stays theirs.
         pending = records(env, MoveRequest).search(
             [
                 ("product_id", "=", registration),
                 ("lane", "=", "testing"),
                 ("work", "=", Work.REFRESH),
                 ("build", "in", [asked.build, False]),
-                ("agent_move", "=", False),
                 ("stands", "in", ["waiting", "working"]),
             ],
             limit=1,
@@ -1563,9 +1536,7 @@ class RequestStore:
                 "next_actor": str(pending.next_actor or "Lane worker"),
             }
         self.gate.refuse(*said(asked))
-        request = self.keep(
-            asked, SUPERUSER_ID, key_digest(uuid4().hex), asked.build, None, registration, transaction=env, invitation=True
-        )
+        request = self.keep(asked, SUPERUSER_ID, key_digest(uuid4().hex), asked.build, None, registration, transaction=env)
         return {
             "refresh": request.id,
             "waiting": f"Testing needs a verified backup restore before its invitation. Refresh request {request.id}.",
@@ -1585,7 +1556,6 @@ class RequestStore:
         release_client: int | None = None,
         agent: bool = False,
         event: EventAdmission | None = None,
-        invitation: bool = False,
     ) -> Request:
         observation = self.observe_event(asked, verified_product_id, event) if event is not None else None
         with nullcontext(transaction) if transaction is not None else self.transaction() as env:
@@ -1624,7 +1594,6 @@ class RequestStore:
             matching = active.filtered(
                 lambda r: (
                     r["product_id"] == product
-                    and (not invitation or not r.agent_move)
                     and (not copy_work or r["asked_by_id"].id == by)
                     and (picked is None or (r.testing_settings_move and (r["applied_settings"] or {}) == picked))
                     and r.stands in ("working", "waiting")
@@ -2100,11 +2069,8 @@ class RequestStore:
     def record_replica(self, product: int, snapshot: Snapshot) -> None:
         with self.transaction() as env:
             backups = records(env, Backup)
-            row = self.backup_record(backups, product, snapshot)
-            if not row:
+            if not self.backup_record(backups, product, snapshot):
                 backups.create(receipt(product, snapshot))
-            elif not row.restore_failed and snapshot.received and BackupFacts.model_validate(row["facts"]) == snapshot.facts:
-                row.replica_problem = False
 
     def restore_failed(self, product: int, snapshot: Snapshot) -> bool:
         with self.transaction() as env:
@@ -2159,7 +2125,7 @@ class RequestStore:
                     row.write(
                         {
                             "replica_problem": problem,
-                            "restore_failed": row.restore_failed or restore_failed,
+                            "restore_failed": restore_failed,
                             "checked_at": datetime.now(UTC).replace(tzinfo=None),
                         }
                     )
@@ -2233,11 +2199,7 @@ class RequestStore:
         from .release_reviews import plan_opening, save_opening, tell_hotfix_client
 
         build = (answer or {}).get("build")
-        opening = (
-            plan_opening(self, attempt, build, decided, unavailable=(answer or {}).get("outcome") == Outcome.REFRESH_UNAVAILABLE)
-            if stands == Stands.DONE and isinstance(build, str)
-            else None
-        )
+        opening = plan_opening(self, attempt, build, decided) if stands == Stands.DONE and isinstance(build, str) else None
         with self.open_attempt(attempt, release_lock=opening is not None, release_commit=decided == Verdict.COMMITTED) as row:
             request: MoveRequest = row["request_id"]
             if (
