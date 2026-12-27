@@ -538,6 +538,9 @@ def opening_refusal(intent: MoveRequest, product: Product) -> str | None:
         return "Production use changed. Request the tested build again."
     if intent.lane == "testing" and has_standing_acceptance(product):
         return ASK_AGAIN
+    # A hotfix, a rollback, a key change or a retirement went first. Opening now would undo it.
+    if intent.lane == "production" and last_switch(product) > intent.ids[0]:
+        return "Production changed before this release could start. Request it again."
     return None
 
 
@@ -791,20 +794,23 @@ def open_release(store: RequestStore, row: MoveRequest, opening: Opening) -> Non
         if opening.refresh is not None:
             refresh = store.invitation_refresh(row.env, opening.refresh, row["product_id"].id, re_request_release=True)
             if "refresh" not in refresh:
-                raise Refused(str(refresh["waiting"]))
+                raise ReviewNotReady(str(refresh["waiting"]), str(refresh["next_actor"]))
             row["answer"] = {"release_review": refresh}
             wait_to_open(store, row, CHECKING_ON_FRESH_DATA, "Launchplane")
         elif opening.retry:
             retry_at = now + timedelta(seconds=SECONDS_BEFORE_TAKING_UP_AGAIN)
             wait_to_open(store, row, opening.reason, opening.actor, retry_at=retry_at)
         elif opening.reading is None:
-            raise Refused(opening.reason)
+            raise ReviewNotReady(opening.reason, opening.actor)
         else:
             with row.env.cr.savepoint():
                 release_with_standing_acceptance(store, row, opening.reading)
     except (Refused, CarriesASecret, ProductError) as error:
-        ended = CLEAR_RELEASE_WINDOW | {"retry_at": False, "answer": False, "release_verdict": Verdict.NONE.value}
-        row.record_end(Stands.FAILED, ended | {"error": store.gate.clean(str(error))}, at=now)
+        reason = store.gate.clean(str(error))
+        actor = error.actor if isinstance(error, ReviewNotReady) else "Release requester"
+        answer = {"release_review": {"waiting": reason, "next_actor": actor}}
+        ended = CLEAR_RELEASE_WINDOW | {"retry_at": False, "release_verdict": Verdict.NONE.value}
+        row.record_end(Stands.FAILED, ended | {"answer": answer, "error": reason}, at=now)
 
 
 def notify_client(review: ReleaseReview, intent: MoveRequest) -> int | None:

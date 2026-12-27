@@ -402,9 +402,9 @@ class MoveRequest(models.Model):
     def _retry_reason(self) -> tuple[str, str]:
         from .people import who_acts
 
-        refresh = release_refresh(self)
-        if refresh.wait_reason and who_acts(refresh.next_actor):
-            return refresh.wait_reason, str(refresh.next_actor)
+        # The refresh keeps its own reason, for whoever can read it.
+        if who_acts(actor := release_refresh(self).next_actor):
+            return self.error or "", str(actor)
         reason = (self.error or "") if self.retry_at or self.waiting_for else ""
         return reason, self.waiting_for or ("Control administrator" if self.needs_operator else "Lane worker")
 
