@@ -101,12 +101,13 @@ if [[ $(git -C "$source" rev-parse --verify "$main_ref" 2>/dev/null) != "$main" 
 fi
 [[ $(git -C "$source" rev-parse "$passed_ref") == "$marker" ]] || exit 0
 main=$(git -C "$source" rev-parse "$main_ref")
-if is_on_main "$marker" "$main" || ! revision=$(python3 "$runner/bed_pass.py" "$source" "$marker"); then
+if is_on_main "$marker" "$main" || ! qualification=$(python3 "$runner/bed_pass.py" "$source" "$marker" "$registry"); then
     echo "Release waits: marker $marker has no recorded full bed-suite pass for its exact commit." >&2
     install -d -m 0755 "${refusal%/*}"
     touch "$refusal"
     exit 0
 fi
+read -r revision run attempt artifact <<< "$qualification"
 rm -f "$refusal"
 is_on_main "$revision" "$main" || exit 0
 if [[ $revision == "$current" ]]; then exit 0; fi
@@ -148,16 +149,22 @@ lookup_delay=$((lookup_delay ? lookup_delay * 2 : 30))
 if (( lookup_delay > 300 )); then lookup_delay=300; fi
 printf '%s %s\n' "$revision" "$lookup_delay" > "$lookup"
 
+selected=("$repository" "$registry" "$revision")
+if [[ -n $artifact ]]; then selected+=("$run" "$attempt"); fi
 image=$(docker inspect --format '{{.Image}}' "$web")
 answer=$(docker run --rm --pull never --entrypoint /venv/bin/python \
     -v "$runner/git-host.py:/opt/project/src/launchplane/git_host.py:ro" \
-    -e LAUNCHPLANE_GIT_HOST "$image" -m launchplane.git_host "$repository" "$registry" "$revision")
+    -e LAUNCHPLANE_GIT_HOST "$image" -m launchplane.git_host "${selected[@]}")
 if [[ -z $answer ]]; then
     echo "Next production build lookup in $lookup_delay seconds." >&2
     exit 0
 fi
-printf '%s %s\n' "$revision" 300 > "$lookup"
+if [[ -n $artifact && $answer != "$run $attempt $artifact" ]]; then
+    echo "The published image does not match the bed receipt for $revision." >&2
+    exit 1
+fi
 read -r run attempt artifact <<< "$answer"
+printf '%s %s\n' "$revision" 300 > "$lookup"
 [[ $run =~ ^[0-9]+$ && $attempt =~ ^[1-9][0-9]*$ && $artifact == "$registry@"* && ${artifact#*@} =~ ^sha256:[0-9a-f]{64}$ ]]
 stage=$(mktemp -d "$state/stage-XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT

@@ -39,6 +39,7 @@ from launchplane.git_host import (
     main_build,
     newest_update,
     publish_preview_comment,
+    published_attempt,
     published_build,
     reader,
     verified_manifest,
@@ -168,7 +169,8 @@ def test_verified_manifest_reads_test_merge_proof_without_changing_the_published
 TIP = str(answers()[RUN]["run"]["head_sha"])
 ATTEMPT = 2
 RUN_PATH = f"/repos/{REPOSITORY}/actions/workflows/{WORKFLOW.rsplit('/', 1)[-1]}/runs"
-JOB_PATH = f"/repos/{REPOSITORY}/actions/runs/{RUN}/attempts/{ATTEMPT}/jobs"
+ATTEMPT_PATH = f"/repos/{REPOSITORY}/actions/runs/{RUN}/attempts/{ATTEMPT}"
+JOB_PATH = f"{ATTEMPT_PATH}/jobs"
 
 
 def test_merge_lookup_finds_the_matching_base_past_a_newer_run_on_the_same_head(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -219,7 +221,7 @@ def public_actions() -> Iterator[PublicActions]:
         assert request.method == "GET" and "Authorization" not in request.headers
         path = request.url.path
         queries.append(path)
-        if path == f"/repos/{REPOSITORY}/actions/runs/{RUN}":
+        if path in (f"/repos/{REPOSITORY}/actions/runs/{RUN}", ATTEMPT_PATH):
             return httpx2.Response(200, json=run)
         if path == RUN_PATH:
             assert request.url.params["head_sha"] == TIP
@@ -251,6 +253,15 @@ def test_production_reads_the_published_digest_for_the_exact_attempt_without_a_k
     _, _, queries, client = public_actions
     assert main_build(client, PUBLISHER, TIP) == ProductionBuild(RUN, ATTEMPT, build_of(RUN))
     assert queries == [RUN_PATH, JOB_PATH]
+
+
+def test_production_verifies_the_qualified_attempt_without_asking_for_the_latest(public_actions: PublicActions) -> None:
+    run, _, queries, client = public_actions
+    assert published_attempt(client, PUBLISHER, TIP, RUN, ATTEMPT) == ProductionBuild(RUN, ATTEMPT, build_of(RUN))
+    run["run_attempt"] = ATTEMPT + 1
+    with pytest.raises(NotABuild):
+        published_attempt(client, PUBLISHER, TIP, RUN, ATTEMPT)
+    assert queries == [ATTEMPT_PATH, JOB_PATH, ATTEMPT_PATH]
 
 
 @pytest.fixture
