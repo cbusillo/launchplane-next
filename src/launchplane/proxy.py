@@ -8,6 +8,7 @@ from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from functools import partial
 from html.parser import HTMLParser
 from importlib.resources import files
 from ipaddress import IPv4Address
@@ -1109,19 +1110,21 @@ class TraefikProxy:
         command: Sequence[str] = (),
         port: int = DEFAULT_HTTP_PORT,
         *,
-        updated_copy: bool = False,
+        events: bool = False,
     ) -> None:
-        if command and updated_copy:
-            # The update committed before this process started. The registry check needs the copy, not a web response.
-            with ThreadPoolExecutor(max_workers=1) as checks:
-                kind = checks.submit(self.host.run_in, container, list(command))
-                self.await_steady_http(container, health_path, port)
-                ran = kind.result()
-        else:
+        checks = [partial(self.check_kind, container, command)] if command else []
+        if events:
+            checks.append(partial(self.check_websocket, container, port))
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            early = [(check, pool.submit(check)) for check in checks]
             self.await_steady_http(container, health_path, port)
-            if not command:
-                return
-            ran = self.host.run_in(container, list(command))
+        for check, answer in early:
+            # The site was still starting for the early check. Only a check made once the page is steady can refuse it.
+            if answer.exception() is not None:
+                check()
+
+    def check_kind(self, container: str, command: Sequence[str]) -> None:
+        ran = self.host.run_in(container, list(command))
         if not ran.succeeded:
             raise CheckFailed(kind_check_failure(container, ran.output))
 

@@ -757,25 +757,41 @@ wget() { echo "  HTTP/1.1 $STATUS" >&2; printf '%s' "$BODY"; test "$STATUS" = 20
     assert len(pages) == 1
 
 
-def test_an_updated_copy_must_pass_its_kind_check_even_when_http_is_steady(monkeypatch: pytest.MonkeyPatch) -> None:
-    host = ProxyHost({}, answers=[True, True, True])
-    http_checked = threading.Event()
-    kind_started = threading.Event()
-    run = host.run_in
+class StartingSite(ProxyHost):
+    """A site whose page, live updates and data can each be made to refuse, before its page is steady or for good."""
 
-    def answer(container: str, command: list[str]) -> CommandResult:
-        if container != PROXY_NAME:
-            kind_started.set()
-            assert http_checked.wait(5)
-            return CommandResult(1, "attachment mismatch")
-        assert kind_started.wait(5)
-        http_checked.set()
-        return run(container, command)
+    def __init__(self, refusing: str, *, only_early: bool) -> None:
+        super().__init__({})
+        self.refusing, self.only_early = refusing, only_early
+        self.all_begun = threading.Barrier(3, timeout=5)
+        self.begun: set[str] = set()
+        self.page_checked = threading.Event()
 
-    monkeypatch.setattr(host, "run_in", answer)
-    with pytest.raises(CheckFailed, match="attachment mismatch"):
-        ticking(host, steady_seconds=2, check_deadline_seconds=5).check_instance("candidate", "/", ["verify"], updated_copy=True)
-    assert next(host.answers, None) is None
+    def run_in(self, container: str, command: list[str]) -> CommandResult:
+        if "check-page" in command:
+            self.page_checked.set()
+            return CommandResult(0, "200")
+        part = "data" if container != PROXY_NAME else "live updates" if "websocket" in command[-1] else "page"
+        if part not in self.begun:
+            self.begun.add(part)
+            self.all_begun.wait()
+        refuses = part == self.refusing and not (self.only_early and self.page_checked.is_set())
+        return CommandResult(1, f"{part} refused") if refuses else CommandResult(0, "")
+
+
+@pytest.mark.parametrize("refusing", ["page", "live updates", "data"])
+def test_each_check_begins_with_the_start_and_can_still_refuse_the_site(refusing: str) -> None:
+    host = StartingSite(refusing, only_early=False)
+    proxy = TraefikProxy(host, steady_seconds=0, check_deadline_seconds=0.3, sleep=lambda _: None)
+    with pytest.raises(CheckFailed, match=f"{refusing} refused"):
+        proxy.check_instance("candidate", "/", ["verify"], events=True)
+
+
+@pytest.mark.parametrize("refusing", ["live updates", "data"])
+def test_a_site_that_was_still_starting_is_asked_again_once_its_page_is_steady(refusing: str) -> None:
+    host = StartingSite(refusing, only_early=True)
+    proxy = TraefikProxy(host, steady_seconds=0, check_deadline_seconds=0.3, sleep=lambda _: None)
+    proxy.check_instance("candidate", "/", ["verify"], events=True)
 
 
 def test_an_instance_that_never_answers_fails_its_check_with_the_proxys_error() -> None:
