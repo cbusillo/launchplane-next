@@ -167,14 +167,22 @@ class TestClientBar(HttpCase):
         page = self._open(self.client, f"/release-reviews/{self.review.id}/accept?{urlencode({'to': to})}")
         sent = {str(field.get("name")): field.get("value") for field in document_fromstring(page.content).findall(".//form//input")}
         reply = Reply(status=status, body={"error": "Changed."} if status >= HTTPStatus.BAD_REQUEST else {})
-        with patch.object(release_reviews, "call_operation", return_value=reply):
+        with patch.object(release_reviews, "call_operation", return_value=reply) as asked:
             path = f"/release-reviews/{self.review.id}/decision"
-            return self.url_open(path, data=sent | {"decision": "accept"}, allow_redirects=False)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+            answered = self.url_open(path, data=sent | {"decision": "accept"}, allow_redirects=False)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+        # The decision refuses anything it doesn't know, so the way back must not reach it.
+        self.assertEqual(asked.call_args.args[2], {"number": self.review.id, "decision": "accept"})
+        return answered
+
+    def _is_card(self, page: Response) -> bool:
+        return bool(document_fromstring(page.content).find_class("lp_card"))
 
     def test_the_way_back_is_always_on_the_reviews_own_testing_site(self) -> None:
         for place, back in {
             "/odoo/parts?bike=1#fits": "/odoo/parts?bike=1#fits",
             "https://elsewhere.example/": "/",
+            "//elsewhere.example": "/",
+            "/\\elsewhere.example": "/",
             ".elsewhere.example": "/",
             "@elsewhere.example": "/",
             "javascript:alert(1)": "/",
@@ -182,7 +190,7 @@ class TestClientBar(HttpCase):
         }.items():
             with self.subTest(place=place):
                 page = self._open(self.client, f"/release-reviews/{self.review.id}/accept?{urlencode({'to': place})}")
-                self.assertEqual(self._ways_back(page), [TESTING + back])
+                self.assertEqual((self._ways_back(page), self._is_card(page)), ([TESTING + back], True))
                 self.assertEqual(self._answer(place, HTTPStatus.OK).headers["Location"], TESTING + back)
 
     def test_a_refused_answer_stays_on_the_card_with_its_way_back(self) -> None:
@@ -190,10 +198,9 @@ class TestClientBar(HttpCase):
         self.assertNotIn("Location", refused.headers)
         self.assertEqual(set(self._ways_back(refused)), {f"{TESTING}/odoo/parts"})
 
-    def test_a_window_an_older_bar_opened_has_nowhere_to_go_back_to(self) -> None:
-        self.assertEqual(
-            self._ways_back(self._open(self.client, f"/release-reviews/{self.review.id}/accept?to=")), [f"#review-{self.review.id}"]
-        )
+    def test_a_window_an_older_bar_opened_closes_itself_after_the_answer(self) -> None:
+        window = self._open(self.client, f"/release-reviews/{self.review.id}/accept?to=")
+        self.assertFalse(self._is_card(window))
         self.assertTrue(document_fromstring(self._answer("", HTTPStatus.OK).content).findall(".//*[@data-answered]"))
 
     def test_a_release_with_nothing_to_wait_for_has_no_release_now(self) -> None:
@@ -387,11 +394,11 @@ class TestClientBar(HttpCase):
         refreshed.build = BASELINE
         self.assertNotIn(str(refreshed.id), urlsplit(self._open(self.client, urlsplit(address).path).headers["Location"]).path)
 
-    def test_a_rejected_release_says_the_answer_arrived_and_offers_no_buttons(self) -> None:
+    def test_a_rejection_is_confirmed_without_buttons_until_testing_moves_on(self) -> None:
         self.review.write({"decision": "reject", "reason": "Wrong bike"})
         shown = self._shown()
         self.assertEqual((shown["stage"], shown["accept"], shown["reject"], shown["changes"]), ("rejected", None, None, []))
-        self.review.client_id = self.other["partner_id"].id
+        self._request("testing", BASELINE, release_verdict="committed", ended_at=self._ago(minutes=1))
         self.assertEqual(self._shown(), {"version": 1, "stage": "ended"})
 
     def test_the_bar_ends_with_the_review(self) -> None:

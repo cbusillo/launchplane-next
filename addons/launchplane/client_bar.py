@@ -32,7 +32,7 @@ from .release_reviews import (
 from .release_start import is_unchanged
 from .requests import MoveRequest, records
 from .reviews import ReleaseReview, current_review
-from .store import RequestStore, waits_for_release_window
+from .store import RequestStore, waits_for_release_window, was_review_testing_replaced
 
 BAR_SCOPE: Final = "launchplane-client-bar"
 # A release can wait up to 15 days for a time outside business hours. The review itself ends the pass sooner.
@@ -104,7 +104,8 @@ def release_stage(review: ReleaseReview) -> tuple[str, datetime | None]:
     if review["reopened_review_id"] or review["client_id"] != review["product_id"]["client_id"]:
         return ENDED
     if review.decision == "reject":
-        return ENDED if review.temporary_hotfix else ("rejected", None)
+        # Thanks belongs to the version they rejected, not to the next one on Testing.
+        return ENDED if review.temporary_hotfix or was_review_testing_replaced(review) else ("rejected", None)
     if review.decision:
         return ENDED if review.temporary_hotfix else accepted_stage(review)
     # An urgent fix is already live, so "New version ready" would be wrong. Its review stays on Launchplane.
@@ -145,7 +146,8 @@ def describe_release(review: ReleaseReview, own: str) -> dict[str, Any]:
 # The bar hands over only where on its own site the Client was. The address itself always comes from the review.
 def way_back(review: ReleaseReview, path: str) -> str:
     origin = reader_origin(review)
-    return f"{origin}{path if path.startswith('/') and path.isprintable() else '/'}" if origin and path else ""
+    on_site = path.startswith("/") and not path.startswith(("//", "/\\")) and path.isprintable()
+    return f"{origin}{path if on_site else '/'}" if origin and path else ""
 
 
 def can_answer_on_testing(review: ReleaseReview) -> bool:
