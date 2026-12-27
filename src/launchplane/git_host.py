@@ -521,10 +521,13 @@ if __name__ == "__main__":
     print_production_build()
 
 
-class MergeFixture(BaseModel):
-    product: str = Field(pattern=r"^[a-z][a-z0-9-]{0,62}$")
+class RepositoryIdentity(BaseModel):
     repository: str = Field(pattern=r"^[\w.-]+/[\w.-]+$")
     repository_id: int = Field(gt=0)
+
+
+class MergeFixture(RepositoryIdentity):
+    product: str = Field(pattern=r"^[a-z][a-z0-9-]{0,62}$")
 
 
 class MergeRefused(GitHostError):
@@ -593,7 +596,7 @@ def merge_fixture_directory() -> Path:
 
 def merge_fixture() -> MergeFixture:
     if os.environ.get("PLATFORM_INSTANCE") == "prod":
-        raise MergeRefused("Fixture merges are available only on the bed.")
+        raise MergeRefused("Launchplane can't merge changes here yet.")
     try:
         return MergeFixture.model_validate_json((merge_fixture_directory() / "fixture.json").read_text())
     except OSError, ValueError:
@@ -601,21 +604,36 @@ def merge_fixture() -> MergeFixture:
 
 
 @contextmanager
-def fixture_host(fixture: MergeFixture, *, check_scope: bool = True) -> Generator[MergeHost]:
+def explain_failed_reads() -> Generator[None]:
+    try:
+        yield
+    except GitHubException, InvalidKeyError, AttributeError, KeyError, TypeError, ValueError:
+        raise GitHostError("Could not verify the change with the git host.") from None
+
+
+@contextmanager
+def review_host(repository: str, known_id: int | None = None) -> Generator[MergeHost]:
+    with explain_failed_reads(), reader(repository, events=True) as client:
+        if known_id is None:
+            found = client.request("GET", f"/repos/{repository}").json()  # pyright: ignore[reportUnknownMemberType]
+            if found["full_name"].casefold() != repository.casefold():
+                raise MergeRefused(f"{repository} is now {found['full_name']}. Correct the publisher in the product's description.")
+            known_id = int(found["id"])
+        yield MergeHost(client, RepositoryIdentity(repository=repository, repository_id=known_id))
+
+
+@contextmanager
+def fixture_host(fixture: MergeFixture) -> Generator[MergeHost]:
     try:
         token = (merge_fixture_directory() / "installation-token").read_text().strip()
         if not token:
             raise ValueError
     except OSError, ValueError:
         raise GitHostError("The bed's repository-scoped merge credential is unavailable.") from None
-    try:
-        with GitHub(token, timeout=10, http_cache=False, auto_retry=False) as client:
-            host = MergeHost(client, fixture)
-            if check_scope:
-                host.require_fixture_scope()
-            yield host
-    except GitHubException, AttributeError, KeyError, TypeError, ValueError:
-        raise GitHostError("Could not verify the merge with the git host.") from None
+    with explain_failed_reads(), GitHub(token, timeout=10, http_cache=False, auto_retry=False) as client:
+        host = MergeHost(client, fixture)
+        host.require_fixture_scope()
+        yield host
 
 
 type File = tuple[str, str]
@@ -642,17 +660,17 @@ def same_text_edits(old: list[bytes], reviewed: list[bytes], new: list[bytes], c
 
 
 class MergeHost:
-    def __init__(self, client: GitHub[Any], fixture: MergeFixture) -> None:
+    def __init__(self, client: GitHub[Any], identity: RepositoryIdentity) -> None:
         self.client = client
-        self.fixture = fixture
-        self.path = f"/repos/{fixture.repository}"
+        self.identity = identity
+        self.path = f"/repos/{identity.repository}"
         self.target = ""
         self.repository_node = ""
 
     def require_fixture_scope(self) -> None:
         scope = self.read("/installation/repositories", per_page=2)
         repository = self.read(self.path)
-        identity = (self.fixture.repository_id, self.fixture.repository.casefold())
+        identity = (self.identity.repository_id, self.identity.repository.casefold())
         allowed = [(item["id"], item["full_name"].casefold()) for item in scope["repositories"]]
         if scope["total_count"] != 1 or allowed != [identity] or (repository["id"], repository["full_name"].casefold()) != identity:
             raise MergeRefused("The merge credential must be scoped to this fixture repository alone.")
@@ -720,7 +738,7 @@ class MergeHost:
                 raise MergeRefused("The fixture needs a verified empty list of bypass actors.")
 
     def waiting_for_review(self, change: Change) -> bool:
-        owner, name = self.fixture.repository.split("/", 1)
+        owner, name = self.identity.repository.split("/", 1)
         value = self.client.graphql(
             """query ($owner: String!, $name: String!, $number: Int!) {
                 repository(owner: $owner, name: $name) {
@@ -733,7 +751,7 @@ class MergeHost:
 
     def _pull_request(self, number: int) -> dict[str, Any]:
         value = self.read(f"{self.path}/pulls/{number}")
-        if (value["number"], value["base"]["repo"]["id"]) != (number, self.fixture.repository_id):
+        if (value["number"], value["base"]["repo"]["id"]) != (number, self.identity.repository_id):
             raise GitHostError("The git host returned a different change.")
         return value
 
@@ -751,7 +769,7 @@ class MergeHost:
         if not isinstance(value["merged"], bool) or value["state"] not in ("open", "closed"):
             raise GitHostError("The git host did not confirm the change's merge status.")
         state = "draft" if value["draft"] else value["state"]
-        if head["repo"] is None or head["repo"]["id"] != self.fixture.repository_id:
+        if head["repo"] is None or head["repo"]["id"] != self.identity.repository_id:
             state = "foreign"
         return Change(
             number,
@@ -827,7 +845,7 @@ class MergeHost:
                 continue
             try:
                 if preview:
-                    target = PublicationTarget(self.fixture.repository_id, change.head, change.number, attempt)
+                    target = PublicationTarget(self.identity.repository_id, change.head, change.number, attempt)
                     manifest = verified_manifest(self.client, source, run.id, expected=target)
                 else:
                     manifest = verified_manifest(self.client, source, run.id)
@@ -844,10 +862,10 @@ class MergeHost:
         return None
 
     def preview(self, source: Publisher, change: Change) -> Publication | None:
-        return EventSource(self.client, source, self.fixture.repository_id).publication(change.head, change.number)
+        return EventSource(self.client, source, self.identity.repository_id).publication(change.head, change.number)
 
     def checks_passed(self, change: Change) -> bool:
-        owner, name = self.fixture.repository.split("/", 1)
+        owner, name = self.identity.repository.split("/", 1)
         commit = self.client.graphql(
             """query ($owner: String!, $name: String!, $head: GitObjectID!) {
                 repository(owner: $owner, name: $name) {
