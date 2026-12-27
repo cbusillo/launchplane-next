@@ -3895,6 +3895,13 @@ class TestReleaseReviews(HttpCase):
             ):
                 lanes.restore_refresh_data(request, self.snapshot, action)
             self.assertEqual(marked.called, problem)
+        registration = self.product.ids[0]
+        healthy = replace(self.snapshot, name="older", guid="older", created=self.snapshot.created - timedelta(hours=1))
+        self.store.checked_replica(registration, self.snapshot, "The replica could not be restored.")
+        for copy in (self.snapshot, healthy):
+            self.store.record_replica(registration, copy)
+        self.assertEqual(self.store.eligible_replica(registration, [self.snapshot, healthy]), healthy)
+        self.assertIsNone(self.store.replica_to_recheck(registration, [self.snapshot], datetime.now(UTC) + timedelta(minutes=1)))
 
     def test_refresh_ends_after_its_own_archive_fails_but_can_use_another_checked_copy(self) -> None:
         request = self.store.admit(Asked(product=self.proof.product, lane="testing", work=Work.REFRESH), self.env.uid, "damaged")
