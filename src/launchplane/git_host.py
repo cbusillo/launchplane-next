@@ -983,7 +983,3 @@ class MergeHost:
             raise
         if response.json()["merged"] is False:
             raise MergeRefused("The git host refused the merge. Read the current change and its requirements.")
-
-    def merge(self, change: Change) -> None:
-        self.confirm_change(change)
-        self.submit_merge(change)

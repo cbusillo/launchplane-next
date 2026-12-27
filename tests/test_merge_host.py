@@ -61,7 +61,7 @@ def test_write_rechecks_the_change_target_and_base_before_sending(target: str, d
         )
 
     with GitHub(transport=httpx2.MockTransport(respond)) as client, pytest.raises(MergeRefused, match=reason):
-        MergeHost(client, FIXTURE).merge(change)
+        MergeHost(client, FIXTURE).confirm_change(change)
     assert calls == ["GET"]
 
 

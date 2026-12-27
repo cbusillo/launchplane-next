@@ -517,6 +517,8 @@ def reconcile(host: MergeHost, change: Change, head: str, receipt: MergeReceipt,
         finish(receipt, landed.revision)
         try:
             with merge_host(host.identity.repository) as writer:
+                if writer.identity != host.identity:
+                    raise MergeRefused("The repository's name now belongs to another repository.")
                 writer.delete_branch(change, landed.parents[1])
         except GitHostError:
             _logger.warning(
@@ -535,6 +537,7 @@ def reconcile(host: MergeHost, change: Change, head: str, receipt: MergeReceipt,
 def reserve_merge(
     env: api.Environment,
     identity: RepositoryIdentity,
+    owners: RepositoryOwners,
     product: Product,
     change: Change,
     tree: str,
@@ -542,7 +545,6 @@ def reserve_merge(
     review: MergeReceipt,
     source: Publisher,
 ) -> int | Result:
-    owners = read_owners(env)
     with env.registry.cursor() as guard:
         if not lock_repository(env(cr=guard), identity.repository_id):
             return waiting("Another merge is in progress for this repository.", "Launchplane")
@@ -606,11 +608,13 @@ def evaluate_attempt(
     if not head:
         return Result("ready", "Ready to merge", "Administrator", status=HTTPStatus.OK, review=review.ids[0] if review else None)
     env = receipts.env
-    reserved = reserve_merge(env, host.identity, product, change, checked.commit.tree, reason, review, source)
+    owners = read_owners(env)
+    host.confirm_change(change)
+    reserved = reserve_merge(env, host.identity, owners, product, change, checked.commit.tree, reason, review, source)
     if isinstance(reserved, Result):
         return reserved
     try:
-        host.merge(change)
+        host.submit_merge(change)
     except MergeRefused as error:
         with env.registry.cursor() as cursor:
             finish(merge_receipts(env(cr=cursor)).browse(reserved))

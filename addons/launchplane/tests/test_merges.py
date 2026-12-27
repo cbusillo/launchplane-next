@@ -113,7 +113,7 @@ class TestMerges(TransactionCase):
         self.product.production_use = PRELAUNCH
 
         def read_change(_number: int) -> Change:
-            return replace(CHANGE, merged=bool(self.host.merge.call_count), candidate=LANDED)
+            return replace(CHANGE, merged=bool(self.host.submit_merge.call_count), candidate=LANDED)
 
         self.host.change.side_effect = read_change
         self.host.landed.return_value = Commit(LANDED, TREE, (BASE, HEAD))
@@ -196,8 +196,8 @@ class TestMerges(TransactionCase):
                 after = merges.run(admin, str(product.name), CHANGE.number, HEAD)
                 self.assertEqual(after.status, HTTPStatus.CONFLICT)
                 self.assertEqual(HEAD[:12] in after.reason, approve)
-        self.host.merge.assert_not_called()
-        shop_host.merge.assert_not_called()
+        self.host.submit_merge.assert_not_called()
+        shop_host.submit_merge.assert_not_called()
 
     def test_a_live_product_registered_while_a_prelaunch_merge_is_checked_stops_it(self) -> None:
         def register_meanwhile(_base: str) -> None:
@@ -205,7 +205,7 @@ class TestMerges(TransactionCase):
 
         self.host.rules.side_effect = register_meanwhile
         self.assertEqual(self._run_before_launch().status, HTTPStatus.CONFLICT)
-        self.host.merge.assert_not_called()
+        self.host.submit_merge.assert_not_called()
 
     def test_a_live_product_registered_while_the_repositories_are_read_stops_the_merge(self) -> None:
         def register_meanwhile(names: Iterable[str]) -> dict[str, int]:
@@ -215,13 +215,13 @@ class TestMerges(TransactionCase):
 
         with patch.object(merges, "repository_numbers", register_meanwhile):
             self.assertEqual(self._run_before_launch().status, HTTPStatus.CONFLICT)
-        self.host.merge.assert_not_called()
+        self.host.submit_merge.assert_not_called()
 
     def test_a_live_product_still_naming_the_old_path_stops_a_prelaunch_merge(self) -> None:
         self._register_live("fixture/old-site")
         for head in ("", HEAD):
             self.assertEqual(self._run_before_launch(head).status, HTTPStatus.CONFLICT)
-        self.host.merge.assert_not_called()
+        self.host.submit_merge.assert_not_called()
 
     def test_a_product_registered_during_the_ask_leaves_no_review(self) -> None:
         self._assign_client()
@@ -235,12 +235,25 @@ class TestMerges(TransactionCase):
         self.assertIsNone(result.review)
         self.assertFalse(self.receipts.search([("product_id", "=", self.product.id)]))
 
+    def test_the_last_reads_come_before_the_reservation_so_the_merge_follows_it_at_once(self) -> None:
+        steps = Mock()
+        steps.owners.side_effect = read_numbers
+        steps.reserve.side_effect = merges.reserve_merge
+        steps.attach_mock(self.host.confirm_change, "confirm")
+        steps.attach_mock(self.host.submit_merge, "submit")
+        with (
+            patch.object(merges, "repository_numbers", steps.owners),
+            patch.object(merges, "reserve_merge", steps.reserve),
+        ):
+            self._run_before_launch()
+        self.assertEqual([step[0] for step in steps.mock_calls], ["owners", "confirm", "reserve", "submit"])
+
     def test_an_unsaved_product_change_elsewhere_holds_the_merge(self) -> None:
         with closing(db_connect(self.env.cr.dbname).cursor()) as other:
             other.execute("LOCK TABLE launchplane_product IN ROW EXCLUSIVE MODE")  # pyright: ignore[reportUnknownMemberType]
             held = self._run_before_launch()
         self.assertEqual((held.status, held.next_actor), (HTTPStatus.CONFLICT, "Launchplane"))
-        self.host.merge.assert_not_called()
+        self.host.submit_merge.assert_not_called()
 
     def test_a_behind_change_is_asked_about_only_when_its_own_repositorys_checks_can_be_read(self) -> None:
         self._assign_client()
@@ -261,13 +274,13 @@ class TestMerges(TransactionCase):
         for result in (merges.prepare_client_review(admin, PRODUCT, CHANGE.number), self._merge()):
             self.assertEqual((result.status, result.next_actor), (HTTPStatus.CONFLICT, "Change author"))
         self.assertFalse(review.landed)
-        self.host.merge.assert_not_called()
+        self.host.submit_merge.assert_not_called()
 
     def test_an_approval_from_another_repository_never_merges(self) -> None:
         review = self._approved()
         review.repository = "43"
         self.assertEqual(self._merge().status, HTTPStatus.CONFLICT)
-        self.host.merge.assert_not_called()
+        self.host.submit_merge.assert_not_called()
 
     def test_the_worker_takes_a_merge_only_from_a_signed_in_administrator(self) -> None:
         arguments: dict[str, JsonValue] = {"product": PRODUCT, "change": CHANGE.number, "head": HEAD, "reason": "Internal"}
@@ -279,7 +292,7 @@ class TestMerges(TransactionCase):
         refused = operations.gate_operation(client, session).body
         self.assertEqual(refused["outcome"] if isinstance(refused, dict) else "", "refused")
         self.assertIn("change", operations.WORKER_OPERATIONS)
-        self.host.merge.assert_not_called()
+        self.host.submit_merge.assert_not_called()
 
     def test_a_bots_change_asks_the_director_instead_of_waiting_for_a_preview(self) -> None:
         self._assign_client()
@@ -524,7 +537,7 @@ class TestMerges(TransactionCase):
                 self.assertEqual(self._decide(client, review, build=submitted).status, HTTPStatus.CONFLICT)
         self.assertFalse(review["approved_by_id"])
         self.assertFalse(self._merge().landed)
-        self.host.merge.assert_not_called()
+        self.host.submit_merge.assert_not_called()
 
     def test_decline_and_reassignment_never_supply_approval(self) -> None:
         client = self._assign_client()
@@ -541,11 +554,11 @@ class TestMerges(TransactionCase):
         self.product["client_id"] = self.env.ref("base.public_user")["partner_id"].id
         self.assertEqual(self._decide(client, fresh).status, HTTPStatus.NOT_FOUND)
         self.assertEqual(self._merge().status, HTTPStatus.CONFLICT)
-        self.host.merge.assert_not_called()
+        self.host.submit_merge.assert_not_called()
 
     def test_approval_never_merges_and_a_retry_lands_only_the_checked_rebased_tree(self) -> None:
         review = self._approved()
-        self.host.merge.assert_not_called()
+        self.host.submit_merge.assert_not_called()
         self.assertFalse(review.landed)
         self.assertFalse(merges.in_flight(self.receipts, FIXTURE))
         new = replace(CHANGE, base="1" * 40, head="2" * 40)
@@ -553,19 +566,19 @@ class TestMerges(TransactionCase):
         self.host.merge_base.return_value = new.base
         self.assertEqual(self._merge().status, HTTPStatus.CONFLICT)
         self.assertEqual(self._merge(new.head).status, HTTPStatus.CONFLICT)
-        self.host.merge.assert_not_called()
+        self.host.submit_merge.assert_not_called()
         self.host.commit.return_value = Commit(CANDIDATE, TREE, (new.base, new.head))
         self.host.preview.return_value = Publication(2, 1, "new")
-        self.host.merge.side_effect = MergeRefused("Git host refused.")
+        self.host.submit_merge.side_effect = MergeRefused("Git host refused.")
         self.assertEqual(self._merge(new.head).status, HTTPStatus.CONFLICT)
-        self.host.merge.side_effect = None
+        self.host.submit_merge.side_effect = None
         self.host.change.side_effect = [new, replace(new, merged=True, candidate=LANDED)]
         self.host.landed.return_value = Commit(LANDED, TREE, (new.base, new.head))
         self.assertEqual(self._merge(new.head).landed, LANDED)
         self.assertEqual((review.head, review.base, review.preview_build), (HEAD, BASE, BUILD))
         self.assertEqual(review.landed, LANDED)
         self.host.rules.assert_called_with(new.base)
-        self.host.merge.assert_called_with(new)
+        self.host.submit_merge.assert_called_with(new)
 
     def test_changed_or_unprovable_diff_requires_a_fresh_decision(self) -> None:
         prior = self._approved()
@@ -579,11 +592,11 @@ class TestMerges(TransactionCase):
         self.assertTrue(prior.finished)
         self.assertFalse(fresh["approved_by_id"])
         self.assertEqual(self._merge(new.head).next_actor, "Client")
-        self.host.merge.assert_not_called()
+        self.host.submit_merge.assert_not_called()
 
     def test_a_lost_merge_reply_is_recovered_without_another_client_click(self) -> None:
         review = self._approved()
-        self.host.merge.side_effect = GitHostError("Lost reply.")
+        self.host.submit_merge.side_effect = GitHostError("Lost reply.")
         self.assertEqual(self._merge().status, HTTPStatus.SERVICE_UNAVAILABLE)
         receipt = merges.in_flight(self.receipts, FIXTURE)
         self.assertTrue(receipt)
@@ -596,7 +609,7 @@ class TestMerges(TransactionCase):
         self.assertEqual(self._merge().landed, LANDED)
         self.assertEqual(self._merge().landed, LANDED)
         self.assertEqual(review.landed, LANDED)
-        self.host.merge.assert_called_once()
+        self.host.submit_merge.assert_called_once()
 
     def test_the_wrong_landed_tree_never_confirms_an_approved_merge(self) -> None:
         review = self._approved()
@@ -655,20 +668,20 @@ class TestMerges(TransactionCase):
         self.request.session.uid = self.admin.ids[0]
         self.request.httprequest.headers = {"Authorization": "Bearer machine"}
         self.assertFalse(merges.admin_session(self.env(user=self.admin.ids[0], su=False)))
-        self.host.merge.assert_not_called()
+        self.host.submit_merge.assert_not_called()
 
     def test_a_change_without_its_own_verified_build_waits_even_if_host_is_green(self) -> None:
         self.host.preview.return_value = None
         result = merges.run(self.env(user=self.admin.ids[0], su=False), PRODUCT, 42, HEAD, "Internal")
         self.assertEqual((result.status, result.next_actor), (HTTPStatus.CONFLICT, "CI"))
-        self.host.merge.assert_not_called()
+        self.host.submit_merge.assert_not_called()
 
     def test_a_merge_that_would_land_other_files_than_the_change_waits(self) -> None:
         commits = {CANDIDATE: Commit(CANDIDATE, "f" * 40, (BASE, HEAD)), HEAD: Commit(HEAD, TREE, (BASE,))}
         self.host.commit.side_effect = commits.__getitem__
         result = merges.run(self.env(user=self.admin.ids[0], su=False), PRODUCT, 42, HEAD, "Internal")
         self.assertEqual((result.status, result.next_actor), (HTTPStatus.CONFLICT, "Change author"))
-        self.host.merge.assert_not_called()
+        self.host.submit_merge.assert_not_called()
 
     def test_merge_uses_the_checked_candidate_after_mergeability_settles(self) -> None:
         first = replace(CHANGE, base="1" * 40, readiness=MergeReadiness.UNKNOWN, candidate="")
@@ -678,14 +691,14 @@ class TestMerges(TransactionCase):
         self.assertEqual(result.landed, LANDED, result.reason)
         self.host.rules.assert_called_once_with(BASE)
         self.host.preview.assert_called_once_with(SOURCE, CHANGE)
-        self.host.merge.assert_called_once_with(CHANGE)
+        self.host.submit_merge.assert_called_once_with(CHANGE)
 
     def test_merge_waits_when_the_reread_is_still_unknown(self) -> None:
         self.host.change.return_value = replace(CHANGE, readiness=MergeReadiness.UNKNOWN, candidate="")
         result = merges.run(self.env(user=self.admin.ids[0], su=False), PRODUCT, 42, HEAD, "Internal")
         self.assertEqual((result.outcome, result.next_actor), ("waiting", "Git host"))
         self.assertEqual(self.host.change.call_count, 2)
-        self.host.merge.assert_not_called()
+        self.host.submit_merge.assert_not_called()
 
     def test_merge_refuses_if_the_head_changes_during_the_reread(self) -> None:
         first = replace(CHANGE, readiness=MergeReadiness.UNKNOWN, candidate="")
@@ -693,11 +706,11 @@ class TestMerges(TransactionCase):
         result = merges.run(self.env(user=self.admin.ids[0], su=False), PRODUCT, 42, HEAD, "Internal")
         self.assertEqual((result.outcome, result.head), ("waiting", LANDED))
         self.host.commit.assert_not_called()
-        self.host.merge.assert_not_called()
+        self.host.submit_merge.assert_not_called()
 
     def test_merge_rechecks_unknown_only_after_the_previous_outcome_settles(self) -> None:
         admin = self.env(user=self.admin.ids[0], su=False)
-        self.host.merge.side_effect = OperationalError("Connection lost before the merge was sent.")
+        self.host.submit_merge.side_effect = OperationalError("Connection lost before the merge was sent.")
         self.assertEqual(merges.run(admin, PRODUCT, 42, HEAD, "Internal").status, HTTPStatus.SERVICE_UNAVAILABLE)
 
         unknown = replace(CHANGE, readiness=MergeReadiness.UNKNOWN, candidate="")
@@ -711,7 +724,7 @@ class TestMerges(TransactionCase):
         self.host.change.side_effect = [unknown, CHANGE]
         self.assertEqual(merges.run(admin, PRODUCT, 42).outcome, "ready")
         self.assertTrue(receipt.finished)
-        self.host.merge.assert_called_once_with(CHANGE)
+        self.host.submit_merge.assert_called_once_with(CHANGE)
 
     def test_already_merged_requires_the_head_that_actually_landed(self) -> None:
         self.host.change.return_value = replace(CHANGE, head=LANDED, merged=True)
@@ -721,7 +734,7 @@ class TestMerges(TransactionCase):
         result = merges.run(admin, PRODUCT, 42, HEAD, "Internal")
         self.assertEqual(result.outcome, "already_merged")
         self.assertEqual(result.head, HEAD)
-        self.host.merge.assert_not_called()
+        self.host.submit_merge.assert_not_called()
 
     def _record_preview_update(self, build: str, code: int, *, suffix: str = MODULE_UPDATE_SUFFIX) -> None:
         lane = f"preview-{CHANGE.number}"
@@ -755,7 +768,7 @@ class TestMerges(TransactionCase):
         self.assertTrue(readiness.reason)
         self.assertTrue(readiness.next_actor)
         self.assertEqual(merges.run(admin, PRODUCT, CHANGE.number, HEAD, "Internal").outcome, "waiting")
-        self.host.merge.assert_not_called()
+        self.host.submit_merge.assert_not_called()
         self.assertFalse(merges.in_flight(self.receipts, FIXTURE))
 
         self._record_preview_update(BUILD, 0)
@@ -763,7 +776,7 @@ class TestMerges(TransactionCase):
 
     def test_unchanged_open_change_allows_retry_after_the_observation_window(self) -> None:
         admin = self.env(user=self.admin.ids[0], su=False)
-        self.host.merge.side_effect = OperationalError("Connection lost before the merge was sent.")
+        self.host.submit_merge.side_effect = OperationalError("Connection lost before the merge was sent.")
         first = merges.run(admin, PRODUCT, 42, HEAD, "Internal documentation")
         self.assertEqual(first.status, HTTPStatus.SERVICE_UNAVAILABLE)
         receipt = self.receipts.search([("repository", "=", str(FIXTURE.repository_id))])
@@ -788,12 +801,12 @@ class TestMerges(TransactionCase):
         self.assertEqual(merges.run(admin, PRODUCT, 43).outcome, "ready")
         self.assertTrue(receipt.finished)
         self.assertFalse(receipt.landed)
-        self.host.merge.assert_called_once_with(CHANGE)
-        self.host.merge.side_effect = None
+        self.host.submit_merge.assert_called_once_with(CHANGE)
+        self.host.submit_merge.side_effect = None
         self.host.change.side_effect = [CHANGE, replace(CHANGE, merged=True)]
         self.host.landed.return_value = Commit(LANDED, TREE, (BASE, HEAD))
         self.assertEqual(merges.run(admin, PRODUCT, 42, HEAD, "Internal documentation").outcome, "merged")
-        self.assertEqual(self.host.merge.call_count, 2)
+        self.assertEqual(self.host.submit_merge.call_count, 2)
 
     def test_a_branch_cleanup_error_does_not_reopen_the_merge_or_hold_the_next_change(self) -> None:
         admin = self.env(user=self.admin.ids[0], su=False)
@@ -809,7 +822,7 @@ class TestMerges(TransactionCase):
 
     def test_a_merge_that_lands_after_the_first_open_read_never_becomes_ready(self) -> None:
         admin = self.env(user=self.admin.ids[0], su=False)
-        self.host.merge.side_effect = OperationalError("Connection lost after the merge was sent.")
+        self.host.submit_merge.side_effect = OperationalError("Connection lost after the merge was sent.")
         first = merges.run(admin, PRODUCT, 42, HEAD, "Internal documentation")
         self.assertEqual(first.status, HTTPStatus.SERVICE_UNAVAILABLE)
         early = merges.run(admin, PRODUCT, 42, HEAD, "Internal documentation")
@@ -825,7 +838,7 @@ class TestMerges(TransactionCase):
         self.assertTrue(receipt.finished)
         self.assertEqual(receipt.landed, LANDED)
         self.assertEqual(merges.run(admin, PRODUCT, 42).head, HEAD)
-        self.host.merge.assert_called_once_with(CHANGE)
+        self.host.submit_merge.assert_called_once_with(CHANGE)
 
     def test_open_readback_after_dispatch_starts_the_observation_window(self) -> None:
         admin = self.env(user=self.admin.ids[0], su=False)
@@ -837,7 +850,7 @@ class TestMerges(TransactionCase):
 
     def test_an_unverifiable_landing_leaves_the_next_change_free_to_merge(self) -> None:
         admin = self.env(user=self.admin.ids[0], su=False)
-        self.host.merge.side_effect = OperationalError("Connection lost after the merge was sent.")
+        self.host.submit_merge.side_effect = OperationalError("Connection lost after the merge was sent.")
         first = merges.run(admin, PRODUCT, CHANGE.number, HEAD, "Internal documentation")
         self.assertEqual(first.status, HTTPStatus.SERVICE_UNAVAILABLE)
 
@@ -854,11 +867,11 @@ class TestMerges(TransactionCase):
         next_result = merges.run(admin, PRODUCT, next_change.number)
         self.assertEqual(next_result.outcome, "ready", next_result.reason)
         self.host.delete_branch.assert_not_called()
-        self.host.merge.assert_called_once_with(CHANGE)
+        self.host.submit_merge.assert_called_once_with(CHANGE)
 
     def test_a_landing_read_error_allows_another_change_and_the_original_can_recover(self) -> None:
         admin = self.env(user=self.admin.ids[0], su=False)
-        self.host.merge.side_effect = OperationalError("Connection lost after the merge was sent.")
+        self.host.submit_merge.side_effect = OperationalError("Connection lost after the merge was sent.")
         first = merges.run(admin, PRODUCT, CHANGE.number, HEAD, "Internal documentation")
         self.assertEqual(first.status, HTTPStatus.SERVICE_UNAVAILABLE)
 
@@ -885,7 +898,7 @@ class TestMerges(TransactionCase):
         recovered = merges.run(admin, PRODUCT, CHANGE.number)
         self.assertEqual(recovered.landed, LANDED)
         self.host.delete_branch.assert_called_once_with(observed, HEAD)
-        self.host.merge.assert_called_once_with(CHANGE)
+        self.host.submit_merge.assert_called_once_with(CHANGE)
 
     def test_a_landing_on_the_wrong_branch_never_shows_merge_success(self) -> None:
         other_branch = replace(CHANGE, merged=True, target="release", candidate=LANDED)
@@ -905,7 +918,7 @@ class TestMerges(TransactionCase):
         self.assertEqual(retry.status, HTTPStatus.CONFLICT)
         self.assertEqual(retry.reason, result.reason)
         self.host.delete_branch.assert_not_called()
-        self.host.merge.assert_called_once_with(CHANGE)
+        self.host.submit_merge.assert_called_once_with(CHANGE)
 
 
 class TestOwnerRace(TransactionCase):
@@ -953,7 +966,8 @@ class TestOwnerRace(TransactionCase):
             patch.object(merges, "repository_numbers", read_numbers),
             patch.object(merges, "lock_owner", save_another_first),
         ):
-            reserved = merges.reserve_merge(product.env, FIXTURE, product, CHANGE, TREE, "Before launch", no_review, SOURCE)
+            owners = merges.read_owners(product.env)
+            reserved = merges.reserve_merge(product.env, FIXTURE, owners, product, CHANGE, TREE, "Before launch", no_review, SOURCE)
         self.assertIsInstance(reserved, merges.Result)
 
 
