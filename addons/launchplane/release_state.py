@@ -132,6 +132,7 @@ class Telling:
     thing: str
     waiting: str
     old: str
+    scheduled: str = ""
 
 
 def tell_release(state: ReleaseState, telling: Telling) -> str:
@@ -141,7 +142,7 @@ def tell_release(state: ReleaseState, telling: Telling) -> str:
     kept = f"{telling.old} is still running." if state.kept_old else ""
     line = {
         Stage.ASKING: waiting,
-        Stage.SCHEDULED: f"Goes live {telling.calendar(state.at)}." if state.at else "",
+        Stage.SCHEDULED: f"{telling.scheduled} Goes live {telling.calendar(state.at)}." if state.at else "",
         Stage.QUEUED: "Waiting its turn.",
         Stage.WAITING: f"{waiting} {offline}",
         Stage.GOING: f"{'Going back now' if back else 'Going live now'}. {offline}",

@@ -41,7 +41,6 @@ from launchplane.record import (
     Stands,
 )
 from launchplane.secret_boundary import JsonValue
-from launchplane.steps import Outcome
 from launchplane.worker import SECONDS_BEFORE_TAKING_UP_AGAIN
 
 from . import store as request_store

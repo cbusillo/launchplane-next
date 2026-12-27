@@ -109,6 +109,7 @@ def follow_release(product: Product) -> ReleaseBox | None:
         thing=site_or_bot(product),
         waiting=what_waits(row, state),
         old="",
+        scheduled="Waiting for after hours.",
     )
     line = tell_release(replace(state, kept_old=False), telling)
     if not line:

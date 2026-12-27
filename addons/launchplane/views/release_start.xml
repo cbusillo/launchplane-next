@@ -6,8 +6,12 @@
             <form>
                 <p invisible="blocked or not next_step"><field name="next_step"/></p>
                 <p role="status" invisible="not blocked"><field name="blocked"/></p>
+                <p invisible="blocked or not lacks_hours">No release hours are set, so it goes live right away.
+                    <button name="action_hours" type="object" string="Set hours" class="btn-link p-0"/></p>
+                <field name="asks_client" invisible="1"/>
                 <footer>
-                    <button name="action_start" type="object" string="Release" class="btn-primary" invisible="blocked"/>
+                    <button name="action_start" type="object" string="Release" class="btn-primary" invisible="blocked or asks_client"/>
+                    <button name="action_start" type="object" string="Ask" class="btn-primary" invisible="blocked or not asks_client"/>
                     <button special="cancel" string="Cancel" class="btn-secondary" invisible="blocked"/>
                     <button special="cancel" string="Close" class="btn-secondary" invisible="not blocked"/>
                 </footer>

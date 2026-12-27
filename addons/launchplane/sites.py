@@ -136,7 +136,7 @@ def recovery_values(reading: recovery.Recovery) -> dict[str, Any]:
     if reading.maintenance and not (under_way and job.release_pause_observed_at):
         line = f"{recovery.SITE_OFFLINE} {line}"
     return {
-        "site_live": recovery.version(live) if live and reading.confirmed else "",
+        "site_live": recovery.version_date(live) if live and reading.confirmed else "",
         "site_running": live.id if reading.confirmed else False,
         "site_return": reading.rollback.id,
         "site_progress": f"{line} {reading.maintenance_next_step}".strip(),
@@ -284,7 +284,7 @@ class Site(models.Model):
             if live and isinstance(live.ended_at, datetime):
                 return {
                     "site_running": live.id,
-                    "site_live": recovery.version(live.sudo()),
+                    "site_live": recovery.version_date(live.sudo()),
                 }
         return {}
 

@@ -294,9 +294,43 @@ class TestReleaseStart(HttpCase):
     def test_the_dialog_names_a_client_who_decides_and_nobody_under_standing_acceptance(self) -> None:
         client = self.people["client"]["partner_id"].display_name
         with self._live(self.site):
-            self.assertIn(client, self._open(self.site)["next_step"])
+            asking = self._open(self.site)
+            self.assertIn(client, asking["next_step"])
+            self.assertNotIn("offline", asking["next_step"])
+            self.assertTrue(asking["asks_client"])
             self.site.sudo().production_use = "prelaunch"
-            self.assertNotIn(client, self._open(self.site)["next_step"])
+            pressing = self._open(self.site)
+            self.assertNotIn(client, pressing["next_step"])
+            self.assertFalse(pressing["asks_client"])
+
+    def test_the_window_says_when_no_release_hours_are_set_and_never_blocks(self) -> None:
+        contact = self.people["admin"]["partner_id"]
+        calendar = self.env["resource.calendar"].create([{"name": "Fixture hours"}])
+        with self._live(self.bot):
+            missing = self._open(self.bot)
+            self.assertTrue(missing["lacks_hours"])
+            self.assertFalse(missing["blocked"])
+            opened = self._call("launchplane.release.start", "action_hours", missing.ids[0])["result"]
+            self.assertEqual((opened["res_model"], opened["res_id"]), ("res.partner", contact.id))
+            contact.launchplane_release_any_time = True
+            self.assertFalse(self._open(self.bot)["lacks_hours"])
+            contact.write({"launchplane_release_any_time": False, "launchplane_release_calendar_id": calendar.id})
+            self.assertFalse(self._open(self.bot)["lacks_hours"])
+            contact.launchplane_release_calendar_id = False
+            self.bot.sudo().production_use = "prelaunch"
+            self.assertFalse(self._open(self.bot)["lacks_hours"])
+
+    def test_two_versions_of_one_day_are_told_apart_even_when_one_failed_or_waits(self) -> None:
+        noon = datetime.now(UTC).replace(tzinfo=None, hour=17, minute=0, second=0, microsecond=0)
+        first = self._request(self.bot, "production", stands="failed", ended_at=noon)
+        alone = version(first)
+        for other in ({"stands": "failed", "ended_at": noon + timedelta(hours=1)}, {"stands": "waiting", "create_date": noon}):
+            row = self._request(self.bot, "production", **other)
+            with self.subTest(other=other["stands"]):
+                self.assertNotEqual(version(first), version(row))
+                self.assertNotEqual(version(first), alone)
+            row.write({"stands": "replaced"})
+        self.assertEqual(version(first), alone)
 
     def test_the_window_says_offline_only_for_a_site_that_goes_offline(self) -> None:
         self.site.sudo().production_use = "prelaunch"

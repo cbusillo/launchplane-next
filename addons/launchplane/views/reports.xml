@@ -41,7 +41,7 @@
                                 confirm-title="End hold?" confirm="Agents can change the version on Testing again, and its data can be refreshed." confirm-label="End hold" cancel-label="Cancel"/>
                     </div>
                     <p invisible="not site_live and not site_backup">
-                        <strong invisible="not site_live"><field name="site_live"/></strong>
+                        <span invisible="not site_live">Current version <strong><field name="site_live"/></strong></span>
                         <span invisible="not site_live or not site_backup"> · </span>
                         <field name="site_backup" invisible="not site_backup" groups="base.group_system"
                                decoration-warning="site_backup and ('Last backup' in site_backup or 'No backup' in site_backup or 'failed' in site_backup)"/>
@@ -55,9 +55,9 @@
                     <div groups="base.group_system" class="border rounded overflow-hidden mb-3" role="status" invisible="not site_release and not site_update_seen">
                         <div class="border-start border-3 border-primary p-3">
                             <div invisible="not site_release or (site_release == 'live' and site_update_seen)">
-                                <strong><field name="site_release_line" class="w-auto"/><span invisible="not site_release_kept or not site_live"> The <field name="site_live" class="w-auto"/> is still running.</span></strong>
+                                <strong><field name="site_release_line" class="w-auto"/><span invisible="not site_release_kept or not site_live"> The <field name="site_live" class="w-auto"/> version is still running.</span></strong>
                                 <field name="site_release_changes" class="mb-2" invisible="not site_release_changes or (site_update_seen and not site_release_busy)"/>
-                                <button name="action_release_details" type="object" string="Details" class="btn-link p-0" invisible="not site_release_request"/>
+                                <button name="action_release_details" type="object" string="Details" class="btn-link p-0 ms-1" invisible="not site_release_request"/>
                             </div>
                             <div invisible="not site_update_seen or site_release_busy">
                                 <strong>New version ready</strong>

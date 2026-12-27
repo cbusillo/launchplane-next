@@ -31,7 +31,7 @@ from .recovery import (
     opened_release,
 )
 from .release_reviews import REVIEW_LIMIT, last_switch, review_expired
-from .reports import FIRST_LIVE_RELEASE, LIVE, Product
+from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
 from .requests import MoveRequest, records
 from .reviews import RELEASE_REJECTED, ReleaseReview, current_review, has_standing_acceptance
 from .store import RequestStore, automatic_request, is_testing_held, last_testing_move, was_review_testing_replaced
@@ -81,17 +81,31 @@ def summarize(changes: tuple[MergedChange, ...]) -> str:
     return text if len(text) <= REVIEW_LIMIT else text[:REVIEW_LIMIT].rpartition("\n")[0]
 
 
-def describe_press(product: Product, *, running: bool) -> str:
-    offline = offline_line(product) if running else ""
-    if not has_standing_acceptance(product):
-        return f"{product['client_id'].display_name} decides first. {offline}".strip()
+def planned_release(product: Product) -> datetime | None:
     planned = {"product_id": product.id, "client_id": product["client_id"].id, "production_use": product.production_use}
     now = datetime.now(UTC)
+    at = records(product.env(su=True), ReleaseReview).new(planned)._release_at(now)  # pyright: ignore[reportPrivateUsage]
+    return at if at > now else None
+
+
+def describe_press(product: Product, *, running: bool) -> str:
+    if not has_standing_acceptance(product):
+        return f"Asks {product['client_id'].name} to accept it."
+    offline = offline_line(product) if running else ""
     try:
-        at = records(product.env(su=True), ReleaseReview).new(planned)._release_at(now)  # pyright: ignore[reportPrivateUsage]
+        at = planned_release(product)
     except Refused as refusal:
         return str(refusal)
-    return f"Goes live {eastern(at, show_date=True)}. {offline}".strip() if at > now else offline
+    if at is None:
+        return offline
+    later = f"Waits for after hours and goes live {eastern(at, show_date=True)}."
+    return f"{later} {offline.removesuffix('.')} then." if offline else later
+
+
+def lacks_release_hours(product: Product) -> bool:
+    client = product["client_id"].sudo()
+    chosen = client["launchplane_release_calendar_id"] or client["launchplane_release_any_time"]
+    return has_standing_acceptance(product) and product.production_use != PRELAUNCH and not chosen
 
 
 def can_still_answer(review: ReleaseReview) -> bool:
@@ -231,6 +245,7 @@ class ReleaseProduct(models.Model):
         if release.get("run") and release["seen"] != self.env.context.get("seen"):  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
             release["blocked"] = "This changed. Reload the page."
         shown = {name: release.get(name) for name in ("run", "build", "changes", "next_step", "blocked", "key")}
+        shown |= {"asks_client": not has_standing_acceptance(product), "lacks_hours": lacks_release_hours(product)}
         dialog = dialogs.create([{"product_id": self.id, **shown}])
         return open_form("launchplane.release.start", dialog.ids[0], "Release this version?") | {"target": "new"}
 
@@ -245,7 +260,13 @@ class ReleaseStart(models.TransientModel):
     changes = fields.Text(readonly=True)
     next_step = fields.Text(readonly=True)
     blocked = fields.Text(readonly=True)
+    asks_client = fields.Boolean(readonly=True)
+    lacks_hours = fields.Boolean(readonly=True)
     key = fields.Char(readonly=True)
+
+    def action_hours(self) -> dict[str, Any]:
+        self.ensure_one()
+        return open_form("res.partner", self["product_id"]["client_id"].id, "Release hours")
 
     def action_start(self) -> dict[str, Any]:
         self.ensure_one()

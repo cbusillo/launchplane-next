@@ -103,17 +103,18 @@ def version_date(row: MoveRequest, *, observed_build: str = "") -> str:
     source = version_source(row, observed_build=observed_build) if row.lane == "testing" else first_release(row)
     at = went_live(source)
     day, full = day_and_time(at)
+    since, until = at - timedelta(days=1), at + timedelta(days=1)
     near = source.search(
         [
             ("product_id", "=", source["product_id"].id),
             ("lane", "=", "production"),
             ("work", "=", Work.MOVE),
-            ("stands", "=", Stands.DONE),
+            ("stands", "!=", Stands.REPLACED),
             ("rollback_to_id", "=", False),
             ("settings_source_id", "=", False),
             ("id", "!=", source.id),
-            ("ended_at", ">", at - timedelta(days=1)),
-            ("ended_at", "<", at + timedelta(days=1)),
+            *("|", "&", ("ended_at", ">", since), ("ended_at", "<", until)),
+            *("&", "&", ("ended_at", "=", False), ("create_date", ">", since), ("create_date", "<", until)),
         ]
     )
     return full if any(day_and_time(went_live(other))[0] == day for other in near) else day
