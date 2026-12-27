@@ -109,7 +109,6 @@ def version_date(row: MoveRequest, *, observed_build: str = "") -> str:
             ("product_id", "=", source["product_id"].id),
             ("lane", "=", "production"),
             ("work", "=", Work.MOVE),
-            ("stands", "!=", Stands.REPLACED),
             ("rollback_to_id", "=", False),
             ("settings_source_id", "=", False),
             ("id", "!=", source.id),

@@ -1,4 +1,3 @@
-from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -10,6 +9,7 @@ from launchplane.steps import Outcome
 
 from .backup_work import failed_to_reopen, never_switched
 from .people import who_acts
+from .recovery import eastern
 from .requests import MoveRequest, is_unopened_release
 from .reviews import ReleaseReview
 from .store import waits_for_release_window
@@ -125,35 +125,22 @@ def release_state(review: ReleaseReview, move: MoveRequest) -> ReleaseState:
     )
 
 
-@dataclass(frozen=True)
-class Telling:
-    clock: Callable[[datetime], str]
-    calendar: Callable[[datetime], str]
-    thing: str
-    waiting: str
-    old: str
-    scheduled: str = ""
-
-
-def tell_release(state: ReleaseState, telling: Telling) -> str:
-    back, waiting = state.going_back, telling.waiting
-    since = telling.clock(state.at) if state.at else ""
-    offline = f"The {telling.thing} has been offline since {telling.clock(state.offline_since)}." if state.offline_since else ""
-    kept = f"{telling.old} is still running." if state.kept_old else ""
+def tell_release(state: ReleaseState, thing: str, waiting: str) -> str:
+    since = eastern(state.at) if state.at else ""
+    offline = f"The {thing} has been offline since {eastern(state.offline_since)}." if state.offline_since else ""
     line = {
         Stage.ASKING: waiting,
-        Stage.SCHEDULED: f"{telling.scheduled} Goes live {telling.calendar(state.at)}." if state.at else "",
-        Stage.QUEUED: "Waiting its turn.",
-        Stage.WAITING: f"{waiting} {offline}",
-        Stage.GOING: f"{'Going back now' if back else 'Going live now'}. {offline}",
-        Stage.LIVE: f"Live since {since}.",
-        Stage.WENT_BACK: f"Went back {since}.",
-        Stage.JOBS_OFF: f"{'Went back' if back else 'Live'}, but scheduled jobs are off. {waiting}",
-        Stage.FAILED: f"It failed. {kept or f'{waiting} {offline}'}",
-        Stage.CANCELLED: f"Cancelled. {kept or offline}",
         Stage.REJECTED: waiting,
         Stage.UNANSWERED: waiting,
+        Stage.SCHEDULED: f"Waiting for after hours. Goes live {eastern(state.at, show_date=True)}." if state.at else "",
+        Stage.QUEUED: "Waiting its turn.",
+        Stage.WAITING: f"{waiting} {offline}",
+        Stage.GOING: f"{'Going back now' if state.going_back else 'Going live now'}. {offline}",
+        Stage.LIVE: f"Live since {since}.",
+        Stage.WENT_BACK: f"Went back {since}.",
+        Stage.JOBS_OFF: f"{'Went back' if state.going_back else 'Live'}, but scheduled jobs are off.",
+        Stage.FAILED: f"It failed. {offline}",
+        Stage.CANCELLED: f"Cancelled. {offline}",
         Stage.UNDONE: "We went back to an earlier version.",
-        Stage.REPLACED: "Replaced by a newer one.",
     }.get(state.stage, "")
     return " ".join(line.split())

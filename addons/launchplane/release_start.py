@@ -102,6 +102,17 @@ def describe_press(product: Product, *, running: bool) -> str:
     return f"{later} {offline.removesuffix('.')} then." if offline else later
 
 
+# What the window tells about pressing. If it no longer holds, the press starts nothing.
+def press_terms(product: Product) -> dict[str, object]:
+    asks = not has_standing_acceptance(product)
+    try:
+        at = None if asks else planned_release(product)
+    except Refused:
+        at = None
+    planned = at.replace(tzinfo=None, microsecond=0) if at else False
+    return {"asks_client": asks, "lacks_hours": lacks_release_hours(product), "planned_for": planned}
+
+
 def lacks_release_hours(product: Product) -> bool:
     client = product["client_id"].sudo()
     chosen = client["launchplane_release_calendar_id"] or client["launchplane_release_any_time"]
@@ -245,8 +256,7 @@ class ReleaseProduct(models.Model):
         if release.get("run") and release["seen"] != self.env.context.get("seen"):  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
             release["blocked"] = "This changed. Reload the page."
         shown = {name: release.get(name) for name in ("run", "build", "changes", "next_step", "blocked", "key")}
-        shown |= {"asks_client": not has_standing_acceptance(product), "lacks_hours": lacks_release_hours(product)}
-        dialog = dialogs.create([{"product_id": self.id, **shown}])
+        dialog = dialogs.create([{"product_id": self.id, **shown, **press_terms(product)}])
         return open_form("launchplane.release.start", dialog.ids[0], "Release this version?") | {"target": "new"}
 
 
@@ -262,6 +272,7 @@ class ReleaseStart(models.TransientModel):
     blocked = fields.Text(readonly=True)
     asks_client = fields.Boolean(readonly=True)
     lacks_hours = fields.Boolean(readonly=True)
+    planned_for = fields.Datetime(readonly=True)
     key = fields.Char(readonly=True)
 
     def action_hours(self) -> dict[str, Any]:
@@ -273,6 +284,8 @@ class ReleaseStart(models.TransientModel):
         if self.blocked or not self.run or not self.key:
             raise UserError(self.blocked or self.env._("Reload the page and press Release."))  # pyright: ignore[reportUnknownMemberType]
         product = records(self.env, Product).browse(self["product_id"].id)
+        if any(self[name] != value for name, value in press_terms(product).items()):
+            raise UserError(self.env._("This changed while the window was open. Press Release again."))  # pyright: ignore[reportUnknownMemberType]
         try:
             check = read_lane(product, "testing")
         except (ContainerHostError, InventoryUnavailable) as error:

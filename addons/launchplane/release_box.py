@@ -1,6 +1,5 @@
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from functools import partial
 from typing import Any, cast
 
 from odoo import fields, models
@@ -15,7 +14,6 @@ from .people import who_acts
 from .recovery import (
     ACTIVE,
     SiteActions,
-    eastern,
     is_recovery_request,
     next_release_request,
     open_form,
@@ -25,7 +23,7 @@ from .recovery import (
 )
 from .release_reviews import CHECKING_ON_FRESH_DATA, bullets
 from .release_start import can_still_answer
-from .release_state import UNDER_WAY, ReleaseState, Stage, Telling, recorded_time, release_state, tell_release, waits_for_resume
+from .release_state import UNDER_WAY, ReleaseState, Stage, recorded_time, release_state, tell_release, waits_for_resume
 from .reports import Product
 from .requests import MoveRequest, records
 from .reviews import ReleaseReview
@@ -94,7 +92,7 @@ def follow_release(product: Product) -> ReleaseBox | None:
         return None
     review: ReleaseReview = row["release_review_id"].sudo()
     question = row.lane == "testing" and (row.stands == Stands.DONE or (row.work == Work.REFRESH and row.stands in ACTIVE))
-    state = question_state(row) if question else release_state(review, row)
+    state = question_state(row) if question else release_state(review, row.sudo())
     recent = state.at and datetime.now(UTC).replace(tzinfo=None) - state.at < RESULT_KEPT
     if state.stage == Stage.ENDED or not (state.stage in UNDER_WAY or state.stage in UNSOLVED or recent):
         return None
@@ -103,15 +101,7 @@ def follow_release(product: Product) -> ReleaseBox | None:
         return None
     # The page names the version it finds running. A record can't say that.
     kept_old = state.stage in (Stage.FAILED, Stage.CANCELLED) and (state.kept_old or not review)
-    telling = Telling(
-        clock=eastern,
-        calendar=partial(eastern, show_date=True),
-        thing=site_or_bot(product),
-        waiting=what_waits(row, state),
-        old="",
-        scheduled="Waiting for after hours.",
-    )
-    line = tell_release(replace(state, kept_old=False), telling)
+    line = tell_release(state, site_or_bot(product), what_waits(row, state))
     if not line:
         return None
     changes = str(review.changes if review and not review.temporary_hotfix else row.sudo()["saved_release_changes"] or "")

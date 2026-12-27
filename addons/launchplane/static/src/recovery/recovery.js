@@ -200,6 +200,8 @@ class WorkForm extends FormController {
                 return;
             }
             delete release.id;
+            // Only a fresh reading of the server can say which version still runs.
+            release.site_release_kept = false;
             const { site_release_request, site_release_busy } = this.model.root.data;
             // The other lines still tell the last step. The servers answer for them next.
             if (release.site_release_request !== site_release_request || release.site_release_busy !== site_release_busy) {

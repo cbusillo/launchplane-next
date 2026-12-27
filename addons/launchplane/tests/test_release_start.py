@@ -303,6 +303,19 @@ class TestReleaseStart(HttpCase):
             self.assertNotIn(client, pressing["next_step"])
             self.assertFalse(pressing["asks_client"])
 
+    def test_a_press_starts_nothing_once_the_window_is_no_longer_true(self) -> None:
+        contact = self.people["admin"]["partner_id"]
+        opens = datetime.now(UTC).replace(microsecond=0) + timedelta(hours=3)
+        with self._live(self.bot):
+            dialog = self._open(self.bot)
+            with patch.object(ReleaseReview, "_release_at", return_value=opens):
+                self.assertIn("error", self._press(dialog))
+            contact.launchplane_release_any_time = True
+            self.assertIn("error", self._press(dialog))
+            self.bot["client_id"] = self.people["client"]["partner_id"]
+            self.assertIn("error", self._press(dialog))
+        self.assertFalse(self._releases(self.bot))
+
     def test_the_window_says_when_no_release_hours_are_set_and_never_blocks(self) -> None:
         contact = self.people["admin"]["partner_id"]
         calendar = self.env["resource.calendar"].create([{"name": "Fixture hours"}])
@@ -329,7 +342,7 @@ class TestReleaseStart(HttpCase):
             with self.subTest(other=other["stands"]):
                 self.assertNotEqual(version(first), version(row))
                 self.assertNotEqual(version(first), alone)
-            row.write({"stands": "replaced"})
+            row.unlink()
         self.assertEqual(version(first), alone)
 
     def test_the_window_says_offline_only_for_a_site_that_goes_offline(self) -> None:
