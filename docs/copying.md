@@ -23,12 +23,26 @@ for each listed guest. Retirement expires the token and removes its worker
 file, including after a failed run. The token also has a six-hour expiry
 in case cleanup cannot reach the host.
 
+For a self-release rehearsal, call `BedHost.control_backup` with the control
+bed, the allocator's existing booking and the local backup image. Pass the
+legacy install as the preparation callback. The fixture verifies the fresh
+allocation before that install, then binds only the tagged control guest and
+checks access as the backup image's own user. These are the installed
+offline helper's backup inputs. The ordinary gated move still needs its
+own rehearsal. Run long work under the allocator's usual heartbeat. The scratch guest and
+every configured outside guest must refuse the credential. On exit it
+expires the executor, removes the fixture's PBS archives and binding, and
+checks that the control guest is out of the pool. Retire the pair through
+the allocator to remove its LXC snapshot.
+
 The prior trials measured overlay setup, refusals, merge-back and restores on invented data. See the step issue for the full-size proof on restored OPW data. [Overlay trial](https://github.com/cbusillo/launchplane-next/issues/178) · [Merge-back trial](https://github.com/cbusillo/launchplane-next/issues/179) · [Step 66](https://github.com/cbusillo/launchplane-next/issues/191)
 
 
 ## Testing refresh
 
-Launchplane selects the newest checked PBS archive of the serving production build and data set. It restores that data-set directory into private staging on the testing host using the production host's scoped token. The new database and filestore stay private while the scrub and independent checks run. Testing switches only after they pass. The checked testing files saved for new previews are separate from the running testing data.
+Launchplane selects the newest PBS archive of the serving production build and data set, except one the backup server found damaged. Restoring and checking it in testing is its check. It restores that data-set directory into private staging on the testing host using the production host's scoped token. The new database and filestore stay private while the scrub and independent checks run. Testing switches only after they pass. The checked testing files saved for new previews are separate from the running testing data.
+
+Before scrubbing, Launchplane compares the restored Odoo database and filestore files with the bytes in the archive. It also checks both directories when saving a preview source and when making a copy from it.
 
 ## Standalone copies
 
@@ -42,7 +56,7 @@ curl -i -H "Authorization: Bearer $LAUNCHPLANE_TOKEN" --json '{}' "$LAUNCHPLANE_
 
 A standalone copy belongs to the caller. Name its data set when retiring it. Launchplane may clear older copies it made for releases after it confirms the lane is serving.
 
-An independent copy writes the full data set when storage cannot share the file blocks. Expect a longer pause on a large lane than for a release overlay.
+An independent copy writes the full data set when storage cannot share the file blocks. An Odoo copy also reads the source and copied files to verify their bytes. Expect a longer pause on a large lane than for a release overlay.
 
 ## Import a legacy Odoo capture
 
@@ -139,8 +153,8 @@ on disk and refuses before copying if there is too little room. Keep
 Launchplane's data folder on the site's disk.
 
 The worker loads the copy in isolation, checks its paired data, measures the
-load while the original site keeps serving, and deletes the copy. The review
-shows the measured time and explains why the actual pause includes more work. It binds
+load while the original site keeps serving, and deletes the copy. The Accept
+window shows the measured time and Details explains why the actual pause includes more work. The review binds
 the exact image, settings, visitor route, destination and rehearsal. New leads
 can arrive on the old site after acceptance.
 
@@ -160,7 +174,7 @@ remain available for recovery.
 
 If the public check fails after the switch, the worker puts up Back soon and
 keeps the new data. Once the public address works again, the Director opens
-production recovery and chooses **Try this release again**. The worker checks
+production recovery and chooses **Try again**. The worker checks
 the original writer fence, starts and checks the same new site on its own
 data, and verifies the public address before and after reopening it. If a
 check still fails, Back soon stays in place and the action becomes available

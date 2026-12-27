@@ -22,6 +22,16 @@ def product_description(value: object) -> Product:
         raise ProductError(". ".join(problems)) from None
 
 
+# A plain website with no database switches while it stays up.
+def goes_offline(product: models.BaseModel) -> bool:
+    description = product_description(product.sudo()["description"])
+    return bool(description.single_instance or description.database)
+
+
+def site_or_bot(product: models.BaseModel) -> str:
+    return "bot" if product_description(product.sudo()["description"]).single_instance else "site"
+
+
 class Description(fields.Json):
     def convert_to_cache(self, value: object, records: models.BaseModel, validate: bool = True) -> Any:  # noqa: ANN401
         if validate:

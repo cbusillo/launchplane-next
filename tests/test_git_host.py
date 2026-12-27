@@ -23,16 +23,11 @@ from githubkit import GitHub
 from githubkit.exception import RequestFailed
 
 from launchplane import git_host
+from launchplane.down_alert import eastern_time
 from launchplane.git_host import (
     PREVIEW_COMMENT,
     BuildNotPublished,
-    Change,
-    Commit,
     GitHostError,
-    Manifest,
-    MergeFixture,
-    MergeHost,
-    MergeReadiness,
     NotABuild,
     ProductionBuild,
     main_build,
@@ -150,55 +145,10 @@ def test_a_run_without_a_pull_request_cannot_admit_a_preview(builds_from: Callab
         verify_run(builds_from(answers()), PUBLISHER, RUN, preview=7)
 
 
-def test_verified_manifest_reads_test_merge_proof_without_changing_the_published_image(
-    builds_from: Callable[[Runs], GitHub[Any]],
-) -> None:
-    fixtures = answers()
-    proof = {"commit": "a" * 40, "tree": "b" * 40}
-    fixtures[RUN]["manifest"]["test_merge"] = proof
-    with builds_from(fixtures) as client:
-        manifest = verified_manifest(client, PUBLISHER, RUN)
-        assert manifest.test_merge is not None
-        assert manifest.test_merge.model_dump() == proof
-        assert verify_run(client, PUBLISHER, RUN) == build_of(RUN)
-        assert verified_manifest(client, PUBLISHER, LATER_RUN).test_merge is None
-
-
 TIP = str(answers()[RUN]["run"]["head_sha"])
 ATTEMPT = 2
 RUN_PATH = f"/repos/{REPOSITORY}/actions/workflows/{WORKFLOW.rsplit('/', 1)[-1]}/runs"
 JOB_PATH = f"/repos/{REPOSITORY}/actions/runs/{RUN}/attempts/{ATTEMPT}/jobs"
-
-
-def test_merge_lookup_finds_the_matching_base_past_a_newer_run_on_the_same_head(monkeypatch: pytest.MonkeyPatch) -> None:
-    fixture = MergeFixture.model_validate(
-        {
-            "product": "bed-site",
-            "repository": REPOSITORY,
-            "repository_id": 42,
-        }
-    )
-    base, candidate, tree, other = (letter * 40 for letter in "abcd")
-    change = Change(42, "Internal", "main", base, TIP, "open", MergeReadiness.READY, candidate, False, "main")
-    commit = Commit(candidate, tree, (base, TIP))
-    proof = {"commit": candidate, "tree": tree}
-
-    def manifest_for(_client: GitHub[Any], _source: Publisher, run: int) -> Manifest:
-        return Manifest.model_validate(
-            answers()[RUN]["manifest"] | {"test_merge": proof if run == RUN else {"commit": other, "tree": tree}}
-        )
-
-    def respond(request: httpx2.Request) -> httpx2.Response:
-        assert request.url.path == RUN_PATH
-        first = "page" not in request.url.params
-        run = answers()[RUN]["run"] | {"id": LATER_RUN if first else RUN, "event": "pull_request"}
-        headers = {"link": f'<https://api.github.com{RUN_PATH}?page=2>; rel="next"'} if first else {}
-        return httpx2.Response(200, json={"total_count": 2, "workflow_runs": [run]}, headers=headers)
-
-    monkeypatch.setattr("launchplane.git_host.verified_manifest", manifest_for)
-    with GitHub(transport=httpx2.MockTransport(respond), http_cache=False) as client:
-        match = MergeHost(client, fixture).candidate_publication(PUBLISHER, change, commit)
-    assert match is not None and match.commit == commit and match.publication.run == RUN
 
 
 class PublicActions(NamedTuple):
@@ -529,7 +479,18 @@ def test_publication_rechecks_the_exact_repository_head_attempt_and_change(
 
     fixtures = answers()
     run = fixtures[RUN]["run"]
-    expected = PublicationTarget(run["repository"]["id"], run["head_sha"], run["head_branch"], None, run["run_attempt"])
+    number, repository = 7, {"id": run["repository"]["id"], "name": "repo", "url": run["repository"]["url"]}
+    run["event"] = "pull_request"
+    run["pull_requests"] = [
+        {
+            "id": 123,
+            "number": number,
+            "url": f"{run['repository']['url']}/pulls/{number}",
+            "head": {"ref": "change", "sha": run["head_sha"], "repo": repository},
+            "base": {"ref": "main", "sha": "0" * 40, "repo": repository},
+        }
+    ]
+    expected = PublicationTarget(run["repository"]["id"], run["head_sha"], number, run["run_attempt"])
     with builds_from(fixtures) as client:
         assert verified_manifest(client, PUBLISHER, RUN, expected=expected).digest == fixtures[RUN]["manifest"]["image"]["digest"]
         for mismatch in (
@@ -537,39 +498,9 @@ def test_publication_rechecks_the_exact_repository_head_attempt_and_change(
             replace(expected, head="a" * 40),
             replace(expected, attempt=99),
             replace(expected, change=1),
-            replace(expected, branch="other"),
         ):
             with pytest.raises(NotABuild):
                 verified_manifest(client, PUBLISHER, RUN, expected=mismatch)
-
-
-def test_testing_starts_at_the_current_default_head_not_the_notified_run(monkeypatch: pytest.MonkeyPatch) -> None:
-    from unittest.mock import MagicMock
-
-    from launchplane.git_host import EventSource, Publication
-
-    client = MagicMock()
-    repository = client.rest.repos.get.return_value.parsed_data
-    repository.id, repository.full_name, repository.default_branch = 42, REPOSITORY, "trunk"
-    client.rest.repos.get_branch.return_value.parsed_data.commit.sha = "new"
-    commit = client.rest.repos.get_commit.return_value.parsed_data
-    commit.sha = "new"
-    commit.parents = [MagicMock(sha="older"), MagicMock(sha="side-branch")]
-    source = EventSource(client, PUBLISHER, 42)
-    older = Publication(RUN, 1, build_of(RUN))
-    newer = Publication(LATER_RUN, 1, build_of(LATER_RUN))
-    publications = {"new": newer, "older": older}
-
-    def available(_self: EventSource, head: str, change: int | None) -> Publication | None:
-        assert change is None
-        return publications.get(head)
-
-    monkeypatch.setattr(EventSource, "publication", available)
-    assert source.testing() == newer
-    del publications["new"]
-    assert source.testing() == older
-    client.rest.repos.get_branch.assert_called_with(*REPOSITORY.split("/"), "trunk")
-    client.rest.repos.get_commit.assert_called_once_with(*REPOSITORY.split("/"), "new")
 
 
 def test_one_unconfirmed_preview_does_not_hide_other_closed_changes() -> None:
@@ -651,3 +582,29 @@ def test_an_update_is_the_newest_published_run_and_what_merged_since_the_live_on
     commits.clear()
     current = newest_update(PUBLISHER, live.id)
     assert current is not None and not current.newer
+
+
+def test_a_refused_read_names_what_is_missing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LAUNCHPLANE_READER_DIRECTORY", str(tmp_path))
+    client = MagicMock()
+    for name in ("reader", "public_reader"):
+        monkeypatch.setattr(git_host, name, MagicMock(return_value=nullcontext(client)))
+
+    def refusal(status: int, **headers: str) -> str:
+        named = {header.replace("_", "-"): value for header, value in headers.items()}
+        client.rest.repos.get.side_effect = RequestFailed(MagicMock(status_code=status, headers=named))
+        with pytest.raises(GitHostError) as refused:
+            newest_update(PUBLISHER, 3)
+        return str(refused.value)
+
+    resets = datetime.now(UTC) + timedelta(minutes=20)
+    limited = refusal(403, x_ratelimit_remaining="0", x_ratelimit_reset=str(int(resets.timestamp())))
+    assert eastern_time(resets, datetime.now(UTC)) in limited
+    private = refusal(404)
+    assert PUBLISHER.repository in private
+    (tmp_path / "installation-id").write_text("42")
+    not_shared = refusal(404)
+    not_permitted = refusal(422)
+    assert all(permission in not_permitted for permission in ("Actions", "Contents", "Pull requests"))
+    reasons = [limited, private, not_shared, not_permitted, refusal(401), refusal(500)]
+    assert len(set(reasons)) == len(reasons)

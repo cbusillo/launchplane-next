@@ -90,7 +90,7 @@ def test_two_legacy_routers_to_the_same_page_do_not_stop_the_move() -> None:
 @pytest.mark.parametrize(
     ("difference", "reason"),
     [
-        ({"service": "events@file"}, "intended Compose listener"),
+        ({"service": "events@file"}, "intended web listener"),
         ({"middlewares": ["private"]}, "differing path, TLS or middleware policy"),
         ({"tls": {"options": "strict"}}, "differing path, TLS or middleware policy"),
     ],

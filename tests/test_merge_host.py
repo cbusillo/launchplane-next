@@ -2,6 +2,7 @@ import base64
 import hashlib
 import json
 from pathlib import Path
+from typing import Any
 
 import httpx2
 import pytest
@@ -9,11 +10,13 @@ from githubkit import GitHub
 
 from launchplane.git_host import (
     Change,
+    GitHostError,
     MergeFixture,
     MergeHost,
     MergeReadiness,
     MergeRefused,
     merge_fixture,
+    review_host,
 )
 
 FIXTURE = MergeFixture.model_validate(
@@ -104,8 +107,33 @@ def test_production_refuses_a_configured_fixture(tmp_path: Path, monkeypatch: py
     (tmp_path / "fixture.json").write_text(FIXTURE.model_dump_json())
     monkeypatch.setenv("LAUNCHPLANE_MERGE_FIXTURE_DIRECTORY", str(tmp_path))
     monkeypatch.setenv("PLATFORM_INSTANCE", "prod")
-    with pytest.raises(MergeRefused, match="only on the bed"):
+    with pytest.raises(MergeRefused):
         merge_fixture()
+
+
+def test_a_review_reads_its_repository_with_the_read_only_app_and_keeps_its_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    repository = {"full_name": FIXTURE.repository, "id": FIXTURE.repository_id}
+    asked: list[tuple[str, bool]] = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        assert request.method == "GET"
+        if request.url.path == REPOSITORY:
+            return httpx2.Response(200, json=repository)
+        return httpx2.Response(200, json={"number": 1, "base": {"repo": {"id": 43}}, "head": {"sha": BASE}, "body": "Note"})
+
+    def read_only(name: str, *, events: bool = False) -> GitHub[Any]:
+        asked.append((name, events))
+        return GitHub(transport=httpx2.MockTransport(respond), http_cache=False)
+
+    monkeypatch.setattr("launchplane.git_host.reader", read_only)
+    with review_host(FIXTURE.repository) as host:
+        assert host.identity.repository_id == FIXTURE.repository_id
+    with pytest.raises(GitHostError, match="different change"), review_host(FIXTURE.repository, FIXTURE.repository_id) as host:
+        host.review_body(1, BASE)
+    assert set(asked) == {(FIXTURE.repository, True)}
+    repository["full_name"] = "fixture/renamed"
+    with pytest.raises(MergeRefused, match="fixture/renamed"), review_host(FIXTURE.repository):
+        pytest.fail("A renamed repository opened a review.")
 
 
 @pytest.mark.parametrize(

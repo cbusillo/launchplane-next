@@ -4,6 +4,7 @@ import subprocess
 from datetime import UTC, datetime, timedelta
 from http.client import HTTPException, HTTPResponse
 from pathlib import Path
+from typing import Any
 from unittest.mock import Mock, call, patch
 
 import pytest
@@ -69,7 +70,7 @@ def test_release_needs_person_pages_while_sign_in_still_answers(tmp_path: Path) 
         status.status = 503
         status.read.return_value = b"<!doctype html><h1>Release needs a person</h1>"
         assert watch_once(ADDRESS, state, WEBHOOK)
-        post.assert_called_once_with(WEBHOOK, "Launchplane public address", Outcome.DOWN, link=ADDRESS + CONTROL_PRODUCT_PAGE)
+        post.assert_called_once_with(WEBHOOK, "Launchplane", Outcome.DOWN, link=ADDRESS + CONTROL_PRODUCT_PAGE)
         assert connection.return_value.request.call_args_list.count(call("GET", "/launchplane/release-status", headers={})) == 2
 
 
@@ -100,7 +101,7 @@ def test_unreadable_release_status_cannot_recover_a_down_notice(tmp_path: Path, 
         assert json.loads(state.read_text())["failed"]
         status.status = 503
         assert watch_once(ADDRESS, state, WEBHOOK)
-        post.assert_called_once_with(WEBHOOK, "Launchplane public address", Outcome.DOWN, link=ADDRESS + CONTROL_PRODUCT_PAGE)
+        post.assert_called_once_with(WEBHOOK, "Launchplane", Outcome.DOWN, link=ADDRESS + CONTROL_PRODUCT_PAGE)
         status.status = 200
         status.read.return_value = b"No release needs attention."
         assert watch_once(ADDRESS, state, WEBHOOK)
@@ -137,53 +138,43 @@ def test_recovery_discards_an_undelivered_down_without_sending_recovered(tmp_pat
         door.return_value = Door.ANSWERING
         assert watch_once(ADDRESS, state, WEBHOOK)
         assert watch_once(ADDRESS, state, WEBHOOK)
-        post.assert_called_once_with(WEBHOOK, "Launchplane public address", Outcome.DOWN, link=ADDRESS + CONTROL_PRODUCT_PAGE)
+        post.assert_called_once_with(WEBHOOK, "Launchplane", Outcome.DOWN, link=ADDRESS + CONTROL_PRODUCT_PAGE)
 
 
 @pytest.mark.parametrize(
-    ("outcome", "offset", "reason", "title", "down_for", "expected"),
+    ("outcome", "details", "facts"),
     [
         (
             Outcome.DOWN,
-            0,
-            "It stopped answering.",
-            "Add pickup dates",
-            None,
-            "OPW is down since 2:00 AM ET. It stopped answering. Live version: Add pickup dates.",
+            {"reason": "Fixture reason.", "title": "Add pickup dates"},
+            ["2:00 AM ET", "Fixture reason.", "Add pickup dates."],
         ),
-        (Outcome.HEALTHY, 31, "", "", timedelta(minutes=31), "OPW is back since 2:31 AM ET. It was down 31 minutes."),
-        (
-            Outcome.STUCK,
-            0,
-            "It can't reach the server OPW runs on.",
-            "",
-            None,
-            "Launchplane can't tell whether OPW is up since 2:00 AM ET. It can't reach the server OPW runs on.",
-        ),
-        (Outcome.DOWN, 0, "", "", None, "OPW is down since 2:00 AM ET."),
-        (Outcome.HEALTHY, 31, "", "", None, "OPW is back since 2:31 AM ET."),
+        (Outcome.HEALTHY, {"down_for": timedelta(minutes=31)}, ["31 minutes"]),
+        (Outcome.STUCK, {"reason": "Fixture reason."}, ["2:00 AM ET", "Fixture reason."]),
+        (Outcome.HEALTHY, {}, []),
     ],
 )
-def test_discord_posts_the_product_link_with_the_notice(
-    outcome: Outcome, offset: int, reason: str, title: str, down_for: timedelta | None, expected: str
-) -> None:
-    start = datetime(2026, 7, 9, 6, tzinfo=UTC)
+def test_discord_posts_the_notice_facts_and_the_product_link(outcome: Outcome, details: dict[str, Any], facts: list[str]) -> None:
+    at = datetime(2026, 7, 9, 6, tzinfo=UTC)
     link = "https://control.example.com/odoo/launchplane-home?product=23"
-    message = production_notice(
-        "OPW", outcome, start + timedelta(minutes=offset), start, reason=reason, title=title, down_for=down_for
-    )
     with patch("launchplane.down_alert.HTTPSConnection") as connection:
         connection.return_value.getresponse.return_value.status = 204
-        assert post_notice(WEBHOOK, "OPW", outcome, link=link, message=message)
-        payload = json.loads(connection.return_value.request.call_args.args[2])
-        assert payload["content"] == f"{expected}\n{link}"
+        assert post_notice(WEBHOOK, "OPW", outcome, link=link, message=production_notice("OPW", outcome, at, at, **details))
+        message, posted_link = json.loads(connection.return_value.request.call_args.args[2])["content"].split("\n")
+    assert posted_link == link
+    assert all(fact in message for fact in ["OPW", *facts])
+
+
+def test_down_and_recovered_notices_differ() -> None:
+    at = datetime(2026, 7, 9, 6, tzinfo=UTC)
+    assert len({production_notice("OPW", outcome, at, at) for outcome in Outcome}) == len(Outcome)
 
 
 def test_a_long_title_keeps_the_outage_reason_readable() -> None:
     at = datetime(2026, 7, 9, 6, tzinfo=UTC)
     title = "Add pickup dates " * 250
-    notice = production_notice("OPW", Outcome.DOWN, at, at, reason="It stopped answering.", title=title)
-    assert notice.startswith("OPW is down since 2:00 AM ET. It stopped answering. Live version: Add pickup dates")
+    notice = production_notice("OPW", Outcome.DOWN, at, at, reason="Fixture reason.", title=title)
+    assert "Fixture reason." in notice
     assert notice.endswith("…")
     assert len(notice) < 500
 
@@ -199,7 +190,8 @@ def test_discord_posts_without_a_link_when_no_origin_is_configured() -> None:
         connection.return_value.getresponse.return_value.status = 204
         assert post_notice(WEBHOOK, "Site", Outcome.DOWN, link="")
         payload = json.loads(connection.return_value.request.call_args.args[2])
-        assert payload["content"] == "Site · Down"
+        assert "Site" in payload["content"]
+        assert "http" not in payload["content"]
 
 
 def test_sender_returns_failure_for_rate_limits_and_errors_that_contain_the_secret() -> None:

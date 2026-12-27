@@ -256,7 +256,7 @@ class MoveRequest(models.Model):
     error = fields.Text(compute="_compute_diagnostics")
     saved_error = fields.Text(groups=".")
     cancel_asked_at = fields.Datetime()
-    cancel_asked_by = fields.Char(string="Cancellation requested by", readonly=True)
+    cancel_asked_by = fields.Char(string="Cancelled by", readonly=True)
     cancel_refused = fields.Text(compute="_compute_diagnostics")
     saved_cancel_refused = fields.Text(groups=".")
     replaced_by_id = fields.Many2one("launchplane.request")
@@ -266,7 +266,8 @@ class MoveRequest(models.Model):
     _generation = models.Constraint("unique(generation)", "A release generation identifies one request.")
     _place = models.UniqueIndex(
         "(product, lane, stands) WHERE stands = 'working' OR "
-        "(stands = 'waiting' AND work <> 'refreshing' AND hotfix_hold_revision IS NULL AND rollback_of_id IS NULL)"
+        "(stands = 'waiting' AND work <> 'refreshing' AND hotfix_hold_revision IS NULL AND rollback_of_id IS NULL "
+        "AND (lane <> 'production' OR saved_release_changes IS NULL OR release_review_id IS NOT NULL))"
     )
     _recovery_place = models.UniqueIndex(
         "(product, lane) WHERE stands = 'waiting' AND (hotfix_hold_revision IS NOT NULL OR rollback_of_id IS NOT NULL)"
@@ -297,25 +298,25 @@ class MoveRequest(models.Model):
         phase = self.stands or ""
         contact = self["release_client_id"] or self.env.user["partner_id"]
         if phase == Stands.DONE and self.lane == "production" and self.release_verdict == "committed":
-            event = "The earlier version went back onto your live site" if self["rollback_of_id"] else "This release went live"
+            event = "Went back to the earlier version" if self["rollback_of_id"] else "This release went live"
             return f"{event} {client_time(contact, self.ended_at)}." if isinstance(self.ended_at, datetime) else f"{event}."
         if phase in (Stands.WAITING, Stands.WORKING):
             actor = self.next_actor or self.waiting_for
             if actor == "Release window" and isinstance(self.retry_at, datetime):
-                return f"This release is scheduled for {client_time(contact, self.retry_at)}."
+                return f"Goes live {client_time(contact, self.retry_at)}."
             if actor == "Client":
-                return "Waiting for a release decision. Open Releases to see what needs your answer."
+                return "Waiting for your decision."
             if actor == "Launchplane":
-                return "Launchplane is checking the update. Nothing needed from you."
+                return "Checking."
             if actor and actor != "Lane worker":
-                return "This is waiting for our team. Nothing needed from you."
+                return "Waiting for us."
         progress: dict[str, str] = {
-            Stands.WAITING: "Waiting its turn. Nothing needed from you.",
-            Stands.WORKING: "The update is underway.",
-            Stands.DONE: "The work finished.",
-            Stands.FAILED: "Something went wrong with this update. See the details below.",
-            Stands.CANCELLED: "This update was cancelled.",
-            Stands.REPLACED: "A newer request replaced this one.",
+            Stands.WAITING: "Waiting its turn.",
+            Stands.WORKING: "Updating.",
+            Stands.DONE: "Finished.",
+            Stands.FAILED: "This update failed.",
+            Stands.CANCELLED: "Cancelled.",
+            Stands.REPLACED: "Replaced by a newer one.",
         }
         return progress.get(phase, "")
 
@@ -369,21 +370,17 @@ class MoveRequest(models.Model):
                 if not running:
                     if crashed:
                         reason = (
-                            f"The lane worker reached its crash limit while handling request {crashed.id}. "
-                            "Give up that request before restarting."
+                            f"Launchplane's worker keeps crashing on request {crashed.id}. "
+                            "Give up that request, then restart the worker."
                         )
                     elif stopped:
-                        reason = "The lane worker reached its crash limit. Check its log before restarting."
+                        reason = "Launchplane's worker keeps crashing. Check its log."
                     else:
-                        reason = "The lane worker is stopped. Check its log and restart the worker."
+                        reason = "Launchplane's worker is stopped."
                     actor = "Control administrator"
                 elif row.stands == "waiting" and not row.waiting_for:
                     previous = blocking.get((row.product, row.lane))
-                    reason = (
-                        f"Waiting for request {previous.id} to finish on this lane."
-                        if previous
-                        else "Waiting for the lane worker to pick up this request. An earlier move may still hold this address."
-                    )
+                    reason = f"Waiting for request {previous.id}." if previous else "Waiting to start."
                 else:
                     reason, actor = row._retry_reason()
                 if reason:
@@ -392,7 +389,7 @@ class MoveRequest(models.Model):
                     deadline = max(since, ahead) + window if ahead else since + window
                     if actor == "Release window" and isinstance(row.retry_at, datetime):
                         deadline = row.retry_at
-                    elif actor == "Director" and not row.retry_at:
+                    elif actor in ("Director", "Launchplane") and not row.retry_at:
                         deadline = None
             row.wait_reason = reason or False
             row.wait_since = since or False
@@ -403,6 +400,11 @@ class MoveRequest(models.Model):
             row.overdue = deadline is not None and now > deadline
 
     def _retry_reason(self) -> tuple[str, str]:
+        from .people import who_acts
+
+        # The refresh keeps its own reason, for whoever can read it.
+        if who_acts(actor := release_refresh(self).next_actor):
+            return self.error or "", str(actor)
         reason = (self.error or "") if self.retry_at or self.waiting_for else ""
         return reason, self.waiting_for or ("Control administrator" if self.needs_operator else "Lane worker")
 
@@ -535,6 +537,38 @@ def release_bound(row: MoveRequest) -> bool:
         or row.release_backup_reopened
         or (row.work == Work.REFRESH.value and row.build)
     )
+
+
+# A release that waits for its acceptance to be recorded. It has touched nothing and holds up no work on the lane.
+UNOPENED_RELEASE = fields.Domain(
+    [
+        ("lane", "=", "production"),
+        ("stands", "=", Stands.WAITING.value),
+        ("saved_release_changes", "!=", False),
+        ("release_review_id", "=", False),
+    ]
+)
+LANE_WORK = fields.Domain(
+    [
+        *("|", "|", "|"),
+        ("lane", "!=", "production"),
+        ("stands", "!=", Stands.WAITING.value),
+        ("saved_release_changes", "=", False),
+        ("release_review_id", "!=", False),
+    ]
+)
+
+
+def is_unopened_release(row: MoveRequest) -> bool:
+    waiting = row.lane == "production" and row.stands == Stands.WAITING
+    return bool(waiting and row.sudo()["saved_release_changes"] and not row["release_review_id"])
+
+
+def release_refresh(row: MoveRequest) -> MoveRequest:
+    answer: dict[str, Any] = row.sudo()["saved_answer"] or {}
+    opening: dict[str, Any] = answer.get("release_review") or {}
+    number: int | None = opening.get("refresh") if is_unopened_release(row) else None
+    return row.sudo().browse(number or []).exists()
 
 
 def readable_ids(targets: models.BaseModel) -> set[int]:

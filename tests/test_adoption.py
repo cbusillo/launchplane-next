@@ -3,18 +3,23 @@ from pathlib import PurePosixPath
 from unittest.mock import Mock
 
 import pytest
+from docker.errors import NotFound
 
 from launchplane.adoption import (
+    SWARM_SERVICE_LABEL,
     Adoption,
     backing_path,
     check_destination,
     digest,
     local_source_mount,
     observed_part,
+    read_old_site,
+    serving_container,
     source_parts,
     stopped_pair,
 )
-from launchplane.docker_answers import ContainerHostRefused
+from launchplane.docker_answers import PRODUCT_LABEL, ContainerHostRefused
+from launchplane.instance import LaneReading, LaneRoute, LoadedRoute, RouteStatus, WrittenRoute
 
 DATABASE, WEB, IMAGE = "a" * 64, "b" * 64, "sha256:" + "c" * 64
 BUILD = "example.invalid/test/site@" + IMAGE
@@ -164,3 +169,70 @@ def test_a_noncanonical_legacy_mount_is_refused_during_preflight() -> None:
     part: dict[str, object] = {"Mounts": [{"Type": "bind", "Source": "/srv/example/../outside", "Destination": "/data"}]}
     with pytest.raises(ContainerHostRefused, match="absolute, local data mount"):
         backing_path(part, PurePosixPath("/data/cluster"))
+
+
+def plain_site(*, swarm: bool = False) -> tuple[Mock, Mock, LaneReading]:
+    web = Mock(status="running", labels={}, attrs={"Image": IMAGE, "Mounts": [{"Destination": "/etc/site", "RW": False}]})
+    web.name = "old-web.1.task" if swarm else "old-web"
+    host = Mock()
+    host.client.images.get.return_value.attrs = {"RepoDigests": [BUILD]}
+    if swarm:
+        host.client.containers.get.side_effect = NotFound("The service name is no container.")
+    else:
+        host.client.containers.get.return_value = web
+
+    def listed(*, filters: dict[str, str]) -> list[Mock]:
+        return [web] if filters == {"label": f"{SWARM_SERVICE_LABEL}=old-web"} else []
+
+    host.client.containers.list.side_effect = listed
+    route = LaneRoute(LoadedRoute("old-web", RouteStatus.ENABLED, port=3000), WrittenRoute("old-web", WHEN, "staged", port=3000))
+    return host, web, LaneReading("site", "production", route)
+
+
+@pytest.mark.parametrize("swarm", [False, True])
+def test_a_plain_old_site_is_read_from_its_route_and_what_runs_there(swarm: bool) -> None:
+    host, _, lane = plain_site(swarm=swarm)
+    found = read_old_site(host, lane, BUILD)
+    assert found is not None
+    assert (found.container, found.port) == ("old-web", 3000)
+    empty = LaneReading("site", "production", LaneRoute(None, None))
+    assert read_old_site(host, empty, BUILD) is None
+
+
+@pytest.mark.parametrize(
+    ("problem", "reason"),
+    [
+        ("files", "/app/uploads"),
+        ("build", "on Testing"),
+        ("stopped", "running"),
+        ("managed", "running"),
+        ("gone", "must be one container"),
+    ],
+)
+def test_a_plain_takeover_refuses_an_old_site_it_would_lose_files_from_or_cannot_identify(problem: str, reason: str) -> None:
+    host, web, lane = plain_site()
+    if problem == "files":
+        web.attrs["Mounts"].append({"Destination": "/app/uploads", "RW": True})
+    elif problem == "build":
+        host.client.images.get.return_value.attrs = {"RepoDigests": ["another"]}
+    elif problem == "stopped":
+        web.status = "exited"
+    elif problem == "managed":
+        web.labels[PRODUCT_LABEL] = "another-product"
+    else:
+        host.client.containers.get.side_effect = NotFound("gone")
+        host.client.containers.list = Mock(return_value=[])
+    with pytest.raises(ContainerHostRefused, match=reason):
+        read_old_site(host, lane, BUILD)
+
+
+def test_a_route_names_one_container_or_the_swarm_service_that_replaces_it() -> None:
+    host, task, _ = plain_site(swarm=True)
+    task.labels[SWARM_SERVICE_LABEL] = "old-web"
+    assert serving_container(host, "old-web") is task
+    host.client.containers.get = Mock(return_value=task)
+    with pytest.raises(ContainerHostRefused, match="Name the Swarm service old-web"):
+        serving_container(host, str(task.name))
+    host.client.containers.list = Mock(return_value=[task, Mock()])
+    with pytest.raises(ContainerHostRefused, match="runs one here"):
+        serving_container(host, "old-web")

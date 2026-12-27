@@ -7,10 +7,10 @@
             <field name="lane" position="after">
                 <field name="condition"/>
                 <field name="staff_testing" widget="badge" invisible="not staff_testing"/>
-                <field name="backup_status" string="Testing copy status" widget="badge" decoration-warning="backup_status" invisible="not backup_status"/>
-                <field name="last_backup" string="Latest testing copy"/>
+                <field name="backup_status" string="Data status" widget="badge" decoration-warning="backup_status" invisible="not backup_status"/>
+                <field name="last_backup" string="Data from"/>
                 <field name="work"/>
-                <field name="last_move_status" string="Last move result"/>
+                <field name="last_move_status" string="Last update"/>
             </field>
         </field>
     </record>
@@ -22,11 +22,11 @@
                 <sheet><group>
                         <field name="product"/><field name="lane"/><field name="serving_build"/>
                         <field name="condition"/><field name="work"/>
-                        <field name="last_move_id" string="Last move result" invisible="not last_move_id"/>
+                        <field name="last_move_id" string="Last update" invisible="not last_move_id"/>
                         <field name="staff_testing" widget="badge" invisible="not staff_testing"/>
-                        <field name="backup_status" string="Testing copy status" widget="badge"
+                        <field name="backup_status" string="Data status" widget="badge"
                                decoration-warning="backup_status" invisible="not backup_status"/>
-                        <field name="last_backup" string="Latest testing copy"/>
+                        <field name="last_backup" string="Data from"/>
                     </group>
                     <group invisible="not problems"><field name="problems"/></group>
                 </sheet>
@@ -74,7 +74,7 @@
                 <header>
                     <button name="action_file_issue" string="Report a problem" type="object" invisible="not product_id"
                             groups="launchplane.group_client"/>
-                    <button name="action_issues" string="Problems reported" type="object" invisible="not product_id"/>
+                    <button name="action_issues" string="Reports" type="object" invisible="not product_id"/>
                 </header>
                 <sheet>
                 <h1 groups="launchplane.group_client">
@@ -84,7 +84,7 @@
                 <p groups="launchplane.group_client"><field name="client_progress"/></p>
                 <field name="waiting_for" invisible="1"/>
                 <a href="/release-reviews" groups="launchplane.group_client"
-                   invisible="next_actor != 'Client' and (next_actor or waiting_for != 'Client')">Open Releases</a>
+                   invisible="next_actor != 'Client' and (next_actor or waiting_for != 'Client')">Releases</a>
                 <p role="status" groups="base.group_system">
                     <!--suppress XmlUnresolvedReference -->
                     <field name="work_progress"/>
@@ -94,12 +94,11 @@
                     <field name="wait_reason"/><field name="next_actor"/>
                 </group>
                 <details>
-                <summary>Technical details</summary>
+                <summary>Details</summary>
                 <group><field name="product_id" invisible="not product_id"/><field name="product" invisible="product_id"/>
                     <field name="lane_id" invisible="not lane_id"/><field name="lane" invisible="lane_id"/>
                     <field name="work"/><field name="build"/>
                     <field name="stands" string="Status"/><field name="asked_by"/>
-                    <field name="asked_by_id" groups="base.group_system,launchplane.group_director" invisible="not asked_by_id"/>
                     <field name="override_reason" invisible="not override_reason"/>
                     <field name="create_date" string="Asked"/><field name="ended_at" string="Finished"/>
                 </group>
@@ -110,8 +109,6 @@
                 </group>
                 <group invisible="not error"><field name="error"/></group>
                 <group><field name="cancel_asked_by" invisible="not cancel_asked_by"/>
-                    <field name="cancel_asked_by_id" groups="base.group_system,launchplane.group_director"
-                           invisible="not cancel_asked_by_id"/>
                     <field name="replaced_by_id" invisible="not replaced_by_id"/></group>
                 <field name="attempt_ids" readonly="1"><list create="0" edit="0" delete="0">
                     <field name="create_date" string="Started"/><field name="ended_at" string="Finished"/><field name="ended" string="Result"/>

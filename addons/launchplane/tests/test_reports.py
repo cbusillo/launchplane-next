@@ -227,11 +227,8 @@ class TestReports(HttpCase):
             before, [{"id": row.id, "asked_by": operator["login"], "cancel_asked_by": operator["login"], "stands": "cancelled"}]
         )
         self._sign_in(operator)
-        director_view = self._rpc("launchplane.request", "get_views", [[(False, "form")]])["result"]["views"]["form"]["arch"]
         director_fields: dict[str, dict[str, object]] = {
-            name: {"fields": {"display_name": {}}}
-            for name in ("asked_by_id", "cancel_asked_by_id")
-            if f'name="{name}"' in director_view
+            name: {"fields": {"display_name": {}}} for name in ("asked_by_id", "cancel_asked_by_id")
         }
         internal = self._rpc("launchplane.request", "web_read", [row.ids, director_fields])["result"][0]
         self.assertEqual(internal["asked_by_id"]["display_name"], operator["name"])

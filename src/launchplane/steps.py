@@ -11,7 +11,7 @@ from launchplane.instance import DEFAULT_HTTP_PORT, DataSet, DataSetUse, LaneBui
 from launchplane.sizing import Limit
 from launchplane.test_settings import TestEndpoint
 
-PUBLIC_ADDRESS_REQUIRED: Final = "Set the product's Public production address before releasing its declared website page."
+PUBLIC_ADDRESS_REQUIRED: Final = "Set the product's Website before releasing its declared website page."
 
 
 class Outcome(StrEnum):
@@ -22,7 +22,6 @@ class Outcome(StrEnum):
     SERVING = "serving"
     CHECK_FAILED = "check failed"
     NOT_UPDATED = "not updated"
-    REFRESH_UNAVAILABLE = "refresh unavailable"
     BACKGROUND_SERVICE_FAILED = "background service failed"
 
 
@@ -197,6 +196,8 @@ class OpenControlDatabase:
 @dataclass(frozen=True)
 class DisarmControlBarrier:
     database: str
+    fenced_attempt: int | None = None
+    candidate: str | None = None
 
 
 @dataclass(frozen=True)
@@ -292,6 +293,8 @@ class Check:
     source_attachment: bool = False
     earlier: tuple[str, Literal["before maintenance", "reopening"]] | None = None
     earlier_problem: str | None = field(default=None, compare=False)
+    # The log of a container Launchplane did not start may show keys it cannot hide, so a failure never quotes it.
+    quotes_log: bool = field(default=True, compare=False)
 
 
 # The update of the product's kind, run once to its end by the build in `container`, on a copy of the lane's data and

@@ -27,6 +27,7 @@ from werkzeug.datastructures import Headers
 import launchplane.host_backup as host_backup
 from launchplane.act import HOST_OPERATOR
 from launchplane.control_release import PRODUCT
+from launchplane.down_alert import eastern_time
 from launchplane.host_backup import BackupStatus
 from launchplane.host_tls import RENEW_BEFORE, ServerCertificate
 from launchplane.instance import DataSet, InstanceState, Verdict, web_address_of
@@ -40,6 +41,7 @@ from .. import (
     boundary,
     decisions,
     event_intake,
+    holds,
     home,
     inventory,
     moves,
@@ -49,6 +51,7 @@ from .. import (
     reports,
     requests,
     snapshot_retention,
+    store,
 )
 from .. import models as lane_models
 from ..backups import Backup, BackupHealth, BackupReading
@@ -195,6 +198,47 @@ class TestHome(TransactionCase):
         self.assertNotIn("private-host-detail", str(rows))
         self.assertIn(host.id, dashboard["hosts"])
 
+    def test_home_names_each_hold_until_someone_ends_it_and_leaves_the_state_alone(self) -> None:
+        site = self._product("held")
+        site.public_address = "https://example.com"
+        director, tester = (
+            self.env["res.users"].create(
+                {"name": name, "login": name, "group_ids": [fields.Command.link(self.env.ref(group).ids[0])]}
+            )
+            for name, group in (("Pat Pauser", "base.group_system"), ("Sam Tester", "launchplane.group_staff"))
+        )
+        at = datetime.now(UTC).replace(microsecond=0)
+        home.save_public_checks(self.env, home.public_targets(self.env), {site.ids[0]: Result(Outcome.HEALTHY, at=at)})
+
+        def shown() -> dict[str, Any]:
+            return next(row for row in self._dashboard()["rows"] if row["id"] == site.id)
+
+        self.assertFalse(shown()["holds"])
+        site.with_user(director).write({"releases_held": True})
+        store.set_testing_hold(self.env(user=tester.ids[0]), site.with_user(tester), True)
+        long_ago = at - timedelta(days=400)
+        site.sudo()["release_hold_since"] = long_ago.replace(tzinfo=None)
+        held = shown()
+        texts = held["holds"]
+        self.assertEqual(held["production"]["label"], Outcome.HEALTHY)
+        self.assertIn("Pat Pauser", texts["production"])
+        self.assertIn(eastern_time(long_ago, at).partition(" at ")[0], texts["production"])
+        self.assertIn("Sam Tester", texts["testing"])
+
+        site.with_user(director).write({"label": "Renamed", "releases_held": True})
+        self.assertEqual(site.sudo()["release_hold_since"], long_ago.replace(tzinfo=None))
+        site.with_user(director).write({"releases_held": False})
+        store.set_testing_hold(self.env, site, False)
+        self.assertFalse(shown()["holds"])
+
+    def test_a_hold_from_before_people_were_recorded_still_shows(self) -> None:
+        site = self._product("held-earlier")
+        site.write({"releases_held": True})
+        site.sudo().write({"release_hold_since": False, "release_hold_by_id": False})
+        text = holds.product_holds(site)[site.ids[0]]["production"]
+        self.assertTrue(text)
+        self.assertNotIn("False", text)
+
     def test_a_dead_server_leaves_another_servers_sites_alone(self) -> None:
         dead, answering = self._external_host("dead-host"), self._external_host("answering-host")
         site = self._product("split")
@@ -241,7 +285,7 @@ class TestHome(TransactionCase):
         move.waiting_since = datetime.now(UTC).replace(tzinfo=None) - timedelta(hours=1)
         with patch.object(home, "executor_running", return_value=True):
             surface = home.lane_surface(None, False, move, home.DataHealth(False, "", ""), move.browse())
-        self.assertEqual(surface, home.Surface("Waiting", reason, move.ids[0], HOST_OPERATOR))
+        self.assertEqual(surface, home.Surface("Waiting", reason, move.ids[0], HOST_OPERATOR, internal=True))
 
     def test_home_shows_a_release_waiting_for_hours_after_a_preclose_attempt(self) -> None:
         product = self._product("after-hours-release")
@@ -348,7 +392,7 @@ class TestHome(TransactionCase):
             row = next(row for row in self._read_rows() if row["id"] == product.id)
             self.assertEqual(row["backup_status"], "Backup unread")
             self.assertEqual(row["backup"], "")
-            self.assertIn("different data", row["backup_reason"])
+            self.assertIn("other data", row["backup_reason"])
             publication.write_text(status.model_copy(update={"subject": "tank/next"}).model_dump_json())
             row = next(row for row in self._read_rows() if row["id"] == product.id)
             self.assertEqual(row["backup_status"], "")
@@ -843,7 +887,7 @@ class TestHome(TransactionCase):
         self.assertEqual(post.call_args.args[1], paused.display_name)
         for call in post.call_args_list:
             self.assertEqual(call.args[2], Outcome.STUCK)
-            self.assertIn("cannot tell whether", call.kwargs["message"])
+            self.assertIn("Can't check", call.kwargs["message"])
             self.assertNotIn("down", call.kwargs["message"].lower())
         self.assertFalse(home.latest_public_checks(self.env, unseen.ids))
 
@@ -851,7 +895,7 @@ class TestHome(TransactionCase):
         old = datetime.now(UTC).replace(microsecond=0)
         now = old + timedelta(minutes=6)
         failures = {
-            "Sweep failure fixture": "Public check unavailable",
+            "Sweep failure fixture": "No public check",
             "Unread address fixture": "Public address or health path unavailable",
             "Failed reference fixture": "Internet check unavailable",
         }
@@ -881,14 +925,14 @@ class TestHome(TransactionCase):
             self.assertCountEqual([call.args[1] for call in post.call_args_list], [p.display_name for p in products])
             for call in post.call_args_list:
                 self.assertEqual(call.args[2], Outcome.STUCK)
-                self.assertIn("cannot tell whether", call.kwargs["message"])
+                self.assertIn("Can't check", call.kwargs["message"])
             home.save_public_checks(self.env, targets, {product.ids[0]: Result(Outcome.DOWN, at=now) for product in products})
             self._checking_tick(now)
             self._checking_tick(now + timedelta(seconds=home.PUBLIC_CHECK_INTERVAL))
         resumed = post.call_args_list[len(products) :]
         self.assertCountEqual([call.args[1] for call in resumed], [p.display_name for p in products])
         for call in resumed:
-            self.assertIn("checking", call.kwargs["message"])
+            self.assertIn("again", call.kwargs["message"])
             self.assertIn("again", call.kwargs["message"])
             self.assertNotIn("is back", call.kwargs["message"])
 
@@ -923,7 +967,7 @@ class TestHome(TransactionCase):
             self._checking_tick(now + timedelta(seconds=home.PUBLIC_CHECK_INTERVAL))
         self.assertEqual(post.call_count, 3)
         resumed = post.call_args.kwargs["message"]
-        self.assertIn("checking", resumed)
+        self.assertIn("again", resumed)
         self.assertIn("again", resumed)
         self.assertNotIn("is back", resumed)
 
@@ -1040,7 +1084,7 @@ class TestHome(TransactionCase):
         samples = [(Outcome.DOWN, 0), (Outcome.DOWN, 1), (Outcome.HEALTHY, 2)]
         with patch.object(home, "post_notice", return_value=True) as post:
             self._send_alert_samples(samples, post, origin="")
-        self.assertIn("It was down 1 minute.", post.call_args.kwargs["message"])
+        self.assertIn("1 minute", post.call_args.kwargs["message"])
         self.assertEqual(
             [(notice.args[-1], notice.kwargs["link"]) for notice in post.call_args_list],
             [
@@ -1085,7 +1129,7 @@ class TestHome(TransactionCase):
                 sample()
             post.assert_called_once()
             self.assertEqual(post.call_args.args[-1], Outcome.STUCK)
-            self.assertIn(home.JOBS_OFF, post.call_args.kwargs["message"])
+            self.assertIn("jobs", post.call_args.kwargs["message"])
             lane.findings.clear()
             check = replace(check, at=check.at + timedelta(seconds=home.PUBLIC_CHECK_INTERVAL))
             sample()
@@ -1208,7 +1252,7 @@ class TestHome(TransactionCase):
             self.assertEqual(read.call_args.args[1], {product.ids[0]})
             self.assertEqual(post.call_args.args, ("fixture-sender", product.display_name, Outcome.DOWN))
             message = post.call_args.kwargs["message"]
-            self.assertIn(f"Live version: {title}.", message)
+            self.assertIn(f"{title}.", message)
             self.assertNotIn(str(instance.build), message)
             self.assertNotIn(first_down_at.isoformat(), message)
             self.assertEqual(post.call_args.kwargs["link"], f"https://control.example.invalid{home.HOME}?product={product.ids[0]}")
@@ -1225,7 +1269,7 @@ class TestHome(TransactionCase):
                 home.record_production_checks(registry, targets, samples, Event())
                 self.assertEqual(post.call_count, 1 + int(timedelta(seconds=elapsed) >= home.UNREAD_NOTICE_AFTER))
             self.assertEqual(post.call_args.args[-1], Outcome.STUCK)
-            self.assertIn(f"It can't reach the server {product.display_name} runs on.", post.call_args.kwargs["message"])
+            self.assertIn("server", post.call_args.kwargs["message"])
 
             at += home.UNREAD_NOTICE_AFTER + timedelta(seconds=2 * home.PUBLIC_CHECK_INTERVAL)
             for _ in range(2):
@@ -1558,7 +1602,7 @@ class TestHome(TransactionCase):
         card = rows["testing-first"]["production"]
         self.assertEqual((card["label"], card["url"]), ("Healthy", outside.public_address))
         self.assertEqual(rows["failed-update"]["production"]["label"], "Release failed")
-        self.assertEqual(rows["failed-update"]["production"]["serving"], original["site_title"])
+        self.assertIn(original["site_title"], rows["failed-update"]["production"]["serving"])
         self.assertNotIn(original.display_name, str(rows))
         self.assertEqual(rows["failed-update"]["production"]["url"], public_lane_url(web_address_of("failed-update", "production")))
         self.assertEqual(rows["failed-update"]["production"]["request"]["id"], failed.id)

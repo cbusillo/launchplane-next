@@ -200,7 +200,6 @@ class TestPreviewIdle(TransactionCase):
         route = LaneRoute(LoadedRoute(part.container, RouteStatus.ENABLED), None)
         reading = LaneReading(product, self.lane, route, (part,))
         awake = preview_idle.preview_comment(self.env, self.product.ids[0], source, link, reading)
-        self.assertFalse(awake.paused)
         self.assertEqual(awake.build, part.build)
 
         pause.stands = Stands.DONE
@@ -208,8 +207,7 @@ class TestPreviewIdle(TransactionCase):
         stopped = part.model_copy(update={"state": InstanceState.STOPPED})
         reading = LaneReading(product, self.lane, route, (stopped,))
         paused = preview_idle.preview_comment(self.env, self.product.ids[0], source, link, reading)
-        self.assertTrue(paused.paused)
-        self.assertEqual(paused.build, awake.build)
+        self.assertEqual(paused, awake)
         asked = Asked(product=product, lane=self.lane, work=Work.MOVE, run=1)
         with cast(TestCase, self).assertRaises(PreviewPaused) as current:
             check_event(self.env, self.product, asked, Publication(1, 1, build), reading, move.browse())

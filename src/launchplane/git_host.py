@@ -7,7 +7,7 @@ import zipfile
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import UTC, datetime
 from difflib import SequenceMatcher
 from enum import StrEnum
 from http import HTTPStatus
@@ -26,6 +26,7 @@ from githubkit_schemas.v2026_03_10.models import WorkflowRun  # pyright: ignore[
 from jwt.exceptions import InvalidKeyError
 from pydantic import AliasPath, BaseModel, Field, ValidationError
 
+from launchplane.down_alert import eastern_time
 from launchplane.workflow import Publisher
 
 
@@ -42,16 +43,10 @@ class BuildNotPublished(NotABuild):
     pass
 
 
-class TestMerge(BaseModel):
-    commit: str = Field(pattern=r"^[0-9a-f]{40}$")
-    tree: str = Field(pattern=r"^[0-9a-f]{40}$")
-
-
 class Manifest(BaseModel):
     source_commit: str
     repository: str = Field(validation_alias=AliasPath("image", "repository"))
     digest: str = Field(validation_alias=AliasPath("image", "digest"), pattern=r"^sha256:[0-9a-f]{64}$")
-    test_merge: TestMerge | None = None
 
 
 def reader_directory() -> Path:
@@ -302,7 +297,6 @@ class MergedChange:
 class Update:
     run: int
     build: str
-    ready_at: datetime
     newer: bool = True
     changes: tuple[MergedChange, ...] = ()
 
@@ -325,7 +319,7 @@ def newest_update(source: Publisher, live_run: int | None) -> Update | None:
                     )
                 except NotABuild:
                     continue
-                update = Update(run.id, build, run.updated_at)
+                update = Update(run.id, build)
                 if live_run is None:
                     return update
                 try:
@@ -334,10 +328,32 @@ def newest_update(source: Publisher, live_run: int | None) -> Update | None:
                     if error.response.status_code != HTTPStatus.NOT_FOUND:
                         raise
                     return update
-    except (GitHubException, ValidationError) as error:
-        reason = f"HTTP {error.response.status_code}" if isinstance(error, RequestFailed) else type(error).__name__
-        raise GitHostError(f"Could not read the newest build of {source.repository} ({reason}). Try again in a minute.") from None
+    except RequestFailed as error:
+        raise GitHostError(explain_refusal(error, source.repository, signed_in=signed_in)) from None
+    except InvalidKeyError:
+        raise GitHostError("The signing key of Launchplane's GitHub App is not valid.") from None
+    except ValidationError:
+        raise GitHostError(f"GitHub's answer about {source.repository} was not readable.") from None
+    except GitHubException:
+        raise GitHostError("GitHub did not answer.") from None
     return None
+
+
+def explain_refusal(error: RequestFailed, repository: str, *, signed_in: bool) -> str:
+    status, headers = error.response.status_code, error.response.headers
+    if headers.get("x-ratelimit-remaining") == "0":
+        resets = datetime.fromtimestamp(int(headers.get("x-ratelimit-reset", 0)), UTC)
+        return f"GitHub's hourly limit is used up until {eastern_time(resets, datetime.now(UTC))}."
+    if status in (HTTPStatus.FORBIDDEN, HTTPStatus.UNPROCESSABLE_ENTITY) and signed_in:
+        return f"Its GitHub App can't read {repository}. The App needs read access to Actions, Contents and Pull requests."
+    if status == HTTPStatus.UNAUTHORIZED:
+        return "GitHub did not accept the sign-in of Launchplane's GitHub App."
+    if status == HTTPStatus.NOT_FOUND:
+        missing = (
+            "is not shared with Launchplane's GitHub App" if signed_in else "is private, and Launchplane has no GitHub App here"
+        )
+        return f"{repository} {missing}."
+    return f"GitHub answered with error {status}."
 
 
 def compare_with_live(client: GitHub[Any], source: Publisher, update: Update, commit: str, branch: str, live_run: int) -> Update:
@@ -395,8 +411,7 @@ def print_production_build() -> None:
 class PublicationTarget:
     repository_id: int
     head: str
-    branch: str
-    change: int | None
+    change: int
     attempt: int
 
     def matches(self, run: WorkflowRun) -> bool:
@@ -410,8 +425,6 @@ class PublicationTarget:
             or run.conclusion != "success"
         ):
             return False
-        if self.change is None:
-            return run.event == "push" and run.head_branch == self.branch
         return run.event == "pull_request" and matches_preview(run, self.change, self.repository_id)
 
 
@@ -445,7 +458,6 @@ class EventSource:
         repository = client.rest.repos.get(self.owner, self.name).parsed_data
         if repository.id != repository_id or repository.full_name != source.repository:
             raise GitHostError("The repository identity changed. Nothing was admitted.")
-        self.branch = repository.default_branch
 
     def previews(self, registered: set[int]) -> PreviewChanges:
         opened: list[PreviewChange] = []
@@ -472,7 +484,7 @@ class EventSource:
                 unconfirmed.add(number)
         return PreviewChanges(opened, closed, unconfirmed)
 
-    def publication(self, head: str, change: int | None) -> Publication | None:
+    def publication(self, head: str, change: int) -> Publication | None:
         # noinspection PyTypeChecker
         runs = self.client.rest.paginate(
             self.client.rest.actions.list_workflow_runs,
@@ -481,14 +493,14 @@ class EventSource:
             self.name,
             self.source.workflow.rsplit("/", 1)[-1],
             head_sha=head,
-            event="push" if change is None else "pull_request",
+            event="pull_request",
             status="success",
             per_page=100,
         )
         for run in sorted(runs, key=lambda row: (row.id, row.run_attempt or 0), reverse=True):
             if not isinstance(run.run_attempt, int) or run.run_attempt < 1:
                 continue
-            expected = PublicationTarget(self.repository_id, head, self.branch, change, run.run_attempt)
+            expected = PublicationTarget(self.repository_id, head, change, run.run_attempt)
             if not expected.matches(run):
                 continue
             try:
@@ -498,29 +510,18 @@ class EventSource:
             return Publication(run.id, run.run_attempt, f"{self.source.image}@{manifest.digest}")
         return None
 
-    def testing(self) -> Publication | None:
-        branch = self.client.rest.repos.get_branch(self.owner, self.name, self.branch).parsed_data
-        head = branch.commit.sha
-        for _ in range(100):
-            if publication := self.publication(head, None):
-                return publication
-            commit = self.client.rest.repos.get_commit(self.owner, self.name, head).parsed_data
-            if commit.sha != head:
-                raise GitHostError("The git host returned a different revision.")
-            if not commit.parents:
-                return None
-            head = commit.parents[0].sha
-        raise GitHostError("No verified publication was found in the first 100 default-branch commits.")
-
 
 if __name__ == "__main__":
     print_production_build()
 
 
-class MergeFixture(BaseModel):
-    product: str = Field(pattern=r"^[a-z][a-z0-9-]{0,62}$")
+class RepositoryIdentity(BaseModel):
     repository: str = Field(pattern=r"^[\w.-]+/[\w.-]+$")
     repository_id: int = Field(gt=0)
+
+
+class MergeFixture(RepositoryIdentity):
+    product: str = Field(pattern=r"^[a-z][a-z0-9-]{0,62}$")
 
 
 class MergeRefused(GitHostError):
@@ -589,7 +590,7 @@ def merge_fixture_directory() -> Path:
 
 def merge_fixture() -> MergeFixture:
     if os.environ.get("PLATFORM_INSTANCE") == "prod":
-        raise MergeRefused("Fixture merges are available only on the bed.")
+        raise MergeRefused("Launchplane can't merge changes here yet.")
     try:
         return MergeFixture.model_validate_json((merge_fixture_directory() / "fixture.json").read_text())
     except OSError, ValueError:
@@ -597,21 +598,36 @@ def merge_fixture() -> MergeFixture:
 
 
 @contextmanager
-def fixture_host(fixture: MergeFixture, *, check_scope: bool = True) -> Generator[MergeHost]:
+def explain_failed_reads() -> Generator[None]:
+    try:
+        yield
+    except GitHubException, InvalidKeyError, AttributeError, KeyError, TypeError, ValueError:
+        raise GitHostError("Could not verify the change with the git host.") from None
+
+
+@contextmanager
+def review_host(repository: str, known_id: int | None = None) -> Generator[MergeHost]:
+    with explain_failed_reads(), reader(repository, events=True) as client:
+        if known_id is None:
+            found = client.request("GET", f"/repos/{repository}").json()  # pyright: ignore[reportUnknownMemberType]
+            if found["full_name"].casefold() != repository.casefold():
+                raise MergeRefused(f"{repository} is now {found['full_name']}. Correct the publisher in the product's description.")
+            known_id = int(found["id"])
+        yield MergeHost(client, RepositoryIdentity(repository=repository, repository_id=known_id))
+
+
+@contextmanager
+def fixture_host(fixture: MergeFixture) -> Generator[MergeHost]:
     try:
         token = (merge_fixture_directory() / "installation-token").read_text().strip()
         if not token:
             raise ValueError
     except OSError, ValueError:
         raise GitHostError("The bed's repository-scoped merge credential is unavailable.") from None
-    try:
-        with GitHub(token, timeout=10, http_cache=False, auto_retry=False) as client:
-            host = MergeHost(client, fixture)
-            if check_scope:
-                host.require_fixture_scope()
-            yield host
-    except GitHubException, AttributeError, KeyError, TypeError, ValueError:
-        raise GitHostError("Could not verify the merge with the git host.") from None
+    with explain_failed_reads(), GitHub(token, timeout=10, http_cache=False, auto_retry=False) as client:
+        host = MergeHost(client, fixture)
+        host.require_fixture_scope()
+        yield host
 
 
 type File = tuple[str, str]
@@ -638,17 +654,17 @@ def same_text_edits(old: list[bytes], reviewed: list[bytes], new: list[bytes], c
 
 
 class MergeHost:
-    def __init__(self, client: GitHub[Any], fixture: MergeFixture) -> None:
+    def __init__(self, client: GitHub[Any], identity: RepositoryIdentity) -> None:
         self.client = client
-        self.fixture = fixture
-        self.path = f"/repos/{fixture.repository}"
+        self.identity = identity
+        self.path = f"/repos/{identity.repository}"
         self.target = ""
         self.repository_node = ""
 
     def require_fixture_scope(self) -> None:
         scope = self.read("/installation/repositories", per_page=2)
         repository = self.read(self.path)
-        identity = (self.fixture.repository_id, self.fixture.repository.casefold())
+        identity = (self.identity.repository_id, self.identity.repository.casefold())
         allowed = [(item["id"], item["full_name"].casefold()) for item in scope["repositories"]]
         if scope["total_count"] != 1 or allowed != [identity] or (repository["id"], repository["full_name"].casefold()) != identity:
             raise MergeRefused("The merge credential must be scoped to this fixture repository alone.")
@@ -716,7 +732,7 @@ class MergeHost:
                 raise MergeRefused("The fixture needs a verified empty list of bypass actors.")
 
     def waiting_for_review(self, change: Change) -> bool:
-        owner, name = self.fixture.repository.split("/", 1)
+        owner, name = self.identity.repository.split("/", 1)
         value = self.client.graphql(
             """query ($owner: String!, $name: String!, $number: Int!) {
                 repository(owner: $owner, name: $name) {
@@ -729,7 +745,7 @@ class MergeHost:
 
     def _pull_request(self, number: int) -> dict[str, Any]:
         value = self.read(f"{self.path}/pulls/{number}")
-        if (value["number"], value["base"]["repo"]["id"]) != (number, self.fixture.repository_id):
+        if (value["number"], value["base"]["repo"]["id"]) != (number, self.identity.repository_id):
             raise GitHostError("The git host returned a different change.")
         return value
 
@@ -747,7 +763,7 @@ class MergeHost:
         if not isinstance(value["merged"], bool) or value["state"] not in ("open", "closed"):
             raise GitHostError("The git host did not confirm the change's merge status.")
         state = "draft" if value["draft"] else value["state"]
-        if head["repo"] is None or head["repo"]["id"] != self.fixture.repository_id:
+        if head["repo"] is None or head["repo"]["id"] != self.identity.repository_id:
             state = "foreign"
         return Change(
             number,
@@ -799,51 +815,11 @@ class MergeHost:
             raise GitHostError("The git host returned a different revision.")
         return Commit(revision, value["tree"]["sha"], tuple(parent["sha"] for parent in value["parents"]))
 
-    def candidate_publication(
-        self, source: Publisher, change: Change, candidate: Commit, *, preview: bool = False
-    ) -> CheckedChange | None:
-        owner, name = source.repository.split("/", 1)
-        runs = self.client.rest.paginate(
-            self.client.rest.actions.list_workflow_runs,
-            lambda response: response.parsed_data.workflow_runs,
-            owner,
-            name,
-            source.workflow.rsplit("/", 1)[-1],
-            event="pull_request",
-            head_sha=change.head,
-            status="success",
-            per_page=100,
-        )
-        missing: GitHostError | None = None
-        for run in runs:
-            attempt = run.run_attempt
-            if not isinstance(attempt, int) or attempt < 1:
-                continue
-            if (run.event, run.head_sha, run.conclusion) != ("pull_request", change.head, "success"):
-                continue
-            try:
-                if preview:
-                    target = PublicationTarget(self.fixture.repository_id, change.head, change.target, change.number, attempt)
-                    manifest = verified_manifest(self.client, source, run.id, expected=target)
-                else:
-                    manifest = verified_manifest(self.client, source, run.id)
-            except NotABuild:
-                continue
-            except GitHostError as error:
-                missing = error
-                continue
-            proof = manifest.test_merge
-            if proof and (manifest.source_commit, proof.commit, proof.tree) == (change.head, candidate.revision, candidate.tree):
-                return CheckedChange(candidate, Publication(run.id, attempt, f"{manifest.repository}@{manifest.digest}"))
-        if missing:
-            raise missing
-        return None
-
     def preview(self, source: Publisher, change: Change) -> Publication | None:
-        return EventSource(self.client, source, self.fixture.repository_id).publication(change.head, change.number)
+        return EventSource(self.client, source, self.identity.repository_id).publication(change.head, change.number)
 
     def checks_passed(self, change: Change) -> bool:
-        owner, name = self.fixture.repository.split("/", 1)
+        owner, name = self.identity.repository.split("/", 1)
         commit = self.client.graphql(
             """query ($owner: String!, $name: String!, $head: GitObjectID!) {
                 repository(owner: $owner, name: $name) {
