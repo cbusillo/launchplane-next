@@ -205,6 +205,18 @@ class TestReleaseStart(HttpCase):
                     self.assertIn("error", self._press(dialog))
         self.assertFalse(self._releases(self.bot))
 
+    def test_the_release_screen_lists_changes_past_the_request_note_limit(self) -> None:
+        detail = "Show a clearer message when the request completes and keep the new result available in the activity log."
+        count = release_start.REVIEW_LIMIT // len(detail) + 2
+        titles = [f"{number}. {detail}" for number in range(1, count + 1)]
+        update = replace(UPDATE, changes=tuple(MergedChange(title, "") for title in titles))
+        with self._live(self.site, update):
+            offer = self._top_line(self.site)
+            self.assertEqual(str(offer["site_update"]).splitlines(), [f"• {title}" for title in titles])
+            dialog = self._open(self.site, offer["site_update_seen"])
+            answer = self._press(dialog)
+            self.assertIn("result", answer, answer)
+
     def test_only_a_client_must_know_what_changed_before_a_release_starts(self) -> None:
         with self._live(self.bot, replace(UPDATE, changes=())):
             self.assertTrue(self._top_line(self.bot)["site_update"])

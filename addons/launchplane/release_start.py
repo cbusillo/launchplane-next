@@ -76,8 +76,7 @@ def read_live(product: Product) -> LiveVersion:
 def summarize(changes: tuple[MergedChange, ...]) -> str:
     titles = [note_title(client_note(change.body)) or note_title(change.title) for change in changes]
     seen = [title for title in titles if not title.casefold().startswith(NOTHING_TO_TEST)]
-    text = "\n".join(seen) or ("Behind-the-scenes work only." if titles else "No description.")
-    return text if len(text) <= REVIEW_LIMIT else text[:REVIEW_LIMIT].rpartition("\n")[0]
+    return "\n".join(seen) or ("Behind-the-scenes work only." if titles else "No description.")
 
 
 def describe_next_step(product: Product, *, running: bool) -> str:
@@ -227,6 +226,9 @@ class ReleaseProduct(models.Model):
         if release.get("run") and release["seen"] != self.env.context.get("seen"):  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
             release["blocked"] = "This changed. Reload the page."
         shown = {name: release.get(name) for name in ("run", "build", "changes", "next_step", "blocked", "key")}
+        changes = str(shown["changes"] or "")
+        if len(changes) > REVIEW_LIMIT:
+            shown["changes"] = changes[:REVIEW_LIMIT].rpartition("\n")[0]
         dialog = dialogs.create([{"product_id": self.id, **shown}])
         return open_form("launchplane.release.start", dialog.ids[0], "Release this version?") | {"target": "new"}
 
