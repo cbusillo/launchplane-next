@@ -615,6 +615,7 @@ class TestPublishing(TransactionCase):
                 "build": "released",
                 "stands": "done",
                 "release_verdict": Verdict.COMMITTED,
+                "ended_at": datetime.now(UTC).replace(tzinfo=None) - timedelta(hours=1),
             }
         )
 
@@ -634,10 +635,29 @@ class TestPublishing(TransactionCase):
         self._follow(newest, serving)
         fresh = (self._testing_moves() - moved).ensure_one()
         self.assertEqual((fresh.work, fresh.build, fresh["asked_by_id"].id), (Work.REFRESH, False, False))
-        for ended in (Stands.FAILED, Stands.DONE):
+        for ended in (Stands.FAILED, Stands.CANCELLED, Stands.DONE):
             self._pass_ran(fresh, ended)
             self._follow(newest, self._serving(self.image, str(fresh.generation)))
             self.assertEqual(self._testing_moves(), moved | fresh)
+        released = records(self.env, store.MoveRequest).search([("product_id", "=", self.site.id), ("lane", "=", "production")])
+        released.ended_at = datetime.now(UTC).replace(tzinfo=None) + timedelta(seconds=1)
+        self._follow(newest, serving)
+        self.assertEqual((self._testing_moves() - moved - fresh).ensure_one().work, Work.REFRESH)
+
+    def test_a_pass_under_way_that_has_to_wait_gives_way_to_the_newer_version_behind_it(self) -> None:
+        self._released()
+        moved = records(self.env, store.MoveRequest).browse(self.event_move("testing").id)
+        self._pass_ran(moved, Stands.DONE)
+        self.store.load_fresh_data("site", self.site.ids[0], self.image)
+        fresh = self._testing_moves()[-1:]
+        taken = self.store.take_up(fresh.ids[0])
+        if taken is None:
+            self.fail("The pass was not taken up.")
+        self._follow(git_host.Update(8, self.image[:-64] + "b" * 64), self._serving(self.image, str(moved.generation)))
+        newer = self._testing_moves()[-1:]
+        self.assertEqual((fresh.stands, newer.work, newer.stands), ("working", Work.MOVE, "waiting"))
+        self.store.leave_open(taken.attempt, "The backup server did not answer.", waiting_for="Storage operator")
+        self.assertEqual((fresh.stands, fresh["replaced_by_id"]), ("replaced", newer))
 
     def test_a_version_already_live_and_a_product_never_released_take_no_backup(self) -> None:
         self._released()
@@ -654,7 +674,7 @@ class TestPublishing(TransactionCase):
         seat = cast(models.BaseModel, new_test_user(self.env, login="pass-seat", groups="launchplane.group_agent"))
         seat.write({"launchplane_seat_product_ids": [fields.Command.link(self.site.ids[0])]})
         newer = git_host.Update(8, self.image[:-64] + "b" * 64)
-        for ahead in ("version", "person"):
+        for ahead in ("version", "seat", "administrator"):
             moved = records(self.env, store.MoveRequest).browse(self.event_move("testing").id)
             self._pass_ran(moved, Stands.DONE)
             self.store.load_fresh_data("site", self.site.ids[0], self.image)
@@ -663,10 +683,11 @@ class TestPublishing(TransactionCase):
             if ahead == "version":
                 self._follow(newer, self._serving(self.image, str(moved.generation)))
             else:
-                self.store.admit(Asked(product="site", lane="testing", work=Work.REFRESH), seat.ids[0], "person", agent=True)
+                person = seat.ids[0] if ahead == "seat" else self.env.uid
+                self.store.admit(Asked(product="site", lane="testing", work=Work.REFRESH), person, ahead, agent=ahead == "seat")
             following = self._testing_moves()[-1:]
             self.assertEqual((fresh.stands, fresh["replaced_by_id"]), ("replaced", following))
-            following.record_end(Stands.DONE)
+            following.record_end(Stands.DONE, at=datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=1))
             following.flush_recordset()
 
     def test_a_build_that_failed_or_was_stopped_is_not_sent_again_but_the_next_one_is(self) -> None:

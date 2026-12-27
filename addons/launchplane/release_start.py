@@ -158,12 +158,16 @@ def untested(product: Product, build: str) -> dict[str, object]:
 
 def lacks_fresh_data(product: Product, build: str, live: LiveVersion) -> dict[str, object]:
     env = product.env(su=True)
-    if RequestStore.description(product).odoo is None or live.instance is None:
+    released = records(env, MoveRequest).browse(last_switch(product) or ())
+    if RequestStore.description(product).odoo is None or released.work != Work.MOVE:
         return {}
+    if live.instance is None:
+        return {"blocked": f"{UNSURE} Running version unknown."}
     check = read_lane(product, "testing")
     requests = records(env, MoveRequest)
     on_testing = lane_request_domain(product.ids[0], "testing")
-    refresh = requests.search(on_testing & fields.Domain("work", "=", Work.REFRESH), order="ended_at desc, id desc", limit=1)
+    ran = fields.Domain([("work", "=", Work.REFRESH), ("stands", "in", [Stands.DONE, Stands.FAILED])])
+    refresh = requests.search(on_testing & ran, order="ended_at desc, id desc", limit=1)
     serving = observed_move(requests, product, "testing", check)
     if refresh.stands == Stands.FAILED and serving.ended_at and refresh.ended_at and refresh.ended_at > serving.ended_at:
         return {"blocked": "The new version failed on fresh data.", "request_id": refresh.id}

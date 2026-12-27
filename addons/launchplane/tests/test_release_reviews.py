@@ -159,6 +159,7 @@ from ..reviews import RELEASE_REJECTED, ReleaseReview
 from ..self_move import BedLanes, InvitationRefresh, release_backup_check
 from ..snapshot_retention import prune_snapshots
 from ..store import (
+    EVENT_ACTOR,
     KEEPS_HOTFIX,
     NO_EARLIER_ACCEPTANCE,
     RequestStore,
@@ -6277,6 +6278,19 @@ class TestReleaseReviews(HttpCase):
             )
         self.assertEqual(reply.status, 409, reply.body)
         self.assertEqual(refresh.stands, Stands.WAITING)
+
+    def test_a_hotfix_goes_ahead_of_launchplanes_own_waiting_data_pass(self) -> None:
+        _, reading = self._tested_hotfix(records(self.env, ReleaseReview).browse(self.number))
+        actor = self.env(user=self._director().ids[0], su=False)
+        waiting = self._testing_request(BASELINE, refresh=True)
+        waiting.write({"build": False, "asked_by_id": False, "asked_by": EVENT_ACTOR, "agent_move": True})
+        records(self.env, AttemptRecord).create({"request_id": waiting.id, "ended": "unfinished"})
+        with patch.object(hotfix, "observe", return_value=reading):
+            reply = hotfix.hotfix_from_session(
+                actor, {"product": str(self.product.name), "build": BASELINE, "reason": "Checkout unavailable", "key": "ahead"}
+            )
+        self.assertEqual(reply.status, 202, reply.body)
+        self.assertEqual(waiting.stands, Stands.WAITING)
 
     def test_director_as_client_can_still_review_a_temporary_hotfix(self) -> None:
         director = self._director()

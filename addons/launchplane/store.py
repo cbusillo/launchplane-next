@@ -417,7 +417,7 @@ def last_testing_move(env: api.Environment, product: int, build: str) -> MoveReq
     return records(env, MoveRequest).search(domain, order="id desc", limit=1)
 
 
-# Each new version gets one pass on fresh production data. Nothing repeats it as that data ages.
+# A version gets one pass on fresh production data, and another only if production switched since. Age never repeats it.
 def awaits_fresh_data(env: api.Environment, product: ProductRecord, build: str, description: Product) -> bool:
     from .release_reviews import last_switch
 
@@ -426,19 +426,18 @@ def awaits_fresh_data(env: api.Environment, product: ProductRecord, build: str, 
     first_live = product.production_use == FIRST_LIVE_RELEASE
     if description.odoo is None or released.work != Work.MOVE or (released.build == build and not first_live):
         return False
-    if requests.search_count(active_lane_request_domain(str(product.name), "testing"), limit=1):
+    on_testing = lane_request_domain(product.ids[0], "testing")
+    moves = on_testing & fields.Domain(
+        [("work", "=", Work.MOVE), ("stands", "=", Stands.DONE), ("saved_release_changes", "=", False)]
+    )
+    moved = requests.search(moves, order="ended_at desc, id desc", limit=1)
+    changed = [row.ended_at for row in (moved, released) if isinstance(row.ended_at, datetime)]
+    busy = requests.search_count(active_lane_request_domain(str(product.name), "testing"), limit=1)
+    if moved.build != build or busy or not changed:
         return False
-    ran = records(env, AttemptRecord).search(
-        [
-            ("request_id.product_id", "=", product.id),
-            ("request_id.lane", "=", "testing"),
-            ("request_id.work", "in", [Work.MOVE, Work.REFRESH]),
-            ("request_id.saved_release_changes", "=", False),
-        ],
-        order="id desc",
-        limit=1,
-    )["request_id"]
-    return (ran.work, ran.stands, ran.build) == (Work.MOVE, Stands.DONE, build)
+    ended = fields.Domain([("work", "=", Work.REFRESH), ("stands", "in", [Stands.DONE, Stands.FAILED, Stands.CANCELLED])])
+    ended &= fields.Domain("ended_at", ">=", max(changed))
+    return not requests.search_count(on_testing & ended, limit=1)
 
 
 def preview_update_failed(env: api.Environment, product: int, change: int, build: str) -> bool:
@@ -1615,7 +1614,7 @@ class RequestStore:
                         )
                     )
                     and as_request(r).asked() == verified
-                    and (event is not None or not testing_move or r.stands == Stands.WORKING or not automatic_request(r))
+                    and (event is not None or asked.lane != "testing" or r.stands == Stands.WORKING or not automatic_request(r))
                     and (event is None or r.stands == Stands.WAITING or not any(other.stands == Stands.WAITING for other in active))
                 )
             )[:1]
@@ -1999,15 +1998,9 @@ class RequestStore:
         if request.cancel_asked_at:
             request.record_end(Stands.CANCELLED, {"answer": PutBack().model_dump()}, at=now)
             return
-        queued = request.search(
-            [
-                ("product", "=", request.product),
-                ("lane", "=", request.lane),
-                ("work", "=", Work.REFRESH),
-                ("stands", "=", "waiting"),
-            ],
-            limit=1,
-        )
+        queued = request.search([("product", "=", request.product), ("lane", "=", request.lane), ("stands", "=", "waiting")])
+        # Launchplane's own pass gives way to any newer work. A person's refresh gives way only to another refresh.
+        queued = queued.filtered(lambda row: row.work == Work.REFRESH or automatic_request(request))[:1]
         if queued:
             request.record_end(Stands.REPLACED, {"replaced_by_id": queued.id}, at=now)
             return

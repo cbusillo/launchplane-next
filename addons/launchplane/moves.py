@@ -54,6 +54,7 @@ from .self_move import BedLanes
 from .store import (
     PreviewMoveNeedsWake,
     RequestStore,
+    automatic_request,
     lock_lane,
     lock_requests,
     set_testing_hold,
@@ -272,7 +273,14 @@ def release_work(
 
 def review_work(review: ReleaseReview, *, lock: bool = False) -> MoveRequest:
     pending = release_work(review, lock=lock)
-    queued = pending.filtered(lambda row: row.lane == "testing" and row.stands == Stands.WAITING and not row["attempt_ids"])
+    # Launchplane's own data pass goes back to waiting only once its unpublished copy is gone.
+    queued = pending.filtered(
+        lambda row: (
+            row.lane == "testing"
+            and row.stands == Stands.WAITING
+            and (not row["attempt_ids"] or (row.work == Work.REFRESH and automatic_request(row)))
+        )
+    )
     return pending - queued.filtered(
         lambda row: (
             (row.agent_move and not release_bound(row)) or (review.temporary_hotfix and row.work == Work.REFRESH and bool(row.build))

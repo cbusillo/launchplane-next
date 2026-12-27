@@ -484,7 +484,16 @@ class TestReleaseStart(HttpCase):
                 ended_at=fields.Datetime.now() + timedelta(seconds=1),  # pyright: ignore[reportUnknownMemberType]
             )
             self.assertEqual(self._not_ready(self.site)["site_update_request"], failed.id)
+            self._request(self.site, "testing", work=Work.REFRESH, build=False, stands="cancelled", ended_at=failed.ended_at)
+            self.assertEqual(self._not_ready(self.site)["site_update_request"], failed.id)
             self.assertIn("error", self._press(opened))
+        self.assertFalse(self._releases(self.site))
+
+    def test_a_released_product_whose_running_version_cannot_be_read_is_not_offered(self) -> None:
+        with self._live(self.site):
+            opened = self._open(self.site)
+            with patch.object(release_start, "read_live", return_value=release_start.LiveVersion(known=False)):
+                self.assertIn("error", self._press(opened))
         self.assertFalse(self._releases(self.site))
 
     def test_a_product_with_no_data_is_not_held_for_a_data_pass(self) -> None:
