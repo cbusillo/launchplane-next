@@ -20,7 +20,9 @@ from launchplane.git_host import (
     MergeRefused,
     NoMergeKey,
     RepositoryIdentity,
+    merge_client,
     merge_host,
+    repository_numbers,
     review_host,
 )
 
@@ -102,6 +104,8 @@ def merge_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     (tmp_path / "app-id").write_text(str(uuid4().int % 10**9))
     (tmp_path / "installation-id").write_text("12")
     monkeypatch.setattr("launchplane.git_host.MERGE_CREDENTIAL", tmp_path)
+    monkeypatch.setenv("LAUNCHPLANE_READER_DIRECTORY", str(tmp_path))
+    monkeypatch.setenv("PLATFORM_INSTANCE", "prod")
     return tmp_path
 
 
@@ -135,7 +139,7 @@ def test_a_merge_asks_for_one_repository_and_never_for_workflow_access(installed
         with pytest.raises(MergeRefused, match=f"can't reach {FIXTURE.repository}"):
             merge_host(FIXTURE.repository).__enter__()
     if installed:
-        with merge_host(FIXTURE.repository, "checks"):
+        with merge_host(FIXTURE.repository, "inspect"):
             assert "write" not in grants.pop()["permissions"].values()
     [grant] = grants
     assert grant["repositories"] == ["site"]
@@ -143,10 +147,38 @@ def test_a_merge_asks_for_one_repository_and_never_for_workflow_access(installed
     assert "workflows" not in grant["permissions"]
 
 
-def test_without_a_merge_key_nothing_can_merge(merge_app: Path) -> None:
-    (merge_app / "private-key.pem").unlink()
+@pytest.mark.parametrize(("instance", "own"), [("prod", "private-key.pem"), ("", "installation-token")])
+def test_each_install_ignores_the_other_kinds_merge_credential(
+    instance: str, own: str, merge_app: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PLATFORM_INSTANCE", instance)
+    (merge_app / "installation-token").write_text("short-lived")
+    assert merge_client(FIXTURE.repository, "merge")
+    (merge_app / own).unlink()
     with pytest.raises(NoMergeKey):
-        merge_host(FIXTURE.repository).__enter__()
+        merge_client(FIXTURE.repository, "merge")
+
+
+@pytest.mark.usefixtures("merge_app")
+def test_a_renamed_repository_keeps_its_number_and_a_missing_one_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    grants: list[dict[str, Any]] = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        path = request.url.path
+        if path.endswith("/access_tokens"):
+            grants.append(json.loads(request.content))
+            return httpx2.Response(201, json={"token": "short-lived", "expires_at": "2099-01-01T00:00:00Z"})
+        if path == "/repos/fixture/old-site":
+            return httpx2.Response(301, headers={"Location": "https://api.github.com/repositories/42"})
+        assert request.headers["Authorization"] == "token short-lived"
+        found = path in ("/repositories/42", REPOSITORY)
+        return httpx2.Response(200, json={"id": 42}) if found else httpx2.Response(404, json={"message": "Not Found"})
+
+    monkeypatch.setattr("launchplane.git_host.GitHub", partial(GitHub, transport=httpx2.MockTransport(respond)))
+    assert repository_numbers([FIXTURE.repository, "fixture/old-site"]) == {FIXTURE.repository: 42, "fixture/old-site": 42}
+    with pytest.raises(MergeRefused, match="fixture/gone"):
+        repository_numbers([FIXTURE.repository, "fixture/gone"])
+    assert all(grant == {"permissions": {"metadata": "read"}} for grant in grants)
 
 
 def test_a_review_reads_its_repository_with_the_read_only_app_and_keeps_its_identity(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -169,8 +201,8 @@ def test_a_review_reads_its_repository_with_the_read_only_app_and_keeps_its_iden
     with pytest.raises(GitHostError, match="different change"), review_host(FIXTURE.repository, FIXTURE.repository_id) as host:
         host.review_body(1, BASE)
     assert set(asked) == {(FIXTURE.repository, True)}
-    repository["full_name"] = "Fixture/Site"
-    with pytest.raises(MergeRefused, match="Fixture/Site"), review_host(FIXTURE.repository):
+    repository["full_name"] = "fixture/renamed"
+    with pytest.raises(MergeRefused, match="fixture/renamed"), review_host(FIXTURE.repository):
         pytest.fail("A renamed repository opened a review.")
 
 

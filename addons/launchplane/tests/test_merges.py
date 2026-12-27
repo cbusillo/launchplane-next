@@ -1,4 +1,5 @@
-from contextlib import nullcontext
+from collections.abc import Iterable
+from contextlib import closing, nullcontext
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from http import HTTPStatus
@@ -10,6 +11,7 @@ from unittest.mock import Mock, patch
 
 from lxml import html
 from odoo import api, models
+from odoo.sql_db import db_connect
 from odoo.tests import HttpCase, TransactionCase
 from odoo.tests.common import new_test_user  # pyright: ignore[reportUnknownVariableType]
 from psycopg2 import OperationalError
@@ -60,6 +62,11 @@ def review_client(env: api.Environment, login: str) -> models.BaseModel:
     return new_test_user(env, login=login, groups="launchplane.group_client")  # pyright: ignore[reportUnknownVariableType]
 
 
+def read_numbers(names: Iterable[str]) -> dict[str, int]:
+    numbers = {"fixture/shop": 43}
+    return {name: numbers.get(name, FIXTURE.repository_id) for name in names}
+
+
 class TestMerges(TransactionCase):
     def setUp(self) -> None:
         super().setUp()
@@ -90,6 +97,7 @@ class TestMerges(TransactionCase):
         for target, value in (
             ("merge_host", Mock(return_value=nullcontext(self.host))),
             ("call_operation", self._in_worker),
+            ("repository_numbers", read_numbers),
             ("review_host", Mock(return_value=nullcontext(self.host))),
             ("current", self.request),
             ("http", SimpleNamespace(request=self.request)),
@@ -97,6 +105,19 @@ class TestMerges(TransactionCase):
             context = patch.object(merges, target, value)
             context.start()
             TestCase.addCleanup(self, context.stop)
+
+    def _register_live(self, repository: str) -> Product:
+        return self.product.copy({"name": "live-shop", "description": {"publisher": asdict(replace(SOURCE, repository=repository))}})
+
+    def _run_before_launch(self, head: str = HEAD) -> merges.Result:
+        self.product.production_use = PRELAUNCH
+
+        def read_change(_number: int) -> Change:
+            return replace(CHANGE, merged=bool(self.host.merge.call_count), candidate=LANDED)
+
+        self.host.change.side_effect = read_change
+        self.host.landed.return_value = Commit(LANDED, TREE, (BASE, HEAD))
+        return merges.run(self.env(user=self.admin.ids[0], su=False), PRODUCT, CHANGE.number, head, "Before launch")
 
     @staticmethod
     def _in_worker(env: api.Environment, _operation: str, arguments: dict[str, JsonValue], **_options: float) -> Reply:
@@ -178,17 +199,48 @@ class TestMerges(TransactionCase):
         self.host.merge.assert_not_called()
         shop_host.merge.assert_not_called()
 
-    def test_products_sharing_a_repository_keep_each_clients_own_review(self) -> None:
+    def test_a_live_product_registered_while_a_prelaunch_merge_is_checked_stops_it(self) -> None:
+        def register_meanwhile(_base: str) -> None:
+            self._register_live(SOURCE.repository.upper())
+
+        self.host.rules.side_effect = register_meanwhile
+        self.assertEqual(self._run_before_launch().status, HTTPStatus.CONFLICT)
+        self.host.merge.assert_not_called()
+
+    def test_a_live_product_registered_while_the_repositories_are_read_stops_the_merge(self) -> None:
+        def register_meanwhile(names: Iterable[str]) -> dict[str, int]:
+            numbers = read_numbers(names)
+            self._register_live(SOURCE.repository)
+            return numbers
+
+        with patch.object(merges, "repository_numbers", register_meanwhile):
+            self.assertEqual(self._run_before_launch().status, HTTPStatus.CONFLICT)
+        self.host.merge.assert_not_called()
+
+    def test_a_live_product_still_naming_the_old_path_stops_a_prelaunch_merge(self) -> None:
+        self._register_live("fixture/old-site")
+        for head in ("", HEAD):
+            self.assertEqual(self._run_before_launch(head).status, HTTPStatus.CONFLICT)
+        self.host.merge.assert_not_called()
+
+    def test_a_product_registered_during_the_ask_leaves_no_review(self) -> None:
         self._assign_client()
-        first = self._open_review()
-        neighbor = review_client(self.env, "neighbor-review-fixture")
-        shop = self.product.copy({"name": "shop", "client_id": neighbor["partner_id"].id})
-        admin = self.env(user=self.admin.ids[0], su=False)
-        with patch.object(merges, "read_preview", return_value=PreviewReading(BUILD)):
-            second = merges.prepare_client_review(admin, str(shop.name), CHANGE.number)
-        self.assertNotEqual(second.review, first.id)
-        self.assertFalse(first.finished)
-        self.assertEqual(merges.run(admin, PRODUCT, CHANGE.number).review, first.id)
+
+        def register_meanwhile(*_reading: object) -> PreviewReading:
+            self._register_live("fixture/old-site")
+            return PreviewReading(BUILD)
+
+        with patch.object(merges, "read_preview", register_meanwhile):
+            result = merges.prepare_client_review(self.env(user=self.admin.ids[0], su=False), PRODUCT, CHANGE.number)
+        self.assertIsNone(result.review)
+        self.assertFalse(self.receipts.search([("product_id", "=", self.product.id)]))
+
+    def test_an_unsaved_product_change_elsewhere_holds_the_merge(self) -> None:
+        with closing(db_connect(self.env.cr.dbname).cursor()) as other:
+            other.execute("LOCK TABLE launchplane_product IN ROW EXCLUSIVE MODE")  # pyright: ignore[reportUnknownMemberType]
+            held = self._run_before_launch()
+        self.assertEqual((held.status, held.next_actor), (HTTPStatus.CONFLICT, "Launchplane"))
+        self.host.merge.assert_not_called()
 
     def test_a_behind_change_is_asked_about_only_when_its_own_repositorys_checks_can_be_read(self) -> None:
         self._assign_client()
@@ -196,7 +248,7 @@ class TestMerges(TransactionCase):
         self.host.change.return_value = replace(CHANGE, readiness=MergeReadiness.BEHIND)
         with patch.object(merges, "merge_host", side_effect=NoMergeKey) as host:
             result = merges.prepare_client_review(admin, PRODUCT, CHANGE.number)
-        host.assert_called_once_with(SOURCE.repository, "checks")
+        host.assert_called_once_with(SOURCE.repository, "inspect")
         self.assertIsNone(result.review)
         self.assertEqual(result.next_actor, "Change author")
         self.assertTrue(self._open_review())
@@ -211,16 +263,10 @@ class TestMerges(TransactionCase):
         self.assertFalse(review.landed)
         self.host.merge.assert_not_called()
 
-    def test_only_a_repository_with_one_registered_product_and_its_own_approval_can_merge(self) -> None:
+    def test_an_approval_from_another_repository_never_merges(self) -> None:
         review = self._approved()
         review.repository = "43"
         self.assertEqual(self._merge().status, HTTPStatus.CONFLICT)
-        review.repository = str(FIXTURE.repository_id)
-        capitals = replace(SOURCE, repository=SOURCE.repository.upper())
-        self.product.copy({"name": "shop", "description": {"publisher": asdict(capitals)}})
-        with patch.object(merges, "merge_host") as host:
-            self.assertEqual(self._merge().status, HTTPStatus.CONFLICT)
-        host.assert_not_called()
         self.host.merge.assert_not_called()
 
     def test_the_worker_takes_a_merge_only_from_a_signed_in_administrator(self) -> None:
@@ -954,6 +1000,7 @@ class TestPreviewReview(HttpCase):
         self.authenticate(login, login)  # pyright: ignore[reportUnknownMemberType]
         host = Mock(spec=MergeHost, identity=FIXTURE)
         with (
+            patch.object(merges, "repository_numbers", read_numbers),
             patch.object(merges, "review_host", return_value=nullcontext(host)),
             patch.object(merges, "read_preview", return_value=PreviewReading(BUILD)),
         ):

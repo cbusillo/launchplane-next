@@ -14,6 +14,7 @@ from odoo.exceptions import AccessError
 from psycopg2 import OperationalError
 from pydantic import TypeAdapter
 
+from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.docker_answers import ContainerHostError
 from launchplane.event_hint import WakeHint
 from launchplane.git_host import (
@@ -28,6 +29,7 @@ from launchplane.git_host import (
     NoMergeKey,
     RepositoryIdentity,
     merge_host,
+    repository_numbers,
     review_host,
 )
 from launchplane.product import ProductError
@@ -37,7 +39,7 @@ from launchplane.workflow import Publisher
 
 from . import hosts, inventory
 from .controllers import browser_problem, current, json_response, prefers_html
-from .event_intake import keep_wake, publisher_for
+from .event_intake import keep_wake
 from .operations import OperationsUnavailable, Reply, call_operation
 from .people import has_group, is_director_client, visible_products
 from .preview_idle import PreviewReading, describe_preview, pending_idle_pause, preview_link, queue_wake
@@ -136,6 +138,8 @@ def change_source(env: api.Environment, product: str, *, internal: bool) -> tupl
     row = RequestStore.registration(env, product)
     description = RequestStore.description(row)
     source = description.publishing_source
+    if product == CONTROL_PRODUCT:
+        raise MergeRefused("Launchplane doesn't merge its own changes.")
     if source is None:
         raise MergeRefused("The product's description needs a publisher before its changes can be reviewed or merged.")
     if description.single_instance and not internal:
@@ -156,6 +160,37 @@ def change_source(env: api.Environment, product: str, *, internal: bool) -> tupl
     ):
         raise MergeRefused("Direct merges need a preview-only product.")
     return row, source
+
+
+@dataclass(frozen=True)
+class RepositoryOwners:
+    names: dict[int, str]
+    numbers: dict[str, int]
+
+    def refuse(self, product: Product, repository: int) -> Result | None:
+        owners = [owner for owner, name in self.names.items() if self.numbers[name] == repository]
+        return None if owners == product.ids else waiting("Only a repository that belongs to one product can be reviewed or merged.")
+
+
+def published_repositories(env: api.Environment) -> dict[int, str]:
+    products = records(env(su=True), Product).search([])
+    sources = {product.ids[0]: RequestStore.description(product).publishing_source for product in products}
+    return {product: source.repository for product, source in sources.items() if source}
+
+
+def read_owners(env: api.Environment) -> RepositoryOwners:
+    names = published_repositories(env)
+    return RepositoryOwners(names, repository_numbers(names.values()))
+
+
+def lock_owner(env: api.Environment, owners: RepositoryOwners, product: Product, repository: int) -> Result | None:
+    changed = waiting("A product's record is changing. Check the change again.", "Launchplane")
+    try:
+        with env.cr.savepoint(flush=False):
+            env.cr.execute("LOCK TABLE launchplane_product IN SHARE MODE NOWAIT", log_exceptions=False)  # pyright: ignore[reportUnknownMemberType]
+    except OperationalError:
+        return changed
+    return changed if published_repositories(env) != owners.names else owners.refuse(product, repository)
 
 
 def merge_receipts(env: api.Environment) -> MergeReceipt:
@@ -213,6 +248,7 @@ def read_preview(env: api.Environment, product: Product, number: int) -> Preview
 def record_client_review(
     env: api.Environment,
     repository: int,
+    owners: RepositoryOwners,
     product: Product,
     source: Publisher,
     change: Change,
@@ -221,6 +257,8 @@ def record_client_review(
     unchanged: bool,
     build: str,
 ) -> Result:
+    if wait := lock_owner(env, owners, product, repository):
+        return wait
     row, current_source = change_source(env, str(product.name), internal=False)
     if (row.id, row["client_id"].id, current_source) != (product.id, product["client_id"].id, source):
         return waiting("The product or its Client changed. Prepare the preview again.")
@@ -293,12 +331,13 @@ def prepare_client_review(env: api.Environment, product: str, number: int) -> Re
             return waiting("The preview host did not answer. Retry when it responds.", "Launchplane")
         if serving != publication.build:
             return request_preview(env, row, source, repository, number, paused=preview.paused)
+        owners = read_owners(env)
         with env.registry.cursor() as guard:
             if not lock_repository(env(cr=guard), repository):
                 return waiting("Another change is being prepared. Retry the preview.", "Launchplane")
             with env.registry.cursor() as cursor:
                 return record_client_review(
-                    env(cr=cursor), repository, row, source, change, base, existing, unchanged, publication.build
+                    env(cr=cursor), repository, owners, row, source, change, base, existing, unchanged, publication.build
                 )
     except (MergeRefused, ProductError, Refused) as error:
         return waiting(str(error))
@@ -412,7 +451,14 @@ def settle_unmerged(receipt: MergeReceipt, change: Change) -> None:
 
 
 def run_merge(
-    env: api.Environment, host: MergeHost, product: int, source: Publisher, number: int, head: str, reason: str, review: MergeReceipt
+    env: api.Environment,
+    host: MergeHost,
+    product: Product,
+    source: Publisher,
+    number: int,
+    head: str,
+    reason: str,
+    review: MergeReceipt,
 ) -> Result:
     receipts = merge_receipts(env)
     repository = [("repository", "=", str(host.identity.repository_id))]
@@ -470,7 +516,8 @@ def reconcile(host: MergeHost, change: Change, head: str, receipt: MergeReceipt,
             receipt["review_id"].write({"finished": True, "landed": landed.revision})
         finish(receipt, landed.revision)
         try:
-            host.delete_branch(change, landed.parents[1])
+            with merge_host(host.identity.repository) as writer:
+                writer.delete_branch(change, landed.parents[1])
         except GitHostError:
             _logger.warning(
                 "Check the source branch for merged change %s in %s. Cleanup was not confirmed.",
@@ -488,22 +535,25 @@ def reconcile(host: MergeHost, change: Change, head: str, receipt: MergeReceipt,
 def reserve_merge(
     env: api.Environment,
     identity: RepositoryIdentity,
-    product_id: int,
+    product: Product,
     change: Change,
     tree: str,
     reason: str,
     review: MergeReceipt,
     source: Publisher,
 ) -> int | Result:
+    owners = read_owners(env)
     with env.registry.cursor() as guard:
         if not lock_repository(env(cr=guard), identity.repository_id):
             return waiting("Another merge is in progress for this repository.", "Launchplane")
         with env.registry.cursor() as cursor:
             journal = env(cr=cursor)
+            if wait := lock_owner(journal, owners, product, identity.repository_id):
+                return wait
             receipts = merge_receipts(journal)
             if in_flight(receipts, identity):
                 return waiting("Another merge is in progress for this repository.", "Launchplane")
-            name = str(records(journal, Product).browse(product_id).name)
+            name = str(product.with_env(journal).name)
             product, current_source = change_source(journal, name, internal=not review)
             if current_source != source:
                 return waiting("The publisher changed. Check the change again.")
@@ -511,8 +561,6 @@ def reserve_merge(
                 return waiting("The preview review changed. Check the change again.")
             if review and (product.id, product["client_id"].id) != (review["product_id"].id, review["client_id"].id):
                 return waiting("The Client changed. Prepare the current preview again.")
-            if not product.try_lock_for_update(allow_referencing=True):
-                return waiting("The product is changing. Check the change again.")
             receipt = receipts.create(
                 {
                     "repository": str(identity.repository_id),
@@ -534,7 +582,7 @@ def reserve_merge(
 def evaluate_attempt(
     receipts: MergeReceipt,
     host: MergeHost,
-    product: int,
+    product: Product,
     source: Publisher,
     change: Change,
     head: str,
@@ -546,7 +594,7 @@ def evaluate_attempt(
     checked = ready_change(host, source, change)
     if isinstance(checked, Result):
         return checked
-    if preview_update_failed(receipts.env, product, change.number, checked.publication.build):
+    if preview_update_failed(receipts.env, product.ids[0], change.number, checked.publication.build):
         return waiting(
             "The preview's module update failed. Check the preview request and retry the preview once the cause is fixed.",
             "Change author or administrator",
@@ -581,19 +629,16 @@ def check_approval(product: Product, review: MergeReceipt) -> Result | None:
     return None if review["approved_by_id"] else waiting_on_review(review)
 
 
-def is_enrolled(env: api.Environment, product: Product, source: Publisher) -> bool:
-    match = publisher_for(env(su=True), source.repository)
-    return match is not None and match[0].ids == product.ids
-
-
 def merge_with_host(
     env: api.Environment, product: Product, source: Publisher, number: int, head: str, reason: str, review: MergeReceipt
 ) -> Result:
     try:
-        with env.registry.cursor() as journal, merge_host(source.repository) as host:
+        with env.registry.cursor() as journal, merge_host(source.repository, "merge" if head else "inspect") as host:
+            if not head and (wait := read_owners(env).refuse(product, host.identity.repository_id)):
+                return wait
             if review and review.repository != str(host.identity.repository_id):
                 return waiting("The product's repository changed. Prepare this change for Client review.")
-            return run_merge(env(cr=journal), host, product.ids[0], source, number, head, reason, review)
+            return run_merge(env(cr=journal), host, product, source, number, head, reason, review)
     except NoMergeKey as error:
         return waiting(f"The Client approved version {str(review.head)[:12]}. {error}" if review else str(error))
 
@@ -612,8 +657,6 @@ def run(env: api.Environment, product: str, number: int, head: str = "", reason:
             review = current_review(env, row, number)
             if wait := check_approval(row, review):
                 return wait
-        if not is_enrolled(env, row, source):
-            return waiting("Launchplane merges only a repository that belongs to one registered product.")
         return merge_with_host(env, row, source, number, head, reason, review)
     except MergeRefused as error:
         return waiting(str(error))
@@ -629,10 +672,8 @@ def read_checks(env: api.Environment, product: str, number: int, head: str) -> R
     if not manages_changes(env):
         return Result("refused", "Only a signed-in administrator can read a change.", status=HTTPStatus.FORBIDDEN)
     try:
-        row, source = change_source(env, product, internal=False)
-        if not is_enrolled(env, row, source):
-            raise NoMergeKey
-        with merge_host(source.repository, "checks") as host:
+        _, source = change_source(env, product, internal=False)
+        with merge_host(source.repository, "inspect") as host:
             change = host.change(number)
             if change.head == head and host.checks_passed(change):
                 return Result("passed", "", status=HTTPStatus.OK)
@@ -733,7 +774,11 @@ def can_undo_decline(review: MergeReceipt, actor: int) -> bool:
     return review["declined_by_id"].id == actor and is_current_decline(review)
 
 
-def reopen_declined_review(env: api.Environment, number: int, repository: int, change: Change) -> Result:
+def reopen_declined_review(
+    env: api.Environment, number: int, repository: int, owners: RepositoryOwners, product: Product, change: Change
+) -> Result:
+    if wait := lock_owner(env, owners, product, repository):
+        return wait
     review = client_review(env, number)
     if not review or not review.try_lock_for_update(allow_referencing=True) or not can_undo_decline(review, env.uid):
         return waiting(REVIEW_ENDED, "Client")
@@ -770,11 +815,12 @@ def undo_decline(env: api.Environment, number: int) -> Result:
             change = host.change(review.change)
         if change.state != "open" or change.merged or (change.head, change.target) != (review.head, review.target):
             return waiting(DECLINE_ENDED, "Client")
+        owners = read_owners(env)
         with env.registry.cursor() as guard:
             if not lock_repository(env(cr=guard), repository):
                 return waiting(REVIEW_CHANGED, "Client")
             with env.registry.cursor() as cursor:
-                return reopen_declined_review(env(cr=cursor), number, repository, change)
+                return reopen_declined_review(env(cr=cursor), number, repository, owners, review["product_id"], change)
     except GitHostError, ProductError, OperationalError:
         return unknown("Could not confirm that the change is still waiting.")
 

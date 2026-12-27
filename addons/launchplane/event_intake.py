@@ -65,9 +65,9 @@ def publisher_for(env: api.Environment, repository: str) -> tuple[Product, Publi
     matches: list[tuple[Product, Publisher]] = []
     for product in records(env, Product).search([("name", "!=", CONTROL_PRODUCT)]):
         source = RequestStore.description(product).publishing_source
-        if source and source.repository.casefold() == repository.casefold():
+        if source and source.repository == repository:
             matches.append((product, source))
-    return matches[0] if len(matches) == 1 and matches[0][1].repository == repository else None
+    return matches[0] if len(matches) == 1 else None
 
 
 def keep_wake(env: api.Environment, hint: WakeHint) -> bool:

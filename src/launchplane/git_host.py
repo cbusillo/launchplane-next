@@ -4,7 +4,7 @@ import os
 import re
 import sys
 import zipfile
-from collections.abc import Generator
+from collections.abc import Generator, Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -16,7 +16,8 @@ from typing import Any, Final, Literal, cast
 from urllib.parse import quote
 
 from githubkit import AppInstallationAuthStrategy, GitHub
-from githubkit.exception import GitHubException, RequestError, RequestFailed
+from githubkit.exception import GitHubException, RequestFailed
+from githubkit.utils import UNSET
 
 # noinspection PyPackageRequirements
 from githubkit_schemas.latest.types import AppPermissionsType  # pyright: ignore[reportMissingTypeStubs]
@@ -54,16 +55,24 @@ def reader_directory() -> Path:
 
 
 MERGE_CREDENTIAL: Final = Path("/run/launchplane/merge")
-type Access = Literal["build", "events", "comment", "checks", "merge"]
+type Access = Literal["identity", "build", "events", "comment", "inspect", "merge"]
 
 
-def app_client(repository: str, access: Access) -> GitHub[AppInstallationAuthStrategy]:
-    folder = MERGE_CREDENTIAL if access in ("checks", "merge") else reader_directory()
+def app_client(repository: str | None, access: Access) -> GitHub[AppInstallationAuthStrategy]:
+    folder = MERGE_CREDENTIAL if access in ("inspect", "merge") else reader_directory()
     permissions: dict[str, AppPermissionsType] = {
+        "identity": {"metadata": "read"},
         "build": {"actions": "read"},
         "events": {"actions": "read", "pull_requests": "read", "contents": "read"},
         "comment": {"pull_requests": "write"},
-        "checks": {"contents": "read", "pull_requests": "read", "checks": "read", "statuses": "read"},
+        "inspect": {
+            "contents": "read",
+            "pull_requests": "read",
+            "actions": "read",
+            "administration": "read",
+            "checks": "read",
+            "statuses": "read",
+        },
         "merge": {
             "contents": "write",
             "pull_requests": "write",
@@ -78,7 +87,7 @@ def app_client(repository: str, access: Access) -> GitHub[AppInstallationAuthStr
             app_id=int((folder / "app-id").read_text()),
             private_key=(folder / "private-key.pem").read_text(),
             installation_id=int((folder / "installation-id").read_text()),
-            repositories=[repository.split("/")[1]],
+            repositories=[repository.split("/")[1]] if repository else UNSET,
             # noinspection PyTypeChecker
             permissions=permissions[access],
         )
@@ -599,7 +608,9 @@ class CheckedChange:
 
 
 def merge_client(repository: str, access: Access) -> GitHub[Any]:
-    if (MERGE_CREDENTIAL / "private-key.pem").exists():
+    if os.environ.get("PLATFORM_INSTANCE") == "prod":
+        if not (MERGE_CREDENTIAL / "private-key.pem").exists():
+            raise NoMergeKey
         return app_client(repository, access)
     try:
         token = (MERGE_CREDENTIAL / "installation-token").read_text().strip()
@@ -620,9 +631,22 @@ def explain_failed_reads() -> Generator[None]:
 
 def repository_id(client: GitHub[Any], repository: str) -> int:
     found = client.request("GET", f"/repos/{repository}").json()  # pyright: ignore[reportUnknownMemberType]
-    if found["full_name"] != repository:
-        raise MergeRefused(f"GitHub names this repository {found['full_name']}, not {repository}. Correct the product's publisher.")
+    if found["full_name"].casefold() != repository.casefold():
+        raise MergeRefused(f"{repository} is now {found['full_name']}. Correct the publisher in the product's description.")
     return int(found["id"])
+
+
+def repository_numbers(names: Iterable[str]) -> dict[str, int]:
+    numbers: dict[str, int] = {}
+    with explain_failed_reads(), app_client(None, "identity") as client:
+        for name in sorted(set(names)):
+            try:
+                numbers[name] = int(client.request("GET", f"/repos/{name}").json()["id"])  # pyright: ignore[reportUnknownMemberType]
+            except GitHubException as error:
+                if refusal_status(error) != HTTPStatus.NOT_FOUND:
+                    raise
+                raise MergeRefused(f"GitHub can't find {name}. Correct the product that names it as its publisher.") from None
+    return numbers
 
 
 @contextmanager
@@ -634,7 +658,7 @@ def review_host(repository: str, known_id: int | None = None) -> Generator[Merge
 
 
 def refusal_status(error: GitHubException) -> int | None:
-    refusal = cast(Any, error).exc if isinstance(error, RequestError) else error
+    refusal = error if isinstance(error, RequestFailed) else getattr(error, "exc", None)
     return refusal.response.status_code if isinstance(refusal, RequestFailed) else None
 
 
