@@ -106,7 +106,7 @@ class Launchplane(http.Controller):
     @http.route("/launchplane/release-status", type="http", auth="none", methods=["GET"], save_session=False)
     def release_revision(self, revision: str = "") -> http.Response:
         if revision != "1":
-            raise NotFound()
+            raise NotFound
         try:
             found = RELEASE_REVISION.read_text().strip()
         except OSError:
