@@ -35,6 +35,7 @@ from launchplane.docker_answers import (
 from launchplane.host_secrets import SECRET_VARIABLES_LABEL, logins_held
 from launchplane.instance import (
     LANE_NETWORK,
+    LAUNCHPLANE_ORIGIN_VARIABLE,
     SITE_LANE_VARIABLE,
     DataSet,
     DataSetDatabase,
@@ -108,6 +109,18 @@ def test_every_part_of_a_site_says_its_own_lane_and_only_the_production_lane_say
     parts = (WEB, f"{WEB}-background-service", update)
     assert {given_to(docker, part)[SITE_LANE_VARIABLE] for part in parts} == {says}
     assert host.site_lane_said_by(WEB) == says
+
+
+@pytest.mark.parametrize("lane", ["production", "testing", "preview-7", "TESTING"])
+def test_only_testing_learns_where_launchplane_is(lane: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LAUNCHPLANE_NOTICE_ORIGIN", "https://launchplane.example")
+    docker = RecordingDocker()
+    host = database_made(docker)
+    host.logins = Mock(make=Mock(return_value={}), given_to=Mock(return_value={}))
+    environment = {LAUNCHPLANE_ORIGIN_VARIABLE: "https://elsewhere.example"} if lane == "testing" else {}
+    host.start_instance(TARGET.model_copy(update={"lane": lane, "run": replace(TARGET.run, environment=environment)}), WEB, None)
+    told = given_to(docker, WEB).get(LAUNCHPLANE_ORIGIN_VARIABLE)
+    assert told == ("https://launchplane.example" if lane == "testing" else None)
 
 
 def test_a_private_job_setting_cannot_replace_the_lane_a_site_says(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
