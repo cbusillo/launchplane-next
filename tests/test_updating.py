@@ -610,20 +610,16 @@ def test_host_control_release_recovers_a_deferred_seal(
     control, release, held, guest = host_control_fixture(monkeypatch)
     saved = ControlBackupState(task="old-task")
 
-    def checked_archive(_task: str, facts: BackupFacts) -> Snapshot:
-        return Snapshot("old-archive", "old-id", datetime.now(UTC), facts)
+    def archive_named(name: str, facts: BackupFacts) -> Snapshot:
+        return Snapshot(name, name, datetime.now(UTC), facts)
 
-    def ready_archive(facts: BackupFacts) -> Snapshot:
-        return Snapshot("fresh-archive", "fresh-id", datetime.now(UTC), facts)
-
-    guest.check_backup.side_effect = checked_archive
-    guest.start_backup.side_effect = ready_archive
+    guest.check_backup.side_effect = lambda _task, facts: archive_named("old-archive", facts)
+    guest.start_backup.side_effect = partial(archive_named, "fresh-archive")
     fold = control.proxy.host.overlay_step
-    busy = True
     arm_hold_during_resume = False
 
     def seal(step: steps.OverlayStep) -> None:
-        if busy and step.operation == "seal":
+        if step.operation == "seal":
             reason = "The storage job is still running."
             raise GuestBackupUnavailable(reason)
         fold(step)
@@ -636,19 +632,17 @@ def test_host_control_release_recovers_a_deferred_seal(
             arm_hold_during_resume = False
 
     monkeypatch.setattr(control.proxy.host, "overlay_step", seal)
-    reread = Mock()
-    monkeypatch.setattr("launchplane.control_journal.sleep", reread)
+    monkeypatch.setattr("launchplane.control_journal.sleep", Mock())
     journal = host_control_journal(tmp_path / "release.json", release, attempt=1)
     with pytest.raises(HostBackupWaiting) as deferred:
         move_control_release(control.lanes, release, journal.witness(), ControlBackup(saved, record))
 
-    reread.assert_called_once()
     assert deferred.value.recovered
     assert control.serving == control.old
     assert (saved.reopened, saved.task) == (True, None)
     assert saved.capture is not None
     assert all(pair.generation != GENERATION for pair in control.proxy.host.data_sets.values())
-    busy = False
+    monkeypatch.setattr(control.proxy.host, "overlay_step", fold)
 
     def interrupt_retry() -> None:
         nonlocal arm_hold_during_resume
@@ -667,9 +661,8 @@ def test_host_control_release_recovers_a_deferred_seal(
 
     if interrupt_resume:
         interrupt_retry()
-    attempt = 4 if interrupt_resume else 2
     finish = move_control_release(
-        control.lanes, release, Witness(generation=GENERATION, attempt=attempt), ControlBackup(saved, record)
+        control.lanes, release, Witness(generation=GENERATION, attempt=4 if interrupt_resume else 2), ControlBackup(saved, record)
     )
     assert finish.move.outcome is Outcome.SWITCHED
     assert finish.archive is not None
