@@ -556,11 +556,8 @@ def requested_release(row: MoveRequest, build: str, *, linked: bool = False) -> 
     )
     if not intent or not is_request_open(intent):
         return row.browse()
-    if linked or has_standing_acceptance(row["product_id"]):
-        answer: dict[str, JsonValue] = intent["saved_answer"] or {}
-        invitation = answer.get("release_review")
-        if not isinstance(invitation, dict) or invitation.get("refresh") != row.id:
-            return row.browse()
+    if (linked or has_standing_acceptance(row["product_id"])) and saved_invitation(intent).get("refresh") != row.id:
+        return row.browse()
     return intent
 
 
@@ -830,16 +827,20 @@ def was_released_since(intent: MoveRequest) -> bool:
     return bool(released) and not is_new_release_intent(intent, released)
 
 
+def saved_invitation(intent: MoveRequest) -> dict[str, JsonValue]:
+    answer: dict[str, JsonValue] = intent["saved_answer"] or {}
+    invitation = answer.get("release_review")
+    return invitation if isinstance(invitation, dict) else {}
+
+
 def is_request_open(intent: MoveRequest) -> bool:
-    if was_released_since(intent):
+    invitation = saved_invitation(intent)
+    if was_released_since(intent) or invitation.get("standing_acceptance"):
         return False
-    product = intent["product_id"]
-    review = records(intent.env, ReleaseReview).search(
-        [("product_id", "=", product.id), ("client_id", "=", product["client_id"].id), ("build", "=", intent.build)], limit=1
-    )
-    # Odoo searches times by the whole second.
-    if not review or review["create_date"] < intent["create_date"]:
+    number = invitation.get("review") or invitation.get("earlier_review")
+    if type(number) is not int:
         return True
+    review = invitation_review(intent, number)
     return review._is_current() and not review.decision and not review_expired(review)  # pyright: ignore[reportPrivateUsage]
 
 
@@ -889,8 +890,9 @@ def opened_review(review: ReleaseReview, intent: MoveRequest) -> dict[str, JsonV
 
 def save_opening(row: MoveRequest, opening: Opening, store: RequestStore, *, claimed_retry: datetime | None = None) -> None:
     intent = records(row.env, MoveRequest).browse(opening.intent)
-    if intent.stands != Stands.DONE or intent["product_id"] != row["product_id"]:
+    if intent.stands != Stands.DONE or intent["product_id"] != row["product_id"] or (row != intent and not is_request_open(intent)):
         return
+    earlier = saved_invitation(intent)
     result = opening_result(store, opening, intent)
     if (
         claimed_retry is not None
@@ -898,6 +900,8 @@ def save_opening(row: MoveRequest, opening: Opening, store: RequestStore, *, cla
         and not {"review", "standing_acceptance", "refresh"} & result.keys()
     ):
         return
+    if "review" not in result and (review := earlier.get("review") or earlier.get("earlier_review")):
+        result |= {"earlier_review": review}
     result = store.gate.clean(result)
     client = intent["release_client_id"]
     intent.retry_at = (

@@ -1031,6 +1031,10 @@ class TestReleaseReviews(HttpCase):
             self.product.with_user(director).write({"production_use": stage})
         return director
 
+    def _expire(self, review: int) -> None:
+        expired = datetime.now(UTC).replace(tzinfo=None) - release_reviews.REVIEW_WINDOW
+        records(self.env, ReleaseReview).browse(review)["invited_at"] = expired
+
     def test_refreshing_a_released_build_put_back_on_testing_asks_the_client_nothing(self) -> None:
         self._start_going_live()
         self._release_the_requested_build(client_decides=True)
@@ -1076,9 +1080,7 @@ class TestReleaseReviews(HttpCase):
         renewed = refresh["saved_answer"]["release_review"]["review"]
         self.assertNotEqual(renewed, opened)
         self._finish_testing(self._testing_request(BUILD, refresh=True), Stopped("The serving release could not be read."))
-        records(self.env, ReleaseReview).browse(renewed)["invited_at"] = (
-            datetime.now(UTC).replace(tzinfo=None) - release_reviews.REVIEW_WINDOW
-        )
+        self._expire(renewed)
         self._check_a_refresh_requests_no_release(self.reading)
 
     def test_a_refresh_does_not_replace_the_review_of_a_newer_requested_build(self) -> None:
@@ -1088,15 +1090,55 @@ class TestReleaseReviews(HttpCase):
         self.assertIn("review", newer["saved_answer"]["release_review"])
         self._check_a_refresh_requests_no_release(self.reading)
 
-    def test_a_timed_retry_does_not_ask_again_for_a_build_released_while_it_waited(self) -> None:
+    def test_a_request_that_joined_an_open_review_expires_with_it(self) -> None:
+        first = self._testing_request(BUILD)
+        self._finish_testing(first, self.reading)
+        review = first["saved_answer"]["release_review"]["review"]
+        again = self._testing_request(BUILD)
+        taken = self.store.take_up(again.ids[0])
+        if taken is None:
+            raise AssertionError("The testing request was not taken up.")
+        with patch.object(release_reviews, "observe", return_value=replace(self.reading, testing=str(first.generation))):
+            self.assertTrue(self.store.end(taken.attempt, Stands.DONE, {"build": BUILD}, None, decided=Verdict.COMMITTED))
+        again.invalidate_recordset()
+        self.assertEqual(again["saved_answer"]["release_review"]["review"], review)
+        self._expire(review)
+        self._check_a_refresh_requests_no_release(self.reading)
+
+    def test_a_refresh_does_not_renew_a_review_that_expired_while_it_read_the_hosts(self) -> None:
         intent = self._testing_request(BUILD)
-        intent.write({"stands": Stands.DONE, "retry_at": datetime.now(UTC).replace(tzinfo=None)})
-        self._finish_production(self._accept_release())
+        self._finish_testing(intent, self.reading)
+        refresh = self._testing_request(BUILD, refresh=True)
+        taken = self.store.take_up(refresh.ids[0])
+        if taken is None:
+            raise AssertionError("The refresh was not taken up.")
         reviews = records(self.env, ReleaseReview).search([("product_id", "=", self.product.id)])
-        with patch.object(release_reviews, "observe", return_value=self.reading):
-            release_reviews.reconcile_opening(self.store)
-        self.assertFalse(intent.retry_at)
+
+        def read_slowly(*_args: object, **_kwargs: object) -> ReleaseReading:
+            self._expire(intent["saved_answer"]["release_review"]["review"])
+            return replace(self.reading, testing=str(refresh.generation))
+
+        with patch.object(release_reviews, "observe", side_effect=read_slowly):
+            self.assertTrue(self.store.end(taken.attempt, Stands.DONE, {"build": BUILD}, None, decided=Verdict.COMMITTED))
         self.assertEqual(records(self.env, ReleaseReview).search([("product_id", "=", self.product.id)]), reviews)
+
+    def test_a_timed_retry_does_not_release_a_hotfix_again_after_its_rollback(self) -> None:
+        director = self._director()
+        self.product.write({"client_id": director["partner_id"].id})
+        waiting = self._testing_request(BUILD)
+        waiting.write({"stands": Stands.DONE, "retry_at": datetime.now(UTC).replace(tzinfo=None)})
+        hotfix_review = records(self.env, ReleaseReview).browse(self.number)
+        hotfix_review.write({"client_id": director["partner_id"].id, "temporary_hotfix": True})
+        shipped = self.store.keep_accepted(hotfix_review, self.proof, director.ids[0])
+        self._finish_production(shipped)
+        rolled_back = self._put_a_newer_build_in_production()
+        records(self.env, MoveRequest).search([("generation", "=", rolled_back.original)])["rollback_of_id"] = shipped
+        production = fields.Domain([("product_id", "=", self.product.id), ("lane", "=", "production")])
+        releases = records(self.env, MoveRequest).search(production)
+        with patch.object(release_reviews, "observe", return_value=replace(rolled_back, testing=str(waiting.generation))):
+            release_reviews.reconcile_opening(self.store)
+        self.assertEqual(records(self.env, MoveRequest).search(production), releases, waiting["saved_answer"])
+        self.assertFalse(waiting.retry_at)
 
     def test_a_refresh_opens_the_review_for_a_new_request_of_a_build_released_before(self) -> None:
         director = self._director()
