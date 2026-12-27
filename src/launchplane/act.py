@@ -2233,7 +2233,7 @@ class Lanes:
     def check_start(self, check: steps.Check) -> None:
         ask = partial(self.proxy.check_instance, check.container, check.health_path, check.command, check.port)
         if check.after_merge and check.command:
-            with suppress(CheckFailed):
+            with suppress(CheckFailed, ContainerHostError):
                 ask(data_ready=True)
                 if not self.host.restarts(check.container):
                     return
