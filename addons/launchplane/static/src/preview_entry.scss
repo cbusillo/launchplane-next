@@ -117,6 +117,12 @@ body:has(.lp_preview_entry, .lp_production_secrets, .lp_release_review) {
     .lp_site_bar, .dropdown-menu { background: var(--lp-card); color: var(--lp-text); }
     .dropdown-item-text { color: var(--lp-text); }
     a:not(.btn), summary { color: var(--lp-link) !important; }
+    // Odoo colors its buttons through the frame of its own pages, which this page does without.
+    .btn-primary {
+        background: var(--lp-brand);
+        border-color: var(--lp-brand);
+        color: #fff;
+    }
     .dropdown-menu {
         inset: auto 0 auto auto;
         width: max-content;
