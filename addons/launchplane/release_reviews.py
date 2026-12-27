@@ -1689,9 +1689,14 @@ def release_note(row: ReleaseReview) -> ReleaseNote:
         title = linked_release_title(row) or saved_title
         if title == saved_title:
             summary = summary.partition("\n")[2].strip()
-    if row["addresses"] and (addresses := ReleaseAddresses.model_validate(row["addresses"])).changed:
-        note = f"New address: {addresses.url}" if addresses.host else "This removes the site's public address."
-        summary = f"{summary}\n\n{note}".strip()
+    if row["addresses"]:
+        addresses = ReleaseAddresses.model_validate(row["addresses"])
+        notes = [summary]
+        if addresses.host != addresses.previous_host:
+            notes.append(f"New address: {addresses.url}" if addresses.host else "This removes the site's public address.")
+        if addresses.alias != addresses.previous_alias:
+            notes.append(f"New address: {addresses.alias}" if addresses.alias else f"Removes address: {addresses.previous_alias}")
+        summary = "\n\n".join(filter(None, notes))
     return ReleaseNote(title, summary)
 
 

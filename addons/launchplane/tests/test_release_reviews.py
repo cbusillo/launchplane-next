@@ -6061,6 +6061,9 @@ class TestReleaseReviews(HttpCase):
         addresses = ReleaseAddresses(url=url, previous_host="shop.example.org", alias=alias)
         reading = replace(fixture.reading, proof=proof, addresses=addresses)
         review = release_reviews.publish_review(self.env, self.product, reading, "Change the staff entrance")
+        note = release_reviews.release_note(review)
+        self.assertIn(alias, note.summary)
+        self.assertNotIn(url, note.summary)
         release = self._checked_release(review, proof, "changed-data")
         self.assertEqual(self.store.rollback_target(release), fixture.target)
         self.product.description = description | {"production_alias": "another.example.net"}
