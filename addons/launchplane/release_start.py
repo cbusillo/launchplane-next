@@ -29,7 +29,7 @@ from .recovery import (
     open_form,
     opened_release,
 )
-from .release_reviews import REVIEW_LIMIT, last_switch, review_expired
+from .release_reviews import last_switch, review_expired
 from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
 from .requests import MoveRequest, records
 from .reviews import RELEASE_REJECTED, ReleaseReview, current_review, has_standing_acceptance
@@ -76,8 +76,7 @@ def read_live(product: Product) -> LiveVersion:
 def summarize(changes: tuple[MergedChange, ...]) -> str:
     titles = [note_title(client_note(change.body)) or note_title(change.title) for change in changes]
     seen = [title for title in titles if not title.casefold().startswith(NOTHING_TO_TEST)]
-    text = "\n".join(seen) or ("Behind-the-scenes work only." if titles else "No description.")
-    return text if len(text) <= REVIEW_LIMIT else text[:REVIEW_LIMIT].rpartition("\n")[0]
+    return "\n".join(seen) or ("Behind-the-scenes work only." if titles else "No description.")
 
 
 def describe_next_step(product: Product, *, running: bool) -> str:

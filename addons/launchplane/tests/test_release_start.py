@@ -205,6 +205,19 @@ class TestReleaseStart(HttpCase):
                     self.assertIn("error", self._press(dialog))
         self.assertFalse(self._releases(self.bot))
 
+    def test_the_release_screen_lists_changes_past_the_request_note_limit(self) -> None:
+        detail = "Show a clearer message when the request completes and keep the new result available in the activity log."
+        titles = [f"{number}. {detail}" for number in range(1, 61)]
+        update = replace(UPDATE, changes=tuple(MergedChange(title, "") for title in titles))
+        with self._live(self.site, update):
+            offer = self._top_line(self.site)
+            shown = str(offer["site_update"])
+            self.assertTrue(all(title in shown for title in titles))
+            dialog = self._open(self.site, offer["site_update_seen"])
+            answer = self._press(dialog)
+            self.assertIn("result", answer, answer)
+            self.assertEqual(str(self._releases(self.site).saved_release_changes).splitlines(), titles)
+
     def test_only_a_client_must_know_what_changed_before_a_release_starts(self) -> None:
         with self._live(self.bot, replace(UPDATE, changes=())):
             self.assertTrue(self._top_line(self.bot)["site_update"])
@@ -261,12 +274,6 @@ class TestReleaseStart(HttpCase):
             self.assertEqual(self._top_line(self.bot)["site_update_request"], self._releases(self.bot).id)
             opened = self._call("launchplane.product", "action_update_progress", self.bot.ids[0])["result"]
             self.assertEqual(opened["res_id"], self._releases(self.bot).id)
-
-    def test_the_longest_generated_summary_can_still_be_sent(self) -> None:
-        many = tuple(MergedChange("Longer opening hours " * 5, "") for _ in range(60))
-        with self._live(self.bot, replace(UPDATE, changes=many)):
-            self._press(self._open(self.bot))
-            self.assertTrue(self._releases(self.bot))
 
     def test_a_version_is_named_by_its_date_and_by_its_time_only_beside_another_that_day(self) -> None:
         noon = datetime(2026, 12, 21, 17, tzinfo=UTC).replace(tzinfo=None)

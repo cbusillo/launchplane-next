@@ -303,6 +303,41 @@ class TestReleaseReviews(HttpCase):
         }
         return records(self.env, MoveRequest).create(values)
 
+    def _answer_in_window(self, answer: str, reason: str = "") -> Response:
+        window = f"/release-reviews/{self.number}/{answer}"
+        form = document_fromstring(self.url_open(window).content).find(".//form")  # pyright: ignore[reportUnknownMemberType]
+        if form is None:
+            raise AssertionError("The answer window has no form.")
+        fields_sent = {field.get("name"): field.get("value") for field in form.findall(".//input")}
+        sent = fields_sent | {"decision": answer} | ({"reason": reason} if answer != "accept" else {})
+        return self.url_open(form.get("action"), data=sent)  # pyright: ignore[reportUnknownMemberType]
+
+    def test_an_answer_window_records_the_answer_and_closes_or_keeps_the_question(self) -> None:
+        def answer_as_the_worker(env: api.Environment, operation: Operation, values: dict[str, Any], *, seconds: float) -> Reply:
+            reply = self._socket(env, operation, values, seconds=seconds)
+            env.cr.commit()
+            return reply
+
+        self._sign_in(self.client)
+        review = records(self.env, ReleaseReview).browse(self.number)
+        with (
+            patch.object(release_reviews, "call_operation", answer_as_the_worker),
+            patch.object(release_reviews, "observe", return_value=self.reading),
+            patch.object(release_reviews, "decision_reason_store", return_value=self.store),
+        ):
+            for answer, reason in (("reject", "The totals are wrong"), ("accept", "")):
+                with self.subTest(answer=answer):
+                    if answer == "reject":
+                        refused = document_fromstring(self._answer_in_window(answer, " ").content)
+                        self.assertFalse(refused.findall(".//*[@data-answered]"))
+                        self.assertTrue(refused.findall(".//form//textarea"))
+                    answered = document_fromstring(self._answer_in_window(answer, reason).content)
+                    self.env.invalidate_all()
+                    self.assertEqual(review.decision, answer)
+                    self.assertTrue(answered.findall(".//*[@data-answered]"))
+                    self.assertFalse(answered.findall(".//form"))
+                review.write({"decision": False, "reason": False})
+
     def test_missing_hours_notice_follows_the_contact_and_leaves_accept_available(self) -> None:
         contact = self.client["partner_id"]
         contact.write({"launchplane_release_calendar_id": self.env.company["resource_calendar_id"].id, "tz": "America/New_York"})
@@ -6125,6 +6160,7 @@ class TestReleaseReviews(HttpCase):
         proof = self._rollback_proof(fixture.active, BASELINE, "new-hostname")
         reading = replace(fixture.reading, proof=proof, addresses=ReleaseAddresses(url=address, previous_host=None))
         review = release_reviews.publish_review(self.env, self.product, reading, "Change the production address")
+        self.assertIn(address, release_reviews.release_note(review).summary)
         release = self._checked_release(review, proof, "changed-data")
         self.assertEqual(self.store.rollback_target(release), fixture.target)
         accepted = self.store.accepted_release(str(release.generation))
@@ -6143,12 +6179,29 @@ class TestReleaseReviews(HttpCase):
         addresses = ReleaseAddresses(url=url, previous_host="shop.example.org", alias=alias)
         reading = replace(fixture.reading, proof=proof, addresses=addresses)
         review = release_reviews.publish_review(self.env, self.product, reading, "Change the staff entrance")
+        note = release_reviews.release_note(review)
+        self.assertIn(f"https://{alias}", note.summary)
+        self.assertNotIn(url, note.summary)
         release = self._checked_release(review, proof, "changed-data")
         self.assertEqual(self.store.rollback_target(release), fixture.target)
         self.product.description = description | {"production_alias": "another.example.net"}
         accepted = self.store.accepted_release(str(release.generation))
         self.assertEqual(accepted and accepted.addresses, addresses)
         self.assertIn("address changed", self.store.release_permission(str(release.generation)) or "")
+
+    def test_a_promoted_second_address_stays_while_the_old_primary_goes_away(self) -> None:
+        review = records(self.env, ReleaseReview).browse(self.number)
+        promoted, removed = "staff.example.net", "shop.example.org"
+        addresses = ReleaseAddresses(url=f"https://{promoted}", previous_host=removed, previous_alias=promoted)
+        review.addresses = addresses.model_dump(mode="json")
+        summary = release_reviews.release_note(review).summary
+        self.assertEqual(summary.count(promoted), 1)
+        self.assertIn(removed, summary)
+        promoted_line = next(line for line in summary.splitlines() if promoted in line)
+        review.addresses = addresses.model_copy(update={"previous_alias": None}).model_dump(mode="json")
+        added = release_reviews.release_note(review).summary
+        added_line = next(line for line in added.splitlines() if promoted in line)
+        self.assertNotEqual(promoted_line, added_line)
 
     def test_failed_switch_cannot_unpin_the_accepted_snapshot_or_prune_during_rollback(self) -> None:
         fixture = self._rollback_fixture()
@@ -7424,6 +7477,45 @@ class TestReleaseReviews(HttpCase):
         self.assertEqual((review.decision, failed["stands"], failed["next_actor"]), ("reject", Stands.FAILED, "Director"))
         self.assertIn("later_addon", str(failed["error"]))
         self.assertEqual(fixture.original.stands, Stands.DONE)
+
+    def test_hotfix_rejection_is_saved_when_no_earlier_release_can_return(self) -> None:
+        fixture, _followup, _proof = self._hotfix_with_followup()
+        fixture.target.stands = Stands.REPLACED
+        fixture.target["release_review_id"].write({"baseline_id": False})
+        original = fixture.original
+        review = original["release_review_id"]
+        number = review.ids[0]
+        self._sign_in(self.client)
+        with (
+            patch.object(release_reviews, "call_operation", side_effect=self._socket),
+            patch.object(rollback, "read_production", return_value=rollback.ProductionReading(fixture.active, True)),
+        ):
+            page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+            dialog = document_fromstring(page.content).get_element_by_id(f"reject-{number}")
+            reason = "Orders still fail."
+            answer = self._post("reject", number=number, reason=reason)
+            self.assertEqual(answer.status_code, 200, answer.text)
+            self.assertEqual((review.decision, review.reason, review["decided_by_id"]), ("reject", reason, self.client))
+            decided_at = review["decided_at"]
+            self.assertTrue(decided_at)
+            self.assertEqual((answer.json()["request"], answer.json()["next_actor"]), (None, "Director"))
+            self.assertFalse(records(self.env, MoveRequest).search([("rollback_of_id", "=", original.id)]))
+            self.assertEqual(original.stands, Stands.DONE)
+            self.assertEqual(len(dialog.xpath(".//div[contains(@class, 'modal-body')]/p[@role='note']")), 1)
+            repeated = self._post("reject", number=number, reason=reason, accept="text/html")
+            self.assertEqual(repeated.status_code, 200, repeated.text)
+            self.assertIn(reason, repeated.text)
+            self.assertEqual(review["decided_at"], decided_at)
+            notices = self.env["mail.notification"].search(
+                [
+                    ("res_partner_id", "=", original["asked_by_id"]["partner_id"].id),
+                    ("mail_message_id.model", "=", "launchplane.request"),
+                    ("mail_message_id.res_id", "=", original.id),
+                    ("notification_type", "=", "inbox"),
+                ]
+            )
+            self.assertEqual(len(notices), 1)
+            self.assertIn(reason, str(notices["mail_message_id"]["body"]))
 
     def test_client_can_repeat_the_same_hotfix_rejection_after_rollback_stopped_before_switching(self) -> None:
         fixture = self._rollback_fixture()
