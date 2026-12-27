@@ -453,6 +453,22 @@ class TestReleaseReviews(HttpCase):
         self.assertEqual(row["saved_answer"]["control_snapshot"], facts.snapshot_name)
         self.assertEqual(records(self.env, MoveRequest).search_count([("product", "=", CONTROL_PRODUCT)]), 2)
 
+    def test_losing_the_host_file_recovers_the_saved_control_request(self) -> None:
+        original = self._serving_control()
+        payload: dict[str, JsonValue] = {
+            "original": original.model_dump(mode="json") | {"settings_revision": original.settings_revision},
+            "working_image": "sha256:" + "c" * 64,
+            "hostname": "control.example.invalid",
+        }
+        self.assertEqual(control_request.host_request(self.env, "recover", payload), {})
+        control_request.begin_control_request(self.store, self.env, original, BUILD, 22)
+        received = control_request.host_request(self.env, "recover", payload)
+        self.assertEqual(received, control_request.host_request(self.env, "begin", payload | {"build": BUILD, "run": 22}))
+        other = original.model_copy(update={"container": "another-serving-container"})
+        with cast(TestCase, self).assertRaises(Refused):
+            control_request.host_request(self.env, "recover", payload | {"original": other.model_dump(mode="json")})
+        self.assertEqual(records(self.env, MoveRequest).search_count([("product", "=", CONTROL_PRODUCT)]), 2)
+
     def test_control_host_records_the_wait_and_finishes_a_cancel_on_the_same_request(self) -> None:
         original = self._serving_control()
         request = control_request.begin_control_request(self.store, self.env, original, BUILD, 22)
@@ -465,6 +481,13 @@ class TestReleaseReviews(HttpCase):
         )
         self.assertEqual(row.error, reason)
         self.assertEqual(row.waiting_for, "Launchplane")
+        with patch.object(moves, "current", Mock(env=self.env)), patch.object(moves, "forward_operation") as forward:
+            response = moves.Moves().cancel(request.number)
+        self.assertEqual(response.status_code, HTTPStatus.ACCEPTED)
+        forward.assert_not_called()
+        self.assertTrue(row.cancel_asked_at)
+        permission = control_request.host_request(self.env, "permission", {"generation": request.generation})
+        self.assertTrue(cast(dict[str, JsonValue], permission)["cancelled"])
         result = MoveResult(
             product=CONTROL_PRODUCT,
             lane="production",

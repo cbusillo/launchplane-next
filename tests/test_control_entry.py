@@ -9,7 +9,10 @@ from requests import Timeout
 from launchplane import control_entry
 from launchplane.act import Cancelled, NeedsOperator, RefreshWaiting, Stopped, Waiting
 from launchplane.control_entry import Publication, check_publication
+from launchplane.control_handoff import ControlHandoff
 from launchplane.docker_answers import ContainerHostRefused
+from launchplane.instance import InstanceState, RunningInstance, Verdict
+from launchplane.product import Product
 from launchplane.proxy import ProxyError
 from launchplane.record import RELEASE_HELD
 from launchplane.steps import PutBack
@@ -29,6 +32,50 @@ def test_control_candidate_must_match_its_qualified_workflow_attempt() -> None:
 
     image.labels["launchplane.run-attempt"] = str(publication.attempt)
     check_publication(host, publication)
+
+
+@pytest.mark.parametrize("verdict", [Verdict.NONE, Verdict.COMMITTED])
+def test_a_lost_control_file_can_only_resume_before_the_switch(tmp_path: Path, verdict: Verdict) -> None:
+    state = tmp_path / "control-release.json"
+    working_image = "sha256:" + "a" * 64
+    original = RunningInstance(
+        product="launchplane",
+        lane="production",
+        build="control:earlier",
+        container="earlier",
+        state=InstanceState.RUNNING,
+        networks=(),
+    )
+    handoff = ControlHandoff(
+        generation="fixture-generation",
+        working_image=working_image,
+        build="control:qualified",
+        original=original,
+        original_product=Product(),
+        description=Product(),
+        registration=1,
+        hostname="example.invalid",
+    )
+    control = Mock()
+    revision = "a" * 40
+    control.serving.return_value = original
+    control.host.find_container.return_value.image = Mock(
+        id=working_image,
+        labels={"org.opencontainers.image.revision": revision},
+    )
+    control.request.return_value = {"handoff": handoff.model_dump(mode="json"), "request": 42}
+    control.proxy.gate.verdict.return_value.verdict = verdict
+    with patch.object(control_entry, "STATE", state), patch.object(control_entry, "check_publication") as qualify:
+        if verdict is Verdict.COMMITTED:
+            with pytest.raises(NeedsOperator, match="has already switched"):
+                control_entry.prepare(control, None, revision)
+            assert not state.exists()
+        else:
+            control_entry.prepare(control, None, revision)
+            recovered = ControlHandoff.model_validate_json(state.read_bytes())
+            assert recovered.generation == handoff.generation
+            assert recovered.build == handoff.build
+        qualify.assert_not_called()
 
 
 def test_control_backup_never_connects_using_a_different_guests_binding(tmp_path: Path) -> None:

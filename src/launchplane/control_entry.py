@@ -114,7 +114,7 @@ def check_publication(host: ContainerHost, publication: Publication) -> None:
         raise Stopped(reason)
 
 
-def prepare(control: InstalledControl, publication: Publication, serving_revision: str) -> None:
+def prepare(control: InstalledControl, publication: Publication | None, serving_revision: str) -> None:
     if STATE.exists():
         reason = "The control site already has a release to resume."
         raise Stopped(reason)
@@ -124,18 +124,27 @@ def prepare(control: InstalledControl, publication: Publication, serving_revisio
     if image is None or image.labels.get("org.opencontainers.image.revision") != serving_revision:
         reason = "The working control build changed after qualification."
         raise Stopped(reason)
-    check_publication(control.host, publication)
     original_facts: dict[str, JsonValue] = original.model_dump(mode="json")
     original_facts.update(settings_revision=original.settings_revision, size_mark=original.size_mark, events=original.events)
     payload: dict[str, JsonValue] = {
         "original": original_facts,
-        "build": publication.build,
-        "run": publication.run,
         "working_image": image.id,
         "hostname": control.door.hostname,
     }
-    received = control.request(original.container, "begin", payload)
+    if publication is None:
+        received = control.request(original.container, "recover", payload)
+        if not received:
+            return
+    else:
+        check_publication(control.host, publication)
+        received = control.request(original.container, "begin", payload | {"build": publication.build, "run": publication.run})
     handoff = ControlHandoff.model_validate(received["handoff"])
+    if publication is None and control.proxy.gate.verdict(ADDRESS, handoff.generation).verdict not in (
+        Verdict.NONE,
+        Verdict.ABANDONED,
+    ):
+        reason = "The saved control release has already switched. Its host record is needed to finish it safely."
+        raise NeedsOperator(reason)
     save_control_file(STATE, handoff.model_dump_json())
     sys.stdout.write(f"Control release request {received['request']} is saved.\n")
 
@@ -295,6 +304,7 @@ def main() -> None:
     stage.add_argument("run", type=int)
     stage.add_argument("attempt", type=int)
     stage.add_argument("build")
+    commands.add_parser("recover").add_argument("serving")
     commands.add_parser("resume")
     args = parser.parse_args()
     if args.action == "resume" and not STATE.exists():
@@ -321,6 +331,9 @@ def run_entry(host: ContainerHost, args: argparse.Namespace) -> None:
     control = installed_control(host, resuming=args.action == "resume")
     if args.action == "resume":
         raise SystemExit(resume(control))
+    if args.action == "recover":
+        prepare(control, None, args.serving)
+        return
     publication = Publication(revision=args.revision, run=args.run, attempt=args.attempt, build=args.build)
     if not re.fullmatch(r"[0-9a-f]{40}", publication.revision):
         reason = "Supply the full qualified control revision."
