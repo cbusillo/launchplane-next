@@ -50,7 +50,7 @@ fi
 mapfile -t web < <(docker ps -q --filter label=launchplane.product=launchplane \
     --filter label=launchplane.lane=production --filter label=launchplane.part=web)
 if (( ${#web[@]} != 1 )); then
-    echo 'Open one adopted control instance before requesting a release.' >&2
+    echo 'The control administrator must confirm which adopted control instance serves before requesting a release.' >&2
     exit 1
 fi
 driver=$(docker inspect --format '{{.Image}}' "${web[0]}")

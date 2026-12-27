@@ -9,13 +9,14 @@ from requests import Timeout
 from launchplane import control_entry
 from launchplane.act import Cancelled, NeedsOperator, RefreshWaiting, Stopped, Waiting
 from launchplane.control_entry import Publication, check_publication
-from launchplane.control_handoff import ControlHandoff
+from launchplane.control_handoff import ControlHandoff, FinishedControlMove
+from launchplane.control_move import ControlResult
 from launchplane.docker_answers import ContainerHostRefused
 from launchplane.instance import InstanceState, RunningInstance, Verdict
 from launchplane.product import Product
 from launchplane.proxy import ProxyError
 from launchplane.record import RELEASE_HELD
-from launchplane.steps import PutBack
+from launchplane.steps import MoveResult, Outcome, PutBack
 
 
 def test_control_candidate_must_match_its_qualified_workflow_attempt() -> None:
@@ -165,6 +166,40 @@ def test_control_cancel_keeps_retrying_if_docker_times_out_during_readback() -> 
         control_entry.resume(control)
     assert failure.value is error
     pending.save.assert_not_called()
+
+
+def test_final_cancel_saves_an_unsettled_result_before_asking_the_gate() -> None:
+    move = MoveResult(
+        product="launchplane",
+        lane="production",
+        build="control:qualified",
+        web_address=control_entry.ADDRESS,
+        outcome=Outcome.CHECK_FAILED,
+        container_receiving_visitors="earlier",
+    )
+    pending = Mock()
+    pending.move.return_value = ControlResult(move, None), Verdict.NONE
+    control = Mock()
+    lanes = Mock()
+    reason = "The gate reply was lost."
+    lost = Timeout(reason)
+
+    def lose_abandon_reply(_product: str, _lane: str, _generation: str) -> None:
+        intended = FinishedControlMove(move.model_copy(update={"outcome": Outcome.NOT_UPDATED}))
+        pending.handoff.model_copy.assert_called_once_with(update={"finished": intended})
+        pending.save.assert_called_once_with(pending.handoff.model_copy.return_value)
+        raise lost
+
+    lanes.abandon.side_effect = lose_abandon_reply
+    with (
+        patch.object(control_entry, "PendingControlMove", return_value=pending),
+        patch.object(control_entry, "Lanes", return_value=lanes),
+        patch.object(control_entry, "record_result", return_value={"request": None}),
+        patch.object(control_entry, "record_wait") as record,
+        pytest.raises(Timeout),
+    ):
+        control_entry.resume(control)
+    record.assert_called_once_with(control, pending.handoff.generation, lost)
 
 
 def test_control_wait_on_an_operator_names_the_same_actor_on_the_request() -> None:

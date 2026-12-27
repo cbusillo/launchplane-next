@@ -461,13 +461,17 @@ class TestReleaseReviews(HttpCase):
             "hostname": "control.example.invalid",
         }
         self.assertEqual(control_request.host_request(self.env, "recover", payload), {})
-        control_request.begin_control_request(self.store, self.env, original, BUILD, 22)
+        saved = control_request.begin_control_request(self.store, self.env, original, BUILD, 22)
         received = control_request.host_request(self.env, "recover", payload)
         self.assertEqual(received, control_request.host_request(self.env, "begin", payload | {"build": BUILD, "run": 22}))
         other = original.model_copy(update={"container": "another-serving-container"})
-        with cast(TestCase, self).assertRaises(Refused):
-            original_facts: dict[str, JsonValue] = other.model_dump(mode="json")
-            control_request.host_request(self.env, "recover", payload | {"original": original_facts})
+        changed = payload.copy()
+        changed["original"] = cast(JsonValue, other.model_dump(mode="json"))
+        blocked = cast(dict[str, JsonValue], control_request.host_request(self.env, "recover", changed))
+        row = records(self.env, MoveRequest).browse(saved.number)
+        self.assertEqual(row.error, blocked["blocked"])
+        self.assertEqual(row.waiting_for, "Control administrator")
+        self.assertEqual(row.stands, Stands.WORKING)
         self.assertEqual(records(self.env, MoveRequest).search_count([("product", "=", CONTROL_PRODUCT)]), 2)
 
     def test_control_host_records_the_wait_and_finishes_a_cancel_on_the_same_request(self) -> None:

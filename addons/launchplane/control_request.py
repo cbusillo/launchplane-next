@@ -94,7 +94,7 @@ def begin_control_request(
     return ControlRequest(row.ids[0], str(row.generation), build, registration, description, earlier)
 
 
-def recover_control_request(store: RequestStore, env: api.Environment, original: RunningInstance) -> ControlRequest | None:
+def recover_control_request(store: RequestStore, env: api.Environment, original: RunningInstance) -> ControlRequest | str | None:
     if (original.product, original.lane) != (PRODUCT, "production"):
         reason = "The saved control request needs its earlier production instance."
         raise Refused(reason)
@@ -102,6 +102,10 @@ def recover_control_request(store: RequestStore, env: api.Environment, original:
     active = active_control_request(env, product)
     if not active:
         return None
+    if len(active) == 1 and is_host_control_request(active) and active.release_original != original.container:
+        reason = "The host release record is missing and the route no longer names the earlier control build."
+        active.write({"error": reason, "waiting_for": "Control administrator"})
+        return reason
     registration = product.ids[0]
     return prepared_request(store, active, original, registration)
 
@@ -190,6 +194,8 @@ def host_request(env: api.Environment, action: str, data: dict[str, JsonValue]) 
             request = recover_control_request(store, env, original)
             if request is None:
                 return {}
+            if isinstance(request, str):
+                return {"blocked": request}
         handoff = ControlHandoff(
             generation=request.generation,
             working_image=TypeAdapter(str).validate_python(data["working_image"]),

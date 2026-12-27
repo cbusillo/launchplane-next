@@ -141,6 +141,9 @@ def prepare(control: InstalledControl, publication: Publication | None, serving_
         received = control.request(original.container, "recover", payload)
         if not received:
             return
+        if received.get("blocked"):
+            reason = "The control administrator needs to reconcile the missing host record with the serving release."
+            raise NeedsOperator(reason)
     else:
         check_publication(control.host, publication)
         received = control.request(original.container, "begin", payload | {"build": publication.build, "run": publication.run})
@@ -235,18 +238,18 @@ def resume(control: InstalledControl) -> int:
         except (Stopped, Cancelled, ContainerHostRefused) as error:
             terminal_stop(control, pending, error)
             result, verdict = pending.move(lanes, witness, permission=permission)
+        value = record_result(control, handoff.generation, result, verdict)
+        if value["request"] is None:
+            move = result.move.model_copy(update={"outcome": Outcome.NOT_UPDATED})
+            pending.save(pending.handoff.model_copy(update={"finished": FinishedControlMove(move)}))
+            if lanes.abandon(*LANE, handoff.generation) is not None:
+                reason = "The control gate changed while recording the cancelled request. Read its route and gate."
+                raise NeedsOperator(reason)
+            result, verdict = pending.move(lanes, witness, permission=permission)
+            value = record_result(control, handoff.generation, result, verdict)
     except HOST_RETRY as error:
         record_wait(control, handoff.generation, error)
         raise
-    value = record_result(control, handoff.generation, result, verdict)
-    if value["request"] is None:
-        if lanes.abandon(*LANE, handoff.generation) is not None:
-            reason = "The control gate changed while recording the cancelled request. Read its route and gate."
-            raise NeedsOperator(reason)
-        move = result.move.model_copy(update={"outcome": Outcome.NOT_UPDATED})
-        pending.save(pending.handoff.model_copy(update={"finished": FinishedControlMove(move, Verdict.ABANDONED)}))
-        result, verdict = pending.move(lanes, witness, permission=permission)
-        value = record_result(control, handoff.generation, result, verdict)
     STATE.unlink()
     sys.stdout.write(f"Control release request {value['request']}: {result.move.outcome}.\n")
     return int(result.move.outcome in NOT_A_SUCCESS)
@@ -344,7 +347,7 @@ def main() -> None:
         host = connected
         run_entry(connected, args)
     except (BarrierUnproven, Stopped, CouldNotPutBack, OSError, ValueError, *HOST_RETRY) as error:
-        retry, actor = next_action(error)
+        retry, actor = next_action(error) if args.action == "resume" else (False, "Control administrator")
         sys.stderr.write(f"{journal_reason(error, args.action)} Next actor is {actor}.\n")
         raise SystemExit(EX_TEMPFAIL if retry else 1) from None
     finally:
