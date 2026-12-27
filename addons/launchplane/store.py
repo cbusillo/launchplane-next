@@ -2046,11 +2046,8 @@ class RequestStore:
     def record_replica(self, product: int, snapshot: Snapshot) -> None:
         with self.transaction() as env:
             backups = records(env, Backup)
-            row = self.backup_record(backups, product, snapshot)
-            if not row:
+            if not self.backup_record(backups, product, snapshot):
                 backups.create(receipt(product, snapshot))
-            elif not row.restore_failed and snapshot.received and BackupFacts.model_validate(row["facts"]) == snapshot.facts:
-                row.replica_problem = False
 
     def restore_failed(self, product: int, snapshot: Snapshot) -> bool:
         with self.transaction() as env:
