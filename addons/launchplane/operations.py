@@ -228,7 +228,8 @@ def cancel_operation(env: api.Environment, number: int, call: Call) -> http.Resp
         return retry_rollback(env, number, director_session=director_session)
     if call.arguments.get("retry_adoption") is True:
         return retry_committed_release(env, number, director_session=director_session)
-    return cancel_request(env, number, director_session=director_session)
+    unless_started = call.arguments.get("unless_started") is True
+    return cancel_request(env, number, director_session=director_session, unless_started=unless_started)
 
 
 def perform(registry: Registry, call: Call) -> Reply:

@@ -7,6 +7,7 @@ from typing import Any, Final
 from urllib.parse import urlencode
 
 from odoo import api, http, models
+from odoo.http import request
 from odoo.tools.misc import hash_sign, verify_hash_signed  # pyright: ignore[reportUnknownVariableType]
 from werkzeug.exceptions import NotFound
 
@@ -119,11 +120,11 @@ def reader_origin(review: ReleaseReview) -> str:
     return f"https://{host}" if host else ""
 
 
-def describe_release(review: ReleaseReview, own_origin: str) -> dict[str, Any]:
+def describe_release(review: ReleaseReview, own: str) -> dict[str, Any]:
     stage, at = release_stage(review)
     if stage == "ended":
         return {"version": ANSWER_VERSION, "stage": stage}
-    page = f"{own_origin}/release-reviews/{review.ids[0]}"
+    page = f"{own}/release-reviews/{review.ids[0]}"
     return {
         "version": ANSWER_VERSION,
         "review": review.ids[0],
@@ -135,6 +136,19 @@ def describe_release(review: ReleaseReview, own_origin: str) -> dict[str, Any]:
         "accept": f"{page}/accept" if stage == "ready" else None,
         "reject": f"{page}/reject" if stage == "ready" else None,
     }
+
+
+def own_origin(env: api.Environment) -> str:
+    # noinspection PyUnresolvedReferences
+    return str(env(su=True)["ir.config_parameter"].get_str("web.base.url")).rstrip("/")  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownArgumentType]
+
+
+def render_site(review: ReleaseReview, release: dict[str, Any], origin: str, landing: str) -> http.Response:
+    shown = {"review": review, "release": release, "site": origin, "start": f"{origin}{landing}", "signed": sign_pass(review)}
+    response = request.render("launchplane.release_site_page", shown)  # pyright: ignore[reportUnknownMemberType]
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Content-Security-Policy"] = f"frame-src {origin}; frame-ancestors 'none'"
+    return response
 
 
 class ClientBar(http.Controller):
@@ -151,9 +165,7 @@ class ClientBar(http.Controller):
         origin = reader_origin(review) if review else ""
         if not origin:
             return allow_reader(json_response({"version": ANSWER_VERSION, "stage": "ended"}), "*")
-        # noinspection PyUnresolvedReferences
-        own_origin = str(review.env["ir.config_parameter"].get_str("web.base.url")).rstrip("/")  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownArgumentType]
-        return allow_reader(json_response(describe_release(review, own_origin)), origin)
+        return allow_reader(json_response(describe_release(review, own_origin(review.env))), origin)
 
     @http.route(
         ["/release-reviews/<int:number>", f"/release-reviews/<int:number>/<any({', '.join(ANSWERS)}):answer>"],
@@ -175,13 +187,16 @@ class ClientBar(http.Controller):
             review = review_for(current.env, number)
         except NotFound:
             return unavailable_release()
-        origin = reader_origin(review)
+        origin, release = reader_origin(review), describe_release(review, own_origin(review.env))
         is_odoo = bool(RequestStore.description(review["product_id"].sudo()).odoo)
-        if not is_odoo or not origin or release_stage(review)[0] != "ready":
+        # An Odoo site can move on once the release is answered, and its bar already follows in the open tab.
+        if not origin or release["stage"] == "ended" or (is_odoo and release["stage"] != "ready"):
             return http.Response(status=HTTPStatus.SEE_OTHER, headers={"Location": f"/release-reviews/{number}"})
-        landing = next((change["path"] for change in list_changes(review) if change["path"]), "/odoo")
+        landing = next((change["path"] for change in release["changes"] if change["path"]), "")
+        if not is_odoo:
+            return render_site(review, release, origin, landing or "/")
         # The part after # stays in the browser, so the pass reaches no server log.
-        passed = urlencode({"pass": sign_pass(review), "to": landing})
+        passed = urlencode({"pass": sign_pass(review), "to": landing or "/odoo"})
         response = http.Response(status=HTTPStatus.SEE_OTHER, headers={"Location": f"{origin}/environment_banner/review#{passed}"})
         response.headers["Cache-Control"] = "no-store"
         return response
