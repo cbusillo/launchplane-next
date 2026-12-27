@@ -18,12 +18,12 @@ from launchplane.record import Stands
 from .backup_work import never_switched
 from .controllers import current, json_response
 from .home import fresh_observation, latest_public_checks, production_targets, same_target
-from .merges import read_changes
 from .release_reviews import (
     ANSWERS,
-    address_note,
     browser_session,
     is_serving_release,
+    listed_changes,
+    own_origin,
     render_review,
     review_for,
     unavailable_release,
@@ -112,7 +112,7 @@ def release_stage(review: ReleaseReview) -> tuple[str, datetime | None]:
 
 
 def list_changes(review: ReleaseReview) -> list[dict[str, str | None]]:
-    return [change._asdict() for change in read_changes(f"{review.changes}\n{address_note(review)}")]
+    return [change._asdict() for change in listed_changes(review)]
 
 
 def reader_origin(review: ReleaseReview) -> str:
@@ -136,11 +136,6 @@ def describe_release(review: ReleaseReview, own: str) -> dict[str, Any]:
         "accept": f"{page}/accept" if stage == "ready" else None,
         "reject": f"{page}/reject" if stage == "ready" else None,
     }
-
-
-def own_origin(env: api.Environment) -> str:
-    # noinspection PyUnresolvedReferences
-    return str(env(su=True)["ir.config_parameter"].get_str("web.base.url")).rstrip("/")  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownArgumentType]
 
 
 def render_site(review: ReleaseReview, release: dict[str, Any], origin: str, landing: str) -> http.Response:

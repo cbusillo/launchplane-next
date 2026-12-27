@@ -68,7 +68,7 @@ from .client import is_client
 from .controllers import browser_problem, current, has_browser_session, json_response
 from .description import goes_offline, product_description, site_or_bot
 from .hosts import default_host_record, lane_host
-from .merges import client_note, note_title, read_changes, without_form_words
+from .merges import ReleaseChange, client_note, note_title, read_changes, without_form_words
 from .moves import SLUG, admit_accepted, release_blocker, review_work
 from .operations import OperationsUnavailable, Reply, call_operation
 from .people import has_group, is_director, is_director_client, is_seat, production_id, who_acts
@@ -842,6 +842,28 @@ def notify_client(review: ReleaseReview, intent: MoveRequest) -> int | None:
     return message.ids[0]
 
 
+def own_origin(env: api.Environment) -> str:
+    # noinspection PyUnresolvedReferences
+    return str(env(su=True)["ir.config_parameter"].get_str("web.base.url")).rstrip("/")  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownArgumentType]
+
+
+# Launchplane has no mail server until the Director lets a Client in, so until then this sends nothing.
+def email_client(review: ReleaseReview) -> None:
+    env, address = review.env, review["client_id"]["email"]
+    if not address or not env["ir.mail_server"].search_count([], limit=1):
+        return
+    name = review["product_id"].display_name
+    shown = {"changes": listed_changes(review), "link": f"{own_origin(env)}/release-reviews/{review.ids[0]}/testing"}
+    env["mail.mail"].create(
+        {
+            "subject": f"New version ready for {name}",
+            "body_html": env["ir.qweb"]._render("launchplane.release_email", shown),  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue, reportUnknownMemberType]
+            "email_from": env.company["email_formatted"],
+            "email_to": address,
+        }
+    )
+
+
 def tell_hotfix_client(row: MoveRequest) -> None:
     review: ReleaseReview = row["release_review_id"]
     if (
@@ -967,6 +989,7 @@ def opened_review(review: ReleaseReview, intent: MoveRequest) -> dict[str, JsonV
     if not review["notice_id"]:
         if notice := notify_client(review, intent):
             review["notice_id"] = notice
+            email_client(review)
         else:
             return {
                 "review": review.ids[0],
@@ -1686,6 +1709,10 @@ def address_note(row: ReleaseReview) -> str:
     if not row["addresses"] or not (addresses := ReleaseAddresses.model_validate(row["addresses"])).changed:
         return ""
     return f"New address: {addresses.url}" if addresses.host else "This removes the site's public address."
+
+
+def listed_changes(row: ReleaseReview) -> list[ReleaseChange]:
+    return read_changes(f"{row.changes}\n{address_note(row)}")
 
 
 def release_note(row: ReleaseReview) -> ReleaseNote:

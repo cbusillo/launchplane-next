@@ -15,7 +15,7 @@ from launchplane.judge import Work
 from launchplane.public_check import Outcome
 from launchplane.record import Stands
 
-from .. import client_bar, release_start, requests
+from .. import client_bar, release_reviews, release_start, requests
 from ..reports import Product
 from ..requests import MoveRequest, records
 from ..reviews import ReleaseReview
@@ -292,6 +292,28 @@ class TestClientBar(HttpCase):
         self.assertEqual(self._ask(client_bar.sign_pass(self.review)).headers["Access-Control-Allow-Origin"], TESTING)
         sent = self._open(self.client, f"/release-reviews/{self.review.id}/testing")
         self.assertTrue(sent.headers["Location"].startswith(f"{TESTING}/environment_banner/review#"))
+
+    def test_the_client_gets_one_email_and_none_before_launchplane_can_send(self) -> None:
+        mails = self.env["mail.mail"].sudo()
+        self.client["partner_id"].email = "client@bikes.example"
+        self.review.changes = "[Each part shows which bikes it fits.](/odoo/parts)"
+        notice = self.env["mail.message"].create({"body": "Release"})
+        asked = self._request("testing", BUILD)
+        with patch.object(release_reviews, "notify_client", return_value=notice.id):
+            release_reviews.opened_review(self.review, asked)
+            self.assertFalse(mails.search([("email_to", "=", "client@bikes.example")]))
+            self.review["notice_id"] = False
+            self.env["ir.mail_server"].create({"name": "Fixture", "smtp_host": "mail.example.invalid"})
+            for _again in range(2):
+                release_reviews.opened_review(self.review, asked)
+        mail = mails.search([("email_to", "=", "client@bikes.example")])
+        self.assertEqual(len(mail), 1)
+        self.assertIn(self.product.display_name, mail["subject"])
+        body = document_fromstring(str(mail["body_html"]))
+        self.assertIn("Each part shows which bikes it fits.", body.text_content())
+        self.assertNotIn("/odoo/parts", str(mail["body_html"]))
+        address = f"{self.base_url()}/release-reviews/{self.review.id}/testing"
+        self.assertEqual([link.get("href") for link in body.iter("a")], [address])
 
     def test_the_bar_ends_with_the_review(self) -> None:
         changes: tuple[dict[str, Any], ...] = (

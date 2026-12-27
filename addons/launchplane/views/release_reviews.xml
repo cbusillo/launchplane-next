@@ -80,6 +80,12 @@
         </t>
     </template>
 
+    <template id="release_email" name="Email about a release">
+        <p><strong>New version ready</strong></p>
+        <ul><li t-foreach="changes" t-as="change" t-out="change.text"/></ul>
+        <p><a t-att-href="link" style="background:#1d4ed8;color:#ffffff;padding:8px 16px;border-radius:5px;text-decoration:none;display:inline-block">Open testing</a></p>
+    </template>
+
     <template id="release_site_page" name="Testing site with the release bar">
         <html lang="en">
             <head>
