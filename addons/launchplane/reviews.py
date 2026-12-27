@@ -22,6 +22,7 @@ class ReleaseReview(models.Model):
     relayed_by_id = fields.Many2one("res.users", readonly=True, ondelete="restrict")
     source_link = fields.Char(readonly=True, copy=False)
     notice_id = fields.Many2one("mail.message", readonly=True, ondelete="set null")
+    emailed_at = fields.Datetime(readonly=True, copy=False)
     testing_id = fields.Many2one("launchplane.request", required=True, ondelete="restrict")
     baseline_id = fields.Many2one("launchplane.request", string="Production request", ondelete="restrict")
     backup_id = fields.Many2one("launchplane.backup", ondelete="restrict")
