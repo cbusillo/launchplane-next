@@ -29,7 +29,7 @@ from odoo.exceptions import AccessError, UserError, ValidationError
 from odoo.orm.utils import SUPERUSER_ID
 from odoo.tests import HttpCase
 from odoo.tests.common import new_test_user  # pyright: ignore[reportUnknownVariableType]
-from odoo.tools import SQL
+from odoo.tools import SQL, file_path
 from pydantic import ValidationError as PayloadError
 from requests import Response
 from werkzeug.exceptions import NotFound
@@ -302,6 +302,41 @@ class TestReleaseReviews(HttpCase):
             "release_production_use": self.product.production_use if requested and not refresh else False,
         }
         return records(self.env, MoveRequest).create(values)
+
+    def _answer_in_window(self, answer: str, reason: str = "") -> Response:
+        window = f"/release-reviews/{self.number}/{answer}"
+        form = document_fromstring(self.url_open(window).content).find(".//form")  # pyright: ignore[reportUnknownMemberType]
+        if form is None:
+            raise AssertionError("The answer window has no form.")
+        fields_sent = {field.get("name"): field.get("value") for field in form.findall(".//input")}
+        sent = fields_sent | {"decision": answer} | ({"reason": reason} if answer != "accept" else {})
+        return self.url_open(form.get("action"), data=sent)  # pyright: ignore[reportUnknownMemberType]
+
+    def test_an_answer_window_records_the_answer_and_closes_or_keeps_the_question(self) -> None:
+        def answer_as_the_worker(env: api.Environment, operation: Operation, values: dict[str, Any], *, seconds: float) -> Reply:
+            reply = self._socket(env, operation, values, seconds=seconds)
+            env.cr.commit()
+            return reply
+
+        self._sign_in(self.client)
+        review = records(self.env, ReleaseReview).browse(self.number)
+        with (
+            patch.object(release_reviews, "call_operation", answer_as_the_worker),
+            patch.object(release_reviews, "observe", return_value=self.reading),
+            patch.object(release_reviews, "decision_reason_store", return_value=self.store),
+        ):
+            for answer, reason in (("reject", "The totals are wrong"), ("accept", "")):
+                with self.subTest(answer=answer):
+                    if answer == "reject":
+                        refused = document_fromstring(self._answer_in_window(answer, " ").content)
+                        self.assertFalse(refused.findall(".//*[@data-answered]"))
+                        self.assertTrue(refused.findall(".//form//textarea"))
+                    answered = document_fromstring(self._answer_in_window(answer, reason).content)
+                    self.env.invalidate_all()
+                    self.assertEqual(review.decision, answer)
+                    self.assertTrue(answered.findall(".//*[@data-answered]"))
+                    self.assertFalse(answered.findall(".//form"))
+                review.write({"decision": False, "reason": False})
 
     def test_missing_hours_notice_follows_the_contact_and_leaves_accept_available(self) -> None:
         contact = self.client["partner_id"]
@@ -4285,6 +4320,88 @@ class TestReleaseReviews(HttpCase):
                 exec(verify, context)  # noqa: S102 the worker executes this same script
             exec(verify, context)  # noqa: S102 the worker executes this same script
 
+    def test_legacy_pictures_linked_to_documents_and_signatures_are_removed_and_checked(self) -> None:
+        attachments = self.env["ir.attachment"]
+        documents = self.env["mail.template"]
+        signatures = self.env["mail.compose.message"]
+        private_models = {"documents.document": type(documents), "sign.request": type(signatures)}
+        with (
+            TemporaryDirectory() as folder,
+            patch.object(type(attachments), "_filestore", return_value=folder),
+            patch.dict(self.env.registry.models, private_models),
+        ):
+            attrs = {"name": "Page picture", "public": True}
+            document_image = Path(file_path("web/static/img/logo.png")).read_bytes()
+            document, duplicate, signature, public = attachments.create(
+                [
+                    attrs | {"raw": document_image},
+                    attrs | {"raw": document_image},
+                    attrs | {"raw": Path(file_path("web/static/img/default_icon_app.png")).read_bytes()},
+                    attrs | {"raw": Path(file_path("web/static/img/odoo-icon-192x192.png")).read_bytes()},
+                ]
+            )
+            document_url, public_url = (f"/web/image/{row.ids[0]}" for row in (document, public))
+            self.env["ir.ui.view"].create(
+                {
+                    "name": "Public picture fixture",
+                    "type": "qweb",
+                    "inherit_id": self.env.ref("web.login").ids[0],
+                    "arch": (
+                        '<div id="oe_structure_login_top" position="inside">'
+                        f'<img src="{document_url}"/><img src="{public_url}"/></div>'
+                    ),
+                }
+            )
+            login: Response = self.url_open("/web/login")  # pyright: ignore[reportUnknownMemberType]
+            self.assertEqual(login.status_code, HTTPStatus.OK)
+            self.assertIn(document_url, login.text)
+            self.assertIn(public_url, login.text)
+            document_file, signature_file = (Path(folder) / str(row["store_fname"]) for row in (document, signature))
+            self.assertTrue(document_file.is_file() and signature_file.is_file())
+            context: dict[str, object] = {
+                "env": self.env,
+                "declared": {},
+                "photo_rules": {},
+                "image_detail": "/fixture/1",
+                "initial_picture_scrub": True,
+            }
+            pictures = ANONYMIZATION + LEGACY_RECORDS + PUBLIC_PICTURES
+            scrub = pictures + SCRUB_LEGACY_RECORDS
+            verify = pictures + CHECK_LEGACY_RECORDS
+            exec(scrub, context)  # noqa: S102
+            self.assertTrue(all(row.exists() for row in (document, duplicate, signature, public)))
+            owners = (
+                (documents.create({"name": "Private document", "active": False}), document),
+                (signatures.create({}), signature),
+            )
+            context["initial_picture_scrub"] = False
+            for owner, picture in owners:
+                with (
+                    cast(TestCase, self).subTest(picture=picture.ids[0]),
+                    cast(TestCase, self).assertRaisesRegex(SystemExit, "linked to a document or signature"),
+                    self.env.cr.savepoint(),
+                ):
+                    owner["attachment_ids"] = [fields.Command.link(picture.ids[0])]
+                    picture.write({"res_model": False, "res_id": 0, "public": True})
+                    exec(pictures, context)  # noqa: S102
+                    context["retained"] = attachments.search([])
+                    exec(CHECK_LEGACY_RECORDS, context)  # noqa: S102
+            for owner, picture in owners:
+                owner["attachment_ids"] = [fields.Command.link(picture.ids[0])]
+                picture.write({"res_model": False, "res_id": 0, "public": True})
+            context["initial_picture_scrub"] = True
+            exec(scrub, context)  # noqa: S102
+            context["initial_picture_scrub"] = False
+            with cast(TestCase, self).subTest("the scrub removes both links and their files"):
+                self.assertFalse(document.exists() or duplicate.exists() or signature.exists())
+                self.assertFalse(document_file.exists() or signature_file.exists())
+                self.assertTrue(public.exists())
+            attachments.create(attrs | {"raw": document_image})
+            with cast(TestCase, self).assertRaisesRegex(SystemExit, "linked to a document or signature"), self.env.cr.savepoint():
+                exec(verify, context)  # noqa: S102
+            exec(scrub, context)  # noqa: S102
+            exec(verify, context)  # noqa: S102
+
     def test_only_the_icon_from_the_menu_and_the_site_companys_theme_fields_are_presentation(self) -> None:
         menu = self.env["ir.ui.menu"].create({"name": "Example", "web_icon": "launchplane,static/description/icon.png"})
         icon = (
@@ -7360,6 +7477,45 @@ class TestReleaseReviews(HttpCase):
         self.assertEqual((review.decision, failed["stands"], failed["next_actor"]), ("reject", Stands.FAILED, "Director"))
         self.assertIn("later_addon", str(failed["error"]))
         self.assertEqual(fixture.original.stands, Stands.DONE)
+
+    def test_hotfix_rejection_is_saved_when_no_earlier_release_can_return(self) -> None:
+        fixture, _followup, _proof = self._hotfix_with_followup()
+        fixture.target.stands = Stands.REPLACED
+        fixture.target["release_review_id"].write({"baseline_id": False})
+        original = fixture.original
+        review = original["release_review_id"]
+        number = review.ids[0]
+        self._sign_in(self.client)
+        with (
+            patch.object(release_reviews, "call_operation", side_effect=self._socket),
+            patch.object(rollback, "read_production", return_value=rollback.ProductionReading(fixture.active, True)),
+        ):
+            page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+            dialog = document_fromstring(page.content).get_element_by_id(f"reject-{number}")
+            reason = "Orders still fail."
+            answer = self._post("reject", number=number, reason=reason)
+            self.assertEqual(answer.status_code, 200, answer.text)
+            self.assertEqual((review.decision, review.reason, review["decided_by_id"]), ("reject", reason, self.client))
+            decided_at = review["decided_at"]
+            self.assertTrue(decided_at)
+            self.assertEqual((answer.json()["request"], answer.json()["next_actor"]), (None, "Director"))
+            self.assertFalse(records(self.env, MoveRequest).search([("rollback_of_id", "=", original.id)]))
+            self.assertEqual(original.stands, Stands.DONE)
+            self.assertEqual(len(dialog.xpath(".//div[contains(@class, 'modal-body')]/p[@role='note']")), 1)
+            repeated = self._post("reject", number=number, reason=reason, accept="text/html")
+            self.assertEqual(repeated.status_code, 200, repeated.text)
+            self.assertIn(reason, repeated.text)
+            self.assertEqual(review["decided_at"], decided_at)
+            notices = self.env["mail.notification"].search(
+                [
+                    ("res_partner_id", "=", original["asked_by_id"]["partner_id"].id),
+                    ("mail_message_id.model", "=", "launchplane.request"),
+                    ("mail_message_id.res_id", "=", original.id),
+                    ("notification_type", "=", "inbox"),
+                ]
+            )
+            self.assertEqual(len(notices), 1)
+            self.assertIn(reason, str(notices["mail_message_id"]["body"]))
 
     def test_client_can_repeat_the_same_hotfix_rejection_after_rollback_stopped_before_switching(self) -> None:
         fixture = self._rollback_fixture()

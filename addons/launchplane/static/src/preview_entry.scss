@@ -108,6 +108,11 @@ body:has(.lp_preview_entry, .lp_production_secrets, .lp_release_review) {
     }
 }
 
+.lp_window {
+    max-width: 32rem;
+    :is(.modal-header, .modal-body, .modal-footer) { padding: .75rem 1rem; }
+}
+
 .lp_release_review {
     font-family: $lp-body-font;
 
