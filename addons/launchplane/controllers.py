@@ -65,6 +65,12 @@ def json_response(body: object, status: HTTPStatus = HTTPStatus.OK) -> http.Resp
     return request.make_json_response(safe, status=status, headers=[("Cache-Control", "no-store")])  # pyright: ignore[reportUnknownMemberType]
 
 
+def allow_reader(response: http.Response, origin: str) -> http.Response:
+    response.headers["Access-Control-Allow-Origin"] = origin
+    response.headers["Vary"] = "Origin"
+    return response
+
+
 _bearer_route = partial(http.route, auth="bearer", bearer_scope="launchplane")  # pyright: ignore[reportArgumentType]
 bearer_get = partial(_bearer_route, type="http", methods=["GET"], readonly=True)
 bearer_post = partial(_bearer_route, type="json2", methods=["POST"])
