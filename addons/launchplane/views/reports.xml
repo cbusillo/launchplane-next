@@ -57,7 +57,7 @@
                             <div invisible="not site_release or (site_release == 'live' and site_update_seen)">
                                 <strong><field name="site_release_line" class="w-auto"/><span invisible="not site_release_kept or not site_live"> The <field name="site_live" class="w-auto"/> version is still running.</span></strong>
                                 <field name="site_release_changes" class="mb-2" invisible="not site_release_changes or (site_update_seen and not site_release_busy)"/>
-                                <button name="action_release_details" type="object" string="Details" class="btn-link p-0 ms-1" invisible="not site_release_request"/>
+                                <div class="mb-2" invisible="not site_release_request"><button name="action_release_details" type="object" string="Details" class="btn-link p-0"/></div>
                             </div>
                             <div invisible="not site_update_seen or site_release_busy">
                                 <strong>New version ready</strong>

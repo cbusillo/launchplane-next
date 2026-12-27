@@ -102,7 +102,7 @@ def follow_release(product: Product) -> ReleaseBox | None:
     if state.stage == Stage.FAILED and is_recovery_request(row):
         return None
     # The page names the version it finds running. A record can't say that.
-    kept_old = state.kept_old or (state.stage == Stage.FAILED and not review)
+    kept_old = state.stage in (Stage.FAILED, Stage.CANCELLED) and (state.kept_old or not review)
     telling = Telling(
         clock=eastern,
         calendar=partial(eastern, show_date=True),

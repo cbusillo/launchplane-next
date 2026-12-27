@@ -551,6 +551,7 @@ class TestReleaseStart(HttpCase):
         going = self._box(self.bot)
         self.assertEqual((going["site_release_request"], going["site_release_busy"]), (release.id, True))
         self.assertIn(WHAT_CHANGED, going["site_release_changes"])
+        self.assertFalse(going["site_release_kept"])
         release.stands = Stands.WORKING
         self.assertEqual(self._box(self.bot), going)
         ended = datetime.now(UTC).replace(tzinfo=None, microsecond=0) - timedelta(minutes=5)
