@@ -11,6 +11,7 @@ from launchplane.control_barrier import (
     FENCE,
     PROOF,
     UNFENCE,
+    XID_CYCLE,
     BarrierUnproven,
     ControlDoor,
     ControlWriteBarrier,
@@ -22,8 +23,15 @@ from launchplane.proxy import TraefikProxy
 DATABASE = "launchplane-production-database-control"
 
 
-def proof_row(*, opened: bool = False, sessions: int = 9, start: str = "start") -> str:
-    return json.dumps([opened, ["database", start, None, sessions]])
+def proof_row(
+    *,
+    opened: bool = False,
+    sessions: int = 9,
+    start: str = "start",
+    **position: str | int,
+) -> str:
+    fence = {"cluster": "cluster", "timeline": "timeline", "wal_bytes": 500, "catalog_xid": 400, "next_xid": 401}
+    return json.dumps([opened, ["database", start, None, sessions], fence | position])
 
 
 PROOF_AT_SWITCH = proof_row()
@@ -92,7 +100,21 @@ def test_a_door_that_does_not_answer_after_opening_is_not_taken_for_open(tmp_pat
         barrier.open_door(returned=False)
 
 
-@pytest.mark.parametrize("proof", ["", proof_row(sessions=10), proof_row(start="restart")])
+@pytest.mark.parametrize(
+    "proof",
+    [
+        "",
+        proof_row(sessions=10),
+        proof_row(start="restart", sessions=0),
+        proof_row(start="restart", opened=True),
+        proof_row(start="restart", cluster="another cluster"),
+        proof_row(start="restart", timeline="another timeline"),
+        proof_row(start="restart", catalog_xid=401),
+        proof_row(start="restart", next_xid=399),
+        proof_row(start="restart", next_xid=400 + XID_CYCLE),
+        proof_row(start="restart", wal_bytes=499),
+    ],
+)
 def test_return_refuses_if_connections_may_have_reopened_after_the_switch(tmp_path: Path, proof: str) -> None:
     barrier, host = installed(tmp_path)
     barrier.arm(DATABASE)
@@ -104,6 +126,45 @@ def test_return_refuses_if_connections_may_have_reopened_after_the_switch(tmp_pa
 
     assert all(call.args[-1] != UNFENCE for call in host.logins.answer.call_args_list)
     assert barrier.closed.is_file()
+
+
+def test_return_from_a_restart_with_the_same_durable_fence(tmp_path: Path) -> None:
+    barrier, host = installed(tmp_path)
+    barrier.arm(DATABASE)
+    proving(host, proof_row(start="restart", next_xid=410, wal_bytes=600))
+
+    barrier.reopen_database(DATABASE, returning=True)
+
+    assert host.logins.answer.call_args.args[-1] == UNFENCE
+    assert barrier.closed.is_file()
+    barrier.open_door(returned=True)
+
+
+def test_an_empty_session_count_cannot_distinguish_a_clean_restart(tmp_path: Path) -> None:
+    barrier, host = installed(tmp_path)
+    proving(host, proof_row(sessions=0))
+    barrier.arm(DATABASE)
+    proving(host, proof_row(start="restart", sessions=0))
+
+    with pytest.raises(BarrierUnproven, match="did not stay closed"):
+        barrier.reopen_database(DATABASE, returning=True)
+
+    assert all(call.args[-1] != UNFENCE for call in host.logins.answer.call_args_list)
+
+
+def test_a_receipt_without_a_durable_fence_cannot_prove_a_restart(tmp_path: Path) -> None:
+    barrier, host = installed(tmp_path)
+    barrier.arm(DATABASE)
+    old_receipt = json.loads(barrier.closed.read_text())
+    del old_receipt["position"]
+    barrier.closed.write_text(json.dumps(old_receipt))
+    proving(host, proof_row(start="restart"))
+
+    with pytest.raises(BarrierUnproven, match="did not stay closed"):
+        barrier.reopen_database(DATABASE, returning=True)
+
+    proving(host, PROOF_AT_SWITCH)
+    barrier.reopen_database(DATABASE, returning=True)
 
 
 WARNING = "WARNING:  there is no transaction in progress"
@@ -182,6 +243,17 @@ def test_an_interrupted_switch_can_only_disarm_its_own_unchanged_fence(tmp_path:
     assert not barrier.closed.exists()
 
 
+def test_disarming_after_a_restart_uses_the_same_attempt_and_durable_fence(tmp_path: Path) -> None:
+    barrier, host = installed(tmp_path)
+    barrier.arm(DATABASE, attempt=1)
+    proving(host, proof_row(start="restart", next_xid=410, wal_bytes=600))
+
+    barrier.disarm(DATABASE, fenced_attempt=1)
+
+    assert host.logins.answer.call_args.args[-1] == UNFENCE
+    assert not barrier.closed.exists()
+
+
 def test_losing_the_reply_when_unfencing_an_unswitched_release_can_resume(tmp_path: Path) -> None:
     barrier, host = installed(tmp_path)
     barrier.arm(DATABASE, attempt=1)
@@ -203,11 +275,13 @@ def test_losing_the_reply_when_unfencing_an_unswitched_release_can_resume(tmp_pa
 
 @pytest.mark.parametrize("returning", [False, True])
 @pytest.mark.parametrize("another_session", [False, True])
+@pytest.mark.parametrize("postgres_restarted", [False, True])
 def test_resuming_after_an_interrupted_database_open_checks_the_original_proof(
-    tmp_path: Path, *, returning: bool, another_session: bool
+    tmp_path: Path, *, returning: bool, another_session: bool, postgres_restarted: bool
 ) -> None:
     barrier, host = installed(tmp_path)
     database_open = False
+    start = "start"
 
     def answer(_database: str, _message: str, ask: object) -> str:
         nonlocal database_open
@@ -218,11 +292,13 @@ def test_resuming_after_an_interrupted_database_open_checks_the_original_proof(
             raise InterruptedError(reason)
         if ask == PROOF:
             sessions = 10 if database_open and another_session else 9
-            return proof_row(opened=database_open, sessions=sessions)
+            return proof_row(opened=database_open, sessions=sessions, start=start)
         return ""
 
     host.logins.answer.side_effect = answer
     barrier.arm(DATABASE)
+    if postgres_restarted:
+        start = "restart"
     with pytest.raises(InterruptedError):
         barrier.reopen_database(DATABASE, returning=returning)
     assert database_open

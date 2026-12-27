@@ -6,6 +6,7 @@ from contextlib import AbstractContextManager
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
+from typing import NamedTuple
 
 from markdown_it import MarkdownIt
 from markdown_it.token import Token
@@ -722,18 +723,42 @@ def show_change(product: str = "", change: int = 0, result: Result | None = None
     return http.request.render("launchplane.merge_change", {"product": product, "change": change, "result": result})  # pyright: ignore[reportUnknownMemberType]
 
 
-def note_line(parts: list[Token]) -> str:
+LIST_MARKER = re.compile(r"^\s*[-*•]\s+")
+# A Markdown link to a page on the product's own site.
+SITE_LINK = re.compile(r"\[([^\[\]]+)]\((/(?![/\\])[^\s()\\]*)\)")
+
+
+class ReleaseChange(NamedTuple):
+    text: str
+    path: str | None
+
+
+def read_change(line: str) -> ReleaseChange:
+    link = SITE_LINK.search(line)
+    return ReleaseChange(SITE_LINK.sub(r"\1", line), link[2] if link else None)
+
+
+def read_changes(text: str) -> list[ReleaseChange]:
+    lines = (LIST_MARKER.sub("", line).strip() for line in without_form_words(text).splitlines())
+    return [read_change(line) for line in lines if line]
+
+
+def note_line(parts: list[Token], *, keep_links: bool = False) -> str:
     text: list[str] = []
-    destination = None
+    destination, words = None, 0
     for part in parts:
         if part.type in ("text", "code_inline"):
             text.append(part.content)
         elif part.type in ("softbreak", "hardbreak"):
             text.append("\n")
         elif part.type == "link_open":
-            destination = None if part.markup or "label" in part.meta else part.attrGet("href")
+            destination, words = None if part.markup or "label" in part.meta else part.attrGet("href"), len(text)
         elif part.type == "link_close" and destination:
-            text.append(f" ({destination})")
+            link = f"[{''.join(text[words:])}]({destination})"
+            if keep_links and SITE_LINK.fullmatch(link):
+                text[words:] = [link]
+            else:
+                text.append(f" ({destination})")
     return "".join(text)
 
 
@@ -744,7 +769,7 @@ def without_form_words(text: str) -> str:
     return CLIENT_CHANGE.sub("", text)
 
 
-def client_note(body: str) -> str:
+def client_note(body: str, *, keep_links: bool = False) -> str:
     blocks = iter(MarkdownIt("commonmark", {"store_labels": True}).parse(body))
     reading = False
     text: list[str] = []
@@ -756,7 +781,7 @@ def client_note(body: str) -> str:
         elif reading and block.type == "list_item_open":
             text.append(f"{block.info}{block.markup} ")
         elif reading and block.type == "inline":
-            text.append(note_line(block.children or []) + "\n")
+            text.append(note_line(block.children or [], keep_links=keep_links) + "\n")
         elif reading and block.type in ("code_block", "fence"):
             text.append(block.content + "\n")
     return without_form_words("".join(text).strip())
@@ -770,8 +795,12 @@ def review_note(review: MergeReceipt) -> str | None:
         return None
 
 
+def first_line(note: str) -> str:
+    return without_form_words(note.strip()).partition("\n")[0].strip()
+
+
 def note_title(note: str | None) -> str:
-    return without_form_words((note or "").strip()).partition("\n")[0].strip()
+    return read_change(first_line(note or "")).text
 
 
 def show_review(review: MergeReceipt, result: Result | None = None) -> http.Response:
