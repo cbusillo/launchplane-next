@@ -602,15 +602,22 @@ class TestPublishing(TransactionCase):
             self._follow(build)
             moved = self._testing_moves()[-1:]
             self.assertEqual(moved.build, build.build)
+            if ended == Stands.CANCELLED:
+                moved.write({"stands": "working", "cancel_asked_at": datetime.now(UTC).replace(tzinfo=None)})
+                self._follow(build)
+                self.assertEqual(self._testing_moves()[-1:], moved)
             moved.record_end(ended)
             self._follow(build)
             self.assertEqual(self._testing_moves()[-1:], moved)
 
     def test_a_persons_request_for_a_build_already_on_its_way_is_never_replaced_by_the_next_build(self) -> None:
-        self._follow(git_host.Update(7, self.image))
+        run = self.asked.run
+        if run is None:
+            self.fail("The fixture request names no run.")
+        self._follow(git_host.Update(run, self.image))
         with patch.object(git_host, "published_build", return_value=self.image):
             asked = self.store.admit(self.asked, self.env.uid, "same-build")
-        newer = git_host.Update(8, self.image[:-64] + "b" * 64)
+        newer = git_host.Update(run + 1, self.image[:-64] + "b" * 64)
         with self.raises(Refused):
             self._follow(newer)
         row = records(self.env, store.MoveRequest).browse(asked.id)

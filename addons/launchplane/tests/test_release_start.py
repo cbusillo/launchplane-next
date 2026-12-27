@@ -376,7 +376,8 @@ class TestReleaseStart(HttpCase):
             self.env.flush_all()
             automatic = {"build": BUILD, "asked_by": EVENT_ACTOR, "agent_move": True}
             move = self._request(self.site, "testing", stands="waiting", **automatic)
-            self.assertEqual(self._not_ready(self.site)["site_update"], coming["site_update"])
+            with patch.object(requests, "executor_running", return_value=True):
+                self.assertEqual(self._not_ready(self.site)["site_update"], coming["site_update"])
             move.stands = "working"
             shown["worker stopped"] = self._not_ready(self.site)
             with patch.object(requests, "executor_running", return_value=True):
@@ -389,6 +390,14 @@ class TestReleaseStart(HttpCase):
             move.record_end(Stands.FAILED)
             shown["failed"] = self._not_ready(self.site)
             self.assertEqual(shown["failed"]["site_update_request"], move.id)
+        with self._live(self.site):
+            serving = records(self.env, MoveRequest).search(
+                [("product_id", "=", self.site.id), ("lane", "=", "testing")], order="id desc", limit=1
+            )
+            serving.write({"work": Work.REFRESH, "stands": "failed"})
+            move.stands = "replaced"
+            shown["failed refresh"] = self._not_ready(self.site)
+            self.assertEqual(shown["failed refresh"]["site_update_request"], serving.id)
         self.assertEqual(len({each["site_update"] for each in shown.values()}), len(shown))
         with self._live(self.site):
             self.assertTrue(self._top_line(self.site)["site_update_seen"])
