@@ -361,7 +361,7 @@ class ReviewNotReady(Refused):
 def prepare_review(env: api.Environment, product: Product, build: str, changes: str) -> int:
     if not env.is_admin():
         raise Refused("Only an administrator can prepare a release review.")
-    if not valid_text(changes):
+    if not valid_release_notes(changes):
         raise Refused("Describe the changes in plain text.")
     reading = observe(env, product, build)
     with reading.store.transaction() as transaction:
@@ -1023,8 +1023,12 @@ def completed(model: MoveRequest, product: Product, lane: str, generation: str) 
     return row
 
 
+def valid_release_notes(text: str) -> bool:
+    return bool(text.strip()) and "\0" not in text
+
+
 def valid_text(text: str) -> bool:
-    return bool(text.strip()) and len(text.replace("\r\n", "\n")) <= REVIEW_LIMIT and "\0" not in text
+    return valid_release_notes(text) and len(text.replace("\r\n", "\n")) <= REVIEW_LIMIT
 
 
 def visible_request(row: MoveRequest, env: api.Environment) -> MoveRequest:
