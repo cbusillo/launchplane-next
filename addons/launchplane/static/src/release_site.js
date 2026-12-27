@@ -3,7 +3,6 @@ const page = document.querySelector(".lp_site_page");
 const changes = page.querySelector("details");
 const dialog = page.querySelector("dialog");
 const CHECK_AGAIN = 3000;
-let answered = "";
 let timer;
 
 function timeOf(at) {
@@ -22,7 +21,7 @@ async function follow() {
     page.dataset.stage = stage;
     if (release && stage !== "ready") {
         page.querySelectorAll("[data-ready]").forEach((element) => element.remove());
-        const said = ["ended", "rejected"].includes(stage) ? answered || "No longer waiting" : says;
+        const said = stage === "ended" ? "No longer waiting" : says;
         page.querySelector("[data-progress]").textContent = at ? `${said} ${timeOf(at)}` : said;
     }
     if (stage === "going") {
@@ -37,10 +36,9 @@ async function show(address, options) {
     if (!shown || reply.redirected) {
         location.reload();
     } else if ("answered" in shown.dataset) {
-        answered = options.body.get("decision") === "reject" ? "Rejected" : "";
         dialog.close();
         page.querySelectorAll("[data-ready]").forEach((element) => element.remove());
-        page.dataset.stage = answered ? "ended" : "going";
+        page.dataset.stage = "going";
         await follow();
     } else {
         dialog.replaceChildren(shown);
