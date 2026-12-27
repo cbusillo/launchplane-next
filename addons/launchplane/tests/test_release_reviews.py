@@ -23,7 +23,7 @@ from unittest.mock import ANY, Mock, PropertyMock, patch
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from lxml.html import HtmlElement, document_fromstring
+from lxml.html import document_fromstring
 from odoo import api, fields, http, models
 from odoo.exceptions import AccessError, UserError, ValidationError
 from odoo.orm.utils import SUPERUSER_ID
@@ -303,14 +303,14 @@ class TestReleaseReviews(HttpCase):
         }
         return records(self.env, MoveRequest).create(values)
 
-    def _answer_in_window(self, answer: str, reason: str = "") -> HtmlElement:
+    def _answer_in_window(self, answer: str, reason: str = "") -> Response:
         window = f"/release-reviews/{self.number}/{answer}"
         form = document_fromstring(self.url_open(window).content).find(".//form")  # pyright: ignore[reportUnknownMemberType]
         if form is None:
-            raise AssertionError(f"The {answer} window has no form.")
+            raise AssertionError("The answer window has no form.")
         fields_sent = {field.get("name"): field.get("value") for field in form.findall(".//input")}
         sent = fields_sent | {"decision": answer} | ({"reason": reason} if answer != "accept" else {})
-        return document_fromstring(self.url_open(form.get("action"), data=sent).content)  # pyright: ignore[reportUnknownMemberType]
+        return self.url_open(form.get("action"), data=sent)  # pyright: ignore[reportUnknownMemberType]
 
     def test_an_answer_window_records_the_answer_and_closes_or_keeps_the_question(self) -> None:
         def answer_as_the_worker(env: api.Environment, operation: Operation, values: dict[str, Any], *, seconds: float) -> Reply:
@@ -328,10 +328,10 @@ class TestReleaseReviews(HttpCase):
             for answer, reason in (("reject", "The totals are wrong"), ("accept", "")):
                 with self.subTest(answer=answer):
                     if answer == "reject":
-                        refused = self._answer_in_window(answer, " ")
+                        refused = document_fromstring(self._answer_in_window(answer, " ").content)
                         self.assertFalse(refused.findall(".//*[@data-answered]"))
                         self.assertTrue(refused.findall(".//form//textarea"))
-                    answered = self._answer_in_window(answer, reason)
+                    answered = document_fromstring(self._answer_in_window(answer, reason).content)
                     self.env.invalidate_all()
                     self.assertEqual(review.decision, answer)
                     self.assertTrue(answered.findall(".//*[@data-answered]"))

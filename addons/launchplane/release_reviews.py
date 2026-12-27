@@ -1852,7 +1852,7 @@ def render_review(*, number: int | None = None, reply: Reply | None = None, answ
     context = {
         "reviews": shown,
         "answer": answer,
-        "answered": bool(reply) and reply.status < HTTPStatus.BAD_REQUEST,
+        "answered": reply is not None and reply.status < HTTPStatus.BAD_REQUEST,
         "own_window": bool(answer),
         "early": early,
         "changes": {row.ids[0]: bullets(f"{note.title}\n{note.summary}") for row in shown if (note := release_note(row))},
