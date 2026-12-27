@@ -371,10 +371,9 @@ def automatic_request(row: MoveRequest) -> bool:
     return not row["asked_by_id"] and row.asked_by == EVENT_ACTOR and not release_bound(row)
 
 
-def keep_waiting_work(active: MoveRequest, asked: Asked) -> None:
-    waiting = active.filtered(lambda row: row.stands == Stands.WAITING)[:1]
-    if asked.release_changes and waiting:
-        raise Refused(f"Testing has work waiting. Request the release once request {waiting.id} has finished.")
+def require_idle_testing(active: MoveRequest, asked: Asked) -> None:
+    if asked.release_changes and active:
+        raise Refused(f"Testing is busy. Request the release once request {active.ids[0]} has finished.")
 
 
 def lock_admission(env: api.Environment, product: ProductRecord, asked: Asked, *, protect_testing: bool) -> None:
@@ -1622,7 +1621,7 @@ class RequestStore:
             )[:1]
             if not matching:
                 check_preview(env, product, asked, description, event=event is not None)
-                keep_waiting_work(active, asked)
+                require_idle_testing(active, asked)
                 waiting = replace_waiting(active, asked.work, agent=agent, actor=by)
                 matching = self.new_request(
                     env,
