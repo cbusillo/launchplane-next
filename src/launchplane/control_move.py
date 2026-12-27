@@ -1,5 +1,6 @@
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from functools import partial
 
 from launchplane.act import (
     Lanes,
@@ -20,7 +21,7 @@ from launchplane.control_release import PRODUCT
 from launchplane.docker_answers import ContainerHostError
 from launchplane.guest_backup import GuestBackup, GuestBackupError, GuestBackupTaskFailed
 from launchplane.host_backup import BackupRefusal
-from launchplane.instance import LaneBuild, LaneRoute, RunningInstance, new_generation, web_address_of
+from launchplane.instance import LaneBuild, LaneRoute, RunningInstance, Verdict, new_generation, web_address_of
 from launchplane.judge import is_loaded_as_written
 from launchplane.product import Product
 from launchplane.steps import MoveResult, VerifyReleaseBackup
@@ -83,15 +84,20 @@ def control_backup_facts(lanes: Lanes, release: ControlRelease, witness: Witness
     )
 
 
-def check_open_control(lanes: Lanes, release: ControlRelease, route: LaneRoute, check: Callable[..., None], generation: str) -> None:
+def check_open_control(
+    release: ControlRelease,
+    route: LaneRoute,
+    check_backup: Callable[..., None],
+    check_permission: Callable[[], None],
+) -> None:
     if not is_loaded_as_written(route) or route.sends_visitors_to is None:
         reason = "Waiting for the control proxy to confirm which instance is serving."
         raise Waiting(reason)
     if route.sends_visitors_to != release.original.container:
         reason = "The installed control release changed before maintenance."
         raise Stopped(reason)
-    lanes.require_release_close(lanes.release_start(generation))
-    check(before_close=True)
+    check_permission()
+    check_backup(before_close=True)
 
 
 def move_control_release(
@@ -99,11 +105,15 @@ def move_control_release(
     release: ControlRelease,
     witness: Witness,
     protection: ControlBackup,
+    *,
+    permission: Callable[[str], str | None] | None,
 ) -> ControlResult:
-    backup = protection.state
-    facts = control_backup_facts(lanes, release, witness, backup)
     address = web_address_of(PRODUCT, "production")
     verdict = lanes.gate(witness).verdict(address, witness.generation).verdict
+    if verdict is Verdict.NONE:
+        lanes.require_control_permission(permission)
+    backup = protection.state
+    facts = control_backup_facts(lanes, release, witness, backup)
     route = lanes.proxy.read().route_of(address)
 
     def save(state: ControlBackupState) -> None:
@@ -127,7 +137,7 @@ def move_control_release(
     check_once = release_backup_check(check, save_wait)
     recovering = recovery.pending(route, verdict, witness, check_once)
     if recovering is None and release_can_start(route, verdict, witness):
-        check_open_control(lanes, release, route, check_once, witness.generation)
+        check_open_control(release, route, check_once, partial(lanes.check_release_close, witness.generation, permission))
 
     def verify(step: VerifyReleaseBackup) -> None:
         if step.facts != facts:
@@ -152,6 +162,7 @@ def move_control_release(
             resume_backup=recovery.resume if recovery.reopened else None,
             original=release.original_product,
             original_instance=release.original,
+            control_permission=permission,
         )
     return ControlResult(result, backup.archive)
 
