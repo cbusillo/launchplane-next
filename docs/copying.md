@@ -40,7 +40,7 @@ The prior trials measured overlay setup, refusals, merge-back and restores on in
 
 ## Testing refresh
 
-Launchplane selects the newest checked PBS archive of the serving production build and data set. It restores that data-set directory into private staging on the testing host using the production host's scoped token. The new database and filestore stay private while the scrub and independent checks run. Testing switches only after they pass. The checked testing files saved for new previews are separate from the running testing data.
+Launchplane selects the newest PBS archive of the serving production build and data set, except one the backup server found damaged. Restoring and checking it in testing is its check. It restores that data-set directory into private staging on the testing host using the production host's scoped token. The new database and filestore stay private while the scrub and independent checks run. Testing switches only after they pass. The checked testing files saved for new previews are separate from the running testing data.
 
 ## Standalone copies
 

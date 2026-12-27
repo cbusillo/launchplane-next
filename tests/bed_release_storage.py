@@ -159,7 +159,7 @@ def restore(host: ContainerHost, guest: GuestBackup, facts: BackupFacts) -> None
     name = f"refresh-{generation}-1"
     row = archive_of(guest, facts)
     with patch.object(guest, "ask", return_value=[row]):
-        [checked] = guest.checked_archives(1)
+        [checked] = guest.restorable_archives(1)
     response = requests.Response()
     response.status_code = 200
     response.headers["Content-Type"] = "application/octet-stream"

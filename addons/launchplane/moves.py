@@ -6,7 +6,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from docker.errors import DockerException
-from odoo import api, http
+from odoo import api, fields, http
 from odoo.exceptions import AccessError
 from pydantic import BaseModel
 
@@ -48,7 +48,16 @@ from .hosts import Host, default_host, host_connection, lane_host
 from .operations import forward_operation
 from .people import can_hold_testing, can_operate, can_work_on, is_director
 from .reports import Product as ProductRecord
-from .requests import MoveRequest, is_disposable_copy_operation, is_routine_lane, records, release_bound, with_history
+from .requests import (
+    LANE_WORK,
+    MoveRequest,
+    is_disposable_copy_operation,
+    is_routine_lane,
+    is_unopened_release,
+    records,
+    release_bound,
+    with_history,
+)
 from .reviews import ReleaseReview, review_lock
 from .self_move import BedLanes
 from .store import (
@@ -258,13 +267,12 @@ def name_release_request(env: api.Environment, asked: Asked) -> tuple[Asked, tup
 def release_work(
     source: ReleaseReview | MoveRequest, *, lock: bool = False, lanes: tuple[str, ...] = ("testing", "production")
 ) -> MoveRequest:
-    pending = records(source.env, MoveRequest).search(
-        [
-            ("product", "=", source["product_id"]["name"]),
-            ("lane", "in", lanes),
-            ("stands", "in", [Stands.WORKING.value, Stands.WAITING.value]),
-        ]
-    )
+    unfinished = [
+        ("product", "=", source["product_id"]["name"]),
+        ("lane", "in", lanes),
+        ("stands", "in", [Stands.WORKING.value, Stands.WAITING.value]),
+    ]
+    pending = records(source.env, MoveRequest).search(fields.Domain(unfinished) & LANE_WORK)
     if lock and pending:
         lock_requests(pending)
     return pending.filtered(lambda row: row.stands in (Stands.WORKING, Stands.WAITING))
@@ -320,11 +328,10 @@ def admit_accepted(
     proof: ReleaseInvitation,
     actor: int,
     *,
+    asked: MoveRequest | None = None,
     hold_revision: str = "",
     closed_handover: bool = False,
 ) -> MoveRequest:
-    from .release_reviews import require_no_failed_copy
-
     pending = review_work(review, lock=True)
     if hold_revision:
         if blocker := keep_held_releases(pending)[:1]:
@@ -335,11 +342,9 @@ def admit_accepted(
     parked = pending.filtered(lambda row: closed_handover and row.stands == Stands.WAITING and can_park_held_release(row))
     if release_blocker(blockers - parked, proof.build):
         raise Refused("An operation is already waiting or working on testing or production.")
-    if not review.temporary_hotfix:
-        require_no_failed_copy(store, proof)
     parked.record_end(Stands.REPLACED)
     parked.flush_recordset(["stands"])
-    replacement = store.keep_accepted(review, proof, actor)
+    replacement = store.keep_accepted(review, proof, actor, asked=asked)
     pending.record_end(Stands.REPLACED, {"replaced_by_id": replacement.id})
     return replacement
 
@@ -545,7 +550,7 @@ def cancellation_permission(env: api.Environment, row: MoveRequest, *, director_
             if env.is_admin() or row["asked_by_id"].id == env.uid
             else "Only the requesting agent or administrator can cancel retirement."
         )
-    if row.lane == "production" and (not env.is_admin() or not row["release_review_id"]):
+    if row.lane == "production" and (not env.is_admin() or not (row["release_review_id"] or is_unopened_release(row))):
         return "Only an administrator can cancel an accepted production release."
     if not env.is_admin():
         if owns_disposable_request(env, row):

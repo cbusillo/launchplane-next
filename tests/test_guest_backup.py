@@ -12,6 +12,7 @@ from launchplane.control_release import PRODUCT
 from launchplane.docker_answers import tar_of
 from launchplane.guest_backup import (
     RELEASE_NOTES,
+    GuestArchiveDamaged,
     GuestBackup,
     GuestBackupError,
     GuestBackupTaskFailed,
@@ -255,7 +256,7 @@ def test_control_backup_retires_only_its_snapshots_older_than_two_healthy_releas
     exchange.assert_called_once_with("DELETE", f"{guest.guest}/snapshot/{old_name}")
 
 
-def test_restore_stream_reads_only_the_checked_archives_data_set(guest: GuestBackup, facts: BackupFacts) -> None:
+def test_restore_opens_an_unverified_archive_but_never_a_damaged_one(guest: GuestBackup, facts: BackupFacts) -> None:
     from compression.zstd import compress
     from contextlib import nullcontext
     from io import BytesIO
@@ -264,26 +265,20 @@ def test_restore_stream_reads_only_the_checked_archives_data_set(guest: GuestBac
     facts = facts.model_copy(update={"registration": 19})
     notes = RELEASE_NOTES + base64.urlsafe_b64encode(facts.model_dump_json().encode()).decode()
     volume = f"pbs:backup/ct/{guest.vmid}/fixture"
-    checked = {
-        "vmid": guest.vmid,
-        "volid": volume,
-        "ctime": 1700000000,
-        "size": 1024,
-        "notes": notes,
-        "verification": {"state": "ok"},
-    }
-    unchecked = checked | {"volid": f"pbs:backup/ct/{guest.vmid}/unchecked", "verification": None}
-    foreign = checked | {"vmid": 999, "volid": "pbs:backup/ct/999/foreign"}
+    unverified = {"vmid": guest.vmid, "volid": volume, "ctime": 1700000000, "size": 1024, "notes": notes}
+    verified = unverified | {"ctime": 1600000000, "volid": f"{volume}-verified", "verification": {"state": "ok"}}
+    damaged = unverified | {"verification": {"state": "failed"}}
+    foreign = unverified | {"vmid": 999, "volid": "pbs:backup/ct/999/foreign"}
     other_facts = facts.model_copy(update={"registration": 20})
     other_notes = RELEASE_NOTES + base64.urlsafe_b64encode(other_facts.model_dump_json().encode()).decode()
-    former = checked | {"volid": f"pbs:backup/ct/{guest.vmid}/former", "notes": other_notes}
-    with patch.object(guest, "ask", return_value=[checked, unchecked, foreign, former]):
-        [snapshot] = guest.checked_archives(19)
-    assert snapshot.name == volume
+    former = unverified | {"volid": f"pbs:backup/ct/{guest.vmid}/former", "notes": other_notes}
+    with patch.object(guest, "ask", return_value=[verified, unverified, damaged, foreign, former]):
+        snapshot, older = guest.restorable_archives(19)
+    assert (snapshot.name, older.name) == (volume, verified["volid"])
     archive = tar_of("fixture", b"plain fixture")
     response = Mock(status_code=200, headers={"Content-Type": "application/octet-stream"}, raw=BytesIO(compress(archive)))
     with (
-        patch.object(guest, "ask", side_effect=[[checked], [{"text": "root.mpxar.didx", "leaf": 0}]]),
+        patch.object(guest, "ask", side_effect=[[unverified], [{"text": "root.mpxar.didx", "leaf": 0}]]),
         patch.object(guest.session, "get", return_value=nullcontext(response)) as download,
         guest.restore_data(snapshot) as stream,
     ):
@@ -293,17 +288,17 @@ def test_restore_stream_reads_only_the_checked_archives_data_set(guest: GuestBac
     assert base64.b64decode(query["filepath"]) == f"/root.mpxar.didx/srv/launchplane/data/{facts.data_set}/plain".encode()
     assert download.call_args.kwargs["allow_redirects"] is False
     with (
-        patch.object(guest, "ask", return_value=[unchecked]),
-        pytest.raises(GuestBackupError, match="exact checked archive"),
+        patch.object(guest, "ask", return_value=[damaged]),
+        pytest.raises(GuestBackupError, match="found it damaged"),
         guest.restore_data(snapshot),
     ):
-        pytest.fail("An unchecked archive was opened.")
+        pytest.fail("A damaged archive was opened.")
 
 
 def test_missing_tar_closing_blocks_refuse_the_staged_restore() -> None:
     archive = tar_of("fixture", b"plain fixture")
     assert b"".join(tar_chunks(iter((archive[:300], archive[300:])))) == archive
-    with pytest.raises(GuestBackupError, match="closing blocks"):
+    with pytest.raises(GuestArchiveDamaged, match="closing blocks"):
         list(tar_chunks(iter([archive[:1024]])))
 
 
