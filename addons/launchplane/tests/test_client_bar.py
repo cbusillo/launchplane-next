@@ -293,6 +293,18 @@ class TestClientBar(HttpCase):
         sent = self._open(self.client, f"/release-reviews/{self.review.id}/testing")
         self.assertTrue(sent.headers["Location"].startswith(f"{TESTING}/environment_banner/review#"))
 
+    def _offered(self) -> list[str]:
+        page = document_fromstring(self._open(self.client, "/release-reviews").content)
+        return [str(link.get("href")).rpartition("/")[2] for link in page.findall(".//section//a[@class]")]
+
+    def test_the_release_page_sends_a_client_to_testing_only_while_they_can_answer_there(self) -> None:
+        self.assertEqual(self._offered(), ["testing"])
+        self.review.invited_at = self._ago(hours=25)
+        self.assertEqual(self._offered(), ["reject"], "An expired question led nowhere.")
+        self.review.invited_at = self._ago(hours=1)
+        self.product.sudo().testing_address = False
+        self.assertEqual(self._offered(), ["accept", "reject"])
+
     def test_the_client_gets_one_email_and_none_before_launchplane_can_send(self) -> None:
         mails = self.env["mail.mail"].sudo()
         self.client["partner_id"].email = "client@bikes.example"

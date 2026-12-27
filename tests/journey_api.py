@@ -191,6 +191,7 @@ class JourneyAPI:
     def accept(self, review: int, build: str) -> int:
         action = f"/release-reviews/{review}/decision"
         shown = self.client.get(f"{LAUNCHPLANE_URL}/release-reviews/{review}", timeout=30)
+        shown.raise_for_status()
         if build not in shown.text:
             raise RuntimeError("The release review did not show the expected build.")
         values = form(self.client, f"/release-reviews/{review}/accept", action)

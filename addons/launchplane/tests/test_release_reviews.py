@@ -759,7 +759,8 @@ class TestReleaseReviews(HttpCase):
             with patch.object(self.store, "next_release_at", return_value=opening):
                 self.store.leave_open(taken.attempt, "Wait for business hours.", waiting_for="Release window")
             page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
-            self.assertFalse(document_fromstring(page.content).findall(".//button[@value='release_now']"))
+            offered = [str(link.get("href")) for link in document_fromstring(page.content).iter("a")]
+            self.assertFalse([link for link in offered if link.endswith("/release_now")])
             self.assertEqual(self._post("release_now", reason="Stale form.").status_code, 409)
             review: ReleaseReview = row["release_review_id"]
             self.assertFalse(review.release_now)
@@ -5914,7 +5915,7 @@ class TestReleaseReviews(HttpCase):
         page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
         review = document_fromstring(page.content)
         self.assertTrue(review.findall(".//section//p[@role='alert']"))
-        self.assertFalse(review.findall(".//button[@value='reject']"))
+        self.assertFalse([link for link in review.iter("a") if str(link.get("href")).endswith("/reject")])
 
     def test_browser_cannot_open_another_clients_release_and_gets_a_way_back(self) -> None:
         self._sign_in(self.other)

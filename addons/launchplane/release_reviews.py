@@ -1902,6 +1902,7 @@ def render_review(*, number: int | None = None, reply: Reply | None = None, answ
     }
     if answer == "release_now" and number not in early | release_now_times.keys():
         answer = "accept"
+    from .client_bar import can_answer_on_testing
     from .rollback import can_retry_rejection
 
     decided = {row.id: decision_request(row) for row in shown if row.decision}
@@ -1909,7 +1910,7 @@ def render_review(*, number: int | None = None, reply: Reply | None = None, answ
         "reviews": shown,
         "answer": answer,
         "answered": reply is not None and reply.status < HTTPStatus.BAD_REQUEST,
-        "on_testing": {row.id for row in pending if not row.temporary_hotfix and row["product_id"].sudo()["testing_address"]},
+        "on_testing": {row.id for row in pending if can_answer_on_testing(row)},
         "early": early,
         "changes": {row.ids[0]: bullets(f"{note.title}\n{note.summary}") for row in shown if (note := release_note(row))},
         "adoption_pauses": {

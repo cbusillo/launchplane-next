@@ -13,10 +13,14 @@ if (document.querySelector("[data-answered]")) {
 }
 
 // The page may answer a form, so it opens the list again instead of reloading itself.
-if (document.querySelector("[data-under-way]")) {
-    setInterval(() => {
-        if (!document.hidden && !document.querySelector("details[open], [role=alert]")) {
-            location.assign("/release-reviews");
-        }
-    }, 10_000);
+function openListAgain() {
+    if (!document.hidden && !document.querySelector("details[open], [role=alert]")) {
+        location.assign("/release-reviews");
+    }
 }
+if (document.querySelector("[data-under-way]")) {
+    setInterval(openListAgain, 10_000);
+}
+document.querySelectorAll("section a[target=_blank]").forEach((link) =>
+    link.addEventListener("click", () => window.addEventListener("focus", openListAgain))
+);
