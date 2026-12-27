@@ -259,10 +259,33 @@ class TestClientBar(HttpCase):
         self.assertEqual(urlsplit(sent.headers["Location"]).path, f"/release-reviews/{self.review.id}")
         self.assertNotIn(TESTING, sent.headers["Location"])
 
-    def test_a_site_without_the_odoo_banner_opens_the_release_page(self) -> None:
+    def test_a_website_is_shown_below_the_bar_and_can_only_be_its_own_testing_site(self) -> None:
         self.product.sudo().description = {"database": {"image": "postgres:18"}}
-        sent = self._open(self.client, f"/release-reviews/{self.review.id}/testing")
-        self.assertEqual(urlsplit(sent.headers["Location"]).path, f"/release-reviews/{self.review.id}")
+        self.review.changes = "The parts list shows [prices](/parts)\nFaster pages."
+        answer = self._open(self.client, f"/release-reviews/{self.review.id}/testing")
+        page = document_fromstring(answer.content)
+        self.assertEqual([frame.get("src") for frame in page.iter("iframe")], [f"{TESTING}/parts"])
+        self.assertIn(f"frame-src {TESTING};", answer.headers["Content-Security-Policy"])
+        self.assertEqual([link.get("href") for link in page.iter("a") if link.get("target") == "site"], [f"{TESTING}/parts"])
+        buttons = [link.get("href") for link in page.iter("a") if link.get("data-answer")]
+        shown = self._shown()
+        self.assertEqual(buttons, [shown["accept"], shown["reject"]])
+        (signed,) = (signed for element in page.iter("div") if (signed := element.get("data-pass")))
+        self.assertEqual(self._ask(signed).json(), shown)
+        (sandbox,) = (str(frame.get("sandbox")).split() for frame in page.iter("iframe"))
+        self.assertIn("allow-scripts", sandbox)
+        self.assertFalse([allowed for allowed in sandbox if "top-navigation" in allowed], "The site could move the page.")
+        self.assertEqual(self._open(self.other, f"/release-reviews/{self.review.id}/testing").status_code, 404)
+
+    def test_a_website_page_follows_the_release_and_then_ends(self) -> None:
+        self.product.sudo().description = {"database": {"image": "postgres:18"}}
+        self._accept(Stands.WAITING)
+        page = document_fromstring(self._open(self.client, f"/release-reviews/{self.review.id}/testing").content)
+        self.assertFalse([link for link in page.iter("a") if link.get("data-answer")])
+        self.assertTrue(list(page.iter("iframe")))
+        self.review.decision = "reject"
+        ended = self._open(self.client, f"/release-reviews/{self.review.id}/testing")
+        self.assertEqual(urlsplit(ended.headers["Location"]).path, f"/release-reviews/{self.review.id}")
 
     def test_a_testing_address_with_a_path_still_matches_the_browser(self) -> None:
         self.product.sudo().testing_address = "https://Testing.Bikes.example:443/shop/"

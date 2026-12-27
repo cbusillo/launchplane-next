@@ -1,11 +1,11 @@
 import json
 from collections.abc import Mapping, MutableMapping
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from http import HTTPStatus
 from typing import Any, Protocol, cast
 
-from odoo import api, http
+from odoo import api, http, models
 from odoo.http import request
 from werkzeug.datastructures import MIMEAccept
 from werkzeug.exceptions import NotFound, Unauthorized
@@ -15,12 +15,14 @@ from launchplane.down_alert import CONTROL_PRODUCT_PAGE
 from launchplane.secret_boundary import JsonValue, cleaned_value
 
 from .boundary import HistoryChecks, history_for_request, process_secrets
+from .client import is_client
 from .inventory import InventoryUnavailable, read_running
 from .people import is_director, is_watch_viewer
 from .requests import MoveRequest, as_request, readable_links, records, with_history
 
 
 class IncomingHTTP(Protocol):
+    path: str
     headers: Mapping[str, str]
     accept_mimetypes: MIMEAccept
     environ: MutableMapping[str, Any]
@@ -82,6 +84,12 @@ def has_browser_session() -> bool:
     return current.session.uid == current.env.uid and "Authorization" not in current.httprequest.headers
 
 
+# Authentik is asked again each day, so a Client taken out of the group is shut out within one.
+def signed_in_lately(user: models.BaseModel) -> bool:
+    at = user["login_date"]
+    return isinstance(at, datetime) and datetime.now(UTC).replace(tzinfo=None) - at < timedelta(days=1)
+
+
 def product_form_path(env: api.Environment, number: int) -> str:
     action = env.ref("launchplane.action_products").sudo()
     return f"/odoo/{action['path']}/{number}"
@@ -104,7 +112,10 @@ class Launchplane(http.Controller):
         env = current.env
         status = HTTPStatus.UNAUTHORIZED
         if current.session.uid and current.session.uid == env.uid:
-            status = HTTPStatus.NO_CONTENT if is_director(env) or is_watch_viewer(env) else HTTPStatus.FORBIDDEN
+            client = is_client(env)
+            if not client or signed_in_lately(env.user):
+                welcome = client or is_director(env) or is_watch_viewer(env)
+                status = HTTPStatus.NO_CONTENT if welcome else HTTPStatus.FORBIDDEN
         return http.Response(status=status, headers=[("Cache-Control", "no-store")])
 
     @http.route("/<any(running,requests):_collection>", type="http", auth="none", methods=["GET"], save_session=False)
