@@ -24,7 +24,7 @@ from .backup_work import (
     rollback_can_retry,
 )
 from .controllers import current
-from .description import goes_offline, product_description, site_or_bot
+from .description import goes_offline, product_description
 from .home import (
     LaneCheck,
     address_down,
@@ -55,7 +55,7 @@ def is_bot(product: models.BaseModel) -> bool:
 
 
 def offline_line(product: models.BaseModel) -> str:
-    return f"The {site_or_bot(product)} is offline briefly." if goes_offline(product) else ""
+    return f"{product.display_name} will be offline for a moment." if goes_offline(product) else ""
 
 
 def eastern(value: datetime, *, show_date: bool = False) -> str:
@@ -103,17 +103,17 @@ def version_date(row: MoveRequest, *, observed_build: str = "") -> str:
     source = version_source(row, observed_build=observed_build) if row.lane == "testing" else first_release(row)
     at = went_live(source)
     day, full = day_and_time(at)
+    since, until = at - timedelta(days=1), at + timedelta(days=1)
     near = source.search(
         [
             ("product_id", "=", source["product_id"].id),
             ("lane", "=", "production"),
             ("work", "=", Work.MOVE),
-            ("stands", "=", Stands.DONE),
             ("rollback_to_id", "=", False),
             ("settings_source_id", "=", False),
             ("id", "!=", source.id),
-            ("ended_at", ">", at - timedelta(days=1)),
-            ("ended_at", "<", at + timedelta(days=1)),
+            *("|", "&", ("ended_at", ">", since), ("ended_at", "<", until)),
+            *("&", "&", ("ended_at", "=", False), ("create_date", ">", since), ("create_date", "<", until)),
         ]
     )
     return full if any(day_and_time(went_live(other))[0] == day for other in near) else day

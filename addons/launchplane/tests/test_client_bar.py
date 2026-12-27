@@ -10,14 +10,16 @@ from odoo.tests import HttpCase, new_test_user  # pyright: ignore[reportUnknownV
 from odoo.tools.misc import hash_sign  # pyright: ignore[reportUnknownVariableType]
 from requests import Response
 
+from launchplane.git_host import MergedChange
 from launchplane.judge import Work
 from launchplane.public_check import Outcome
 from launchplane.record import Stands
 
-from .. import client_bar, requests
+from .. import client_bar, release_start, requests
 from ..reports import Product
 from ..requests import MoveRequest, records
 from ..reviews import ReleaseReview
+from ..sites import describe_update
 from .test_release_reviews import BASELINE, BUILD, ODOO_DESCRIPTION
 
 TESTING = "https://testing.bikes.example"
@@ -113,6 +115,36 @@ class TestClientBar(HttpCase):
             [change["text"] for change in answer.json()["changes"]],
             ["Each part shows which bikes it fits.", "Search parts by bike.", "-10% on clearance."],
         )
+
+    def test_a_change_leads_to_its_page_and_every_list_says_the_same_words(self) -> None:
+        notes = (
+            "[Each part shows which bikes it fits.](/odoo/parts)",
+            "Search parts by [bike](/odoo/parts-by-bike).",
+            "Clear alerts with the new command (/clear).",
+        )
+        merged = tuple(MergedChange(title="", body=f"## Client test notes\nClient change: {note}") for note in notes)
+        self.review.changes = release_start.summarize(merged)
+        self.assertEqual(
+            self._shown()["changes"],
+            [
+                {"text": "Each part shows which bikes it fits.", "path": "/odoo/parts"},
+                {"text": "Search parts by bike.", "path": "/odoo/parts-by-bike"},
+                {"text": "Clear alerts with the new command (/clear).", "path": None},
+            ],
+        )
+        said = [change["text"] for change in self._shown()["changes"]]
+        director = describe_update({"run": "1", "changes": self.review.changes}).splitlines()
+        self.assertEqual(len(director), len(said))
+        for line, words in zip(director, said, strict=True):
+            self.assertTrue(line.endswith(words), line)
+        landing = urlsplit(self._open(self.client, f"/release-reviews/{self.review.id}/testing").headers["Location"])
+        self.assertEqual(parse_qs(landing.fragment)["to"], ["/odoo/parts"])
+
+    def test_only_a_page_on_the_same_site_becomes_a_link(self) -> None:
+        for place in ("https://elsewhere.example/parts", "//elsewhere.example", "/\\elsewhere.example", "javascript:alert(1)"):
+            with self.subTest(place=place):
+                self.review.changes = f"[New parts page]({place})"
+                self.assertIsNone(self._shown()["changes"][0]["path"])
 
     def test_each_button_opens_its_own_window_for_the_asked_client_only(self) -> None:
         shown = self._shown()
@@ -227,10 +259,33 @@ class TestClientBar(HttpCase):
         self.assertEqual(urlsplit(sent.headers["Location"]).path, f"/release-reviews/{self.review.id}")
         self.assertNotIn(TESTING, sent.headers["Location"])
 
-    def test_a_site_without_the_odoo_banner_opens_the_release_page(self) -> None:
+    def test_a_website_is_shown_below_the_bar_and_can_only_be_its_own_testing_site(self) -> None:
         self.product.sudo().description = {"database": {"image": "postgres:18"}}
-        sent = self._open(self.client, f"/release-reviews/{self.review.id}/testing")
-        self.assertEqual(urlsplit(sent.headers["Location"]).path, f"/release-reviews/{self.review.id}")
+        self.review.changes = "The parts list shows [prices](/parts)\nFaster pages."
+        answer = self._open(self.client, f"/release-reviews/{self.review.id}/testing")
+        page = document_fromstring(answer.content)
+        self.assertEqual([frame.get("src") for frame in page.iter("iframe")], [f"{TESTING}/parts"])
+        self.assertIn(f"frame-src {TESTING};", answer.headers["Content-Security-Policy"])
+        self.assertEqual([link.get("href") for link in page.iter("a") if link.get("target") == "site"], [f"{TESTING}/parts"])
+        buttons = [link.get("href") for link in page.iter("a") if link.get("data-answer")]
+        shown = self._shown()
+        self.assertEqual(buttons, [shown["accept"], shown["reject"]])
+        (signed,) = (signed for element in page.iter("div") if (signed := element.get("data-pass")))
+        self.assertEqual(self._ask(signed).json(), shown)
+        (sandbox,) = (str(frame.get("sandbox")).split() for frame in page.iter("iframe"))
+        self.assertIn("allow-scripts", sandbox)
+        self.assertFalse([allowed for allowed in sandbox if "top-navigation" in allowed], "The site could move the page.")
+        self.assertEqual(self._open(self.other, f"/release-reviews/{self.review.id}/testing").status_code, 404)
+
+    def test_a_website_page_follows_the_release_and_then_ends(self) -> None:
+        self.product.sudo().description = {"database": {"image": "postgres:18"}}
+        self._accept(Stands.WAITING)
+        page = document_fromstring(self._open(self.client, f"/release-reviews/{self.review.id}/testing").content)
+        self.assertFalse([link for link in page.iter("a") if link.get("data-answer")])
+        self.assertTrue(list(page.iter("iframe")))
+        self.review.decision = "reject"
+        ended = self._open(self.client, f"/release-reviews/{self.review.id}/testing")
+        self.assertEqual(urlsplit(ended.headers["Location"]).path, f"/release-reviews/{self.review.id}")
 
     def test_a_testing_address_with_a_path_still_matches_the_browser(self) -> None:
         self.product.sudo().testing_address = "https://Testing.Bikes.example:443/shop/"
