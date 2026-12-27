@@ -1374,10 +1374,18 @@ class BedLanes(Lanes):
         if not self.store.is_release_request(generation):
             return None
         testing = self.read(Scope(lane=(target.product, target.lane), storage=False)).lane(target.product, target.lane)
-        active = testing.active
-        if active is None or active.build != target.build or active.other_image or not isinstance(active.generation, str):
+        if any(part.generation == generation for part in testing.instances):
             return None
-        return testing if self.store.passed_on_testing(target.product, active.generation) else None
+        active = testing.active
+        if (
+            active is None
+            or active.build != target.build
+            or active.other_image
+            or not isinstance(active.generation, str)
+            or not self.store.passed_on_testing(target.product, active.generation)
+        ):
+            raise Stopped("Testing isn't running this build, or it didn't pass there. Put it on Testing, then request the release.")
+        return testing
 
     def move_preview(self, target: LaneBuild, generation: str, attempt: int, witness: Witness) -> MoveResult:
         try:

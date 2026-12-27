@@ -4701,7 +4701,7 @@ class TestReleaseReviews(HttpCase):
             raise AssertionError("Acceptance did not produce a release.")
         self.assertEqual(accepted.invitation.build, BUILD)
 
-    def test_a_release_of_the_build_that_passed_on_testing_opens_without_moving_testing(self) -> None:
+    def test_a_release_opens_only_for_the_build_that_passed_on_testing_and_never_moves_it(self) -> None:
         name = str(self.product.name)
         active = self.production_source.model_copy(
             update={"lane": "testing", "container": "tested", "generation": self.reading.testing, "build": BUILD}
@@ -4743,7 +4743,8 @@ class TestReleaseReviews(HttpCase):
         ):
             with self.subTest(untested=untested):
                 row, moved = release(untested)
-                moved.assert_called_once()
+                moved.assert_not_called()
+                self.assertEqual(row.stands, Stands.FAILED)
                 self.assertNotIn("release_review", cast(dict[str, Any], row["saved_answer"] or {}))
 
     def test_same_build_from_another_testing_move_needs_a_new_review(self) -> None:

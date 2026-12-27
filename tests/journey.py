@@ -180,6 +180,7 @@ def production(api: JourneyAPI, bed: BedHost, number: int) -> dict[str, Any]:
 def release_tested(
     api: JourneyAPI, bed: BedHost, name: str, run: int, *, build: str, changes: str, source: str
 ) -> tuple[int, dict[str, Any]]:
+    move(api, name, "testing", run)
     release = api.request_release(name, run, changes, source)
     review = ticket(api.wait("tested release review", release, storage=bed.verify_archives), "release_review")
     accepted = api.accept(oid(review.get("review")), build)
@@ -196,6 +197,7 @@ def exercise(
     outside = f"https://{bed.name}.{bed.settings['guest_domain']}"
     path = str(description["health_path"])
     _, _, baseline = published_change(git, "baseline", start, odoo=odoo)
+    move(api, name, "testing", baseline)
     requested = api.request_release(name, baseline, "Start the empty Prelaunch fixture.", source)
     ready = api.wait("Prelaunch testing", requested)["release_review"]
     if not ready.get("standing_acceptance"):
