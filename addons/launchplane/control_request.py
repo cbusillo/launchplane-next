@@ -83,7 +83,7 @@ def finish_control_request(
     generation: str,
     result: ControlResult,
     verdict: Verdict,
-) -> int:
+) -> int | None:
     move, archive = result.move, result.archive
     row = control_request(env, generation)
     lock_requests(row)
@@ -121,13 +121,19 @@ def finish_control_request(
             reason = "This request already records a different control release result."
             raise Refused(reason)
         return row.ids[0]
-    stands = Stands.FAILED if move.outcome in NOT_A_SUCCESS else Stands.DONE
+    if row.cancel_asked_at and verdict is Verdict.NONE:
+        return None
+    refused = "The control release already switched." if row.cancel_asked_at and verdict is Verdict.COMMITTED else row.cancel_refused
+    stands = Stands.CANCELLED if verdict is Verdict.ABANDONED else Stands.DONE
+    if stands is Stands.DONE and move.outcome in NOT_A_SUCCESS:
+        stands = Stands.FAILED
     row.record_end(
         stands,
         {
             "answer": saved,
             "error": store.gate.clean(move.error),
             "release_verdict": verdict,
+            "cancel_refused": refused,
             "release_rollback_verified": move.outcome is Outcome.PUBLIC_CHECK_FAILED,
             "release_backup_capture": archive.facts.capture if archive is not None else False,
         },
