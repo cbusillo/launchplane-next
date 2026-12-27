@@ -153,7 +153,7 @@ class TestReleaseStart(HttpCase):
         return records(self.env, MoveRequest).search([("product_id", "=", product.id), ("run", "=", str(RUN))])
 
     def test_every_press_on_one_offer_lands_on_the_same_release(self) -> None:
-        for product in (self.bot, self.site):
+        for product, lane in ((self.bot, "production"), (self.site, "testing")):
             with self.subTest(product=product.name), self._live(product) as newest:
                 dialog, other_tab = self._open(product), self._open(product)
                 newest.assert_called_with(RequestStore.description(product).publishing_source, 77)
@@ -164,7 +164,7 @@ class TestReleaseStart(HttpCase):
                 self.assertEqual(
                     {(action["res_model"], action["res_id"]) for action in pressed}, {("launchplane.request", release.id)}
                 )
-                self.assertEqual((release.lane, release.work, release.build), ("testing", Work.MOVE, BUILD))
+                self.assertEqual((release.lane, release.work, release.build), (lane, Work.MOVE, BUILD))
                 self.assertEqual(str(release.saved_release_changes).splitlines(), [WHAT_CHANGED, "Faster search"])
                 self.assertEqual(release["asked_by_id"], self.people["admin"])
                 self.assertEqual(release["release_client_id"], product["client_id"])
