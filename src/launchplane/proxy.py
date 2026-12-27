@@ -8,7 +8,6 @@ from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
-from functools import partial
 from html.parser import HTMLParser
 from importlib.resources import files
 from ipaddress import IPv4Address
@@ -120,7 +119,6 @@ NAMED_HOST_RULE: Final = re.compile(
 INSTANCE_URL: Final = re.compile(r"http://(?P<container>[\w.-]+):(?P<port>[1-9][0-9]{0,4})")
 INSTANCE_HEADER: Final = "X-Launchplane-Instance"
 CHECK_REQUEST_SECONDS: Final = 2
-LIVE_UPDATES_PATH: Final = "/websocket/health"
 POLL_SECONDS: Final = 0.5
 HEARTBEAT_SECONDS: Final = 90
 
@@ -1063,14 +1061,10 @@ class TraefikProxy:
 
         return candidate_page
 
-    # Answers since when the site's live updates have answered too, if asked to watch them beside the page.
-    def await_steady_http(
-        self, container: str, health_path: str, port: int, *, page: bool = True, events: bool = False, since: float | None = None
-    ) -> float | None:
+    def await_steady_http(self, container: str, health_path: str, port: int, *, page: bool = True) -> None:
         now = self.clock()
         deadline = now + self.check_deadline_seconds
-        answering_since = since
-        live_since: float | None = None
+        answering_since: float | None = None
         while True:
             seconds = max(1, ceil(deadline - now)) if answering_since is None else CHECK_REQUEST_SECONDS
             result = self.request_instance(container, health_path, port, seconds=seconds)
@@ -1086,12 +1080,7 @@ class TraefikProxy:
             elif now - answering_since >= self.steady_seconds:
                 if page:
                     self.check_page(container, port, health_path, deadline)
-                return live_since
-            if events and result.succeeded:
-                live = self.request_instance(container, LIVE_UPDATES_PATH, events_port_for(port)).succeeded
-                live_since = (self.clock() if live_since is None else live_since) if live else None
-            else:
-                live_since = None
+                return
             self.sleep(POLL_SECONDS)
 
     # A fresh bot answers on the web before Discord acknowledges its new session, so waiting polls the whole heartbeat.
@@ -1120,30 +1109,24 @@ class TraefikProxy:
         command: Sequence[str] = (),
         port: int = DEFAULT_HTTP_PORT,
         *,
-        events: bool = False,
-        updated_copy: bool = False,
-        merged: bool = False,
+        data_ready: bool = False,
     ) -> None:
-        run = partial(self.host.run_in, container, list(command))
-        ran = None
-        if command and (updated_copy or merged):
+        if command and data_ready:
             # The data was complete before this process started. The registry check needs the data, not a web response.
             with ThreadPoolExecutor(max_workers=1) as checks:
-                kind = checks.submit(run)
-                live_since = self.await_steady_http(container, health_path, port, events=events)
+                kind = checks.submit(self.host.run_in, container, list(command))
+                self.await_steady_http(container, health_path, port)
                 ran = kind.result()
         else:
-            live_since = self.await_steady_http(container, health_path, port, events=events)
-        # A merged site has no copy to fall back to, so only an answer given once its page is steady refuses it.
-        if command and (ran is None or (merged and not ran.succeeded)):
-            ran = run()
-        if ran is not None and not ran.succeeded:
+            self.await_steady_http(container, health_path, port)
+            if not command:
+                return
+            ran = self.host.run_in(container, list(command))
+        if not ran.succeeded:
             raise CheckFailed(kind_check_failure(container, ran.output))
-        if events:
-            self.check_websocket(container, port, since=live_since)
 
-    def check_websocket(self, container: str, port: int, *, since: float | None = None) -> None:
-        self.await_steady_http(container, LIVE_UPDATES_PATH, events_port_for(port), page=False, since=since)
+    def check_websocket(self, container: str, port: int) -> None:
+        self.await_steady_http(container, "/websocket/health", events_port_for(port), page=False)
 
     def check_canonical(self, container: str, port: int, website_url: str, *, match_origin: bool) -> None:
         url = urlsplit(website_url)
