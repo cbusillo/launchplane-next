@@ -18,14 +18,13 @@ from . import inventory
 from .backup_work import (
     can_hand_over_closed_release,
     can_replace_with,
-    committed_release,
     failed_to_reopen,
     holds_current_data,
     release_can_retry,
     rollback_can_retry,
 )
 from .controllers import current
-from .description import product_description
+from .description import goes_offline, product_description, site_or_bot
 from .home import (
     LaneCheck,
     address_down,
@@ -36,6 +35,7 @@ from .home import (
     recovery_failed,
     request_problem,
 )
+from .people import who_acts, who_is_needed
 from .release_reviews import CHECKING_REVIEW, completed, live_invitation
 from .reports import LIVE, Product, release_hold_revision
 from .requests import MoveRequest, records
@@ -45,13 +45,17 @@ from .store import RequestStore, set_testing_hold
 
 ACTIVE = (Stands.WAITING, Stands.WORKING)
 USUAL_RESTART = timedelta(minutes=1)
-LIVE_UNKNOWN = "Launchplane can't tell which version is live."
-SITE_OFFLINE = "Site offline. Visitors see the maintenance page."
+LIVE_UNKNOWN = "Live version unknown."
+SITE_OFFLINE = "Offline. Visitors see “Back soon”."
 BOT_OFFLINE = "Bot offline."
 
 
 def is_bot(product: models.BaseModel) -> bool:
     return product_description(product.sudo()["description"]).single_instance
+
+
+def offline_line(product: models.BaseModel) -> str:
+    return f"The {site_or_bot(product)} is offline briefly." if goes_offline(product) else ""
 
 
 def eastern(value: datetime, *, show_date: bool = False) -> str:
@@ -188,21 +192,31 @@ def restart_state(row: MoveRequest) -> str:
 def restart_stage(row: MoveRequest) -> str:
     since = row.release_pause_observed_at
     if row.wait_reason and (row.overdue or row.next_actor == "Control administrator"):
-        return f"Visitors see “Back soon”. {row.wait_reason}" if since else str(row.wait_reason)
-    if not isinstance(since, datetime):
-        return "Getting ready."
-    if datetime.now(UTC).replace(tzinfo=None) - since < USUAL_RESTART:
-        return "Visitors see “Back soon” for about 20 seconds."
-    return "Visitors see “Back soon”. This is taking longer than usual."
+        return f"Visitors see “Back soon”. {waiting_line(row)}" if since else waiting_line(row)
+    slow = isinstance(since, datetime) and datetime.now(UTC).replace(tzinfo=None) - since >= USUAL_RESTART
+    return "Taking longer than usual." if slow else ""
+
+
+# An error text for an agent stays in the request's details. Everyone else reads theirs here.
+def waiting_line(row: MoveRequest) -> str:
+    if row.wait_reason == RELEASE_HELD:
+        return "Updates are paused."
+    active = row.stands in ACTIVE
+    actor = row.next_actor or (row.waiting_for if active else "")
+    reason = row.client_progress if not row.wait_reason or row.waiting_for == "Release window" else row.wait_reason
+    if active and who_acts(actor) == "agent" and (row.wait_reason or "") == (row.error or ""):
+        reason = "Stuck." if row.overdue or row.needs_operator else "Waiting."
+    needed = who_is_needed(row.env, actor)
+    return " ".join(filter(None, (str(reason), needed and f"{needed}.")))
 
 
 def restart_line(row: MoveRequest) -> str:
     state = restart_state(row)
     when = eastern(row.ended_at, show_date=True) if isinstance(row.ended_at, datetime) else ""
     lines = {
-        "running": f"Restarting. {restart_stage(row)}",
-        "stuck": "The restart got stuck. Press Restart to try again.",
-        "failed": f"The restart on {when} didn't work.",
+        "running": f"Restarting. {restart_stage(row)}".strip(),
+        "stuck": "Restart stuck. Try again.",
+        "failed": f"Restart failed {when}.",
     }
     return lines.get(state, f"Last restarted {when}.")
 
@@ -227,12 +241,13 @@ def next_release_request(row: MoveRequest) -> MoveRequest:
 def release_step(row: MoveRequest) -> str:
     step = opened_release(row)
     if next_release_request(row):
-        return "The update continues in the next request."
+        return "Continues in the next update."
     if step.get("decision") == "reject":
         return RELEASE_REJECTED
     if waiting := step.get("waiting"):
-        return f"{waiting} ({step['next_actor']})" if step.get("next_actor") else str(waiting)
-    return f"{row['release_client_id'].display_name} has the review." if step.get("review") else ""
+        needed = who_is_needed(row.env, step.get("next_actor"))
+        return f"{waiting} {needed}." if needed else str(waiting)
+    return f"Waiting for {row['release_client_id'].display_name}." if step.get("review") else ""
 
 
 def work_line(row: MoveRequest, *, serving: bool = False) -> str:
@@ -242,20 +257,16 @@ def work_line(row: MoveRequest, *, serving: bool = False) -> str:
         if row.stands == Stands.DONE and isinstance(row.ended_at, datetime):
             return f"Finished {eastern(row.ended_at, show_date=True)}. {release_step(row)}".strip()
         if isinstance(row.cancel_asked_at, datetime) and not row.cancel_refused and row.stands in ACTIVE:
-            return f"Asked to stop at {eastern(row.cancel_asked_at)}. The request has not stopped yet."
-        visible = row.sudo(flag=False)
-        reason = "Updates are paused." if visible.wait_reason == RELEASE_HELD else visible.wait_reason or visible.client_progress
-        return f"{reason} ({visible.next_actor})" if visible.next_actor else str(reason)
+            return f"Stopping since {eastern(row.cancel_asked_at)}."
+        return waiting_line(row.sudo(flag=False))
     bot = is_bot(row["product_id"])
     if not serving and isinstance(row.release_pause_observed_at, datetime):
         if bot:
-            return f"The bot has been offline since {eastern(row.release_pause_observed_at)} while it updates."
-        return f"Visitors have seen “Back soon” since {eastern(row.release_pause_observed_at)} while the site updates."
+            return f"Updating. Offline since {eastern(row.release_pause_observed_at)}."
+        return f"Updating. “Back soon” since {eastern(row.release_pause_observed_at)}."
     if row.release_switch_sent:
-        return "Checking that the bot answers." if bot else "Checking that visitors can open the site."
-    still_up = "The bot keeps running" if bot else "The site is open"
-    backup = f"{still_up} while the backup runs." if serving else "Backing up before changing versions."
-    return backup if row.release_backup_task else "Preparing the update."
+        return "Checking the bot." if bot else "Checking the site."
+    return "Backing up." if row.release_backup_task else "Preparing."
 
 
 RELEASE_STEPS = ("release_pause_observed_at", "release_backup_task", "release_switch_sent", "release_verdict")
@@ -338,22 +349,7 @@ def maintenance_request(owner: MoveRequest, latest: MoveRequest) -> MoveRequest:
     return owner
 
 
-REPLACE_THIS_BUILD = "Try a fix that keeps today's data on the practice copy. Once it passes its checks, start a hotfix."
-
-
-def offline_guidance(row: MoveRequest, *, handover: bool) -> tuple[str, bool]:
-    if handover:
-        return "No tested fix is ready. Check a fix on the practice copy first.", True
-    if not row:
-        return "Open Requests to check why production is in maintenance.", False
-    if planned(row) or (row.stands in ACTIVE and (row.work == Work.RESTART or (committed_release(row) and not row.needs_operator))):
-        return "", False
-    if not is_recovery_request(row):
-        return "Open View details to check the production request.", False
-    if recovery_failed(row) or row.needs_operator:
-        return "Open View details to check what is stopping recovery.", False
-    waiting = row.error or row.waiting_for or row.overdue
-    return ("Open View details to see what the request is waiting for." if waiting else ""), False
+REPLACE_THIS_BUILD = "Needs a fix that keeps today's data. Test it, then start a hotfix."
 
 
 def progress(row: MoveRequest, live: MoveRequest, confirmed_at: datetime | None, maintenance: bool) -> str:  # noqa: FBT001, RUF100
@@ -368,7 +364,7 @@ def progress(row: MoveRequest, live: MoveRequest, confirmed_at: datetime | None,
 def outcome_line(row: MoveRequest, live: MoveRequest, confirmed_at: datetime | None, *, maintenance: bool) -> str:
     rollback = bool(row["rollback_to_id"])
     if not is_recovery_request(row):
-        return "Production change failed." if recovery_failed(row) else ""
+        return "Update failed." if recovery_failed(row) else ""
     action = "Going back" if rollback else "Hotfix"
     if recovery_failed(row):
         previous = row["rollback_of_id"] or row["release_review_id"]["baseline_id"]
@@ -378,14 +374,12 @@ def outcome_line(row: MoveRequest, live: MoveRequest, confirmed_at: datetime | N
         if rollback and not maintenance and confirmed_at and live == previous:
             return f"Couldn't go back. {reason} The {version(live)} is still live."
         closed = rollback and maintenance and not row.release_switch_sent and failed_to_reopen(row)
-        return (
-            f"Offline. Retry the {version(previous)} or start a tested hotfix. {reason}" if closed else f"{action} failed. {reason}"
-        )
+        return f"Offline. {reason} Try again or start a hotfix." if closed else f"{action} failed. {reason}"
     if row.stands == Stands.CANCELLED:
         stopped = f"{action} stopped."
         return f"{stopped} {request_problem('Check problem', row).reason}" if cancelled_with_earlier_problem(row) else stopped
     if row.stands == Stands.DONE and live.ids == row.ids and not confirmed_at:
-        return f"{action} finished. It has not passed its public check."
+        return "Finished, but the public check hasn't passed."
     return ""
 
 
@@ -476,11 +470,8 @@ class LaneRecovery(models.Model):
             retry_label = f"the {version(pending['rollback_of_id'])}"
         elif not pending and live and fresh and fresh.serving and jobs_off(fresh) and release_can_retry(live):
             retry_label = "scheduled jobs"
-        guidance, open_testing = (
-            offline_guidance(latest, handover=handover)
-            if maintenance and not (hotfix or retry_label or retry_pending(latest))
-            else ("", False)
-        )
+        open_testing = maintenance and handover and not (hotfix or retry_label or retry_pending(latest))
+        guidance = "No tested fix yet." if open_testing else ""
         if handover and holds_current_data(closed) and not hotfix:
             guidance, open_testing = REPLACE_THIS_BUILD, True
         if not pending and not maintenance:
@@ -508,7 +499,7 @@ class SiteActions(models.Model):
         self.ensure_one()
         self.check_access("read")
         if not request or not signed_in_director():
-            message = "Only the signed-in Director can change production."
+            message = "Only the Director can do this."
             raise AccessError(message)
 
     def _production(self) -> LaneRecovery:
@@ -531,9 +522,9 @@ class SiteActions(models.Model):
         self._check_director()
         lane = self.env["launchplane.lane"].search([("product_id", "=", self.id), ("lane", "=", "testing")], limit=1)
         if not lane:
-            message = "Open Administration to check the practice copy."
+            message = "No testing site found."
             raise UserError(message)
-        return open_form("launchplane.lane", lane.ids[0], "Practice copy")
+        return open_form("launchplane.lane", lane.ids[0], "Testing")
 
     def action_hotfix(self) -> dict[str, Any]:
         return self._recovery_dialog("hotfix")
@@ -555,7 +546,6 @@ class SiteActions(models.Model):
             "csrf": current.csrf_token(),
             "decision": action,
             "live": version(live) if live and (reading.confirmed or action == "rollback") else "",
-            "bot": is_bot(self),
             "maintenance": reading.maintenance,
         }
         if action == "rollback" and (target := reading.rollback) and target.id == previous:
@@ -564,6 +554,7 @@ class SiteActions(models.Model):
                 number=live.id,
                 target=version(target),
                 copy_data=bool(product_description(target["accepted_description"]).database),
+                offline=offline_line(self),
             )
         elif action == "hotfix" and (target := reading.hotfix):
             params.update(
@@ -571,6 +562,7 @@ class SiteActions(models.Model):
                 build=target.build,
                 target=target.title,
                 hold_revision=release_hold_revision(cast(Product, self)),
+                offline="" if reading.maintenance else offline_line(self),
             )
         elif action == "stop" and reading.can_stop:
             params.update(url=f"/requests/{pending.id}/rollback/cancel", target=version(pending))
@@ -579,6 +571,6 @@ class SiteActions(models.Model):
             kind = "release" if release_can_retry(pending) else "rollback"
             params.update(url=f"/requests/{pending.id}/{kind}/retry", target=reading.retry_label)
         else:
-            message = "This action is no longer available. Reload this page."
+            message = "No longer available. Reload the page."
             raise UserError(message)
         return {"type": "ir.actions.client", "tag": "launchplane.recovery", "params": params}

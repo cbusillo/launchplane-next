@@ -27,9 +27,9 @@ DRAIN: Final = Ask(
 ALLOWS_CONNECTIONS: Final = Ask("SELECT datallowconn FROM pg_database WHERE datname = 'app';", database="postgres")
 PROOF: Final = Ask(
     """
-    SELECT json_build_array(d.oid, pg_postmaster_start_time(), s.stats_reset, s.sessions)
+    SELECT json_build_array(d.datallowconn, json_build_array(d.oid, pg_postmaster_start_time(), s.stats_reset, s.sessions))
     FROM pg_database d JOIN pg_stat_database s ON s.datid = d.oid
-    WHERE d.datname = 'app' AND NOT d.datallowconn AND current_setting('track_counts') = 'on' AND s.sessions IS NOT NULL
+    WHERE d.datname = 'app' AND current_setting('track_counts') = 'on' AND s.sessions IS NOT NULL
       AND NOT EXISTS (
           SELECT FROM pg_stat_activity
           WHERE datid = d.oid AND backend_type <> 'autovacuum worker'
@@ -41,7 +41,7 @@ PROOF: Final = Ask(
 )
 # PostgreSQL renders the database's oid and the timestamps as JSON strings and the session count as a number.
 type Proof = tuple[str, str, str | None, int]
-PROOF_ROW: Final = TypeAdapter[Proof](tuple[str, str, str | None, int])
+PROOF_ROW: Final = TypeAdapter(tuple[bool, Proof])
 
 
 class BarrierUnproven(Exception):
@@ -66,6 +66,7 @@ class BarrierReceipt(BaseModel, extra="forbid", frozen=True):
     database: str
     proof: Proof | None = None
     phase: Literal["arming", "fenced", "checked", "returning"] = "arming"
+    attempt: int | None = None
 
 
 @dataclass(frozen=True)
@@ -161,7 +162,7 @@ class ControlWriteBarrier:
             raise BarrierUnproven("PostgreSQL did not confirm the control write barrier.") from error
 
     # The command's output also carries PostgreSQL's notices, so only one whole row counts as proof.
-    def read_proof(self, database: str) -> Proof | None:
+    def read_proof(self, database: str) -> tuple[bool, Proof] | None:
         try:
             return PROOF_ROW.validate_json(self.query(database, PROOF), strict=True)
         except ValidationError:
@@ -203,11 +204,11 @@ class ControlWriteBarrier:
                 raise BarrierBusy("Another operation is changing the control write barrier.") from error
             yield
 
-    def arm(self, database: str) -> None:
+    def arm(self, database: str, attempt: int | None = None) -> None:
         with self.transition():
-            self._fence_database(database)
+            self._fence_database(database, attempt)
 
-    def _fence_database(self, database: str) -> None:
+    def _fence_database(self, database: str, attempt: int | None) -> None:
         identity = self.database_id(database)
         receipt = self.receipt()
         if receipt is None:
@@ -224,17 +225,26 @@ class ControlWriteBarrier:
         self.query(database, FENCE)
         self.query(database, DRAIN)
         proof = self.read_proof(database)
-        if proof is None:
-            raise BarrierUnproven("PostgreSQL still has an application connection, a subscription or prepared writes.")
-        self.save(receipt.model_copy(update={"phase": "fenced", "proof": proof}))
+        if proof is None or proof[0]:
+            reason = "PostgreSQL did not prove a closed database without application connections, subscriptions or prepared writes."
+            raise BarrierUnproven(reason)
+        self.save(receipt.model_copy(update={"phase": "fenced", "proof": proof[1], "attempt": attempt}))
 
-    # Arming stopped before the switch was sent, so the database goes back to how the checked candidate found it.
-    def disarm(self, database: str) -> None:
+    def disarm(self, database: str, *, fenced_attempt: int | None = None) -> None:
         with self.transition():
             receipt = self.receipt()
             if receipt is None:
+                if fenced_attempt is not None:
+                    reason = "The interrupted control switch lost its write-barrier receipt."
+                    raise BarrierUnproven(reason)
                 return
-            if receipt.phase != "arming" or receipt.database != self.database_id(database):
+            if fenced_attempt is not None:
+                if receipt.attempt != fenced_attempt:
+                    reason = "The write barrier belongs to another control release attempt."
+                    raise BarrierUnproven(reason)
+                self.verify(database, receipt)
+                self.save(receipt.model_copy(update={"phase": "arming"}))
+            elif receipt.phase != "arming" or receipt.database != self.database_id(database):
                 raise BarrierUnproven("The write barrier to lift was not the unfinished one on this control database.")
             self.query(database, UNFENCE)
             try:
@@ -242,22 +252,26 @@ class ControlWriteBarrier:
             except OSError as error:
                 raise BarrierUnproven("The unfinished write barrier could not be lifted from the sign-in door.") from error
 
-    def verify(self, database: str, receipt: BarrierReceipt | None) -> BarrierReceipt:
+    def verify(self, database: str, receipt: BarrierReceipt | None, *, allow_open: bool = False) -> tuple[BarrierReceipt, bool]:
         self.require_closed_door()
-        if (
-            receipt is None
-            or receipt.phase != "fenced"
-            or receipt.database != self.database_id(database)
-            or receipt.proof is None
-            or self.read_proof(database) != receipt.proof
-        ):
-            raise BarrierUnproven("The application database did not stay closed to writes after the switch.")
-        return receipt
+        reason = "The application database did not stay closed to writes after the switch."
+        if receipt is None or receipt.phase != "fenced" or receipt.database != self.database_id(database) or receipt.proof is None:
+            raise BarrierUnproven(reason)
+        current = self.read_proof(database)
+        if current is None or current[1] != receipt.proof or (current[0] and not allow_open):
+            raise BarrierUnproven(reason)
+        return receipt, current[0]
 
     def reopen_database(self, database: str, *, returning: bool) -> None:
         with self.transition():
-            receipt = self.verify(database, self.receipt())
-            self.query(database, UNFENCE)
+            receipt, already_open = self.verify(database, self.receipt(), allow_open=True)
+            if not already_open:
+                try:
+                    self.query(database, UNFENCE)
+                except BarrierUnproven:
+                    _, reopened = self.verify(database, receipt, allow_open=True)
+                    if not reopened:
+                        raise
             self.save(receipt.model_copy(update={"phase": "returning" if returning else "checked"}))
 
     def open_door(self, *, returned: bool) -> None:

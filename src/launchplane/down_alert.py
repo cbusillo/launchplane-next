@@ -59,23 +59,25 @@ def production_notice(
     title: str = "",
     down_for: timedelta | None = None,
 ) -> str:
-    opening = {
-        Outcome.DOWN: f"{subject} is down",
-        Outcome.HEALTHY: f"{subject} is back",
-        Outcome.STUCK: f"Launchplane can't tell whether {subject} is up",
-    }[outcome]
-    parts = [f"{opening} since {eastern_time(since, now)}."]
+    at = eastern_time(since, now)
+    parts = [
+        {
+            Outcome.DOWN: f"{subject} is down since {at}.",
+            Outcome.HEALTHY: f"{subject} is back.",
+            Outcome.STUCK: f"Can't check {subject} since {at}.",
+        }[outcome]
+    ]
     if reason:
         parts.append(reason)
     if outcome is Outcome.DOWN and title:
         if len(title) > NOTICE_TITLE_LIMIT:
             title = title[: NOTICE_TITLE_LIMIT - 1].rstrip() + "…"
         ending = "" if title.endswith((".", "!", "?", "…")) else "."
-        parts.append(f"Live version: {title}{ending}")
+        parts.append(f"Live: {title}{ending}")
     if outcome is Outcome.HEALTHY and down_for is not None:
         minutes = int(down_for.total_seconds() // 60)
         duration = "less than a minute" if minutes < 1 else f"{minutes} {'minute' if minutes == 1 else 'minutes'}"
-        parts.append(f"It was down {duration}.")
+        parts.append(f"Down {duration}.")
     return " ".join(parts)
 
 
@@ -84,8 +86,14 @@ def post_notice(webhook: str, subject: str, outcome: Outcome, *, link: str, mess
         url = urlsplit(webhook)
         if url.scheme != "https" or url.netloc not in {"discord.com", "discordapp.com"} or not url.path.startswith("/api/webhooks/"):
             return False
-        label = {Outcome.DOWN: "Down", Outcome.HEALTHY: "Recovered", Outcome.STUCK: "Cannot tell"}[outcome]
-        content = message or f"{subject} · {label}"
+        content = (
+            message
+            or {
+                Outcome.DOWN: f"{subject} is down.",
+                Outcome.HEALTHY: f"{subject} is back.",
+                Outcome.STUCK: f"Can't check {subject}.",
+            }[outcome]
+        )
         if link:
             content += f"\n{link}"
         payload = dumps({"content": content, "allowed_mentions": {"parse": []}})
@@ -182,7 +190,7 @@ def watch_once(address: str, state_path: Path, webhook: str) -> bool:
         watch, sample = saved.observe(read_door(address), time())
         save_watch(state_path, watch)
         if watch.confirmed == sample and watch.confirmed != watch.notified:
-            if not post_notice(webhook, "Launchplane public address", watch.confirmed, link=urljoin(address, CONTROL_PRODUCT_PAGE)):
+            if not post_notice(webhook, "Launchplane", watch.confirmed, link=urljoin(address, CONTROL_PRODUCT_PAGE)):
                 return False
             save_watch(state_path, replace(watch, notified=watch.confirmed))
         return True

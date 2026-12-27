@@ -100,7 +100,7 @@ class JourneyAPI:
             self.images.add(build)
         return oid(answer.get("id"))
 
-    def wait(self, step: str, number: int, *, storage: Callable[[], None] | None = None, timeout: float = 600) -> dict[str, Any]:
+    def wait(self, step: str, number: int, *, timeout: float = 600) -> dict[str, Any]:
         started = monotonic()
         prior = None
         while monotonic() < started + timeout:
@@ -118,10 +118,24 @@ class JourneyAPI:
             if phase[0] in {"failed", "cancelled", "replaced"}:
                 self.receipt.record(step, body, started=started)
                 raise RuntimeError(f"{step} ended as {phase[0]}. See the receipt.")
-            if storage:
-                storage()
             sleep(2)
         raise TimeoutError(f"Launchplane did not finish {step} in {timeout:g} seconds.")
+
+    def await_testing(self, product: str, run: int) -> dict[str, Any]:
+        deadline = monotonic() + 300
+        while monotonic() < deadline:
+            self.guard()
+            reply = self.reader.get(f"{LAUNCHPLANE_URL}/requests", timeout=30)
+            reply.raise_for_status()
+            rows = [row for group in reply.json().values() for row in group]
+            found = [
+                oid(row["id"]) for row in rows if (row["product"], row["lane"], str(row["run"])) == (product, "testing", str(run))
+            ]
+            if found:
+                return self.wait("Testing follows main", max(found))
+            sleep(5)
+        reason = "Testing did not take the merged build by itself."
+        raise TimeoutError(reason)
 
     def request_release(self, product: str, run: int, description: str, source: str) -> int:
         return self.admit(

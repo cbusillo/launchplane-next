@@ -192,7 +192,7 @@ def keep_rollback(
 ) -> int:
     with store.transaction() as env:
         if rejection is None and not is_director(env(user=actor, su=False)):
-            raise Refused("Only the signed-in Director can start a rollback.")
+            raise Refused("Only the Director can do this.")
         lock_request_key(env, digest)
         product = store.registration(env, name, registration)
         review_lock(product)
@@ -215,7 +215,7 @@ def keep_rollback(
             "Director" if rejection is None else "Client",
         )
         if target.id != target_id or (production_backup_host(product).id or 0) != reading.host_id:
-            raise Refused("Production or the earlier release changed. Check production and retry.")
+            raise Refused("The site changed. Reload the page.")
         if (refusal := store.release_refusal(product, review)) and (refusal != RELEASE_HELD or rejection is None):
             raise ReviewNotReady(refusal, "Control administrator" if refusal == RELEASE_HELD else "Director")
         if previous:
@@ -284,7 +284,7 @@ def save_hotfix_rejection(store: RequestStore, original: MoveRequest, actor: int
 
 def rollback_from_session(env: api.Environment, values: dict[str, JsonValue]) -> Reply:
     if not is_director(env):
-        return Reply(status=403, body={"error": "Only the signed-in Director can request a rollback."})
+        return Reply(status=403, body={"error": "Only the Director can do this."})
     name, number, key = values.get("product"), values.get("number"), values.get("key")
     if (
         not isinstance(name, str)
@@ -309,7 +309,7 @@ def rollback_from_session(env: api.Environment, values: dict[str, JsonValue]) ->
     except ContainerHostError, DockerException, ProxyError, RecordError, ProductError, OSError:
         return Reply(
             status=503,
-            body={"error": "Could not confirm the rollback. Retry with the same key.", "next_actor": "Control administrator"},
+            body={"error": "No answer. Try again.", "next_actor": "Control administrator"},
         )
 
 
@@ -321,7 +321,7 @@ class Rollbacks(http.Controller):
     @http.route("/lanes/<product>/production/rollback", type="http", auth="user", methods=["POST"], csrf=True)
     def rollback(self, product: str, number: str = "", **other: object) -> http.Response:
         if not signed_in_director():
-            return json_response({"error": "Only the signed-in Director can request a rollback."}, HTTPStatus.FORBIDDEN)
+            return json_response({"error": "Only the Director can do this."}, HTTPStatus.FORBIDDEN)
         if other or not number.isascii() or not number.isdecimal():
             return json_response({"error": "Name the production request being rolled back."}, HTTPStatus.UNPROCESSABLE_CONTENT)
         return forward_operation(
@@ -337,7 +337,7 @@ class Rollbacks(http.Controller):
     @http.route("/requests/<int:number>/rollback/cancel", type="http", auth="user", methods=["POST"], csrf=True)
     def cancel(self, number: int) -> http.Response:
         if not signed_in_director():
-            return json_response({"error": "Only the signed-in Director can cancel a rollback."}, HTTPStatus.FORBIDDEN)
+            return json_response({"error": "Only the Director can do this."}, HTTPStatus.FORBIDDEN)
         return cancel_request(current.env, number, forward=True, director_session=True, rollback_only=True)
 
     @http.route("/requests/<int:number>/rollback/retry", type="http", auth="user", methods=["POST"], csrf=True)

@@ -1,5 +1,5 @@
 import logging
-from contextlib import closing
+from contextlib import closing, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
@@ -32,11 +32,20 @@ from .controllers import current, json_response
 from .hosts import lane_host
 from .reports import Product
 from .requests import PREVIEW, MoveRequest, records
-from .store import EventAdmission, EventUnchanged, PreviewPaused, RequestStore, reopen_preview, reserved_previews
+from .store import (
+    EventAdmission,
+    EventUnchanged,
+    PreviewPaused,
+    Published,
+    RequestStore,
+    reopen_preview,
+    reserved_previews,
+)
 
 SECRET = Path("/run/secrets/launchplane-events/webhook")
 WAKE_INTERVAL = 30
 WAKE_RETRY = timedelta(minutes=5)
+TESTING_INTERVAL = 120
 SLEEPING_PREVIEW = "Waiting for a preview to open."
 _logger = logging.getLogger(__name__)
 
@@ -166,7 +175,7 @@ def revisit_preview_source(request: MoveRequest) -> None:
 
 
 def admit_event(
-    registry: Registry, product: str, product_id: int, source: Publisher, lane: str, publication: Publication | None
+    registry: Registry, product: str, product_id: int, source: Publisher, lane: str, publication: Published | None
 ) -> None:
     with registry.cursor() as cr:
         env = api.Environment(cr, SUPERUSER_ID, {})
@@ -267,8 +276,6 @@ def reconcile_publications(
     for change in sorted(own_changes, key=lambda row: (row.number in registered, row.number)):
         if build := open_preview_publication(registry, product, product_id, git, change, waiting):
             deliver(f"preview-{change.number}", build)
-    if build := git.testing():
-        deliver("testing", build)
     return next(iter(waiting), SLEEPING_PREVIEW if sleeping else "")
 
 
@@ -293,6 +300,59 @@ def run_wakes(registry: Registry, stopped: Event) -> None:
         except OperationalError:
             _logger.warning("Could not read pending source events. The lane worker will retry.")
         stopped.wait(WAKE_INTERVAL)
+
+
+def follow_main(registry: Registry, number: int) -> None:
+    with registry.cursor() as cr:
+        product = records(api.Environment(cr, SUPERUSER_ID, {}), Product).browse(number).exists()
+        if not product:
+            return
+        name, source = str(product.name), RequestStore.description(product).publishing_source
+    if source is None:
+        return
+    if not git_host.has_reader():
+        raise Refused("Launchplane has no GitHub App here.")
+    newest = git_host.newest_update(source, None)
+    if newest is None:
+        return
+    with suppress(EventUnchanged):
+        admit_event(registry, name, number, source, "testing", newest)
+
+
+def keep_refusal(registry: Registry, number: int, reason: str) -> None:
+    with registry.cursor() as cr:
+        product = records(api.Environment(cr, SUPERUSER_ID, {}), Product).browse(number).exists()
+        if product and (product.testing_refused or "") != reason:
+            product.testing_refused = reason
+            if reason:
+                _logger.warning("Product %s did not get its newest build on Testing. %s", number, reason)
+
+
+def keep_testing_newest(registry: Registry, stopped: Event) -> None:
+    with registry.cursor() as cr:
+        products = records(api.Environment(cr, SUPERUSER_ID, {}), Product).search([("name", "!=", CONTROL_PRODUCT)]).ids
+    for number in products:
+        if stopped.is_set():
+            return
+        reason = ""
+        try:
+            follow_main(registry, number)
+        except (GitHostError, ProductError, Refused) as error:
+            reason = str(error)
+        except (ContainerHostError, DockerException, ProxyError, OSError, RecordError, CarriesASecret) as error:
+            reason = f"The testing host or Launchplane's record could not be read ({type(error).__name__})."
+        except (ValueError, ValidationError, IntegrityError) as error:
+            reason = f"The newest build could not be checked ({type(error).__name__})."
+        keep_refusal(registry, number, reason)
+
+
+def run_testing_updates(registry: Registry, stopped: Event) -> None:
+    while not stopped.is_set():
+        try:
+            keep_testing_newest(registry, stopped)
+        except OperationalError:
+            _logger.warning("Could not read the products to keep Testing on main. The lane worker will retry.")
+        stopped.wait(TESTING_INTERVAL)
 
 
 def run_housekeeping(registry: Registry, stopped: Event) -> None:

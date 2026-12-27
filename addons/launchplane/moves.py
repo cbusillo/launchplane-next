@@ -174,7 +174,7 @@ def replay_release(env: api.Environment, asked: Asked, key: str) -> http.Respons
     return response
 
 
-def admit_request(env: api.Environment, asked: Asked, key: str) -> http.Response:
+def admit_request(env: api.Environment, asked: Asked, key: str, *, shown_build: str | None = None) -> http.Response:
     if not can_operate(env):
         return error_response("An operator is required to move this lane.", HTTPStatus.FORBIDDEN)
     if not can_work_on(env, asked.product):
@@ -193,10 +193,10 @@ def admit_request(env: api.Environment, asked: Asked, key: str) -> http.Response
         if asked.work is Work.END_MAINTENANCE:
             return error_response("Reopen production through the gated release recovery.", HTTPStatus.FORBIDDEN)
         return error_response("Production needs an accepted release.", HTTPStatus.FORBIDDEN)
-    return admit_allowed_request(env, asked, key)
+    return admit_allowed_request(env, asked, key, shown_build=shown_build)
 
 
-def admit_allowed_request(env: api.Environment, asked: Asked, key: str) -> http.Response:
+def admit_allowed_request(env: api.Environment, asked: Asked, key: str, *, shown_build: str | None = None) -> http.Response:
     actor = env.user["id"]
     try:
         asked, release_scope = name_release_request(env, asked)
@@ -212,7 +212,7 @@ def admit_allowed_request(env: api.Environment, asked: Asked, key: str) -> http.
         env.cr.rollback()
         store = RequestStore(env.registry, gate, host_id=target.id, default=target.is_default)
         try:
-            admitted = store.admit(asked, actor, key, release_scope=release_scope, agent=agent)
+            admitted = store.admit(asked, actor, key, release_scope=release_scope, agent=agent, shown_build=shown_build)
         except PreviewMoveNeedsWake as paused:
             from .preview_idle import queue_wake
 
@@ -323,8 +323,6 @@ def admit_accepted(
     hold_revision: str = "",
     closed_handover: bool = False,
 ) -> MoveRequest:
-    from .release_reviews import require_no_failed_copy
-
     pending = review_work(review, lock=True)
     if hold_revision:
         if blocker := keep_held_releases(pending)[:1]:
@@ -335,8 +333,6 @@ def admit_accepted(
     parked = pending.filtered(lambda row: closed_handover and row.stands == Stands.WAITING and can_park_held_release(row))
     if release_blocker(blockers - parked, proof.build):
         raise Refused("An operation is already waiting or working on testing or production.")
-    if not review.temporary_hotfix:
-        require_no_failed_copy(store, proof)
     parked.record_end(Stands.REPLACED)
     parked.flush_recordset(["stands"])
     replacement = store.keep_accepted(review, proof, actor)
@@ -388,12 +384,12 @@ def retry_rollback(env: api.Environment, number: int, *, director_session: bool,
     from .recovery import version
 
     if not director_session or not is_director(env):
-        return error_response("Only the signed-in Director can try the earlier version again.", HTTPStatus.FORBIDDEN)
+        return error_response("Only the Director can do this.", HTTPStatus.FORBIDDEN)
     visible = operator_request(env, number)
     if not visible:
         return error_response("Launchplane could not find the rollback.", HTTPStatus.NOT_FOUND)
     if not rollback_can_retry(visible.sudo()):
-        return error_response("The rollback is no longer waiting for another try.", HTTPStatus.CONFLICT)
+        return error_response("Nothing left to retry. Reload the page.", HTTPStatus.CONFLICT)
     if forward:
         return forward_operation(env, "cancel", {"number": number, "retry_rollback": True})
     try:
@@ -401,7 +397,7 @@ def retry_rollback(env: api.Environment, number: int, *, director_session: bool,
             row = records(transaction, MoveRequest).browse(number)
             lock_requests(row)
             if not rollback_can_retry(row) or not try_lane_turn(transaction, str(row.product), str(row.lane)):
-                return error_response("The rollback is no longer waiting for another try.", HTTPStatus.CONFLICT)
+                return error_response("Nothing left to retry. Reload the page.", HTTPStatus.CONFLICT)
             address = web_address_of(str(row.product), str(row.lane))
             route = lanes.read(ROUTES_ONLY).proxy.route_of(address)
             if (
@@ -410,16 +406,14 @@ def retry_rollback(env: api.Environment, number: int, *, director_session: bool,
                 or not is_loaded_as_written(route)
                 or route.installed_by.partition(" ")[0] != row.generation
             ):
-                return error_response("Refresh the production lane before trying the earlier version.", HTTPStatus.CONFLICT)
+                return error_response("The site changed. Reload the page.", HTTPStatus.CONFLICT)
             label = f"the {version(row['rollback_of_id'])}"
             host.read_secrets()
             if (reason := lanes.abandon(str(row.product), str(row.lane), str(row.generation))) and not row.cancel_refused:
                 row.cancel_refused = store.gate.clean(reason)
             store.cancel_locked(row, env.user["id"])
     except ContainerHostError, DockerException, ProductError, ProxyError, RecordError, OSError:
-        return error_response(
-            "Launchplane couldn't queue the retry. Open View details to check the request.", HTTPStatus.SERVICE_UNAVAILABLE
-        )
+        return error_response("Couldn't start. See Details.", HTTPStatus.SERVICE_UNAVAILABLE)
     return json_response(
         {
             "request": number,
@@ -433,28 +427,28 @@ def release_retry_refusal(store: RequestStore, row: MoveRequest) -> str | None:
     from .rollback import read_production
 
     if not try_lane_turn(row.env, str(row.product), str(row.lane)):
-        return "The lane is still finishing its previous check. Try again in a moment."
+        return "Still finishing the last update. Try again in a minute."
     if row.stands != Stands.FAILED:
         return None
     if release_work(row, lanes=("production",)):
-        return "Production changed. Refresh the lane."
+        return "The site changed. Reload the page."
     try:
         active = read_production(row.env, row["product_id"]).active
     except ContainerHostError, DockerException, ProxyError, Refused, Stopped, ProductError, RecordError, OSError:
-        return "Could not confirm which site is serving production. Refresh the lane."
+        return "Couldn't read the site. Try again."
     if (active.generation, active.build) != (row.generation, row.build):
-        return "Production changed. Refresh the lane."
+        return "The site changed. Reload the page."
     return store.check_release(row)
 
 
 def retry_committed_release(env: api.Environment, number: int, *, director_session: bool, forward: bool = False) -> http.Response:
     if not director_session or not is_director(env):
-        return error_response("Only the signed-in Director can try this release again.", HTTPStatus.FORBIDDEN)
+        return error_response("Only the Director can do this.", HTTPStatus.FORBIDDEN)
     visible = operator_request(env, number)
     if not visible:
         return error_response("Launchplane could not find the release.", HTTPStatus.NOT_FOUND)
     if not committed_release(visible.sudo()):
-        return error_response("The release is no longer waiting for another check.", HTTPStatus.CONFLICT)
+        return error_response("Nothing left to retry. Reload the page.", HTTPStatus.CONFLICT)
     if forward:
         return forward_operation(env, "cancel", {"number": number, "retry_adoption": True})
     store = RequestStore(env.registry, Gate(process_secrets))
@@ -464,7 +458,7 @@ def retry_committed_release(env: api.Environment, number: int, *, director_sessi
         lock_lane(transaction, str(row.product), str(row.lane))
         lock_requests(row)
         if not committed_release(row):
-            return error_response("The release is no longer waiting for another check.", HTTPStatus.CONFLICT)
+            return error_response("Nothing left to retry. Reload the page.", HTTPStatus.CONFLICT)
         if row.stands == Stands.DONE:
             return json_response({"request": number, "message": "The release already finished."})
         if release_can_retry(row):
@@ -483,7 +477,7 @@ def retry_committed_release(env: api.Environment, number: int, *, director_sessi
                 }
             )
         elif row.stands != Stands.WORKING or row.needs_operator:
-            return error_response("The release is no longer waiting for another check.", HTTPStatus.CONFLICT)
+            return error_response("Nothing left to retry. Reload the page.", HTTPStatus.CONFLICT)
     return json_response(
         {"request": number, "message": "We'll check the public page again and finish this release if it passes."},
         HTTPStatus.ACCEPTED,
@@ -522,7 +516,7 @@ def late_rollback_cancel(row: MoveRequest, kept: Kept, *, committed: bool) -> ht
     from .recovery import version
 
     row = row.sudo()
-    reason = "The switch already happened." if committed else "Launchplane is past the point where it can stop the rollback."
+    reason = "It already switched." if committed else "Too late to stop."
     if kept.stands == Stands.WORKING and row.needs_operator and (earlier := row["rollback_of_id"]):
         if product_description(row["accepted_description"]).single_instance and committed:
             label = version(earlier)
@@ -538,7 +532,7 @@ def late_rollback_cancel(row: MoveRequest, kept: Kept, *, committed: bool) -> ht
 
 def cancellation_permission(env: api.Environment, row: MoveRequest, *, director_session: bool = False) -> str:
     if row["rollback_to_id"]:
-        return "" if director_session and is_director(env) else "Only the signed-in Director can cancel a rollback."
+        return "" if director_session and is_director(env) else "Only the Director can do this."
     if row.sudo()["settings_source_id"]:
         return "" if director_session and is_director(env) else "Only the signed-in Director can cancel production settings."
     if row.lane == "production" and row.work == Work.RETIRE:
