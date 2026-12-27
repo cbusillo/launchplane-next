@@ -8,9 +8,13 @@ if [[ $# != 1 || ! $requested =~ ^[0-9a-f]{40}$ ]]; then
     echo 'Supply the full tested Launchplane revision.' >&2
     exit 1
 fi
-if systemctl is-active --quiet launchplane-production-release.timer ||
-    systemctl is-active --quiet launchplane-production-release.service ||
-    [[ -e $deploy/offline-backups/pending || -e $deploy/offline-backups/activating ]]; then
+checkout_changes=$(git -C "$checkout" status --porcelain --untracked-files=all -- \
+    src deploy/odoo/production scripts/release-control)
+if [[ -n $checkout_changes ]]; then
+    echo 'Run the installed control release from its clean checkout.' >&2
+    exit 1
+fi
+if systemctl is-active --quiet launchplane-production-release.timer; then
     echo 'Finish legacy recovery and disable its release timer before using the shared control move.' >&2
     exit 1
 fi
@@ -19,7 +23,7 @@ unset DOCKER_CONTEXT
 driver_image=$(sed -n 's/^LAUNCHPLANE_ODOO_IMAGE=//p' "$deploy/.env")
 test -n "$driver_image"
 driver=(
-    docker run --rm --pull never --network host --user root
+    docker run --rm --init --pull never --network host --user root
     --mount type=bind,source=/var/run/docker.sock,target=/var/run/docker.sock
     --mount "type=bind,source=$deploy,target=/control"
     --mount "type=bind,source=$checkout/src,target=/host-source,readonly"
@@ -28,18 +32,25 @@ driver=(
     --entrypoint /venv/bin/python "$driver_image" /tool/run-control-move.py
 )
 unit=(systemd-run --quiet --wait --pipe --collect --unit=launchplane-control-move)
-if [[ -f $deploy/private/control-releases/$requested.json ]]; then
+state=$("${driver[@]}" state)
+read -r action serving <<< "$state"
+if [[ $action == resume ]]; then
+    if [[ $serving != "$requested" ]]; then
+        echo "Finish the active control release for $serving before requesting another build." >&2
+        exit 1
+    fi
     exec "${unit[@]}" "${driver[@]}" resume "$requested"
 fi
+test "$action" = start
 
-serving=$("${driver[@]}" serving)
 repository=${LAUNCHPLANE_RELEASE_REPOSITORY:-cbusillo/launchplane-next}
 git_url=${LAUNCHPLANE_RELEASE_GIT:-https://github.com/$repository.git}
 registry=${LAUNCHPLANE_RELEASE_IMAGE:-ghcr.io/$repository}
 source="$deploy/private/control-release-source.git"
 if [[ ! -d $source ]]; then git init --bare -q "$source"; fi
 export GIT_TERMINAL_PROMPT=0
-git -C "$source" fetch --no-tags "$git_url"     +refs/heads/main:refs/heads/main +refs/heads/bed-suite-passed:refs/heads/bed-suite-passed
+git -C "$source" fetch --no-tags "$git_url" \
+    +refs/heads/main:refs/heads/main +refs/heads/bed-suite-passed:refs/heads/bed-suite-passed
 checked=$(python3 "$checkout/deploy/odoo/production/bed_pass.py" --requested-build "$source" "$registry" "$requested" "$serving")
 read -r revision run attempt image <<< "$checked"
 docker pull "$image"

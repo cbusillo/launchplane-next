@@ -34,7 +34,7 @@ from launchplane.data_set import login_of
 from launchplane.docker_answers import CommandResult, ContainerHostError, ContainerHostRefused, RollbackAddonsMissing
 from launchplane.gate import Answer as GateAnswer
 from launchplane.gate import GateAddressTaken
-from launchplane.guest_backup import GuestBackupUnavailable
+from launchplane.guest_backup import GuestBackupTaskFailed, GuestBackupUnavailable
 from launchplane.host_backup import BackupRefusal
 from launchplane.instance import (
     BACK_SOON,
@@ -587,7 +587,9 @@ def test_host_control_release_uses_the_saved_backup_and_the_shared_move(monkeypa
 
 
 @pytest.mark.parametrize("interrupt_resume", [False, True])
-def test_host_control_release_recovers_a_deferred_seal(monkeypatch: pytest.MonkeyPatch, *, interrupt_resume: bool) -> None:
+def test_host_control_release_recovers_a_deferred_seal(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, interrupt_resume: bool
+) -> None:
     control, release, held, guest = host_control_fixture(monkeypatch)
     saved = ControlBackupState(task="old-task")
 
@@ -617,11 +619,26 @@ def test_host_control_release_recovers_a_deferred_seal(monkeypatch: pytest.Monke
             arm_hold_during_resume = False
 
     monkeypatch.setattr(control.proxy.host, "overlay_step", seal)
+    reread = Mock()
+    monkeypatch.setattr("launchplane.control_journal.sleep", reread)
+    journal = tmp_path / "release.json"
+    journal.write_text(
+        ControlRecord(
+            generation=GENERATION,
+            revision="a" * 40,
+            publishing_run=22,
+            publishing_attempt=1,
+            target=release.target,
+            original=release.original,
+            original_product=release.original_product,
+            registration=release.registration,
+            attempt=1,
+        ).model_dump_json()
+    )
     with pytest.raises(HostBackupWaiting) as deferred:
-        move_control_release(
-            control.lanes, release, Witness(generation=GENERATION, attempt=1, wait_for_read=Mock()), ControlBackup(saved, record)
-        )
+        move_control_release(control.lanes, release, ControlJournal(journal).witness(), ControlBackup(saved, record))
 
+    reread.assert_called_once()
     assert deferred.value.recovered
     assert control.serving == control.old
     assert (saved.reopened, saved.task) == (True, None)
@@ -699,6 +716,35 @@ def test_the_host_release_result_survives_a_lost_reply_from_the_record_writer(
     assert finish_control_request(control.lanes, recovered, held, report) == 91
     report.assert_called_once_with(reported[0])
     guest.start_backup.assert_called_once()
+
+
+def test_a_failed_host_backup_ends_its_request_on_the_serving_build(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    control, release, held, guest = host_control_fixture(monkeypatch)
+    guest.check_backup.side_effect = GuestBackupTaskFailed("The saved PBS task failed.")
+    request = ControlRecord(
+        generation=GENERATION,
+        revision="a" * 40,
+        publishing_run=22,
+        publishing_attempt=1,
+        target=release.target,
+        original=release.original,
+        original_product=release.original_product,
+        registration=release.registration,
+        backup=ControlBackupState(task="failed-task"),
+    )
+    path = tmp_path / "release.json"
+    path.write_text(request.model_dump_json())
+    publish = Mock(return_value=91)
+
+    assert finish_control_request(control.lanes, ControlJournal(path), held, publish) == 91
+    saved = ControlJournal(path).record
+    assert saved.request_id == 91
+    assert saved.result is not None
+    assert saved.result.archive is None
+    assert saved.result.move.error == "The saved PBS task failed."
+    assert saved.result.move.outcome is Outcome.CHECK_FAILED
+    assert saved.result.move.container_receiving_visitors == control.old == control.serving
+    assert not control.barrier.arm.called
 
 
 def test_a_held_host_control_release_can_be_cancelled_before_its_backup(monkeypatch: pytest.MonkeyPatch) -> None:

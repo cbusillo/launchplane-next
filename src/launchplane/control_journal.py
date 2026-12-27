@@ -1,19 +1,20 @@
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
+from time import sleep
 
 from pydantic import BaseModel, Field, field_serializer
 
-from launchplane.act import Lanes, NeedsOperator, Scope
+from launchplane.act import Lanes, NeedsOperator, Scope, Stopped, Waiting
 from launchplane.control_move import ControlBackup, ControlBackupState, ControlRelease, ControlResult, move_control_release
 from launchplane.control_release import write_control_record
-from launchplane.instance import InstanceState, LaneBuild, RunningInstance, Verdict, is_generation
+from launchplane.instance import InstanceState, LaneBuild, RunningInstance, Verdict, is_generation, web_address_of
 from launchplane.judge import is_loaded_as_written
 from launchplane.product import Product
 from launchplane.record import Event, Interrupted, Reply
-from launchplane.steps import Command, Outcome, Sent
+from launchplane.steps import Command, MoveResult, Outcome, Sent
 from launchplane.telling import Answered, Said, Witness
-from launchplane.worker import prior_commands
+from launchplane.worker import SECONDS_BEFORE_TAKING_UP_AGAIN, prior_commands
 
 
 class HostEvent(Event):
@@ -80,6 +81,7 @@ class ControlJournal:
             generation=group,
             attempt=self.record.attempt,
             write=self.sending,
+            wait_for_read=lambda: sleep(SECONDS_BEFORE_TAKING_UP_AGAIN),
             previous_commands=prior_commands(self.record.events),
         )
 
@@ -125,7 +127,12 @@ def finish_control_request(
         journal.update(attempt=record.attempt + 1)
         witness = journal.witness()
         release = ControlRelease(record.target, record.original, record.original_product, record.registration, release_permission)
-        result = move_control_release(lanes, release, witness, ControlBackup(record.backup, journal.save_backup))
+        try:
+            result = move_control_release(lanes, release, witness, ControlBackup(record.backup, journal.save_backup))
+        except Waiting:
+            raise
+        except Stopped as error:
+            result = failed_before_closing(lanes, journal, error)
         journal.update(result=result)
     verdict = confirm_control_result(lanes, journal)
     if journal.record.verdict is None:
@@ -136,6 +143,31 @@ def finish_control_request(
     request_id = publish(journal.record)
     journal.update(request_id=request_id)
     return request_id
+
+
+def failed_before_closing(lanes: Lanes, journal: ControlJournal, error: Stopped) -> ControlResult:
+    record = journal.record
+    address = web_address_of(record.target.product, record.target.lane)
+    verdict = lanes.gate(journal.witness()).verdict(address, record.generation)
+    route = lanes.proxy.read().route_of(address)
+    if (
+        verdict.verdict is not Verdict.NONE
+        or not is_loaded_as_written(route)
+        or route.in_maintenance
+        or route.sends_visitors_to != record.original.container
+    ):
+        raise error
+    move = MoveResult(
+        product=record.target.product,
+        lane=record.target.lane,
+        build=record.target.build,
+        web_address=address,
+        outcome=Outcome.CHECK_FAILED,
+        container_receiving_visitors=record.original.container,
+        data_set=record.original.data_set,
+        error=str(error),
+    )
+    return ControlResult(move, None)
 
 
 def confirm_control_result(lanes: Lanes, journal: ControlJournal) -> Verdict:

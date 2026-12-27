@@ -10,6 +10,7 @@ from launchplane.instance import RunningInstance
 RECEIPT_PREFIX = "LAUNCHPLANE-CONTROL "
 history_script = """
 from odoo import fields
+from launchplane.worker import NOT_A_SUCCESS
 
 product = env["launchplane.product"].browse(input_args["registration"]).exists()
 outcome = input_args["result"]
@@ -20,7 +21,7 @@ if not product or product.name != "launchplane" or (move["product"], move["lane"
 
 answer = dict(move, revision=input_args["revision"], publishing_attempt=input_args["publishing_attempt"],
               control_backup=archive["name"] if archive else None)
-if archive:
+if archive and move["outcome"] in ("switched", "public check failed"):
     facts = archive["facts"]
     answer["control_snapshot"] = "lp-" + (facts.get("capture") or facts["generation"])
 requests = env["launchplane.request"]
@@ -35,7 +36,7 @@ else:
         "generation": input_args["generation"], "product": product.name, "product_id": product.id,
         "lane": "production", "build": move["build"], "accepted_build": move["build"],
         "accepted_description": input_args["original_product"], "run": str(input_args["publishing_run"]),
-        "work": "moving", "stands": "done" if move["outcome"] == "switched" else "failed",
+        "work": "moving", "stands": "failed" if move["outcome"] in NOT_A_SUCCESS else "done",
         "ended_at": fields.Datetime.now(), "asked_by": "Launchplane control host",
         "release_original": input_args["original"]["container"], "release_verdict": input_args["verdict"],
         "release_rollback_verified": move["outcome"] == "public check failed",

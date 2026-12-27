@@ -3,6 +3,9 @@ import json
 import re
 import shlex
 import sys
+from collections.abc import Generator
+from contextlib import contextmanager
+from fcntl import LOCK_EX, LOCK_NB, flock
 from pathlib import Path
 
 import docker
@@ -20,11 +23,26 @@ from launchplane.odoo import SERVER
 from launchplane.product import Product
 from launchplane.proxy import PROXY_NAME, TraefikProxy
 from launchplane.record import RELEASE_HELD
+from launchplane.worker import NOT_A_SUCCESS
 
 DEPLOYMENT = Path("/control")
 LANE = (PRODUCT, "production")
 ADDRESS = web_address_of(*LANE)
-ADDONS = "/odoo/odoo/addons,/odoo/addons,/opt/project/addons,/opt/extra_addons"
+REQUEST = DEPLOYMENT / "private" / "control-release.json"
+
+
+@contextmanager
+def control_turn() -> Generator[None]:
+    legacy = DEPLOYMENT / "offline-backups"
+    with (legacy / "release.lock").open("a") as release, (legacy / "upgrade.lock").open("a") as upgrade:
+        try:
+            flock(release, LOCK_EX | LOCK_NB)
+            flock(upgrade, LOCK_EX | LOCK_NB)
+        except BlockingIOError:
+            raise NeedsOperator("Another control release or data operation holds the installed control state.") from None
+        if any((legacy / phase).exists() for phase in ("pending", "activating")):
+            raise NeedsOperator("Finish the installed legacy recovery before using the shared control move.")
+        yield
 
 
 def control_proxy(host: ContainerHost) -> TraefikProxy:
@@ -90,7 +108,7 @@ def begin_control(host: ContainerHost, proxy: TraefikProxy, request: Path, args:
         reason = "The staged control image does not match the exact qualified publication."
         raise NeedsOperator(reason)
     description = read_control_script(original)
-    installed = shell_output(host, original.container, [SERVER, "shell", f"--addons-path={ADDONS}", "--no-http"], description)
+    installed = shell_output(host, original.container, [SERVER, "shell", "--no-http", "--log-level=error"], description)
     product = Product.model_validate(installed["description"])
     target = LaneBuild(
         product=PRODUCT,
@@ -160,13 +178,20 @@ def launch(host: ContainerHost, proxy: TraefikProxy, request: Path, origin: str)
         value = shell_output(host, result.move.container_receiving_visitors, shell, history_script, payload)
         return int(value["request"])
 
-    return finish_control_request(lanes, journal, release_permission, publish)
+    number = finish_control_request(lanes, journal, release_permission, publish)
+    if journal.record.result is None:
+        raise NeedsOperator("The release record does not identify the result.")
+    move = journal.record.result.move
+    sys.stdout.write(f"Control release request {number}: {move.outcome}. Serving {move.container_receiving_visitors}.\n")
+    if move.error:
+        sys.stderr.write(move.error + "\n")
+    return int(move.outcome in NOT_A_SUCCESS)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run or resume the requested release on an adopted control host.")
     subcommands = parser.add_subparsers(dest="action", required=True)
-    subcommands.add_parser("serving")
+    subcommands.add_parser("state")
     start = subcommands.add_parser("start")
     for name in ("revision", "serving", "image"):
         start.add_argument(name)
@@ -180,24 +205,29 @@ def main() -> None:
     )
     try:
         proxy = control_proxy(host)
-        if args.action == "serving":
-            sys.stdout.write(revision_of(host, currently_serving(host, proxy)) + "\n")
+        if args.action == "state":
+            pending = ControlJournal(REQUEST).record if REQUEST.is_file() else None
+            if pending is not None and pending.request_id is None:
+                sys.stdout.write(f"resume {pending.revision}\n")
+            else:
+                serving = revision_of(host, currently_serving(host, proxy))
+                sys.stdout.write(f"start {serving}\n")
             return
         if not re.fullmatch(r"[0-9a-f]{40}", args.revision):
             parser.error("Request the full tested control revision.")
-        directory = DEPLOYMENT / "private" / "control-releases"
-        directory.mkdir(mode=0o700, exist_ok=True)
-        path = directory / f"{args.revision}.json"
-        if args.action == "start":
-            if any(ControlJournal(entry).record.request_id is None for entry in directory.glob("*.json")):
-                parser.error("Finish the existing control release before requesting another build.")
-            if path.exists():
-                parser.error("Resume the recorded request for this build.")
-            begin_control(host, proxy, path, args)
-        host.connect_guest_backup = backup_binding
-        settings = json.loads((DEPLOYMENT / "private/production-sign-in.json").read_text())
-        request = launch(host, proxy, path, settings["web_base_url"].removeprefix("https://"))
-        sys.stdout.write(f"Control release request {request}.\n")
+        with control_turn():
+            active = ControlJournal(REQUEST).record if REQUEST.is_file() else None
+            pending = active is not None and active.request_id is None
+            if args.action == "start":
+                if pending:
+                    parser.error("Finish the existing control release before requesting another build.")
+                begin_control(host, proxy, REQUEST, args)
+            elif active is None or active.revision != args.revision:
+                parser.error("The active control release changed. Read it again from the host.")
+            host.connect_guest_backup = backup_binding
+            settings = json.loads((DEPLOYMENT / "private/production-sign-in.json").read_text())
+            status = launch(host, proxy, REQUEST, settings["web_base_url"].removeprefix("https://"))
+            raise SystemExit(status)
     except RefreshWaiting as error:
         raise SystemExit(f"{error}\nNext actor is {error.actor}.") from None
     except Stopped as error:
