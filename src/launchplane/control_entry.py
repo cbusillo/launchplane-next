@@ -314,12 +314,13 @@ def main() -> None:
         return
     host: ContainerHost | None = None
     try:
-        host = ContainerHost(
+        connected = ContainerHost(
             docker.DockerClient(base_url="unix:///var/run/docker.sock", version=DOCKER_API_VERSION, timeout=ANSWER_TIMEOUT_SECONDS),
             "/var/run/docker.sock",
             storage_root="/srv/launchplane/data",
         )
-        run_entry(host, args)
+        host = connected
+        run_entry(connected, args)
     except (BarrierUnproven, Stopped, CouldNotPutBack, OSError, ValueError, *HOST_RETRY) as error:
         recorded = host.secrets_seen() if host is not None else frozenset[str]()
         reason = cleaned(str(error), recorded)
