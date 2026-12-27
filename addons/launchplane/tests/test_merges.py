@@ -196,7 +196,7 @@ class TestMerges(TransactionCase):
         self.host.change.return_value = replace(CHANGE, readiness=MergeReadiness.BEHIND)
         with patch.object(merges, "merge_host", side_effect=NoMergeKey) as host:
             result = merges.prepare_client_review(admin, PRODUCT, CHANGE.number)
-        host.assert_called_once_with(SOURCE.repository)
+        host.assert_called_once_with(SOURCE.repository, "checks")
         self.assertIsNone(result.review)
         self.assertEqual(result.next_actor, "Change author")
         self.assertTrue(self._open_review())

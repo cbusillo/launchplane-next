@@ -80,7 +80,7 @@ services:
       - *host_backups
       - ./private/alerts:/run/secrets/launchplane-alerts:ro
       - *reader
-      - ./private/merge-fixture:/run/launchplane/merge-fixture:ro
+      - ./private/merge-fixture:/run/launchplane/merge:ro
     env_file:
       - path: ./private/registry.env
         required: false

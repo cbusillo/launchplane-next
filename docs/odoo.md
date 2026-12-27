@@ -106,7 +106,7 @@ For artifact lookups, previews and event intake, mount the existing GitHub App i
 
 ### Ask a Client about a change
 
-Open `/products/changes`, enter the product and change number, and choose **Ask Client**. This works on production for every registered product with a publisher and a separate Client. Launchplane reads the change with its read-only GitHub App and takes the repository from the product's description. That App can't read the tests of a change that is behind the default branch, so the worker reads them with the merge App below. Without that App, update the change before asking. A change that edits files in `.github/workflows` is refused before the Client is asked, because Launchplane isn't allowed to merge it. If the repository was renamed, correct the publisher first.
+Open `/products/changes`, enter the product and change number, and choose **Ask Client**. This works on production for every registered product with a publisher and a separate Client. Launchplane reads the change with its read-only GitHub App and takes the repository from the product's description. That App can't read the tests of a change that is behind the default branch, so the worker reads them with the merge App below. Without that App, update the change before asking. A change that edits files in `.github/workflows` is refused before the Client is asked, because Launchplane isn't allowed to merge it. The publisher must spell the repository exactly as GitHub does, so correct it after a rename.
 
 ### Merge a change
 
@@ -114,12 +114,14 @@ Open `/products/changes` and enter the product and change number. The page asks 
 
 Launchplane merges a repository only when exactly one registered product names it as its publisher. The control product never qualifies. Merges without a Client, with a written reason, need [Prelaunch](../README.md#words), or a website with preview lanes only whose Client is the Director.
 
-**On production,** the merge App is **Launchplane Merge**. Put its numeric App ID in `deploy/odoo/private/merge-app/app-id`, its numeric installation ID in `installation-id` and its signing key in `private-key.pem`. Give the worker user read access and keep them private. Only production's worker mounts that folder. For each request the worker asks GitHub for a short-lived token limited to that one repository. The token can write contents and pull requests, and read actions, administration, checks and statuses. Without the key, the page says that Launchplane can't merge.
+**On production,** the merge App is **Launchplane Merge**. Put its numeric App ID in `deploy/odoo/private/merge-app/app-id`, its numeric installation ID in `installation-id` and its signing key in `private-key.pem`. Give the worker user read access and keep them private. Only production's worker mounts that folder, in place of a test bed's. For each request the worker asks GitHub for a short-lived token limited to that one repository. The token can write contents and pull requests, and read actions, administration, checks and statuses. Without the key, the page says that Launchplane can't merge.
 
 For each new product:
 
 1. The Director installs the App on that repository.
 2. An agent adds the App to the bypass list of the two rulesets that stop anyone else from updating the default branch: **Only the owner and automation update the default branch** and **Only the owner and automation change branches**. Leave **Code-owner review for DIRECTION.md** and the classic branch protection as they are. The second ruleset also covers deleting the merged branch.
+
+This fits a default branch with classic protection. A repository with rulesets only can't merge through Launchplane yet, because that check needs an empty bypass list.
 
 **On a test bed,** `deploy/odoo/private/merge-fixture/installation-token` holds a short-lived installation token restricted to the product's disposable repository. A bed never gets the App's key. The bed watch controls edits to the fixture's default branch and change targets.
 

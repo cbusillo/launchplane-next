@@ -53,16 +53,17 @@ def reader_directory() -> Path:
     return Path(os.environ.get("LAUNCHPLANE_READER_DIRECTORY", "/run/launchplane/reader"))
 
 
-MERGE_APP: Final = Path("/run/launchplane/merge-app")
-MERGE_TOKEN: Final = Path("/run/launchplane/merge-fixture/installation-token")
+MERGE_CREDENTIAL: Final = Path("/run/launchplane/merge")
+type Access = Literal["build", "events", "comment", "checks", "merge"]
 
 
-def app_client(repository: str, access: Literal["build", "events", "comment", "merge"]) -> GitHub[AppInstallationAuthStrategy]:
-    folder = MERGE_APP if access == "merge" else reader_directory()
+def app_client(repository: str, access: Access) -> GitHub[AppInstallationAuthStrategy]:
+    folder = MERGE_CREDENTIAL if access in ("checks", "merge") else reader_directory()
     permissions: dict[str, AppPermissionsType] = {
         "build": {"actions": "read"},
         "events": {"actions": "read", "pull_requests": "read", "contents": "read"},
         "comment": {"pull_requests": "write"},
+        "checks": {"contents": "read", "pull_requests": "read", "checks": "read", "statuses": "read"},
         "merge": {
             "contents": "write",
             "pull_requests": "write",
@@ -597,11 +598,11 @@ class CheckedChange:
     publication: Publication
 
 
-def merge_client(repository: str) -> GitHub[Any]:
-    if (MERGE_APP / "private-key.pem").exists():
-        return app_client(repository, "merge")
+def merge_client(repository: str, access: Access) -> GitHub[Any]:
+    if (MERGE_CREDENTIAL / "private-key.pem").exists():
+        return app_client(repository, access)
     try:
-        token = MERGE_TOKEN.read_text().strip()
+        token = (MERGE_CREDENTIAL / "installation-token").read_text().strip()
     except OSError:
         token = ""
     if not token:
@@ -619,8 +620,8 @@ def explain_failed_reads() -> Generator[None]:
 
 def repository_id(client: GitHub[Any], repository: str) -> int:
     found = client.request("GET", f"/repos/{repository}").json()  # pyright: ignore[reportUnknownMemberType]
-    if found["full_name"].casefold() != repository.casefold():
-        raise MergeRefused(f"{repository} is now {found['full_name']}. Correct the publisher in the product's description.")
+    if found["full_name"] != repository:
+        raise MergeRefused(f"GitHub names this repository {found['full_name']}, not {repository}. Correct the product's publisher.")
     return int(found["id"])
 
 
@@ -633,13 +634,13 @@ def review_host(repository: str, known_id: int | None = None) -> Generator[Merge
 
 
 def refusal_status(error: GitHubException) -> int | None:
-    refusal = cast(RequestError[Exception], error).exc if isinstance(error, RequestError) else error
+    refusal = cast(Any, error).exc if isinstance(error, RequestError) else error
     return refusal.response.status_code if isinstance(refusal, RequestFailed) else None
 
 
 @contextmanager
-def merge_host(repository: str) -> Generator[MergeHost]:
-    with explain_failed_reads(), merge_client(repository) as client:
+def merge_host(repository: str, access: Access = "merge") -> Generator[MergeHost]:
+    with explain_failed_reads(), merge_client(repository, access) as client:
         try:
             identity = RepositoryIdentity(repository=repository, repository_id=repository_id(client, repository))
         except GitHubException as error:

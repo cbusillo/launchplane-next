@@ -632,7 +632,7 @@ def read_checks(env: api.Environment, product: str, number: int, head: str) -> R
         row, source = change_source(env, product, internal=False)
         if not is_enrolled(env, row, source):
             raise NoMergeKey
-        with merge_host(source.repository) as host:
+        with merge_host(source.repository, "checks") as host:
             change = host.change(number)
             if change.head == head and host.checks_passed(change):
                 return Result("passed", "", status=HTTPStatus.OK)

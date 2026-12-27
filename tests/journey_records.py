@@ -127,7 +127,7 @@ from pathlib import Path
 from githubkit import GitHub
 from githubkit.exception import RequestFailed
 
-path = Path("/run/launchplane/merge-fixture/installation-token")
+path = Path("/run/launchplane/merge/installation-token")
 with GitHub(path.read_text().strip(), timeout=30, http_cache=False, auto_retry=False) as client:
     try:
         response = client.request("DELETE", "/installation/token")

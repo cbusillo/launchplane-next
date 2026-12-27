@@ -101,15 +101,13 @@ def merge_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     (tmp_path / "private-key.pem").write_bytes(key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()))
     (tmp_path / "app-id").write_text(str(uuid4().int % 10**9))
     (tmp_path / "installation-id").write_text("12")
-    monkeypatch.setattr("launchplane.git_host.MERGE_APP", tmp_path)
-    monkeypatch.setattr("launchplane.git_host.MERGE_TOKEN", tmp_path / "absent")
+    monkeypatch.setattr("launchplane.git_host.MERGE_CREDENTIAL", tmp_path)
     return tmp_path
 
 
+@pytest.mark.usefixtures("merge_app")
 @pytest.mark.parametrize("installed", [True, False])
-def test_a_merge_asks_for_one_repository_and_never_for_workflow_access(
-    installed: bool, merge_app: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_a_merge_asks_for_one_repository_and_never_for_workflow_access(installed: bool, monkeypatch: pytest.MonkeyPatch) -> None:
     grants: list[dict[str, Any]] = []
     refusal = {"message": "The repository is not accessible to the installation.", "documentation_url": "https://docs.github.com"}
     repository = {
@@ -134,8 +132,11 @@ def test_a_merge_asks_for_one_repository_and_never_for_workflow_access(
         with merge_host(FIXTURE.repository) as host:
             assert (host.identity, host.target) == (FIXTURE, "main")
     else:
-        with pytest.raises(MergeRefused, match=f"can't reach {FIXTURE.repository}"), merge_host(FIXTURE.repository) as host:
-            assert host is None
+        with pytest.raises(MergeRefused, match=f"can't reach {FIXTURE.repository}"):
+            merge_host(FIXTURE.repository).__enter__()
+    if installed:
+        with merge_host(FIXTURE.repository, "checks"):
+            assert "write" not in grants.pop()["permissions"].values()
     [grant] = grants
     assert grant["repositories"] == ["site"]
     assert {name for name, level in grant["permissions"].items() if level == "write"} == {"contents", "pull_requests"}
@@ -144,8 +145,8 @@ def test_a_merge_asks_for_one_repository_and_never_for_workflow_access(
 
 def test_without_a_merge_key_nothing_can_merge(merge_app: Path) -> None:
     (merge_app / "private-key.pem").unlink()
-    with pytest.raises(NoMergeKey), merge_host(FIXTURE.repository) as host:
-        assert host is None
+    with pytest.raises(NoMergeKey):
+        merge_host(FIXTURE.repository).__enter__()
 
 
 def test_a_review_reads_its_repository_with_the_read_only_app_and_keeps_its_identity(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -168,8 +169,8 @@ def test_a_review_reads_its_repository_with_the_read_only_app_and_keeps_its_iden
     with pytest.raises(GitHostError, match="different change"), review_host(FIXTURE.repository, FIXTURE.repository_id) as host:
         host.review_body(1, BASE)
     assert set(asked) == {(FIXTURE.repository, True)}
-    repository["full_name"] = "fixture/renamed"
-    with pytest.raises(MergeRefused, match="fixture/renamed"), review_host(FIXTURE.repository):
+    repository["full_name"] = "Fixture/Site"
+    with pytest.raises(MergeRefused, match="Fixture/Site"), review_host(FIXTURE.repository):
         pytest.fail("A renamed repository opened a review.")
 
 
