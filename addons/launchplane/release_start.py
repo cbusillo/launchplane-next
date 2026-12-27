@@ -121,14 +121,16 @@ def planned_release(product: Product, build: str) -> datetime | None:
     return at if at > now else None
 
 
-def waits_after_press(product: Product, row: MoveRequest) -> datetime | None:
-    if not is_unopened_release(row):
+# The worker sets the time when it picks the release up. Until then this tells it by the same rule.
+def waits_until(product: Product, row: MoveRequest) -> datetime | None:
+    if row.stands != Stands.WAITING or row.lane != "production" or row["attempt_ids"]:
         return None
+    now = datetime.now(UTC)
     try:
-        at = planned_release(product, str(row.build))
+        at = planned_release(product, str(row.build)) if is_unopened_release(row) else RequestStore.next_release_at(row.sudo(), now)
     except Refused:
         return None
-    return at.replace(tzinfo=None) if at else None
+    return at.replace(tzinfo=None) if at and at > now else None
 
 
 def describe_press(product: Product, build: str, *, running: bool) -> str:

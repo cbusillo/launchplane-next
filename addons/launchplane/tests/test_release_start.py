@@ -847,7 +847,12 @@ class TestReleaseStart(HttpCase):
             pressed = self._box(self.bot)
             self.assertIn(eastern(opens, show_date=True), pressed["site_release_line"])
             self.assertTrue(pressed["site_release_cancel"])
-            self.assertIsNone(home.move_surface(release))
+            surface = home.move_surface(release)
+            self.assertEqual(surface and surface.label, "Scheduled")
+            release.write({"waiting_for": "Launchplane", "error": "Checking it on fresh data."})
+            checking = self._box(self.bot)
+            self.assertTrue(checking["site_release_cancel"])
+            self.assertNotEqual(checking["site_release_line"], pressed["site_release_line"])
             self._scheduled(opens)
             self.assertEqual(self._box(self.bot)["site_release_line"], pressed["site_release_line"])
             release.write({"release_review_id": False, "waiting_for": False, "retry_at": False, "error": False})
@@ -902,3 +907,16 @@ class TestReleaseStart(HttpCase):
             with self.subTest(stands=stands, verdict=verdict):
                 returned = self._went_back(self.bot, stands=stands, release_verdict=verdict)
                 self.assertFalse(release_start.build_left(returned))
+
+    def test_an_interrupted_release_queued_again_never_claims_to_go_live_during_business_hours(self) -> None:
+        opens = datetime.now(UTC).replace(microsecond=0) + timedelta(hours=3)
+        with self._live(self.bot):
+            self._press(self._open(self.bot))
+        release = self._releases(self.bot)
+        release.release_review_id = self._review(product_id=self.bot.id, client_id=self.bot["client_id"].id, decision="accept")
+        with patch.object(ReleaseReview, "_release_at", return_value=opens):
+            queued = RequestStore.replace_release(release)
+            release.record_end(Stands.REPLACED)
+            box = self._box(self.bot)
+        self.assertEqual(box["site_release_request"], queued.id)
+        self.assertIn(eastern(opens, show_date=True), box["site_release_line"])

@@ -27,7 +27,7 @@ from .recovery import (
     work_line,
 )
 from .release_reviews import CHECKING_ON_FRESH_DATA, bullets
-from .release_start import can_still_answer, waits_after_press
+from .release_start import can_still_answer, waits_until
 from .release_state import UNDER_WAY, ReleaseState, Stage, recorded_time, release_state, tell_release, waits_for_resume
 from .reports import Product
 from .requests import MoveRequest, is_unopened_release, records
@@ -95,7 +95,7 @@ def can_cancel_release(row: MoveRequest) -> bool:
 # The hours apply from the press, before the acceptance is recorded and the time is set.
 def followed_state(product: Product, review: ReleaseReview, row: MoveRequest) -> ReleaseState:
     state = release_state(review, row.sudo())
-    if state.stage == Stage.GOING and (at := waits_after_press(product, row)):
+    if state.stage == Stage.GOING and (at := waits_until(product, row)):
         return ReleaseState(Stage.SCHEDULED, at)
     return state
 
@@ -143,7 +143,7 @@ def follow_release(product: Product) -> ReleaseBox | None:
         return None
     changes = str(review.changes if review and not review.temporary_hotfix else row.sudo()["saved_release_changes"] or "")
     details = row.browse() if question else row
-    can_cancel = can_cancel_release(row) and (state.stage == Stage.SCHEDULED or not is_unopened_release(row))
+    can_cancel = can_cancel_release(row) and bool(waits_for_release_window(row) or waits_until(product, row))
     return ReleaseBox(state.stage, line, kept_old, can_cancel, bullets(without_form_words(changes)), details)
 
 
