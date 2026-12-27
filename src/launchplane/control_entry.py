@@ -4,6 +4,7 @@ import re
 import shlex
 import sys
 from dataclasses import dataclass
+from os import EX_TEMPFAIL
 from pathlib import Path
 from socket import gethostname
 from typing import Final
@@ -324,7 +325,7 @@ def main() -> None:
         reason = cleaned(str(error), recorded)
         retry, actor = next_action(error)
         sys.stderr.write(f"{reason} Next actor is {actor}.\n")
-        raise SystemExit(75 if retry else 1) from None
+        raise SystemExit(EX_TEMPFAIL if retry else 1) from None
     finally:
         if host is not None:
             host.close()

@@ -1,4 +1,5 @@
 import json
+from os import EX_TEMPFAIL
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -58,7 +59,7 @@ def test_control_unit_retries_a_transient_host_failure(tmp_path: Path, error: Ex
         pytest.raises(SystemExit) as failure,
     ):
         control_entry.main()
-    assert failure.value.code == 75
+    assert failure.value.code == EX_TEMPFAIL
 
 
 def test_refused_cleanup_does_not_replace_the_saved_control_result() -> None:
