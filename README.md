@@ -94,7 +94,7 @@ Home reads the file again on refresh and compares its subject with the serving p
 
 A build that passed the full suite is Launchplane's only ordinary self-release. Use the installed offline recovery for an emergency on the recorded image. Adopting the gated move ends this release path. As part of adoption, run `systemctl disable --now launchplane-production-release.timer` so that a newer qualified build never upgrades production outside the gated move. The move to checked snapshots and PBS backups of the control LXC follows TK's stage 1. [Control backup transition](https://github.com/cbusillo/direction/issues/194#issuecomment-7465689406)
 
-From a clean checkout carrying the release tooling, run `sudo ./scripts/enable-production-release` once on the installed guest. The guest reads public GitHub run and job results without a credential. The publishing job records the digest for its successful attempt. Launchplane pulls it by digest and checks the image labels against that run, attempt and commit. The container package `ghcr.io/cbusillo/launchplane-next` needs public visibility after its first publish.
+For a guest still using the legacy path, run `sudo ./scripts/enable-production-release` once from a clean checkout carrying the release tooling. The guest reads public GitHub run and job results without a credential. The publishing job records the digest for its successful attempt. Launchplane pulls it by digest and checks the image labels against that run, attempt and commit. The container package `ghcr.io/cbusillo/launchplane-next` needs public visibility after its first publish.
 
 The Launchplane seat turns off the scheduled start and installs the Studio launcher from the clean landed checkout under its existing lock. The launcher checks the GitHub results before booking any beds. Each Studio run takes one host booking before allocation and holds it through the last verified retirement. The runner builds a clean image template once from the tested commit. The runner balances the remaining ordinary cases by module into two batches using the available case timings. Untimed cases still join the run. Each scenario marked `isolated_bed` keeps its own group. Two workers take the longest remaining batch or isolated group and give each a fresh pair. The template carries images and packages. Each pair sets up its own database, credentials and fixtures. Before setup, the runner waits up to 30 seconds for both guests to answer SSH from the runner and prove their allocation. A test group that fails before its first test starts gets one fresh pair after verified retirement. A final group failure stops new groups while active groups finish.
 
@@ -171,6 +171,19 @@ The stopped-container path requires this version of the installed updater. An ol
 For emergency recovery, stop `launchplane-production-release.timer` and let any active release finish or use its pending upgrade recovery. The recorded production revision is in the installed `deploy/odoo/.env`. The first-install command can be rerun from that revision. The existing Compose stack and `upgrade-offline` remain available on the guest. Restoring earlier Live data requires the Director's decision.
 
 If the signed-out write check closes the door, repair the door with the timer stopped. In the upgrade directory named by `offline-backups/activating`, clear `door-rejected` and use its `serving-image` with `./upgrade-offline`. This repeats the signed-out check on the current data.
+
+### Start a qualified release on the adopted control host
+
+The Launchplane seat owns production adoption. After [adopting and checking the control lane](docs/copying.md#copying-a-lanes-data), use an installed checkout and serving image that both carry `launchplane.control_entry`, the qualified release driver. From `/opt/launchplane-odoo/deploy/odoo`, finish any pending legacy recovery and disable its timer before enabling the boot service.
+
+```sh
+sudo systemctl disable --now launchplane-production-release.timer
+sudo install -m 0644 production/launchplane-control-move.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now launchplane-control-move.service
+```
+
+For the adoption rehearsal, run `sudo ./production/control-move MAIN_COMMIT` on the disposable guest. Use the full commit ID from its suite receipt. The command checks the publication, saves the Odoo request and starts the service. Boot resumes a saved request. Run the same command after an interruption to continue that request. Read the result with `journalctl -u launchplane-control-move.service`.
 
 ### Send the release email
 
