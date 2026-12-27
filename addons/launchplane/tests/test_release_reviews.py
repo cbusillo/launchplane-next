@@ -790,6 +790,7 @@ class TestReleaseReviews(HttpCase):
         held = model.browse(self.store.admit(asked, self.env.uid, "first-live-held", agent=True).id)
         self._open_release(held, reading)
         self.assertEqual((held.stands, held["saved_error"]), (Stands.FAILED, RELEASE_HELD))
+        self.assertEqual(held["saved_answer"]["release_review"]["next_actor"], "Control administrator")
         self.assertFalse(
             records(self.env, ReleaseReview).search(
                 [("product_id", "=", self.product.id), ("production_use", "=", FIRST_LIVE_RELEASE)]
@@ -1150,7 +1151,10 @@ class TestReleaseReviews(HttpCase):
     def test_a_release_ends_when_production_changed_before_it_opened(self) -> None:
         waiting = self._wait_to_open()
         self._put_a_newer_build_in_production()
+        with cast(TestCase, self).assertRaisesRegex(Refused, str(waiting.id)):
+            self._request_release_again("after-the-change")
         self._check_it_ends_unread(waiting)
+        self.assertNotEqual(self._request_release_again("once-it-ended"), waiting)
 
     def test_a_release_never_opens_over_a_later_retirement(self) -> None:
         self.product.with_user(self._director()).write({"production_use": PRELAUNCH})
