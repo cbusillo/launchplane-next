@@ -65,6 +65,7 @@
     </template>
 
     <template id="release_window" name="Answer a release in its own window">
+        <t t-set="title" t-value="reviews and reviews[0].product_id.display_name"/>
         <t t-call="web.frontend_layout" no_header="True" no_footer="True">
             <main t-foreach="reviews" t-as="row" class="lp_release_review lp_window" t-att-data-answered="answered">
                 <script defer="defer" src="/launchplane/static/src/release_review.js"/>
@@ -140,6 +141,7 @@
     </template>
 
     <template id="release_review_page" name="Release review">
+        <t t-set="title">Releases</t>
         <t t-call="portal.frontend_layout">
             <div class="lp_release_review container py-4" t-att-data-under-way="under_way">
                 <script defer="defer" src="/launchplane/static/src/release_review.js"/>
@@ -170,7 +172,6 @@
                                 <p t-if="scheduled_at">Goes live <time t-att-datetime="scheduled_at.isoformat(timespec='seconds') + 'Z'"
                                                                        t-out="client_time(row.client_id, scheduled_at)"/>.</p>
                                 <div class="d-flex flex-wrap gap-2">
-                                    <a t-if="requests.get(row.id)" class="btn btn-secondary" t-attf-href="/odoo/launchplane-requests/#{requests[row.id]}">Progress</a>
                                     <a t-if="scheduled_at" class="btn btn-secondary" target="_blank" t-attf-href="/release-reviews/#{row.id}/release_now">Release now</a>
                                     <form t-if="row.id in undo_rejections" method="post" t-attf-action="/release-reviews/#{row.id}/decision">
                                         <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
