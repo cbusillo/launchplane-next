@@ -38,6 +38,7 @@ from .store import (
     PreviewPaused,
     Published,
     RequestStore,
+    follows_main,
     last_testing_move,
     reopen_preview,
     reserved_previews,
@@ -303,13 +304,15 @@ def run_wakes(registry: Registry, stopped: Event) -> None:
         stopped.wait(WAKE_INTERVAL)
 
 
-# Each build goes to Testing by itself once. One that failed, or that a person moved away from, stays as they left it.
 def follow_main(registry: Registry, number: int) -> None:
     with registry.cursor() as cr:
-        product = records(api.Environment(cr, SUPERUSER_ID, {}), Product).browse(number)
+        env = api.Environment(cr, SUPERUSER_ID, {})
+        if not follows_main(env, number):
+            return
+        product = records(env, Product).browse(number)
         name, source = str(product.name), RequestStore.description(product).publishing_source
     if source is None:
-        raise Refused("The product has no publishing workflow.")
+        return
     newest = git_host.newest_update(source, None)
     if newest is None:
         return
@@ -322,9 +325,8 @@ def follow_main(registry: Registry, number: int) -> None:
 
 def keep_testing_newest(registry: Registry, stopped: Event, waiting: dict[int, str]) -> None:
     with registry.cursor() as cr:
-        env = api.Environment(cr, SUPERUSER_ID, {})
-        following = records(env, Product).search([("testing_follows_main", "=", True), ("name", "!=", CONTROL_PRODUCT)]).ids
-    for number in following:
+        products = records(api.Environment(cr, SUPERUSER_ID, {}), Product).search([("name", "!=", CONTROL_PRODUCT)]).ids
+    for number in products:
         if stopped.is_set():
             return
         reason = ""
@@ -347,7 +349,7 @@ def run_testing_updates(registry: Registry, stopped: Event) -> None:
         try:
             keep_testing_newest(registry, stopped, waiting)
         except OperationalError:
-            _logger.warning("Could not read which products keep Testing on main. The lane worker will retry.")
+            _logger.warning("Could not read the products to keep Testing on main. The lane worker will retry.")
         stopped.wait(TESTING_INTERVAL)
 
 

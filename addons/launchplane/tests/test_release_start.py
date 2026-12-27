@@ -316,7 +316,7 @@ class TestReleaseStart(HttpCase):
         review = {
             "product_id": self.site.id,
             "client_id": self.site["client_id"].id,
-            "testing_id": self._request(self.site, "testing", build=BUILD).id,
+            "testing_id": values.get("testing_id") or self._request(self.site, "testing", build=BUILD).id,
             "build": BUILD,
             "changes": "Shipping totals",
             "invited_at": fields.Datetime.now(),  # pyright: ignore[reportUnknownMemberType]
@@ -357,8 +357,11 @@ class TestReleaseStart(HttpCase):
     def test_a_version_is_ready_only_when_testing_runs_that_build_and_passed(self) -> None:
         earlier = "fixture@sha256:" + "e" * 64
         with self._live(self.site, tested=earlier):
+            self._request(self.site, "testing", work=Work.RETIRE)
             shown = {"not on Testing": self._not_ready(self.site)}
-            self.site.sudo().testing_follows_main = True
+            review = self._review(build=earlier, testing_id=self._request(self.site, "testing", build=earlier).id)
+            shown["reviewing the last one"] = self._not_ready(self.site)
+            review["notice_id"] = False
             coming = self._not_ready(self.site)
             automatic = {"build": BUILD, "asked_by": EVENT_ACTOR, "agent_move": True}
             move = self._request(self.site, "testing", stands="waiting", **automatic)

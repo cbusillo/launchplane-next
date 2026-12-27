@@ -559,17 +559,31 @@ class TestPublishing(TransactionCase):
     def _testing_moves(self) -> store.MoveRequest:
         return records(self.env, store.MoveRequest).search([("product_id", "=", self.site.id), ("lane", "=", "testing")], order="id")
 
-    def test_each_new_build_goes_to_testing_once_even_after_it_failed_or_a_person_moved_testing_back(self) -> None:
-        self._follow(None)
+    def test_a_product_with_no_testing_copy_or_a_retired_one_is_left_alone(self) -> None:
+        build = git_host.Update(7, self.image)
+        self._follow(build)
         self.assertFalse(self._testing_moves())
+        self._on_testing()
+        retired = self._on_testing(work=Work.RETIRE, build=False)
+        self._follow(build)
+        self.assertEqual(self._testing_moves()[-1:], retired)
+
+    def _on_testing(self, **values: object) -> store.MoveRequest:
+        earlier = {"build": self.image[:-64] + "e" * 64, "product": "site", "product_id": self.site.id, "lane": "testing"}
+        return records(self.env, store.MoveRequest).create(earlier | {"work": Work.MOVE, "stands": Stands.DONE} | values)
+
+    def test_each_new_build_goes_to_testing_once_even_after_it_failed_or_a_person_moved_testing_back(self) -> None:
+        earlier = self._on_testing()
+        self._follow(None)
+        self.assertEqual(self._testing_moves(), earlier)
         first = git_host.Update(7, self.image)
         self._follow(first)
         self._follow(first)
-        moved = self._testing_moves().ensure_one()
+        moved = (self._testing_moves() - earlier).ensure_one()
         self.assertEqual((moved.build, moved["asked_by_id"].id), (self.image, False))
         moved.record_end(Stands.FAILED)
         self._follow(first)
-        self.assertEqual(self._testing_moves(), moved)
+        self.assertEqual(self._testing_moves(), earlier | moved)
         second = git_host.Update(8, self.image[:-64] + "b" * 64)
         self._follow(second)
         self.assertEqual(self._testing_moves()[-1:].build, second.build)
@@ -597,8 +611,7 @@ class TestPublishing(TransactionCase):
 
         from .. import event_intake
 
-        other, ignored = self.site.copy({"name": "other"}), self.site.copy({"name": "ignored"})
-        (self.site | other).testing_follows_main = True
+        other = self.site.copy({"name": "other"})
         looked: list[int] = []
 
         def look(_registry: object, number: int) -> None:
@@ -611,5 +624,4 @@ class TestPublishing(TransactionCase):
             patch.object(event_intake, "follow_main", side_effect=look),
         ):
             event_intake.keep_testing_newest(self.env.registry, Event(), {})
-        self.assertEqual(set(looked), {self.site.id, other.id})
-        self.assertNotIn(ignored.id, looked)
+        self.assertLessEqual({self.site.id, other.id}, set(looked))

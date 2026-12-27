@@ -398,6 +398,11 @@ def lane_request_domain(product_id: int, lane: str) -> fields.Domain:
     return fields.Domain([("product_id", "=", product_id), ("lane", "=", lane)])
 
 
+def follows_main(env: api.Environment, product: int) -> bool:
+    last = records(env, MoveRequest).search(lane_request_domain(product, "testing"), order="id desc", limit=1)
+    return bool(last) and last.work != Work.RETIRE
+
+
 def last_testing_move(env: api.Environment, product: int, build: str) -> MoveRequest:
     domain = lane_request_domain(product, "testing") & fields.Domain([("work", "=", Work.MOVE), ("build", "=", build)])
     return records(env, MoveRequest).search(domain, order="id desc", limit=1)

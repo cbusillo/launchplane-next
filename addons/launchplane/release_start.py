@@ -32,7 +32,7 @@ from .release_reviews import REVIEW_LIMIT, last_switch, review_expired
 from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
 from .requests import MoveRequest, records, release_bound
 from .reviews import RELEASE_REJECTED, ReleaseReview, current_review, has_standing_acceptance
-from .store import RequestStore, automatic_request, is_testing_held, last_testing_move, was_review_testing_replaced
+from .store import RequestStore, automatic_request, follows_main, is_testing_held, last_testing_move, was_review_testing_replaced
 
 RELEASE_LANES = ("testing", "production")
 NOTHING_TO_TEST = "nothing for the client to test"
@@ -141,12 +141,14 @@ def untested(product: Product, build: str) -> dict[str, object]:
     move = last_testing_move(env, product.ids[0], build)
     if move.stands == Stands.FAILED:
         return {"blocked": "The new version failed on Testing.", "request_id": move.id}
-    coming = move.stands in ACTIVE or (not move and product.testing_follows_main)
-    if coming and is_testing_held(env, product.ids[0]):
+    if not (move.stands in ACTIVE or (not move and follows_main(env, product.ids[0]))):
+        return {"blocked": "There's a new version, but it isn't running on Testing. Ask an agent."}
+    if is_testing_held(env, product.ids[0]):
         return {"blocked": "A new version waits. Testing is on hold."}
-    if coming:
-        return {"blocked": BEING_TESTED, "request_id": move.id}
-    return {"blocked": "There's a new version, but it isn't running on Testing. Ask an agent."}
+    review = current_review(records(env, ReleaseReview), product, product["client_id"])
+    if not has_standing_acceptance(product) and can_still_answer(review):
+        return {"blocked": f"A new version waits. {product['client_id'].display_name} is reviewing the last one."}
+    return {"blocked": BEING_TESTED, "request_id": move.id}
 
 
 def offer(product: Product, live: LiveVersion, update: Update) -> dict[str, object]:
