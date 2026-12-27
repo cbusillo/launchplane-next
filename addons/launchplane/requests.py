@@ -266,7 +266,8 @@ class MoveRequest(models.Model):
     _generation = models.Constraint("unique(generation)", "A release generation identifies one request.")
     _place = models.UniqueIndex(
         "(product, lane, stands) WHERE stands = 'working' OR "
-        "(stands = 'waiting' AND work <> 'refreshing' AND hotfix_hold_revision IS NULL AND rollback_of_id IS NULL)"
+        "(stands = 'waiting' AND work <> 'refreshing' AND hotfix_hold_revision IS NULL AND rollback_of_id IS NULL "
+        "AND (lane <> 'production' OR saved_release_changes IS NULL OR release_review_id IS NOT NULL))"
     )
     _recovery_place = models.UniqueIndex(
         "(product, lane) WHERE stands = 'waiting' AND (hotfix_hold_revision IS NOT NULL OR rollback_of_id IS NOT NULL)"
@@ -388,7 +389,7 @@ class MoveRequest(models.Model):
                     deadline = max(since, ahead) + window if ahead else since + window
                     if actor == "Release window" and isinstance(row.retry_at, datetime):
                         deadline = row.retry_at
-                    elif actor == "Director" and not row.retry_at:
+                    elif actor in ("Director", "Launchplane") and not row.retry_at:
                         deadline = None
             row.wait_reason = reason or False
             row.wait_since = since or False
@@ -399,6 +400,11 @@ class MoveRequest(models.Model):
             row.overdue = deadline is not None and now > deadline
 
     def _retry_reason(self) -> tuple[str, str]:
+        from .people import who_acts
+
+        # The refresh keeps its own reason, for whoever can read it.
+        if who_acts(actor := release_refresh(self).next_actor):
+            return self.error or "", str(actor)
         reason = (self.error or "") if self.retry_at or self.waiting_for else ""
         return reason, self.waiting_for or ("Control administrator" if self.needs_operator else "Lane worker")
 
@@ -531,6 +537,38 @@ def release_bound(row: MoveRequest) -> bool:
         or row.release_backup_reopened
         or (row.work == Work.REFRESH.value and row.build)
     )
+
+
+# A release that waits for its acceptance to be recorded. It has touched nothing and holds up no work on the lane.
+UNOPENED_RELEASE = fields.Domain(
+    [
+        ("lane", "=", "production"),
+        ("stands", "=", Stands.WAITING.value),
+        ("saved_release_changes", "!=", False),
+        ("release_review_id", "=", False),
+    ]
+)
+LANE_WORK = fields.Domain(
+    [
+        *("|", "|", "|"),
+        ("lane", "!=", "production"),
+        ("stands", "!=", Stands.WAITING.value),
+        ("saved_release_changes", "=", False),
+        ("release_review_id", "!=", False),
+    ]
+)
+
+
+def is_unopened_release(row: MoveRequest) -> bool:
+    waiting = row.lane == "production" and row.stands == Stands.WAITING
+    return bool(waiting and row.sudo()["saved_release_changes"] and not row["release_review_id"])
+
+
+def release_refresh(row: MoveRequest) -> MoveRequest:
+    answer: dict[str, Any] = row.sudo()["saved_answer"] or {}
+    opening: dict[str, Any] = answer.get("release_review") or {}
+    number: int | None = opening.get("refresh") if is_unopened_release(row) else None
+    return row.sudo().browse(number or []).exists()
 
 
 def readable_ids(targets: models.BaseModel) -> set[int]:

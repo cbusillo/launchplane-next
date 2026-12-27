@@ -121,12 +121,10 @@ def hold_step(take: Callable[..., Any]) -> Callable[..., Any]:
 
 
 def lose_inventory(
-    inventory: Callable[[ContainerHost, DataSet, dict[str, dict[str, str] | None], FolderRead | None], DataSet],
-) -> Callable[[ContainerHost, DataSet, dict[str, dict[str, str] | None], FolderRead | None], DataSet]:
+    inventory: Callable[[ContainerHost, DataSet, dict[str, dict[str, str] | None], FolderRead], DataSet],
+) -> Callable[[ContainerHost, DataSet, dict[str, dict[str, str] | None], FolderRead], DataSet]:
     @wraps(inventory)
-    def read(
-        host: ContainerHost, data: DataSet, options: dict[str, dict[str, str] | None], observed: FolderRead | None = None
-    ) -> DataSet:
+    def read(host: ContainerHost, data: DataSet, options: dict[str, dict[str, str] | None], observed: FolderRead) -> DataSet:
         target = f"{working.get()}/{data.data_set}"
         if consume("lose-inventory", target):
             observed = FolderRead("", None, "", error="The bed lost the storage inventory reply.")

@@ -210,6 +210,7 @@ class Website:
             received = self.received()
         lost = told_sent - received.keys()
         assert not lost, f"{len(lost)} visitors were told their form was sent, and it never arrived."
+        assert not self.forms.unanswered, f"{len(self.forms.unanswered)} visitors got no answer to their form."
         assert latest in told_sent
         assert received[latest] == key
         report = {
@@ -533,7 +534,7 @@ def exercise_takeover(base: str) -> None:
                 assert moved.outcome is Outcome.SWITCHED, moved
                 site.check_forms(build, "operator")
         site.check_forms("one", "operator")
-        assert not site.forms.told_failed + site.forms.unanswered
+        assert not site.forms.told_failed
         print(json.dumps({"served by": site.forms.served_by}), flush=True)  # noqa: T201
 
 

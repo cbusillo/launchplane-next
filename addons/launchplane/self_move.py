@@ -50,7 +50,14 @@ from launchplane.container_host import ContainerHost, can_reopen_database
 from launchplane.control_release import RELEASES_ITSELF, is_control
 from launchplane.docker_answers import NO_REPLY, ContainerHostError, ContainerHostRefused, ReplicaDamaged, attempting
 from launchplane.gate import LOST, Answer
-from launchplane.guest_backup import REQUEST_TIMEOUT, GuestBackup, GuestBackupError, GuestBackupTaskFailed, GuestSnapshotPending
+from launchplane.guest_backup import (
+    REQUEST_TIMEOUT,
+    GuestArchiveDamaged,
+    GuestBackup,
+    GuestBackupError,
+    GuestBackupTaskFailed,
+    GuestSnapshotPending,
+)
 from launchplane.host_backup import BackupRefusal
 from launchplane.instance import (
     BACK_SOON,
@@ -85,7 +92,6 @@ from launchplane.steps import (
     Action,
     Cancel,
     CannotPutBack,
-    CheckRefused,
     DeleteDataSet,
     EditRoute,
     FreshNames,
@@ -99,14 +105,13 @@ from launchplane.steps import (
     RetireResult,
     SavePreviewSource,
     SetAside,
-    StartRefused,
     Switch,
     Update,
     UpdateRefused,
     VerifyReleaseBackup,
 )
 from launchplane.steps import Event as HostEvent
-from launchplane.telling import NOBODY, REFRESH_CHECK_FAILED, REFRESH_CHECK_PASSED, TO_PUT_BACK, Witness
+from launchplane.telling import NOBODY, TO_PUT_BACK, Witness
 
 from .backup_work import ProductionStorage, closed_release, current_production
 from .backups import (
@@ -129,24 +134,19 @@ class InvitationRefresh(RefreshWaiting):
         self.asked = asked
 
 
-class InvitationCopyUnavailable(Stopped):
-    pass
+def unchanged_refresh(testing: LaneReading, witness: Witness) -> MoveResult:
+    witness.tell("check for production data", "Prelaunch production has no data to restore.")
+    return unmoved(testing)
 
 
-def unchanged_refresh(testing: LaneReading, witness: Witness, problem: str | None = None) -> MoveResult:
-    witness.tell("check for production data", problem or "Prelaunch production has no data to restore.")
-    return unmoved(testing, problem)
-
-
-def unmoved(testing: LaneReading, problem: str | None = None) -> MoveResult:
+def unmoved(testing: LaneReading) -> MoveResult:
     active = testing.active
     return MoveResult(
         product=testing.product,
         lane=testing.lane,
         build=(active.build if active else None) or "",
         web_address=testing.web_address,
-        outcome=Outcome.REFRESH_UNAVAILABLE if problem else Outcome.UNCHANGED,
-        error=problem,
+        outcome=Outcome.UNCHANGED,
         container_receiving_visitors=active.container if active else None,
         data_set=active.data_set if active else None,
     )
@@ -348,6 +348,8 @@ class BedLanes(Lanes):
                 raise RefreshWaiting(str(error), "Storage operator") from error
             try:
                 yield guest
+            except GuestArchiveDamaged as error:
+                raise ReplicaDamaged(str(error)) from error
             except GuestBackupError as error:
                 raise RefreshWaiting(str(error), "Storage operator") from error
 
@@ -1222,6 +1224,9 @@ class BedLanes(Lanes):
         ):
             raise Stopped("Production changed since the release was reviewed.")
         self.require_release_close(self.store.release_permission(generation, starting=not resuming))
+        untested = isinstance(invitation, InvitationBackup) and not (invitation.snapshot or resuming or accepted.temporary_hotfix)
+        if untested and not accepted.retry:
+            raise Stopped("This version has not passed on Testing with fresh production data. Request the release again.")
         stateless = isinstance(invitation, WebsiteInvitation) or (accepted.rollback and accepted.description.guest_backup_only)
         if stateless and not accepted.first_production and not (accepted.settings_change and accepted.description.odoo):
             if serving is None or serving.data_set is not None:
@@ -1237,7 +1242,7 @@ class BedLanes(Lanes):
         self.require_release_window(generation)
         check_host_backup()
         proof = invitation
-        if isinstance(invitation, InvitationBackup) and invitation.snapshot is not None:
+        if isinstance(invitation, InvitationBackup) and (invitation.snapshot is not None or untested):
             proof = self.require_tested_release(
                 invitation,
                 retry_generation=generation if accepted.retry else None,
@@ -1291,8 +1296,10 @@ class BedLanes(Lanes):
         return proof
 
     def require_invitation_backup(self, proof: InvitationBackup) -> None:
-        if proof.snapshot is not None and (
-            proof.snapshot.needs_refresh_at(proof.invited_at) or not self.store.can_use_replica(proof.registration, proof.snapshot)
+        if (
+            proof.snapshot is None
+            or proof.snapshot.needs_refresh_at(proof.invited_at)
+            or not self.store.can_use_replica(proof.registration, proof.snapshot)
         ):
             raise RefreshWaiting("The invitation's tested backup is no longer verified.", "Storage operator")
 
@@ -1332,9 +1339,13 @@ class BedLanes(Lanes):
             or not self.store.passed_on_testing(target.product, active.generation)
         ):
             raise Stopped("Testing isn't running this build, or it didn't pass there. Put it on Testing, then request the release.")
-        if unfit := unfit_to_serve(judge(testing, self.operation_product(target.product, generation), None)):
-            raise Stopped(f"Testing runs this build, but something there is wrong: {'; '.join(unfit)}.")
+        self.require_fit_testing(testing, self.operation_product(target.product, generation))
         return testing
+
+    @staticmethod
+    def require_fit_testing(testing: LaneReading, product: Product) -> None:
+        if unfit := unfit_to_serve(judge(testing, product, None)):
+            raise Stopped(f"Testing runs this build, but something there is wrong: {'; '.join(unfit)}.")
 
     def move_preview(self, target: LaneBuild, generation: str, attempt: int, witness: Witness) -> MoveResult:
         try:
@@ -1474,16 +1485,9 @@ class BedLanes(Lanes):
                 raise wait(
                     f"{error} Could not confirm retirement of the unpublished testing copy. {cleanup_error}"
                 ) from cleanup_error
-            if not retired:
-                if isinstance(error, RefreshWaiting):
-                    raise Waiting(str(error)) from error
-                raise
-            if not isinstance(error, InvitationCopyUnavailable):
-                raise
-            if self.store.invitation_copy_failed(request.product_id, request.build):
-                raise Stopped("The testing copy did not pass its update or check.") from error
-            reading = self.read(Scope(lane=(request.product, request.lane), storage=False)).lane(request.product, request.lane)
-            return unchanged_refresh(reading, witness, str(error))
+            if not retired and isinstance(error, RefreshWaiting):
+                raise Waiting(str(error)) from error
+            raise
 
     def retire_refresh_candidate(self, request: Request, attempt: int, witness: Witness) -> bool:
         lane = (request.product, request.lane, request.generation, attempt)
@@ -1526,7 +1530,7 @@ class BedLanes(Lanes):
         generation = request.generation
         cancelled = None
         try:
-            take = partial(self.take_refresh, request, replica, description.lane_settings(), tested_build=target.build)
+            take = partial(self.take_refresh, request, replica, description.lane_settings())
             result = self.restore_copy(target, description, generation, attempt, witness, replica, take)
         except Cancelled as error:
             cancelled = error
@@ -1541,13 +1545,8 @@ class BedLanes(Lanes):
         return result
 
     def refresh_backup(self, request: Request, description: Product, witness: Witness) -> Snapshot:
-        try:
-            self.check_deployment_room(request.product, request.lane, description, witness)
-            return self.backup_for_refresh(request, witness)
-        except (RefreshWaiting, ContainerHostError) as error:
-            if not request.build:
-                raise
-            raise InvitationCopyUnavailable(str(error)) from error
+        self.check_deployment_room(request.product, request.lane, description, witness)
+        return self.backup_for_refresh(request, witness)
 
     def check_refresh_source(self, request: Request, description: Product, reading: LaneReading) -> None:
         self.check_hold(request, self.store.refresh_hold(request.generation))
@@ -1629,7 +1628,6 @@ class BedLanes(Lanes):
         self.finish_displaced(request, result, witness)
         if request.legacy_import is None:
             self.store.checked_replica(request.product_id, replica, build=result.build, data_set=result.data_set)
-        witness.tell(REFRESH_CHECK_PASSED + result.build, None)
 
     def backup_for_refresh(self, request: Request, witness: Witness) -> Snapshot:
         registration = request.product_id
@@ -1643,7 +1641,7 @@ class BedLanes(Lanes):
         at = datetime.now(UTC)
         production = self.production_for_testing(request.product)
         with self.production_pbs(request.product) as guest:
-            found = [copy for copy in guest.checked_archives(registration) if copy.is_from_production(production)]
+            found = [copy for copy in guest.restorable_archives(registration) if copy.is_from_production(production)]
             copies = [copy for copy in found if not copy.needs_refresh_at(at)]
             for copy in copies:
                 self.store.record_replica(registration, copy)
@@ -1657,11 +1655,9 @@ class BedLanes(Lanes):
             if any(copy.facts.generation == request.generation for copy in found):
                 raise Stopped("This refresh's production copy is more than 24 hours old. Request a new testing refresh.")
             self.request_refresh_archive(request, production, guest, witness)
-        raise RefreshWaiting("Waiting for a fresh checked PBS archive. Testing still serves its previous data.", "Storage operator")
+        raise RefreshWaiting("Waiting for a new production backup. Testing still serves its previous data.", "Storage operator")
 
     def request_refresh_archive(self, request: Request, serving: RunningInstance, guest: GuestBackup, witness: Witness) -> None:
-        if request.build:
-            raise InvitationCopyUnavailable("No fresh checked production backup was available for the testing refresh.")
         with self.store.turn(request.product, "production") as held:
             if held is None:
                 raise RefreshWaiting("Production is being changed. A backup is next.", "Lane worker")
@@ -1706,8 +1702,6 @@ class BedLanes(Lanes):
         settings: dict[str, object],
         action: Action,
         witness: Witness,
-        *,
-        tested_build: str,
     ) -> HostEvent:
         if isinstance(action, SavePreviewSource):
             self.scratch.require_idle_storage(action.facts.data_set, action.volumes)
@@ -1718,8 +1712,6 @@ class BedLanes(Lanes):
         if isinstance(action, Switch):
             return self.switch_refresh(request, replica, settings, action, witness)
         event = self.take(action, witness)
-        if isinstance(event, UpdateRefused | CheckRefused | StartRefused):
-            witness.tell(REFRESH_CHECK_FAILED + tested_build, event.report)
         if isinstance(action, Update) and isinstance(event, UpdateRefused):
             self.refused_restore_check(request, action, replica, witness)
         return event
@@ -1735,11 +1727,9 @@ class BedLanes(Lanes):
         try:
             with self.production_pbs(request.product) as guest:
                 self.scratch.restore_data_set(action, guest)
-        except (ReplicaDamaged, RefreshWaiting, ContainerHostError, OSError) as error:
-            if isinstance(error, ReplicaDamaged) and request.product_id is not None and replica is not None:
+        except ReplicaDamaged:
+            if request.product_id is not None and replica is not None:
                 self.store.checked_replica(request.product_id, replica, "The replica could not be restored.")
-            if request.build:
-                raise InvitationCopyUnavailable(str(error)) from error
             raise
         return action
 

@@ -17,7 +17,7 @@ from launchplane.running import InstanceAnswer
 from .home import LaneCheck, observe
 from .hosts import lane_host
 from .inventory import InventoryUnavailable, read_from_host
-from .merges import client_note, note_title
+from .merges import client_note, first_line
 from .moves import admit_request
 from .people import visible_products
 from .recovery import (
@@ -29,7 +29,7 @@ from .recovery import (
     open_form,
     opened_release,
 )
-from .release_reviews import REVIEW_LIMIT, last_switch, review_expired
+from .release_reviews import last_switch, review_expired
 from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
 from .requests import MoveRequest, records
 from .reviews import RELEASE_REJECTED, ReleaseReview, current_review, has_standing_acceptance
@@ -74,10 +74,9 @@ def read_live(product: Product) -> LiveVersion:
 
 
 def summarize(changes: tuple[MergedChange, ...]) -> str:
-    titles = [note_title(client_note(change.body)) or note_title(change.title) for change in changes]
+    titles = [first_line(client_note(change.body, keep_links=True)) or first_line(change.title) for change in changes]
     seen = [title for title in titles if not title.casefold().startswith(NOTHING_TO_TEST)]
-    text = "\n".join(seen) or ("Behind-the-scenes work only." if titles else "No description.")
-    return text if len(text) <= REVIEW_LIMIT else text[:REVIEW_LIMIT].rpartition("\n")[0]
+    return "\n".join(seen) or ("Behind-the-scenes work only." if titles else "No description.")
 
 
 def describe_next_step(product: Product, *, running: bool) -> str:
@@ -90,9 +89,13 @@ def describe_next_step(product: Product, *, running: bool) -> str:
     return " ".join(filter(None, (f"The {kind} updates {when}.", offline_line(product) if running else "")))
 
 
-def can_still_answer(review: ReleaseReview) -> bool:
+def is_unchanged(review: ReleaseReview) -> bool:
     changed = was_review_testing_replaced(review) or last_switch(review["product_id"]) > (review["baseline_id"].id or 0)
-    return bool(review["notice_id"]) and not review.decision and not review_expired(review) and not changed
+    return not review.decision and not review_expired(review) and not changed
+
+
+def can_still_answer(review: ReleaseReview) -> bool:
+    return bool(review["notice_id"]) and is_unchanged(review)
 
 
 def client_answer(product: Product, build: str) -> dict[str, object]:

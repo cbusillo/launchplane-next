@@ -741,7 +741,7 @@ class Lanes:
         control_door: ControlDoor | None = None,
     ) -> None:
         self.host = host
-        self.release_start: Callable[[str], str | None] = lambda _generation: None
+        self.release_start: Callable[[str], str | None] | None = None
         self.control_door = control_door
         self.proxy = proxy
         self.read_product = read_product
@@ -927,6 +927,7 @@ class Lanes:
         replacing_unhealthy: bool = False,
         closed_generation: str = "",
         source_stays_closed: bool = False,
+        control_permission: Callable[[str], str | None] | None = None,
     ) -> MoveResult:
         product = self.operation_product(target.product, generation)
         product = (
@@ -1043,7 +1044,15 @@ class Lanes:
         def take_step(action: Action, by: Witness) -> Event:
             nonlocal deferred
             if isinstance(action, steps.EditRoute) and action.to == BACK_SOON and action.was is None:
-                return self.take_release_close(take, action, by, check_host_backup, resume_backup)
+                return self.take_release_close(
+                    take,
+                    action,
+                    by,
+                    check_host_backup,
+                    resume_backup,
+                    control=write_barrier is not None,
+                    control_permission=control_permission,
+                )
             self.invalidate_backup_before_reopening(action, deferred, release_reopening, by)
             event = self.try_release_step(
                 take, action, by, check_copy_room, record_start_refusal=requested_rollback and product.guest_backup_only
@@ -1240,7 +1249,12 @@ class Lanes:
 
     @staticmethod
     def finish_control_barrier(barrier: ControlWriteBarrier | None, result: MoveResult, earlier: RunningInstance | None) -> None:
-        if barrier is None or result.outcome not in (steps.Outcome.SWITCHED, steps.Outcome.PUBLIC_CHECK_FAILED):
+        if barrier is None:
+            return
+        if result.outcome is steps.Outcome.BACKGROUND_SERVICE_FAILED and barrier.receipt() is not None:
+            problem = result.error or "The control worker failed to start."
+            raise RefreshWaiting(f"The control site is still in maintenance. {problem}", "Control administrator")
+        if result.outcome not in (steps.Outcome.SWITCHED, steps.Outcome.PUBLIC_CHECK_FAILED):
             return
         returned = result.outcome is steps.Outcome.PUBLIC_CHECK_FAILED
         if returned and (
@@ -1454,7 +1468,7 @@ class Lanes:
 
     def pause_writer(self, current: RunningInstance | None, previous: RunningInstance | None, action: Action, by: Witness) -> None:
         if isinstance(action, steps.StartInstance) and not self.resuming_bot(current or previous, by):
-            self.require_release_close(self.release_start(by.generation))
+            self.check_release_close(by.generation, self.release_start)
         if current is None or current.lane is None:
             return
         by.hold()
@@ -1579,14 +1593,29 @@ class Lanes:
         by: Witness,
         check_host_backup: Callable[[], None] | None,
         resume_backup: Callable[[], None] | None,
+        *,
+        control: bool,
+        control_permission: Callable[[str], str | None] | None,
     ) -> Event:
-        self.require_release_close(self.release_start(by.generation))
+        permission = self.require_control_permission(control_permission) if control else self.release_start
+        self.check_release_close(by.generation, permission)
         if check_host_backup is not None:
             check_host_backup()
         if resume_backup is not None:
             resume_backup()
-        self.require_release_close(self.release_start(by.generation))
+        self.check_release_close(by.generation, permission)
         return take(action, by)
+
+    @staticmethod
+    def require_control_permission(check: Callable[[str], str | None] | None) -> Callable[[str], str | None]:
+        if check is None:
+            reason = "The control release needs Launchplane's hold check before it can start."
+            raise Stopped(reason)
+        return check
+
+    def check_release_close(self, generation: str, check: Callable[[str], str | None] | None) -> None:
+        if check is not None:
+            self.require_release_close(check(generation))
 
     @staticmethod
     def require_release_close(refusal: str | None) -> None:
