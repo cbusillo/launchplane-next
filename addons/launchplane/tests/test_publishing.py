@@ -655,5 +655,19 @@ class TestPublishing(TransactionCase):
             patch.object(self.env.registry, "cursor", return_value=nullcontext(self.env.cr)),
             patch.object(event_intake, "follow_main", side_effect=look),
         ):
-            event_intake.keep_testing_newest(self.env.registry, Event(), {})
-        self.assertLessEqual({self.site.id, other.id}, set(looked))
+            event_intake.keep_testing_newest(self.env.registry, Event())
+            self.assertLessEqual({self.site.id, other.id}, set(looked))
+            refused = self.products.browse(looked[0])
+            self.assertEqual(refused.testing_refused, "GitHub did not answer.")
+            event_intake.keep_testing_newest(self.env.registry, Event())
+        self.assertFalse(refused.testing_refused)
+
+    def test_a_product_deleted_during_the_look_does_not_stop_the_worker(self) -> None:
+        from .. import event_intake
+
+        with patch.object(self.env.registry, "cursor", return_value=nullcontext(self.env.cr)):
+            gone = self.site.copy({"name": "gone"})
+            number = gone.ids[0]
+            gone.unlink()
+            event_intake.follow_main(self.env.registry, number)
+            event_intake.keep_refusal(self.env.registry, number, "GitHub did not answer.")

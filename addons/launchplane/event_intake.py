@@ -304,7 +304,9 @@ def run_wakes(registry: Registry, stopped: Event) -> None:
 
 def follow_main(registry: Registry, number: int) -> None:
     with registry.cursor() as cr:
-        product = records(api.Environment(cr, SUPERUSER_ID, {}), Product).browse(number)
+        product = records(api.Environment(cr, SUPERUSER_ID, {}), Product).browse(number).exists()
+        if not product:
+            return
         name, source = str(product.name), RequestStore.description(product).publishing_source
     if source is None:
         return
@@ -317,7 +319,16 @@ def follow_main(registry: Registry, number: int) -> None:
         admit_event(registry, name, number, source, "testing", newest)
 
 
-def keep_testing_newest(registry: Registry, stopped: Event, waiting: dict[int, str]) -> None:
+def keep_refusal(registry: Registry, number: int, reason: str) -> None:
+    with registry.cursor() as cr:
+        product = records(api.Environment(cr, SUPERUSER_ID, {}), Product).browse(number).exists()
+        if product and (product.testing_refused or "") != reason:
+            product.testing_refused = reason
+            if reason:
+                _logger.warning("Product %s did not get its newest build on Testing. %s", number, reason)
+
+
+def keep_testing_newest(registry: Registry, stopped: Event) -> None:
     with registry.cursor() as cr:
         products = records(api.Environment(cr, SUPERUSER_ID, {}), Product).search([("name", "!=", CONTROL_PRODUCT)]).ids
     for number in products:
@@ -332,16 +343,13 @@ def keep_testing_newest(registry: Registry, stopped: Event, waiting: dict[int, s
             reason = f"The testing host or Launchplane's record could not be read ({type(error).__name__})."
         except (ValueError, ValidationError, IntegrityError) as error:
             reason = f"The newest build could not be checked ({type(error).__name__})."
-        if reason and waiting.get(number) != reason:
-            _logger.warning("Product %s did not get its newest build on Testing. %s", number, reason)
-        waiting[number] = reason
+        keep_refusal(registry, number, reason)
 
 
 def run_testing_updates(registry: Registry, stopped: Event) -> None:
-    waiting: dict[int, str] = {}
     while not stopped.is_set():
         try:
-            keep_testing_newest(registry, stopped, waiting)
+            keep_testing_newest(registry, stopped)
         except OperationalError:
             _logger.warning("Could not read the products to keep Testing on main. The lane worker will retry.")
         stopped.wait(TESTING_INTERVAL)

@@ -253,6 +253,14 @@ def test_the_three_lists_of_sentences_are_the_findings_by_how_each_is_shown() ->
     assert (moving.problems, moving.left_unfinished, moving.release_under_way) == ([unread], [], [beside])
 
 
+def test_a_lane_that_answers_is_still_unfit_when_a_part_of_it_is_wrong() -> None:
+    logins = (with_database(D1, unheld_logins=LOGINS_NOT_TOLD),)
+    stopped = (background_service_of(NEW_ON_D1, None),)
+    assert lane_answer(serving(NEW_ON_D1, data_sets=logins).judged(None)).unfit == []
+    for given in (serving(NEW_ON_D1, background_services=stopped), serving(NEW_ON_D1, background_services=())):
+        assert lane_answer(given.judged(None)).unfit
+
+
 def test_an_address_the_inventory_did_not_check_is_unread_and_does_not_mark_a_healthy_release() -> None:
     lane = serving(NEW_ON_D1, data_sets=(D1,)).judged(None).lane
     host = Mock(spec=ContainerHost)

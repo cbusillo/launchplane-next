@@ -129,7 +129,8 @@ def gives_way(row: MoveRequest) -> bool:
 
 
 def passed_on_testing(product: Product, build: str, check: LaneCheck | None) -> bool:
-    if not (check and check.serving and check.active and check.active.build == build and not check.active.other_image):
+    active = check.active if check and check.serving and not check.lane.unfit else None
+    if active is None or active.build != build or active.other_image:
         return False
     return bool(observed_move(records(product.env(su=True), MoveRequest), product, "testing", check))
 
@@ -171,7 +172,7 @@ def on_its_way(product: Product, build: str, active: InstanceAnswer) -> dict[str
     if ahead:
         return {"blocked": moving_line(ahead[:1]), "request_id": ahead[:1].id}
     if active.build != build:
-        return {"blocked": BEING_TESTED}
+        return {"blocked": f"The new version isn't on Testing yet. {product.sudo().testing_refused or ''}".strip()}
     serving = testing.filtered(lambda row: row.generation == active.generation)
     return {"blocked": "The new version isn't working on Testing.", "request_id": serving.id}
 
