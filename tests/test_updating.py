@@ -2781,17 +2781,16 @@ def test_the_next_build_catches_up_an_installed_shared_addon_even_if_the_serving
 def test_a_release_hands_the_copy_what_it_read_of_the_build_while_the_site_still_served(monkeypatch: pytest.MonkeyPatch) -> None:
     lanes, proxy, old = serving()
     read = proxy.host.read_odoo_update
-    asked: list[tuple[str | None, steps.ReadOdooUpdate | None]] = []
-    answered: list[steps.ReadOdooUpdate] = []
+    proxy.host.odoo_update_modules = ("fixture_shared",)
+    asked: list[tuple[str | None, tuple[str, ...] | None]] = []
 
     def read_addons(action: steps.ReadOdooUpdate) -> steps.ReadOdooUpdate:
-        asked.append((proxy.loaded_to(WEB_ADDRESS), action.before))
-        answered.append(read(action))
-        return answered[-1]
+        asked.append((proxy.loaded_to(WEB_ADDRESS), action.before and action.before.modules))
+        return read(action)
 
     monkeypatch.setattr(proxy.host, "read_odoo_update", read_addons)
     assert lanes.move(BUILD_B, GENERATION, 1, first()).outcome == Outcome.SWITCHED
-    assert asked == [(old, None), (BACK_SOON, answered[0])]
+    assert asked == [(old, None), (BACK_SOON, proxy.host.odoo_update_modules)]
 
 
 def test_a_new_testing_build_with_no_installed_local_addons_reuses_its_data() -> None:

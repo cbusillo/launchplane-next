@@ -223,30 +223,42 @@ def test_missing_installed_addons_are_refused_before_the_pause(lane: str, rollba
 @pytest.mark.parametrize(
     ("build", "installed_on_the_copy", "readers"),
     [
-        (BUILD_A.build, ("crm",), 1),
-        (BUILD_A.build, ("crm", "sale"), 2),
-        ("site:rebuilt-under-this-tag", ("crm",), 2),
+        (BUILD_A.build, ("crm", "shop"), 1),
+        (BUILD_A.build, ("crm", "shop", "shop_sale"), 2),
+        ("site:rebuilt-under-this-tag", ("crm", "shop"), 2),
     ],
 )
 def test_the_build_is_read_again_only_when_its_code_or_the_installed_addons_could_differ(
     build: str, installed_on_the_copy: tuple[str, ...], readers: int
 ) -> None:
-    docker = RecordingDocker()
-    host = database_made(docker)
-    docker.containers.by_name[DATABASE].answers = [
-        ExecResult(0, json.dumps(names).encode()) for names in (("crm",), installed_on_the_copy)
-    ]
-
-    def reader(_build: str, command: list[str], **_options: object) -> Mock:
-        logs = json.dumps({"updates": json.loads(command[-1]), "missing": []}).encode()
-        return Mock(wait=Mock(return_value={"StatusCode": 0}), logs=Mock(return_value=logs))
-
-    docker.containers.create = Mock(side_effect=reader)
-    serving = ReadOdooUpdate(TARGET.model_copy(update={"build": build, "run": TK.run}), DATABASE)
+    host, containers, serving = addon_reading(build, ("crm", "shop"), installed_on_the_copy)
     before = host.read_odoo_update(serving)
     on_copy = host.read_odoo_update(replace(serving, before=before))
-    assert on_copy.modules == installed_on_the_copy
-    assert docker.containers.create.call_count == readers
+    assert on_copy.modules == tuple(name for name in installed_on_the_copy if name.startswith("shop"))
+    assert containers.call_count == readers
+
+
+def test_an_addon_installed_since_the_first_reading_and_missing_from_the_build_is_still_refused() -> None:
+    host, _containers, serving = addon_reading(BUILD_A.build, ("crm", "shop"), ("crm", "lost_addon", "shop"))
+    before = host.read_odoo_update(serving)
+    with pytest.raises(ContainerHostRefused, match="missing installed addons: lost_addon"):
+        host.read_odoo_update(replace(serving, before=before))
+
+
+# A build whose own addons are those named shop. It has crm from Odoo, and nothing named lost.
+def addon_reading(build: str, *installed: tuple[str, ...]) -> tuple[ContainerHost, Mock, ReadOdooUpdate]:
+    docker = RecordingDocker()
+    host = database_made(docker)
+    docker.containers.by_name[DATABASE].answers = [ExecResult(0, json.dumps(names).encode()) for names in installed]
+
+    def reader(_build: str, command: list[str], **_options: object) -> Mock:
+        names = json.loads(command[-1])
+        found = {"updates": [n for n in names if n.startswith("shop")], "missing": [n for n in names if n.startswith("lost")]}
+        return Mock(wait=Mock(return_value={"StatusCode": 0}), logs=Mock(return_value=json.dumps(found).encode()))
+
+    docker.containers.create = Mock(side_effect=reader)
+    target = TARGET.model_copy(update={"build": build, "run": TK.run})
+    return host, docker.containers.create, ReadOdooUpdate(target, DATABASE)
 
 
 def test_an_unreadable_live_addon_list_does_not_suppress_the_rollback_copy_check() -> None:
