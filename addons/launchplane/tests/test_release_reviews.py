@@ -6080,6 +6080,11 @@ class TestReleaseReviews(HttpCase):
         summary = release_reviews.release_note(review).summary
         self.assertEqual(summary.count(promoted), 1)
         self.assertIn(removed, summary)
+        promoted_line = next(line for line in summary.splitlines() if promoted in line)
+        review.addresses = addresses.model_copy(update={"previous_alias": None}).model_dump(mode="json")
+        added = release_reviews.release_note(review).summary
+        added_line = next(line for line in added.splitlines() if promoted in line)
+        self.assertNotEqual(promoted_line, added_line)
 
     def test_failed_switch_cannot_unpin_the_accepted_snapshot_or_prune_during_rollback(self) -> None:
         fixture = self._rollback_fixture()
