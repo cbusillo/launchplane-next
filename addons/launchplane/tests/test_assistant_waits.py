@@ -87,9 +87,12 @@ class TestAssistantRings(AssistantCase):
         self.assertFalse(self._ring(TESTING)["listening"])
         with patch.object(type(self.env["bus.bus"]), "_sendone") as told:
             self._listen(self.seat)
-            told.assert_called_once()
-            self._listen(self.seat)
-            told.assert_called_once()
+            told.assert_called_once_with(self.env.ref("base.group_system"), "launchplane.progress", [])
+            for minutes, refreshes in ((1, 1), (3, 2)):
+                seen = fields.Datetime.now() - timedelta(minutes=minutes)  # pyright: ignore[reportUnknownMemberType]
+                self.seat.sudo().write({"launchplane_listened_at": seen})
+                self._listen(self.seat)
+                self.assertEqual(told.call_count, refreshes, f"The seat last listened {minutes} minutes ago.")
         self.assertTrue(self._ring(TESTING)["listening"])
         self.running.return_value = False
         self.assertFalse(self._ring(TESTING)["listening"])
