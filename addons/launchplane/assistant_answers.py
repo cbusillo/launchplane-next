@@ -13,7 +13,7 @@ from launchplane.assistant import Answered, ChatMessage, answer_chat, read_chat
 from launchplane.record import Refused
 from launchplane.secret_boundary import JsonValue
 
-from .assistant_waits import AssistantWait, SiteAsleep, describe_wait, look, open_site
+from .assistant_waits import AssistantWait, SiteAsleep, SiteGone, describe_wait, look, open_site
 from .decisions import refuse_secrets
 from .operations import OperationsUnavailable, Reply, call_operation
 from .people import is_seat
@@ -101,6 +101,8 @@ def house_assistant(env: api.Environment, arguments: dict[str, JsonValue]) -> Re
             result = answer_chat(site.host, site.web, odoo.shell, chat, read, text)
     except SiteAsleep:
         return Reply(status=HTTPStatus.CONFLICT, body={"error": wake_site(lane, env)})
+    except SiteGone:
+        return Reply(status=HTTPStatus.CONFLICT, body={"error": "This site was removed, and its chats with it."})
     with suppress(OperationalError):
         look(env.registry, wait.sudo()["ring_id"].id)
     if refusal := REFUSALS.get(result):
