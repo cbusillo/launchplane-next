@@ -3323,17 +3323,19 @@ class TestReleaseReviews(HttpCase):
                 row.stands = Stands.CANCELLED
                 row.flush_recordset(["stands"])
 
-    def test_a_new_prelaunch_release_can_replace_queued_testing_work_without_touching_production(self) -> None:
+    def test_a_release_never_replaces_work_waiting_for_testing(self) -> None:
         self.product.with_user(self._director()).write({"production_use": PRELAUNCH})
         records(self.env, ReleaseReview).browse(self.number).decision = "reject"
         with self._routine_publisher() as (_, headers):
             pending = self._testing_request(BASELINE)
+            refused = self._run_move(headers, release_changes="Check the revised layout")
+            self.assertEqual(refused.status_code, 409, refused.text)
+            self.assertEqual(pending.stands, Stands.WAITING)
+            pending.record_end(Stands.DONE)
+            pending.flush_recordset()
             response = self._run_move(headers, release_changes="Check the revised layout")
             self.assertEqual(response.status_code, 202, response.text)
-            replacement = records(self.env, MoveRequest).browse(response.json()["id"])
-            self.assertEqual(pending.stands, Stands.REPLACED)
-            self.assertEqual(pending["replaced_by_id"], replacement)
-            self.assertTrue(self.store.take_up(replacement.ids[0]))
+            self.assertTrue(self.store.take_up(response.json()["id"]))
             self.assertEqual(self._run_move(headers, run=456, release_changes="Working").status_code, 409)
 
     def test_an_agent_release_does_not_replace_another_waiting_release(self) -> None:
@@ -4710,7 +4712,7 @@ class TestReleaseReviews(HttpCase):
         lanes = BedLanes(host, Mock(), self.store)
         worker = Worker(self.store, lanes, host)
 
-        def release(serving: RunningInstance) -> tuple[MoveRequest, Mock]:
+        def release(serving: RunningInstance, wrong: str = "") -> tuple[MoveRequest, Mock]:
             request_row = self._testing_request(BUILD)
             route = LaneRoute(LoadedRoute(serving.container, RouteStatus.ENABLED), None)
             reading = Mock(lane=Mock(return_value=LaneReading(name, "testing", route, instances=(serving,))))
@@ -4719,6 +4721,7 @@ class TestReleaseReviews(HttpCase):
                 self.fail("The release request was not taken up.")
             with (
                 patch.object(lanes, "read", return_value=reading),
+                patch.object(self_move, "unfit_to_serve", return_value=[wrong] if wrong else []),
                 patch.object(lanes, "fence", return_value=Mock(verdict=Verdict.NONE)),
                 patch.object(lanes, "clean_up", return_value=[]),
                 patch.object(lanes, "move_with_backup", side_effect=Stopped("Testing was asked to move.")) as move,
@@ -4727,6 +4730,7 @@ class TestReleaseReviews(HttpCase):
                 witness = Witness(generation=str(request_row.generation), attempt=taken.attempt)
                 self.assertTrue(worker.ended_or_left_open(requests.as_request(request_row), taken.attempt, witness, taken.again))
             request_row.invalidate_recordset()
+            request_row.flush_recordset()
             return request_row, move
 
         row, moved = release(active)
@@ -4734,24 +4738,16 @@ class TestReleaseReviews(HttpCase):
         answer = cast(dict[str, Any], row["saved_answer"])
         self.assertEqual((row.stands, answer["outcome"]), (Stands.DONE, Outcome.UNCHANGED))
         self.assertTrue(answer["release_review"]["review"])
-        interrupted = self._testing_request(BUILD)
-        self.assertTrue(self.store.only_releases(str(interrupted.generation)))
-        begun = self.store.take_up(interrupted.ids[0])
-        if begun is None:
-            self.fail("The earlier release request was not taken up.")
-        self.store.note(begun.attempt, "stop the earlier copy", None)
-        self.assertFalse(self.store.only_releases(str(interrupted.generation)))
-        interrupted.record_end(Stands.FAILED)
-        interrupted.flush_recordset()
         failed = self._testing_request(BUILD, requested=False)
         failed.record_end(Stands.FAILED)
         failed.flush_recordset()
-        for untested in (
-            active.model_copy(update={"build": BASELINE}),
-            active.model_copy(update={"generation": str(failed.generation)}),
+        for refused, wrong in (
+            (active.model_copy(update={"build": BASELINE}), ""),
+            (active.model_copy(update={"generation": str(failed.generation)}), ""),
+            (active, "The background service is stopped"),
         ):
-            with self.subTest(untested=untested):
-                row, moved = release(untested)
+            with self.subTest(refused=refused, wrong=wrong):
+                row, moved = release(refused, wrong)
                 moved.assert_not_called()
                 self.assertEqual(row.stands, Stands.FAILED)
                 self.assertNotIn("release_review", cast(dict[str, Any], row["saved_answer"] or {}))

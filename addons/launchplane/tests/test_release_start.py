@@ -367,10 +367,14 @@ class TestReleaseStart(HttpCase):
             self._request(self.site, "production", release_verdict="committed", ended_at=fields.Datetime.now())  # pyright: ignore[reportUnknownMemberType]
             self.assertFalse(self._open(self.site)["blocked"])
 
-    def test_a_parked_automatic_testing_move_gives_way_to_a_person(self) -> None:
+    def test_only_a_waiting_refresh_lets_a_release_go_ahead_of_it(self) -> None:
         with self._live(self.site):
-            parked = self._request(self.site, "testing", stands="waiting", agent_move=True)
+            refresh = self._request(self.site, "testing", work=Work.REFRESH, build=False, stands="waiting", agent_move=True)
             self.assertFalse(self._open(self.site)["blocked"])
+            refresh.stands = "done"
+            self.env.flush_all()
+            parked = self._request(self.site, "testing", stands="waiting", agent_move=True)
+            self.assertEqual(self._top_line(self.site)["site_update_request"], parked.id)
             parked.saved_release_changes = "A seat asked for this one"
             self.assertEqual(self._top_line(self.site)["site_update_request"], parked.id)
 

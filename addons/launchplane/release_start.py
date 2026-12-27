@@ -124,7 +124,7 @@ def on_release_lanes(product: Product) -> fields.Domain:
 
 def gives_way(row: MoveRequest) -> bool:
     queued = row.lane == "testing" and row.stands == Stands.WAITING and not row["attempt_ids"]
-    return bool(queued and row.agent_move and not release_bound(row))
+    return bool(queued and row.agent_move and not release_bound(row) and (row.work == Work.REFRESH or automatic_request(row)))
 
 
 def passed_on_testing(product: Product, build: str, check: LaneCheck | None) -> bool:

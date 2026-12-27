@@ -371,12 +371,10 @@ def automatic_request(row: MoveRequest) -> bool:
     return not row["asked_by_id"] and row.asked_by == EVENT_ACTOR and not release_bound(row)
 
 
-def keep_queued_deployment(active: MoveRequest, asked: Asked, build: str | None) -> None:
-    needed = active.filtered(
-        lambda row: (row.work, row.stands, row.build) == (Work.MOVE, Stands.WAITING, build) and not row.saved_release_changes
-    )
-    if asked.release_changes and needed:
-        raise Refused("This build is waiting to go to Testing. Request the release once it has passed there.")
+def keep_waiting_work(active: MoveRequest, asked: Asked) -> None:
+    waiting = active.filtered(lambda row: row.stands == Stands.WAITING and row.work != Work.REFRESH)[:1]
+    if asked.release_changes and waiting:
+        raise Refused(f"Testing has work waiting. Request the release once request {waiting.id} has finished.")
 
 
 def lock_admission(env: api.Environment, product: ProductRecord, asked: Asked, *, protect_testing: bool) -> None:
@@ -611,12 +609,10 @@ class RequestStore:
         with self.transaction() as env:
             return self.description(self.registration(env, name))
 
-    # A request that has already changed something keeps going, so its own recovery can finish.
-    def only_releases(self, generation: str) -> bool:
+    def is_release_request(self, generation: str) -> bool:
         with self.transaction() as env:
             row = records(env, MoveRequest).search([("generation", "=", generation)], limit=1)
-            started = records(env, EventRecord).search_count([("attempt_id.request_id", "=", row.id)], limit=1)
-            return bool(row.saved_release_changes) and not started
+            return bool(row.saved_release_changes)
 
     def passed_on_testing(self, name: str, generation: str) -> bool:
         from .release_reviews import completed
@@ -1626,7 +1622,7 @@ class RequestStore:
             )[:1]
             if not matching:
                 check_preview(env, product, asked, description, event=event is not None)
-                keep_queued_deployment(active, asked, build)
+                keep_waiting_work(active, asked)
                 waiting = replace_waiting(active, asked.work, agent=agent, actor=by)
                 matching = self.new_request(
                     env,
