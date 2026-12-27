@@ -2396,14 +2396,16 @@ class RequestStore:
         request.replaced_by_id = row
         return row
 
-    def cancel(self, request: int, by: int) -> Request | None:
+    def cancel(self, request: int, by: int, *, unless_started: bool = False) -> Request | None:
         with self.transaction() as env:
             row = records(env, MoveRequest).browse(request).exists()
             actor = env(user=by, su=False)
             if not row or (is_seat(actor) and not can_work_on(actor, row["product_id"].id)):
                 return None
             lock_requests(row)
-            self.cancel_locked(row, by)
+            waits = row.stands == Stands.WAITING and waits_for_release_window(row)
+            if not unless_started or waits or is_unopened_release(row):
+                self.cancel_locked(row, by)
             return as_request(row)
 
     def cancel_locked(self, row: MoveRequest, by: int) -> None:

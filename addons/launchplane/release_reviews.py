@@ -68,7 +68,7 @@ from .client import is_client
 from .controllers import browser_problem, current, has_browser_session, json_response
 from .description import goes_offline, product_description, site_or_bot
 from .hosts import default_host_record, lane_host
-from .merges import client_note, note_title, without_form_words
+from .merges import ReleaseChange, client_note, note_title, read_changes, without_form_words
 from .moves import SLUG, admit_accepted, release_blocker, review_work
 from .operations import OperationsUnavailable, Reply, call_operation
 from .people import has_group, is_director, is_director_client, is_seat, production_id, who_acts
@@ -846,6 +846,11 @@ def notify_release_account(
         return None
     intent._notify_thread_by_inbox(message, [{"id": partner.id, "uid": recipient.id, "notif": "inbox"}])  # pyright: ignore[reportPrivateUsage,reportUnknownMemberType,reportAttributeAccessIssue]
     return message.ids[0]
+
+
+def own_origin(env: api.Environment) -> str:
+    # noinspection PyUnresolvedReferences
+    return str(env(su=True)["ir.config_parameter"].get_str("web.base.url")).rstrip("/")  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownArgumentType]
 
 
 def tell_hotfix_client(row: MoveRequest) -> None:
@@ -1690,7 +1695,7 @@ def linked_release_title(row: ReleaseReview) -> str:
         if source is not None:
             body = linked_change_body(source.repository, str(row.source_link))
             if body is not None:
-                return note_title(client_note(body))
+                return note_title(client_note(body, keep_links=True))
     except GitHostError, ProductError:
         return ""
     return ""
@@ -1702,6 +1707,26 @@ class ReleaseNote:
     summary: str
 
 
+def address_note(row: ReleaseReview) -> str:
+    if not row["addresses"]:
+        return ""
+    addresses = ReleaseAddresses.model_validate(row["addresses"])
+    host, alias = addresses.host, addresses.alias
+    previous_names = (addresses.previous_host, addresses.previous_alias)
+    notes: list[str] = []
+    if host and host != addresses.previous_host:
+        label = "Main address" if host in previous_names else "New address"
+        notes.append(f"{label}: {addresses.url}")
+    if alias and alias not in previous_names:
+        notes.append(f"New address: https://{alias}")
+    notes.extend(f"Removes address: {name}" for name in previous_names if name and name not in (host, alias))
+    return "\n\n".join(notes)
+
+
+def listed_changes(row: ReleaseReview) -> list[ReleaseChange]:
+    return read_changes(f"{row.changes}\n{address_note(row)}")
+
+
 def release_note(row: ReleaseReview) -> ReleaseNote:
     summary = without_form_words(str(row.changes or "").strip())
     title = ""
@@ -1710,23 +1735,11 @@ def release_note(row: ReleaseReview) -> ReleaseNote:
         title = linked_release_title(row) or saved_title
         if title == saved_title:
             summary = summary.partition("\n")[2].strip()
-    if row["addresses"]:
-        addresses = ReleaseAddresses.model_validate(row["addresses"])
-        host, alias = addresses.host, addresses.alias
-        previous_names = (addresses.previous_host, addresses.previous_alias)
-        notes = [summary]
-        if host and host != addresses.previous_host:
-            label = "Main address" if host in previous_names else "New address"
-            notes.append(f"{label}: {addresses.url}")
-        if alias and alias not in previous_names:
-            notes.append(f"New address: https://{alias}")
-        notes.extend(f"Removes address: {name}" for name in previous_names if name and name not in (host, alias))
-        summary = "\n\n".join(filter(None, notes))
-    return ReleaseNote(title, summary)
+    return ReleaseNote(title, f"{summary}\n\n{address_note(row)}".strip())
 
 
 def bullets(changes: str) -> str:
-    return "\n".join(f"• {change.strip()}" for change in changes.splitlines() if change.strip())
+    return "\n".join(f"• {change.text}" for change in read_changes(changes))
 
 
 def replaces_a_version(review: ReleaseReview) -> bool:
