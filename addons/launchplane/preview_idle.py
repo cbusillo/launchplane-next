@@ -164,10 +164,10 @@ def idle_previews(registry: Registry, stopped: Event, published: CommentReceipts
             host = target.connect(process_secrets)
             with closing(host.client):
                 store = RequestStore(registry, Gate(host), host_id=target.id, default=target.is_default)
-                queue_host_pauses(stopped, host, store, registered, cutoff)
+                proxy = TraefikProxy(host, attached_address=None if target.is_default else target.address)
+                queue_host_pauses(stopped, host, proxy, store, registered, cutoff)
                 with registry.cursor() as cursor:
                     env = api.Environment(cursor, SUPERUSER_ID, {})
-                    proxy = TraefikProxy(host, attached_address=None if target.is_default else target.address)
                     comments.update(preview_comments(env, host, proxy, registered))
         except ContainerHostError, OperationalError, ProductError, ProxyError, RecordError, ValidationError:
             _logger.info("Could not read preview builds for pull request comments.")
@@ -175,11 +175,11 @@ def idle_previews(registry: Registry, stopped: Event, published: CommentReceipts
 
 
 def queue_host_pauses(
-    stopped: Event, host: ContainerHost, store: RequestStore, registered: set[tuple[str, str]], cutoff: datetime
+    stopped: Event, host: ContainerHost, proxy: Proxy, store: RequestStore, registered: set[tuple[str, str]], cutoff: datetime
 ) -> None:
     try:
-        visits = lane_visits(host.read_log_tail(PROXY_NAME, lines=VISIT_LOG_LINES))
-    except ContainerHostError:
+        visits = lane_visits(host.read_log_tail(PROXY_NAME, lines=VISIT_LOG_LINES), proxy.read().lanes_by_public_host())
+    except ContainerHostError, ProxyError:
         _logger.info("A preview host could not confirm its visits.")
         return
     for (product, lane), visited in visits.items():
@@ -229,11 +229,12 @@ def confirm_idle_pause(store: RequestStore, host: ContainerHost, proxy: Proxy, p
         cutoff = request.preview_idle_before
         if not isinstance(cutoff, datetime):
             return
-    address = web_address_of(product, lane)
-    route = proxy.read().route_of(address)
+    routes = proxy.read()
+    route = routes.route_of(web_address_of(product, lane))
     if route.written == BACK_SOON and route.installed_by.partition(" ")[0] == witness.generation:
         return
-    last = lane_visits(host.read_log_tail(PROXY_NAME, lines=VISIT_LOG_LINES)).get((product, lane))
+    visits = lane_visits(host.read_log_tail(PROXY_NAME, lines=VISIT_LOG_LINES), routes.lanes_by_public_host())
+    last = visits.get((product, lane))
     if last is None or last >= cutoff.replace(tzinfo=UTC):
         raise Stopped("The preview's idle interval could not be confirmed. The pause did not start.")
 

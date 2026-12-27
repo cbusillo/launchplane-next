@@ -188,14 +188,12 @@ def test_mixed_dns_answer_refuses_the_entire_destination(private: str) -> None:
 
 
 @pytest.mark.parametrize(
-    ("launchplane", "expected"),
+    ("address", "lane", "expected"),
     [
-        ("https://launchplane.example", "preview-7.shop.launchplane.example"),
-        ("http://launchplane.example:8701", None),
-        ("https://control.test", None),
-        ("https://[", None),
-        ("", None),
+        ("https://shop-preview.example.com", "preview-7", "pr-7.shop-preview.example.com"),
+        ("https://shop-preview.example.com", "testing", None),
+        (None, "preview-7", None),
     ],
 )
-def test_a_preview_is_public_only_under_a_public_launchplane(launchplane: str, expected: str | None) -> None:
-    assert public_preview_host("shop", "preview-7", launchplane) == expected
+def test_a_preview_answers_under_its_products_own_address(address: str | None, lane: str, expected: str | None) -> None:
+    assert public_preview_host(address, lane) == expected

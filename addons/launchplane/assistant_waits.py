@@ -19,7 +19,7 @@ from psycopg2 import OperationalError
 from launchplane.assistant import WaitingChat, read_waits
 from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import ContainerHostError
-from launchplane.instance import InstanceState, lane_visited_at, site_lane, web_address_of
+from launchplane.instance import InstanceState, lane_at_address, site_lane, web_address_of
 from launchplane.product import ProductError
 from launchplane.proxy import ProxyError, TraefikProxy, public_lane_url
 from launchplane.public_check import lane_public_host, public_preview_host
@@ -30,7 +30,6 @@ from .executor import executor_running
 from .hosts import lane_host
 from .people import is_seat
 from .preview_idle import preview_link
-from .release_reviews import own_origin
 from .reports import Product
 from .requests import PREVIEW, LaneRegistration, is_routine_lane, records
 from .sizing_status import serving_lane
@@ -113,7 +112,7 @@ def site_url(lane: LaneRegistration) -> str:
     if name == "testing":
         public_host = lane_public_host(product.testing_address or None)
     else:
-        public_host = public_preview_host(product.name, name, own_origin(lane.env))
+        public_host = public_preview_host(product.preview_address or None, name)
     return public_lane_url(public_host or web_address_of(product.name, name))
 
 
@@ -152,14 +151,18 @@ def lane_of_origin(env: api.Environment, origin: str) -> LaneRegistration:
     host = address.hostname
     if address.scheme != "https" or not host:
         return lanes.browse()
-    own = lane_visited_at(host)
-    if own and host in (web_address_of(*own), public_preview_host(*own, own_origin(env))):
+    if own := lane_at_address(host):
         product, lane = records(lanes.env, Product).search([("name", "=", own[0])]), own[1]
     else:
-        claim = lanes.env["launchplane.lane.address"].search([("hostname", "=", host)])
-        product, lane = records(lanes.env, Product).browse(claim["product_id"].ids), "testing"
-        if lane_public_host(product.testing_address or None) != host:
-            return lanes.browse()
+        label, _, parent = host.partition(".")
+        lane = label.replace("pr-", "preview-", 1)
+        claim = lanes.env["launchplane.lane.address"].search([("hostname", "=", parent)])
+        product = records(lanes.env, Product).browse(claim["product_id"].ids)
+        if public_preview_host(product.preview_address or None, lane) != host:
+            claim, lane = lanes.env["launchplane.lane.address"].search([("hostname", "=", host)]), "testing"
+            product = records(lanes.env, Product).browse(claim["product_id"].ids)
+            if lane_public_host(product.testing_address or None) != host:
+                return lanes.browse()
     if not is_routine_lane(lane):
         return lanes.browse()
     found = lanes.search([("product_id", "in", product.ids), ("name", "=", lane)], limit=1)

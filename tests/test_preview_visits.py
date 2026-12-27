@@ -1,7 +1,7 @@
 import json
 from datetime import UTC, datetime
 
-from launchplane.instance import WrittenRoute, web_address_of
+from launchplane.instance import ProxySeen, WrittenRoute, web_address_of
 from launchplane.proxy import PROBE_HEADER, lane_visits, route_body, written_route_from_file
 
 
@@ -15,13 +15,19 @@ def test_preview_idle_time_comes_from_visitors_and_ignores_internal_checks() -> 
         {"RequestHost": preview, "StartUTC": "invalid"},
     ]
     log = "\n".join(json.dumps(line) for line in lines)
-    assert lane_visits(log) == {("fixture", "preview-3"): opened, ("fixture", "production"): datetime(2026, 12, 10, 15, tzinfo=UTC)}
+    assert lane_visits(log, {}) == {
+        ("fixture", "preview-3"): opened,
+        ("fixture", "production"): datetime(2026, 12, 10, 15, tzinfo=UTC),
+    }
 
 
 def test_a_visit_to_the_public_preview_address_keeps_that_preview_awake() -> None:
     opened = datetime(2026, 12, 8, 15, tzinfo=UTC)
-    log = json.dumps({"RequestHost": "preview-3.fixture.launchplane.example:443", "StartUTC": opened.isoformat()})
-    assert lane_visits(log) == {("fixture", "preview-3"): opened}
+    route = WrittenRoute("preview", opened, public_host="pr-3.shop-preview.example")
+    routes = ProxySeen(runs=True, back_soon_runs=True, written={web_address_of("fixture", "preview-3"): route})
+    log = json.dumps({"RequestHost": "pr-3.shop-preview.example:443", "StartUTC": opened.isoformat()})
+    assert lane_visits(log, routes.lanes_by_public_host()) == {("fixture", "preview-3"): opened}
+    assert not lane_visits(log, {})
 
 
 def test_existing_preview_routes_remain_readable_after_visit_logging_is_added() -> None:

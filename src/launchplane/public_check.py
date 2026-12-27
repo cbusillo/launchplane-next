@@ -12,7 +12,7 @@ from aiohttp import ClientError, ClientResponse, ClientSession, ClientTimeout, D
 from aiohttp.abc import ResolveResult
 
 from launchplane.down_alert import Outcome as Outcome
-from launchplane.instance import DNS_NAME, LANE_DOMAIN
+from launchplane.instance import DNS_NAME, LANE_DOMAIN, PREVIEW
 from launchplane.proxy import (
     BACK_SOON_BODY,
     access_refused,
@@ -75,12 +75,9 @@ def lane_public_host(address: str | None) -> str | None:
     return host if host and not host.endswith(f".{LANE_DOMAIN}") else None
 
 
-def public_preview_host(product: str, preview: str, launchplane: str) -> str | None:
-    try:
-        parent = lane_public_host(launchplane)
-    except ValueError:
-        return None
-    return f"{preview}.{product}.{parent}" if parent else None
+def public_preview_host(address: str | None, lane: str) -> str | None:
+    parent, number = lane_public_host(address), PREVIEW.fullmatch(lane)
+    return f"pr-{number[1]}.{parent}" if parent and number else None
 
 
 def globally_routed(host: str) -> bool:

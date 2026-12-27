@@ -4,7 +4,6 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from hmac import compare_digest
-from os import environ
 from typing import Any, NamedTuple, Never, override
 
 from docker.errors import APIError
@@ -82,7 +81,7 @@ from launchplane.odoo import DestinationCheck, Odoo
 from launchplane.plan import Step, StepBack, decide_retire, own_part_step, put_back_or_what_is_left
 from launchplane.product import MissingProductRegistration, Product, ProductError
 from launchplane.proxy import CheckFailed, ProxyError, TraefikProxy
-from launchplane.public_check import lane_public_host, public_preview_host
+from launchplane.public_check import lane_public_host
 from launchplane.record import Asked, Interrupted, Refused, Request, Stands
 from launchplane.refreshing import Decision
 from launchplane.refreshing import decide as decide_refresh
@@ -1311,9 +1310,7 @@ class BedLanes(Lanes):
         if is_control(target.product, target.lane):
             raise Stopped(RELEASES_ITSELF)
         if PREVIEW.fullmatch(target.lane):
-            launchplane = environ.get("LAUNCHPLANE_NOTICE_ORIGIN", "")
-            public_host = public_preview_host(target.product, target.lane, launchplane)
-            return self.move_preview(target.model_copy(update={"public_host": public_host}), generation, attempt, witness)
+            return self.move_preview(target, generation, attempt, witness)
         self.store.check_writer_host(target.product)
         if target.lane == "production":
             accepted = self.store.accepted_release(generation)
@@ -1324,7 +1321,7 @@ class BedLanes(Lanes):
         if target.lane == "testing":
             if not witness.cancel_asked() and (tested := self.proven_testing(target, generation)):
                 return unmoved(tested)
-            target = target.model_copy(update={"public_host": self.store.configured_testing_host(target.product)})
+            target = target.model_copy(update={"public_host": self.store.configured_public_host(target.product, target.lane)})
         return self.move_with_backup(
             target, generation, attempt, witness, original=original, testing_settings_change=original is not None
         )
@@ -1361,6 +1358,8 @@ class BedLanes(Lanes):
                 except ProductError as error:
                     raise CouldNotPutBack(str(error)) from error
             self.store.check_writer_host(target.product)
+            public_host = self.store.configured_public_host(target.product, target.lane)
+            target = target.model_copy(update={"public_host": public_host})
             if not witness.cancel_asked():
                 lane = self.preview_lane(target, generation, witness)
                 if lane.is_unopened(generation) and (result := self.new_preview(target, generation, attempt, witness)):
@@ -1523,7 +1522,7 @@ class BedLanes(Lanes):
             run=description.run_for(lane),
             published=True,
             settings_revision=description.settings_revision_for(lane),
-            public_host=None if description.single_instance else self.store.configured_testing_host(product),
+            public_host=None if description.single_instance else self.store.configured_public_host(product, lane),
         )
         return self.restore_testing_candidate(request, attempt, witness, target, description, replica)
 

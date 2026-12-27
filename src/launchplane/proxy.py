@@ -40,7 +40,6 @@ from launchplane.instance import (
     WrittenRoute,
     events_port_for,
     lane_at_address,
-    lane_visited_at,
 )
 from launchplane.job_egress import TRAEFIK_IMAGE
 
@@ -252,7 +251,7 @@ def tracks_visits(web_address: str, *, legacy_prelaunch: bool) -> bool:
     return bool(lane and (PREVIEW.fullmatch(lane[1]) or (legacy_prelaunch and lane[1] == "production")))
 
 
-def lane_visits(log: str) -> dict[tuple[str, str], datetime]:
+def lane_visits(log: str, public_hosts: Mapping[str, tuple[str, str]]) -> dict[tuple[str, str], datetime]:
     visits: dict[tuple[str, str], datetime] = {}
     for line in log.splitlines():
         if not line.startswith("{"):
@@ -268,7 +267,8 @@ def lane_visits(log: str) -> dict[tuple[str, str], datetime]:
             host, stamp = entry.get("RequestHost"), entry.get("StartUTC")
             if not isinstance(host, str) or not isinstance(stamp, str):
                 continue
-            lane = lane_visited_at(host.partition(":")[0])
+            name = host.partition(":")[0]
+            lane = public_hosts.get(name) or lane_at_address(name)
             at = datetime.fromisoformat(stamp)
         except ValueError:
             continue
