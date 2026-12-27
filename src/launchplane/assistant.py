@@ -1,4 +1,7 @@
+import json
+import re
 from datetime import datetime
+from enum import StrEnum
 from typing import Final
 
 from pydantic import BaseModel, TypeAdapter
@@ -6,6 +9,9 @@ from pydantic import BaseModel, TypeAdapter
 from launchplane.container_host import ContainerHost
 from launchplane.data_set import Ask, psql_command
 from launchplane.docker_answers import ContainerHostError
+from launchplane.instance import SITE_LANE_VARIABLE
+
+ANSWER_SECONDS: Final = 50
 
 WAITING: Final = """WITH assistant AS (
   SELECT res_id AS id FROM ir_model_data
@@ -40,3 +46,76 @@ def read_waits(host: ContainerHost, database: str) -> list[WaitingChat]:
         reason = "Launchplane could not read who is waiting for the House Assistant."
         raise ContainerHostError(reason)
     return TypeAdapter(list[WaitingChat]).validate_json(result.output)
+
+
+CHAT: Final = """SELECT coalesce(json_agg(newest ORDER BY id), '[]')
+  FROM (SELECT m.id, p.name AS who, m.author_id = a.res_id AS answers, coalesce(m.body, '') AS body,
+               to_char(m.create_date, 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS at,
+               (SELECT count(*) FROM message_attachment_rel file WHERE file.message_id = m.id) AS files
+          FROM ir_model_data a
+          JOIN discuss_channel_member member ON member.partner_id = a.res_id
+          JOIN discuss_channel c ON c.id = member.channel_id AND c.channel_type = 'chat'
+          JOIN mail_message m ON m.model = 'discuss.channel' AND m.res_id = c.id AND m.message_type = 'comment'
+          JOIN res_partner p ON p.id = m.author_id
+         WHERE a.module = 'house_standard' AND a.name = 'partner_house_assistant' AND a.model = 'res.partner'
+           AND c.id = :'chat'::int
+         ORDER BY m.id DESC LIMIT 30) newest;"""
+READ_CHAT: Final = Ask(f"BEGIN READ ONLY; SET LOCAL statement_timeout = '5s';\n{CHAT}\nROLLBACK;")
+# Odoo's own shell runs this in the test site. It answers only while the message the seat read is still the newest one.
+ANSWER: Final = """\
+import json, os
+from odoo.tools import plaintext2html
+if os.environ.get({lane_variable!r}) not in ("testing", "preview"):
+    raise SystemExit("This is not a test site.")
+chat, read, text = json.loads({given!r})
+env.cr.execute("SELECT id FROM discuss_channel WHERE id = %s AND channel_type = 'chat' FOR UPDATE", [chat])
+channel = env["discuss.channel"].browse(chat) if env.cr.fetchone() else env["discuss.channel"]
+assistant = env.ref("house_standard.user_house_assistant")
+said = [("model", "=", "discuss.channel"), ("res_id", "=", chat), ("message_type", "=", "comment")]
+newest = env["mail.message"].search(said, order="id desc", limit=1)
+if assistant.partner_id not in channel.with_context(active_test=False).channel_member_ids.partner_id:
+    print("ANSWER gone")
+elif newest.author_id == assistant.partner_id:
+    print("ANSWER answered")
+elif newest.id != read:
+    print("ANSWER changed")
+else:
+    channel.with_user(assistant).sudo().message_post(
+        author_id=assistant.partner_id.id, body=plaintext2html(text), message_type="comment", subtype_xmlid="mail.mt_comment")
+    env.cr.commit()
+    print("ANSWER posted")
+"""
+
+
+class ChatMessage(BaseModel, frozen=True):
+    id: int
+    who: str
+    answers: bool
+    at: datetime
+    body: str
+    files: int
+
+
+class Answered(StrEnum):
+    POSTED = "posted"
+    ALREADY = "answered"
+    CHANGED = "changed"
+    GONE = "gone"
+
+
+def read_chat(host: ContainerHost, database: str, chat: int) -> list[ChatMessage]:
+    result = host.run_in(database, psql_command(READ_CHAT, chat=str(chat)))
+    if not result.succeeded:
+        reason = "Launchplane could not read this chat."
+        raise ContainerHostError(reason)
+    return TypeAdapter(list[ChatMessage]).validate_json(result.output)
+
+
+def answer_chat(host: ContainerHost, web: str, shell: str, chat: int, read: int, text: str) -> Answered:
+    script = ANSWER.format(lane_variable=SITE_LANE_VARIABLE, given=json.dumps([chat, read, text]))
+    result = host.run_in(web, ["timeout", str(ANSWER_SECONDS), "sh", "-c", f"exec {shell} <<'ANSWER'\n{script}ANSWER\n"])
+    said = re.findall(r"^ANSWER (\w+)$", result.output, re.MULTILINE)
+    if not result.succeeded or len(said) != 1:
+        reason = "Launchplane could not confirm the answer was posted. Read the chat before trying again."
+        raise ContainerHostError(reason)
+    return Answered(said[0])

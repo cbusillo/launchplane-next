@@ -24,7 +24,7 @@ def waiting(chat: int, message: int, who: str = "Pat Example") -> WaitingChat:
     return WaitingChat(chat=chat, message=message, who=who, since=datetime(2026, 12, 27, 20, 30, tzinfo=UTC))
 
 
-class TestAssistantRings(HttpCase):
+class AssistantCase(HttpCase):
     def setUp(self) -> None:
         super().setUp()
         self.bikes = self._product("bikes", testing_address=TESTING, public_address="https://bikes.example")
@@ -52,6 +52,8 @@ class TestAssistantRings(HttpCase):
         seat.write({"launchplane_seat_product_ids": [fields.Command.set(product.ids)]})
         return seat
 
+
+class TestAssistantRings(AssistantCase):
     def _ring(self, origin: str) -> dict[str, Any]:
         response = self.url_open("/house-assistant", headers={"Origin": origin}, method="POST")  # pyright: ignore[reportUnknownMemberType]
         self.assertEqual(response.status_code, 200)
@@ -115,7 +117,7 @@ class TestAssistantRings(HttpCase):
         self.assertFalse(ring.exists())
 
 
-class TestWaitingChats(TransactionCase):
+class ChatCase(TransactionCase):
     def setUp(self) -> None:
         super().setUp()
         self.helper = self.env["res.partner"].create([{"name": "House Assistant"}])
@@ -139,6 +141,8 @@ class TestWaitingChats(TransactionCase):
         [(found,)] = self.env.cr.fetchall()
         return {each["chat"]: (each["message"], each["who"]) for each in found}
 
+
+class TestWaitingChats(ChatCase):
     def test_a_person_waits_until_the_assistant_really_answers(self) -> None:
         pat, sam = self.people
         asked, answered = self._chat(self.helper, pat), self._chat(self.helper, sam)

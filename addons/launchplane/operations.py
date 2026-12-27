@@ -42,6 +42,7 @@ type Operation = Literal[
     "site_backups",
     "site_power",
     "site_slow",
+    "house_assistant",
 ]
 SOCKET = Path("/run/launchplane-operations/reader.sock")
 WORKER_OPERATIONS = ("store_odoo_secrets", "site_backups")
@@ -188,6 +189,10 @@ def director_operation(env: api.Environment, call: Call) -> Reply:
 def gate_operation(env: api.Environment, call: Call) -> Reply:
     from .moves import give_up_operation
 
+    if call.operation == "house_assistant":
+        from .assistant_answers import house_assistant
+
+        return house_assistant(env, call.arguments)
     if call.operation == "release_decision":
         from .release_reviews import decide_from_session
 
