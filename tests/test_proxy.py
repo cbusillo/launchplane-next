@@ -9,7 +9,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Collection
-from contextlib import closing
+from contextlib import closing, nullcontext
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath
@@ -44,6 +44,7 @@ from launchplane.proxy import (
     BRIDGE_SUFFIX,
     FROM_ROUTES_FILE,
     INSTANCE_HEADER,
+    LIVE_UPDATES_PATH,
     LOADED_ROUTES_URL,
     PROBE_SUFFIX,
     PROXY_NAME,
@@ -757,41 +758,94 @@ wget() { echo "  HTTP/1.1 $STATUS" >&2; printf '%s' "$BODY"; test "$STATUS" = 20
     assert len(pages) == 1
 
 
-class StartingSite(ProxyHost):
-    """A site whose page, live updates and data can each be made to refuse, before its page is steady or for good."""
+def test_an_updated_copy_must_pass_its_kind_check_even_when_http_is_steady(monkeypatch: pytest.MonkeyPatch) -> None:
+    host = ProxyHost({}, answers=[True, True, True])
+    http_checked = threading.Event()
+    kind_started = threading.Event()
+    run = host.run_in
 
-    def __init__(self, refusing: str, *, only_early: bool) -> None:
+    def answer(container: str, command: list[str]) -> CommandResult:
+        if container != PROXY_NAME:
+            kind_started.set()
+            assert http_checked.wait(5)
+            return CommandResult(1, "attachment mismatch")
+        assert kind_started.wait(5)
+        http_checked.set()
+        return run(container, command)
+
+    monkeypatch.setattr(host, "run_in", answer)
+    with pytest.raises(CheckFailed, match="attachment mismatch"):
+        ticking(host, steady_seconds=2, check_deadline_seconds=5).check_instance("candidate", "/", ["verify"], updated_copy=True)
+    assert next(host.answers, None) is None
+
+
+class TimedSite(ProxyHost):
+    """A site whose parts answer by a clock that only waiting and requests move."""
+
+    def __init__(self, *, live_from: float = 0, live_until: float = 1000) -> None:
         super().__init__({})
-        self.refusing, self.only_early = refusing, only_early
-        self.all_begun = threading.Barrier(3, timeout=5)
-        self.begun: set[str] = set()
-        self.page_checked = threading.Event()
+        self.now = 0.0
+        self.live_from, self.live_until = live_from, live_until
+        self.live_requests: list[float] = []
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
 
     def run_in(self, container: str, command: list[str]) -> CommandResult:
+        assert container == PROXY_NAME
         if "check-page" in command:
-            self.page_checked.set()
+            self.advance(1)
             return CommandResult(0, "200")
-        part = "data" if container != PROXY_NAME else "live updates" if "websocket" in command[-1] else "page"
-        if part not in self.begun:
-            self.begun.add(part)
-            self.all_begun.wait()
-        refuses = part == self.refusing and not (self.only_early and self.page_checked.is_set())
-        return CommandResult(1, f"{part} refused") if refuses else CommandResult(0, "")
+        if not command[-1].endswith(LIVE_UPDATES_PATH):
+            return CommandResult(0, "")
+        self.live_requests.append(self.now)
+        return CommandResult(0, "") if self.live_from <= self.now < self.live_until else CommandResult(1, "Connection refused")
+
+    def check(self) -> None:
+        TraefikProxy(self, sleep=self.advance, clock=lambda: self.now).check_instance("candidate", "/health", events=True)
 
 
-@pytest.mark.parametrize("refusing", ["page", "live updates", "data"])
-def test_each_check_begins_with_the_start_and_can_still_refuse_the_site(refusing: str) -> None:
-    host = StartingSite(refusing, only_early=False)
-    proxy = TraefikProxy(host, steady_seconds=0, check_deadline_seconds=0.3, sleep=lambda _: None)
-    with pytest.raises(CheckFailed, match=f"{refusing} refused"):
-        proxy.check_instance("candidate", "/", ["verify"], events=True)
+def test_live_updates_settle_beside_the_page_and_answer_again_after_it() -> None:
+    site = TimedSite()
+    site.check()
+    assert site.now == pytest.approx(TraefikProxy(site).steady_seconds + 1)
+    assert site.live_requests[-1] == site.now
 
 
-@pytest.mark.parametrize("refusing", ["live updates", "data"])
-def test_a_site_that_was_still_starting_is_asked_again_once_its_page_is_steady(refusing: str) -> None:
-    host = StartingSite(refusing, only_early=True)
-    proxy = TraefikProxy(host, steady_seconds=0, check_deadline_seconds=0.3, sleep=lambda _: None)
-    proxy.check_instance("candidate", "/", ["verify"], events=True)
+def test_live_updates_that_stop_while_the_page_is_checked_refuse_the_site() -> None:
+    site = TimedSite(live_until=TraefikProxy(ProxyHost({})).steady_seconds + 0.5)
+    with pytest.raises(CheckFailed, match="Connection refused"):
+        site.check()
+
+
+def test_live_updates_slower_than_the_page_keep_their_own_time_to_settle() -> None:
+    site = TimedSite(live_from=TraefikProxy(ProxyHost({})).check_deadline_seconds - 1)
+    site.check()
+    assert site.now - site.live_from >= TraefikProxy(site).steady_seconds
+
+
+@pytest.mark.parametrize("answers", [("starting", "sound"), ("damaged", "damaged")])
+def test_merged_data_is_judged_by_an_answer_given_once_the_page_is_steady(
+    monkeypatch: pytest.MonkeyPatch, answers: tuple[str, str]
+) -> None:
+    host = ProxyHost({}, answers=[True, True, True])
+    given = iter(answers)
+    kind_started = threading.Event()
+    run = host.run_in
+
+    def answer(container: str, command: list[str]) -> CommandResult:
+        if container == PROXY_NAME:
+            assert kind_started.wait(5)
+            return run(container, command)
+        kind_started.set()
+        said = next(given)
+        return CommandResult(int(said != "sound"), said)
+
+    monkeypatch.setattr(host, "run_in", answer)
+    refused = pytest.raises(CheckFailed, match="damaged") if answers[-1] == "damaged" else nullcontext()
+    with refused:
+        ticking(host, steady_seconds=2, check_deadline_seconds=5).check_instance("candidate", "/", ["verify"], merged=True)
+    assert next(given, None) is None
 
 
 def test_an_instance_that_never_answers_fails_its_check_with_the_proxys_error() -> None:

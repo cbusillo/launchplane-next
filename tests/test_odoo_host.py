@@ -301,7 +301,7 @@ class InstanceAndProxyHost(ProxyHost):
         return self.check
 
 
-def test_a_passing_check_of_its_kind_is_run_once() -> None:
+def test_the_check_of_its_kind_is_run_in_the_instance_once_it_has_answered_steadily() -> None:
     host = InstanceAndProxyHost([False, True, True, True], CommandResult(0, ""))
     ticking(host, steady_seconds=2, check_deadline_seconds=100).check_instance("site-t2", "/web/login", CHECK)
     assert host.run_in_the_instance == [list(CHECK)]
@@ -315,7 +315,8 @@ def test_an_instance_that_answers_and_fails_the_check_of_its_kind_fails_with_wha
         ticking(host, steady_seconds=2, check_deadline_seconds=100).check_instance("site-t2", "/web/login", CHECK)
 
 
-def test_a_passing_check_of_its_kind_does_not_admit_an_instance_that_never_answers() -> None:
+def test_the_check_of_its_kind_is_not_run_in_an_instance_that_never_answers() -> None:
     host = InstanceAndProxyHost([False] * 10, CommandResult(0, ""))
     with pytest.raises(CheckFailed, match="Connection refused"):
         ticking(host, steady_seconds=2, check_deadline_seconds=3).check_instance("site-t2", "/web/login", CHECK)
+    assert host.run_in_the_instance == []

@@ -283,6 +283,8 @@ class Check:
     command: tuple[str, ...] = ()
     # Asked of the candidate of a release that updates alone: it also fails if Docker has started it again since.
     first_process: bool = field(default=False, compare=False)
+    # Asked of a release's start on plain files, once the checked copy was merged into them.
+    after_merge: bool = field(default=False, compare=False)
     # Asked of a candidate alone, so an instance made before sites were told their lane can still reopen.
     lane: str | None = field(default=None, compare=False)
     heartbeat: bool = False
