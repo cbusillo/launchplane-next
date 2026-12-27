@@ -24,6 +24,7 @@
         <form method="post" t-attf-action="/release-reviews/#{row.id}/decision">
             <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
             <input type="hidden" name="window" t-att-value="answer"/>
+            <input t-if="back" type="hidden" name="to" t-att-value="to"/>
             <input t-if="answer == 'release_now' and row.decision" type="hidden" name="scheduled" t-att-value="requests[row.id]"/>
             <div class="modal-header">
                 <h3 t-attf-id="#{answer.replace('_', '-')}-title-#{row.id}" class="modal-title h5">
@@ -58,8 +59,8 @@
             <div class="modal-footer justify-content-start gap-2">
                 <button class="btn btn-primary" name="decision" t-att-value="answer" t-att-disabled="answer == 'accept' and no_window and not hotfix"
                         t-out="{'accept': 'Keep' if hotfix else 'Accept', 'reject': 'Reject', 'release_now': 'Release now'}[answer]"/>
-                <a class="btn btn-secondary" role="button" data-lp-dialog="close" t-attf-href="#review-#{row.id}">Cancel</a>
-                <a t-if="answer == 'accept' and row.id in early" class="btn btn-secondary ms-auto" t-attf-href="/release-reviews/#{row.id}/release_now">Release now</a>
+                <a class="btn btn-secondary" role="button" data-lp-dialog="close" t-att-href="back or '#review-%s' % row.id">Cancel</a>
+                <a t-if="answer == 'accept' and row.id in early" class="btn btn-secondary ms-auto" t-attf-href="/release-reviews/#{row.id}/release_now#{kept}">Release now</a>
             </div>
         </form>
     </template>
@@ -67,7 +68,8 @@
     <template id="release_window" name="Answer a release in its own window">
         <t t-set="title" t-value="reviews and reviews[0].product_id.display_name"/>
         <t t-call="web.frontend_layout" no_header="True" no_footer="True">
-            <main t-foreach="reviews" t-as="row" class="lp_release_review lp_window" t-att-data-answered="answered">
+            <main t-foreach="reviews" t-as="row" t-attf-class="lp_release_review lp_window #{'lp_card' if back else ''}" t-att-data-answered="answered"
+                  t-att-data-again="back and '/release-reviews/%s/%s%s' % (row.id, answer, kept)">
                 <script defer="defer" src="/launchplane/static/src/release_review.js"/>
                 <p class="px-3 pt-3 mb-0 text-body-secondary" t-field="row.product_id.display_name"/>
                 <t t-set="refusal" t-value="(reject_refusals if answer == 'reject' else refusals).get(row.id)"/>
@@ -76,7 +78,7 @@
                     <strong t-if="row.decision" t-field="row.decision"/>
                     <p t-out="error or refusal or outcomes.get(row.id)"/>
                     <a t-if="contact" class="btn btn-secondary" t-att-href="contact">Contact us</a>
-                    <a class="btn btn-secondary" role="button" data-lp-dialog="close" href="#">Close</a>
+                    <a class="btn btn-secondary" role="button" data-lp-dialog="close" t-att-href="back or '#'">Close</a>
                 </div>
                 <t t-if="(sooner or not row.decision) and not refusal and not contact" t-call="launchplane.release_answer"/>
             </main>

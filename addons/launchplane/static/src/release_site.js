@@ -22,7 +22,7 @@ async function follow() {
     page.dataset.stage = stage;
     if (release && stage !== "ready") {
         page.querySelectorAll("[data-ready]").forEach((element) => element.remove());
-        const said = stage === "ended" ? answered || "No longer waiting" : says;
+        const said = answered || (stage === "ended" ? "No longer waiting" : says);
         page.querySelector("[data-progress]").textContent = at ? `${said} ${timeOf(at)}` : said;
     }
     if (stage === "going") {

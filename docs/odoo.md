@@ -366,11 +366,11 @@ read the relay receipt and the Odoo queue before retrying that message. Delivery
 
 ## Show a release on the Client's Testing site
 
-A Client's own Testing site can show one release while they try it. The site only shows it: Accept and Reject happen in a small Launchplane window, in the Client's signed-in session.
+A Client's own Testing site can show one release while they try it. The site only shows it: Accept and Reject happen on Launchplane, in the Client's signed-in session. The bar takes the same tab there, to a small card, and the answer or Cancel brings the tab back to the page it was on.
 
 `GET /release-reviews/<number>/testing` checks that the signed-in person is the Client who was asked. It then sends them to `https://<testing>/environment_banner/review#pass=<pass>&to=<path>`. The pass names one review, can only read, and stops working when the review ends. The path is the first one a change links to, or `/odoo` when none does. If the review can no longer be answered, the Client goes to `/release-reviews/<number>`, the page for that one review.
 
-A website that is not Odoo is shown on that address itself: the bar on top and the Testing site below it, opened at the first linked page. Accept and Reject open the same windows inside the page. Nothing is added to the site, and the page can show only that review's Testing address. A browser can refuse to keep a sign-in or a cart for a site shown inside another page, and a site can forbid being shown that way. A proxy in front of it that sends `X-Frame-Options: SAMEORIGIN`, which many do by default, forbids it too: turn that off for the Testing address, or the area below the bar stays empty. **New tab** opens the site by itself.
+A website that is not Odoo is shown on that address itself: the bar on top and the Testing site below it, opened at the first linked page. Accept and Reject open the same questions inside the page. Nothing is added to the site, and the page can show only that review's Testing address. A browser can refuse to keep a sign-in or a cart for a site shown inside another page, and a site can forbid being shown that way. A proxy in front of it that sends `X-Frame-Options: SAMEORIGIN`, which many do by default, forbids it too: turn that off for the Testing address, or the area below the bar stays empty. **New tab** opens the site by itself.
 
 The browser asks `GET /client-bar` with `Authorization: Bearer <pass>` and no cookies. Only a page on that product's Testing address can read the answer.
 
@@ -382,8 +382,8 @@ The browser asks `GET /client-bar` with `Authorization: Bearer <pass>` and no co
   "says": "New version ready",
   "at": null,
   "changes": [{"text": "Each part shows which bikes it fits.", "path": "/odoo/parts"}],
-  "accept": "https://launchplane.example.invalid/release-reviews/12/accept",
-  "reject": "https://launchplane.example.invalid/release-reviews/12/reject"
+  "accept": "https://launchplane.example.invalid/release-reviews/12/accept?to=",
+  "reject": "https://launchplane.example.invalid/release-reviews/12/reject?to="
 }
 ```
 
@@ -395,15 +395,18 @@ The browser asks `GET /client-bar` with `Authorization: Bearer <pass>` and no co
 | `going` | Going live now | |
 | `live` | Live since | when the release finished |
 | `failed` | Failed. The old version is still running. | |
+| `rejected` | Thanks, we got your answer. | |
 | `ended` | nothing; the answer has only `version` and `stage` | |
 
 A change becomes a link when it holds a Markdown link to a path on the site: `Client change: [Each part shows which bikes it fits.](/odoo/parts)` in a pull request's `## Client test notes`, or the same in a `release_changes` line. On an Odoo site use a back office path, because the bar doesn't show on public pages. Any other link stays plain text. The lists show only the words.
 
-`changes` is empty and `accept` and `reject` are null except while the stage is `ready`, because Testing can move on after that. `review` stays the same for one release. On `ended`, delete the pass. Any other answer, or none, is a temporary failure: hide the bar and keep the pass.
+`changes` is empty and `accept` and `reject` are null except while the stage is `ready`, because Testing can move on after that. `review` stays the same for one release. On `ended`, delete the pass. On `rejected`, delete it too, and keep the words until the page is left. Any other answer, or none, is a temporary failure: hide the bar and keep the pass.
 
 `live` and `failed` need a check that saw the site answering after the release finished. That is the public check, or the server's own check for a product without a public address. Without one, the stage is `waiting`. An urgent fix is already live when its review opens, so it shows `ended`.
 
-Open `accept` and `reject` with `window.open(address, "_blank", "noopener,noreferrer,width=480,height=420")`. A computer shows a small window and a phone shows a tab. The window says once what will happen, sends the answer through the same checks as before, and closes itself. If the answer can't be recorded, it stays open and says why. When the release waits for a time outside business hours, the Accept window also offers **Release now**, which asks for a reason. No other site can show these pages inside its own.
+To ask, first leave the open form as Odoo does, so half-typed work is saved, or the person stays and sees why it can't be. Then fill in `to` on `accept` or `reject` with the path of the current page, and go there in the same tab. Launchplane shows a small card, which says once what will happen and sends the answer through the same checks as before. The answer, or Cancel, returns to that path on the review's own Testing address, and never to another site. If the answer can't be recorded, the card stays and says why. When the release waits for a time outside business hours, the Accept card also offers **Release now**, which asks for a reason. No other site can show these pages inside its own.
+
+Sites take the bar at different times, so old and new work together. A bar that leaves `to` empty and opens the address in a window still works: the window closes itself after the answer. An address without `to` comes from an older Launchplane, which can only answer in such a window.
 
 ## Hear people who write to the House Assistant
 

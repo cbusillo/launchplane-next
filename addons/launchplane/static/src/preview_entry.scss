@@ -151,6 +151,21 @@ body:has(.lp_preview_entry, .lp_production_secrets, .lp_release_review) {
     :is(.modal-header, .modal-body, .modal-footer) { padding: .75rem 1rem; }
 }
 
+// In the site's own tab the question is a card in the middle of the page.
+#wrapwrap:has(.lp_card) {
+    display: grid;
+    align-items: safe center;
+    min-height: 100dvh;
+    padding: 1rem;
+}
+.lp_card {
+    margin: auto;
+    background: var(--lp-card);
+    border: 1px solid var(--lp-border);
+    border-radius: .5rem;
+    box-shadow: 0 .5rem 1.5rem rgba(0, 0, 0, .15);
+}
+
 .lp_release_review {
     font-family: $lp-body-font;
 

@@ -7,6 +7,7 @@ from functools import partial
 from http import HTTPStatus
 from threading import Event
 from typing import Literal
+from urllib.parse import urlencode
 
 from docker.errors import DockerException
 from markupsafe import Markup
@@ -1852,7 +1853,7 @@ def hotfix_without_fallback(review: ReleaseReview) -> bool:
         return False
 
 
-def render_review(*, number: int | None = None, reply: Reply | None = None, answer: str = "") -> http.Response:
+def render_review(*, number: int | None = None, reply: Reply | None = None, answer: str = "", to: str = "") -> http.Response:
     browser_session()
     answer = answer if answer in ANSWERS else ""
     reviews = review_for(current.env, number) if number is not None else client_reviews(current.env)
@@ -1886,13 +1887,16 @@ def render_review(*, number: int | None = None, reply: Reply | None = None, answ
     }
     if answer == "release_now" and number not in early | release_now_times.keys():
         answer = "accept"
-    from .client_bar import can_answer_on_testing
+    from .client_bar import can_answer_on_testing, way_back
     from .rollback import can_retry_rejection
 
     decided = {row.id: decision_request(row) for row in shown if row.decision}
     context = {
         "reviews": shown,
         "answer": answer,
+        "to": to,
+        "kept": f"?{urlencode({'to': to})}" if to else "",
+        "back": way_back(shown[0], to) if answer and shown else "",
         "answered": reply is not None and reply.status < HTTPStatus.BAD_REQUEST,
         "on_testing": {row.id for row in pending if can_answer_on_testing(row)},
         "early": early,
@@ -1972,7 +1976,7 @@ class ReleaseReviews(http.Controller):
             )
 
     @http.route("/release-reviews/<int:number>/decision", type="http", auth="user", methods=["POST"], csrf=True)
-    def decision(self, number: int, window: str = "", **values: JsonValue) -> http.Response:
+    def decision(self, number: int, window: str = "", to: str = "", **values: JsonValue) -> http.Response:
         browser_session()
         try:
             reply = call_operation(current.env, "release_decision", values | {"number": number}, seconds=45)
@@ -1983,8 +1987,12 @@ class ReleaseReviews(http.Controller):
             if body.get("reopened") is True:
                 return request.redirect("/release-reviews", code=303)  # pyright: ignore[reportUnknownMemberType]
             current.env.cr.rollback()
+            from .client_bar import way_back
+
             try:
-                return render_review(number=number, reply=reply, answer=window)
+                if reply.status < HTTPStatus.BAD_REQUEST and (back := way_back(review_for(current.env, number), to)):
+                    return http.Response(status=HTTPStatus.SEE_OTHER, headers={"Location": back, "Cache-Control": "no-store"})
+                return render_review(number=number, reply=reply, answer=window, to=to)
             except NotFound:
                 return unavailable_release()
         response = json_response(body, HTTPStatus(reply.status))
