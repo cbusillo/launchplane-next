@@ -12,6 +12,7 @@ from launchplane.control_release import PRODUCT
 from launchplane.docker_answers import tar_of
 from launchplane.guest_backup import (
     RELEASE_NOTES,
+    GuestArchiveDamaged,
     GuestBackup,
     GuestBackupError,
     GuestBackupTaskFailed,
@@ -297,7 +298,7 @@ def test_restore_opens_an_unverified_archive_but_never_a_damaged_one(guest: Gues
 def test_missing_tar_closing_blocks_refuse_the_staged_restore() -> None:
     archive = tar_of("fixture", b"plain fixture")
     assert b"".join(tar_chunks(iter((archive[:300], archive[300:])))) == archive
-    with pytest.raises(GuestBackupError, match="closing blocks"):
+    with pytest.raises(GuestArchiveDamaged, match="closing blocks"):
         list(tar_chunks(iter([archive[:1024]])))
 
 
