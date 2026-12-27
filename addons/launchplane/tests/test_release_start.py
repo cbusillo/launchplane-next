@@ -500,6 +500,7 @@ class TestReleaseStart(HttpCase):
         payload: dict[str, Any] = {"jsonrpc": "2.0", "method": "call", "id": 1, "params": params}
         with patch.object(requests, "executor_running", return_value=True):
             answer = self.url_open("/web/dataset/call_kw/launchplane.product/read", json=payload).json()  # pyright: ignore[reportUnknownMemberType]
+        self.assertIn("result", answer, answer)
         return answer["result"][0]
 
     def test_a_pressed_release_is_followed_until_it_is_live(self) -> None:
@@ -552,18 +553,6 @@ class TestReleaseStart(HttpCase):
         self.assertNotIn(client.display_name, going["site_release_line"])
 
     def test_a_release_planned_for_after_hours_says_when_before_and_after_the_press(self) -> None:
-        calendar = self.env["resource.calendar"].create(
-            [
-                {
-                    "name": "Always open today",
-                    "tz": "UTC",
-                    "attendance_ids": [
-                        fields.Command.create({"dayofweek": str(day), "hour_from": 0, "hour_to": 23.5}) for day in range(7)
-                    ],
-                }
-            ]
-        )
-        self.people["admin"]["partner_id"].write({"launchplane_release_calendar_id": calendar.id, "tz": "UTC"})
         opens = datetime.now(UTC).replace(tzinfo=None, second=0, microsecond=0) + timedelta(hours=3)
         with self._live(self.bot), patch.object(ReleaseReview, "_release_at", return_value=opens.replace(tzinfo=UTC)):
             dialog = self._open(self.bot)

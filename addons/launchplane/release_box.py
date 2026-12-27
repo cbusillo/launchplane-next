@@ -46,7 +46,8 @@ class ReleaseBox:
 def newest_release(product: Product) -> MoveRequest:
     asked_or_live = ["|", ("lane", "=", "production"), "&", ("lane", "=", "testing"), ("saved_release_changes", "!=", False)]
     current = [("product_id", "=", product.id), ("stands", "!=", Stands.REPLACED), ("work", "=", Work.MOVE)]
-    row = records(product.env, MoveRequest).search(fields.Domain([*current, *asked_or_live]), order="id desc", limit=1)
+    found = records(product.env(su=True), MoveRequest).search(fields.Domain([*current, *asked_or_live]), order="id desc", limit=1)
+    row = found.with_env(product.env)
     while following := next_release_request(row) if row else row:
         row = following
     return row
@@ -93,7 +94,7 @@ def follow_release(product: Product) -> ReleaseBox | None:
         waiting=what_waits(row, state),
         old=f"The {version(before)}" if before else "The old version",
     )
-    changes = str(review.changes if review and not review.temporary_hotfix else row.release_changes or "")
+    changes = str(review.changes if review and not review.temporary_hotfix else row.sudo()["saved_release_changes"] or "")
     return ReleaseBox(state.stage, tell_release(state, telling), bullets(without_form_words(changes)), row)
 
 
