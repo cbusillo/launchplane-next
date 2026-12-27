@@ -1107,7 +1107,7 @@ class TestPreviewReview(HttpCase):
         records(self.env, LaneRegistration).create({"product_id": product.id, "name": lane})
         key, internal = (PRODUCT, lane), web_address_of(PRODUCT, lane)
         self.authenticate(login, login)  # pyright: ignore[reportUnknownMemberType]
-        for public_host in (f"{lane}.{PRODUCT}.launchplane.example", None):
+        for public_host in (f"pr-{CHANGE.number}.site-preview.example", None):
             address = WebAddressJudged(
                 web_address=internal,
                 product=PRODUCT,

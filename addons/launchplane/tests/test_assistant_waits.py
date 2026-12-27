@@ -79,15 +79,16 @@ class TestAssistantRings(AssistantCase):
         self.assertFalse(self._rung())
         self._ring(TESTING)
         self._ring(TESTING)
-        self._ring("https://preview-12.bikes.unrelated.example")
+        self._ring("https://pr-12.unrelated.example")
+        self._ring("https://pr-12.bikes-preview.example")
         self.assertEqual(self._rung(), {"bikes/testing"})
-        self.env["ir.config_parameter"].sudo().set_str("web.base.url", "https://launchplane.example")  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
-        self._ring("https://preview-12.bikes.launchplane.example")
+        self.bikes.sudo().preview_address = "https://bikes-preview.example"
+        self._ring("https://pr-12.bikes-preview.example")
         self.assertEqual(self._rung(), {"bikes/testing", "bikes/preview-12"})
         wait = records(self.env, AssistantRing).search([("lane_id", "=", self.preview.id)])
         wait._keep([waiting(4, 40)], LOOKED)  # pyright: ignore[reportPrivateUsage]
         heard = {each["place"]: each["url"] for each in self._listen(self.seat)}
-        self.assertEqual(heard, {"PR #12": "https://preview-12.bikes.launchplane.example/"})
+        self.assertEqual(heard, {"PR #12": "https://pr-12.bikes-preview.example/"})
 
     def test_a_person_is_told_someone_listens_only_while_the_products_own_seat_does(self) -> None:
         self._listen(self.boats_seat)

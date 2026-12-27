@@ -395,6 +395,10 @@ class ProxySeen:
     def sends_visitors_to(self) -> dict[str, str]:
         return {name: route.container for name, route in self.enabled_routes()}
 
+    def lanes_by_public_host(self) -> dict[str, tuple[str, str]]:
+        named = ((self.route_of(address).public_host, lane_at_address(address)) for address in self.written)
+        return {host: lane for host, lane in named if host and lane}
+
 
 def web_address_of(product: str, lane: str) -> str:
     return f"{lane}.{product}.{LANE_DOMAIN}"
@@ -405,12 +409,6 @@ def lane_at_address(address: str) -> tuple[str, str] | None:
     if len(labels) == 3 and labels[2] == LANE_DOMAIN and labels[0] and labels[1]:
         return labels[1], labels[0]
     return None
-
-
-def lane_visited_at(host: str) -> tuple[str, str] | None:
-    lane, _, rest = host.partition(".")
-    product, _, parent = rest.partition(".")
-    return (product, lane) if product and parent and PREVIEW.fullmatch(lane) else lane_at_address(host)
 
 
 @dataclass(frozen=True)

@@ -46,6 +46,7 @@ class Product(models.Model):
     sizing_lines = fields.Text(compute="_compute_sizing_lines", groups="base.group_system")
     public_address = fields.Char(string="Website", groups="base.group_system", copy=False)
     testing_address = fields.Char(string="Testing", groups="base.group_system", copy=False)
+    preview_address = fields.Char(string="Previews", groups="base.group_system", copy=False)
     check_gap_notified = fields.Boolean(readonly=True, groups=".", copy=False)
     testing_refused = fields.Char(readonly=True, groups=".", copy=False)
     production_use = fields.Selection(
@@ -94,14 +95,15 @@ class Product(models.Model):
     def _lane_hosts(self) -> set[str]:
         production = lane_public_host(self.public_address or None)
         testing = lane_public_host(self.testing_address or None)
+        previews = lane_public_host(self.preview_address or None)
         alias = self["description"].get("production_alias") if self["description"] else None
-        if (self.testing_address and (not testing or testing == production)) or (
-            alias and (not production or alias in (production, testing))
-        ):
+        hosts = [host for host in (production, testing, previews, alias) if isinstance(host, str)]
+        unusable = (self.testing_address and not testing) or (self.preview_address and not previews) or (alias and not production)
+        if unusable or len(set(hosts)) < len(hosts):
             raise ValueError
-        return {host for host in (production, testing, alias) if isinstance(host, str)}
+        return set(hosts)
 
-    @api.constrains("public_address", "testing_address", "description")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
+    @api.constrains("public_address", "testing_address", "preview_address", "description")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
     def _check_public_addresses(self) -> None:
         for product in self:
             product._reserve_lane_hosts()

@@ -40,7 +40,7 @@ from launchplane.instance import (
 )
 from launchplane.judge import Work
 from launchplane.product import MissingProductRegistration, Product, ProductError
-from launchplane.public_check import lane_public_host
+from launchplane.public_check import lane_public_host, public_preview_host
 from launchplane.record import (
     ENDED,
     GIVEN_UP,
@@ -735,9 +735,12 @@ class RequestStore:
             except Refused:
                 return False
 
-    def configured_testing_host(self, name: str) -> str | None:
+    def configured_public_host(self, name: str, lane: str) -> str | None:
         with self.transaction() as env:
-            return lane_public_host(self.registration(env, name)["testing_address"] or None)
+            product = self.registration(env, name)
+            if lane == "testing":
+                return lane_public_host(product["testing_address"] or None)
+            return public_preview_host(product["preview_address"] or None, lane)
 
     def product_registration(self, name: str) -> int:
         with self.transaction() as env:
