@@ -716,6 +716,7 @@ def request_problem(
 
 
 def move_surface(move: MoveRequest) -> Surface | None:
+    from .release_start import waits_after_press
     from .store import waits_for_release_window
 
     if not move:
@@ -730,7 +731,8 @@ def move_surface(move: MoveRequest) -> Surface | None:
         if not executor_running():
             return request_problem("Stuck", move)
         return Surface("Scheduled", move.client_progress or "", move.ids[0])
-    if is_unopened_release(move) or (move.stands == Stands.WORKING and move.work in (Work.MOVE, Work.REFRESH)):
+    starting = is_unopened_release(move) and not waits_after_press(move["product_id"], move)
+    if starting or (move.stands == Stands.WORKING and move.work in (Work.MOVE, Work.REFRESH)):
         return Surface("Deploying")
     return None
 

@@ -105,8 +105,17 @@ class TestReleaseStart(HttpCase):
         )
 
     @contextmanager
-    def _live(self, product: Product, update: Update | None = UPDATE, *, tested: str = BUILD, unfit: str = "") -> Generator[Mock]:
-        live = self._request(product, "production", release_verdict="committed", ended_at=fields.Datetime.now())  # pyright: ignore[reportUnknownMemberType]
+    def _live(
+        self,
+        product: Product,
+        update: Update | None = UPDATE,
+        *,
+        tested: str = BUILD,
+        unfit: str = "",
+        serving: MoveRequest | None = None,
+    ) -> Generator[Mock]:
+        ended = {"release_verdict": "committed", "ended_at": fields.Datetime.now()}  # pyright: ignore[reportUnknownMemberType]
+        live = serving or self._request(product, "production", **ended)
         self._request(product, "testing", run="77")
         testing = self._request(product, "testing", build=tested)
         checks = {
@@ -231,7 +240,10 @@ class TestReleaseStart(HttpCase):
         params: dict[str, Any] = {
             "model": "launchplane.product",
             "method": "read",
-            "args": [product.ids, ["site_update", "site_update_seen", "site_update_again", "site_update_request"]],
+            "args": [
+                product.ids,
+                ["site_update", "site_update_seen", "site_update_again", "site_update_left", "site_update_request"],
+            ],
             "kwargs": {"context": {"site_update_reading": product.ids[0]}},
         }
         payload: dict[str, Any] = {"jsonrpc": "2.0", "method": "call", "id": 1, "params": params}
@@ -558,6 +570,7 @@ class TestReleaseStart(HttpCase):
             "site_release_changes",
             "site_release_request",
             "site_release_cancel",
+            "site_release_state",
             "site_release_busy",
         ]
         params: dict[str, Any] = {"model": "launchplane.product", "method": "read", "args": [product.ids, names], "kwargs": {}}
@@ -716,10 +729,10 @@ class TestReleaseStart(HttpCase):
             self.assertTrue(offered["site_update_seen"])
             self.assertFalse(offered["site_update_again"])
 
-    def _scheduled(self) -> MoveRequest:
+    def _scheduled(self, at: datetime | None = None) -> MoveRequest:
         release = self._releases(self.bot)
         release["release_review_id"] = self._review(product_id=self.bot.id, client_id=self.bot["client_id"].id, decision="accept")
-        later = datetime.now(UTC).replace(tzinfo=None, microsecond=0) + timedelta(hours=3)
+        later = (at or datetime.now(UTC).replace(microsecond=0) + timedelta(hours=3)).replace(tzinfo=None)
         release.write({"waiting_for": "Release window", "retry_at": later, "error": "After hours."})
         return release
 
@@ -824,3 +837,68 @@ class TestReleaseStart(HttpCase):
         contacts = cast(Any, self.env["res.partner"].with_user(self.people["admin"]))
         [page] = fromstring(contacts.get_view(view, "form")["arch"]).findall(".//page[@autofocus='autofocus']")
         self.assertIsNotNone(page.find(".//field[@name='launchplane_release_calendar_id']"))
+
+    def test_a_release_that_has_to_wait_says_so_from_the_press_and_can_be_cancelled(self) -> None:
+        opens = datetime.now(UTC).replace(microsecond=0) + timedelta(hours=3)
+        with self._live(self.bot), patch.object(ReleaseReview, "_release_at", return_value=opens):
+            self._press(self._open(self.bot))
+            release = self._releases(self.bot)
+            self.assertTrue(requests.is_unopened_release(release))
+            pressed = self._box(self.bot)
+            self.assertIn(eastern(opens, show_date=True), pressed["site_release_line"])
+            self.assertTrue(pressed["site_release_cancel"])
+            self.assertIsNone(home.move_surface(release))
+            self._scheduled(opens)
+            self.assertEqual(self._box(self.bot)["site_release_line"], pressed["site_release_line"])
+            release.write({"release_review_id": False, "waiting_for": False, "retry_at": False, "error": False})
+            self.env.flush_all()
+            with patch.object(moves, "forward_operation", side_effect=self._cancel_on_server):
+                self.assertNotIn("error", self._cancel(release))
+        self.env.invalidate_all()
+        self.assertEqual(release.stands, Stands.CANCELLED)
+        self.assertFalse(self._box(self.bot)["site_release"])
+
+    def test_the_list_says_working_whenever_the_box_says_it_is_going(self) -> None:
+        with self._live(self.bot):
+            self._press(self._open(self.bot))
+        release = self._releases(self.bot)
+        self.assertEqual(self._box(self.bot)["site_release_state"], "Working")
+        release.release_review_id = self._review(product_id=self.bot.id, client_id=self.bot["client_id"].id, decision="accept")
+        going_back = {"saved_release_changes": False, "rollback_to_id": self._request(self.bot, "production").id}
+        release.write(going_back)
+        self.assertEqual(self._box(self.bot)["site_release_state"], "Working")
+        self.bot.write({"releases_held": True})
+        self.assertEqual(self._box(self.bot)["site_release_state"], "Waiting")
+
+    def _went_back(self, product: Product, **values: object) -> MoveRequest:
+        earlier = self._request(product, "production", release_verdict="committed")
+        left = self._request(product, "production", build=BUILD, release_verdict="committed")
+        returned = {"rollback_of_id": left.id, "rollback_to_id": earlier.id, "release_verdict": "committed"}
+        ended = {"ended_at": fields.Datetime.now()}  # pyright: ignore[reportUnknownMemberType]
+        return self._request(product, "production", **(returned | ended | values))
+
+    def test_the_version_just_left_is_offered_but_never_called_new(self) -> None:
+        for product in (self.bot, self.site):
+            with self.subTest(product=product.name), self._live(product, serving=self._went_back(product)) as newest:
+                offered = self._top_line(product)
+                self.assertTrue(offered["site_update_left"])
+                self.assertIn(WHAT_CHANGED, offered["site_update"])
+                self.assertFalse(self._open(product)["blocked"])
+                newest.return_value = replace(UPDATE, build="fixture@sha256:" + "d" * 64)
+                with patch.object(release_start, "passed_on_testing", return_value=True):
+                    offered = self._top_line(product)
+                self.assertTrue(offered["site_update_seen"])
+                self.assertFalse(offered["site_update_left"])
+
+    def test_a_key_change_after_going_back_does_not_make_the_left_version_new(self) -> None:
+        switched = {"outcome": Outcome.SWITCHED, "build": BASELINE, "data_set": "production"}
+        returned = self._went_back(self.bot, answer=switched)
+        changed = self._request(self.bot, "production", settings_source_id=returned.id, release_verdict="committed", answer=switched)
+        with self._live(self.bot, serving=changed):
+            self.assertTrue(self._top_line(self.bot)["site_update_left"])
+
+    def test_a_go_back_that_did_not_finish_changes_nothing_about_the_offer(self) -> None:
+        for stands, verdict in ((Stands.FAILED, "committed"), (Stands.FAILED, "none"), (Stands.CANCELLED, "abandoned")):
+            with self.subTest(stands=stands, verdict=verdict):
+                returned = self._went_back(self.bot, stands=stands, release_verdict=verdict)
+                self.assertFalse(release_start.build_left(returned))

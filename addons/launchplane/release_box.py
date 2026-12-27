@@ -27,10 +27,10 @@ from .recovery import (
     work_line,
 )
 from .release_reviews import CHECKING_ON_FRESH_DATA, bullets
-from .release_start import can_still_answer
+from .release_start import can_still_answer, waits_after_press
 from .release_state import UNDER_WAY, ReleaseState, Stage, recorded_time, release_state, tell_release, waits_for_resume
 from .reports import Product
-from .requests import MoveRequest, records
+from .requests import MoveRequest, is_unopened_release, records
 from .reviews import ReleaseReview
 from .rollback import signed_in_director
 from .store import waits_for_release_window
@@ -44,6 +44,7 @@ class ReleaseBox:
     stage: Stage
     line: str
     kept_old: bool
+    can_cancel: bool
     changes: str
     request: MoveRequest
 
@@ -88,7 +89,20 @@ def why_it_failed(row: MoveRequest) -> str:
 
 
 def can_cancel_release(row: MoveRequest) -> bool:
-    return row.stands == Stands.WAITING and waits_for_release_window(row)
+    return row.stands == Stands.WAITING and (waits_for_release_window(row) or is_unopened_release(row))
+
+
+# The hours apply from the press, before the acceptance is recorded and the time is set.
+def followed_state(product: Product, review: ReleaseReview, row: MoveRequest) -> ReleaseState:
+    state = release_state(review, row.sudo())
+    if state.stage == Stage.GOING and (at := waits_after_press(product, row)):
+        return ReleaseState(Stage.SCHEDULED, at)
+    return state
+
+
+def is_going(row: MoveRequest) -> bool:
+    release = row.stands in ACTIVE and row.lane == "production" and row.work == Work.MOVE
+    return release and followed_state(row["product_id"], row["release_review_id"].sudo(), row).stage == Stage.GOING
 
 
 def what_waits(row: MoveRequest, state: ReleaseState) -> str:
@@ -112,7 +126,7 @@ def follow_release(product: Product) -> ReleaseBox | None:
         return None
     review: ReleaseReview = row["release_review_id"].sudo()
     question = row.lane == "testing" and (row.stands == Stands.DONE or (row.work == Work.REFRESH and row.stands in ACTIVE))
-    state = question_state(row) if question else release_state(review, row.sudo())
+    state = question_state(row) if question else followed_state(product, review, row)
     recent = state.at and datetime.now(UTC).replace(tzinfo=None) - state.at < RESULT_KEPT
     if state.stage == Stage.ENDED or not (state.stage in UNDER_WAY or state.stage in UNSOLVED or recent):
         return None
@@ -129,7 +143,8 @@ def follow_release(product: Product) -> ReleaseBox | None:
         return None
     changes = str(review.changes if review and not review.temporary_hotfix else row.sudo()["saved_release_changes"] or "")
     details = row.browse() if question else row
-    return ReleaseBox(state.stage, line, kept_old, bullets(without_form_words(changes)), details)
+    can_cancel = can_cancel_release(row) and (state.stage == Stage.SCHEDULED or not is_unopened_release(row))
+    return ReleaseBox(state.stage, line, kept_old, can_cancel, bullets(without_form_words(changes)), details)
 
 
 def failed_build(product: Product) -> str:
@@ -146,6 +161,7 @@ class ReleasedProduct(models.Model):
     site_release_changes = fields.Text(compute="_compute_release", groups="base.group_system")
     site_release_request = fields.Integer(compute="_compute_release", groups="base.group_system")
     site_release_cancel = fields.Boolean(compute="_compute_release", groups="base.group_system")
+    site_release_state = fields.Char(compute="_compute_release", groups="base.group_system")
     site_release_busy = fields.Boolean(compute="_compute_release", groups="base.group_system")
 
     def _compute_release(self) -> None:
@@ -157,7 +173,8 @@ class ReleasedProduct(models.Model):
             site.site_release_kept = bool(box and box.kept_old)
             site.site_release_changes = box.changes if box else False
             site.site_release_request = box.request.id if box else False
-            site.site_release_cancel = bool(box and can_cancel_release(box.request))
+            site.site_release_cancel = bool(box and box.can_cancel)
+            site.site_release_state = box.request["site_state"] if box else False
             site.site_release_busy = bool(box and box.stage in UNDER_WAY)
 
     def action_release_details(self) -> dict[str, Any]:

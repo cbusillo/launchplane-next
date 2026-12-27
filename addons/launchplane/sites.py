@@ -36,7 +36,7 @@ from .moves import Moves
 from .operations import OperationsUnavailable, Reply, call_operation
 from .people import is_director
 from .production_secrets import worker_settings
-from .release_box import failed_build
+from .release_box import failed_build, is_going
 from .release_reviews import bullets, review_expired
 from .release_start import RELEASE_LANES, read_release
 from .reports import LIVE, Product
@@ -132,13 +132,16 @@ def steps(job: MoveRequest) -> str:
 
 def recovery_values(reading: recovery.Recovery) -> dict[str, Any]:
     live, job = reading.live, reading.latest
+    # A server read just before the site closed still found the old version running.
+    closed = job.stands in recovery.ACTIVE and job.release_pause_observed_at
+    confirmed = reading.confirmed and not closed
     line = recovery.progress(job, live, reading.confirmed, reading.maintenance) if job else ""
     under_way = recovery.planned(job) or (job.work == Work.RESTART and recovery.restart_state(job) == "running")
     if reading.maintenance and not (under_way and job.release_pause_observed_at):
         line = f"{recovery.SITE_OFFLINE} {line}"
     return {
-        "site_live": recovery.version_date(live) if live and reading.confirmed else "",
-        "site_running": live.id if reading.confirmed else False,
+        "site_live": recovery.version_date(live) if live and confirmed else "",
+        "site_running": live.id if confirmed else False,
         "site_return": reading.rollback.id,
         "site_progress": f"{line} {reading.maintenance_next_step}".strip(),
         "site_steps": steps(job),
@@ -163,6 +166,7 @@ class Site(models.Model):
     site_update = fields.Text(compute="_compute_update", groups="base.group_system")
     site_update_seen = fields.Text(compute="_compute_update", groups="base.group_system")
     site_update_again = fields.Boolean(compute="_compute_update", groups="base.group_system")
+    site_update_left = fields.Boolean(compute="_compute_update", groups="base.group_system")
     site_update_request = fields.Integer(compute="_compute_update", groups="base.group_system")
     site_alias = fields.Char(compute="_compute_check", groups="base.group_system")
     site_keys = fields.Text(compute="_compute_check", groups="base.group_system")
@@ -272,11 +276,12 @@ class Site(models.Model):
         for site in self:
             director = bool(request and signed_in_director())
             site.site_update = "Checking for a new version…" if director else False
-            site.site_update_seen = site.site_update_again = site.site_update_request = False
+            site.site_update_seen = site.site_update_again = site.site_update_left = site.site_update_request = False
             if director and self.env.context.get("site_update_reading") == site.id:  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
                 product = records(self.env, Product).browse(site.ids)
                 release = read_release(product)
                 site.site_update_again = bool(release.get("run") and release["build"] == failed_build(product))
+                site.site_update_left = bool(release.get("left"))
                 site.site_update = describe_update(release)
                 site.site_update_seen = release.get("seen")
                 site.site_update_request = release.get("request_id")
@@ -395,6 +400,8 @@ class SiteUpdate(models.Model):
         for row in self:
             job, site = cast(MoveRequest, row), row["product_id"]
             row.site_state = False if job.stands == Stands.DONE else str(job.stands).capitalize()
+            if is_going(job):
+                row.site_state = "Working"
             if job.work == Work.RESTART and recovery.restart_state(job) == "stuck":
                 row.site_state = "Stuck"
             elif row.id and row.id == site["site_running"]:

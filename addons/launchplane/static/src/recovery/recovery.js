@@ -125,7 +125,7 @@ function recoveryAction(env, { params }) {
 
 const REFRESH_EVERY = 30_000;
 const LOOK_AGAIN_AFTER = 30 * 60_000;
-const RELEASE_FIELDS = ["site_release", "site_release_line", "site_release_kept", "site_release_changes", "site_release_request", "site_release_cancel", "site_release_busy"];
+const RELEASE_FIELDS = ["site_release", "site_release_line", "site_release_kept", "site_release_changes", "site_release_request", "site_release_cancel", "site_release_state", "site_release_busy"];
 
 function siteState({ site_running, site_review, site_work }) {
     return [site_running, site_review, site_work].join();
@@ -176,11 +176,11 @@ class WorkForm extends FormController {
             update = asked;
             let values;
             try {
-                [values] = await orm.silent.read("launchplane.product", [id], ["site_update", "site_update_seen", "site_update_again", "site_update_request"], {
+                [values] = await orm.silent.read("launchplane.product", [id], ["site_update", "site_update_seen", "site_update_again", "site_update_left", "site_update_request"], {
                     context: { site_update_reading: id },
                 });
             } catch {
-                values = { site_update: _t("Can't check for a new version."), site_update_seen: false, site_update_again: false, site_update_request: 0 };
+                values = { site_update: _t("Can't check for a new version."), site_update_seen: false, site_update_again: false, site_update_left: false, site_update_request: 0 };
             }
             if (update === asked) {
                 delete values.id;
@@ -189,6 +189,30 @@ class WorkForm extends FormController {
             }
         };
         let releaseReads = 0;
+        let closing;
+        // While a window is open the box and the list hold still. Both are read again as soon as it closes.
+        const waitForWindow = () => {
+            if (!document.querySelector(".o_dialog")) {
+                return false;
+            }
+            clearTimeout(closing);
+            closing = setTimeout(() => waitForWindow() || refresh(), 250);
+            return true;
+        };
+        // The list keeps to the box's reading. After a new step only the servers can say which version is running.
+        const showStep = (id, release) => {
+            const { site_now, site_release_line, site_release_request, site_running, site_updates } = this.model.root.data;
+            const rows = site_updates?.records || [];
+            const showState = (number, site_state) => rows.find((row) => row.resId === number)?._applyValues({ site_state });
+            if (release.site_release_request === site_release_request && release.site_release_line !== site_release_line) {
+                showState(site_running, false);
+                show(id, { site_running: 0, site_live: "" });
+            }
+            if (!release.site_release_busy && site_now === "Updating") {
+                show(id, { site_now: false });
+            }
+            showState(release.site_release_request, release.site_release_state);
+        };
         // The records answer first. The rest of the page waits for the servers.
         const showRelease = async (id) => {
             if (!RELEASE_FIELDS.every((name) => name in this.model.root.data)) {
@@ -196,17 +220,18 @@ class WorkForm extends FormController {
             }
             const reading = ++releaseReads;
             const [release] = await orm.silent.read("launchplane.product", [id], RELEASE_FIELDS);
-            if (reading !== releaseReads) {
+            if (reading !== releaseReads || waitForWindow()) {
                 return;
             }
             delete release.id;
             // Only a fresh reading of the server can say which version still runs.
             release.site_release_kept = false;
             const { site_release_request, site_release_busy } = this.model.root.data;
+            showStep(id, release);
             // The other lines still tell the last step. The servers answer for them next.
             if (release.site_release_request !== site_release_request || release.site_release_busy !== site_release_busy) {
                 update = {};
-                show(id, { site_update: "", site_update_seen: false, site_update_again: false, site_update_request: 0 });
+                show(id, { site_update: "", site_update_seen: false, site_update_again: false, site_update_left: false, site_update_request: 0 });
                 show(id, { site_progress: "" });
             }
             show(id, release);
@@ -228,7 +253,7 @@ class WorkForm extends FormController {
                 if (this.model.root !== asked || this.buttonWorking) {
                     return;
                 }
-                if (document.querySelector(".o_dialog")) {
+                if (waitForWindow()) {
                     show(id, { site_now: false });
                     return;
                 }
@@ -293,6 +318,7 @@ class WorkForm extends FormController {
         });
         onWillDestroy(() => {
             unsubscribe?.();
+            clearTimeout(closing);
             clearInterval(timer);
         });
     }

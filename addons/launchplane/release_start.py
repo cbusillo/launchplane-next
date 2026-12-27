@@ -10,6 +10,7 @@ from odoo.exceptions import UserError
 from launchplane.control_release import RELEASES_ITSELF, is_control
 from launchplane.docker_answers import ContainerHostError
 from launchplane.git_host import GitHostError, MergedChange, Update, newest_update
+from launchplane.instance import Verdict
 from launchplane.judge import Work
 from launchplane.product import ProductError
 from launchplane.record import Asked, Refused, Stands
@@ -32,7 +33,7 @@ from .recovery import (
 )
 from .release_reviews import can_retry_before_switch, decision_request, last_switch, review_expired
 from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
-from .requests import MoveRequest, records
+from .requests import MoveRequest, is_unopened_release, records
 from .reviews import RELEASE_REJECTED, ReleaseReview, current_review, has_standing_acceptance
 from .store import RequestStore, automatic_request, is_testing_held, last_testing_move, was_review_testing_replaced
 
@@ -48,6 +49,7 @@ class LiveVersion:
     build: str = ""
     run: int | None = None
     known: bool = True
+    left: str = ""
 
 
 def read_lane(product: Product, lane: str) -> LaneCheck | None:
@@ -55,6 +57,16 @@ def read_lane(product: Product, lane: str) -> LaneCheck | None:
     target = lane_host(env, str(product.name), lane)
     checks = observe(read_from_host(env, visible_products(env), target)).checks if target else {}
     return checks.get((product.ids[0], lane))
+
+
+# Settings and address changes keep the build, so the Go back beneath them still counts.
+def build_left(live: MoveRequest) -> str:
+    try:
+        origin = RequestStore.build_origin(live)
+    except Refused:
+        return ""
+    went_back = origin["rollback_to_id"] and origin.stands == Stands.DONE and origin.release_verdict == Verdict.COMMITTED
+    return str(origin["rollback_of_id"].build or "") if went_back else ""
 
 
 def read_live(product: Product) -> LiveVersion:
@@ -71,7 +83,7 @@ def read_live(product: Product) -> LiveVersion:
         order="id desc",
         limit=1,
     )
-    return LiveVersion(str(live.build), int(published.run) if published.run else None)
+    return LiveVersion(str(live.build), int(published.run) if published.run else None, left=build_left(live))
 
 
 def summarize(changes: tuple[MergedChange, ...]) -> str:
@@ -107,6 +119,16 @@ def planned_release(product: Product, build: str) -> datetime | None:
     review = standing_answer(product, build) or records(product.env(su=True), ReleaseReview).new(planned)
     at = review._release_at(now)  # pyright: ignore[reportPrivateUsage]
     return at if at > now else None
+
+
+def waits_after_press(product: Product, row: MoveRequest) -> datetime | None:
+    if not is_unopened_release(row):
+        return None
+    try:
+        at = planned_release(product, str(row.build))
+    except Refused:
+        return None
+    return at.replace(tzinfo=None) if at else None
 
 
 def describe_press(product: Product, build: str, *, running: bool) -> str:
@@ -227,6 +249,7 @@ def offer(product: Product, live: LiveVersion, update: Update) -> dict[str, obje
         "build": update.build,
         "seen": f"{live.build} {update.build}\n{changes}",
         "changes": changes,
+        "left": update.build == live.left,
         "next_step": describe_press(product, update.build, running=bool(live.build)),
         "key": f"release-from-screen:{product.id}:{update.run}:{latest.id or 0}",
     }
