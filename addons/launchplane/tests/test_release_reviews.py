@@ -7482,6 +7482,45 @@ class TestReleaseReviews(HttpCase):
         self.assertIn("later_addon", str(failed["error"]))
         self.assertEqual(fixture.original.stands, Stands.DONE)
 
+    def test_hotfix_rejection_is_saved_when_no_earlier_release_can_return(self) -> None:
+        fixture, _followup, _proof = self._hotfix_with_followup()
+        fixture.target.stands = Stands.REPLACED
+        fixture.target["release_review_id"].write({"baseline_id": False})
+        original = fixture.original
+        review = original["release_review_id"]
+        number = review.ids[0]
+        self._sign_in(self.client)
+        with (
+            patch.object(release_reviews, "call_operation", side_effect=self._socket),
+            patch.object(rollback, "read_production", return_value=rollback.ProductionReading(fixture.active, True)),
+        ):
+            page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+            dialog = document_fromstring(page.content).get_element_by_id(f"reject-{number}")
+            reason = "Orders still fail."
+            answer = self._post("reject", number=number, reason=reason)
+            self.assertEqual(answer.status_code, 200, answer.text)
+            self.assertEqual((review.decision, review.reason, review["decided_by_id"]), ("reject", reason, self.client))
+            decided_at = review["decided_at"]
+            self.assertTrue(decided_at)
+            self.assertEqual((answer.json()["request"], answer.json()["next_actor"]), (None, "Director"))
+            self.assertFalse(records(self.env, MoveRequest).search([("rollback_of_id", "=", original.id)]))
+            self.assertEqual(original.stands, Stands.DONE)
+            self.assertEqual(len(dialog.xpath(".//div[contains(@class, 'modal-body')]/p[@role='note']")), 1)
+            repeated = self._post("reject", number=number, reason=reason, accept="text/html")
+            self.assertEqual(repeated.status_code, 200, repeated.text)
+            self.assertIn(reason, repeated.text)
+            self.assertEqual(review["decided_at"], decided_at)
+            notices = self.env["mail.notification"].search(
+                [
+                    ("res_partner_id", "=", original["asked_by_id"]["partner_id"].id),
+                    ("mail_message_id.model", "=", "launchplane.request"),
+                    ("mail_message_id.res_id", "=", original.id),
+                    ("notification_type", "=", "inbox"),
+                ]
+            )
+            self.assertEqual(len(notices), 1)
+            self.assertIn(reason, str(notices["mail_message_id"]["body"]))
+
     def test_client_can_repeat_the_same_hotfix_rejection_after_rollback_stopped_before_switching(self) -> None:
         fixture = self._rollback_fixture()
         director = self._director()

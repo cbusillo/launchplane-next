@@ -126,6 +126,7 @@ REVIEW_CLIENT_CHANGED = "The product's Client review changed. Request a new rele
 ASK_AGAIN = "Launchplane was updated while this release waited. Request it again."
 CLIENT_CHANGED = "Ask again for a release to the product's current Client."
 HOTFIX_LIVE = "This temporary hotfix has already shipped. Choose Accept or Reject."
+HOTFIX_WITHOUT_FALLBACK = "There's no earlier version to go back to, so this fix stays live. We'll read your answer."
 _logger = logging.getLogger(__name__)
 
 
@@ -360,7 +361,7 @@ class ReviewNotReady(Refused):
 def prepare_review(env: api.Environment, product: Product, build: str, changes: str) -> int:
     if not env.is_admin():
         raise Refused("Only an administrator can prepare a release review.")
-    if not valid_text(changes):
+    if not valid_release_notes(changes):
         raise Refused("Describe the changes in plain text.")
     reading = observe(env, product, build)
     with reading.store.transaction() as transaction:
@@ -806,28 +807,33 @@ def open_release(store: RequestStore, row: MoveRequest, opening: Opening) -> Non
 
 def notify_client(review: ReleaseReview, intent: MoveRequest) -> int | None:
     partner: models.BaseModel = review["client_id"]
-    accounts: models.BaseModel = partner["user_ids"]
+    body = Markup('<p>%s: %s <a href="/release-reviews">Open</a></p>') % (
+        review["product_id"].display_name,
+        "Urgent fix is live. Keep or reject it." if review.temporary_hotfix else "New release to review.",
+    )
+    return notify_release_account(intent, partner, partner["user_ids"], body)
+
+
+def notify_release_account(
+    intent: MoveRequest, partner: models.BaseModel, accounts: models.BaseModel, body: Markup, *, private: bool = False
+) -> int | None:
     users = accounts.filtered(
         lambda user: (
             user["active"]
-            and not has_group(review.env(user=user.ids[0], su=False), "launchplane.group_agent")
+            and not has_group(intent.env(user=user.ids[0], su=False), "launchplane.group_agent")
             and intent.with_user(user).has_access("read")
         )
     )
     if not users:
         return None
-    message = review.env["mail.message"].create(
+    message = intent.env["mail.message"].create(
         {
             "model": "launchplane.request",
             "res_id": intent.id,
-            "message_type": "comment",
-            "subtype_id": review.env.ref("mail.mt_comment").id,
+            "message_type": "user_notification" if private else "comment",
+            "subtype_id": intent.env.ref("mail.mt_note" if private else "mail.mt_comment").id,
             "partner_ids": [fields.Command.link(partner.ids[0])],
-            "body": Markup('<p>%s: %s <a href="/release-reviews">Open</a></p>')
-            % (
-                review["product_id"].display_name,
-                ("Urgent fix is live. Keep or reject it." if review.temporary_hotfix else "New release to review."),
-            ),
+            "body": body,
         }
     )
     recipient = users.filtered(lambda user: message.with_user(user).has_access("read"))[:1]
@@ -1019,8 +1025,12 @@ def checked_at(review: ReleaseReview) -> object:
     return records(review.env(su=True), MoveRequest).search(passed, order="id desc", limit=1).ended_at
 
 
+def valid_release_notes(text: str) -> bool:
+    return bool(text.strip()) and "\0" not in text
+
+
 def valid_text(text: str) -> bool:
-    return bool(text.strip()) and len(text.replace("\r\n", "\n")) <= REVIEW_LIMIT and "\0" not in text
+    return valid_release_notes(text) and len(text.replace("\r\n", "\n")) <= REVIEW_LIMIT
 
 
 def visible_request(row: MoveRequest, env: api.Environment) -> MoveRequest:
@@ -1035,8 +1045,19 @@ def decision_request(review: ReleaseReview) -> MoveRequest:
     return row
 
 
+def rejected_hotfix_without_rollback(review: ReleaseReview, move: MoveRequest) -> bool:
+    return bool(review.temporary_hotfix and review.decision == "reject" and not move)
+
+
+def decision_progress(review: ReleaseReview, move: MoveRequest, row: MoveRequest) -> dict[str, JsonValue]:
+    if rejected_hotfix_without_rollback(review, move) and review._is_current():  # pyright: ignore[reportPrivateUsage]
+        return {"waiting": KEEPS_HOTFIX, "next_actor": "Director"}
+    return {"waiting": row.wait_reason or None, "next_actor": row.next_actor or None}
+
+
 def reply_for(review: ReleaseReview, *, admitted: bool = False) -> Reply:
-    row = visible_request(decision_request(review), review.env(su=False))
+    move = decision_request(review)
+    row = visible_request(move, review.env(su=False))
     decided = review["decided_at"]
     number = row.ids[0] if row else None
     return Reply(
@@ -1050,8 +1071,7 @@ def reply_for(review: ReleaseReview, *, admitted: bool = False) -> Reply:
             "reason": review.reason or "",
             "release_now": bool(review.release_now),
             "request": number,
-            "waiting": row.wait_reason or None,
-            "next_actor": row.next_actor or None,
+            **decision_progress(review, move, row),
         },
     )
 
@@ -1421,14 +1441,14 @@ def live_invitation(row: MoveRequest, saved: dict[str, JsonValue]) -> dict[str, 
 
 
 def decision_state(review: ReleaseReview, env: api.Environment) -> dict[str, JsonValue]:
-    request_row = visible_request(decision_request(review), env)
+    move = decision_request(review)
+    request_row = visible_request(move, env)
     return {
         "review": review.ids[0],
         "decision": str(review.decision),
         "request": request_row.ids[0] if request_row else None,
         "request_state": str(request_row.stands) if request_row else None,
-        "waiting": request_row.wait_reason or None,
-        "next_actor": request_row.next_actor or None,
+        **decision_progress(review, move, request_row),
     }
 
 
@@ -1766,6 +1786,10 @@ def ended_line(review: ReleaseReview, move: MoveRequest) -> str:
 
 
 def release_outcome(review: ReleaseReview, move: MoveRequest) -> str:
+    if rejected_hotfix_without_rollback(review, move):
+        if review._is_current():  # pyright: ignore[reportPrivateUsage]
+            return HOTFIX_WITHOUT_FALLBACK
+        return "No earlier version was available."
     if not move or (review.decision == "reject" and not move["rollback_to_id"]):
         return ""
     if move.stands in (Stands.WAITING, Stands.WORKING):
@@ -1802,6 +1826,13 @@ def releases_to_bring_forward(reviews: ReleaseReview, actor: int, now: datetime)
         ):
             times[review.ids[0]] = row.retry_at
     return times
+
+
+def hotfix_without_fallback(review: ReleaseReview) -> bool:
+    try:
+        return not RequestStore.rollback_target(review._request(), rejected_hotfix=True)  # pyright: ignore[reportPrivateUsage]
+    except Refused:
+        return False
 
 
 def render_review(*, number: int | None = None, reply: Reply | None = None) -> http.Response:
@@ -1848,6 +1879,8 @@ def render_review(*, number: int | None = None, reply: Reply | None = None) -> h
         "contact": contact,
         "requests": {number: move.id for number, move in decided.items()},
         "retry_rejections": {row.id for row in shown if can_retry_rejection(row, current.env.uid)},
+        "hotfixes_without_fallback": {row.id for row in pending if row.temporary_hotfix and hotfix_without_fallback(row)},
+        "hotfix_without_fallback_note": HOTFIX_WITHOUT_FALLBACK,
         "undo_rejections": {row.id for row in shown if can_undo_rejection(row, current.env.uid)},
         "refusals": refusals,
         "reject_refusals": {
