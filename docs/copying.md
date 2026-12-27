@@ -10,7 +10,7 @@ When a merge is interrupted, leave the site behind the back-soon page. The reque
 
 Finish any legacy control release and [disable its timer](../README.md#release-production-launchplane) before adopting the standard lane layout. The shared move runs on the control site’s host. The adopted NGINX door must forward its application, session, event and WebSocket requests to the control proxy. The legacy Compose door still targets the legacy app. The control host uses `TraefikProxy.on_control` to start or recreate a loopback-only HTTPS listener. Confirm the adopted NGINX door reaches the same instance before enabling self-release. The host uses the installed NGINX release-status directory. NGINX stays in maintenance while PostgreSQL refuses application connections and the switched route answers the database-free `/web/health` check. The candidate already passed its data and attachment checks on plain files before the switch. If that check fails, Launchplane verifies that no application connection got through before it checks the earlier build on current data. If either proof fails, the site stays in maintenance and the request names the control administrator. [Control rollback decision](https://github.com/cbusillo/launchplane-next/issues/418#issuecomment-7806968634)
 
-Production adoption needs the Director's decision. From the installed `deploy/odoo` directory, render the door using the installed control proxy port.
+The Launchplane seat owns production adoption. From the installed `deploy/odoo` directory, render the door using the installed control proxy port.
 
 ```sh
 python3 production/settings.py --render-control-door private/production-sign-in.json \
