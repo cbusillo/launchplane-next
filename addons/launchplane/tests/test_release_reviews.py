@@ -6166,6 +6166,7 @@ class TestReleaseReviews(HttpCase):
         proof = self._rollback_proof(fixture.active, BASELINE, "new-hostname")
         reading = replace(fixture.reading, proof=proof, addresses=ReleaseAddresses(url=address, previous_host=None))
         review = release_reviews.publish_review(self.env, self.product, reading, "Change the production address")
+        self.assertIn(address, release_reviews.release_note(review).summary)
         release = self._checked_release(review, proof, "changed-data")
         self.assertEqual(self.store.rollback_target(release), fixture.target)
         accepted = self.store.accepted_release(str(release.generation))
@@ -6184,12 +6185,29 @@ class TestReleaseReviews(HttpCase):
         addresses = ReleaseAddresses(url=url, previous_host="shop.example.org", alias=alias)
         reading = replace(fixture.reading, proof=proof, addresses=addresses)
         review = release_reviews.publish_review(self.env, self.product, reading, "Change the staff entrance")
+        note = release_reviews.release_note(review)
+        self.assertIn(f"https://{alias}", note.summary)
+        self.assertNotIn(url, note.summary)
         release = self._checked_release(review, proof, "changed-data")
         self.assertEqual(self.store.rollback_target(release), fixture.target)
         self.product.description = description | {"production_alias": "another.example.net"}
         accepted = self.store.accepted_release(str(release.generation))
         self.assertEqual(accepted and accepted.addresses, addresses)
         self.assertIn("address changed", self.store.release_permission(str(release.generation)) or "")
+
+    def test_a_promoted_second_address_stays_while_the_old_primary_goes_away(self) -> None:
+        review = records(self.env, ReleaseReview).browse(self.number)
+        promoted, removed = "staff.example.net", "shop.example.org"
+        addresses = ReleaseAddresses(url=f"https://{promoted}", previous_host=removed, previous_alias=promoted)
+        review.addresses = addresses.model_dump(mode="json")
+        summary = release_reviews.release_note(review).summary
+        self.assertEqual(summary.count(promoted), 1)
+        self.assertIn(removed, summary)
+        promoted_line = next(line for line in summary.splitlines() if promoted in line)
+        review.addresses = addresses.model_copy(update={"previous_alias": None}).model_dump(mode="json")
+        added = release_reviews.release_note(review).summary
+        added_line = next(line for line in added.splitlines() if promoted in line)
+        self.assertNotEqual(promoted_line, added_line)
 
     def test_failed_switch_cannot_unpin_the_accepted_snapshot_or_prune_during_rollback(self) -> None:
         fixture = self._rollback_fixture()

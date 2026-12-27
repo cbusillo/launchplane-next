@@ -23,6 +23,7 @@ DEFAULT_HTTP_PORT: Final = 80
 DEFAULT_EVENTS_PORT: Final = 8072
 PREVIEW: Final = re.compile(r"preview-([1-9][0-9]*)")
 SITE_LANE_VARIABLE: Final = "PLATFORM_INSTANCE"
+LAUNCHPLANE_ORIGIN_VARIABLE: Final = "LAUNCHPLANE_ORIGIN"
 
 
 def site_lane(lane: str) -> str:
