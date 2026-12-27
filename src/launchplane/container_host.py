@@ -103,6 +103,7 @@ from launchplane.instance import (
     LANE_NETWORK,
     LAUNCHPLANE_ORIGIN_VARIABLE,
     ODOO_PRIVATE_FILES,
+    PREVIEW,
     SITE_LANE_VARIABLE,
     DataSet,
     DataSetDatabase,
@@ -310,11 +311,11 @@ def part_options(target: LaneBuild, container: str, part: Part, networks: list[s
     return RunOptions(target.build, container, labels, {network: [] for network in networks}, command)
 
 
-# The live site never learns where Launchplane is, so no release bar or House Assistant can call Launchplane from there.
+# Only Testing and previews learn where Launchplane is, so no release bar or House Assistant can call it from the live site.
 def site_environment(lane: str) -> dict[str, str]:
-    said = site_lane(lane)
-    origin = os.environ.get("LAUNCHPLANE_NOTICE_ORIGIN") if said != "prod" else None
-    return {SITE_LANE_VARIABLE: said} | ({LAUNCHPLANE_ORIGIN_VARIABLE: origin} if origin else {})
+    is_test_site = lane == "testing" or PREVIEW.fullmatch(lane)
+    origin = os.environ.get("LAUNCHPLANE_NOTICE_ORIGIN") if is_test_site else None
+    return {SITE_LANE_VARIABLE: site_lane(lane)} | ({LAUNCHPLANE_ORIGIN_VARIABLE: origin} if origin else {})
 
 
 def on_data_set(options: RunOptions, use: DataSetUse, login: dict[str, str]) -> RunOptions:

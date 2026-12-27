@@ -1,7 +1,7 @@
 import logging
 from collections import defaultdict
 from collections.abc import Generator
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from threading import Event
@@ -13,6 +13,7 @@ from odoo import api, fields, http, models
 from odoo.exceptions import AccessError
 from odoo.orm.registry import Registry
 from odoo.orm.utils import SUPERUSER_ID
+from odoo.tools import SQL
 from psycopg2 import OperationalError
 
 from launchplane.assistant import WaitingChat, read_waits
@@ -28,14 +29,16 @@ from .controllers import allow_reader, current, json_response
 from .executor import executor_running
 from .hosts import lane_host
 from .people import is_seat
+from .preview_idle import preview_link
 from .reports import Product
 from .requests import PREVIEW, LaneRegistration, is_routine_lane, records
 from .sizing_status import serving_lane
-from .store import RequestStore, reserved_previews
+from .store import RequestStore
 
 RING_VERSION: Final = 1
 LISTENING: Final = timedelta(minutes=2)
 LOOK_INTERVAL: Final = 3
+FROM_THE_START: Final = datetime(2000, 1, 1, tzinfo=UTC)
 LOOK_AGAIN: Final = timedelta(minutes=1)
 _logger = logging.getLogger(__name__)
 
@@ -127,7 +130,11 @@ def is_listened_for(product: Product) -> bool:
 def product_waits(products: Product) -> dict[int, dict[str, Any]]:
     waits: dict[int, list[dict[str, Any]]] = defaultdict(list)
     for wait in records(products.env, AssistantWait).sudo().search([("product_id", "in", products.ids)]):
-        waits[wait["product_id"].id].append(describe_wait(wait))
+        product, lane = wait["product_id"], wait["lane_id"]
+        change = PREVIEW.fullmatch(lane.name)
+        # A sleeping preview wakes only through its page on Launchplane.
+        link = {"url": preview_link(product.name, int(change[1]))} if change else {}
+        waits[product.id].append(describe_wait(wait) | link)
     waited_on = records(products.env, Product).browse(waits)
     return {product.ids[0]: {"people": waits[product.ids[0]], "heard": is_listened_for(product)} for product in waited_on}
 
@@ -137,39 +144,43 @@ def lane_of_origin(env: api.Environment, origin: str) -> LaneRegistration:
     host = address.hostname
     if address.scheme != "https" or not host:
         return lanes.browse()
-    product, lane = lane_at_address(host) or (None, "testing")
+    if own := lane_at_address(host):
+        product, lane = records(lanes.env, Product).search([("name", "=", own[0])]), own[1]
+    else:
+        claim = lanes.env["launchplane.lane.address"].search([("hostname", "=", host)])
+        product, lane = records(lanes.env, Product).browse(claim["product_id"].ids), "testing"
+        if lane_public_host(product.testing_address or None) != host:
+            return lanes.browse()
     if not is_routine_lane(lane):
         return lanes.browse()
-    if product is None:
-        sites = records(lanes.env, Product).search([("testing_address", "!=", False)])
-        owners = sites.filtered(lambda site: lane_public_host(site["testing_address"]) == host).ids
-    else:
-        owners = records(lanes.env, Product).search([("name", "=", product)]).ids
-    found = lanes.search([("product_id", "in", owners), ("name", "=", lane)], limit=1)
+    found = lanes.search([("product_id", "in", product.ids), ("name", "=", lane)], limit=1)
     return found if found and RequestStore.description(found["product_id"]).odoo else lanes.browse()
 
 
 def keep_ring(lane: LaneRegistration) -> None:
-    rings = records(lane.env, AssistantRing)
     now = fields.Datetime.now()  # pyright: ignore[reportUnknownMemberType]
-    if ring := rings.search([("lane_id", "=", lane.id)], limit=1):
-        ring.rung_at = now
-    else:
-        rings.create([{"lane_id": lane.id, "rung_at": now}])
+    lane.env.execute_query(  # pyright: ignore[reportUnknownMemberType]
+        SQL(
+            """INSERT INTO launchplane_assistant_ring (lane_id, rung_at) VALUES (%s, %s)
+               ON CONFLICT (lane_id) DO UPDATE SET rung_at = EXCLUDED.rung_at RETURNING id""",
+            lane.ids[0],
+            now,
+        )
+    )
+    records(lane.env, AssistantRing).invalidate_model()
 
 
 class HouseAssistant(http.Controller):
     @http.route("/house-assistant", type="http", auth="public", methods=["POST"], csrf=False, save_session=False)
     def ring(self) -> http.Response:
-        origin = current.httprequest.headers.get("Origin", "")
         try:
-            lane = lane_of_origin(current.env, origin)
-        except ValueError:
+            lane = lane_of_origin(current.env, current.httprequest.headers.get("Origin", ""))
+        except ProductError, ValueError:
             lane = None
-        if not lane:
-            return allow_reader(json_response({"version": RING_VERSION, "listening": False}), "*")
-        keep_ring(lane)
-        return allow_reader(json_response({"version": RING_VERSION, "listening": is_listened_for(lane["product_id"])}), origin)
+        if lane:
+            keep_ring(lane)
+        listening = bool(lane) and is_listened_for(lane["product_id"])
+        return allow_reader(json_response({"version": RING_VERSION, "listening": listening}), "*")
 
 
 @dataclass(frozen=True)
@@ -183,15 +194,21 @@ class SiteAsleep(Exception):
     pass
 
 
+class SiteGone(Exception):
+    pass
+
+
 @contextmanager
 def open_site(lane: LaneRegistration) -> Generator[OpenSite]:
     product, name = lane["product_id"], str(lane.name)
     target = lane_host(lane.env, product.name, name)
     if not is_routine_lane(name) or not target:
-        raise SiteAsleep
+        raise SiteGone
     with closing(target.connect(process_secrets, reading=True)) as host:
         proxy = TraefikProxy(host, attached_address=None if target.is_default else target.address)
         observed = serving_lane(host, proxy, product, name)
+        if not observed.instances:
+            raise SiteGone
         web = observed.active
         if not web or web.state != InstanceState.RUNNING or web.is_update or not (data := observed.data_set(web.data_set)):
             raise SiteAsleep
@@ -202,30 +219,30 @@ def open_site(lane: LaneRegistration) -> Generator[OpenSite]:
         yield OpenSite(host, web.container, database.container)
 
 
-def is_retired(lane: LaneRegistration) -> bool:
-    return bool(PREVIEW.fullmatch(str(lane.name))) and lane.name not in reserved_previews(lane.env, lane["product_id"].id)
+def people_waiting_on(lane: LaneRegistration) -> list[WaitingChat] | None:
+    # A new preview starts with a copy of Testing's chats. Those people wait on Testing.
+    copied_before = lane["create_date"] if PREVIEW.fullmatch(str(lane.name)) else FROM_THE_START
+    try:
+        with open_site(lane) as site:
+            return read_waits(site.host, site.database, copied_before)
+    except SiteGone:
+        return []
+    except SiteAsleep:
+        return None
+    except (ContainerHostError, DockerException, OSError, ProductError, ProxyError, ValueError) as error:
+        _logger.warning("Could not read who is waiting on site %s (%s). The lane worker will retry.", lane.id, type(error).__name__)
+        return None
 
 
 def look(registry: Registry, number: int) -> None:
+    looked_at = fields.Datetime.now()  # pyright: ignore[reportUnknownMemberType]
+    with registry.cursor() as cursor:
+        ring = records(api.Environment(cursor, SUPERUSER_ID, {}), AssistantRing).browse(number).exists()
+        found = people_waiting_on(ring["lane_id"]) if ring else None
     with registry.cursor() as cursor:
         ring = records(api.Environment(cursor, SUPERUSER_ID, {}), AssistantRing).browse(number).exists()
         if not ring:
             return
-        looked_at = fields.Datetime.now()  # pyright: ignore[reportUnknownMemberType]
-        lane = ring["lane_id"]
-        found: list[WaitingChat] | None = None
-        try:
-            if is_retired(lane):
-                ring.unlink()
-                return
-            with open_site(lane) as site:
-                found = read_waits(site.host, site.database)
-        except SiteAsleep:
-            pass
-        except (ContainerHostError, DockerException, OSError, ProductError, ProxyError, ValueError) as error:
-            _logger.warning(
-                "Could not read who is waiting on site %s (%s). The lane worker will retry.", lane.id, type(error).__name__
-            )
         ring.looked_at = looked_at
         if found is not None:
             ring._keep(found, looked_at)  # pyright: ignore[reportPrivateUsage]
@@ -238,15 +255,21 @@ def due_rings(registry: Registry) -> list[int]:
         return [ring.ids[0] for ring in rings if ring._is_due(now)]  # pyright: ignore[reportPrivateUsage]
 
 
-def run_assistant_looks(registry: Registry, stopped: Event) -> None:
-    while not stopped.is_set():
+def look_at_rings(registry: Registry, stopped: Event) -> None:
+    for number in due_rings(registry):
+        if stopped.is_set():
+            return
+        # noinspection PyBroadException
         try:
-            for number in due_rings(registry):
-                if stopped.is_set():
-                    return
-                look(registry, number)
+            look(registry, number)
         except OperationalError:
-            _logger.info("Could not save who is waiting for the House Assistant. The lane worker will retry.")
+            _logger.info("Could not save who is waiting on a site. The lane worker will retry.")
         except Exception:
             _logger.exception("Could not look for people waiting for the House Assistant.")
+
+
+def run_assistant_looks(registry: Registry, stopped: Event) -> None:
+    while not stopped.is_set():
+        with suppress(OperationalError):
+            look_at_rings(registry, stopped)
         stopped.wait(LOOK_INTERVAL)

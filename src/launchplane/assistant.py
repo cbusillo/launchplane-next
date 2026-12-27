@@ -16,8 +16,10 @@ WAITING: Final = """WITH assistant AS (
     JOIN discuss_channel_member member ON member.partner_id = a.id
     JOIN discuss_channel c ON c.id = member.channel_id AND c.channel_type = 'chat'
     JOIN mail_message m ON m.model = 'discuss.channel' AND m.res_id = c.id AND m.message_type = 'comment'
+     AND m.create_date >= :'from'::timestamp
 ), waiting AS (
-  SELECT s.chat, max(s.id) AS message, (array_agg(p.name ORDER BY s.id DESC))[1] AS who, min(s.create_date) AS since
+  SELECT s.chat, max(s.id) AS message, min(s.create_date) AS since,
+         (array_agg(coalesce(p.name, 'Someone') ORDER BY s.id DESC))[1] AS who
     FROM said s JOIN res_partner p ON p.id = s.author_id
    WHERE NOT s.answers AND NOT EXISTS (SELECT FROM said later WHERE later.chat = s.chat AND later.id > s.id AND later.answers)
    GROUP BY s.chat
@@ -34,8 +36,8 @@ class WaitingChat(BaseModel, frozen=True):
     since: datetime
 
 
-def read_waits(host: ContainerHost, database: str) -> list[WaitingChat]:
-    result = host.run_in(database, psql_command(READ_WAITS))
+def read_waits(host: ContainerHost, database: str, written_from: datetime) -> list[WaitingChat]:
+    result = host.run_in(database, psql_command(READ_WAITS, **{"from": f"{written_from:%Y-%m-%d %H:%M:%S}"}))
     if not result.succeeded:
         reason = "Launchplane could not read who is waiting for the House Assistant."
         raise ContainerHostError(reason)
