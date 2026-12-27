@@ -1,4 +1,5 @@
 import json
+import os
 from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -93,6 +94,16 @@ class TestPreviewIdle(TransactionCase):
             preview_idle.confirm_idle_pause(
                 self.store, host, proxy, str(self.product.name), self.lane, Witness(generation=str(pause.generation))
             )
+
+    def test_a_preview_move_routes_the_address_people_can_open(self) -> None:
+        lanes = BedLanes(Mock(), Mock(), self.store)
+        target = LaneBuild(product=str(self.product.name), lane=self.lane, build="fixture-build")
+        with (
+            patch.dict(os.environ, {"LAUNCHPLANE_NOTICE_ORIGIN": "https://launchplane.example"}),
+            patch.object(lanes, "move_preview") as move,
+        ):
+            lanes.move(target, "generation", 1)
+        self.assertEqual(move.call_args.args[0].public_host, "preview-7.idle-fixture.launchplane.example")
 
     def test_one_unavailable_pause_admission_leaves_other_previews_working(self) -> None:
         host = Mock()

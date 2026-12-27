@@ -19,7 +19,7 @@ from psycopg2 import OperationalError
 from launchplane.assistant import WaitingChat, read_waits
 from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import ContainerHostError
-from launchplane.instance import InstanceState, lane_at_address, site_lane, web_address_of
+from launchplane.instance import InstanceState, lane_visited_at, site_lane, web_address_of
 from launchplane.product import ProductError
 from launchplane.proxy import ProxyError, TraefikProxy, public_lane_url
 from launchplane.public_check import lane_public_host
@@ -144,7 +144,7 @@ def lane_of_origin(env: api.Environment, origin: str) -> LaneRegistration:
     host = address.hostname
     if address.scheme != "https" or not host:
         return lanes.browse()
-    if own := lane_at_address(host):
+    if own := lane_visited_at(host):
         product, lane = records(lanes.env, Product).search([("name", "=", own[0])]), own[1]
     else:
         claim = lanes.env["launchplane.lane.address"].search([("hostname", "=", host)])

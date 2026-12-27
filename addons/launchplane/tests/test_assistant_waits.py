@@ -77,7 +77,7 @@ class TestAssistantRings(HttpCase):
         self.assertFalse(self._rung())
         self._ring(TESTING)
         self._ring(TESTING)
-        self._ring("https://preview-12.bikes.test")
+        self._ring("https://preview-12.bikes.launchplane.example")
         self.assertEqual(self._rung(), {"bikes/testing", "bikes/preview-12"})
 
     def test_a_person_is_told_someone_listens_only_while_the_products_own_seat_does(self) -> None:

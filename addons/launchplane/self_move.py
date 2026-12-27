@@ -81,7 +81,7 @@ from launchplane.odoo import DestinationCheck, Odoo
 from launchplane.plan import Step, StepBack, decide_retire, own_part_step, put_back_or_what_is_left
 from launchplane.product import MissingProductRegistration, Product, ProductError
 from launchplane.proxy import CheckFailed, ProxyError, TraefikProxy
-from launchplane.public_check import lane_public_host
+from launchplane.public_check import lane_public_host, public_preview_host
 from launchplane.record import Asked, Interrupted, Refused, Request, Stands
 from launchplane.refreshing import Decision
 from launchplane.refreshing import decide as decide_refresh
@@ -1310,7 +1310,8 @@ class BedLanes(Lanes):
         if is_control(target.product, target.lane):
             raise Stopped(RELEASES_ITSELF)
         if PREVIEW.fullmatch(target.lane):
-            return self.move_preview(target, generation, attempt, witness)
+            public_host = public_preview_host(target.product, target.lane)
+            return self.move_preview(target.model_copy(update={"public_host": public_host}), generation, attempt, witness)
         self.store.check_writer_host(target.product)
         if target.lane == "production":
             accepted = self.store.accepted_release(generation)

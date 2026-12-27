@@ -1,4 +1,5 @@
 import asyncio
+import os
 import re
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -73,6 +74,11 @@ def lane_public_host(address: str | None) -> str | None:
         return None
     host = public_url(address).hostname
     return host if host and not host.endswith(f".{LANE_DOMAIN}") else None
+
+
+def public_preview_host(product: str, preview: str) -> str | None:
+    launchplane = lane_public_host(os.environ.get("LAUNCHPLANE_NOTICE_ORIGIN"))
+    return f"{preview}.{product}.{launchplane}" if launchplane else None
 
 
 def globally_routed(host: str) -> bool:
