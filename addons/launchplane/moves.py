@@ -497,7 +497,7 @@ def retry_committed_release(env: api.Environment, number: int, *, director_sessi
     )
 
 
-ALREADY_STARTED = "It has already started, so it wasn't cancelled."
+ALREADY_STARTED = "It's already starting, so it wasn't cancelled."
 
 
 def cancel_on_host(env: api.Environment, visible: MoveRequest, *, unless_started: bool = False) -> http.Response:

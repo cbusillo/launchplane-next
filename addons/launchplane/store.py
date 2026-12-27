@@ -2395,7 +2395,7 @@ class RequestStore:
             if not row or (is_seat(actor) and not can_work_on(actor, row["product_id"].id)):
                 return None
             lock_requests(row)
-            if not (unless_started and row.stands == Stands.WORKING):
+            if not unless_started or (row.stands == Stands.WAITING and waits_for_release_window(row)):
                 self.cancel_locked(row, by)
             return as_request(row)
 

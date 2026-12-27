@@ -744,13 +744,22 @@ class TestReleaseStart(HttpCase):
     def test_a_release_that_started_is_never_cancelled_or_reported_so(self) -> None:
         with self._live(self.bot):
             self._press(self._open(self.bot))
+        changes: tuple[dict[str, Any], ...] = ({"stands": Stands.WORKING}, {"waiting_for": False, "retry_at": False})
+        for started in changes:
+            with self.subTest(started=started):
+                self._check_it_goes_on(started)
+
+    def _check_it_goes_on(self, started: dict[str, Any]) -> None:
         release = self._scheduled()
+        release.stands = Stands.WAITING
+        self.env.flush_all()
 
         def start_first(env: api.Environment, operation: str, values: dict[str, Any]) -> http.Response:
-            release.write({"stands": Stands.WORKING, "attempt_ids": [fields.Command.create({})]})
+            release.write(started)
             self.env.flush_all()
             reply = self._cancel_on_server(env, operation, values)
-            self.assertEqual((release.stands, release.cancel_asked_at), (Stands.WORKING, False))
+            self.assertNotEqual(release.stands, Stands.CANCELLED)
+            self.assertFalse(release.cancel_asked_at)
             return reply
 
         with patch.object(moves, "forward_operation", side_effect=start_first):
