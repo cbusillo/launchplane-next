@@ -36,7 +36,7 @@ def read_mail_key() -> str:
 def client_address(review: ReleaseReview) -> str:
     client = review["client_id"]
     can_sign_in = any(user["active"] and is_client(review.env(user=user.id, su=False)) for user in client["user_ids"])
-    address: object = email_normalize(client["email"])
+    address = cast(object, email_normalize(client["email"]))
     return address if can_sign_in and isinstance(address, str) else ""
 
 
