@@ -356,6 +356,7 @@ def run_testing_updates(registry: Registry, stopped: Event) -> None:
 
 
 def run_housekeeping(registry: Registry, stopped: Event) -> None:
+    from .client_email import send_waiting_emails
     from .home import report_check_gaps
     from .preview_idle import CommentReceipts, refresh_idle_previews
     from .release_reviews import clear_recovered_rejections
@@ -367,6 +368,7 @@ def run_housekeeping(registry: Registry, stopped: Event) -> None:
     while not stopped.is_set():
         try:
             report_check_gaps(registry, stopped, started, datetime.now(UTC))
+            send_waiting_emails(registry, stopped)
             refresh_idle_previews(registry, stopped, published)
             prune_snapshots(registry, stopped, finished)
             clear_recovered_rejections(registry, stopped)
