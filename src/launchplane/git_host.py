@@ -256,7 +256,8 @@ def published_attempt(client: GitHub[Any], source: Publisher, commit: str, run: 
     owner, name = source.repository.split("/")
     found = client.rest.actions.get_workflow_run_attempt(owner, name, run, attempt).parsed_data
     if (found.id, found.run_attempt) != (run, attempt):
-        raise NotABuild(f"The git host returned a different publishing attempt for run {run}, attempt {attempt}.")
+        reason = f"The git host returned a different publishing attempt for run {run}, attempt {attempt}."
+        raise NotABuild(reason)
     return production_build(client, source, commit, found)
 
 

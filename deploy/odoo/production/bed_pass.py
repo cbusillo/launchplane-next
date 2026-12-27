@@ -4,15 +4,9 @@ import subprocess
 import sys
 from collections.abc import Iterable
 from pathlib import Path
-from typing import NamedTuple, TypedDict
+from typing import TypedDict
 
 BED_MODULES = "tests/test_bed_*.py"
-
-
-class Publication(NamedTuple):
-    run: int
-    attempt: int
-    image: str
 
 
 class BedPass(TypedDict):
@@ -74,22 +68,20 @@ def passed_revision(repository: Path, marker: str) -> str:
     return parent
 
 
-def publication_for(repository: Path, marker: str, registry: str) -> Publication | None:
+def publication_for(repository: Path, marker: str, registry: str) -> str:
     if not git_read(repository, "ls-tree", "--name-only", marker, "--", "bed-suite-image"):
-        return None
+        return ""
     record = git_read(repository, "show", f"{marker}:bed-suite-image").removesuffix("\n")
-    publication = re.fullmatch(rf"([1-9][0-9]*) ([1-9][0-9]*) ({re.escape(registry)}@sha256:[0-9a-f]{{64}})", record)
-    if publication is None:
-        raise ValueError("The bed receipt does not identify one published image and attempt.")
-    return Publication(int(publication[1]), int(publication[2]), publication[3])
+    if not re.fullmatch(rf"[1-9][0-9]* [1-9][0-9]* {re.escape(registry)}@sha256:[0-9a-f]{{64}}", record):
+        reason = "The bed receipt does not identify one published image and attempt."
+        raise ValueError(reason)
+    return record
 
 
 def main(repository: Path, marker: str, registry: str = "") -> None:
     revision = passed_revision(repository, marker)
-    if registry and (publication := publication_for(repository, marker, registry)):
-        sys.stdout.write(f"{revision} {publication.run} {publication.attempt} {publication.image}\n")
-        return
-    sys.stdout.write(f"{revision}\n")
+    publication = publication_for(repository, marker, registry) if registry else ""
+    sys.stdout.write(f"{revision} {publication}\n" if publication else f"{revision}\n")
 
 
 if __name__ == "__main__":
