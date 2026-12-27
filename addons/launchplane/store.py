@@ -2102,7 +2102,7 @@ class RequestStore:
                     row.write(
                         {
                             "replica_problem": problem,
-                            "restore_failed": row.restore_failed or restore_failed,
+                            "restore_failed": restore_failed,
                             "checked_at": datetime.now(UTC).replace(tzinfo=None),
                         }
                     )

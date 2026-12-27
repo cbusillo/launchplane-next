@@ -3895,6 +3895,7 @@ class TestReleaseReviews(HttpCase):
             self.assertEqual(marked.called, problem)
         registration = self.product.ids[0]
         healthy = replace(self.snapshot, name="older", guid="older", created=self.snapshot.created - timedelta(hours=1))
+        self.store.checked_replica(registration, self.snapshot, "Its check failed.", restore_failed=True)
         self.store.checked_replica(registration, self.snapshot, "The replica could not be restored.")
         for copy in (self.snapshot, healthy):
             self.store.record_replica(registration, copy)
