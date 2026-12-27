@@ -774,11 +774,7 @@ def can_undo_decline(review: MergeReceipt, actor: int) -> bool:
     return review["declined_by_id"].id == actor and is_current_decline(review)
 
 
-def reopen_declined_review(
-    env: api.Environment, number: int, repository: int, owners: RepositoryOwners, product: Product, change: Change
-) -> Result:
-    if wait := lock_owner(env, owners, product, repository):
-        return wait
+def reopen_declined_review(env: api.Environment, number: int, repository: int, change: Change) -> Result:
     review = client_review(env, number)
     if not review or not review.try_lock_for_update(allow_referencing=True) or not can_undo_decline(review, env.uid):
         return waiting(REVIEW_ENDED, "Client")
@@ -815,12 +811,11 @@ def undo_decline(env: api.Environment, number: int) -> Result:
             change = host.change(review.change)
         if change.state != "open" or change.merged or (change.head, change.target) != (review.head, review.target):
             return waiting(DECLINE_ENDED, "Client")
-        owners = read_owners(env)
         with env.registry.cursor() as guard:
             if not lock_repository(env(cr=guard), repository):
                 return waiting(REVIEW_CHANGED, "Client")
             with env.registry.cursor() as cursor:
-                return reopen_declined_review(env(cr=cursor), number, repository, owners, review["product_id"], change)
+                return reopen_declined_review(env(cr=cursor), number, repository, change)
     except GitHostError, ProductError, OperationalError:
         return unknown("Could not confirm that the change is still waiting.")
 

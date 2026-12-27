@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 
 from lxml import html
 from odoo import api, models
-from odoo.sql_db import db_connect
+from odoo.sql_db import BaseCursor, db_connect
 from odoo.tests import HttpCase, TransactionCase
 from odoo.tests.common import new_test_user  # pyright: ignore[reportUnknownVariableType]
 from psycopg2 import OperationalError
@@ -908,6 +908,55 @@ class TestMerges(TransactionCase):
         self.host.merge.assert_called_once_with(CHANGE)
 
 
+class TestOwnerRace(TransactionCase):
+    def _connect(self) -> BaseCursor:
+        return db_connect(self.env.cr.dbname).cursor()
+
+    def _register(self, name: str) -> Product:
+        cursor = self._connect()
+        TestCase.addCleanup(self, cursor.close)
+        admin = api.Environment(cursor, self.env.ref("base.user_admin").ids[0], {}, su=True)
+        product = records(admin, Product).create(
+            {
+                "name": name,
+                "client_id": admin.user["partner_id"].id,
+                "responsible_id": admin.uid,
+                "description": {"publisher": asdict(SOURCE)},
+                "production_use": PRELAUNCH,
+            }
+        )
+        TestCase.addCleanup(self, self._forget, product)
+        cursor.commit()
+        return product
+
+    @staticmethod
+    def _forget(product: Product) -> None:
+        records(product.env, merges.MergeReceipt).search([("repository", "=", str(FIXTURE.repository_id))]).unlink()
+        team = product["team_id"]
+        product.unlink()
+        team.unlink()
+        product.env.cr.commit()  # pyright: ignore[reportUnknownMemberType]
+
+    def test_a_product_saved_just_before_the_lock_stops_the_reservation(self) -> None:
+        product = self._register("race-prelaunch")
+        lock_owner = merges.lock_owner
+
+        def save_another_first(
+            env: api.Environment, owners: merges.RepositoryOwners, row: Product, repository: int
+        ) -> merges.Result | None:
+            self._register("race-live")
+            return lock_owner(env, owners, row, repository)
+
+        no_review = merges.merge_receipts(product.env).browse()
+        with (
+            patch.object(self.env.registry, "cursor", self._connect),
+            patch.object(merges, "repository_numbers", read_numbers),
+            patch.object(merges, "lock_owner", save_another_first),
+        ):
+            reserved = merges.reserve_merge(product.env, FIXTURE, product, CHANGE, TREE, "Before launch", no_review, SOURCE)
+        self.assertIsInstance(reserved, merges.Result)
+
+
 class TestPreviewReview(HttpCase):
     def _review_fixture(self, login: str) -> merges.MergeReceipt:
         client = review_client(self.env, login)
@@ -1000,7 +1049,6 @@ class TestPreviewReview(HttpCase):
         self.authenticate(login, login)  # pyright: ignore[reportUnknownMemberType]
         host = Mock(spec=MergeHost, identity=FIXTURE)
         with (
-            patch.object(merges, "repository_numbers", read_numbers),
             patch.object(merges, "review_host", return_value=nullcontext(host)),
             patch.object(merges, "read_preview", return_value=PreviewReading(BUILD)),
         ):
