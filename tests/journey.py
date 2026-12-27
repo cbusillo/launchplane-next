@@ -27,7 +27,7 @@ from tests.bed import (
     resolve_bed_clients,
 )
 from tests.bed_odoo import retire_with_its_data
-from tests.journey_api import JourneyAPI, Receipt, oid, ticket
+from tests.journey_api import JourneyAPI, Receipt, oid
 from tests.journey_git import FixtureGit, wait_for
 from tests.journey_host import BedHost
 from tests.journey_records import clear, clear_merge, hold_fixture, merge_is_clear, register, stage_merge
@@ -181,8 +181,7 @@ def release_tested(
     api: JourneyAPI, bed: BedHost, name: str, run: int, *, build: str, changes: str, source: str
 ) -> tuple[int, dict[str, Any]]:
     release = api.request_release(name, run, changes, source)
-    review = ticket(api.wait("tested release review", release), "release_review")
-    accepted = api.accept(oid(review.get("review")), build)
+    accepted = api.accept(api.await_review(release), build)
     active = production(api, bed, accepted)
     if active["build"] != build:
         raise RuntimeError("The site did not switch to the Client-accepted digest.")

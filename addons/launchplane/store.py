@@ -403,11 +403,8 @@ def automatic_request(row: MoveRequest) -> bool:
 def require_idle_testing(active: MoveRequest, asked: Asked) -> None:
     if not asked.release_changes:
         return
-    checks = active.filtered(lambda row: row.work == Work.CHECK)
-    if busy := active - checks:
+    if busy := active.filtered(lambda row: row.work != Work.CHECK):
         raise Refused(f"Testing is busy. Request the release once request {busy.ids[0]} has finished.")
-    # The release needs this check, so a newer version waits for both.
-    checks.agent_move = False
 
 
 def lock_admission(env: api.Environment, product: ProductRecord, asked: Asked, *, protect_testing: bool) -> None:
@@ -478,16 +475,37 @@ def build_due_for_check(product: ProductRecord, description: Product) -> str | N
     if wanted is None or requests.search_count(active_lane_request_domain(str(product.name), "testing"), limit=1):
         return None
     build, since = wanted
-    ended = [("stands", "in", [Stands.DONE, Stands.FAILED, Stands.CANCELLED]), ("ended_at", ">=", since)]
-    tried = fields.Domain([*ended, "|", ("work", "=", Work.CHECK), ("passed_build", "=", build)])
-    checks = requests.search(lane_request_domain(product.ids[0], "testing") & tried)
-    return None if any(began(row) >= since for row in checks) else build
+    tried = checks_of(product, build).filtered(lambda row: row.stands in (Stands.DONE, Stands.FAILED, Stands.CANCELLED))
+    return None if any(row.ended_at and row.ended_at >= since and began(row) >= since for row in tried) else build
 
 
-# What counts as proof: this version passed, with Testing's present settings, on a backup of what production runs now.
+# A refresh tries the version Testing runs, so one that failed says as much as a failed check.
+def checks_of(product: ProductRecord, build: str) -> MoveRequest:
+    rows = records(product.env, MoveRequest).search(
+        [("product_id", "=", product.id), ("lane", "=", "testing"), ("work", "in", [Work.CHECK, Work.REFRESH])], order="id desc"
+    )
+    return rows.filtered(
+        lambda row: build in (row.build, row.passed_build) if row.stands != Stands.FAILED or row.work == Work.CHECK else True
+    )
+
+
+# When production last switched. A backup from before it holds data another version ran on.
+def live_since(product: ProductRecord) -> datetime | None:
+    from .release_reviews import last_switch
+
+    switched = records(product.env, MoveRequest).browse(last_switch(product) or ()).ended_at
+    return switched.replace(tzinfo=UTC) if isinstance(switched, datetime) else None
+
+
+# What counts as proof: this version passed, with Testing's present settings, on a backup of production as it runs now,
+# and nothing it was tried on since has failed.
 def passed_check(
     product: ProductRecord, build: str, testing: Product, production: RunningInstance
 ) -> tuple[MoveRequest, Snapshot] | None:
+    answered = checks_of(product, build).filtered(lambda row: row.stands == Stands.FAILED or row.passed_build == build)
+    if answered[:1].stands == Stands.FAILED:
+        return None
+    since = live_since(product)
     found: list[tuple[MoveRequest, Snapshot]] = []
     passed = [("product_id", "=", product.id), ("passed_build", "=", build), ("passed_backup_id.replica_problem", "=", False)]
     for row in records(product.env, MoveRequest).search(passed):
@@ -496,6 +514,7 @@ def passed_check(
             snapshot
             and snapshot.facts.registration == product.id
             and snapshot.is_from_production(production)
+            and (since is None or snapshot.created >= since)
             and testing.matches_revision(row.passed_settings or None, "testing")
         ):
             found.append((row, snapshot))
@@ -574,7 +593,7 @@ def check_event(
     check_paused_preview(env, product.ids[0], observed, publication.build)
     serving = observed.active
     if (
-        not active
+        not active.filtered(lambda row: row.work != Work.CHECK)
         and serving
         and serving.state == InstanceState.RUNNING
         and serving.build == publication.build
@@ -1674,8 +1693,6 @@ class RequestStore:
             self.gate.refuse(*said(asked))
             kept = self.keep(asked, SUPERUSER_ID, key_digest(uuid4().hex), asked.build, None, registration, transaction=env)
             pending = pending.browse(kept.id)
-        # The release needs it, so a newer version waits for both.
-        pending.agent_move = False
         return {
             "check": pending.ids[0],
             "waiting": f"Checking this version on fresh data first. Request {pending.id}.",
@@ -1777,7 +1794,18 @@ class RequestStore:
                     testing_selection=picked,
                 )
                 waiting.filtered(lambda r: r["product_id"] == product).replaced_by_id = matching
+                self.stop_older_check(active, asked, build)
             return self.answer(matching, digest)
+
+    # A newer version, perhaps a fix, need not wait for a check of the one it replaces.
+    @staticmethod
+    def stop_older_check(active: MoveRequest, asked: Asked, build: str | None) -> None:
+        if asked.work != Work.MOVE:
+            return
+        older = active.filtered(lambda row: row.work == Work.CHECK and row.build != build and automatic_request(row))
+        older.filtered(lambda row: row.stands == Stands.WORKING and not row.cancel_asked_at).write(
+            {"cancel_asked_at": datetime.now(UTC).replace(tzinfo=None), "cancel_asked_by": EVENT_ACTOR}
+        )
 
     @staticmethod
     def answer(row: MoveRequest, digest: str | None) -> Request:
@@ -1936,6 +1964,10 @@ class RequestStore:
             unfinished = fields.Domain([*self.on_host(), ("stands", "in", ["working", "waiting"])]) & LANE_WORK
             rows = records(env, MoveRequest).search(unfinished, order="id")
             now = datetime.now(UTC).replace(tzinfo=None)
+            # A copy that waits for its next try lets the others on its lane go first.
+            rows = rows.filtered(
+                lambda row: row.stands == Stands.WORKING or not works_on_a_copy(str(row.work)) or self.ready_for_turn(row, now)
+            )
             heads = [next_on_lane(lane) for lane in rows.grouped(lambda r: (r.product, r.lane)).values()]
             ready = [row for row in heads if not is_host_control_request(row) and self.ready_for_turn(row, now)]
             ready.sort(key=lambda row: (row.retry_at or row["create_date"], row.id))
@@ -2017,15 +2049,18 @@ class RequestStore:
     # Testing or production moved on while this check waited, so there is nothing left for it to answer.
     @classmethod
     def end_overtaken_check(cls, row: MoveRequest) -> bool:
+        if row.work != Work.CHECK:
+            return False
         lock_requests(row)
-        if row.work != Work.CHECK or row.stands != Stands.WAITING:
+        if row.stands != Stands.WAITING:
             return False
         product: ProductRecord = row["product_id"]
         wanted = version_to_check(product, cls.description(product))
-        build = (wanted and wanted[0]) if automatic_request(row) else testing_switch(product).build or row.build
+        testing = testing_switch(product)
+        build = (wanted and wanted[0]) if automatic_request(row) else testing.build or row.build
         if build == row.build:
             return False
-        row.record_end(Stands.REPLACED)
+        row.record_end(Stands.REPLACED, {"replaced_by_id": testing.id if testing.build != row.build else False})
         return True
 
     @staticmethod
@@ -2236,6 +2271,10 @@ class RequestStore:
             lane = self.refresh_lane(records(env, LaneRegistration).browse(lane_id or ()).exists())
             settings: dict[str, object] = lane["settings"] or {}
             yield bool(lane.hold_since), settings
+
+    def live_since(self, registration: int) -> datetime | None:
+        with self.transaction() as env:
+            return live_since(records(env, ProductRecord).browse(registration))
 
     def record_replica(self, product: int, snapshot: Snapshot) -> None:
         with self.transaction() as env:

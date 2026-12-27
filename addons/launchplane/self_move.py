@@ -1178,7 +1178,7 @@ class BedLanes(Lanes):
                 check_host_backup()
             return
         if not proof.snapshot.is_from_production(action.facts):
-            raise Stopped("The checked testing data predates the production release. Refresh testing and request a new review.")
+            raise Stopped("Production changed after this version was checked on its data. Request the release again.")
         if action.switching:
             self.require_tested_release(proof)
         else:
@@ -1235,7 +1235,7 @@ class BedLanes(Lanes):
             and invitation.snapshot is not None
             and (serving is None or not invitation.snapshot.is_from_production(serving))
         ):
-            raise Stopped("The checked testing data predates the production release. Refresh testing and request a new review.")
+            raise Stopped("Production changed after this version was checked on its data. Request the release again.")
         self.require_release_window(generation)
         check_host_backup()
         proof = invitation
@@ -1245,7 +1245,7 @@ class BedLanes(Lanes):
                 retry_generation=generation if accepted.retry else None,
             )
             if serving is None or proof.snapshot is None or not proof.snapshot.is_from_production(serving):
-                raise Stopped("The checked testing data predates the production release. Refresh testing and request a new review.")
+                raise Stopped("Production changed after this version was checked on its data. Request the release again.")
         self.require_release_window(generation)
         return proof
 
@@ -1491,20 +1491,23 @@ class BedLanes(Lanes):
     # The version is tried on a private copy of live data that is then deleted. Testing keeps its data and its visitors.
     @override
     def check_version(self, request: Request, attempt: int, witness: Witness = NOBODY) -> MoveResult:
-        # An earlier attempt may have passed and stopped before its copy was gone.
-        retired = self.retire_refresh_candidate(request, attempt, witness)
         try:
-            if retired and (passed := self.passed_already(request)):
+            if self.delete_private_copy(request, attempt, witness) and (passed := self.passed_already(request)):
                 return passed
-            result = self.refresh(request, attempt, witness)
+            return self.refresh(request, attempt, witness)
         except (ContainerHostError, ProxyError) as error:
             if isinstance(error, ContainerHostRefused):
                 raise
             # Nothing of the copy is left, so a newer version or a fix may reach Testing before the next try.
             raise RefreshWaiting(str(error), "Testing operator") from error
-        if not self.retire_refresh_candidate(request, attempt, witness):
-            raise Waiting("Could not confirm that the checked copy is gone.")
-        return result
+
+    # The check stays open until its copy is gone, so none is left behind.
+    def delete_private_copy(self, request: Request, attempt: int, witness: Witness) -> bool:
+        try:
+            return self.retire_refresh_candidate(request, attempt, witness)
+        except (Stopped, ContainerHostError, ProxyError) as error:
+            wait = NeedsOperator if isinstance(error, NeedsOperator) else Waiting
+            raise wait(f"Could not confirm that the checked copy is gone. {error}") from error
 
     def passed_already(self, request: Request) -> MoveResult | None:
         testing = self.read(Scope(lane=(request.product, request.lane), storage=False)).lane(request.product, request.lane)
@@ -1566,6 +1569,8 @@ class BedLanes(Lanes):
                 if cancelled is not None:
                     cancelled.put_back.data_sets_kept = [name for name in cancelled.put_back.data_sets_kept if name not in removed]
         if result.outcome == Outcome.CHECKED and replica is not None:
+            if not self.delete_private_copy(request, attempt, witness):
+                raise Waiting("The check was stopped before its copy was gone.")
             self.store.record_pass(request, replica, target.build, target.settings_revision)
         if result.outcome == Outcome.SWITCHED:
             self.confirm_refresh(request, result, witness, target.settings_revision)
@@ -1669,7 +1674,12 @@ class BedLanes(Lanes):
         at = datetime.now(UTC)
         production = self.production_for_testing(request.product)
         with self.production_pbs(request.product) as guest:
-            found = [copy for copy in guest.restorable_archives(registration) if copy.is_from_production(production)]
+            since = self.store.live_since(registration)
+            found = [
+                copy
+                for copy in guest.restorable_archives(registration)
+                if copy.is_from_production(production) and (since is None or copy.created >= since)
+            ]
             copies = [copy for copy in found if not copy.needs_refresh_at(at)]
             for copy in copies:
                 self.store.record_replica(registration, copy)
@@ -1679,9 +1689,9 @@ class BedLanes(Lanes):
             if recheck is not None:
                 return recheck
             if any(copy.facts.generation == request.generation for copy in copies):
-                raise Stopped("This refresh's PBS archive failed its restore. Request a new testing refresh.")
+                raise Stopped("The backup taken for this request failed its restore. Ask again to take another.")
             if any(copy.facts.generation == request.generation for copy in found):
-                raise Stopped("This refresh's production copy is more than 24 hours old. Request a new testing refresh.")
+                raise Stopped("The backup taken for this request is more than 24 hours old. Ask again to take another.")
             self.request_refresh_archive(request, production, guest, witness)
         raise RefreshWaiting("Waiting for a new production backup. Testing still serves its previous data.", "Storage operator")
 

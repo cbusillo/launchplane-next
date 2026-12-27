@@ -15,7 +15,8 @@ class Site extends models.Model {
     site_now = fields.Char();
     site_work = fields.Char();
     site_update_request = fields.Integer();
-    _records = [{ id: 1, site_check: "Up · Checked 3:00 PM ET", site_unread: false, site_update: "Checking", site_update_seen: false, site_running: 7, site_now: "Not answering", site_work: "7/done", site_update_request: 0 }];
+    site_update_check = fields.Boolean();
+    _records = [{ id: 1, site_check: "Up · Checked 3:00 PM ET", site_unread: false, site_update: "Checking", site_update_seen: false, site_running: 7, site_now: "Not answering", site_work: "7/done", site_update_request: 0, site_update_check: false }];
 }
 
 defineMailModels();
@@ -23,6 +24,7 @@ defineModels([Site]);
 
 const arch = /* language=XML */ `<form js_class="launchplane_work" edit="0">
     <field name="site_check"/><field name="site_unread"/><field name="site_running"/><field name="site_now"/><field name="site_work"/><field name="site_update_request"/>
+    <field name="site_update_check" invisible="1"/><button name="again" type="object" string="Check again" invisible="not site_update_check"/>
     <field name="site_update"/><button name="start" type="object" string="Start" invisible="not site_update_seen"/>
     <field name="site_update_seen" invisible="1"/>
 </form>`;
@@ -89,6 +91,19 @@ test("the update answer arrives after the page and is not asked for on every ref
     await advanceTime(31_000);
     await animationFrame();
     expect(asked).toBe(2);
+});
+
+test("a version that needs another check offers one", async () => {
+    answerReads({
+        check: () => "Up · Checked 3:00 PM ET",
+        update: () => ({ site_update: "Too old", site_update_seen: false, site_update_request: 0, site_update_check: true }),
+    });
+    await mountView({ type: "form", resModel: "launchplane.product", resId: 1, arch });
+    await advanceTime(1_000);
+    await animationFrame();
+    expect(".o_field_widget[name=site_update]").toHaveText("Too old");
+    expect("button[name=again]").toHaveCount(1);
+    expect("button[name=start]").toHaveCount(0);
 });
 
 test("buttons come back on when the page refreshes while one is working", async () => {

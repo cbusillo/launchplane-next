@@ -531,6 +531,14 @@ def is_disposable_copy_operation(work: Work | str, lane: str) -> bool:
     return (work == Work.REFRESH and lane == "testing") or (work == Work.RETIRE and is_routine_lane(lane))
 
 
+# Whether a release still waits for this check, read from the open releases so nothing outlives them.
+def is_check_awaited(row: MoveRequest) -> bool:
+    releases = records(row.env(su=True), MoveRequest).search(
+        [("product_id", "=", row["product_id"].id), ("build", "=", row.build), ("saved_release_changes", "!=", False)]
+    )
+    return any(is_unopened_release(release) or invitation_check(release).ids == row.ids for release in releases)
+
+
 def release_bound(row: MoveRequest) -> bool:
     return bool(
         row.sudo()["saved_release_changes"]
@@ -539,7 +547,7 @@ def release_bound(row: MoveRequest) -> bool:
         or row.sudo()["settings_source_id"]
         or row["accepted_backup_id"]
         or row.release_backup_reopened
-        or (row.work == Work.CHECK.value and not row.agent_move)
+        or (row.work == Work.CHECK.value and is_check_awaited(row))
     )
 
 
@@ -568,11 +576,14 @@ def is_unopened_release(row: MoveRequest) -> bool:
     return bool(waiting and row.sudo()["saved_release_changes"] and not row["release_review_id"])
 
 
-def release_check(row: MoveRequest) -> MoveRequest:
+def invitation_check(row: MoveRequest) -> MoveRequest:
     answer: dict[str, Any] = row.sudo()["saved_answer"] or {}
     opening: dict[str, Any] = answer.get("release_review") or {}
-    number: int | None = opening.get("check") if is_unopened_release(row) else None
-    return row.sudo().browse(number or []).exists()
+    return row.sudo().browse(opening.get("check") or []).exists()
+
+
+def release_check(row: MoveRequest) -> MoveRequest:
+    return invitation_check(row) if is_unopened_release(row) else row.sudo().browse()
 
 
 def readable_ids(targets: models.BaseModel) -> set[int]:

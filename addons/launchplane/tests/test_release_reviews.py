@@ -2837,13 +2837,17 @@ class TestReleaseReviews(HttpCase):
             patch.object(lanes, "production_for_testing", return_value=self.production_source),
             patch.object(lanes, "empty_prelaunch_source", return_value=False),
             patch.object(lanes, "refresh_backup", return_value=self.snapshot),
-            patch.object(lanes, "clean_up"),
+            patch.object(lanes, "clean_up") as clean_up,
             patch.object(self_move, "serving_data_set", return_value="what-testers-entered"),
-            patch.object(lanes, "restore_copy", side_effect=[Stopped("The home page failed."), checked]) as restore,
+            patch.object(lanes, "restore_copy", side_effect=[Stopped("The home page failed."), checked, checked]) as restore,
         ):
             with cast(TestCase, self).assertRaisesRegex(Stopped, "home page failed"):
                 lanes.check_version(request, 1)
-            self.assertFalse(row["passed_backup_id"])
+            clean_up.side_effect = [[], ContainerHostRefused("The copy is in use."), ContainerHostRefused("The copy is in use.")]
+            with cast(TestCase, self).assertRaisesRegex(Waiting, "copy is gone"):
+                lanes.check_version(request, 1)
+            self.assertFalse(row["passed_backup_id"], "A pass was recorded while its copy was still there.")
+            clean_up.side_effect = None
             done.clear()
             self.assertEqual(lanes.check_version(request, 2).outcome, Outcome.CHECKED)
             self.assertTrue(restore.call_args.kwargs["private"])
@@ -2851,7 +2855,7 @@ class TestReleaseReviews(HttpCase):
             self.assertEqual(done[-1:], ["copy deleted"])
             again = lanes.check_version(request, 3)
             self.assertEqual((again.outcome, again.data_set), (Outcome.CHECKED, active.data_set))
-            self.assertEqual(restore.call_count, 2)
+            self.assertEqual(restore.call_count, 3)
             with (
                 patch.object(self.store, "tested_backup", return_value=None),
                 patch.object(lanes, "production_for_testing", side_effect=ContainerHostError("Production did not answer.")),
@@ -3714,7 +3718,6 @@ class TestReleaseReviews(HttpCase):
                 ("testing", {"release_asked_by_id": self.client.id}),
                 ("testing", {"release_review_id": self.number}),
                 ("testing", {"accepted_backup_id": self.backup.id}),
-                ("testing", {"work": Work.CHECK}),
                 ("production", {"release_backup_reopened": True}),
             ):
                 row = records(self.env, MoveRequest).create(
@@ -4178,6 +4181,17 @@ class TestReleaseReviews(HttpCase):
         with cast(TestCase, self).assertRaises(InvitationCheck):
             invite(active, production, now)
         self.product.description = ODOO_DESCRIPTION
+        failed = self._testing_request(BUILD, requested=False)
+        failed.write({"work": Work.REFRESH, "build": False, "stands": Stands.FAILED})
+        with cast(TestCase, self).assertRaises(InvitationCheck):
+            invite(active, production, now)
+        failed.stands = Stands.CANCELLED
+        self.assertEqual(invite(active, production, now), proof)
+        switched = self._testing_request(BASELINE, requested=False, lane="production")
+        switched.record_end(Stands.DONE, {"release_verdict": Verdict.COMMITTED}, at=now.replace(tzinfo=None) + timedelta(minutes=1))
+        with cast(TestCase, self).assertRaises(InvitationCheck):
+            invite(active, production, now)
+        switched.unlink()
         self.store.checked_replica(self.product.ids[0], self.snapshot, "The archive is damaged.")
         with cast(TestCase, self).assertRaises(InvitationCheck):
             invite(active, production, now)
@@ -5236,7 +5250,7 @@ class TestReleaseReviews(HttpCase):
             cast(TestCase, self).assertRaises(Stopped) as stopped,
         ):
             lanes.require_release_start(accepted, newer, "request", Mock())
-        self.assertIn("predates the production release", str(stopped.exception))
+        self.assertIn("Production changed after", str(stopped.exception))
 
     def test_stale_review_disables_acceptance_and_keeps_the_operator_in_the_api(self) -> None:
         self._sign_in(self.client)

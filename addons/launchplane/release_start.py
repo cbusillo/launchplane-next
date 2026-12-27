@@ -39,8 +39,9 @@ from .reviews import RELEASE_REJECTED, ReleaseReview, current_review, has_standi
 from .store import (
     RequestStore,
     automatic_request,
+    build_due_for_check,
+    checks_of,
     is_testing_held,
-    lane_request_domain,
     last_testing_move,
     passed_check,
     was_review_testing_replaced,
@@ -175,13 +176,12 @@ def unchecked(product: Product, build: str, live: LiveVersion, check: LaneCheck 
         if not passed[1].needs_refresh_at(datetime.now(UTC)):
             return {}
         return {"blocked": "The new version passed on data that is now over a day old.", "check": build}
-    checks = lane_request_domain(product.ids[0], "testing") & fields.Domain([("work", "=", Work.CHECK), ("build", "=", build)])
-    last = requests.search(checks, order="id desc", limit=1)
+    if build_due_for_check(product.with_env(env), description) == build:
+        return {"blocked": BEING_TESTED}
+    last = checks_of(product.with_env(env), build)[:1]
     if last.stands == Stands.FAILED:
         return {"blocked": "The new version failed on fresh data.", "request_id": last.id, "check": build}
-    if last.stands in (Stands.DONE, Stands.CANCELLED):
-        return {"blocked": "The new version hasn't passed on fresh data.", "check": build}
-    return {"blocked": BEING_TESTED}
+    return {"blocked": "The new version hasn't passed on fresh data.", "check": build}
 
 
 def held_off_testing(product: Product) -> dict[str, object]:

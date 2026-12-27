@@ -107,11 +107,12 @@ class TestReleaseStart(HttpCase):
     def _live(
         self, product: Product, update: Update | None = UPDATE, *, tested: str = BUILD, unfit: str = "", checked: bool = True
     ) -> Generator[Mock]:
-        live = self._request(product, "production", release_verdict="committed", ended_at=fields.Datetime.now())  # pyright: ignore[reportUnknownMemberType]
+        switched = datetime.now(UTC).replace(tzinfo=None) - timedelta(days=2)
+        live = self._request(product, "production", release_verdict="committed", ended_at=switched)
         self._request(product, "testing", run="77")
         if checked and product == self.site:
             self._passed(product, build=tested)
-        testing = self._request(product, "testing", build=tested)
+        testing = self._request(product, "testing", build=tested, release_verdict="committed", ended_at=switched)
         checks = {
             (product.ids[0], row.lane): SimpleNamespace(
                 serving=True,
@@ -399,8 +400,13 @@ class TestReleaseStart(HttpCase):
             review["notice_id"] = False
             self.assertFalse(self._open(self.site)["blocked"])
             review["notice_id"] = message
-            self._request(self.site, "production", release_verdict="committed", ended_at=fields.Datetime.now())  # pyright: ignore[reportUnknownMemberType]
+            changed = datetime.now(UTC).replace(tzinfo=None)
+            self._request(self.site, "production", release_verdict="committed", ended_at=changed - timedelta(days=1))
             self.assertFalse(self._open(self.site)["blocked"])
+            self._request(self.site, "production", release_verdict="committed", ended_at=changed + timedelta(minutes=1))
+            self.assertTrue(
+                self._open(self.site, seen="any")["blocked"], "The version passed on data from before production changed."
+            )
 
     def test_no_offer_while_any_work_waits_for_testing(self) -> None:
         with self._live(self.site):
@@ -461,7 +467,8 @@ class TestReleaseStart(HttpCase):
         with self._live(self.site, checked=False):
             shown = {"not checked yet": self._not_ready(self.site)}
             self.assertFalse(shown["not checked yet"]["site_update_check"])
-            check = self._request(self.site, "testing", work=Work.CHECK, build=BUILD, stands="failed")
+            check = self._request(self.site, "testing", work=Work.CHECK, build=BUILD)
+            check.record_end(Stands.FAILED)
             shown["failed"] = self._not_ready(self.site)
             self.assertEqual(shown["failed"]["site_update_request"], check.id)
             check.stands = "cancelled"
@@ -479,8 +486,10 @@ class TestReleaseStart(HttpCase):
             self.assertEqual(self._not_ready(self.site)["site_update_request"], again.id)
             again.stands = "failed"
             self.env.flush_all()
-
             passed["passed_backup_id"]["captured_at"] = datetime.now(UTC).replace(tzinfo=None)
+            self._not_ready(self.site)
+            again.stands = "cancelled"
+            self.env.flush_all()
             self.assertFalse(self._open(self.site)["blocked"])
             self.assertIn("error", self._call("launchplane.product", "action_check_again", self.site.ids[0]))
 

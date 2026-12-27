@@ -42,7 +42,7 @@ The prior trials measured overlay setup, refusals, merge-back and restores on in
 
 Launchplane selects the newest PBS archive of the serving production build and data set, except one the backup server found damaged. Restoring and checking it in testing is its check. It restores that data-set directory into private staging on the testing host using the production host's scoped token. The new database and filestore stay private while the scrub and independent checks run. Testing switches only after they pass. The checked testing files saved for new previews are separate from the running testing data.
 
-A [check of a new version](../README.md#check-a-version-on-fresh-data) restores the same way and takes every step up to the switch. It then records the pass and deletes the copy, its database and its files. Testing keeps serving its own data, and nothing is saved for previews. The check needs the same free room as a refresh.
+A [check of a new version](../README.md#check-a-version-on-fresh-data) restores the same way and takes every step up to the switch. It then deletes the copy, its database and its files, and records the pass once they are gone. Testing keeps serving its own data, and nothing is saved for previews. The check needs the same free room as a refresh.
 
 Before scrubbing, Launchplane compares the restored Odoo database and filestore files with the bytes in the archive. It also checks both directories when saving a preview source and when making a copy from it.
 

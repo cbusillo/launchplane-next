@@ -340,10 +340,10 @@ def invitation_evidence(
             raise ReviewNotReady("Production still has a data set. Verify the product's release configuration.", "Testing operator")
         return WebsiteInvitation(registration, production.product, build, at)
     if hotfix:
-        settings = testing.active.settings_revision if testing.active else None
-        if not settings or not isinstance(serving_data_set(testing), str):
+        data_set = serving_data_set(testing)
+        if testing.active is None or not isinstance(data_set, str):
             raise ReviewNotReady("Confirm the data serving testing.", "Testing operator")
-        return InvitationBackup(registration, production.product, build, settings, None, at)
+        return InvitationBackup(registration, production.product, build, testing.active.settings_revision or data_set, None, at)
     if inviting:
         return lanes.invitation_backup(production.product, build, at, defer=True, testing=testing, production=production)
     proof = lanes.tested_proof(testing, registration, build, at, production=production)
