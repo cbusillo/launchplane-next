@@ -265,6 +265,9 @@ class ReadOdooUpdate:
     database: str
     modules: tuple[str, ...] | None = field(default=None, compare=False)
     rollback: Literal["live", "copy"] | None = None
+    installed: tuple[str, ...] = field(default=(), compare=False)
+    # What this release already read of the same build, from the database that still served.
+    before: ReadOdooUpdate | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)

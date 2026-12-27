@@ -1,6 +1,6 @@
 import json
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 from typing import Any, Literal, cast
 from unittest.mock import Mock
@@ -17,7 +17,7 @@ from launchplane.odoo import FILES_PATH, UPDATE_DEADLINE_SECONDS, Odoo
 from launchplane.proxy import CheckFailed
 from launchplane.steps import ReadOdooUpdate, Update
 from launchplane.storage import DATA, Storage
-from tests.odoo_product import TK
+from tests.odoo_product import BUILD_A, TK
 from tests.pretend_host import GENERATION
 from tests.recording_docker import ExecResult, RecordingContainer, RecordingDocker, as_docker_client
 from tests.test_container_host import (
@@ -218,6 +218,35 @@ def test_missing_installed_addons_are_refused_before_the_pause(lane: str, rollba
         with pytest.raises(ContainerHostRefused, match=r"later_addon.*Put them back.*uninstall them in a release"):
             host.read_odoo_update(action)
     reader.remove.assert_called_once_with(force=True)
+
+
+@pytest.mark.parametrize(
+    ("build", "installed_on_the_copy", "readers"),
+    [
+        (BUILD_A.build, ("crm",), 1),
+        (BUILD_A.build, ("crm", "sale"), 2),
+        ("site:rebuilt-under-this-tag", ("crm",), 2),
+    ],
+)
+def test_the_build_is_read_again_only_when_its_code_or_the_installed_addons_could_differ(
+    build: str, installed_on_the_copy: tuple[str, ...], readers: int
+) -> None:
+    docker = RecordingDocker()
+    host = database_made(docker)
+    docker.containers.by_name[DATABASE].answers = [
+        ExecResult(0, json.dumps(names).encode()) for names in (("crm",), installed_on_the_copy)
+    ]
+
+    def reader(_build: str, command: list[str], **_options: object) -> Mock:
+        logs = json.dumps({"updates": json.loads(command[-1]), "missing": []}).encode()
+        return Mock(wait=Mock(return_value={"StatusCode": 0}), logs=Mock(return_value=logs))
+
+    docker.containers.create = Mock(side_effect=reader)
+    serving = ReadOdooUpdate(TARGET.model_copy(update={"build": build, "run": TK.run}), DATABASE)
+    before = host.read_odoo_update(serving)
+    on_copy = host.read_odoo_update(replace(serving, before=before))
+    assert on_copy.modules == installed_on_the_copy
+    assert docker.containers.create.call_count == readers
 
 
 def test_an_unreadable_live_addon_list_does_not_suppress_the_rollback_copy_check() -> None:

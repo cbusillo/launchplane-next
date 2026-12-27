@@ -961,6 +961,9 @@ class ContainerHost:
             if rollback == "live":
                 return action
             raise
+        # The code behind a digest cannot change, so the same installed addons need the same updates.
+        if action.before and action.before.installed == installed and "@sha256:" in action.target.build:
+            return replace(action, modules=action.before.modules, installed=installed)
         paths = action.target.run.environment["ODOO_ADDONS_PATH"]
         with attempting("Reading installed addon code in the requested build", self.address):
             reader = self.client.containers.create(
@@ -992,12 +995,12 @@ class ContainerHost:
                     "Test and release a hotfix that keeps those addons' code."
                 )
             if rollback == "copy":
-                return replace(action, modules=found["updates"])
+                return replace(action, modules=found["updates"], installed=installed)
             raise ContainerHostRefused(
                 f"The requested build is missing installed addons: {missing}. "
                 "Put them back, or uninstall them in a release that still contains their code."
             )
-        return replace(action, modules=found["updates"])
+        return replace(action, modules=found["updates"], installed=installed)
 
     def bot_inputs(self, target: LaneBuild) -> dict[str, str]:
         if not target.published or not re.fullmatch(r"[^@\s]+@sha256:[0-9a-f]{64}", target.build):
