@@ -67,6 +67,7 @@
         <t t-call="web.frontend_layout" no_header="True" no_footer="True">
             <main t-foreach="reviews" t-as="row" class="lp_release_review lp_window" t-att-data-answered="answered">
                 <script defer="defer" src="/launchplane/static/src/release_review.js"/>
+                <p class="px-3 pt-3 mb-0 text-body-secondary" t-field="row.product_id.display_name"/>
                 <t t-set="refusal" t-value="(reject_refusals if answer == 'reject' else refusals).get(row.id)"/>
                 <div t-if="row.decision or error or refusal" class="modal-body" role="status">
                     <strong t-if="row.decision" t-field="row.decision"/>

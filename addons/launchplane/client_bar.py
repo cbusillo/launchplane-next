@@ -31,7 +31,7 @@ from .release_reviews import (
 from .release_start import is_unchanged
 from .requests import MoveRequest, records
 from .reviews import ReleaseReview
-from .store import RequestStore
+from .store import RequestStore, waits_for_release_window
 
 BAR_SCOPE: Final = "launchplane-client-bar"
 # A release can wait up to 15 days for a time outside business hours. The review itself ends the pass sooner.
@@ -93,7 +93,7 @@ def accepted_stage(review: ReleaseReview) -> tuple[str, datetime | None]:
         return finished_stage(row)
     if row.stands not in (Stands.WAITING, Stands.WORKING):
         return ENDED if row else ("waiting", None)
-    if row.next_actor == "Release window" and isinstance(row.retry_at, datetime):
+    if waits_for_release_window(row) and isinstance(row.retry_at, datetime):
         on_time = row.retry_at.replace(tzinfo=UTC) > datetime.now(UTC) and not row["product_id"]["releases_held"]
         return ("scheduled", row.retry_at) if on_time else ("waiting", None)
     return ("waiting" if waits_for_us(row) or row["blocked_by_id"] else "going"), None

@@ -119,9 +119,18 @@ class TestClientBar(HttpCase):
         self.assertEqual(shown["review"], self.review.id)
         for answer in ("accept", "reject"):
             path = urlsplit(shown[answer]).path
+            self.assertEqual(f"{urlsplit(shown[answer]).scheme}://{urlsplit(shown[answer]).netloc}", self.base_url())
             window = document_fromstring(self._open(self.client, path).content)
+            self.assertIn(self.product.display_name, window.text_content())
             self.assertEqual([button.get("value") for button in window.findall(".//form//button")], [answer])
             self.assertEqual(self._open(self.other, path).status_code, 404)
+
+    def test_a_release_with_nothing_to_wait_for_has_no_release_now(self) -> None:
+        for path in ("release_now", "accept", "accept?answer=other"):
+            with self.subTest(path=path):
+                window = document_fromstring(self._open(self.client, f"/release-reviews/{self.review.id}/{path}").content)
+                self.assertEqual([button.get("value") for button in window.findall(".//form//button")], ["accept"])
+        self.assertEqual(self._open(self.client, f"/release-reviews/{self.review.id}?answer=other").status_code, 200)
 
     def test_the_accept_window_says_when_releases_are_paused_and_reject_still_works(self) -> None:
         self.product.releases_held = True
@@ -181,6 +190,8 @@ class TestClientBar(HttpCase):
         self.assertEqual(self._shown()["stage"], "ended")
         later.stands = "failed"
         self.assertEqual(self._shown()["stage"], "live", "Something that never switched ended the bar.")
+        later.release_switch_sent = True
+        self.assertEqual(self._shown()["stage"], "ended", "A later switch nobody could confirm still read as live.")
         later.write({"stands": "done", "release_verdict": "committed"})
         self.assertEqual(self._shown()["stage"], "ended")
 

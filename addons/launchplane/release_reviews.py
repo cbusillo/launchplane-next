@@ -1728,7 +1728,12 @@ def kept_the_old_version(review: ReleaseReview, move: MoveRequest) -> bool:
 
 def is_serving_release(move: MoveRequest) -> bool:
     later = [("product_id", "=", move["product_id"].id), ("lane", "=", "production"), ("id", ">", move.ids[0])]
-    changed = ["|", ("release_verdict", "=", Verdict.COMMITTED), ("stands", "=", Stands.WORKING)]
+    unclear = [
+        ("release_switch_sent", "=", True),
+        ("release_rollback_verified", "=", False),
+        ("release_verdict", "not in", [Verdict.ABANDONED, Verdict.NONE]),
+    ]
+    changed = ["|", "|", ("release_verdict", "=", Verdict.COMMITTED), ("stands", "=", Stands.WORKING), "&", "&", *unclear]
     return not move.search_count([*later, *changed], limit=1)
 
 
@@ -1808,6 +1813,7 @@ def releases_to_bring_forward(reviews: ReleaseReview, actor: int, now: datetime)
 
 def render_review(*, number: int | None = None, reply: Reply | None = None, answer: str = "") -> http.Response:
     browser_session()
+    answer = answer if answer in ANSWERS else ""
     reviews = review_for(current.env, number) if number is not None else client_reviews(current.env)
     body = reply.body if reply and isinstance(reply.body, dict) else {}
     now = datetime.now(UTC)
@@ -1832,6 +1838,14 @@ def render_review(*, number: int | None = None, reply: Reply | None = None, answ
         at = schedules[row.id]
         if at is not None and at > now:
             release_times[row.ids[0]] = client_time(row["client_id"], at)
+    early = {
+        row.id
+        for row in pending
+        if not row.temporary_hotfix
+        and (row.id in release_times or (row["client_id"]["launchplane_release_calendar_id"] and schedules[row.id] is None))
+    }
+    if answer == "release_now" and number not in early:
+        answer = "accept"
     from .rollback import can_retry_rejection
 
     decided = {row.id: decision_request(row) for row in shown if row.decision}
@@ -1840,12 +1854,7 @@ def render_review(*, number: int | None = None, reply: Reply | None = None, answ
         "answer": answer,
         "answered": bool(reply) and reply.status < HTTPStatus.BAD_REQUEST,
         "own_window": bool(answer),
-        "early": {
-            row.id
-            for row in pending
-            if not row.temporary_hotfix
-            and (row.id in release_times or (row["client_id"]["launchplane_release_calendar_id"] and schedules[row.id] is None))
-        },
+        "early": early,
         "changes": {row.ids[0]: bullets(f"{note.title}\n{note.summary}") for row in shown if (note := release_note(row))},
         "adoption_pauses": {
             row.id: round(Adoption.model_validate(raw).pause_seconds, 1)
@@ -1932,7 +1941,7 @@ class ReleaseReviews(http.Controller):
                 return request.redirect("/release-reviews", code=303)  # pyright: ignore[reportUnknownMemberType]
             current.env.cr.rollback()
             try:
-                return render_review(number=number, reply=reply, answer=window if window in ANSWERS else "")
+                return render_review(number=number, reply=reply, answer=window)
             except NotFound:
                 return unavailable_release()
         response = json_response(body, HTTPStatus(reply.status))

@@ -22,7 +22,7 @@ document.addEventListener("click", (event) => {
     }
 });
 // An answer can take a while to check, so a second press sends nothing. The pressed button's value leaves first.
-document.addEventListener("submit", (event) =>
+document.querySelector(".lp_window form")?.addEventListener("submit", (event) =>
     setTimeout(() => event.target.querySelectorAll("button").forEach((button) => (button.disabled = true)))
 );
 if (document.querySelector("[data-answered]")) {
