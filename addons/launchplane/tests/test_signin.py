@@ -1,6 +1,8 @@
 import json
 import os
 from http import HTTPStatus
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, cast
 from unittest import TestCase
 from unittest.mock import patch
@@ -11,6 +13,7 @@ from odoo.exceptions import AccessDenied, AccessError
 from odoo.tests import HttpCase, TransactionCase, new_test_user  # pyright: ignore[reportUnknownVariableType]
 from requests import Session
 
+from .. import controllers
 from ..client import is_client
 
 
@@ -19,6 +22,18 @@ class TestProductionRoot(HttpCase):
         with patch.dict(os.environ, {"PLATFORM_INSTANCE": "prod"}):
             response = self.url_open("/", allow_redirects=False)  # pyright: ignore[reportUnknownMemberType]
         self.assertEqual(response.status_code, HTTPStatus.UNAUTHORIZED)
+
+    def test_release_status_reads_the_revision_from_the_serving_build(self) -> None:
+        with TemporaryDirectory() as fixture:
+            revision = Path(fixture) / "revision"
+            expected = "0123456789abcdef" * 2 + "01234567"
+            with patch.object(controllers, "RELEASE_REVISION", revision):
+                missing = self.url_open("/launchplane/release-status?revision=1")  # pyright: ignore[reportUnknownMemberType]
+                revision.write_text(expected + "\n")
+                answer = self.url_open("/launchplane/release-status?revision=1")  # pyright: ignore[reportUnknownMemberType]
+        self.assertEqual(missing.status_code, HTTPStatus.SERVICE_UNAVAILABLE)
+        self.assertEqual(answer.status_code, HTTPStatus.OK)
+        self.assertEqual(answer.text, expected)
 
     def test_the_door_opens_for_a_client_and_not_for_other_accounts(self) -> None:
         welcome = {
