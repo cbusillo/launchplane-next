@@ -16,8 +16,14 @@ from launchplane.down_alert import TIMEOUT, Door, read_release_status
 from launchplane.instance import InstanceState
 from launchplane.proxy import PRODUCT_HTTPS_PORT, PROXY_NAME, TraefikProxy
 
-FENCE: Final = Ask("ALTER DATABASE app WITH ALLOW_CONNECTIONS false;", database="postgres")
-UNFENCE: Final = Ask("ALTER DATABASE app WITH ALLOW_CONNECTIONS true;", database="postgres")
+FENCE: Final = Ask(
+    "SET synchronous_commit = on; ALTER DATABASE app WITH ALLOW_CONNECTIONS false;",
+    database="postgres",
+)
+UNFENCE: Final = Ask(
+    "SET synchronous_commit = on; ALTER DATABASE app WITH ALLOW_CONNECTIONS true;",
+    database="postgres",
+)
 DRAIN: Final = Ask(
     "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE datname = 'app' AND backend_type = 'client backend';",
     database="postgres",
@@ -25,9 +31,19 @@ DRAIN: Final = Ask(
 ALLOWS_CONNECTIONS: Final = Ask("SELECT datallowconn FROM pg_database WHERE datname = 'app';", database="postgres")
 PROOF: Final = Ask(
     """
-    SELECT json_build_array(d.datallowconn, json_build_array(d.oid, pg_postmaster_start_time(), s.stats_reset, s.sessions))
+    SELECT json_build_array(
+        d.datallowconn, json_build_array(d.oid, pg_postmaster_start_time(), s.stats_reset, s.sessions),
+        json_build_object(
+            'cluster', (SELECT system_identifier::text FROM pg_control_system()),
+            'timeline', left(pg_walfile_name(w.position), 8),
+            'wal_bytes', pg_wal_lsn_diff(w.position, '0/0'),
+            'catalog_xid', d.xmin::text::bigint,
+            'next_xid', pg_snapshot_xmax(pg_current_snapshot())::text::bigint
+        )
+    )
     FROM pg_database d JOIN pg_stat_database s ON s.datid = d.oid
-    WHERE d.datname = 'app' AND current_setting('track_counts') = 'on' AND s.sessions IS NOT NULL
+    CROSS JOIN (SELECT pg_current_wal_flush_lsn() AS position) w
+    WHERE NOT pg_is_in_recovery() AND d.datname = 'app' AND current_setting('track_counts') = 'on' AND s.sessions IS NOT NULL
       AND NOT EXISTS (
           SELECT FROM pg_stat_activity
           WHERE datid = d.oid AND backend_type <> 'autovacuum worker'
@@ -39,7 +55,27 @@ PROOF: Final = Ask(
 )
 # PostgreSQL renders the database's oid and the timestamps as JSON strings and the session count as a number.
 type Proof = tuple[str, str, str | None, int]
-PROOF_ROW: Final = TypeAdapter(tuple[bool, Proof])
+XID_CYCLE: Final = 1 << 32
+
+
+class FencePosition(BaseModel, extra="forbid", frozen=True):
+    cluster: str
+    timeline: str
+    wal_bytes: int
+    catalog_xid: int
+    next_xid: int
+
+    def still_fenced_since(self, saved: FencePosition) -> bool:
+        xid_age = (saved.next_xid - saved.catalog_xid) % XID_CYCLE
+        first_reused_xid = saved.next_xid + XID_CYCLE - xid_age
+        return (
+            (self.cluster, self.timeline, self.catalog_xid) == (saved.cluster, saved.timeline, saved.catalog_xid)
+            and self.wal_bytes >= saved.wal_bytes
+            and saved.next_xid <= self.next_xid < first_reused_xid
+        )
+
+
+PROOF_ROW: Final = TypeAdapter(tuple[bool, Proof, FencePosition])
 
 
 class BarrierUnproven(Exception):
@@ -63,6 +99,7 @@ class BarrierReceipt(BaseModel, extra="forbid", frozen=True):
     generation: str
     database: str
     proof: Proof | None = None
+    position: FencePosition | None = None
     phase: Literal["arming", "fenced", "checked", "returning"] = "arming"
     attempt: int | None = None
 
@@ -153,7 +190,7 @@ class ControlWriteBarrier:
             raise BarrierUnproven("PostgreSQL did not confirm the control write barrier.") from error
 
     # The command's output also carries PostgreSQL's notices, so only one whole row counts as proof.
-    def read_proof(self, database: str) -> tuple[bool, Proof] | None:
+    def read_proof(self, database: str) -> tuple[bool, Proof, FencePosition] | None:
         try:
             return PROOF_ROW.validate_json(self.query(database, PROOF), strict=True)
         except ValidationError:
@@ -219,7 +256,7 @@ class ControlWriteBarrier:
         if proof is None or proof[0]:
             reason = "PostgreSQL did not prove a closed database without application connections, subscriptions or prepared writes."
             raise BarrierUnproven(reason)
-        self.save(receipt.model_copy(update={"phase": "fenced", "proof": proof[1], "attempt": attempt}))
+        self.save(receipt.model_copy(update={"phase": "fenced", "proof": proof[1], "position": proof[2], "attempt": attempt}))
 
     def disarm(self, database: str, *, fenced_attempt: int | None = None) -> None:
         with self.transition():
@@ -249,13 +286,35 @@ class ControlWriteBarrier:
         if receipt is None or receipt.phase != "fenced" or receipt.database != self.database_id(database) or receipt.proof is None:
             raise BarrierUnproven(reason)
         current = self.read_proof(database)
-        if current is None or current[1] != receipt.proof or (current[0] and not allow_open):
+        if current is None or (current[0] and not allow_open):
             raise BarrierUnproven(reason)
-        return receipt, current[0]
+        opened, proof, position = current
+        if proof != receipt.proof:
+            if not self.proves_restart(receipt, proof, position, opened=opened):
+                raise BarrierUnproven(reason)
+            receipt = receipt.model_copy(update={"proof": proof, "position": position})
+        return receipt, opened
+
+    @staticmethod
+    def proves_restart(receipt: BarrierReceipt, proof: Proof, position: FencePosition, *, opened: bool) -> bool:
+        saved = receipt.proof
+        return (
+            not opened
+            and saved is not None
+            and saved[1] != proof[1]
+            and saved[0] == proof[0]
+            and saved[2:] == proof[2:]
+            and saved[3] > 0
+            and receipt.position is not None
+            and position.still_fenced_since(receipt.position)
+        )
 
     def reopen_database(self, database: str, *, returning: bool) -> None:
         with self.transition():
-            receipt, already_open = self.verify(database, self.receipt(), allow_open=True)
+            saved = self.receipt()
+            receipt, already_open = self.verify(database, saved, allow_open=True)
+            if receipt is not saved:
+                self.save(receipt)
             if not already_open:
                 try:
                     self.query(database, UNFENCE)
