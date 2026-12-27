@@ -196,6 +196,7 @@ def exercise(
     outside = f"https://{bed.name}.{bed.settings['guest_domain']}"
     path = str(description["health_path"])
     _, _, baseline = published_change(git, "baseline", start, odoo=odoo)
+    move(api, name, "testing", baseline)
     requested = api.request_release(name, baseline, "Start the empty Prelaunch fixture.", source)
     ready = api.wait("Prelaunch testing", requested)["release_review"]
     if not ready.get("standing_acceptance"):

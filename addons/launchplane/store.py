@@ -371,6 +371,11 @@ def automatic_request(row: MoveRequest) -> bool:
     return not row["asked_by_id"] and row.asked_by == EVENT_ACTOR and not release_bound(row)
 
 
+def require_idle_testing(active: MoveRequest, asked: Asked) -> None:
+    if asked.release_changes and active:
+        raise Refused(f"Testing is busy. Request the release once request {active.ids[0]} has finished.")
+
+
 def lock_admission(env: api.Environment, product: ProductRecord, asked: Asked, *, protect_testing: bool) -> None:
     if asked.lane == "production" and asked.work == Work.RETIRE:
         if asked.delete_data_set is not None:
@@ -399,7 +404,9 @@ def lane_request_domain(product_id: int, lane: str) -> fields.Domain:
 
 
 def last_testing_move(env: api.Environment, product: int, build: str) -> MoveRequest:
-    domain = lane_request_domain(product, "testing") & fields.Domain([("work", "=", Work.MOVE), ("build", "=", build)])
+    domain = lane_request_domain(product, "testing") & fields.Domain(
+        [("work", "=", Work.MOVE), ("build", "=", build), ("saved_release_changes", "=", False)]
+    )
     return records(env, MoveRequest).search(domain, order="id desc", limit=1)
 
 
@@ -600,6 +607,20 @@ class RequestStore:
     def product(self, name: str) -> Product:
         with self.transaction() as env:
             return self.description(self.registration(env, name))
+
+    def is_release_request(self, generation: str) -> bool:
+        with self.transaction() as env:
+            row = records(env, MoveRequest).search([("generation", "=", generation)], limit=1)
+            return bool(row.saved_release_changes)
+
+    def passed_on_testing(self, name: str, generation: str) -> bool:
+        from .release_reviews import completed
+
+        with self.transaction() as env:
+            try:
+                return bool(completed(records(env, MoveRequest), self.registration(env, name), "testing", generation))
+            except Refused:
+                return False
 
     def configured_testing_host(self, name: str) -> str | None:
         with self.transaction() as env:
@@ -1420,7 +1441,14 @@ class RequestStore:
             return resolved.reading
 
     def admit(
-        self, asked: Asked, by: int, key: str, *, release_scope: tuple[int, int] | None = None, agent: bool = False
+        self,
+        asked: Asked,
+        by: int,
+        key: str,
+        *,
+        release_scope: tuple[int, int] | None = None,
+        agent: bool = False,
+        shown_build: str | None = None,
     ) -> Request:
         if is_control(asked.product, asked.lane):
             raise Refused(RELEASES_ITSELF)
@@ -1454,6 +1482,8 @@ class RequestStore:
                         return previous
                 raise
             self.gate.refuse(build)
+            if shown_build and build != shown_build:
+                raise Refused("This version was published again. Reload the page.")
 
         return self.keep(asked, by, digest, build, source, verified_product_id, release_client=release_client, agent=agent)
 
@@ -1591,6 +1621,7 @@ class RequestStore:
             )[:1]
             if not matching:
                 check_preview(env, product, asked, description, event=event is not None)
+                require_idle_testing(active, asked)
                 waiting = replace_waiting(active, asked.work, agent=agent, actor=by)
                 matching = self.new_request(
                     env,

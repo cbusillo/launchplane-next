@@ -91,6 +91,7 @@ class TestPublishing(TransactionCase):
         intent = self.asked.model_copy(update={"release_changes": "New layout", "release_asked_by_id": self.env.uid})
         with patch.object(git_host, "published_build", return_value=self.image):
             ordinary = self.store.admit(self.asked, self.env.uid, "ordinary")
+            self._testing_moves().record_end(Stands.DONE)
             requested = self.store.admit(intent, self.env.uid, "release")
             replay = self.store.admit(intent, self.env.uid, "release")
         self.assertNotEqual(requested.id, ordinary.id)
@@ -609,6 +610,26 @@ class TestPublishing(TransactionCase):
             moved.record_end(ended)
             self._follow(build)
             self.assertEqual(self._testing_moves()[-1:], moved)
+
+    def test_a_release_asked_for_too_early_keeps_the_move_it_needs_and_a_refused_one_is_no_failed_move(self) -> None:
+        run = self.asked.run
+        if run is None:
+            self.fail("The fixture request names no run.")
+        build = git_host.Update(run, self.image)
+        early = self.asked.model_copy(update={"release_changes": "Larger text"})
+        self._follow(build)
+        moving = self._testing_moves().ensure_one()
+        with patch.object(git_host, "published_build", return_value=self.image):
+            with self.raises(Refused):
+                self.store.admit(early, self.env.uid, "early")
+            self.assertEqual(moving.stands, "waiting")
+            moving.record_end(Stands.REPLACED)
+            refused = self.store.admit(early, self.env.uid, "refused")
+        self._testing_moves()[-1:].record_end(Stands.FAILED)
+        self._follow(build)
+        latest = self._testing_moves()[-1:]
+        self.assertNotEqual(latest.id, refused.id)
+        self.assertEqual((latest.build, latest.stands), (self.image, "waiting"))
 
     def test_a_persons_request_for_a_build_already_on_its_way_is_never_replaced_by_the_next_build(self) -> None:
         run = self.asked.run

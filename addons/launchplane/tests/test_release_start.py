@@ -173,6 +173,20 @@ class TestReleaseStart(HttpCase):
                 self.assertEqual(self._top_line(product)["site_update_request"], release.id)
                 self.assertIn("error", self._press(again))
 
+    def test_a_press_after_testing_moved_on_starts_nothing(self) -> None:
+        with self._live(self.bot):
+            dialog = self._open(self.bot)
+        with self._live(self.bot, tested="fixture@sha256:" + "d" * 64):
+            self.assertIn("error", self._press(dialog))
+        self.assertFalse(self._releases(self.bot))
+
+    def test_a_version_published_again_after_the_window_opened_is_not_released(self) -> None:
+        with self._live(self.bot):
+            dialog = self._open(self.bot)
+            with patch.object(git_host, "published_build", return_value="fixture@sha256:" + "d" * 64):
+                self.assertIn("error", self._press(dialog))
+        self.assertFalse(self._releases(self.bot))
+
     def test_a_failed_release_can_be_started_again(self) -> None:
         with self._live(self.bot):
             self._press(self._open(self.bot))

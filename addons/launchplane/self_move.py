@@ -61,7 +61,7 @@ from launchplane.instance import (
     data_volume_name,
     web_address_of,
 )
-from launchplane.judge import Judgement, Work, is_loaded_as_written, serving_data_set
+from launchplane.judge import Judgement, Work, is_loaded_as_written, judge, serving_data_set
 from launchplane.legacy_import import IMPORT_DIRECTORY, LEGACY_SOURCE, LegacyImportError, legacy_archive, legacy_snapshot
 from launchplane.legacy_load import StoppedPair, fence_loader, load_stopped_pair
 from launchplane.odoo import DestinationCheck, Odoo
@@ -73,6 +73,7 @@ from launchplane.record import Asked, Interrupted, Refused, Request, Stands
 from launchplane.refreshing import Decision
 from launchplane.refreshing import decide as decide_refresh
 from launchplane.restart import Restart, WebRestart
+from launchplane.running import unfit_to_serve
 from launchplane.steps import (
     PUBLIC_ADDRESS_REQUIRED,
     Action,
@@ -127,8 +128,12 @@ class InvitationCopyUnavailable(Stopped):
 
 
 def unchanged_refresh(testing: LaneReading, witness: Witness, problem: str | None = None) -> MoveResult:
-    active = testing.active
     witness.tell("check for production data", problem or "Prelaunch production has no data to restore.")
+    return unmoved(testing, problem)
+
+
+def unmoved(testing: LaneReading, problem: str | None = None) -> MoveResult:
+    active = testing.active
     return MoveResult(
         product=testing.product,
         lane=testing.lane,
@@ -1359,10 +1364,29 @@ class BedLanes(Lanes):
             return self.accepted_move(target, accepted, witness)
         original = self.store.settings_before_testing_move(generation) if target.lane == "testing" else None
         if target.lane == "testing":
+            if not witness.cancel_asked() and (tested := self.proven_testing(target, generation)):
+                return unmoved(tested)
             target = target.model_copy(update={"public_host": self.store.configured_testing_host(target.product)})
         return self.move_with_backup(
             target, generation, attempt, witness, original=original, testing_settings_change=original is not None
         )
+
+    def proven_testing(self, target: LaneBuild, generation: str) -> LaneReading | None:
+        if not self.store.is_release_request(generation):
+            return None
+        testing = self.read(Scope(lane=(target.product, target.lane), storage=False)).lane(target.product, target.lane)
+        active = testing.active
+        if (
+            active is None
+            or active.build != target.build
+            or active.other_image
+            or not isinstance(active.generation, str)
+            or not self.store.passed_on_testing(target.product, active.generation)
+        ):
+            raise Stopped("Testing isn't running this build, or it didn't pass there. Put it on Testing, then request the release.")
+        if unfit := unfit_to_serve(judge(testing, self.operation_product(target.product, generation), None)):
+            raise Stopped(f"Testing runs this build, but something there is wrong: {'; '.join(unfit)}.")
+        return testing
 
     def move_preview(self, target: LaneBuild, generation: str, attempt: int, witness: Witness) -> MoveResult:
         try:
