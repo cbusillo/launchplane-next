@@ -27,6 +27,7 @@ class Stage(StrEnum):
     FAILED = "failed"
     CANCELLED = "cancelled"
     REJECTED = "rejected"
+    UNANSWERED = "unanswered"
     UNDONE = "undone"
     REPLACED = "replaced"
     ENDED = "ended"
@@ -72,15 +73,20 @@ def is_serving_release(move: MoveRequest) -> bool:
 
 def is_scheduled(move: MoveRequest) -> bool:
     at = recorded_time(move.retry_at)
-    held = move["product_id"].sudo()["releases_held"]
-    return bool(at and not held and waits_for_release_window(move) and at > datetime.now(UTC).replace(tzinfo=None))
+    return bool(at and waits_for_release_window(move) and at > datetime.now(UTC).replace(tzinfo=None))
+
+
+def is_held_up(move: MoveRequest) -> bool:
+    held = move.stands == Stands.WAITING and move["product_id"].sudo()["releases_held"]
+    stopping = move.cancel_asked_at and not move.cancel_refused
+    return bool(held or stopping or move.needs_operator or move.overdue or who_acts(move.next_actor))
 
 
 def under_way_stage(move: MoveRequest) -> Stage:
+    if is_held_up(move):
+        return Stage.WAITING
     if is_scheduled(move):
         return Stage.SCHEDULED
-    if move.needs_operator or who_acts(move.next_actor):
-        return Stage.WAITING
     if move["blocked_by_id"] or waits_for_release_window(move):
         return Stage.QUEUED
     if is_unopened_release(move) and move.waiting_for:
@@ -140,6 +146,7 @@ def tell_release(state: ReleaseState, telling: Telling) -> str:
         Stage.FAILED: f"It failed. {kept or f'{waiting} {offline}'}",
         Stage.CANCELLED: f"Cancelled. {kept or offline}",
         Stage.REJECTED: waiting,
+        Stage.UNANSWERED: waiting,
         Stage.UNDONE: "We went back to an earlier version.",
         Stage.REPLACED: "Replaced by a newer one.",
     }.get(state.stage, "")

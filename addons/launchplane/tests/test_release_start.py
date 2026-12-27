@@ -15,7 +15,7 @@ from launchplane.git_host import GitHostError, MergedChange, NotABuild, Update
 from launchplane.judge import Work
 from launchplane.record import Gate, Stands
 
-from .. import boundary, moves, release_start, requests, sites, store
+from .. import boundary, home, moves, release_start, requests, sites, store
 from ..boundary import process_secrets
 from ..home import Observed
 from ..inventory import InventoryUnavailable
@@ -569,7 +569,8 @@ class TestReleaseStart(HttpCase):
             live = records(self.env, MoveRequest).search(
                 [("product_id", "=", self.bot.id), ("lane", "=", "production")], order="id desc", limit=1
             )
-        back = self._request(self.bot, "production", stands="working", rollback_of_id=live.id, rollback_to_id=live.id)
+        earlier = self._request(self.bot, "production", build=BUILD)
+        back = self._request(self.bot, "production", stands="working", rollback_of_id=live.id, rollback_to_id=earlier.id)
         going = self._box(self.bot)
         self.assertEqual((going["site_release_request"], going["site_release_busy"]), (back.id, True))
         ended = datetime.now(UTC).replace(tzinfo=None, microsecond=0)
@@ -579,3 +580,49 @@ class TestReleaseStart(HttpCase):
         self.assertFalse(done["site_release_busy"])
         # The page drops a live release once a newer version is ready. After going back, one always is.
         self.assertNotEqual(done["site_release"], "live")
+
+    def test_a_question_that_ended_without_an_answer_leaves_release_on_offer(self) -> None:
+        with self._live(self.site):
+            self._press(self._open(self.site))
+        question = self._releases(self.site)
+        ended = {"release_review": {"waiting": "Production changed. Request it again.", "next_actor": "Release requester"}}
+        question.record_end(Stands.DONE, {"answer": ended})
+
+        def shown_unmasked(_row: MoveRequest, diagnostics: dict[str, Any], _checks: object) -> dict[str, Any]:
+            return diagnostics
+
+        with patch.object(boundary, "mask_history", side_effect=shown_unmasked):
+            box = self._box(self.site)
+            self.assertIn(ended["release_review"]["waiting"], box["site_release_line"])
+            self.assertFalse(box["site_release_busy"])
+            question.retry_at = datetime.now(UTC).replace(tzinfo=None)
+            self.assertTrue(self._box(self.site)["site_release_busy"])
+
+    def test_other_work_on_the_live_site_never_takes_the_place_of_a_release(self) -> None:
+        with self._live(self.bot):
+            self._press(self._open(self.bot))
+        release = self._releases(self.bot)
+        self._request(self.bot, "production", settings_source_id=release.id, stands="working")
+        self._request(self.bot, "production", stands="failed")
+        self.assertEqual(self._box(self.bot)["site_release_request"], release.id)
+
+    def test_a_release_that_cannot_go_on_is_never_shown_as_going_live(self) -> None:
+        with self._live(self.bot):
+            self._press(self._open(self.bot))
+        release = self._releases(self.bot)
+        going = self._box(self.bot)["site_release_line"]
+        now = datetime.now(UTC).replace(tzinfo=None)
+        self.bot.releases_held = True
+        lines = [self._box(self.bot)["site_release_line"]]
+        self.bot.releases_held = False
+        release.write({"stands": "working", "cancel_asked_at": now})
+        lines.append(self._box(self.bot)["site_release_line"])
+        release.write({"cancel_asked_at": False, "needs_operator": True, "waiting_for": "Storage operator", "error": "No answer."})
+        lines.append(self._box(self.bot)["site_release_line"])
+        self.assertEqual(len({going, *lines}), 4)
+
+    def test_home_shows_a_pressed_release_before_it_opens(self) -> None:
+        with self._live(self.bot):
+            self._press(self._open(self.bot))
+        surface = home.move_surface(self._releases(self.bot))
+        self.assertEqual(surface and surface.label, "Deploying")

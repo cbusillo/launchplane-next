@@ -54,7 +54,7 @@ from .models import DataHealth, data_health, human_age, latest_moves
 from .people import has_group, is_watch_viewer, visible_products, who_acts, who_is_needed
 from .preview_idle import is_idle_pause, latest_preview_move, preview_link
 from .reports import LIVE, PRODUCTION_USES, Product
-from .requests import PREVIEW, LaneRegistration, MoveRequest, records
+from .requests import PREVIEW, LaneRegistration, MoveRequest, is_unopened_release, records
 from .reviews import open_rejection_incidents
 from .signin import HOME
 from .sizing_status import request_restart
@@ -729,7 +729,7 @@ def move_surface(move: MoveRequest) -> Surface | None:
         if not executor_running():
             return request_problem("Stuck", move)
         return Surface("Scheduled", move.client_progress or "", move.ids[0])
-    if move.stands == Stands.WORKING and move.work in (Work.MOVE, Work.REFRESH):
+    if is_unopened_release(move) or (move.stands == Stands.WORKING and move.work in (Work.MOVE, Work.REFRESH)):
         return Surface("Deploying")
     return None
 
@@ -966,7 +966,7 @@ def home_rows(
         # A request on another host would ask that host which secrets to mask.
         current = current.browse([row.ids[0] for row in current if row.lane in here[row["product_id"].id]])
     moves = {(row["product_id"].id, str(row.lane)): row for row in current if row.stands == Stands.WORKING}
-    for row in current:
+    for row in current.sorted(is_unopened_release):
         moves.setdefault((row["product_id"].id, str(row.lane)), row)
     lanes = {"production", *(name for _, name in observed.checks)}
     latest = latest_moves(env, products.ids, sorted(lanes), outcomes_only=True)

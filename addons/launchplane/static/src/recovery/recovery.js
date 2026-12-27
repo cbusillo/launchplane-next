@@ -188,17 +188,22 @@ class WorkForm extends FormController {
                 show(id, values);
             }
         };
-        // The records answer at once. The rest of the page waits for the servers.
+        let releaseReads = 0;
+        // The records answer first. The rest of the page waits for the servers.
         const showRelease = async (id) => {
             if (!RELEASE_FIELDS.every((name) => name in this.model.root.data)) {
                 return;
             }
+            const reading = ++releaseReads;
             const [release] = await orm.silent.read("launchplane.product", [id], RELEASE_FIELDS);
+            if (reading !== releaseReads) {
+                return;
+            }
             delete release.id;
             const { site_release_request, site_release_busy } = this.model.root.data;
             // The other lines still tell the last step. The servers answer for them next.
             if (release.site_release_request !== site_release_request || release.site_release_busy !== site_release_busy) {
-                update.values = {};
+                update = {};
                 show(id, { site_update: "", site_update_seen: false, site_update_request: 0 });
                 show(id, { site_progress: "" });
             }
@@ -225,6 +230,7 @@ class WorkForm extends FormController {
                     show(id, { site_now: false });
                     return;
                 }
+                releaseReads++;
                 await this.model.load({ context: { ...asked.context, site_reading: id } });
             } catch {
                 show(id, { site_unread: _t("Couldn't refresh. Retrying.") });

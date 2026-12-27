@@ -45,7 +45,7 @@
                         <field name="site_backup" invisible="not site_backup" groups="base.group_system"
                                decoration-warning="site_backup and ('Last backup' in site_backup or 'No backup' in site_backup or 'failed' in site_backup)"/>
                     </p>
-                    <p role="status" invisible="not site_progress or site_progress == site_release_line or (site_details and site_details == site_release_request and site_release not in ('failed', 'jobs_off'))"><field name="site_progress"/></p>
+                    <p role="status" invisible="not site_progress or site_progress == site_release_line or (site_release_busy and site_details == site_release_request)"><field name="site_progress"/></p>
                     <div groups="base.group_system" class="mb-3" role="status" invisible="not site_update or site_update_seen or site_release_busy or site_release in ('live', 'went_back') or (site_update_request and site_update_request in (site_details, site_release_request))">
                         <field name="site_update" class="mb-2"/>
                         <field name="site_update_request" invisible="1"/>
@@ -56,7 +56,7 @@
                             <div invisible="not site_release or (site_release == 'live' and site_update_seen)">
                                 <strong><field name="site_release_line"/></strong>
                                 <field name="site_release_changes" class="mb-2" invisible="not site_release_changes or (site_update_seen and not site_release_busy)"/>
-                                <button name="action_release_details" type="object" string="Details" class="btn-link p-0"/>
+                                <button name="action_release_details" type="object" string="Details" class="btn-link p-0" invisible="not site_release_request"/>
                             </div>
                             <div invisible="not site_update_seen or site_release_busy">
                                 <strong>New version ready</strong>
