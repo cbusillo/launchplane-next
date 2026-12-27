@@ -14,6 +14,7 @@ from launchplane.control_release import PRODUCT
 from launchplane.control_roles import (
     BACKGROUND_ROLES,
     ComposeHealth,
+    ControlRoleName,
     ControlRoles,
     ControlRoleScope,
     ControlScopes,
@@ -28,6 +29,7 @@ from launchplane.instance import (
     LaneReading,
     LaneRoute,
     LoadedRoute,
+    Mount,
     RouteStatus,
     RunningBackgroundService,
     RunningInstance,
@@ -73,7 +75,8 @@ def test_the_shared_move_preserves_the_installed_control_role_access(data_compos
     )
     profile = ControlRoles.model_validate_json(rendered.stdout)
     registry_value = secrets.token_hex(8)
-    profile.services.worker.environment["LAUNCHPLANE_REGISTRY_PASSWORD"] = registry_value
+    registry_value += "$fixture"
+    profile.services.worker.environment["LAUNCHPLANE_REGISTRY_PASSWORD"] = registry_value.replace("$", "$$")
     host = ContainerHost(Mock(), "fixture", storage_root="")
     host.control_roles = profile
     product = Product.model_validate(
@@ -143,7 +146,7 @@ def test_the_control_move_starts_a_missing_host_reader_even_when_its_worker_runs
     reader = worker.model_copy(update={"container": control_background_name(instance, "reader")})
     lane = LaneReading(PRODUCT, "production", LaneRoute(None, None), background_services=(worker,))
     scopes = dict.fromkeys(BACKGROUND_ROLES, ControlRoleScope(mounts=(), networks=()))
-    judged = Judgement(lane, Work.MOVE, Condition.UNDER_WAY, (), {}, control_roles=scopes)
+    judged = Judgement(lane, Work.MOVE, Condition.UNDER_WAY, (), {}, control_roles=ControlScopes(scopes))
     start = StartBackgroundService(target, instance, None, (), None)
 
     assert background_service_step(judged, start, ()) == start
@@ -168,11 +171,31 @@ def test_the_adopted_control_web_may_only_use_its_installed_outside_network() ->
     route = LaneRoute(LoadedRoute(web.container, RouteStatus.ENABLED), WrittenRoute(web.container, datetime.now(UTC)))
     networks = {LANE_NETWORK: True, "installed-control": False, "outside": False}
     lane = LaneReading(PRODUCT, "production", route, instances=(web,), network_quiet=networks)
-    scopes: ControlScopes = {"odoo": scope}
+    scopes = ControlScopes({"odoo": scope})
 
     assert not judge(lane, Product(), Work.MOVE, control_roles=scopes).of_kind(Kind.MISPLACED)
     other = web.model_copy(update={"networks": (*web.networks, "outside")})
     assert judge(replace(lane, instances=(other,)), Product(), Work.MOVE, control_roles=scopes).of_kind(Kind.MISPLACED)
+
+
+def test_an_earlier_control_build_can_be_copied_and_returned_after_a_role_mount_changes() -> None:
+    before = Mount(source="operations", path=OPERATIONS, read_only=True)
+    after = Mount(source="operations-new-path", path=OPERATIONS, read_only=True)
+    web = RunningInstance(
+        product=PRODUCT,
+        lane="production",
+        build="control:earlier",
+        container="control-web",
+        state=InstanceState.RUNNING,
+        networks=(LANE_NETWORK,),
+        mounts=(before,),
+    )
+    route = LaneRoute(LoadedRoute(web.container, RouteStatus.ENABLED), WrittenRoute(web.container, datetime.now(UTC)))
+    lane = LaneReading(PRODUCT, "production", route, instances=(web,), network_quiet={LANE_NETWORK: True})
+    current: dict[ControlRoleName, ControlRoleScope] = {"odoo": ControlRoleScope(mounts=(after,), networks=())}
+
+    assert not judge(lane, Product(), Work.MOVE, control_roles=ControlScopes(current, web)).of_kind(Kind.MISPLACED)
+    assert judge(lane, Product(), Work.END_MAINTENANCE, control_roles=ControlScopes(current)).of_kind(Kind.MISPLACED)
 
 
 def test_a_control_reader_can_finish_loading_before_its_health_check_passes() -> None:

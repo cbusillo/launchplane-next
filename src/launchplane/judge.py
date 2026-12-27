@@ -345,7 +345,11 @@ def instance_findings(instance: RunningInstance, of: Judged) -> list[Found]:
     # An update is on its data set's network alone: nobody is sent to it.
     of_the_lane: set[str] = set() if instance.is_update else {LANE_NETWORK}
     networks = of_the_lane | of.network_names(instance.data_set)
-    control = of.control_roles["odoo"] if of.control_roles is not None and not instance.is_update else None
+    control = (
+        of.control_roles.for_instance("odoo", subject, subject, instance.mounts, instance.networks)
+        if of.control_roles is not None and not instance.is_update
+        else None
+    )
     mounts = of.files_mounts(instance.data_set) + of.private_mounts(subject, instance.mounts, instance.settings_revision)
     if control is not None:
         networks.update(network for network in control.networks if network in instance.networks)
@@ -461,7 +465,7 @@ def connection_findings(running: RunningBackgroundService, beside: RunningInstan
     jobs = of.product.jobs_for(of.lane.lane) if of.product else None
     if of.control_roles is not None:
         role = "reader" if running.container == control_background_name(beside.container, "reader") else "worker"
-        control = of.control_roles[role]
+        control = of.control_roles.for_instance(role, beside.container, subject, running.mounts, running.networks)
         control_networks = control.networks
         expected.update(control_networks)
         mounts = of.files_mounts(beside.data_set) + control.mounts
@@ -470,13 +474,12 @@ def connection_findings(running: RunningBackgroundService, beside: RunningInstan
             expected.add(egress_name(running.container))
         if run.files is not None and len(data.files) == 1:
             mounts = (Mount(source=data.files[0], path=run.files),)
+    private = () if of.control_roles is not None else of.private_mounts(subject, running.mounts, beside.settings_revision, jobs=True)
     labelled = f"{part} says it runs against the data set {running.data_set}, not {beside.data_set}"
     return [
         *([] if running.data_set == beside.data_set else [Found(Weight.FAULT, subject, Kind.MISPLACED, labelled)]),
         *attachment_findings(part, running, expected, of, beside, control_networks=control_networks),
-        *mount_findings(
-            part, subject, running.mounts, mounts + of.private_mounts(subject, running.mounts, beside.settings_revision, jobs=True)
-        ),
+        *mount_findings(part, subject, running.mounts, mounts + private),
     ]
 
 

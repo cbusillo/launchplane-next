@@ -1,10 +1,11 @@
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Final, Literal
 
 from pydantic import BaseModel, Field
 
-from launchplane.instance import Mount, background_service_container_of
+from launchplane.instance import Mount, RunningInstance, background_service_container_of, odoo_private_mount
 from launchplane.odoo import FILES_PATH
 
 type ControlRoleName = Literal["odoo", "worker", "reader"]
@@ -54,7 +55,25 @@ class ControlRoleScope(BaseModel, frozen=True):
     networks: tuple[str, ...]
 
 
-type ControlScopes = Mapping[ControlRoleName, ControlRoleScope]
+def follows_control_role(mount: Mount) -> bool:
+    return mount.path not in REPLACED_MOUNTS and not PurePosixPath(mount.path).is_relative_to(FILES_PATH)
+
+
+@dataclass(frozen=True)
+class ControlScopes:
+    current: Mapping[ControlRoleName, ControlRoleScope]
+    earlier: RunningInstance | None = None
+
+    def for_instance(
+        self, name: ControlRoleName, owner: str, container: str, mounts: tuple[Mount, ...], networks: tuple[str, ...]
+    ) -> ControlRoleScope:
+        if self.earlier is None or self.earlier.container != owner:
+            return self.current[name]
+        kept = self.earlier.mounts if name == "odoo" else mounts
+        known = odoo_private_mount(container)
+        expected = tuple(mount for mount in kept if follows_control_role(mount) and mount != known)
+        outside = tuple(network for network in networks if network in self.earlier.networks)
+        return ControlRoleScope(mounts=expected, networks=outside)
 
 
 class ControlRole(ControlRoleScope, frozen=True):
@@ -71,7 +90,7 @@ class ControlRoles(BaseModel):
     def role(self, name: ControlRoleName) -> ControlRole:
         service = {"odoo": self.services.odoo, "worker": self.services.worker, "reader": self.services.reader}[name]
         return ControlRole(
-            environment={key: value for key, value in service.environment.items() if value is not None},
+            environment={key: value.replace("$$", "$") for key, value in service.environment.items() if value is not None},
             mounts=tuple(
                 Mount(
                     source=self.volumes[mount.source].name if mount.type == "volume" else mount.source,
@@ -86,10 +105,10 @@ class ControlRoles(BaseModel):
             healthcheck=service.healthcheck,
         )
 
-    def scopes(self) -> ControlScopes:
+    def scopes(self, earlier: RunningInstance | None = None) -> ControlScopes:
         names: tuple[ControlRoleName, ...] = ("odoo", *BACKGROUND_ROLES)
         scopes: dict[ControlRoleName, ControlRoleScope] = {}
         for name in names:
             role = self.role(name)
             scopes[name] = ControlRoleScope(mounts=role.mounts, networks=role.networks)
-        return scopes
+        return ControlScopes(scopes, earlier)

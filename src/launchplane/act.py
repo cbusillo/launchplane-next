@@ -2049,17 +2049,17 @@ class Lanes:
             return found
 
         normal = judged_work or work
-        roles = self.control_roles_for(product, lane)
+        roles = self.control_roles_for(product, lane, previous[0] if previous is not None else None)
 
         def judge_lane(read: LaneReading, back: bool) -> Judgement:
             return judge(read, description, (turned_back or normal) if back else normal, control_roles=roles)
 
         return read_lane, judge_lane
 
-    def control_roles_for(self, product: str, lane: str) -> ControlScopes | None:
+    def control_roles_for(self, product: str, lane: str, earlier: RunningInstance | None = None) -> ControlScopes | None:
         if (product, lane) == (CONTROL_PRODUCT, "production") and isinstance(self.host, ContainerHost):
             roles = self.host.control_roles
-            return roles.scopes() if roles is not None else None
+            return roles.scopes(earlier) if roles is not None else None
         return None
 
     @staticmethod
