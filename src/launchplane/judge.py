@@ -6,7 +6,7 @@ from typing import Final
 
 from pydantic import BaseModel
 
-from launchplane.control_roles import BACKGROUND_ROLES, ControlScopes, control_background_name
+from launchplane.control_roles import BACKGROUND_ROLES, ControlRoleScope, ControlScopes, control_background_name
 from launchplane.data_set import DATA_PATH
 from launchplane.instance import (
     BACK_SOON,
@@ -215,6 +215,14 @@ class Judged:
     serving: RunningInstance | None
     control_roles: ControlScopes | None = None
 
+    def control_scope(self, owner: RunningInstance, part: RunningInstance | RunningBackgroundService) -> ControlRoleScope | None:
+        if self.control_roles is None or owner.is_update:
+            return None
+        role = "odoo"
+        if isinstance(part, RunningBackgroundService):
+            role = "reader" if part.container == control_background_name(owner.container, "reader") else "worker"
+        return self.control_roles.for_instance(role, owner.container, part.container, part.mounts, part.networks)
+
     def network_names(self, data_set: str | None) -> set[str]:
         found = self.lane.data_set(data_set)
         return set() if found is None else {network.name for network in found.networks}
@@ -247,15 +255,7 @@ class Judged:
 type Part = RunningInstance | RunningBackgroundService | DataSetDatabase
 
 
-def attachment_findings(
-    part: str,
-    item: Part,
-    expected: set[str],
-    of: Judged,
-    web: RunningInstance | None = None,
-    *,
-    control_networks: tuple[str, ...] = (),
-) -> list[Found]:
+def attachment_findings(part: str, item: Part, expected: set[str], of: Judged, web: RunningInstance | None = None) -> list[Found]:
     subject, lane = item.container, of.lane
     attached: tuple[str, ...] = item.networks
     outside = None
@@ -272,6 +272,10 @@ def attachment_findings(
             expected.add(outside)
     extra: list[str] = sorted(set(attached) - expected)
     missing = sorted(expected - set(attached))
+    control = (
+        of.control_scope(web, item) if web is not None and isinstance(item, RunningInstance | RunningBackgroundService) else None
+    )
+    control_networks = control.networks if control is not None else ()
     reaching_out = sorted(
         name for name in attached if lane.network_quiet.get(name) is False and name != outside and name not in control_networks
     )
@@ -345,11 +349,7 @@ def instance_findings(instance: RunningInstance, of: Judged) -> list[Found]:
     # An update is on its data set's network alone: nobody is sent to it.
     of_the_lane: set[str] = set() if instance.is_update else {LANE_NETWORK}
     networks = of_the_lane | of.network_names(instance.data_set)
-    control = (
-        of.control_roles.for_instance("odoo", subject, subject, instance.mounts, instance.networks)
-        if of.control_roles is not None and not instance.is_update
-        else None
-    )
+    control = of.control_scope(instance, instance)
     mounts = of.files_mounts(instance.data_set) + of.private_mounts(subject, instance.mounts, instance.settings_revision)
     if control is not None:
         networks.update(network for network in control.networks if network in instance.networks)
@@ -364,7 +364,7 @@ def instance_findings(instance: RunningInstance, of: Judged) -> list[Found]:
         *stamp_findings(subject, instance.generation),
         *state_findings(part, instance, of, Weight.WRONG if serves else Weight.UNFINISHED),
         *data_set_label_findings(part, instance, of),
-        *attachment_findings(part, instance, networks, of, instance, control_networks=control.networks if control else ()),
+        *attachment_findings(part, instance, networks, of, instance),
         *mount_findings(
             part,
             subject,
@@ -460,14 +460,10 @@ def connection_findings(running: RunningBackgroundService, beside: RunningInstan
     data = of.lane.data_set(beside.data_set)
     expected = of.network_names(beside.data_set) if data is not None else {LANE_NETWORK}
     mounts: tuple[Mount, ...] = ()
-    control_networks: tuple[str, ...] = ()
     run = of.product.run if of.product else None
     jobs = of.product.jobs_for(of.lane.lane) if of.product else None
-    if of.control_roles is not None:
-        role = "reader" if running.container == control_background_name(beside.container, "reader") else "worker"
-        control = of.control_roles.for_instance(role, beside.container, subject, running.mounts, running.networks)
-        control_networks = control.networks
-        expected.update(control_networks)
+    if control := of.control_scope(beside, running):
+        expected.update(control.networks)
         mounts = of.files_mounts(beside.data_set) + control.mounts
     elif run is not None and jobs is not None and data is not None:
         if jobs.endpoints:
@@ -478,7 +474,7 @@ def connection_findings(running: RunningBackgroundService, beside: RunningInstan
     labelled = f"{part} says it runs against the data set {running.data_set}, not {beside.data_set}"
     return [
         *([] if running.data_set == beside.data_set else [Found(Weight.FAULT, subject, Kind.MISPLACED, labelled)]),
-        *attachment_findings(part, running, expected, of, beside, control_networks=control_networks),
+        *attachment_findings(part, running, expected, of, beside),
         *mount_findings(part, subject, running.mounts, mounts + private),
     ]
 

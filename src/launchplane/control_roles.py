@@ -11,7 +11,7 @@ from launchplane.odoo import FILES_PATH
 type ControlRoleName = Literal["odoo", "worker", "reader"]
 
 REPLACED_MOUNTS: Final = {"/etc/odoo.conf", "/var/run/postgresql"}
-BACKGROUND_ROLES: tuple[ControlRoleName, ...] = ("worker", "reader")
+BACKGROUND_ROLES: Final[tuple[ControlRoleName, ...]] = ("worker", "reader")
 
 
 def control_background_name(instance: str, role: ControlRoleName) -> str:

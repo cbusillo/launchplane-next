@@ -140,6 +140,7 @@ from launchplane.job_egress import (
     routes_for,
 )
 from launchplane.legacy_import import LEGACY_SOURCE
+from launchplane.odoo import SERVER
 from launchplane.overlay_copy import FolderRead
 from launchplane.secret_scan import CONFIG as SCANNER_CONFIG
 from launchplane.secret_scan import COPY_CONFIG, COPY_MODULE, COPY_SCANNER, GITLEAKS
@@ -1197,7 +1198,8 @@ class ContainerHost:
 
     def with_control_role(self, options: RunOptions, name: ControlRoleName) -> RunOptions:
         if self.control_roles is None:
-            raise ContainerHostRefused("The installed control role could not be read.")
+            reason = "The installed control role could not be read."
+            raise ContainerHostRefused(reason)
         role = self.control_roles.role(name)
         environment = role.environment | options.environment
         variable = "LAUNCHPLANE_REGISTRY_PASSWORD"
@@ -1405,10 +1407,9 @@ class ContainerHost:
     def start_control_background(
         self, target: LaneBuild, instance: str, use: DataSetUse | None, generation: str | None, by: Witness
     ) -> None:
-        from launchplane.odoo import SERVER
-
         if self.control_roles is None or use is None or use.files is None:
-            raise ContainerHostRefused("The control roles need their installed settings and current data set.")
+            reason = "The control roles need their installed settings and current data set."
+            raise ContainerHostRefused(reason)
         with attempting("Starting the installed control worker and host reader", self.address):
             self.connect_control_role(instance, "odoo")
             for role in BACKGROUND_ROLES:
@@ -1443,26 +1444,33 @@ class ContainerHost:
         with attempting("Checking the installed control roles", self.address):
             web = self.client.containers.get(serving)
             if not set(self.control_roles.role("odoo").networks) <= web.attrs["NetworkSettings"]["Networks"].keys():
-                raise ContainerHostRefused("The control web role has not joined its installed network.")
+                reason = "The control web role has not joined its installed network."
+                raise ContainerHostRefused(reason)
             for role in BACKGROUND_ROLES:
                 name = control_background_name(serving, role)
                 part = self.find_container(name)
                 check = self.control_roles.role(role).healthcheck
                 if part is None or part.status != "running" or part.attrs["Image"] != web.attrs["Image"]:
-                    raise ContainerHostRefused(f"The control {role} has not joined the serving build.")
+                    reason = f"The control {role} has not joined the serving build."
+                    raise ContainerHostRefused(reason)
                 self.await_control_role(name, role, check)
 
     def await_control_role(self, name: str, role: ControlRoleName, check: ComposeHealth | None) -> None:
-        if check is None or len(check.test) < 2 or check.test[0] not in ("CMD", "CMD-SHELL"):
-            raise ContainerHostRefused(f"The installed control {role} has no health check.")
-        command = ["sh", "-ec", check.test[1]] if check.test[0] == "CMD-SHELL" else check.test[1:]
+        empty = f"The installed control {role} has no health check."
+        if check is None or not check.test:
+            raise ContainerHostRefused(empty)
+        runner, *args = check.test
+        if not args or runner not in ("CMD", "CMD-SHELL"):
+            raise ContainerHostRefused(empty)
+        command = ["sh", "-ec", *args] if runner == "CMD-SHELL" else args
         interval = float(check.interval.removesuffix("s"))
         for attempt in range(check.retries):
             if attempt:
                 self.sleep(interval)
             if self.run_in(name, ["timeout", check.timeout, *command]).succeeded:
                 return
-        raise ContainerHostRefused(f"The control {role} did not pass its installed health check.")
+        reason = f"The control {role} did not pass its installed health check."
+        raise ContainerHostRefused(reason)
 
     def options_for_odoo_jobs(
         self, target: LaneBuild, name: str, use: DataSetUse, generation: str | None, command: list[str], jobs: OdooJobs

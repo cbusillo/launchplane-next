@@ -564,7 +564,7 @@ def background_service_step(judged: Judgement, start: StartBackgroundService, do
         return Stop(f"Production scheduled jobs could not start. {event.report}")
     if own is None:
         return start if start.command else None
-    return check_background_service(judged, own, start in done)
+    return check_background_service(judged, own, started=start in done)
 
 
 def control_background_step(judged: Judgement, start: StartBackgroundService, done: tuple[Event, ...]) -> Action | Stop | None:
@@ -577,12 +577,12 @@ def control_background_step(judged: Judgement, start: StartBackgroundService, do
         part = by_name.get(name)
         if part is None:
             return start
-        if step := check_background_service(judged, part, start in done):
+        if step := check_background_service(judged, part, started=start in done):
             return step
     return None
 
 
-def check_background_service(judged: Judgement, part: RunningBackgroundService, started: bool) -> Action | None:
+def check_background_service(judged: Judgement, part: RunningBackgroundService, *, started: bool) -> Action | None:
     kinds = {finding.kind for finding in judged.about({part.container})}
     if not kinds:
         return None

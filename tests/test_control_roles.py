@@ -106,8 +106,10 @@ def test_the_shared_move_preserves_the_installed_control_role_access(data_compos
     web, worker, reader = (entry.args[0] for entry in start.call_args_list)
     assert worker.container == control_background_name(instance, "worker")
     assert reader.container == control_background_name(instance, "reader")
-    assert "lane_worker" in worker.command and "--host-operations" not in worker.command
-    assert "lane_worker" in reader.command and "--host-operations" in reader.command
+    assert "lane_worker" in worker.command
+    assert "--host-operations" not in worker.command
+    assert "lane_worker" in reader.command
+    assert "--host-operations" in reader.command
     assert worker.restart == profile.services.worker.restart
     for role in (web, worker, reader):
         [data] = role.volumes.values()
@@ -145,7 +147,7 @@ def test_the_control_move_starts_a_missing_host_reader_even_when_its_worker_runs
     )
     reader = worker.model_copy(update={"container": control_background_name(instance, "reader")})
     lane = LaneReading(PRODUCT, "production", LaneRoute(None, None), background_services=(worker,))
-    scopes = dict.fromkeys(BACKGROUND_ROLES, ControlRoleScope(mounts=(), networks=()))
+    scopes: dict[ControlRoleName, ControlRoleScope] = dict.fromkeys(BACKGROUND_ROLES, ControlRoleScope(mounts=(), networks=()))
     judged = Judgement(lane, Work.MOVE, Condition.UNDER_WAY, (), {}, control_roles=ControlScopes(scopes))
     start = StartBackgroundService(target, instance, None, (), None)
 
