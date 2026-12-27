@@ -86,6 +86,7 @@ from .reviews import (
     client_reviews,
     current_review,
     existing_decision,
+    has_standing_acceptance,
     open_rejection_incidents,
     review_lock,
     uses_standing_acceptance,
@@ -515,11 +516,7 @@ def has_current_client(intent: MoveRequest) -> bool:
 def opening_refusal(intent: MoveRequest, product: Product) -> str | None:
     if not has_current_client(intent):
         return CLIENT_CHANGED
-    if (
-        product.production_use != PRELAUNCH
-        and is_director_client(product["client_id"])
-        and intent.release_production_use != product.production_use
-    ):
+    if intent.release_production_use != product.production_use:
         return "Production use changed. Request the tested build again."
     return None
 
@@ -557,12 +554,10 @@ def requested_release(row: MoveRequest, build: str, *, linked: bool = False) -> 
         order="id desc",
         limit=1,
     )
-    product: Product = row["product_id"]
-    if intent and (linked or is_director_client(product["client_id"])):
-        answer: dict[str, JsonValue] = intent["saved_answer"] or {}
-        invitation = answer.get("release_review")
-        if not isinstance(invitation, dict) or invitation.get("refresh") != row.id:
-            return row.browse()
+    if not intent or not is_request_open(intent):
+        return row.browse()
+    if (linked or has_standing_acceptance(row["product_id"])) and saved_invitation(intent).get("refresh") != row.id:
+        return row.browse()
     return intent
 
 
@@ -673,7 +668,7 @@ def keep_latest_opening(row: MoveRequest, *, due_by: datetime | None = None) -> 
         order="ended_at desc,id desc",
         limit=1,
     )
-    if latest != row:
+    if latest != row or not is_request_open(row):
         row.retry_at = False
         return False
     return True
@@ -780,7 +775,7 @@ def opening_result(store: RequestStore, opening: Opening, intent: MoveRequest) -
     if opening.refresh is not None:
         try:
             return store.invitation_refresh(
-                env, opening.refresh, product.ids[0], re_request_release=is_director_client(product["client_id"])
+                env, opening.refresh, product.ids[0], re_request_release=has_standing_acceptance(product)
             )
         except (Refused, CarriesASecret, ProductError) as error:
             return {"waiting": str(error), "next_actor": "Control administrator"}
@@ -815,6 +810,42 @@ def is_new_release_intent(intent: MoveRequest, previous: MoveRequest) -> bool:
     asked = intent["create_date"]
     ended = previous.ended_at
     return intent.ids[0] > previous.ids[0] and isinstance(asked, datetime) and isinstance(ended, datetime) and asked > ended
+
+
+def was_released_since(intent: MoveRequest) -> bool:
+    released = intent.search(
+        [
+            ("product_id", "=", intent["product_id"].id),
+            ("lane", "=", "production"),
+            ("build", "=", intent.build),
+            ("release_review_id", "!=", False),
+            ("release_verdict", "=", Verdict.COMMITTED),
+        ],
+        order="id desc",
+        limit=1,
+    )
+    return bool(released) and not is_new_release_intent(intent, released)
+
+
+def saved_invitation(intent: MoveRequest) -> dict[str, JsonValue]:
+    answer: dict[str, JsonValue] = intent["saved_answer"] or {}
+    invitation = answer.get("release_review")
+    return invitation if isinstance(invitation, dict) else {}
+
+
+def saved_review(intent: MoveRequest) -> JsonValue:
+    invitation = saved_invitation(intent)
+    return invitation.get("review") or invitation.get("earlier_review")
+
+
+def is_request_open(intent: MoveRequest) -> bool:
+    if was_released_since(intent) or saved_invitation(intent).get("standing_acceptance"):
+        return False
+    number = saved_review(intent)
+    if type(number) is not int:
+        return True
+    review = invitation_review(intent, number)
+    return review._is_current() and not review.decision and not review_expired(review)  # pyright: ignore[reportPrivateUsage]
 
 
 def retry_accepted_release(store: RequestStore, review: ReleaseReview, intent: MoveRequest) -> None:
@@ -863,8 +894,9 @@ def opened_review(review: ReleaseReview, intent: MoveRequest) -> dict[str, JsonV
 
 def save_opening(row: MoveRequest, opening: Opening, store: RequestStore, *, claimed_retry: datetime | None = None) -> None:
     intent = records(row.env, MoveRequest).browse(opening.intent)
-    if intent.stands != Stands.DONE or intent["product_id"] != row["product_id"]:
+    if intent.stands != Stands.DONE or intent["product_id"] != row["product_id"] or (row != intent and not is_request_open(intent)):
         return
+    earlier = saved_review(intent)
     result = opening_result(store, opening, intent)
     if (
         claimed_retry is not None
@@ -872,6 +904,8 @@ def save_opening(row: MoveRequest, opening: Opening, store: RequestStore, *, cla
         and not {"review", "standing_acceptance", "refresh"} & result.keys()
     ):
         return
+    if earlier and "review" not in result:
+        result |= {"earlier_review": earlier}
     result = store.gate.clean(result)
     client = intent["release_client_id"]
     intent.retry_at = (
