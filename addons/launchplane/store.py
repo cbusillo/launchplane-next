@@ -128,6 +128,10 @@ NO_EARLIER_ACCEPTANCE = "There is no earlier verified release accepted by the cu
 KEEPS_HOTFIX = "No earlier release accepted by this Client is left to go back to, so the live site keeps this hotfix."
 
 
+class NoEarlierAcceptance(Refused):
+    pass
+
+
 def lock_request_key(env: api.Environment, digest: str) -> None:
     env.cr.execute("SELECT pg_advisory_xact_lock(1, hashtext(%s))", [digest])  # pyright: ignore[reportUnknownMemberType]
 
@@ -835,7 +839,7 @@ class RequestStore:
             if target.stands == Stands.DONE and review.decision == "accept" and target.build not in unusable:
                 return target
             previous = cls.release_baseline(previous, review, missing_acceptance)
-        raise Refused(missing_acceptance)
+        raise NoEarlierAcceptance(missing_acceptance)
 
     @staticmethod
     def release_baseline(row: MoveRequest, review: ReleaseReview, missing_acceptance: str = NO_EARLIER_ACCEPTANCE) -> MoveRequest:
@@ -847,7 +851,7 @@ class RequestStore:
             or previous.build != review.baseline
             or previous.ids[0] >= row.ids[0]
         ):
-            raise Refused(missing_acceptance)
+            raise NoEarlierAcceptance(missing_acceptance)
         return previous
 
     @classmethod
@@ -855,9 +859,13 @@ class RequestStore:
         cls.check_source(original)
         original = cls.build_origin(original)
         review = cls.review_binding(original)
-        missing = KEEPS_HOTFIX if rejected_hotfix else NO_EARLIER_ACCEPTANCE
-        baseline = cls.release_baseline(original, review, missing)
-        return cls.checked_acceptance(baseline, missing_acceptance=missing, leaving=str(original.build))
+        try:
+            baseline = cls.release_baseline(original, review)
+            return cls.checked_acceptance(baseline, leaving=str(original.build))
+        except NoEarlierAcceptance:
+            if not rejected_hotfix:
+                raise
+            return original.browse()
 
     @staticmethod
     def address_only(review: ReleaseReview) -> bool:

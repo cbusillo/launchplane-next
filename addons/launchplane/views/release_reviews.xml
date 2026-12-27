@@ -48,6 +48,7 @@
                     </t>
                 </t>
                 <p t-elif="answer == 'release_now'"><t t-out="'Starts' if row.decision else 'Accepts it and starts'"/> right away. <t t-out="offline"/></p>
+                <p t-elif="row.id in hotfixes_without_fallback" role="note" t-out="hotfix_without_fallback_note"/>
                 <p t-elif="hotfix">Goes back right away to the version you accepted before. <t t-if="row.id in with_data">Your data stays.</t> <t t-out="offline_lines[row.id]"/></p>
                 <t t-if="answer != 'accept'">
                     <label class="form-label" t-attf-for="#{answer}-reason-#{row.id}" t-out="'What’s wrong?' if answer == 'reject' else 'Reason'"/>
