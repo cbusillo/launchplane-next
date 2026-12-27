@@ -270,7 +270,14 @@ def replace_waiting(active: MoveRequest, work: Work, *, agent: bool, actor: int 
     if (
         agent
         and work == Work.REFRESH
-        and active.filtered(lambda row: row.work == Work.REFRESH and row.stands == Stands.WORKING and row["asked_by_id"].id != actor)
+        and active.filtered(
+            lambda row: (
+                row.work == Work.REFRESH
+                and row.stands == Stands.WORKING
+                and row["asked_by_id"].id != actor
+                and not automatic_request(row)
+            )
+        )
     ):
         raise Refused("Another operator has a testing refresh in progress. Nothing was changed.")
     # A new move makes the data pass Launchplane queued for the last one pointless.
@@ -378,6 +385,11 @@ def automatic_request(row: MoveRequest) -> bool:
     return not row["asked_by_id"] and row.asked_by == EVENT_ACTOR and not release_bound(row)
 
 
+# A person joins Launchplane's own testing work only when it is a move under way. Anything else may still be replaced.
+def needs_own_request(row: MoveRequest) -> bool:
+    return row.lane == "testing" and automatic_request(row) and (row.work == Work.REFRESH or row.stands != Stands.WORKING)
+
+
 def require_idle_testing(active: MoveRequest, asked: Asked) -> None:
     if asked.release_changes and active:
         raise Refused(f"Testing is busy. Request the release once request {active.ids[0]} has finished.")
@@ -417,7 +429,12 @@ def last_testing_move(env: api.Environment, product: int, build: str) -> MoveReq
     return records(env, MoveRequest).search(domain, order="id desc", limit=1)
 
 
-# A version gets one pass on fresh production data, and another only if production switched since. Age never repeats it.
+def started_at(row: MoveRequest) -> datetime:
+    began = row["attempt_ids"][:1]["create_date"] or row["create_date"]
+    return began if isinstance(began, datetime) else datetime.now(UTC).replace(tzinfo=None)
+
+
+# A pass is due after each switch of Testing or production, until one has started since. Age never makes one due.
 def awaits_fresh_data(env: api.Environment, product: ProductRecord, build: str, description: Product) -> bool:
     from .release_reviews import last_switch
 
@@ -427,17 +444,15 @@ def awaits_fresh_data(env: api.Environment, product: ProductRecord, build: str, 
     if description.odoo is None or released.work != Work.MOVE or (released.build == build and not first_live):
         return False
     on_testing = lane_request_domain(product.ids[0], "testing")
-    moves = on_testing & fields.Domain(
-        [("work", "=", Work.MOVE), ("stands", "=", Stands.DONE), ("saved_release_changes", "=", False)]
-    )
-    moved = requests.search(moves, order="ended_at desc, id desc", limit=1)
-    changed = [row.ended_at for row in (moved, released) if isinstance(row.ended_at, datetime)]
+    switched = fields.Domain([("work", "=", Work.MOVE), ("stands", "=", Stands.DONE), ("release_verdict", "=", Verdict.COMMITTED)])
+    moved = requests.search(on_testing & switched, order="ended_at desc, id desc", limit=1)
+    switches = [row.ended_at for row in (moved, released) if isinstance(row.ended_at, datetime)]
     busy = requests.search_count(active_lane_request_domain(str(product.name), "testing"), limit=1)
-    if moved.build != build or busy or not changed:
+    if moved.build != build or busy or not switches:
         return False
     ended = fields.Domain([("work", "=", Work.REFRESH), ("stands", "in", [Stands.DONE, Stands.FAILED, Stands.CANCELLED])])
-    ended &= fields.Domain("ended_at", ">=", max(changed))
-    return not requests.search_count(on_testing & ended, limit=1)
+    since = requests.search(on_testing & ended & fields.Domain("ended_at", ">=", max(switches)))
+    return not any(started_at(row) >= max(switches) for row in since)
 
 
 def preview_update_failed(env: api.Environment, product: int, change: int, build: str) -> bool:
@@ -1614,7 +1629,7 @@ class RequestStore:
                         )
                     )
                     and as_request(r).asked() == verified
-                    and (event is not None or asked.lane != "testing" or r.stands == Stands.WORKING or not automatic_request(r))
+                    and (event is not None or not needs_own_request(r))
                     and (event is None or r.stands == Stands.WAITING or not any(other.stands == Stands.WAITING for other in active))
                 )
             )[:1]

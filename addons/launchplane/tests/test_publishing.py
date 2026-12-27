@@ -619,9 +619,10 @@ class TestPublishing(TransactionCase):
             }
         )
 
-    def _pass_ran(self, row: store.MoveRequest, stands: Stands) -> None:
+    def _pass_ran(self, row: store.MoveRequest, stands: Stands, verdict: Verdict = Verdict.COMMITTED) -> None:
         records(self.env, store.AttemptRecord).create({"request_id": row.id, "ended": stands.value})
-        row.record_end(stands)
+        ago = timedelta(minutes=30) if row.work == Work.MOVE else timedelta()
+        row.record_end(stands, {"release_verdict": verdict}, at=datetime.now(UTC).replace(tzinfo=None) - ago)
         row.flush_recordset()
 
     def test_each_new_version_gets_one_pass_on_fresh_data_and_nothing_repeats_it(self) -> None:
@@ -639,10 +640,32 @@ class TestPublishing(TransactionCase):
             self._pass_ran(fresh, ended)
             self._follow(newest, self._serving(self.image, str(fresh.generation)))
             self.assertEqual(self._testing_moves(), moved | fresh)
-        released = records(self.env, store.MoveRequest).search([("product_id", "=", self.site.id), ("lane", "=", "production")])
-        released.ended_at = datetime.now(UTC).replace(tzinfo=None) + timedelta(seconds=1)
+        again = records(self.env, store.MoveRequest).browse(self.event_move("testing").id)
+        self._pass_ran(again, Stands.DONE, Verdict.NONE)
         self._follow(newest, serving)
-        self.assertEqual((self._testing_moves() - moved - fresh).ensure_one().work, Work.REFRESH)
+        self.assertEqual(self._testing_moves(), moved | fresh | again)
+        released = records(self.env, store.MoveRequest).search([("product_id", "=", self.site.id), ("lane", "=", "production")])
+        switched = datetime.now(UTC).replace(tzinfo=None)
+        released.ended_at = switched
+        fresh.record_end(Stands.FAILED, at=switched + timedelta(seconds=5))
+        fresh.flush_recordset()
+        self._follow(newest, serving)
+        self.assertEqual((self._testing_moves() - moved - fresh - again).ensure_one().work, Work.REFRESH)
+
+    def test_a_pass_under_way_that_has_to_wait_gives_way_to_a_persons_refresh_behind_it(self) -> None:
+        self._released()
+        moved = records(self.env, store.MoveRequest).browse(self.event_move("testing").id)
+        self._pass_ran(moved, Stands.DONE)
+        self.store.load_fresh_data("site", self.site.ids[0], self.image)
+        fresh = self._testing_moves()[-1:]
+        taken = self.store.take_up(fresh.ids[0])
+        if taken is None:
+            self.fail("The pass was not taken up.")
+        asked = self.store.admit(Asked(product="site", lane="testing", work=Work.REFRESH), self.env.uid, "person")
+        own = records(self.env, store.MoveRequest).browse(asked.id)
+        self.assertEqual((fresh.stands, own["asked_by_id"].id, own.stands), ("working", self.env.uid, "waiting"))
+        self.store.leave_open(taken.attempt, "The backup server did not answer.", waiting_for="Storage operator")
+        self.assertEqual((fresh.stands, fresh["replaced_by_id"]), ("replaced", own))
 
     def test_a_pass_under_way_that_has_to_wait_gives_way_to_the_newer_version_behind_it(self) -> None:
         self._released()
@@ -687,7 +710,7 @@ class TestPublishing(TransactionCase):
                 self.store.admit(Asked(product="site", lane="testing", work=Work.REFRESH), person, ahead, agent=ahead == "seat")
             following = self._testing_moves()[-1:]
             self.assertEqual((fresh.stands, fresh["replaced_by_id"]), ("replaced", following))
-            following.record_end(Stands.DONE, at=datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=1))
+            following.record_end(Stands.DONE, at=datetime.now(UTC).replace(tzinfo=None) - timedelta(hours=1))
             following.flush_recordset()
 
     def test_a_build_that_failed_or_was_stopped_is_not_sent_again_but_the_next_one_is(self) -> None:

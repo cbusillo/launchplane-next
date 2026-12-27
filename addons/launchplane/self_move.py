@@ -1474,6 +1474,10 @@ class BedLanes(Lanes):
                 ) from cleanup_error
             if not retired and isinstance(error, RefreshWaiting):
                 raise Waiting(str(error)) from error
+            # Nothing of this refresh is left, so it waits its turn instead of holding testing.
+            unread = isinstance(error, (ContainerHostError, ProxyError)) and not isinstance(error, ContainerHostRefused)
+            if retired and (unread or type(error) is Waiting):
+                raise RefreshWaiting(str(error), "Testing operator") from error
             raise
 
     def retire_refresh_candidate(self, request: Request, attempt: int, witness: Witness) -> bool:

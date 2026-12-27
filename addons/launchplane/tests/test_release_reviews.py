@@ -2541,19 +2541,20 @@ class TestReleaseReviews(HttpCase):
             candidate.clear()
             return ["Could not read the serving database's logins."]
 
-        for error in (
-            RefreshWaiting("Production turn busy.", "Lane worker"),
-            ContainerHostError("Production could not be read."),
-            Stopped("The candidate failed its check."),
+        for error, raised in (
+            (RefreshWaiting("Production turn busy.", "Lane worker"), RefreshWaiting),
+            (ContainerHostError("Production could not be read."), RefreshWaiting),
+            (Stopped("The candidate failed its check."), Stopped),
         ):
             with (
                 cast(TestCase, self).subTest(error=type(error).__name__),
                 patch.object(lanes, "clean_up", side_effect=retire) as cleanup,
                 patch.object(lanes, "refresh_testing", side_effect=error),
-                cast(TestCase, self).assertRaisesRegex(type(error), str(error)),
+                cast(TestCase, self).assertRaisesRegex(raised, str(error)) as caught,
             ):
                 candidate.append(target.build)
                 lanes.refresh(request, 1)
+            self.assertIs(type(caught.exception), raised)
             cleanup.assert_called_once()
             self.assertFalse(candidate)
 
