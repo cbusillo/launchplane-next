@@ -466,7 +466,8 @@ class TestReleaseReviews(HttpCase):
         self.assertEqual(received, control_request.host_request(self.env, "begin", payload | {"build": BUILD, "run": 22}))
         other = original.model_copy(update={"container": "another-serving-container"})
         with cast(TestCase, self).assertRaises(Refused):
-            control_request.host_request(self.env, "recover", payload | {"original": other.model_dump(mode="json")})
+            original_facts: dict[str, JsonValue] = other.model_dump(mode="json")
+            control_request.host_request(self.env, "recover", payload | {"original": original_facts})
         self.assertEqual(records(self.env, MoveRequest).search_count([("product", "=", CONTROL_PRODUCT)]), 2)
 
     def test_control_host_records_the_wait_and_finishes_a_cancel_on_the_same_request(self) -> None:
@@ -483,7 +484,7 @@ class TestReleaseReviews(HttpCase):
         self.assertEqual(row.waiting_for, "Launchplane")
         with patch.object(moves, "current", Mock(env=self.env)), patch.object(moves, "forward_operation") as forward:
             response = moves.Moves().cancel(request.number)
-        self.assertEqual(response.status_code, HTTPStatus.ACCEPTED)
+        self.assertEqual(response.status_code, HTTPStatus.SERVICE_UNAVAILABLE)
         forward.assert_not_called()
         self.assertTrue(row.cancel_asked_at)
         permission = control_request.host_request(self.env, "permission", {"generation": request.generation})
@@ -497,6 +498,16 @@ class TestReleaseReviews(HttpCase):
             container_receiving_visitors=original.container,
             data_set=original.data_set,
         )
+        self.assertIsNone(
+            control_request.finish_control_request(
+                self.store,
+                self.env,
+                request.generation,
+                ControlResult(result, None),
+                Verdict.NONE,
+            )
+        )
+        self.assertEqual(row.stands, Stands.WORKING)
         closed = control_request.host_request(
             self.env,
             "finish",

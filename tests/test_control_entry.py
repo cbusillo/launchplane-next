@@ -65,6 +65,7 @@ def test_a_lost_control_file_can_only_resume_before_the_switch(tmp_path: Path, v
     )
     control.request.return_value = {"handoff": handoff.model_dump(mode="json"), "request": 42}
     control.proxy.gate.verdict.return_value.verdict = verdict
+    control.proxy.gate.recovery_attempt.return_value = 7
     with patch.object(control_entry, "STATE", state), patch.object(control_entry, "check_publication") as qualify:
         if verdict is Verdict.COMMITTED:
             with pytest.raises(NeedsOperator, match="has already switched"):
@@ -75,6 +76,8 @@ def test_a_lost_control_file_can_only_resume_before_the_switch(tmp_path: Path, v
             recovered = ControlHandoff.model_validate_json(state.read_bytes())
             assert recovered.generation == handoff.generation
             assert recovered.build == handoff.build
+            assert recovered.attempt == 7
+            assert recovered.backup.capture is not None
         qualify.assert_not_called()
 
 

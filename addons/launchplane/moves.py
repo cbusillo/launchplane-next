@@ -404,7 +404,9 @@ def queue_control_cancel(env: api.Environment, row: MoveRequest) -> http.Respons
     kept = with_history(row)
     if reason := why_not_cancelled(kept):
         return error_response(reason, HTTPStatus.CONFLICT)
-    return located(kept, row.ids[0], HTTPStatus.OK if kept.stands == Stands.CANCELLED else HTTPStatus.ACCEPTED)
+    if kept.stands == Stands.CANCELLED:
+        return located(kept, row.ids[0], HTTPStatus.OK)
+    return error_response("Cancellation was saved. The control host has not yet confirmed the gate.", HTTPStatus.SERVICE_UNAVAILABLE)
 
 
 def retry_rollback(env: api.Environment, number: int, *, director_session: bool, forward: bool = False) -> http.Response:
