@@ -404,3 +404,19 @@ A change becomes a link when it holds a Markdown link to a path on the site: `Cl
 `live` and `failed` need a check that saw the site answering after the release finished. That is the public check, or the server's own check for a product without a public address. Without one, the stage is `waiting`. An urgent fix is already live when its review opens, so it shows `ended`.
 
 Open `accept` and `reject` with `window.open(address, "_blank", "noopener,noreferrer,width=480,height=420")`. A computer shows a small window and a phone shows a tab. The window says once what will happen, sends the answer through the same checks as before, and closes itself. If the answer can't be recorded, it stays open and says why. When the release waits for a time outside business hours, the Accept window also offers **Release now**, which asks for a reason. No other site can show these pages inside its own.
+
+## Hear people who write to the House Assistant
+
+When a person writes to the House Assistant on a Testing site or a preview, their browser tells Launchplane that someone is waiting:
+
+`POST /house-assistant`, with no body and no cookies. The browser's `Origin` header names the site.
+
+```json
+{"version": 1, "listening": true}
+```
+
+The request carries no words and Launchplane does not trust it. It only makes Launchplane look at a site it already runs, once for all the requests that arrive together. An address that is not an Odoo product's Testing site or preview changes nothing. A live site never learns Launchplane's address, and Launchplane never looks at one.
+
+Launchplane then reads the site's own chats. A person is waiting when their newest message in a direct chat with `house_standard.partner_house_assistant` is newer than the assistant's last comment. A notification from the assistant is not an answer. Launchplane keeps the chat and message numbers, who wrote and since when. It keeps none of the words. It looks again every minute until nobody waits. A sleeping preview keeps its waits. Removing a site, or refreshing Testing, erases its chats, and the waits go with them. A new preview starts with a copy of Testing's chats, so Launchplane counts only what was written after the preview was made.
+
+A seat asks who is waiting on the products it holds with `POST /json/2/launchplane.assistant.wait/listen`. Each answer lists the wait's `id`, `product`, `place`, `who`, `since` and the site's `url`. `listening` is true while a seat that holds the product has asked in the last two minutes and Launchplane's worker runs, so a listening seat asks once a minute. Launchplane starts no agent. While nobody listens, the wait stays on Home.

@@ -11,6 +11,7 @@ The home screen is a dashboard, not a to-do list.
 - Below them, one row per site, in a fixed order. Columns: Preview, Testing, Live site (the widest), and Needs you on the right edge. Each row shows the site's kind and Client under its name, and a week of production uptime as a small line.
 - Under the product name, Prelaunch and Going live identify sites still preparing for real use. The production check shows whether the site answers independently.
 - A row opens its site. The issue, failed update and question links stay on Home.
+- A person who waits for an answer from a test site's House Assistant shows under the site's row, with who, where and since when. It adds **No seat is listening** while that is so. Only the Director sees it.
 - On a phone, products needing a look come first, worst first, as cards. Everything else is one line each under Calm.
 - Odoo’s app menu opens Sites, Releases, Helpdesk and Administration. Administration holds registration, people, placement, lanes, instances, data sets and hosts.
 

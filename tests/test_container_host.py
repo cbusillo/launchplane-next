@@ -94,7 +94,7 @@ def test_a_testing_credential_is_scoped_to_its_lane_and_registered_for_redaction
     ("lane", "says"),
     [("production", "prod"), ("testing", "testing"), ("preview-7", "preview"), ("prod", "preview"), ("PRODUCTION", "preview")],
 )
-def test_every_part_of_a_site_says_its_own_lane_and_only_testing_learns_where_launchplane_is(
+def test_every_part_of_a_site_says_its_own_lane_and_only_test_sites_learn_where_launchplane_is(
     lane: str, says: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("LAUNCHPLANE_NOTICE_ORIGIN", "https://launchplane.example")
@@ -113,7 +113,7 @@ def test_every_part_of_a_site_says_its_own_lane_and_only_testing_learns_where_la
     assert {given_to(docker, part)[SITE_LANE_VARIABLE] for part in parts} == {says}
     assert host.site_lane_said_by(WEB) == says
     told = {given_to(docker, part).get(LAUNCHPLANE_ORIGIN_VARIABLE) for part in parts}
-    assert told == {"https://launchplane.example" if lane == "testing" else None}
+    assert told == {"https://launchplane.example" if lane in ("testing", "preview-7") else None}
 
 
 def test_a_private_job_setting_cannot_replace_the_lane_a_site_says(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
