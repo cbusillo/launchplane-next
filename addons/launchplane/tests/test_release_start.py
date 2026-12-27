@@ -15,7 +15,7 @@ from launchplane.git_host import GitHostError, MergedChange, NotABuild, Update
 from launchplane.judge import Work
 from launchplane.record import Gate, Stands
 
-from .. import boundary, moves, release_start, sites, store
+from .. import boundary, moves, release_start, requests, sites, store
 from ..boundary import process_secrets
 from ..home import Observed
 from ..inventory import InventoryUnavailable
@@ -110,7 +110,12 @@ class TestReleaseStart(HttpCase):
             (product.ids[0], row.lane): SimpleNamespace(
                 serving=True,
                 active=SimpleNamespace(
-                    product=product.name, lane=row.lane, is_update=False, generation=row.generation, build=row.build
+                    product=product.name,
+                    lane=row.lane,
+                    is_update=False,
+                    generation=row.generation,
+                    build=row.build,
+                    other_image=None,
                 ),
             )
             for row in (live, testing)
@@ -357,17 +362,25 @@ class TestReleaseStart(HttpCase):
     def test_a_version_is_ready_only_when_testing_runs_that_build_and_passed(self) -> None:
         earlier = "fixture@sha256:" + "e" * 64
         with self._live(self.site, tested=earlier):
-            self._request(self.site, "testing", work=Work.RETIRE)
+            stopped = self._request(self.site, "testing", build=BUILD, stands="cancelled")
             shown = {"not on Testing": self._not_ready(self.site)}
+            stopped.stands = "replaced"
             review = self._review(build=earlier, testing_id=self._request(self.site, "testing", build=earlier).id)
             shown["reviewing the last one"] = self._not_ready(self.site)
             review["notice_id"] = False
             coming = self._not_ready(self.site)
+            refresh = self._request(self.site, "testing", work=Work.REFRESH, build=False, stands="waiting", agent_move=True)
+            shown["behind a refresh"] = self._not_ready(self.site)
+            self.assertEqual(shown["behind a refresh"]["site_update_request"], refresh.id)
+            refresh.stands = "done"
+            self.env.flush_all()
             automatic = {"build": BUILD, "asked_by": EVENT_ACTOR, "agent_move": True}
             move = self._request(self.site, "testing", stands="waiting", **automatic)
             self.assertEqual(self._not_ready(self.site)["site_update"], coming["site_update"])
             move.stands = "working"
-            shown["being tested"] = self._not_ready(self.site)
+            shown["worker stopped"] = self._not_ready(self.site)
+            with patch.object(requests, "executor_running", return_value=True):
+                shown["being tested"] = self._not_ready(self.site)
             self.assertEqual(shown["being tested"], coming | {"site_update_request": move.id})
             move.stands = "waiting"
             store.set_testing_hold(self.env, self.site, True)
