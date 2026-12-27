@@ -111,7 +111,7 @@ def test_a_door_that_does_not_answer_after_opening_is_not_taken_for_open(tmp_pat
         proof_row(start="restart", timeline="another timeline"),
         proof_row(start="restart", catalog_xid=401),
         proof_row(start="restart", next_xid=399),
-        proof_row(start="restart", next_xid=401 + XID_CYCLE),
+        proof_row(start="restart", next_xid=400 + XID_CYCLE),
         proof_row(start="restart", wal_bytes=499),
     ],
 )
@@ -138,6 +138,18 @@ def test_return_from_a_restart_with_the_same_durable_fence(tmp_path: Path) -> No
     assert host.logins.answer.call_args.args[-1] == UNFENCE
     assert barrier.closed.is_file()
     barrier.open_door(returned=True)
+
+
+def test_an_empty_session_count_cannot_distinguish_a_clean_restart(tmp_path: Path) -> None:
+    barrier, host = installed(tmp_path)
+    proving(host, proof_row(sessions=0))
+    barrier.arm(DATABASE)
+    proving(host, proof_row(start="restart", sessions=0))
+
+    with pytest.raises(BarrierUnproven, match="did not stay closed"):
+        barrier.reopen_database(DATABASE, returning=True)
+
+    assert all(call.args[-1] != UNFENCE for call in host.logins.answer.call_args_list)
 
 
 def test_a_receipt_without_a_durable_fence_cannot_prove_a_restart(tmp_path: Path) -> None:
@@ -263,11 +275,13 @@ def test_losing_the_reply_when_unfencing_an_unswitched_release_can_resume(tmp_pa
 
 @pytest.mark.parametrize("returning", [False, True])
 @pytest.mark.parametrize("another_session", [False, True])
+@pytest.mark.parametrize("postgres_restarted", [False, True])
 def test_resuming_after_an_interrupted_database_open_checks_the_original_proof(
-    tmp_path: Path, *, returning: bool, another_session: bool
+    tmp_path: Path, *, returning: bool, another_session: bool, postgres_restarted: bool
 ) -> None:
     barrier, host = installed(tmp_path)
     database_open = False
+    start = "start"
 
     def answer(_database: str, _message: str, ask: object) -> str:
         nonlocal database_open
@@ -278,11 +292,13 @@ def test_resuming_after_an_interrupted_database_open_checks_the_original_proof(
             raise InterruptedError(reason)
         if ask == PROOF:
             sessions = 10 if database_open and another_session else 9
-            return proof_row(opened=database_open, sessions=sessions)
+            return proof_row(opened=database_open, sessions=sessions, start=start)
         return ""
 
     host.logins.answer.side_effect = answer
     barrier.arm(DATABASE)
+    if postgres_restarted:
+        start = "restart"
     with pytest.raises(InterruptedError):
         barrier.reopen_database(DATABASE, returning=returning)
     assert database_open

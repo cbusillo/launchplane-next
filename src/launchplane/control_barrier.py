@@ -17,11 +17,11 @@ from launchplane.instance import InstanceState
 from launchplane.proxy import PRODUCT_HTTPS_PORT, PROXY_NAME, TraefikProxy
 
 FENCE: Final = Ask(
-    "SET synchronous_commit = local; ALTER DATABASE app WITH ALLOW_CONNECTIONS false;",
+    "SET synchronous_commit = on; ALTER DATABASE app WITH ALLOW_CONNECTIONS false;",
     database="postgres",
 )
 UNFENCE: Final = Ask(
-    "SET synchronous_commit = local; ALTER DATABASE app WITH ALLOW_CONNECTIONS true;",
+    "SET synchronous_commit = on; ALTER DATABASE app WITH ALLOW_CONNECTIONS true;",
     database="postgres",
 )
 DRAIN: Final = Ask(
@@ -286,8 +286,10 @@ class ControlWriteBarrier:
         if current is None or (current[0] and not allow_open):
             raise BarrierUnproven(reason)
         opened, proof, position = current
-        if proof != receipt.proof and not self.proves_restart(receipt, proof, position, opened=opened):
-            raise BarrierUnproven(reason)
+        if proof != receipt.proof:
+            if not self.proves_restart(receipt, proof, position, opened=opened):
+                raise BarrierUnproven(reason)
+            receipt = receipt.model_copy(update={"proof": proof, "position": position})
         return receipt, opened
 
     @staticmethod
@@ -306,7 +308,10 @@ class ControlWriteBarrier:
 
     def reopen_database(self, database: str, *, returning: bool) -> None:
         with self.transition():
-            receipt, already_open = self.verify(database, self.receipt(), allow_open=True)
+            saved = self.receipt()
+            receipt, already_open = self.verify(database, saved, allow_open=True)
+            if receipt is not saved:
+                self.save(receipt)
             if not already_open:
                 try:
                     self.query(database, UNFENCE)
