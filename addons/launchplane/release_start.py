@@ -12,8 +12,9 @@ from launchplane.git_host import GitHostError, MergedChange, Update, newest_upda
 from launchplane.judge import Work
 from launchplane.product import ProductError
 from launchplane.record import Asked, Stands
+from launchplane.running import InstanceAnswer
 
-from .home import observe
+from .home import LaneCheck, observe
 from .hosts import lane_host
 from .inventory import InventoryUnavailable, read_from_host
 from .merges import client_note, note_title
@@ -30,14 +31,15 @@ from .recovery import (
 )
 from .release_reviews import REVIEW_LIMIT, last_switch, review_expired
 from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
-from .requests import MoveRequest, records, release_bound
+from .requests import MoveRequest, records
 from .reviews import RELEASE_REJECTED, ReleaseReview, current_review, has_standing_acceptance
-from .store import RequestStore, was_review_testing_replaced
+from .store import RequestStore, automatic_request, is_testing_held, last_testing_move, was_review_testing_replaced
 
 RELEASE_LANES = ("testing", "production")
 NOTHING_TO_TEST = "nothing for the client to test"
 FIRST_LIVE = "The version running now."
 UNSURE = "Can't check for a new version."
+BEING_TESTED = "The new version is being tested."
 
 
 @dataclass(frozen=True)
@@ -47,11 +49,16 @@ class LiveVersion:
     known: bool = True
 
 
+def read_lane(product: Product, lane: str) -> LaneCheck | None:
+    env = product.env
+    target = lane_host(env, str(product.name), lane)
+    checks = observe(read_from_host(env, visible_products(env), target)).checks if target else {}
+    return checks.get((product.ids[0], lane))
+
+
 def read_live(product: Product) -> LiveVersion:
     env = product.env
-    target = lane_host(env, str(product.name), "production")
-    checks = observe(read_from_host(env, visible_products(env), target)).checks if target else {}
-    check = checks.get((product.ids[0], "production"))
+    check = read_lane(product, "production")
     if product.production_use != LIVE and not (check and check.active):
         return LiveVersion()
     model = records(env(su=True), MoveRequest)
@@ -116,9 +123,45 @@ def on_release_lanes(product: Product) -> fields.Domain:
     return fields.Domain([("product_id", "=", product.id), ("lane", "in", RELEASE_LANES)])
 
 
-def gives_way(row: MoveRequest) -> bool:
-    queued = row.lane == "testing" and row.stands == Stands.WAITING and not row["attempt_ids"]
-    return bool(queued and row.agent_move and not release_bound(row))
+def passed_on_testing(product: Product, build: str, check: LaneCheck | None) -> bool:
+    active = check.active if check and check.serving and not check.lane.unfit else None
+    if active is None or active.build != build or active.other_image:
+        return False
+    return bool(observed_move(records(product.env(su=True), MoveRequest), product, "testing", check))
+
+
+def moving_line(row: MoveRequest) -> str:
+    moving = automatic_request(row) and row.next_actor in (False, "Lane worker")
+    return BEING_TESTED if moving else str(row["work_progress"])
+
+
+def untested(product: Product, build: str) -> dict[str, object]:
+    check = read_lane(product, "testing")
+    if passed_on_testing(product, build, check):
+        return {}
+    move = last_testing_move(product.env(su=True), product.ids[0], build)
+    if move.stands == Stands.FAILED:
+        return {"blocked": "The new version failed on Testing.", "request_id": move.id}
+    if move.stands == Stands.CANCELLED or not (check and check.active):
+        return {"blocked": "There's a new version, but it isn't running on Testing. Ask an agent."}
+    return held_off_testing(product) or on_its_way(product, build, check.active)
+
+
+def held_off_testing(product: Product) -> dict[str, object]:
+    env = product.env(su=True)
+    if is_testing_held(env, product.ids[0]):
+        return {"blocked": "A new version waits. Testing is on hold."}
+    review = current_review(records(env, ReleaseReview), product, product["client_id"])
+    if not has_standing_acceptance(product) and can_still_answer(review):
+        return {"blocked": f"A new version waits. {product['client_id'].display_name} is reviewing the last one."}
+    return {}
+
+
+def on_its_way(product: Product, build: str, active: InstanceAnswer) -> dict[str, object]:
+    if active.build != build:
+        return {"blocked": f"The new version isn't on Testing yet. {product.sudo().testing_refused or ''}".strip()}
+    serving = records(product.env(su=True), MoveRequest).search([("generation", "=", active.generation)], limit=1)
+    return {"blocked": "The new version isn't working on Testing.", "request_id": serving.id}
 
 
 def offer(product: Product, live: LiveVersion, update: Update) -> dict[str, object]:
@@ -135,9 +178,8 @@ def offer(product: Product, live: LiveVersion, update: Update) -> dict[str, obje
 
 def waiting_work(product: Product) -> dict[str, object]:
     unfinished = on_release_lanes(product) & fields.Domain("stands", "in", ACTIVE)
-    active = records(product.env, MoveRequest).search(unfinished, order="lane, id desc")
-    if pending := active.filtered(lambda row: not gives_way(row))[:1]:
-        return {"blocked": pending["work_progress"], "request_id": pending.id}
+    if pending := records(product.env, MoveRequest).search(unfinished, order="lane, id desc", limit=1):
+        return {"blocked": moving_line(pending), "request_id": pending.id}
     return {}
 
 
@@ -155,6 +197,8 @@ def newest_release(product: Product, live: LiveVersion) -> dict[str, object]:
         return {"blocked": "Up to date"}
     if answered := client_answer(product, update.build):
         return answered
+    if waiting := untested(product, update.build):
+        return waiting
     if not update.changes and update.build != live.build and not has_standing_acceptance(product):
         client = product["client_id"].display_name
         return {"blocked": f"New version ready, but it needs a description for {client}. Ask an agent."}

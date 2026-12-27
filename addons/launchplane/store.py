@@ -310,6 +310,7 @@ def next_on_lane(lane: MoveRequest) -> MoveRequest:
 
 
 EVENT_ACTOR = "Git host"
+Published = git_host.Publication | git_host.Update
 PREVIEW_LIMIT = 5
 
 
@@ -339,7 +340,7 @@ def check_preview(env: api.Environment, product: ProductRecord, asked: Asked, de
 
 @dataclass(frozen=True)
 class EventAdmission:
-    publication: git_host.Publication | None
+    publication: Published | None
     read_lane: Callable[[], LaneReading]
 
 
@@ -397,6 +398,11 @@ def lane_request_domain(product_id: int, lane: str) -> fields.Domain:
     return fields.Domain([("product_id", "=", product_id), ("lane", "=", lane)])
 
 
+def last_testing_move(env: api.Environment, product: int, build: str) -> MoveRequest:
+    domain = lane_request_domain(product, "testing") & fields.Domain([("work", "=", Work.MOVE), ("build", "=", build)])
+    return records(env, MoveRequest).search(domain, order="id desc", limit=1)
+
+
 def preview_update_failed(env: api.Environment, product: int, change: int, build: str) -> bool:
     events = records(env, EventRecord).sudo()
     outcome = fields.Domain("saved_error", "=", False) | fields.Domain("saved_error", "=like", f"{DATA_UPDATE_EXIT}%")
@@ -426,11 +432,20 @@ def check_event_requests(active: MoveRequest) -> None:
         raise Refused("Waiting for the existing human or release-bound lane request.")
 
 
+def check_testing_update(env: api.Environment, product: int, build: str, observed: LaneReading) -> None:
+    tried = last_testing_move(env, product, build)
+    stopping = tried.stands in (Stands.WAITING, Stands.WORKING) and tried.cancel_asked_at
+    if stopping or tried.stands in (Stands.FAILED, Stands.CANCELLED) or not observed.instances:
+        raise EventUnchanged()
+    if observed.route.in_maintenance:
+        raise Refused("Testing is in maintenance.")
+
+
 def check_event(
     env: api.Environment,
     product: ProductRecord,
     asked: Asked,
-    publication: git_host.Publication | None,
+    publication: Published | None,
     observed: LaneReading,
     active: MoveRequest,
 ) -> None:
@@ -449,6 +464,9 @@ def check_event(
         raise Refused("A source event move needs its verified publishing attempt.")
     from .preview_idle import check_paused_preview
 
+    testing = asked.lane == "testing"
+    if testing:
+        check_testing_update(env, product.ids[0], publication.build, observed)
     check_paused_preview(env, product.ids[0], observed, publication.build)
     serving = observed.active
     if (
@@ -459,7 +477,7 @@ def check_event(
         and not serving.other_image
     ):
         proof = requests.search(domain & fields.Domain("generation", "=", serving.generation), limit=1)
-        if proof and str(proof.run) == str(publication.run):
+        if proof and (testing or str(proof.run) == str(publication.run)):
             raise EventUnchanged()
     if PREVIEW.fullmatch(asked.lane):
         if last.stands == Stands.CANCELLED and (last.run, last.build) == (str(publication.run), publication.build):
@@ -1567,6 +1585,7 @@ class RequestStore:
                         )
                     )
                     and as_request(r).asked() == verified
+                    and (event is not None or not testing_move or r.stands == Stands.WORKING or not automatic_request(r))
                     and (event is None or r.stands == Stands.WAITING or not any(other.stands == Stands.WAITING for other in active))
                 )
             )[:1]
@@ -1591,7 +1610,7 @@ class RequestStore:
 
     def observe_event(
         self, asked: Asked, product_id: int | None, event: EventAdmission
-    ) -> tuple[git_host.Publication | None, LaneReading, tuple[int, str]]:
+    ) -> tuple[Published | None, LaneReading, tuple[int, str]]:
         if not event_lane_allowed(asked):
             raise Refused("Source events can only move testing or numbered previews, or retire a numbered preview.")
         with self.transaction() as env:

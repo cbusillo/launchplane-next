@@ -48,6 +48,9 @@ class TestSourceEvents(HttpCase):
                 stopped.set()
             return ""
 
+        def wait_for_end(_registry: object, ended: Event) -> None:
+            ended.wait()
+
         def wait_for_housekeeping(*_args: object) -> None:
             housekeeping_started.set()
             allow_second.set()
@@ -66,6 +69,7 @@ class TestSourceEvents(HttpCase):
             patch.object(hosts, "discover_hosts", return_value=[]),
             patch.object(home, "run_public_checks") as public_checks,
             patch.object(production_secrets, "serve_private_settings") as private_settings,
+            patch.object(event_intake, "run_testing_updates", side_effect=wait_for_end),
             patch.object(event_intake, "WAKE_INTERVAL", 0),
             patch.object(event_intake, "pending_wakes", side_effect=pending_wakes),
             patch.object(event_intake, "reconcile", side_effect=reconcile),
@@ -103,6 +107,7 @@ class TestSourceEvents(HttpCase):
             patch.object(executor, "running_executor", side_effect=nullcontext) as running,
             patch.object(event_intake, "run_wakes", side_effect=wait_for_shutdown),
             patch.object(event_intake, "run_housekeeping", side_effect=wait_for_shutdown),
+            patch.object(event_intake, "run_testing_updates") as testing_updates,
             patch.object(home, "run_public_checks") as public_checks,
             patch.object(production_secrets, "serve_private_settings") as private_settings,
         ):
@@ -111,6 +116,7 @@ class TestSourceEvents(HttpCase):
         running.assert_called_once()
         public_checks.assert_not_called()
         private_settings.assert_not_called()
+        testing_updates.assert_not_called()
 
     def test_receiver_strips_key_file_whitespace_keeps_one_wake_and_rejects_unrelated_workflows(self) -> None:
         admin = self.env.ref("base.user_admin")
@@ -170,7 +176,6 @@ class TestSourceEvents(HttpCase):
                     with (
                         patch.object(event_intake.git_host, "reader", return_value=nullcontext(client)),
                         patch.object(event_intake.EventSource, "previews", return_value=previews),
-                        patch.object(event_intake.EventSource, "testing", return_value=None),
                         patch.object(event_intake, "open_preview_publication", return_value=changed),
                         patch.object(event_intake, "admit_event", side_effect=PreviewPaused(True)),
                         patch.object(event_intake, "WAKE_RETRY", timedelta()),

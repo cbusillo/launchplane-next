@@ -47,6 +47,7 @@ class Product(models.Model):
     public_address = fields.Char(string="Website", groups="base.group_system", copy=False)
     testing_address = fields.Char(string="Testing", groups="base.group_system", copy=False)
     check_gap_notified = fields.Boolean(readonly=True, groups=".", copy=False)
+    testing_refused = fields.Char(readonly=True, groups=".", copy=False)
     production_use = fields.Selection(
         PRODUCTION_USES,  # pyright: ignore[reportArgumentType]
         string="Stage",
