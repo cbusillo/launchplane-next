@@ -1604,7 +1604,8 @@ class Lanes:
     @staticmethod
     def require_control_permission(check: Callable[[str], str | None] | None) -> Callable[[str], str | None]:
         if check is None:
-            raise Stopped("The control release needs Launchplane's hold check before it can start.")
+            reason = "The control release needs Launchplane's hold check before it can start."
+            raise Stopped(reason)
         return check
 
     def check_release_close(self, generation: str, check: Callable[[str], str | None] | None) -> None:

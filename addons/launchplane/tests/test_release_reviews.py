@@ -53,7 +53,7 @@ from launchplane.act import (
 from launchplane.adoption import Adoption, LegacyPart, RestartPolicy
 from launchplane.backup import FRESHNESS, BackupFacts, Snapshot
 from launchplane.container_host import ContainerHost
-from launchplane.control_move import ControlBackup, ControlBackupState, ControlRelease, move_control_release
+from launchplane.control_move import ControlBackup, ControlBackupState, ControlRelease, ControlResult, move_control_release
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, DockerVolumeSummary, data_sets_from
 from launchplane.guest_backup import GuestBackup, GuestBackupError, GuestBackupTaskFailed, GuestSnapshotPending
@@ -119,6 +119,7 @@ from launchplane.updating import FAILED_TO_REOPEN, NOT_FINISHED
 from launchplane.worker import Worker, of_every_attempt
 
 from .. import (
+    control_request,
     event_intake,
     hotfix,
     moves,
@@ -150,7 +151,6 @@ from ..backups import (
     receipt,
 )
 from ..boundary import process_secrets
-from ..control_request import begin_control_request, finish_control_request
 from ..controllers import current
 from ..home import HomeProduct, LaneCheck, Observed, request_problem
 from ..hosts import Host
@@ -397,10 +397,10 @@ class TestReleaseReviews(HttpCase):
 
     def test_control_release_finishes_the_original_request_after_a_lost_reply(self) -> None:
         original = self._serving_control()
-        request = begin_control_request(self.store, self.env, original, BUILD, 22)
-        self.assertEqual(begin_control_request(self.store, self.env, original, BUILD, 22), request)
+        request = control_request.begin_control_request(self.store, self.env, original, BUILD, 22)
+        self.assertEqual(control_request.begin_control_request(self.store, self.env, original, BUILD, 22), request)
         with cast(TestCase, self).assertRaises(Refused):
-            begin_control_request(self.store, self.env, original, BASELINE, 23)
+            control_request.begin_control_request(self.store, self.env, original, BASELINE, 23)
         self.assertIsNone(self.store.take_up(request.number))
         self.assertNotIn(request.number, [entry.id for entry in self.store.next_up()])
         row = records(self.env, MoveRequest).browse(request.number)
@@ -420,16 +420,24 @@ class TestReleaseReviews(HttpCase):
         )
         archive = replace(self.snapshot, facts=facts)
         self.assertEqual(
-            finish_control_request(self.store, self.env, request.generation, move, Verdict.COMMITTED, archive), request.number
+            control_request.finish_control_request(
+                self.store, self.env, request.generation, ControlResult(move, archive), Verdict.COMMITTED
+            ),
+            request.number,
         )
         reread = move.model_copy(update={"did": ["Read the committed route."]})
         self.assertEqual(
-            finish_control_request(self.store, self.env, request.generation, reread, Verdict.COMMITTED, archive), request.number
+            control_request.finish_control_request(
+                self.store, self.env, request.generation, ControlResult(reread, archive), Verdict.COMMITTED
+            ),
+            request.number,
         )
         self.assertEqual(row.stands, Stands.DONE)
         different = move.model_copy(update={"container_receiving_visitors": "unrelated-container"})
         with cast(TestCase, self).assertRaises(Refused):
-            finish_control_request(self.store, self.env, request.generation, different, Verdict.COMMITTED, archive)
+            control_request.finish_control_request(
+                self.store, self.env, request.generation, ControlResult(different, archive), Verdict.COMMITTED
+            )
         self.assertEqual(row["saved_answer"]["control_backup"], archive.name)
         self.assertEqual(row["saved_answer"]["control_snapshot"], facts.snapshot_name)
         self.assertEqual(records(self.env, MoveRequest).search_count([("product", "=", CONTROL_PRODUCT)]), 2)
@@ -438,10 +446,10 @@ class TestReleaseReviews(HttpCase):
         original = self._serving_control()
         self.product.releases_held = True
         with cast(TestCase, self).assertRaisesRegex(RefreshWaiting, escape(RELEASE_HELD)):
-            begin_control_request(self.store, self.env, original, BUILD, 22)
+            control_request.begin_control_request(self.store, self.env, original, BUILD, 22)
 
         self.product.releases_held = False
-        request = begin_control_request(self.store, self.env, original, BUILD, 22)
+        request = control_request.begin_control_request(self.store, self.env, original, BUILD, 22)
         target = LaneBuild(
             product=CONTROL_PRODUCT,
             lane="production",

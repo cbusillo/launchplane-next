@@ -1,5 +1,6 @@
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from functools import partial
 
 from launchplane.act import (
     Lanes,
@@ -84,12 +85,10 @@ def control_backup_facts(lanes: Lanes, release: ControlRelease, witness: Witness
 
 
 def check_open_control(
-    lanes: Lanes,
     release: ControlRelease,
     route: LaneRoute,
-    check: Callable[..., None],
-    generation: str,
-    permission: Callable[[str], str | None] | None,
+    check_backup: Callable[..., None],
+    check_permission: Callable[[], None],
 ) -> None:
     if not is_loaded_as_written(route) or route.sends_visitors_to is None:
         reason = "Waiting for the control proxy to confirm which instance is serving."
@@ -97,8 +96,8 @@ def check_open_control(
     if route.sends_visitors_to != release.original.container:
         reason = "The installed control release changed before maintenance."
         raise Stopped(reason)
-    lanes.check_release_close(generation, permission)
-    check(before_close=True)
+    check_permission()
+    check_backup(before_close=True)
 
 
 def move_control_release(
@@ -138,7 +137,7 @@ def move_control_release(
     check_once = release_backup_check(check, save_wait)
     recovering = recovery.pending(route, verdict, witness, check_once)
     if recovering is None and release_can_start(route, verdict, witness):
-        check_open_control(lanes, release, route, check_once, witness.generation, permission)
+        check_open_control(release, route, check_once, partial(lanes.check_release_close, witness.generation, permission))
 
     def verify(step: VerifyReleaseBackup) -> None:
         if step.facts != facts:

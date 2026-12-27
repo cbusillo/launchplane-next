@@ -5,13 +5,13 @@ from odoo.orm.utils import SUPERUSER_ID
 from pydantic import JsonValue
 
 from launchplane.act import Lanes
-from launchplane.backup import Snapshot
+from launchplane.control_move import ControlResult
 from launchplane.control_release import CONTROL_ACTOR, DIGEST, PRODUCT
 from launchplane.instance import RunningInstance, Verdict
 from launchplane.judge import Work
 from launchplane.product import Product
 from launchplane.record import ENDED, Asked, Refused, Stands
-from launchplane.steps import MoveResult, Outcome
+from launchplane.steps import Outcome
 from launchplane.worker import NOT_A_SUCCESS
 
 from .description import product_description
@@ -33,7 +33,8 @@ def begin_control_request(
 ) -> ControlRequest:
     lane = "production"
     if (original.product, original.lane) != (PRODUCT, lane) or not DIGEST.fullmatch(build.partition("@")[2]) or run < 1:
-        raise Refused("The control release needs its running production instance and exact qualified image.")
+        reason = "The control release needs its running production instance and exact qualified image."
+        raise Refused(reason)
     store.gate.refuse(build)
     product = store.registration(env, PRODUCT)
     review_lock(product)
@@ -48,7 +49,8 @@ def begin_control_request(
             or not is_host_control_request(active)
             or (active.build, active.run, active.release_original) != (build, str(run), original.container)
         ):
-            raise Refused("Finish the existing production request before starting another control release.")
+            reason = "Finish the existing production request before starting another control release."
+            raise Refused(reason)
         description = product_description(active["accepted_description"])
         return ControlRequest(active.ids[0], str(active.generation), registration, description, earlier)
     Lanes.require_release_close(store.control_standing_refusal(product) or store.hold_refusal(product))
@@ -70,7 +72,8 @@ def begin_control_request(
 def control_request(env: api.Environment, generation: str) -> MoveRequest:
     row = records(env, MoveRequest).search([("generation", "=", generation)], limit=1)
     if not row or not is_host_control_request(row):
-        raise Refused("The control host could not find its original release request.")
+        reason = "The control host could not find its original release request."
+        raise Refused(reason)
     return row
 
 
@@ -78,18 +81,20 @@ def finish_control_request(
     store: RequestStore,
     env: api.Environment,
     generation: str,
-    move: MoveResult,
+    result: ControlResult,
     verdict: Verdict,
-    archive: Snapshot | None,
 ) -> int:
+    move, archive = result.move, result.archive
     row = control_request(env, generation)
     lock_requests(row)
     if (move.product, move.lane, move.build) != (row.product, row.lane, row.accepted_build):
-        raise Refused("The control move does not match the original release request.")
+        reason = "The control move does not match the original release request."
+        raise Refused(reason)
     answer = move.model_dump(mode="json")
     switched = move.outcome in (Outcome.SWITCHED, Outcome.PUBLIC_CHECK_FAILED)
     if (switched and verdict is not Verdict.COMMITTED) or (verdict is Verdict.COMMITTED and archive is None):
-        raise Refused("The control move needs its confirmed switch and checked outside backup.")
+        reason = "The control move needs its confirmed switch and checked outside backup."
+        raise Refused(reason)
     if archive is not None:
         facts = archive.facts
         if (facts.product, facts.lane, facts.generation, facts.registration, facts.release_build) != (
@@ -99,7 +104,8 @@ def finish_control_request(
             row["product_id"].id,
             row.accepted_build,
         ):
-            raise Refused("The checked archive belongs to another release request.")
+            reason = "The checked archive belongs to another release request."
+            raise Refused(reason)
         answer["control_backup"] = archive.name
         if verdict is Verdict.COMMITTED:
             answer["control_snapshot"] = facts.snapshot_name
@@ -112,7 +118,8 @@ def finish_control_request(
             or not isinstance(saved, dict)
             or any(previous.get(key) != saved.get(key) for key in identity)
         ):
-            raise Refused("This request already records a different control release result.")
+            reason = "This request already records a different control release result."
+            raise Refused(reason)
         return row.ids[0]
     stands = Stands.FAILED if move.outcome in NOT_A_SUCCESS else Stands.DONE
     row.record_end(
