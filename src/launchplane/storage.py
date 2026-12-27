@@ -79,6 +79,10 @@ def storage_helper(
 
 
 def run_on(client: docker.DockerClient, address: str, *args: str) -> str:
+    if args[1] == "inventory":
+        # The host's standing reader answers without starting a container. A host where it cannot still gets its own.
+        with suppress(ContainerHostError):
+            return read_storage_on(client, address, *args)
     if args[0] == "scrub-files":
         directory = PurePosixPath(args[2])
         command = ["python3", "-c", args[1], str(directory / "plain" / "files")]

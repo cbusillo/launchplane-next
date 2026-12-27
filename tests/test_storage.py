@@ -1,22 +1,26 @@
 import io
+import json
 import shutil
 import subprocess
 import sys
 import tarfile
 from collections.abc import Generator, Iterable
 from contextlib import contextmanager
+from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+from docker.errors import NotFound
 
 from launchplane import overlay_copy
 from launchplane import storage as lane_storage
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import ContainerHostRefused
+from launchplane.instance import DataSet
 from launchplane.odoo import SCRUB_FILES
 from launchplane.steps import CloneDataSet, RestoreDataSet
 
@@ -77,6 +81,25 @@ def test_a_raw_copy_cannot_enter_the_testing_host_without_the_scrub_path() -> No
     with pytest.raises(ContainerHostRefused, match="private scrub path"):
         host.restore_data_set(RestoreDataSet(snapshot, "shop", "testing", "new", GENERATION))
     assert not client.mock_calls
+
+
+@pytest.mark.parametrize("reader", ["answers", "fails", "is gone"])
+def test_a_folder_reading_needs_no_new_container_unless_the_standing_reader_cannot_answer(reader: str) -> None:
+    found = DataSet(data_set="data", product="shop", lane="production", volumes=(), networks=(), databases=())
+    observed = overlay_copy.FolderRead("shop/production", None, "")
+    seen = json.dumps([asdict(observed)])
+    client = MagicMock()
+    client.api.exec_create.return_value = {"Id": "asked"}
+    client.api.exec_start.return_value = seen.encode()
+    client.api.exec_inspect.return_value = {"ExitCode": int(reader == "fails")}
+    if reader == "is gone":
+        client.api.exec_create.side_effect = NotFound("No such container: launchplane-folder-reader")
+    helper = client.containers.create.return_value
+    helper.wait.return_value = {"StatusCode": 0}
+    helper.logs.return_value = seen.encode()
+    storage = lane_storage.Storage.on(client, "scratch", str(lane_storage.DATA))
+    assert storage.inventory_folders([found], lambda: None) == [observed]
+    assert client.containers.create.called == (reader != "answers")
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="The storage helper uses Linux copy and sync options.")
