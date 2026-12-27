@@ -645,7 +645,12 @@ def test_control_handoff_resumes_failed_release_cleanup_without_trying_the_build
     assert result.move == expected
 
 
-def test_control_worker_start_failure_leaves_the_move_open_for_recovery(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("already_serving", [False, True])
+def test_control_worker_start_failure_leaves_only_a_closed_site_in_recovery(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    already_serving: bool,
+) -> None:
     control = ControlRelease(monkeypatch)
     facts = control.product.model_dump(mode="json")
     facts["odoo"]["production_jobs"] = {}
@@ -655,10 +660,18 @@ def test_control_worker_start_failure_leaves_the_move_open_for_recovery(monkeypa
     control.target = control.target.model_copy(update={"settings_revision": control.product.settings_revision})
 
     host = control.proxy.host
-    refused = Mock(wraps=host.start_background_service, side_effect=ContainerHostRefused)
+    reason = "The fixture worker could not start."
+    refused = Mock(wraps=host.start_background_service, side_effect=ContainerHostRefused(reason))
     monkeypatch.setattr(host, "start_background_service", refused)
-    with pytest.raises(Waiting):
+    if already_serving:
+        control.target = control.target.model_copy(update={"build": control.earlier.build})
+        assert control.release().outcome is Outcome.BACKGROUND_SERVICE_FAILED
+        assert control.receipt is None
+        return
+
+    with pytest.raises(RefreshWaiting) as failure:
         control.release()
+    assert reason in str(failure.value)
     assert control.receipt is not None
     control.barrier.open_door.assert_not_called()
 

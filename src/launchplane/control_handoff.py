@@ -91,16 +91,20 @@ class PendingControlMove:
 
     def remember(self, did: str, error: str | None, command: Command | None = None) -> int:
         handoff = self.handoff
-        index = len(handoff.evidence)
+        sentence = self.clean(did)
+        history = handoff.evidence
+        if command is None:
+            history = [event for event in history if event.command is not None or event.did != sentence]
+        index = len(history)
         event = RecoveryEvent(
             id=index,
             at=datetime.now(UTC),
             attempt=handoff.attempt,
-            did=self.clean(did),
+            did=sentence,
             error=self.clean(error) if error else None,
             command=command,
         )
-        self.save(handoff.model_copy(update={"evidence": [*handoff.evidence, event]}))
+        self.save(handoff.model_copy(update={"evidence": [*history, event]}))
         return index
 
     def writing(self, did: str, sent: Sent | Command) -> Answered:
