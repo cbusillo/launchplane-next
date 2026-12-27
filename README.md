@@ -249,7 +249,7 @@ The form never displays a value. The worker keeps previous versions and supplies
 
 A replacement can have an optional end date. The page shows it beside the saved key, including when it has expired.
 Starting 30 days before the date, **Needs you** shows one reminder linking to that key. **End date** updates the date without changing the key.
-Clear the date or replace the key to remove the old reminder.
+The reminder follows the saved key. Saving a replacement can clear the old reminder while the site still uses the old key. **Apply** switches the site to the replacement after its checks pass.
 
 A website with no database names its environment variables under `production_settings`, each with the private file that fills it, for example `{"MAIL_KEY":"mail-key"}`. Before the first release, the host operator puts those files in the production settings directory at `<product>/production`. After that, use **Keys**. Launchplane starts a second copy of the serving build with the new values, and visitors move to it once it answers `health_path`. It does not check where the values lead, so send one form after a change. Testing and previews never get these values, so a form there should say that it was not sent. Launchplane hides each value wherever it shows text, so keep public settings and short common words in the build.
 
