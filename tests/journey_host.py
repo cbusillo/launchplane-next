@@ -445,9 +445,9 @@ class BedHost:
         return f"{self.executor_account()}!{EXECUTOR}={secret}\n"
 
     def verify_executor_access(self, denied: tuple[int, ...]) -> None:
-        token = f"/run/launchplane/guest-access/{self.attachment}/proxmox.token"
-        ca = f"/run/launchplane/tls/hosts/{self.attachment}/proxmox-ca.pem"
-        odoo_exec("worker", "/venv/bin/python", "-", given=self.executor_probe(denied, token, ca))
+        token_file = f"/run/launchplane/guest-access/{self.attachment}/proxmox.token"
+        ca_file = f"/run/launchplane/tls/hosts/{self.attachment}/proxmox-ca.pem"
+        odoo_exec("worker", "/venv/bin/python", "-", given=self.executor_probe(denied, token_file, ca_file))
         self.receipt.record("scoped token verified", {"bed": 200, "outside_pool": [403] * len(denied)})
 
     def executor_probe(self, denied: tuple[int, ...], token: str, ca: str) -> str:
