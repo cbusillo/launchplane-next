@@ -178,6 +178,10 @@ def read_snapshot(raw: str) -> Snapshot | None:
         raise ContainerHostError("The data set's backup receipt could not be read.") from error
 
 
+def found_data(row: FolderRead) -> bool:
+    return row.error is None and bool(row.owner or row.state not in (None, "absent"))
+
+
 @dataclass(frozen=True)
 class Storage:
     root: str
@@ -237,7 +241,7 @@ class Storage:
         if self.standing is not None:
             with suppress(ContainerHostError):
                 rows = self.read_folders(self.standing, group)
-                if all(row.error is None and (row.owner or row.state not in (None, "absent")) for row in rows):
+                if all(map(found_data, rows)):
                     return rows
         return self.read_folders(self.run, group)
 
