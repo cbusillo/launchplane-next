@@ -7,10 +7,11 @@ import pytest
 from requests import Timeout
 
 from launchplane import control_entry
-from launchplane.act import Cancelled, NeedsOperator, Stopped, Waiting
+from launchplane.act import Cancelled, NeedsOperator, RefreshWaiting, Stopped, Waiting
 from launchplane.control_entry import Publication, check_publication
 from launchplane.docker_answers import ContainerHostRefused
 from launchplane.proxy import ProxyError
+from launchplane.record import RELEASE_HELD
 from launchplane.steps import PutBack
 
 
@@ -62,7 +63,20 @@ def test_control_unit_retries_without_logging_host_error_details(
     ):
         control_entry.main()
     assert failure.value.code == EX_TEMPFAIL
-    assert str(error) not in capsys.readouterr().err
+    journal = capsys.readouterr().err
+    assert journal
+    assert str(error) not in journal
+
+
+def test_worker_failure_is_not_logged_as_a_release_hold() -> None:
+    actor = "Control administrator"
+    hold = RefreshWaiting(RELEASE_HELD, actor)
+    worker = RefreshWaiting("A private value from the failed worker", actor)
+
+    assert control_entry.journal_reason(hold, "resume") == RELEASE_HELD
+    reason = control_entry.journal_reason(worker, "resume")
+    assert reason != RELEASE_HELD
+    assert str(worker) not in reason
 
 
 def test_wait_writeback_failure_omits_host_error_details(capsys: pytest.CaptureFixture[str]) -> None:
