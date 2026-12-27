@@ -161,7 +161,9 @@ class TestClientSignin(TransactionCase):
         with TestCase.assertRaises(self, AccessError):
             theirs.with_user(client).read(["name"])
         self._signin(email="named@example.test", email_verified=True, groups=["Launchplane Clients", "Launchplane Staff"])
-        self.assertTrue(is_client(self.env(user=client.id, su=False)), "A second group made the Client one of our staff.")
+        self.assertEqual(
+            client["all_group_ids"], self.env.ref("launchplane.group_client")["all_implied_ids"], "The Client gained a group."
+        )
         for groups, let_in in (([], False), (["Launchplane Clients"], True)):
             self._signin(email="named@example.test", email_verified=True, groups=groups)
             self.assertEqual(is_client(self.env(user=client.id, su=False)), let_in, f"Signed in with {groups}")

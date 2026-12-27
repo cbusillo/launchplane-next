@@ -14,11 +14,10 @@ from odoo.tools import email_normalize, single_email_re  # pyright: ignore[repor
 from .client import is_client
 from .contact_references import remove_unused_contact
 from .controllers import IncomingHTTP, current
-from .people import SEAT, Configuration, has_group, is_seat, production_id
+from .people import Configuration, is_seat, production_id
 
 HOME = "/odoo/launchplane-home"
 CLIENT_HOME = "/release-reviews"
-OUR_GROUPS = ("base.group_system", "launchplane.group_director", "launchplane.group_staff", SEAT)
 
 
 class SignInRequest(Protocol):
@@ -50,7 +49,7 @@ class ProductionLogin(AuthentikOAuthLogin):
     @http.route()
     def web_client(self, s_action: str | None = None, **kwargs: object) -> http.Response:
         # Home is the Director's. A Client's own page is their releases.
-        if current.httprequest.path == HOME and current.session.uid and is_client(current.env(user=current.session.uid)):
+        if current.httprequest.path.rstrip("/") == HOME and current.session.uid and is_client(current.env(user=current.session.uid)):
             return http.Response(status=303, headers={"Location": CLIENT_HOME})
         return cast(WebRoot, super()).web_client(s_action=s_action, **kwargs)
 
@@ -77,7 +76,7 @@ class Users(models.Model):
     # Production signs in only accounts it already has. A Client the company names in Authentik gets one on the first visit.
     @property
     def _authentik_callback_mode(self) -> str | None:
-        return "provision" if self.env.context.get("launchplane_client_sign_in") else None  # pyright: ignore[reportUnknownMemberType]
+        return "provision" if self.env.context.get("launchplane_client_sign_in") else None  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
 
     def _check_credentials(self, credential: dict[str, Any], env: Any) -> dict[str, Any]:  # noqa: ANN401
         if is_seat(self.env(user=self, su=False)):
@@ -153,8 +152,8 @@ class Users(models.Model):
         account = self.with_context({"active_test": False}).search(linked)  # pyright: ignore[reportUnknownMemberType]
         if not account:
             return granted == client
-        env = account.env(user=account.ids[0], su=False)
-        return is_client(env) or (granted == client and not any(has_group(env, group) for group in OUR_GROUPS))
+        only_a_client = not (account["all_group_ids"] - client["all_implied_ids"])
+        return is_client(account.env(user=account.ids[0], su=False)) or (granted == client and only_a_client)
 
     def _is_client_signup(self, provider: int, validation: dict[str, Any]) -> bool:
         # noinspection PyUnresolvedReferences

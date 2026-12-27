@@ -22,6 +22,7 @@ from .requests import MoveRequest, as_request, readable_links, records, with_his
 
 
 class IncomingHTTP(Protocol):
+    path: str
     headers: Mapping[str, str]
     accept_mimetypes: MIMEAccept
     environ: MutableMapping[str, Any]
@@ -111,10 +112,10 @@ class Launchplane(http.Controller):
         env = current.env
         status = HTTPStatus.UNAUTHORIZED
         if current.session.uid and current.session.uid == env.uid:
-            if is_client(env) and not signed_in_lately(env.user):
-                return http.Response(status=status, headers=[("Cache-Control", "no-store")])
-            welcome = is_director(env) or is_client(env) or is_watch_viewer(env)
-            status = HTTPStatus.NO_CONTENT if welcome else HTTPStatus.FORBIDDEN
+            client = is_client(env)
+            if not client or signed_in_lately(env.user):
+                welcome = client or is_director(env) or is_watch_viewer(env)
+                status = HTTPStatus.NO_CONTENT if welcome else HTTPStatus.FORBIDDEN
         return http.Response(status=status, headers=[("Cache-Control", "no-store")])
 
     @http.route("/<any(running,requests):_collection>", type="http", auth="none", methods=["GET"], save_session=False)
