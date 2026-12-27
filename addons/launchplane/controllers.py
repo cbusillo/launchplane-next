@@ -1,8 +1,10 @@
 import json
+import re
 from collections.abc import Mapping, MutableMapping
 from datetime import UTC, datetime
 from functools import partial
 from http import HTTPStatus
+from pathlib import Path
 from typing import Any, Protocol, cast
 
 from odoo import api, http
@@ -18,6 +20,8 @@ from .boundary import HistoryChecks, history_for_request, process_secrets
 from .inventory import InventoryUnavailable, read_running
 from .people import is_director, is_watch_viewer
 from .requests import MoveRequest, as_request, readable_links, records, with_history
+
+RELEASE_REVISION = Path("/opt/project/revision")
 
 
 class IncomingHTTP(Protocol):
@@ -98,6 +102,18 @@ class Launchplane(http.Controller):
         if not product:
             raise NotFound()
         return http.Response(status=303, headers={"Location": product_form_path(env, product.ids[0])})
+
+    @http.route("/launchplane/release-status", type="http", auth="none", methods=["GET"], save_session=False)
+    def release_revision(self, revision: str = "") -> http.Response:
+        if revision != "1":
+            raise NotFound()
+        try:
+            found = RELEASE_REVISION.read_text().strip()
+        except OSError:
+            found = ""
+        if not re.fullmatch(r"[0-9a-f]{40}", found):
+            return http.Response("The serving revision could not be read.", status=HTTPStatus.SERVICE_UNAVAILABLE)
+        return http.Response(found, content_type="text/plain", headers={"Cache-Control": "no-store"})
 
     @http.route("/launchplane/session", type="http", auth="public", methods=["GET"], readonly=True, save_session=False)
     def check_session(self) -> http.Response:

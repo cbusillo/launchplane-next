@@ -71,6 +71,11 @@ def write_file(path: Path, content: str) -> None:
     temporary.replace(path)
 
 
+def legacy_revision_response(nginx: str, revision: str) -> str:
+    reply = 'if ($arg_revision = 1) { return 200 "@REVISION@"; }\n        return 200 "No release needs attention.";'
+    return nginx.replace("@REVISION_RESPONSE@", reply).replace("@REVISION@", revision)
+
+
 def refresh_release_status(installed: Path, template: Path, revision: str) -> str:
     location = re.compile(r"^ {4}location = /launchplane/release-status \{\n.*?^ {4}}$", re.MULTILINE | re.DOTALL)
     current = installed.read_text()
@@ -78,21 +83,17 @@ def refresh_release_status(installed: Path, template: Path, revision: str) -> st
     new = location.findall(template.read_text())
     if len(old) != 1 or len(new) != 1:
         raise SystemExit("Could not find one release status location in each production door configuration.")
-    return location.sub(lambda _: new[0].replace("@REVISION@", revision), current)
+    return location.sub(lambda _: legacy_revision_response(new[0], revision), current)
 
 
-def door_template(settings: Settings, revision: str) -> str:
+def door_template(settings: Settings) -> str:
     nginx = Path("production/door.conf").read_text()
-    return (
-        nginx.replace("@SITE@", https_host(settings["web_base_url"]))
-        .replace("@PROXY@", settings["proxy_address"])
-        .replace("@REVISION@", revision)
-    )
+    return nginx.replace("@SITE@", https_host(settings["web_base_url"])).replace("@PROXY@", settings["proxy_address"])
 
 
 def prepare(settings: Settings, revision: str, image: str, watch_slot: str = "") -> None:
     origin = settings["web_base_url"]
-    nginx = door_template(settings, revision)
+    nginx = legacy_revision_response(door_template(settings), revision)
     write_file(Path("private/production-sign-in.json"), json.dumps(settings))
     variables = {
         "COMPOSE_FILE": "compose.yaml:production/compose.yaml",
@@ -135,14 +136,16 @@ def render_ports(nginx: str, base: int) -> str:
     return nginx.replace("@LISTEN@", listen).replace("@WEB@", str(base + 8701)).replace("@SOCKET@", str(base + 8702))
 
 
-def render_control_door(installed_settings: Path, revision: str, proxy_port: int) -> str:
-    if not re.fullmatch(r"[0-9a-f]{40}", revision) or proxy_port not in TCP_PORTS:
-        reason = "Supply the serving revision and the installed loopback HTTPS port."
+def render_control_door(installed_settings: Path, proxy_port: int) -> str:
+    if proxy_port not in TCP_PORTS:
+        reason = "Supply the installed loopback HTTPS port."
         raise ValueError(reason)
     settings = read_settings(installed_settings.read_text())
     upstream = f"https://127.0.0.1:{proxy_port}"
+    revision = 'if ($arg_revision != 1) { return 200 "No release needs attention."; }' + f"\n        proxy_pass {upstream};"
     return (
-        render_ports(door_template(settings, revision), 0)
+        render_ports(door_template(settings), 0)
+        .replace("@REVISION_RESPONSE@", revision)
         .replace("http://127.0.0.1:8701", upstream)
         .replace("http://127.0.0.1:8702", upstream)
     )
@@ -154,13 +157,13 @@ if __name__ == "__main__":
         sys.exit()
     if sys.argv[1] == "--render-control-door":
         match sys.argv[2:]:
-            case [settings_file, serving_revision_arg, port]:
+            case [settings_file, port]:
                 try:
-                    sys.stdout.write(render_control_door(Path(settings_file), serving_revision_arg, int(port)))
+                    sys.stdout.write(render_control_door(Path(settings_file), int(port)))
                 except (OSError, *SETTINGS_ERRORS) as error:
                     sys.exit(f"Could not render the control sign-in door: {error}")
             case _:
-                sys.exit("Supply the installed sign-in file, serving revision and loopback HTTPS port.")
+                sys.exit("Supply the installed sign-in file and loopback HTTPS port.")
         sys.exit()
     try:
         requested_settings = read_settings(sys.argv[1])

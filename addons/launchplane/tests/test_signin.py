@@ -1,6 +1,8 @@
 import json
 import os
 from http import HTTPStatus
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 from unittest import TestCase
 from unittest.mock import patch
@@ -11,12 +13,26 @@ from odoo.exceptions import AccessDenied
 from odoo.tests import HttpCase, TransactionCase
 from requests import Session
 
+from .. import controllers
+
 
 class TestProductionRoot(HttpCase):
     def test_signed_out_backend_root_answers_without_leaving_the_candidate(self) -> None:
         with patch.dict(os.environ, {"PLATFORM_INSTANCE": "prod"}):
             response = self.url_open("/", allow_redirects=False)  # pyright: ignore[reportUnknownMemberType]
         self.assertEqual(response.status_code, HTTPStatus.UNAUTHORIZED)
+
+    def test_release_status_reads_the_revision_from_the_serving_build(self) -> None:
+        with TemporaryDirectory() as fixture:
+            revision = Path(fixture) / "revision"
+            expected = "0123456789abcdef" * 2 + "01234567"
+            with patch.object(controllers, "RELEASE_REVISION", revision):
+                missing = self.url_open("/launchplane/release-status?revision=1")
+                revision.write_text(expected + "\n")
+                answer = self.url_open("/launchplane/release-status?revision=1")
+        self.assertEqual(missing.status_code, HTTPStatus.SERVICE_UNAVAILABLE)
+        self.assertEqual(answer.status_code, HTTPStatus.OK)
+        self.assertEqual(answer.text, expected)
 
 
 class TestClientSignin(TransactionCase):

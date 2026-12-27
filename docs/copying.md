@@ -10,14 +10,14 @@ When a merge is interrupted, leave the site behind the back-soon page. The reque
 
 Finish any legacy control release and [disable its timer](../README.md#release-production-launchplane) before adopting the standard lane layout. The shared move runs on the control site’s host. The adopted NGINX door must forward its application, session, event and WebSocket requests to the control proxy. The legacy Compose door still targets the legacy app. The control host uses `TraefikProxy.on_control` to start or recreate a loopback-only HTTPS listener. Confirm the adopted NGINX door reaches the same instance before enabling self-release. The host uses the installed NGINX release-status directory. NGINX stays in maintenance while PostgreSQL refuses application connections and the switched route answers the database-free `/web/health` check. The candidate already passed its data and attachment checks on plain files before the switch. If that check fails, Launchplane verifies that no application connection got through before it checks the earlier build on current data. If either proof fails, the site stays in maintenance and the request names the control administrator. [Control rollback decision](https://github.com/cbusillo/launchplane-next/issues/418#issuecomment-7806968634)
 
-From the installed `deploy/odoo` directory, render the door using the observed serving revision and control proxy port.
+From the installed `deploy/odoo` directory, render the door using the installed control proxy port.
 
 ```sh
 python3 production/settings.py --render-control-door private/production-sign-in.json \
-    "$serving_revision" "$proxy_port" > "$candidate_door"
+    "$proxy_port" > "$candidate_door"
 ```
 
-The render keeps the installed sign-in settings and sends the application, session checks, event intake and WebSockets to the same loopback proxy. Before replacing the running configuration, validate the candidate with NGINX and keep the prior door configuration for the return. Check HTTP access, Authentik's callback address and a signed-in WebSocket through the new door.
+The render keeps the installed sign-in settings and sends the application, session checks, event intake and WebSockets to the same loopback proxy. A revision read also goes through that proxy to the serving build. Before replacing the running configuration, validate the candidate with NGINX and keep the prior door configuration for the return. Check HTTP access, Authentik's callback address and a signed-in WebSocket through the new door.
 
 The copy uses the production host's scoped Proxmox token for the LXC snapshot and PBS backup. Release work checks both visible storage jobs and the bound guest's lock while the site stays open. The guest lock also covers a scheduled backup run by another account. Proxmox arbitrates concurrent backup starts. If the guest lock remains, the release names the lock for the storage operator to check. If storage forces the site to reopen before the merge, Launchplane takes a fresh PBS backup and snapshot on retry. Recheck the overlay on a disposable guest after upgrading Proxmox and before using it for another release. Use the full-size proof for the product's expected back-soon window. [Overlay and recheck decision](https://github.com/cbusillo/direction/issues/194#issuecomment-7488325696)
 
