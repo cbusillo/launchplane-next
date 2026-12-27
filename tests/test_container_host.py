@@ -805,26 +805,38 @@ def test_a_server_whose_logins_cannot_be_read_is_read_with_why_and_never_as_havi
     assert 'database "app" does not exist' in server.unheld_logins.why
 
 
-def test_slow_storage_round_trips_leave_time_to_read_the_database(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    docker = RecordingDocker()
-    host = ContainerHost(docker.as_client(), "test", storage_root=str(storage.DATA), restricted=True)
+@pytest.mark.parametrize("restricted", [True, False])
+def test_slow_storage_round_trips_leave_time_to_read_the_database(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, restricted: bool
+) -> None:
     start = time.monotonic()
-    host.inventory_deadline = start + INVENTORY_SECONDS
     budget = INVENTORY_SECONDS - container_host.ADDRESS_CHECK_RESERVE_SECONDS
     elapsed = 0.0
     late_probe = Event()
 
-    def read_storage(_client: object, _container: str, command: list[str]) -> CommandResult:
+    def read_storage(arguments: list[str]) -> str:
         nonlocal elapsed
         elapsed += budget * 0.6
-        action, _, *arguments = command[3:]
+        action, _, *details = arguments
         captured = StringIO()
         with redirect_stdout(captured):
-            overlay_copy.main([action, str(tmp_path), *arguments])
-        return CommandResult(0, captured.getvalue().strip())
+            overlay_copy.main([action, str(tmp_path), *details])
+        return captured.getvalue().strip()
+
+    def read_command(_client: object, _container: str, command: list[str]) -> CommandResult:
+        return CommandResult(0, read_storage(command[3:]))
+
+    def run_on(_client: object, _address: str, _task: str, *arguments: str) -> str:
+        return read_storage(list(arguments))
+
+    monkeypatch.setattr(storage, "run_on", run_on)
+    monkeypatch.setattr(storage, "command_by_name", read_command)
+    host = ContainerHost(RecordingDocker().as_client(), "test", storage_root=str(storage.DATA), restricted=restricted)
+    if restricted:
+        host.inventory_deadline = start + INVENTORY_SECONDS
 
     def ask_database(database: DataSetDatabase, _held: set[str]) -> DataSetDatabase:
-        if elapsed >= budget:
+        if restricted and elapsed >= budget:
             late_probe.wait(timeout=1)
         return database.model_copy(update={"accepts_connections": True, "unheld_logins": ()})
 
@@ -864,10 +876,10 @@ def test_slow_storage_round_trips_leave_time_to_read_the_database(tmp_path: Path
     monkeypatch.setattr(container_host, "time", SimpleNamespace(monotonic=lambda: start + elapsed))
     monkeypatch.setattr(container_host, "on_host_from", Mock(return_value=OnHost([], [], [serving, unowned, copied])))
     monkeypatch.setattr(host, "list_marked", Mock(side_effect=[[], {"Volumes": volumes}]))
-    monkeypatch.setattr(storage, "command_by_name", read_storage)
     monkeypatch.setattr(host, "asked", ask_database)
     try:
-        serving_read, unowned_read, copy_read = host.read().data_sets
+        reading = host.read() if restricted else host.read_for_move(("shop", "testing"))
+        serving_read, unowned_read, copy_read = reading.data_sets
     finally:
         late_probe.set()
 
@@ -875,6 +887,10 @@ def test_slow_storage_round_trips_leave_time_to_read_the_database(tmp_path: Path
     assert copy_read.storage_ready and copy_read.overlay_state == "mounted" and copy_read.testing_copy
     assert serving_read.databases[0].accepts_connections
     assert serving_read.databases[0].unheld_logins == ()
+    assert elapsed < budget
+    (tmp_path / "serving" / "owner").write_text("another/testing")
+    [changed] = host.read_storage([serving], {"Volumes": volumes})
+    assert not changed.storage_ready and changed.storage_error is None
 
 
 @pytest.mark.parametrize("failure", ["invalid receipt", "unread folder", "invalid merge receipt"])
@@ -925,9 +941,8 @@ def test_one_unread_folder_keeps_the_other_storage_observation(
     assert healthy.storage_ready and healthy.storage_error is None
 
 
-@pytest.mark.parametrize("batched", [True, False])
 def test_bed_storage_loss_marks_one_folder_unread_and_only_pauses_its_reread(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, batched: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     host = ContainerHost(RecordingDocker().as_client(), "test", storage_root=str(storage.DATA), restricted=True)
     items = [
@@ -938,9 +953,7 @@ def test_bed_storage_loss_marks_one_folder_unread_and_only_pauses_its_reread(
     for item in items:
         device = storage.DATA / item.data_set / "plain" / "database"
         options[item.data_set] = {"type": "none", "o": "bind", "device": str(device)}
-    owner = "shop/testing"
-    seen = overlay_copy.FolderRead(owner, None, "") if batched else None
-    monkeypatch.setattr(storage.Storage, "owner", Mock(return_value=owner))
+    seen = overlay_copy.FolderRead("shop/testing", None, "")
     monkeypatch.setattr(holds, "HOLDS", tmp_path)
     monkeypatch.setattr(odoo_probe, "pause", holds.consume)
     target = "testing.shop.test"

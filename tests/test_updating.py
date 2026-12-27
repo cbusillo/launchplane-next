@@ -56,12 +56,14 @@ from launchplane.instance import (
 from launchplane.judge import Condition, Work
 from launchplane.legacy_import import LEGACY_SOURCE
 from launchplane.odoo import DestinationCheck, Odoo, ProductionJobs
+from launchplane.overlay_copy import FolderRead
 from launchplane.plan import FreshNames, Move, lane_data_set
 from launchplane.product import BackgroundService, Database, Product
 from launchplane.proxy import CheckFailed, kind_check_failure
 from launchplane.record import RELEASE_HELD, RELEASE_HOLD_CHANGED, Event, Kept, Reply, Stands
 from launchplane.sizing import MIB, Limit, WebSize
 from launchplane.steps import CloneDataSet, Outcome, Stop, Update
+from launchplane.storage import snapshot_record
 from launchplane.telling import BOT_RESTART_REFUSED, CHECK_SAVED_FIELDS, EARLIER_CHECK, EARLIER_PROBLEM, NOBODY, Witness
 from launchplane.test_settings import TestingPolicy as Policy
 from launchplane.worker import Worker, failed_bot_restarts
@@ -2167,15 +2169,24 @@ def restored_lane(monkeypatch: pytest.MonkeyPatch, lane: str = "testing") -> tup
     source = "refresh-1" if lane == "testing" else "preview-1"
     lanes, proxy, old = serving(BUILD_A.model_copy(update={"lane": lane}), source)
     host = ContainerHost(Mock(), "scratch")
-    storage = Mock()
-    storage.overlay.return_value = "plain"
-    storage.restored_snapshot.side_effect = {source: Mock()}.get
-    host.storage = storage
+    facts = BackupFacts(
+        product=BUILD_A.product,
+        lane="production",
+        data_set="original",
+        generation=EARLIER,
+        build=BUILD_A.build,
+        settings_revision="fixture",
+        files=True,
+    )
+    receipt = snapshot_record(Snapshot("original", "123", datetime.now(UTC), facts))
     monkeypatch.setattr(host, "volumes_match", Mock(return_value=True))
 
     def inspect(pair: DataSet) -> DataSet:
         found = proxy.host.data_sets[pair.data_set]
-        return host.read_folder_data(found, {}) if found.copy_of and found.storage_ready else found
+        if not found.copy_of or not found.storage_ready:
+            return found
+        observed = FolderRead("", "plain", receipt if found.copy_of == source else "")
+        return host.read_folder_data(found, {}, observed)
 
     monkeypatch.setattr(proxy.host, "inspect_data", inspect)
     return lanes, proxy, old
