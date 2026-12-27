@@ -113,6 +113,7 @@ from .store import (
 )
 
 REVIEW_LIMIT = 4000
+ANSWERS = ("accept", "reject", "release_now")
 CHECKING_REVIEW = "Checking the release review."
 CHECKING_ON_FRESH_DATA = "Checking it on fresh data first."
 REVIEW_WINDOW = timedelta(hours=24)
@@ -1740,13 +1741,16 @@ def finished_line(review: ReleaseReview, move: MoveRequest) -> str:
     return f"Live since {since}." if is_serving_release(move) else ""
 
 
+def waits_for_us(move: MoveRequest) -> bool:
+    return bool(move.needs_operator or who_acts(move.next_actor))
+
+
 def under_way_line(review: ReleaseReview, move: MoveRequest) -> str:
     if waits_for_release_window(move) and isinstance(move.retry_at, datetime):
         return f"Goes live {client_time(review['client_id'], move.retry_at)}."
     if move["blocked_by_id"]:
         return "Waiting its turn."
-    needs_us = move.needs_operator or who_acts(move.next_actor)
-    now = "Waiting for us." if needs_us else "Going back now." if review.decision == "reject" else "Going live now."
+    now = "Waiting for us." if waits_for_us(move) else "Going back now." if review.decision == "reject" else "Going live now."
     return f"{now} {closed_since(review, move)}".strip()
 
 
@@ -1802,7 +1806,7 @@ def releases_to_bring_forward(reviews: ReleaseReview, actor: int, now: datetime)
     return times
 
 
-def render_review(*, number: int | None = None, reply: Reply | None = None) -> http.Response:
+def render_review(*, number: int | None = None, reply: Reply | None = None, answer: str = "") -> http.Response:
     browser_session()
     reviews = review_for(current.env, number) if number is not None else client_reviews(current.env)
     body = reply.body if reply and isinstance(reply.body, dict) else {}
@@ -1810,14 +1814,16 @@ def render_review(*, number: int | None = None, reply: Reply | None = None) -> h
     shown = [
         row
         for row in reviews
-        if (number is not None and row.decision) or row._is_current() or went_back_lately(row, now)  # pyright: ignore[reportPrivateUsage]
+        if answer or (number is not None and row.decision) or row._is_current() or went_back_lately(row, now)  # pyright: ignore[reportPrivateUsage]
     ]
     pending = [row for row in shown if not row.decision]
     contact = product_report_link(pending[0]["product_id"]) if pending and body.get("incident_reported") is True else ""
     release_now_times = releases_to_bring_forward(reviews, current.env.uid, now.replace(tzinfo=None))
     shown.extend(row for row in reviews if row.id in release_now_times and row not in shown)
     schedules = {row.id: release_schedule(row, now) for row in pending}
-    readiness = {} if contact else {row.id: shown_status(row) for row in pending}
+    # A window opens at once. The answer itself reads the servers before it counts.
+    read_status = partial(review_wait, env=current.env) if answer else shown_status
+    readiness = {} if contact else {row.id: read_status(row) or {} for row in pending}
     refusals = {
         number: client_release_message(reading.get("error"), reading.get("next_actor")) for number, reading in readiness.items()
     }
@@ -1831,6 +1837,15 @@ def render_review(*, number: int | None = None, reply: Reply | None = None) -> h
     decided = {row.id: decision_request(row) for row in shown if row.decision}
     context = {
         "reviews": shown,
+        "answer": answer,
+        "answered": bool(reply) and reply.status < HTTPStatus.BAD_REQUEST,
+        "own_window": bool(answer),
+        "early": {
+            row.id
+            for row in pending
+            if not row.temporary_hotfix
+            and (row.id in release_times or (row["client_id"]["launchplane_release_calendar_id"] and schedules[row.id] is None))
+        },
         "changes": {row.ids[0]: bullets(f"{note.title}\n{note.summary}") for row in shown if (note := release_note(row))},
         "adoption_pauses": {
             row.id: round(Adoption.model_validate(raw).pause_seconds, 1)
@@ -1872,8 +1887,11 @@ def render_review(*, number: int | None = None, reply: Reply | None = None) -> h
         "with_data": {row.id for row in shown if product_description(row["product_id"].sudo()["description"]).database},
         "review_limit": REVIEW_LIMIT,
     }
-    response = request.render("launchplane.release_review_page", context, status=reply.status if reply else 200)  # pyright: ignore[reportUnknownMemberType]
+    page = "launchplane.release_window" if answer else "launchplane.release_review_page"
+    response = request.render(page, context, status=reply.status if reply else 200)  # pyright: ignore[reportUnknownMemberType]
     response.headers["Cache-Control"] = "no-store"
+    # A Testing site shares the Client's browser, so it must not be able to lay its own page over these buttons.
+    response.headers["X-Frame-Options"] = "DENY"
     return response
 
 
@@ -1902,7 +1920,7 @@ class ReleaseReviews(http.Controller):
             )
 
     @http.route("/release-reviews/<int:number>/decision", type="http", auth="user", methods=["POST"], csrf=True)
-    def decision(self, number: int, **values: JsonValue) -> http.Response:
+    def decision(self, number: int, window: str = "", **values: JsonValue) -> http.Response:
         browser_session()
         try:
             reply = call_operation(current.env, "release_decision", values | {"number": number}, seconds=45)
@@ -1914,7 +1932,7 @@ class ReleaseReviews(http.Controller):
                 return request.redirect("/release-reviews", code=303)  # pyright: ignore[reportUnknownMemberType]
             current.env.cr.rollback()
             try:
-                return render_review(number=number, reply=reply)
+                return render_review(number=number, reply=reply, answer=window if window in ANSWERS else "")
             except NotFound:
                 return unavailable_release()
         response = json_response(body, HTTPStatus(reply.status))

@@ -7,6 +7,78 @@
     <menuitem id="menu_release_reviews" parent="menu_launchplane" action="action_release_reviews"
               groups="group_client,group_director,base.group_system" sequence="3"/>
 
+    <template id="release_answer" name="Answer a release">
+        <t t-set="moving" t-value="row.id in adoption_pauses"/>
+        <t t-set="pause" t-value="release_pauses.get(row.id, 0)"/>
+        <t t-set="offline">
+            <t t-if="moving">Your site moves to our new system. It is offline for longer than <t t-out="adoption_pauses[row.id]"/> seconds.
+                Once the new site opens, we can’t go back to the old one.</t>
+            <t t-elif="pause"><t t-out="'The bot' if row.id in bots else 'The site'"/> is offline briefly,
+                <time t-att-datetime="'PT%sS' % pause"><t t-out="pause"/> <t t-out="'second' if pause == 1 else 'seconds'"/></time> last time.</t>
+            <t t-else="" t-out="offline_lines[row.id]"/>
+        </t>
+        <t t-set="any_time" t-value="row.client_id.launchplane_release_any_time"/>
+        <t t-set="has_hours" t-value="bool(row.client_id.launchplane_release_calendar_id)"/>
+        <t t-set="no_window" t-value="row.id in release_schedules and has_hours and release_schedules[row.id] is None"/>
+        <t t-set="hotfix" t-value="row.temporary_hotfix"/>
+        <form method="post" t-attf-action="/release-reviews/#{row.id}/decision">
+            <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
+            <input t-if="own_window" type="hidden" name="window" t-att-value="answer"/>
+            <input t-if="answer == 'release_now' and row.decision" type="hidden" name="scheduled" t-att-value="requests[row.id]"/>
+            <div class="modal-header">
+                <h3 t-attf-id="#{answer.replace('_', '-')}-title-#{row.id}" class="modal-title h5">
+                    <t t-if="answer == 'release_now'">Release it now?</t>
+                    <t t-else=""><t t-out="'Reject' if answer == 'reject' else 'Keep' if hotfix else 'Accept'"/> this version?</t>
+                </h3>
+            </div>
+            <div class="modal-body">
+                <t t-if="answer == 'accept'">
+                    <p t-if="hotfix">It stays live.</p>
+                    <t t-else="">
+                        <p t-if="no_window">No time outside business hours in the next 15 days. Ask us to check your hours.</p>
+                        <p t-else="">
+                            <t t-if="row.id in release_times">Goes live
+                                <time t-att-datetime="release_schedules[row.id].isoformat(timespec='seconds')" t-out="release_times[row.id]"/>.</t>
+                            <t t-elif="has_hours or any_time">Goes live as soon as you accept.</t>
+                            <t t-else="">Goes live as soon as you accept, even during your workday.</t>
+                            <t t-out="offline"/>
+                        </p>
+                        <p t-if="not (has_hours or any_time)">To wait until you close, ask us to set your business hours.
+                            <a t-if="request.env.is_system()" t-attf-href="/odoo/res.partner/#{row.client_id.id}">Set hours</a></p>
+                    </t>
+                </t>
+                <p t-elif="answer == 'release_now'"><t t-out="'Starts' if row.decision else 'Accepts it and starts'"/> right away. <t t-out="offline"/></p>
+                <p t-elif="hotfix">Goes back right away to the version you accepted before. <t t-if="row.id in with_data">Your data stays.</t> <t t-out="offline_lines[row.id]"/></p>
+                <t t-if="answer != 'accept'">
+                    <label class="form-label" t-attf-for="#{answer}-reason-#{row.id}" t-out="'What’s wrong?' if answer == 'reject' else 'Reason'"/>
+                    <textarea class="form-control" name="reason" t-attf-id="#{answer}-reason-#{row.id}" rows="3" t-att-maxlength="review_limit" required="required"/>
+                </t>
+            </div>
+            <div class="modal-footer justify-content-start gap-2">
+                <button class="btn btn-primary" name="decision" t-att-value="answer" t-att-disabled="answer == 'accept' and no_window and not hotfix"
+                        t-out="{'accept': 'Keep' if hotfix else 'Accept', 'reject': 'Reject', 'release_now': 'Release now'}[answer]"/>
+                <a class="btn btn-secondary" role="button" data-lp-dialog="close" t-attf-href="#review-#{row.id}">Cancel</a>
+                <a t-if="own_window and answer == 'accept' and row.id in early" class="btn btn-secondary ms-auto" t-attf-href="/release-reviews/#{row.id}/release_now">Release now</a>
+            </div>
+        </form>
+    </template>
+
+    <template id="release_window" name="Answer a release in its own window">
+        <t t-call="web.frontend_layout" no_header="True" no_footer="True">
+            <main t-foreach="reviews" t-as="row" class="lp_release_review lp_window" t-att-data-answered="answered">
+                <script defer="defer" src="/launchplane/static/src/release_review.js"/>
+                <t t-set="refusal" t-value="(reject_refusals if answer == 'reject' else refusals).get(row.id)"/>
+                <div t-if="row.decision or error or refusal" class="modal-body" role="status">
+                    <strong t-if="row.decision" t-field="row.decision"/>
+                    <p t-out="error or refusal or outcomes.get(row.id)"/>
+                    <a t-if="contact" class="btn btn-secondary" t-att-href="contact">Contact us</a>
+                    <a class="btn btn-secondary" role="button" data-lp-dialog="close" href="#">Close</a>
+                </div>
+                <t t-if="not row.decision and not refusal and not contact" t-call="launchplane.release_answer"/>
+            </main>
+        </t>
+    </template>
+
     <template id="release_review_page" name="Release review">
         <t t-call="portal.frontend_layout">
             <div class="lp_release_review container py-4" t-att-data-under-way="under_way">
@@ -23,14 +95,6 @@
                 <noscript t-if="under_way"><a href="/release-reviews">Check again</a></noscript>
                 <section t-foreach="reviews" t-as="row" t-attf-id="review-#{row.id}" class="mb-4">
                     <t t-set="moving" t-value="row.id in adoption_pauses"/>
-                    <t t-set="pause" t-value="release_pauses.get(row.id, 0)"/>
-                    <t t-set="offline">
-                        <t t-if="moving">Your site moves to our new system. It is offline for longer than <t t-out="adoption_pauses[row.id]"/> seconds.
-                            Once the new site opens, we can’t go back to the old one.</t>
-                        <t t-elif="pause"><t t-out="'The bot' if row.id in bots else 'The site'"/> is offline briefly,
-                            <time t-att-datetime="'PT%sS' % pause"><t t-out="pause"/> <t t-out="'second' if pause == 1 else 'seconds'"/></time> last time.</t>
-                        <t t-else="" t-out="offline_lines[row.id]"/>
-                    </t>
                     <h2 class="h4" t-field="row.product_id.display_name"/>
                     <div class="lp_box border rounded overflow-hidden mb-2">
                         <div class="border-start border-3 border-primary p-3">
@@ -59,94 +123,29 @@
                                     </form>
                                 </div>
                                 <dialog t-if="scheduled_at" t-attf-id="release-now-#{row.id}" t-attf-aria-labelledby="release-now-title-#{row.id}">
-                                    <form method="post" t-attf-action="/release-reviews/#{row.id}/decision">
-                                        <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
-                                        <input type="hidden" name="scheduled" t-att-value="requests[row.id]"/>
-                                        <div class="modal-header"><h3 t-attf-id="release-now-title-#{row.id}" class="modal-title h5">Release it now?</h3></div>
-                                        <div class="modal-body">
-                                            <p>Starts right away. <t t-out="offline"/></p>
-                                            <label class="form-label" t-attf-for="release-now-reason-#{row.id}">Reason</label>
-                                            <textarea class="form-control" name="reason" t-attf-id="release-now-reason-#{row.id}" rows="3" t-att-maxlength="review_limit" required="required"/>
-                                        </div>
-                                        <div class="modal-footer justify-content-start gap-2">
-                                            <button class="btn btn-primary" name="decision" value="release_now">Release now</button>
-                                            <a class="btn btn-secondary" role="button" data-lp-dialog="close" t-attf-href="#review-#{row.id}">Cancel</a>
-                                        </div>
-                                    </form>
+                                    <t t-call="launchplane.release_answer" answer="'release_now'"/>
                                 </dialog>
                             </t>
                             <t t-else="">
                                 <p t-if="refusals.get(row.id)" role="alert" t-out="refusals[row.id]"/>
                                 <p t-if="reject_refusals.get(row.id)" role="alert" t-out="reject_refusals[row.id]"/>
                                 <t t-set="ready" t-value="not contact and not refusals.get(row.id)"/>
-                                <t t-set="any_time" t-value="row.client_id.launchplane_release_any_time"/>
-                                <t t-set="has_hours" t-value="bool(row.client_id.launchplane_release_calendar_id)"/>
-                                <t t-set="no_window" t-value="has_hours and release_schedules[row.id] is None"/>
-                                <t t-set="scheduled" t-value="row.id in release_times"/>
-                                <t t-set="early" t-value="(scheduled or no_window) and not row.temporary_hotfix"/>
                                 <div class="d-flex flex-wrap gap-2">
                                     <a t-if="ready" class="btn btn-primary" role="button" data-lp-dialog="open" t-attf-href="#accept-#{row.id}"
                                        t-out="'Keep' if row.temporary_hotfix else 'Accept'"/>
                                     <button t-else="" class="btn btn-primary" name="decision" value="accept" disabled="disabled"
                                             t-out="'Keep' if row.temporary_hotfix else 'Accept'"/>
                                     <a t-if="not reject_refusals.get(row.id)" class="btn btn-secondary" role="button" data-lp-dialog="open" t-attf-href="#reject-#{row.id}">Reject</a>
-                                    <a t-if="ready and early" class="btn btn-secondary" role="button" data-lp-dialog="open" t-attf-href="#release-now-#{row.id}">Release now</a>
+                                    <a t-if="ready and row.id in early" class="btn btn-secondary" role="button" data-lp-dialog="open" t-attf-href="#release-now-#{row.id}">Release now</a>
                                 </div>
                                 <dialog t-if="ready" t-attf-id="accept-#{row.id}" t-attf-aria-labelledby="accept-title-#{row.id}">
-                                    <form method="post" t-attf-action="/release-reviews/#{row.id}/decision">
-                                        <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
-                                        <div class="modal-header"><h3 t-attf-id="accept-title-#{row.id}" class="modal-title h5" t-out="'Keep this version?' if row.temporary_hotfix else 'Accept this version?'"/></div>
-                                        <div class="modal-body">
-                                            <p t-if="row.temporary_hotfix">It stays live.</p>
-                                            <t t-else="">
-                                                <p t-if="no_window">No time outside business hours in the next 15 days. Ask us to check your hours.</p>
-                                                <p t-else="">
-                                                    <t t-if="scheduled">Goes live
-                                                        <time t-att-datetime="release_schedules[row.id].isoformat(timespec='seconds')" t-out="release_times[row.id]"/>.</t>
-                                                    <t t-elif="has_hours or any_time">Goes live as soon as you accept.</t>
-                                                    <t t-else="">Goes live as soon as you accept, even during your workday.</t>
-                                                    <t t-out="offline"/>
-                                                </p>
-                                                <p t-if="not (has_hours or any_time)">To wait until you close, ask us to set your business hours.
-                                                    <a t-if="request.env.is_system()" t-attf-href="/odoo/res.partner/#{row.client_id.id}">Set hours</a></p>
-                                            </t>
-                                        </div>
-                                        <div class="modal-footer justify-content-start gap-2">
-                                            <button class="btn btn-primary" name="decision" value="accept" t-att-disabled="no_window and not row.temporary_hotfix"
-                                                    t-out="'Keep' if row.temporary_hotfix else 'Accept'"/>
-                                            <a class="btn btn-secondary" role="button" data-lp-dialog="close" t-attf-href="#review-#{row.id}">Cancel</a>
-                                        </div>
-                                    </form>
+                                    <t t-call="launchplane.release_answer" answer="'accept'"/>
                                 </dialog>
-                                <dialog t-if="ready and early" t-attf-id="release-now-#{row.id}" t-attf-aria-labelledby="release-now-title-#{row.id}">
-                                    <form method="post" t-attf-action="/release-reviews/#{row.id}/decision">
-                                        <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
-                                        <div class="modal-header"><h3 t-attf-id="release-now-title-#{row.id}" class="modal-title h5">Release it now?</h3></div>
-                                        <div class="modal-body">
-                                            <p>Accepts it and starts right away. <t t-out="offline"/></p>
-                                            <label class="form-label" t-attf-for="release-now-reason-#{row.id}">Reason</label>
-                                            <textarea class="form-control" name="reason" t-attf-id="release-now-reason-#{row.id}" rows="3" t-att-maxlength="review_limit" required="required"/>
-                                        </div>
-                                        <div class="modal-footer justify-content-start gap-2">
-                                            <button class="btn btn-primary" name="decision" value="release_now">Release now</button>
-                                            <a class="btn btn-secondary" role="button" data-lp-dialog="close" t-attf-href="#review-#{row.id}">Cancel</a>
-                                        </div>
-                                    </form>
+                                <dialog t-if="ready and row.id in early" t-attf-id="release-now-#{row.id}" t-attf-aria-labelledby="release-now-title-#{row.id}">
+                                    <t t-call="launchplane.release_answer" answer="'release_now'"/>
                                 </dialog>
                                 <dialog t-if="not reject_refusals.get(row.id)" t-attf-id="reject-#{row.id}" t-attf-aria-labelledby="reject-title-#{row.id}">
-                                    <form method="post" t-attf-action="/release-reviews/#{row.id}/decision">
-                                        <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
-                                        <div class="modal-header"><h3 t-attf-id="reject-title-#{row.id}" class="modal-title h5">Reject this version?</h3></div>
-                                        <div class="modal-body">
-                                            <p t-if="row.temporary_hotfix">Goes back right away to the version you accepted before. <t t-if="row.id in with_data">Your data stays.</t> <t t-out="offline_lines[row.id]"/></p>
-                                            <label class="form-label" t-attf-for="reject-reason-#{row.id}">What’s wrong?</label>
-                                            <textarea class="form-control" name="reason" t-attf-id="reject-reason-#{row.id}" rows="3" t-att-maxlength="review_limit" required="required"/>
-                                        </div>
-                                        <div class="modal-footer justify-content-start gap-2">
-                                            <button class="btn btn-primary" name="decision" value="reject">Reject</button>
-                                            <a class="btn btn-secondary" role="button" data-lp-dialog="close" t-attf-href="#review-#{row.id}">Cancel</a>
-                                        </div>
-                                    </form>
+                                    <t t-call="launchplane.release_answer" answer="'reject'"/>
                                 </dialog>
                             </t>
                         </div>

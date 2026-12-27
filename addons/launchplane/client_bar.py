@@ -7,7 +7,7 @@ from http import HTTPStatus
 from typing import Any, Final
 from urllib.parse import urlencode
 
-from odoo import api, fields, http, models
+from odoo import api, http, models
 from odoo.tools.misc import hash_sign, verify_hash_signed  # pyright: ignore[reportUnknownVariableType]
 from werkzeug.exceptions import NotFound
 
@@ -19,7 +19,15 @@ from .backup_work import never_switched
 from .controllers import current, json_response
 from .home import fresh_observation, latest_public_checks, production_targets, same_target
 from .merges import without_form_words
-from .release_reviews import browser_session, render_review, review_for, unavailable_release
+from .release_reviews import (
+    ANSWERS,
+    browser_session,
+    is_serving_release,
+    render_review,
+    review_for,
+    unavailable_release,
+    waits_for_us,
+)
 from .release_start import is_unchanged
 from .requests import MoveRequest, records
 from .reviews import ReleaseReview
@@ -64,15 +72,9 @@ def is_answering_since(product: models.BaseModel, moment: datetime) -> bool:
     return isinstance(checked, datetime) and checked >= moment and fresh_observation(checked, datetime.now(UTC))
 
 
-def is_followed(row: MoveRequest) -> bool:
-    place = [("product_id", "=", row["product_id"].id), ("lane", "=", "production"), ("id", ">", row.ids[0])]
-    started = [("stands", "in", [Stands.WORKING.value, Stands.DONE.value, Stands.FAILED.value])]
-    return bool(row.search_count(fields.Domain(place) & fields.Domain(started), limit=1))
-
-
 def finished_stage(row: MoveRequest) -> tuple[str, datetime | None]:
     ended = row.ended_at
-    if not isinstance(ended, datetime) or is_followed(row):
+    if not isinstance(ended, datetime) or not is_serving_release(row):
         return ENDED
     answering = is_answering_since(row["product_id"], ended)
     if row.stands == Stands.FAILED:
@@ -94,7 +96,7 @@ def accepted_stage(review: ReleaseReview) -> tuple[str, datetime | None]:
     if row.next_actor == "Release window" and isinstance(row.retry_at, datetime):
         on_time = row.retry_at.replace(tzinfo=UTC) > datetime.now(UTC) and not row["product_id"]["releases_held"]
         return ("scheduled", row.retry_at) if on_time else ("waiting", None)
-    return ("going" if row.stands == Stands.WORKING and not row.wait_reason else "waiting"), None
+    return ("waiting" if waits_for_us(row) or row["blocked_by_id"] else "going"), None
 
 
 def release_stage(review: ReleaseReview) -> tuple[str, datetime | None]:
@@ -123,14 +125,17 @@ def describe_release(review: ReleaseReview, own_origin: str) -> dict[str, Any]:
     stage, at = release_stage(review)
     if stage == "ended":
         return {"version": ANSWER_VERSION, "stage": stage}
+    page = f"{own_origin}/release-reviews/{review.ids[0]}"
     return {
         "version": ANSWER_VERSION,
+        "review": review.ids[0],
         "stage": stage,
         "says": SAYS[stage],
         "at": at.replace(tzinfo=UTC).isoformat() if at else None,
         # Testing can move on once the release is accepted, so the changes are listed only while they can be tried there.
         "changes": list_changes(review) if stage == "ready" else [],
-        "window": f"{own_origin}/release-reviews/{review.ids[0]}",
+        "accept": f"{page}/accept" if stage == "ready" else None,
+        "reject": f"{page}/reject" if stage == "ready" else None,
     }
 
 
@@ -158,11 +163,16 @@ class ClientBar(http.Controller):
         own_origin = str(review.env["ir.config_parameter"].get_str("web.base.url")).rstrip("/")  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownArgumentType]
         return allow_reader(json_response(describe_release(review, own_origin)), origin)
 
-    @http.route("/release-reviews/<int:number>", type="http", auth="user", methods=["GET"])
-    def window(self, number: int) -> http.Response:
+    @http.route(
+        ["/release-reviews/<int:number>", f"/release-reviews/<int:number>/<any({', '.join(ANSWERS)}):answer>"],
+        type="http",
+        auth="user",
+        methods=["GET"],
+    )
+    def window(self, number: int, answer: str = "") -> http.Response:
         browser_session()
         try:
-            return render_review(number=number)
+            return render_review(number=number, answer=answer)
         except NotFound:
             return unavailable_release()
 
