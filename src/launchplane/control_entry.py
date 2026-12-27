@@ -49,12 +49,6 @@ class ControlPermission(BaseModel, extra="forbid", frozen=True):
     cancelled: bool
 
 
-class PriorRequest(BaseModel, extra="forbid", frozen=True):
-    generation: str
-    build: str
-    original: str
-
-
 @dataclass(frozen=True)
 class InstalledControl:
     host: ContainerHost
@@ -139,41 +133,10 @@ def prepare(control: InstalledControl, publication: Publication, serving_revisio
         "working_image": image.id,
         "hostname": control.door.hostname,
     }
-    prior = control.request(original.container, "pending", {})
-    if prior:
-        request = PriorRequest.model_validate(prior)
-        if request.build != publication.build:
-            finish_before_maintenance(control, request, original)
     received = control.request(original.container, "begin", payload)
     handoff = ControlHandoff.model_validate(received["handoff"])
     save_control_file(STATE, handoff.model_dump_json())
     sys.stdout.write(f"Control release request {received['request']} is saved.\n")
-
-
-def finish_before_maintenance(control: InstalledControl, request: PriorRequest, original: RunningInstance) -> None:
-    gate = control.proxy.gate.verdict(ADDRESS, request.generation).verdict
-    if gate is not Verdict.NONE or request.original != original.container:
-        reason = "Read the earlier control request on its host before replacing it."
-        raise NeedsOperator(reason)
-    move = MoveResult(
-        product=PRODUCT,
-        lane="production",
-        build=request.build,
-        web_address=ADDRESS,
-        outcome=Outcome.NOT_UPDATED,
-        container_receiving_visitors=original.container,
-        data_set=original.data_set,
-        error="A newer qualified control build was requested before this move started.",
-    )
-    control.request(
-        original.container,
-        "finish",
-        {
-            "generation": request.generation,
-            "result": TypeAdapter(ControlResult).dump_python(ControlResult(move, None), mode="json"),
-            "verdict": gate,
-        },
-    )
 
 
 def backup_binding() -> GuestBackup:

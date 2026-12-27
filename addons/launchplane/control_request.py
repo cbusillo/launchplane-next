@@ -1,6 +1,6 @@
 from typing import NamedTuple
 
-from odoo import api, fields
+from odoo import api
 from odoo.orm.utils import SUPERUSER_ID
 from pydantic import JsonValue, TypeAdapter
 
@@ -157,16 +157,6 @@ def host_request(env: api.Environment, action: str, data: dict[str, JsonValue]) 
             hostname=TypeAdapter(str).validate_python(data["hostname"]),
         )
         return {"request": request.number, "handoff": handoff.model_dump(mode="json")}
-    if action == "pending":
-        active = records(env, MoveRequest).search(
-            active_lane_request_domain(PRODUCT, "production") & fields.Domain("asked_by", "=", CONTROL_ACTOR),
-            limit=1,
-        )
-        return (
-            {"generation": str(active.generation), "build": str(active.build), "original": str(active.release_original)}
-            if active
-            else {}
-        )
     generation = TypeAdapter(str).validate_python(data["generation"])
     row = control_request(env, generation)
     if action == "permission":

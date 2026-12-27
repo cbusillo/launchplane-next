@@ -397,24 +397,21 @@ class TestReleaseReviews(HttpCase):
     def test_control_release_finishes_the_original_request_after_a_lost_reply(self) -> None:
         original = self._serving_control()
         request = control_request.begin_control_request(self.store, self.env, original, BUILD, 22)
-        response = control_request.host_request(
-            self.env,
-            "begin",
-            {
-                "original": original.model_dump(mode="json") | {"settings_revision": original.settings_revision},
-                "run": 22,
-                "build": BUILD,
-                "working_image": "sha256:" + "c" * 64,
-                "hostname": "control.example.invalid",
-            },
-        )
+        payload = {
+            "original": original.model_dump(mode="json") | {"settings_revision": original.settings_revision},
+            "run": 22,
+            "build": BUILD,
+            "working_image": "sha256:" + "c" * 64,
+            "hostname": "control.example.invalid",
+        }
+        response = control_request.host_request(self.env, "begin", payload)
         self.assertIsInstance(response, dict)
         prepared = ControlHandoff.model_validate(cast(dict[str, object], response)["handoff"])
         self.assertEqual(prepared.generation, request.generation)
         self.assertEqual(prepared.original.settings_revision, original.settings_revision)
         self.assertEqual(control_request.begin_control_request(self.store, self.env, original, BUILD, 22), request)
         with cast(TestCase, self).assertRaises(Refused):
-            control_request.begin_control_request(self.store, self.env, original, BASELINE, 23)
+            control_request.host_request(self.env, "begin", payload | {"build": BASELINE, "run": 23})
         self.assertIsNone(self.store.take_up(request.number))
         self.assertNotIn(request.number, [entry.id for entry in self.store.next_up()])
         row = records(self.env, MoveRequest).browse(request.number)
@@ -468,10 +465,6 @@ class TestReleaseReviews(HttpCase):
         )
         self.assertEqual(row.error, reason)
         self.assertEqual(row.waiting_for, "Launchplane")
-        self.assertEqual(
-            control_request.host_request(self.env, "pending", {}),
-            {"generation": request.generation, "build": BUILD, "original": original.container},
-        )
         result = MoveResult(
             product=CONTROL_PRODUCT,
             lane="production",
@@ -492,7 +485,6 @@ class TestReleaseReviews(HttpCase):
         )
         self.assertEqual(closed, {"request": request.number})
         self.assertEqual(row.stands, Stands.CANCELLED)
-        self.assertEqual(control_request.host_request(self.env, "pending", {}), {})
 
     def test_control_move_reads_the_saved_hold_before_contacting_storage(self) -> None:
         original = self._serving_control()

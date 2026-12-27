@@ -103,8 +103,11 @@ def test_control_stop_behind_the_closed_door_keeps_the_failure_for_the_administr
     control = Mock()
     control.serving.side_effect = Waiting("The fixture door is closed.")
     reason = "The fixture could not remove the old container."
+    pending = Mock()
+    pending.handoff.finished = None
     with pytest.raises(NeedsOperator) as failure:
-        control_entry.terminal_stop(control, Mock(), Stopped(reason))
+        control_entry.terminal_stop(control, pending, Stopped(reason))
+    control.serving.assert_called_once_with()
     assert reason in str(failure.value)
 
 
