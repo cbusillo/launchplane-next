@@ -408,6 +408,35 @@ class TestReleaseReviews(HttpCase):
         self.assertIn("as soon as you accept", shown)
         self.assertIn("offline", shown)
 
+    def test_control_cancel_waits_for_the_gate_before_ending_the_request(self) -> None:
+        original = self._serving_control()
+        request = control_request.begin_control_request(self.store, self.env, original, BUILD, 22)
+        row = records(self.env, MoveRequest).browse(request.number)
+        self.assertTrue(moves.cancellation_permission(self.env(user=self.client, su=False), row))
+        with patch.object(moves, "current", Mock(env=self.env)), patch.object(moves, "forward_operation") as forward:
+            response = moves.Moves().cancel(request.number)
+        self.assertEqual(response.status_code, HTTPStatus.SERVICE_UNAVAILABLE)
+        forward.assert_not_called()
+        self.assertTrue(row.cancel_asked_at)
+
+        result = ControlResult(
+            MoveResult(
+                product=CONTROL_PRODUCT,
+                lane="production",
+                build=BUILD,
+                web_address=instance.web_address_of(CONTROL_PRODUCT, "production"),
+                outcome=Outcome.NOT_UPDATED,
+                container_receiving_visitors=original.container,
+                data_set=original.data_set,
+            ),
+            None,
+        )
+        finish = control_request.finish_control_request
+        self.assertIsNone(finish(self.store, self.env, request.generation, result, Verdict.NONE))
+        self.assertEqual(row.stands, Stands.WORKING)
+        self.assertEqual(finish(self.store, self.env, request.generation, result, Verdict.ABANDONED), request.number)
+        self.assertEqual(row.stands, Stands.CANCELLED)
+
     def _serving_control(self) -> RunningInstance:
         product = self.product
         product.name = CONTROL_PRODUCT

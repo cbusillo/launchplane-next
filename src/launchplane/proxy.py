@@ -40,6 +40,7 @@ from launchplane.instance import (
     WrittenRoute,
     events_port_for,
     lane_at_address,
+    lane_visited_at,
 )
 from launchplane.job_egress import TRAEFIK_IMAGE
 
@@ -267,7 +268,7 @@ def lane_visits(log: str) -> dict[tuple[str, str], datetime]:
             host, stamp = entry.get("RequestHost"), entry.get("StartUTC")
             if not isinstance(host, str) or not isinstance(stamp, str):
                 continue
-            lane = lane_at_address(host.partition(":")[0])
+            lane = lane_visited_at(host.partition(":")[0])
             at = datetime.fromisoformat(stamp)
         except ValueError:
             continue

@@ -19,10 +19,10 @@ from psycopg2 import OperationalError
 from launchplane.assistant import WaitingChat, read_waits
 from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import ContainerHostError
-from launchplane.instance import InstanceState, lane_at_address, site_lane, web_address_of
+from launchplane.instance import InstanceState, lane_visited_at, site_lane, web_address_of
 from launchplane.product import ProductError
 from launchplane.proxy import ProxyError, TraefikProxy, public_lane_url
-from launchplane.public_check import lane_public_host
+from launchplane.public_check import lane_public_host, public_preview_host
 
 from .boundary import process_secrets
 from .controllers import allow_reader, current, json_response
@@ -30,6 +30,7 @@ from .executor import executor_running
 from .hosts import lane_host
 from .people import is_seat
 from .preview_idle import preview_link
+from .release_reviews import own_origin
 from .reports import Product
 from .requests import PREVIEW, LaneRegistration, is_routine_lane, records
 from .sizing_status import serving_lane
@@ -114,8 +115,12 @@ class ListeningSeat(models.Model):
 
 def site_url(lane: LaneRegistration) -> str:
     product = lane["product_id"].sudo()
-    own_address = lane_public_host(product.testing_address or None) if lane.name == "testing" else None
-    return public_lane_url(own_address or web_address_of(product.name, str(lane.name)))
+    name = str(lane.name)
+    if name == "testing":
+        public_host = lane_public_host(product.testing_address or None)
+    else:
+        public_host = public_preview_host(product.name, name, own_origin(lane.env))
+    return public_lane_url(public_host or web_address_of(product.name, name))
 
 
 def describe_wait(wait: AssistantWait) -> dict[str, Any]:
@@ -153,7 +158,8 @@ def lane_of_origin(env: api.Environment, origin: str) -> LaneRegistration:
     host = address.hostname
     if address.scheme != "https" or not host:
         return lanes.browse()
-    if own := lane_at_address(host):
+    own = lane_visited_at(host)
+    if own and host in (web_address_of(*own), public_preview_host(*own, own_origin(env))):
         product, lane = records(lanes.env, Product).search([("name", "=", own[0])]), own[1]
     else:
         claim = lanes.env["launchplane.lane.address"].search([("hostname", "=", host)])
