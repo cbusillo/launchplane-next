@@ -40,9 +40,7 @@ class AnsweredWait(models.Model):
         try:
             reply = call_operation(self.env, "house_assistant", {"wait": self.ids[0], **arguments}, seconds=seconds)
         except OperationsUnavailable as error:
-            raise UserError(
-                _lt("No reply from the site. Ask who is waiting: a person no longer listed has their answer.")
-            ) from error
+            raise UserError(_lt("No reply. Ask who is waiting: a person no longer listed has their answer.")) from error
         body = cast(dict[str, Any], reply.body)
         if reply.status != HTTPStatus.OK:
             raise UserError(str(body["error"]))
