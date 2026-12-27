@@ -188,7 +188,7 @@ def read_certificates(target: Host, now: datetime, *, details: bool = True) -> C
         if due:
             earliest = min(due)
             verb = "expires" if earliest > now else "expired"
-            renewal = f"Certificate {verb} {relative_time(earliest, now)}."
+            renewal = f"Certificate {verb} {relative_time(earliest, now)}. Needs an agent."
     return Certificates(renewal, expiry, relative_time(issuer, now))
 
 
@@ -225,11 +225,11 @@ def renewal_problem(target: Host, now: datetime) -> str:
         status = json.loads((root / "renewal.json").read_text())
         if failure := status.get("error"):
             due = relative_time(datetime.fromisoformat(status["due"]), now)
-            return f"{failure} Due {due}."
+            return f"{failure} Needs an agent. Due {due}."
         if now - datetime.fromisoformat(status["checked"]) > RENEWAL_STALE:
-            return "Certificate renewal is late."
+            return "Certificate renewal is late. Needs an agent."
     except OSError, ValueError, TypeError, KeyError, AttributeError:
-        return "Certificate renewal unknown."
+        return "Certificate renewal unknown. Needs an agent."
     return ""
 
 

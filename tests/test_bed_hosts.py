@@ -336,7 +336,7 @@ def test_host_card_names_a_worker_which_is_still_stopped_after_restart(renewal_c
         assert on_control(f"docker inspect --format '{{{{.State.Running}}}}' {worker}").strip() == "false"
         card = renewal_card(host)
         assert card["condition"] in {"Stuck", "Down"}, card
-        assert product in card["product_names"] and "lane worker is stopped" in card["problem"].lower(), card
+        assert product in card["product_names"] and "worker is stopped" in card["problem"].lower(), card
 
 
 @pytest.mark.parametrize("aged", ["original", "staged"])
@@ -471,7 +471,7 @@ record.write_text(json.dumps(document))
 """,
         )
         [late] = rpc(staff, "launchplane.host", "read", [[host], ROLE_FIELDS])["result"]
-        assert late["condition"] in {"Stuck", "Down"} and "behind its check window" in late["problem"]
+        assert late["condition"] in {"Stuck", "Down"} and "renewal is late" in late["problem"]
         agent = int(people["agent"]["user"])
         condition = odoo_shell(
             f"import os\nos.environ['LAUNCHPLANE_HOST_OPERATIONS'] = '1'\n"
@@ -763,7 +763,7 @@ def test_the_timer_renews_with_both_roles_and_refuses_the_old_key_without_interr
             with stopped_executor():
                 renew_due_for_proof()
                 role_failure = renewal_card(host)
-                assert "executor" in role_failure["problem"] and "administrator" in role_failure["problem"]
+                assert "executor" in role_failure["problem"] and "agent" in role_failure["problem"]
                 on_control(credential(f"{root}/current"))
             with held_docker_call(lambda container: executor_wait(root, container), on_control) as (name, call):
                 renew_due_for_proof()
