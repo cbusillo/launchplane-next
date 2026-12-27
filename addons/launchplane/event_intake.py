@@ -24,7 +24,7 @@ from launchplane.instance import LaneReading, Reading
 from launchplane.judge import Work
 from launchplane.product import ProductError
 from launchplane.proxy import ProxyError, TraefikProxy
-from launchplane.record import Asked, CarriesASecret, Gate, RecordError, Refused
+from launchplane.record import Asked, CarriesASecret, Gate, RecordError, Refused, Stands
 from launchplane.workflow import Publisher
 
 from .boundary import process_secrets
@@ -38,7 +38,6 @@ from .store import (
     PreviewPaused,
     Published,
     RequestStore,
-    follows_main,
     last_testing_move,
     reopen_preview,
     reserved_previews,
@@ -306,18 +305,18 @@ def run_wakes(registry: Registry, stopped: Event) -> None:
 
 def follow_main(registry: Registry, number: int) -> None:
     with registry.cursor() as cr:
-        env = api.Environment(cr, SUPERUSER_ID, {})
-        if not follows_main(env, number):
-            return
-        product = records(env, Product).browse(number)
+        product = records(api.Environment(cr, SUPERUSER_ID, {}), Product).browse(number)
         name, source = str(product.name), RequestStore.description(product).publishing_source
     if source is None:
         return
+    if not git_host.has_reader():
+        raise Refused("Launchplane has no GitHub App here.")
     newest = git_host.newest_update(source, None)
     if newest is None:
         return
     with registry.cursor() as cr:
-        if last_testing_move(api.Environment(cr, SUPERUSER_ID, {}), number, newest.build):
+        tried = last_testing_move(api.Environment(cr, SUPERUSER_ID, {}), number, newest.build)
+        if tried.stands in (Stands.FAILED, Stands.CANCELLED):
             return
     with suppress(EventUnchanged):
         admit_event(registry, name, number, source, "testing", newest)

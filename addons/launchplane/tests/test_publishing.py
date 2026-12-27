@@ -178,7 +178,7 @@ class TestPublishing(TransactionCase):
         source = Publisher(**self.source)
         publication = Publication(run or 7, 1, build or self.image) if work is Work.MOVE else None
         asked = Asked(product="site", lane=lane, work=work, run=publication.run if publication else None)
-        reading = observed or LaneReading("site", lane, LaneRoute(None, None))
+        reading = observed or (self._serving("older") if lane == "testing" else LaneReading("site", lane, LaneRoute(None, None)))
         return self.store.keep(
             asked,
             self.env.uid,
@@ -188,6 +188,19 @@ class TestPublishing(TransactionCase):
             self.site.ids[0],
             event=store.EventAdmission(publication, lambda: reading),
         )
+
+    @staticmethod
+    def _serving(build: str, generation: str = "older") -> LaneReading:
+        running = RunningInstance(
+            product="site",
+            lane="testing",
+            build=build,
+            container="tested",
+            state=InstanceState.RUNNING,
+            networks=(),
+            generation=generation,
+        )
+        return LaneReading("site", "testing", LaneRoute(LoadedRoute("tested", RouteStatus.ENABLED), None), (running,))
 
     def test_source_events_cannot_act_on_a_production_or_arbitrary_lane(self) -> None:
         for lane in ("production", "preview", "preview-0", "anything"):
@@ -227,7 +240,7 @@ class TestPublishing(TransactionCase):
 
         def read_lane() -> LaneReading:
             self.assertEqual(locks(), before)
-            return LaneReading("site", "testing", LaneRoute(None, None))
+            return self._serving("older")
 
         publication = Publication(7, 1, self.image)
         asked = self.asked.model_copy(update={"run": publication.run})
@@ -264,7 +277,7 @@ class TestPublishing(TransactionCase):
 
         def read_lane() -> LaneReading:
             self.assertTrue(self.store.end(attempt, store.Stands.DONE, {"build": self.image}, None))
-            return LaneReading("site", "testing", LaneRoute(None, None))
+            return self._serving("older")
 
         publication = Publication(7, 1, self.image)
         asked = self.asked.model_copy(update={"run": publication.run})
@@ -543,14 +556,15 @@ class TestPublishing(TransactionCase):
         self.assertTrue(retry)
         self.assertEqual([call.args[-2] for call in admit.call_args_list], ["preview-5", "preview-6"])
 
-    def _follow(self, newest: git_host.Update | None) -> None:
+    def _follow(self, newest: git_host.Update | None, observed: LaneReading | None = None) -> None:
         from .. import event_intake
 
         def deliver(_registry: object, _name: str, _number: int, _source: Publisher, lane: str, build: git_host.Update) -> None:
-            self.event_move(lane, run=build.run, build=build.build)
+            self.event_move(lane, run=build.run, build=build.build, observed=observed)
 
         with (
             patch.object(self.env.registry, "cursor", return_value=nullcontext(self.env.cr)),
+            patch.object(git_host, "has_reader", return_value=True),
             patch.object(git_host, "newest_update", return_value=newest),
             patch.object(event_intake, "admit_event", side_effect=deliver),
         ):
@@ -559,40 +573,51 @@ class TestPublishing(TransactionCase):
     def _testing_moves(self) -> store.MoveRequest:
         return records(self.env, store.MoveRequest).search([("product_id", "=", self.site.id), ("lane", "=", "testing")], order="id")
 
-    def test_a_product_with_no_testing_copy_or_a_retired_one_is_left_alone(self) -> None:
-        build = git_host.Update(7, self.image)
-        self._follow(build)
-        self.assertFalse(self._testing_moves())
-        self._on_testing()
-        retired = self._on_testing(work=Work.RETIRE, build=False)
-        self._follow(build)
-        self.assertEqual(self._testing_moves()[-1:], retired)
-
-    def _on_testing(self, **values: object) -> store.MoveRequest:
-        earlier = {"build": self.image[:-64] + "e" * 64, "product": "site", "product_id": self.site.id, "lane": "testing"}
-        return records(self.env, store.MoveRequest).create(earlier | {"work": Work.MOVE, "stands": Stands.DONE} | values)
-
-    def test_each_new_build_goes_to_testing_once_even_after_it_failed_or_a_person_moved_testing_back(self) -> None:
-        earlier = self._on_testing()
+    def test_testing_gets_the_newest_build_whenever_it_runs_another(self) -> None:
+        newest = git_host.Update(7, self.image)
         self._follow(None)
-        self.assertEqual(self._testing_moves(), earlier)
-        first = git_host.Update(7, self.image)
-        self._follow(first)
-        self._follow(first)
-        moved = (self._testing_moves() - earlier).ensure_one()
+        self._follow(newest, LaneReading("site", "testing", LaneRoute(None, None)))
+        self.assertFalse(self._testing_moves())
+        self._follow(newest)
+        self._follow(newest)
+        moved = self._testing_moves().ensure_one()
         self.assertEqual((moved.build, moved["asked_by_id"].id), (self.image, False))
-        moved.record_end(Stands.FAILED)
-        self._follow(first)
-        self.assertEqual(self._testing_moves(), earlier | moved)
-        second = git_host.Update(8, self.image[:-64] + "b" * 64)
-        self._follow(second)
-        self.assertEqual(self._testing_moves()[-1:].build, second.build)
-        self._testing_moves()[-1:].record_end(Stands.DONE)
+        moved.record_end(Stands.DONE)
+        self._follow(newest, self._serving(self.image, str(moved.generation)))
+        self.assertEqual(self._testing_moves(), moved)
+        self._follow(newest)
+        self.assertEqual(self._testing_moves()[-1:].build, self.image)
+        self.assertEqual(len(self._testing_moves()), 2)
+
+    def test_a_refreshed_testing_copy_is_not_moved_to_the_build_it_already_runs(self) -> None:
+        refresh = self.store.admit(Asked(product="site", lane="testing", work=Work.REFRESH), self.env.uid, "refresh")
+        row = self._testing_moves().ensure_one()
+        row.record_end(Stands.DONE)
+        self._follow(git_host.Update(7, self.image), self._serving(self.image, refresh.generation))
+        self.assertEqual(self._testing_moves(), row)
+
+    def test_a_build_that_failed_or_was_stopped_is_not_sent_again_but_the_next_one_is(self) -> None:
+        for run, ended in enumerate((Stands.FAILED, Stands.CANCELLED), 7):
+            build = git_host.Update(run, self.image[:-64] + str(run) * 64)
+            self._follow(build)
+            moved = self._testing_moves()[-1:]
+            self.assertEqual(moved.build, build.build)
+            moved.record_end(ended)
+            self._follow(build)
+            self.assertEqual(self._testing_moves()[-1:], moved)
+
+    def test_a_persons_request_for_a_build_already_on_its_way_is_never_replaced_by_the_next_build(self) -> None:
+        self._follow(git_host.Update(7, self.image))
         with patch.object(git_host, "published_build", return_value=self.image):
-            chosen = self.store.admit(self.asked, self.env.uid, "back-to-the-first")
-        records(self.env, store.MoveRequest).browse(chosen.id).record_end(Stands.DONE)
-        self._follow(second)
-        self.assertEqual(self._testing_moves()[-1:].id, chosen.id)
+            asked = self.store.admit(self.asked, self.env.uid, "same-build")
+        newer = git_host.Update(8, self.image[:-64] + "b" * 64)
+        with self.raises(Refused):
+            self._follow(newer)
+        row = records(self.env, store.MoveRequest).browse(asked.id)
+        self.assertEqual((row.stands, row["asked_by_id"].id), ("waiting", self.env.uid))
+        row.record_end(Stands.DONE)
+        self._follow(newer)
+        self.assertEqual(self._testing_moves()[-1:].build, newer.build)
 
     def test_a_new_build_leaves_a_waiting_refresh_and_held_testing_alone(self) -> None:
         refresh = self.store.admit(Asked(product="site", lane="testing", work=Work.REFRESH), self.env.uid, "refresh")

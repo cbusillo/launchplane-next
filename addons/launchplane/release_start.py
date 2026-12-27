@@ -32,7 +32,7 @@ from .release_reviews import REVIEW_LIMIT, last_switch, review_expired
 from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
 from .requests import MoveRequest, records, release_bound
 from .reviews import RELEASE_REJECTED, ReleaseReview, current_review, has_standing_acceptance
-from .store import RequestStore, automatic_request, follows_main, is_testing_held, last_testing_move, was_review_testing_replaced
+from .store import RequestStore, automatic_request, is_testing_held, last_testing_move, was_review_testing_replaced
 
 RELEASE_LANES = ("testing", "production")
 NOTHING_TO_TEST = "nothing for the client to test"
@@ -126,28 +126,33 @@ def gives_way(row: MoveRequest) -> bool:
     return bool(queued and row.agent_move and not release_bound(row))
 
 
-def passed_on_testing(product: Product, build: str) -> bool:
-    check = read_lane(product, "testing")
-    if not (check and check.serving and check.active and check.active.build == build):
+def passed_on_testing(product: Product, build: str, check: LaneCheck | None) -> bool:
+    if not (check and check.serving and check.active and check.active.build == build and not check.active.other_image):
         return False
     return bool(observed_move(records(product.env(su=True), MoveRequest), product, "testing", check))
 
 
 def untested(product: Product, build: str) -> dict[str, object]:
-    if passed_on_testing(product, build):
+    check = read_lane(product, "testing")
+    if passed_on_testing(product, build, check):
         return {}
     env = product.env(su=True)
     move = last_testing_move(env, product.ids[0], build)
     if move.stands == Stands.FAILED:
         return {"blocked": "The new version failed on Testing.", "request_id": move.id}
-    if not (move.stands in ACTIVE or (not move and follows_main(env, product.ids[0]))):
+    if move.stands == Stands.CANCELLED or not (check and check.active):
         return {"blocked": "There's a new version, but it isn't running on Testing. Ask an agent."}
     if is_testing_held(env, product.ids[0]):
         return {"blocked": "A new version waits. Testing is on hold."}
     review = current_review(records(env, ReleaseReview), product, product["client_id"])
     if not has_standing_acceptance(product) and can_still_answer(review):
         return {"blocked": f"A new version waits. {product['client_id'].display_name} is reviewing the last one."}
-    return {"blocked": BEING_TESTED, "request_id": move.id}
+    ahead = records(env, MoveRequest).search(
+        [("product_id", "=", product.id), ("lane", "=", "testing"), ("stands", "in", ACTIVE)], order="id"
+    )
+    if first := ahead.filtered(lambda row: not automatic_request(row))[:1]:
+        return {"blocked": f"A new version waits. {first['work_progress']}", "request_id": first.id}
+    return {"blocked": BEING_TESTED, "request_id": ahead[:1].id}
 
 
 def offer(product: Product, live: LiveVersion, update: Update) -> dict[str, object]:
@@ -167,7 +172,8 @@ def waiting_work(product: Product) -> dict[str, object]:
     unfinished = on_release_lanes(product) & fields.Domain("stands", "in", ACTIVE)
     active = records(product.env, MoveRequest).search(unfinished, order="lane, id desc")
     if pending := active.filtered(lambda row: not gives_way(row))[:1]:
-        return {"blocked": BEING_TESTED if automatic_request(pending) else pending["work_progress"], "request_id": pending.id}
+        moving = automatic_request(pending) and not pending.wait_reason
+        return {"blocked": BEING_TESTED if moving else pending["work_progress"], "request_id": pending.id}
     return {}
 
 
@@ -236,7 +242,11 @@ class ReleaseStart(models.TransientModel):
         if self.blocked or not self.run or not self.key:
             raise UserError(self.blocked or self.env._("Reload the page and press Release."))  # pyright: ignore[reportUnknownMemberType]
         product = records(self.env, Product).browse(self["product_id"].id)
-        if not passed_on_testing(product, str(self.build)):
+        try:
+            check = read_lane(product, "testing")
+        except (ContainerHostError, InventoryUnavailable) as error:
+            raise UserError(str(error)) from error
+        if not passed_on_testing(product, str(self.build), check):
             raise UserError(self.env._("Testing changed. Reload the page."))  # pyright: ignore[reportUnknownMemberType]
         asked = Asked(
             product=self["product_id"].name, lane="testing", work=Work.MOVE, run=int(self.run), release_changes=self.changes or ""

@@ -398,11 +398,6 @@ def lane_request_domain(product_id: int, lane: str) -> fields.Domain:
     return fields.Domain([("product_id", "=", product_id), ("lane", "=", lane)])
 
 
-def follows_main(env: api.Environment, product: int) -> bool:
-    last = records(env, MoveRequest).search(lane_request_domain(product, "testing"), order="id desc", limit=1)
-    return bool(last) and last.work != Work.RETIRE
-
-
 def last_testing_move(env: api.Environment, product: int, build: str) -> MoveRequest:
     domain = lane_request_domain(product, "testing") & fields.Domain([("work", "=", Work.MOVE), ("build", "=", build)])
     return records(env, MoveRequest).search(domain, order="id desc", limit=1)
@@ -437,6 +432,13 @@ def check_event_requests(active: MoveRequest) -> None:
         raise Refused("Waiting for the existing human or release-bound lane request.")
 
 
+def check_running_testing(observed: LaneReading) -> None:
+    if not observed.instances:
+        raise EventUnchanged()
+    if observed.route.in_maintenance:
+        raise Refused("Testing is in maintenance.")
+
+
 def check_event(
     env: api.Environment,
     product: ProductRecord,
@@ -460,6 +462,9 @@ def check_event(
         raise Refused("A source event move needs its verified publishing attempt.")
     from .preview_idle import check_paused_preview
 
+    testing = asked.lane == "testing"
+    if testing:
+        check_running_testing(observed)
     check_paused_preview(env, product.ids[0], observed, publication.build)
     serving = observed.active
     if (
@@ -470,7 +475,7 @@ def check_event(
         and not serving.other_image
     ):
         proof = requests.search(domain & fields.Domain("generation", "=", serving.generation), limit=1)
-        if proof and str(proof.run) == str(publication.run):
+        if proof and (testing or str(proof.run) == str(publication.run)):
             raise EventUnchanged()
     if PREVIEW.fullmatch(asked.lane):
         if last.stands == Stands.CANCELLED and (last.run, last.build) == (str(publication.run), publication.build):
@@ -1590,6 +1595,7 @@ class RequestStore:
                         )
                     )
                     and as_request(r).asked() == verified
+                    and (event is not None or r.stands == Stands.WORKING or not automatic_request(r))
                     and (event is None or r.stands == Stands.WAITING or not any(other.stands == Stands.WAITING for other in active))
                 )
             )[:1]
