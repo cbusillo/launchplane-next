@@ -42,6 +42,8 @@ The prior trials measured overlay setup, refusals, merge-back and restores on in
 
 Launchplane selects the newest PBS archive of the serving production build and data set, except one the backup server found damaged. Restoring and checking it in testing is its check. It restores that data-set directory into private staging on the testing host using the production host's scoped token. The new database and filestore stay private while the scrub and independent checks run. Testing switches only after they pass. The checked testing files saved for new previews are separate from the running testing data.
 
+Before scrubbing, Launchplane compares the restored Odoo database and filestore files with the bytes in the archive. It also checks both directories when saving a preview source and when making a copy from it.
+
 ## Standalone copies
 
 `POST /lanes/{product}/{lane}/copy` makes an independent writable copy of a non-production lane's database and files. The serving instance stops writing during the copy and is checked before it reopens on its own data. The copied data is available for inspection. A release makes its own copy from the data serving at the time of release.
@@ -54,7 +56,7 @@ curl -i -H "Authorization: Bearer $LAUNCHPLANE_TOKEN" --json '{}' "$LAUNCHPLANE_
 
 A standalone copy belongs to the caller. Name its data set when retiring it. Launchplane may clear older copies it made for releases after it confirms the lane is serving.
 
-An independent copy writes the full data set when storage cannot share the file blocks. Expect a longer pause on a large lane than for a release overlay.
+An independent copy writes the full data set when storage cannot share the file blocks. An Odoo copy also reads the source and copied files to verify their bytes. Expect a longer pause on a large lane than for a release overlay.
 
 ## Import a legacy Odoo capture
 

@@ -1,18 +1,28 @@
+import io
+import shutil
 import subprocess
 import sys
+import tarfile
+from collections.abc import Generator, Iterable
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
 
+from launchplane import overlay_copy
+from launchplane import storage as lane_storage
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import ContainerHostRefused
 from launchplane.odoo import SCRUB_FILES
-from launchplane.steps import RestoreDataSet
+from launchplane.steps import CloneDataSet, RestoreDataSet
 
 GENERATION = "01900000-0000-7000-8000-000000000001"
+ATTACHMENT = Path("files/filestore/app/30/fixture")
+RELATION = Path("database/base/1/fixture")
 
 
 def test_restored_odoo_files_keep_attachments_and_remove_copied_login_state(tmp_path: Path) -> None:
@@ -127,6 +137,153 @@ def test_failed_restore_has_no_verified_destination_and_reuses_its_staging(tmp_p
         prepare_restore(folder, "shop/testing", "different-attempt")
     prepare_restore(folder, "shop/testing", GENERATION)
     assert not plain.exists()
+
+
+@pytest.fixture
+def copy_storage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> lane_storage.Storage:
+    def run(command: str, *arguments: str) -> None:
+        if command == "cp":
+            source, destination = map(Path, arguments[-2:])
+            shutil.copytree(source, destination, symlinks=True, dirs_exist_ok=True)
+
+    def overlay(*arguments: str) -> str:
+        overlay_copy.main(list(arguments[1:]))
+        return ""
+
+    monkeypatch.setattr(overlay_copy, "run", run)
+    return lane_storage.Storage(str(tmp_path.resolve()), overlay)
+
+
+def write_copy_source(root: Path) -> Path:
+    plain = root / "source" / "plain"
+    for name, content in ((ATTACHMENT, b"fixture attachment" * 30_000), (RELATION, b"fixture relation")):
+        path = plain / name
+        path.parent.mkdir(parents=True)
+        path.write_bytes(content)
+    return plain
+
+
+def break_copy(path: Path, fault: str) -> None:
+    if fault == "missing":
+        path.unlink()
+    elif fault == "damaged":
+        path.write_bytes(b"X" * path.stat().st_size)
+
+
+@pytest.mark.parametrize("fault", ["missing", "damaged", "none"])
+@pytest.mark.parametrize("operation", ["standalone", "save-preview", "restore-preview"])
+@pytest.mark.parametrize("file_path", [ATTACHMENT, RELATION])
+def test_local_odoo_copy_requires_the_source_file_bytes(
+    copy_storage: lane_storage.Storage, monkeypatch: pytest.MonkeyPatch, operation: str, fault: str, file_path: Path
+) -> None:
+    root = Path(copy_storage.root)
+    source = write_copy_source(root)
+    (source.parent / "owner").write_text("shop/testing")
+    facts = BackupFacts(
+        product="shop",
+        lane="testing",
+        data_set="source",
+        generation=GENERATION,
+        build="shop:one",
+        settings_revision="one",
+        files=True,
+    )
+    snapshot = Snapshot("source", GENERATION, datetime.now(UTC), facts)
+    if operation == "restore-preview":
+        (root / "target" / "incoming").mkdir(parents=True)
+        (root / "target" / "owner").write_text("shop/preview-1")
+        copy_storage.overlay("save-preview", "source", "record", "shop/testing", lane_storage.snapshot_record(snapshot))
+    original = overlay_copy.run
+
+    def copy_and_break(command: str, *arguments: str) -> None:
+        original(command, *arguments)
+        if command == "cp":
+            break_copy(Path(arguments[-1]) / file_path, fault)
+
+    monkeypatch.setattr(overlay_copy, "run", copy_and_break)
+    clone = CloneDataSet("shop", "testing", "source", "target", GENERATION, ("db", "files"))
+    match operation:
+        case "standalone":
+            copy = partial(copy_storage.clone, clone)
+            published = root / "target" / "view"
+        case "save-preview":
+            copy = partial(copy_storage.save_preview, facts)
+            published = root / "source" / "preview" / "plain"
+        case _:
+            copy = partial(copy_storage.restore, snapshot, "preview-1", "target", None)
+            published = root / "target" / "plain"
+    if fault == "none":
+        copy()
+        assert (published / file_path).read_bytes() == (source / file_path).read_bytes()
+    else:
+        with pytest.raises(overlay_copy.CopyError):
+            copy()
+        assert not published.exists()
+
+
+@pytest.mark.parametrize("fault", ["missing", "damaged", "none"])
+@pytest.mark.parametrize("file_path", [ATTACHMENT, RELATION])
+def test_testing_restore_checks_file_bytes_before_finishing(
+    copy_storage: lane_storage.Storage, monkeypatch: pytest.MonkeyPatch, fault: str, file_path: Path
+) -> None:
+    root = Path(copy_storage.root)
+    source = write_copy_source(root)
+    archive = io.BytesIO()
+    with tarfile.open(fileobj=archive, mode="w", format=tarfile.PAX_FORMAT) as packed:
+        packed.add(source, arcname="plain")
+    archive.seek(0)
+    snapshot = Snapshot(
+        "fixture",
+        GENERATION,
+        datetime.now(UTC),
+        BackupFacts(
+            product="shop",
+            lane="production",
+            data_set="source",
+            generation=GENERATION,
+            build="shop:one",
+            settings_revision="one",
+            files=True,
+        ),
+    )
+    folder = root / "target" / "incoming"
+
+    def receive(path: str, chunks: bytes | Iterable[bytes]) -> bool:
+        with tarfile.open(fileobj=io.BytesIO(chunks if isinstance(chunks, bytes) else b"".join(chunks))) as tar:
+            tar.extractall(path, filter="data")
+            if "plain" in tar.getnames():
+                break_copy(folder / "plain" / file_path, fault)
+        return True
+
+    @contextmanager
+    def helper(_client: object, command: list[str], _folder: Path, **_details: object) -> Generator[MagicMock]:
+        container = MagicMock(put_archive=receive)
+
+        def start() -> None:
+            try:
+                overlay_copy.main(command[3:])
+            except overlay_copy.CopyError as error:
+                container.wait.return_value = {"StatusCode": 1}
+                container.logs.return_value = str(error).encode()
+            else:
+                container.wait.return_value = {"StatusCode": 0}
+                container.logs.return_value = b""
+
+        container.start.side_effect = start
+        yield container
+
+    monkeypatch.setattr(lane_storage, "storage_helper", helper)
+    executor = lane_storage.Storage(copy_storage.root, copy_storage.run, partial(lane_storage.receive_on, MagicMock(), "scratch"))
+    executor.prepare_restore(snapshot, "testing", "target", GENERATION)
+    stream = iter(partial(archive.read, 997), b"")
+    if fault == "none":
+        executor.restore(snapshot, "testing", "target", stream)
+        assert (root / "target" / "plain" / file_path).read_bytes() == (source / file_path).read_bytes()
+    else:
+        with pytest.raises(ContainerHostRefused):
+            executor.restore(snapshot, "testing", "target", stream)
+        assert not (root / "target" / "plain").exists()
+        assert not (root / "target" / "restore.json").exists()
 
 
 def test_a_malformed_preview_source_receipt_is_a_refusal_not_a_host_outage() -> None:

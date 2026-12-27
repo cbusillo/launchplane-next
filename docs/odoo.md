@@ -348,3 +348,36 @@ read the relay receipt and the Odoo queue before retrying that message. Delivery
 [earlier-copy-steps]: https://github.com/cbusillo/launchplane-next/blob/f891a17dcd5b850b61f27154722fb75c03807fc8/docs/copying.md#what-it-does
 [earlier-copy-removal]: https://github.com/cbusillo/launchplane-next/blob/f891a17dcd5b850b61f27154722fb75c03807fc8/docs/copying.md#old-copies-go
 [earlier-copy-measurements]: https://github.com/cbusillo/launchplane-next/blob/f891a17dcd5b850b61f27154722fb75c03807fc8/docs/copying.md#measured
+
+## Show a release on the Client's Testing site
+
+A Client's own Testing site can show one release while they try it. The site only shows it: Accept and Reject happen on Launchplane, in the Client's signed-in session.
+
+`GET /release-reviews/<number>/testing` checks that the signed-in person is the Client who was asked. It then sends them to `https://<testing>/environment_banner/review#pass=<pass>&to=<path>`. The pass names one review, can only read, and stops working when the review ends. The path is `/odoo` until a change names its own page, because the banner shows only in the back office. If the product is not Odoo, or the review can no longer be answered, the Client goes to `/release-reviews/<number>`, the page for that one review.
+
+The browser asks `GET /client-bar` with `Authorization: Bearer <pass>` and no cookies. Only a page on that product's Testing address can read the answer.
+
+```json
+{
+  "version": 1,
+  "stage": "ready",
+  "says": "New version ready",
+  "at": null,
+  "changes": [{"text": "Each part shows which bikes it fits.", "path": null}],
+  "window": "https://launchplane.example.invalid/release-reviews/12"
+}
+```
+
+| Stage | Says | `at` |
+| --- | --- | --- |
+| `ready` | New version ready | |
+| `scheduled` | Goes live | when it starts |
+| `waiting` | Waiting for our team | |
+| `going` | Going live now | |
+| `live` | Live since | when the release finished |
+| `failed` | Failed. The old version is still running. | |
+| `ended` | nothing; the answer has only `version` and `stage` | |
+
+`changes` is empty except while the stage is `ready`, because Testing can move on after that. On `ended`, delete the pass. Any other answer, or none, is a temporary failure: hide the bar and keep the pass.
+
+`live` and `failed` need a check that saw the site answering after the release finished. That is the public check, or the server's own check for a product without a public address. Without one, the stage is `waiting`. An urgent fix is already live when its review opens, so it shows `ended`.
