@@ -10,7 +10,7 @@ are a work list, not instructions.
 ## Purpose
 
 Launchplane lets agents and people run each product's release work through
-one API, and shows people what needs them. It does eight jobs, for every kind
+one API, and shows people what needs them. It does nine jobs, for every kind
 of product (Odoo and plain websites), each through one code path:
 
 1. **Build:** verify that a published image came from the product's own
@@ -38,6 +38,9 @@ of product (Odoo and plain websites), each through one code path:
 8. **Decide:** record a Client's approval of a change on its preview,
    which holds until the change itself changes, and a Client's accept or
    reject of one exact build.
+9. **Answer:** carry what a person writes to the House Assistant on a Testing
+   site or preview to the seat that holds the product, and the answer back to
+   the same chat. Never on a live site. It starts no agent by itself.
 
 A product is live when its Client uses production for real business. The
 release review says plainly that accepting sends this exact build to
