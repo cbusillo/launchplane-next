@@ -100,33 +100,49 @@ def executable(path: Path, code: str) -> None:
     path.chmod(0o755)
 
 
-def test_control_release_does_not_begin_without_boot_recovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("unit_state, saved", [("disabled", False), ("", False), ("enabled", True)])
+def test_control_release_requires_boot_recovery_and_resumes_saved_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unit_state: str, *, saved: bool
+) -> None:
     deployment = tmp_path / "odoo"
     production = deployment / "production"
     production.mkdir(parents=True)
-    (deployment / "private").mkdir()
+    private = deployment / "private"
+    private.mkdir()
+    if saved:
+        (private / "control-release.json").touch()
     command = production / "control-move"
     shutil.copy2(RELEASE.with_name("control-move"), command)
     tools = tmp_path / "tools"
     tools.mkdir()
     docker_called = tmp_path / "docker-called"
+    started = tmp_path / "started"
     monkeypatch.setenv("PATH", f"{tools}:{os.environ['PATH']}")
     monkeypatch.setenv("DOCKER_CALLED", str(docker_called))
+    monkeypatch.setenv("SYSTEMCTL_STARTED", str(started))
+    monkeypatch.setenv("BOOT_UNIT_STATE", unit_state)
     executable(tools / "docker", 'touch "$DOCKER_CALLED"; exit 1')
     executable(
         tools / "systemctl",
-        """case "$*" in
+        r"""case "$*" in
+    start\ *) printf '%s\n' "${@: -1}" > "$SYSTEMCTL_STARTED" ;;
     *ActiveState*) echo inactive ;;
-    *UnitFileState*) echo disabled ;;
+    *UnitFileState*production-release.timer) echo disabled ;;
+    *UnitFileState*) printf '%s\n' "$BOOT_UNIT_STATE" ;;
     *) exit 1 ;;
 esac""",
     )
 
     result = subprocess.run([command, "1" * 40], capture_output=True, text=True, check=False)  # noqa: S603
 
-    assert result.returncode != 0
-    assert "launchplane-control-move.service" in result.stderr
     assert not docker_called.exists()
+    if saved:
+        assert result.returncode == 0
+        service = RELEASE.with_name("launchplane-control-move.service")
+        assert started.read_text().strip() == service.name
+    else:
+        assert result.returncode != 0
+        assert not started.exists()
 
 
 @pytest.mark.parametrize("main_after_pull", ["unchanged", "advanced", "rewritten", "publishing_rerun"])

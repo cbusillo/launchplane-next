@@ -30,10 +30,6 @@ if [[ $# != 1 || ! $1 =~ ^[0-9a-f]{40}$ ]]; then
     echo 'Supply the full qualified Launchplane revision.' >&2
     exit 1
 fi
-if [[ -e $state ]]; then
-    echo 'Finish the existing control request before asking for another release.' >&2
-    exit 1
-fi
 timer=$(systemctl show --value --property=ActiveState launchplane-production-release.timer)
 timer_install=$(systemctl show --value --property=UnitFileState launchplane-production-release.timer)
 service=$(systemctl show --value --property=ActiveState launchplane-production-release.service)
@@ -47,6 +43,17 @@ if [[ $(systemctl show --value --property=UnitFileState launchplane-control-move
     exit 1
 fi
 
+start_saved_release() {
+    systemctl start --no-block launchplane-control-move.service
+    printf 'Follow the release with journalctl -u launchplane-control-move.service.\n'
+}
+
+if [[ -f $state ]]; then
+    printf 'Resuming the saved control release. Ask again for another build when it ends.\n'
+    start_saved_release
+    exit 0
+fi
+
 mapfile -t web < <(docker ps -q --filter label=launchplane.product=launchplane \
     --filter label=launchplane.lane=production --filter label=launchplane.part=web)
 if (( ${#web[@]} != 1 )); then
@@ -55,17 +62,16 @@ if (( ${#web[@]} != 1 )); then
 fi
 driver=$(docker inspect --format '{{.Image}}' "${web[0]}")
 serving=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$driver")
-start_saved_release() {
-    systemctl start --no-block launchplane-control-move.service
-    printf 'Follow the release with journalctl -u launchplane-control-move.service.\n'
-}
 
 run_driver "$driver" recover "$serving"
 if [[ -f $state ]]; then
     start_saved_release
     exit 0
 fi
-if [[ $1 == "$serving" ]]; then exit 0; fi
+if [[ $1 == "$serving" ]]; then
+    printf 'The requested control build is already serving.\n'
+    exit 0
+fi
 
 repository=${LAUNCHPLANE_RELEASE_REPOSITORY:-cbusillo/launchplane-next}
 origin=${LAUNCHPLANE_RELEASE_GIT:-https://github.com/$repository.git}

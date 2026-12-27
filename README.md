@@ -174,7 +174,7 @@ If the signed-out write check closes the door, repair the door with the timer st
 
 ### Start a qualified release on the adopted control host
 
-After [adopting and checking the control lane](docs/copying.md#copying-a-lanes-data), use an installed checkout and serving image that both carry the shared control move. From `/opt/launchplane-odoo/deploy/odoo`, finish any pending legacy recovery and disable its timer before enabling the boot service.
+The Launchplane seat owns production adoption. After [adopting and checking the control lane](docs/copying.md#copying-a-lanes-data), use an installed checkout and serving image that both carry `launchplane.control_entry`, the qualified release driver. From `/opt/launchplane-odoo/deploy/odoo`, finish any pending legacy recovery and disable its timer before enabling the boot service.
 
 ```sh
 sudo systemctl disable --now launchplane-production-release.timer
@@ -183,7 +183,7 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now launchplane-control-move.service
 ```
 
-When the Studio publishes the full-suite receipt and starts watching the site, run `sudo ./production/control-move MAIN_COMMIT` on the adopted guest. Use the full commit ID from the receipt. The command checks the publication, saves the Odoo request and starts the service. Once the command reports that the request is saved, the service can resume it at boot. If the command exits before that message, run it again. Read the result with `journalctl -u launchplane-control-move.service`. To resume a saved request after fixing its reported problem, start that same service.
+For the adoption rehearsal, run `sudo ./production/control-move MAIN_COMMIT` on the disposable guest. Use the full commit ID from its suite receipt. The command checks the publication, saves the Odoo request and starts the service. Boot resumes a saved request. Run the same command after an interruption to continue that request. Read the result with `journalctl -u launchplane-control-move.service`.
 
 ### Send Down and recovery alerts
 
