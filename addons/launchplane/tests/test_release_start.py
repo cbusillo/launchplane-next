@@ -577,3 +577,5 @@ class TestReleaseStart(HttpCase):
         done = self._box(self.bot)
         self.assertIn(eastern(ended), done["site_release_line"])
         self.assertFalse(done["site_release_busy"])
+        # The page drops a live release once a newer version is ready. After going back, one always is.
+        self.assertNotEqual(done["site_release"], "live")

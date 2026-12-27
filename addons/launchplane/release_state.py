@@ -22,6 +22,7 @@ class Stage(StrEnum):
     WAITING = "waiting"
     GOING = "going"
     LIVE = "live"
+    WENT_BACK = "went_back"
     JOBS_OFF = "jobs_off"
     FAILED = "failed"
     CANCELLED = "cancelled"
@@ -96,7 +97,9 @@ def ended_stage(review: ReleaseReview, move: MoveRequest) -> Stage:
         return Stage.JOBS_OFF if jobs_off else Stage.CANCELLED if move.stands == Stands.CANCELLED else Stage.FAILED
     if not move["rollback_to_id"] and review and review._superseded():  # pyright: ignore[reportPrivateUsage]
         return Stage.UNDONE
-    return Stage.LIVE if move["rollback_to_id"] or is_serving_release(move) else Stage.ENDED
+    if move["rollback_to_id"]:
+        return Stage.WENT_BACK
+    return Stage.LIVE if is_serving_release(move) else Stage.ENDED
 
 
 def release_state(review: ReleaseReview, move: MoveRequest) -> ReleaseState:
@@ -131,7 +134,8 @@ def tell_release(state: ReleaseState, telling: Telling) -> str:
         Stage.QUEUED: "Waiting its turn.",
         Stage.WAITING: f"{waiting} {offline}",
         Stage.GOING: f"{'Going back now' if back else 'Going live now'}. {offline}",
-        Stage.LIVE: f"{'Went back' if back else 'Live since'} {since}.",
+        Stage.LIVE: f"Live since {since}.",
+        Stage.WENT_BACK: f"Went back {since}.",
         Stage.JOBS_OFF: f"{'Went back' if back else 'Live'}, but scheduled jobs are off. {waiting}",
         Stage.FAILED: f"It failed. {kept or f'{waiting} {offline}'}",
         Stage.CANCELLED: f"Cancelled. {kept or offline}",

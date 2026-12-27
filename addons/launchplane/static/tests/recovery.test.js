@@ -15,6 +15,12 @@ class Site extends models.Model {
     site_now = fields.Char();
     site_work = fields.Char();
     site_update_request = fields.Integer();
+    site_updates = fields.Many2many({ relation: "launchplane.product" });
+    site_release = fields.Char();
+    site_release_line = fields.Char();
+    site_release_changes = fields.Text();
+    site_release_request = fields.Integer();
+    site_release_busy = fields.Boolean();
     _records = [{ id: 1, site_check: "Up · Checked 3:00 PM ET", site_unread: false, site_update: "Checking", site_update_seen: false, site_running: 7, site_now: "Not answering", site_work: "7/done", site_update_request: 0 }];
 }
 
@@ -118,4 +124,48 @@ test("buttons come back on when the page refreshes while one is working", async 
     await advanceTime(1_000);
     await animationFrame();
     expect("button[name=start]:disabled").toHaveCount(0);
+});
+
+test("closing a window keeps the new version on offer without asking for it again", async () => {
+    let asked = 0;
+    answerReads({
+        check: () => "Up · Checked 3:00 PM ET",
+        update: () => {
+            asked++;
+            return { site_update: "An update is ready", site_update_seen: "3", site_update_request: 0 };
+        },
+    });
+    onRpc("launchplane.product", "start", () => false);
+    await mountView({ type: "form", resModel: "launchplane.product", resId: 1, arch });
+    await advanceTime(1_000);
+    await animationFrame();
+    await click("button[name=start]");
+    await animationFrame();
+    await animationFrame();
+    expect("button[name=start]").toHaveCount(1);
+    expect(asked).toBe(1);
+});
+
+test("a release under way shows each step as soon as it is recorded", async () => {
+    let line = "Going live now.";
+    onRpc("launchplane.product", "read", ({ args }) => {
+        if (args[1].includes("site_release_line")) {
+            const busy = line === "Going live now.";
+            return [{ id: 1, site_release: busy ? "going" : "live", site_release_line: line, site_release_changes: "", site_release_request: 9, site_release_busy: busy }];
+        }
+        return [args[1].includes("site_check")
+            ? { id: 1, site_check: "Up · Checked 3:00 PM ET" }
+            : { id: 1, site_update: "Up to date", site_update_seen: false, site_update_request: 0 }];
+    });
+    Object.assign(MockServer.env["launchplane.product"][0], { site_release: "going", site_release_line: line, site_release_request: 9, site_release_busy: true });
+    await mountView({
+        type: "form", resModel: "launchplane.product", resId: 1,
+        arch: arch.replace("</form>", /* language=XML */ `<field name="site_release"/><field name="site_release_line"/><field name="site_release_changes"/>
+            <field name="site_release_request"/><field name="site_release_busy"/></form>`),
+    });
+    await advanceTime(1_000);
+    expect(".o_field_widget[name=site_release_line]").toHaveText(line);
+    line = "Live since 3:01 PM ET.";
+    MockServer.env["bus.bus"]._sendone(getService("bus_service").addChannel ? "broadcast" : "", "launchplane.progress", [9]);
+    await waitFor(`.o_field_widget[name=site_release_line]:contains("${line}")`);
 });

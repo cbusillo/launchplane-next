@@ -45,8 +45,8 @@
                         <field name="site_backup" invisible="not site_backup" groups="base.group_system"
                                decoration-warning="site_backup and ('Last backup' in site_backup or 'No backup' in site_backup or 'failed' in site_backup)"/>
                     </p>
-                    <p role="status" invisible="not site_progress or site_progress == site_release_line or (site_details == site_release_request and site_release in ('going', 'live'))"><field name="site_progress"/></p>
-                    <div groups="base.group_system" class="mb-3" role="status" invisible="not site_update or site_update_seen or site_release_busy or site_release == 'live' or (site_update_request and site_details == site_update_request)">
+                    <p role="status" invisible="not site_progress or site_progress == site_release_line or (site_details == site_release_request and site_release in ('going', 'live', 'went_back'))"><field name="site_progress"/></p>
+                    <div groups="base.group_system" class="mb-3" role="status" invisible="not site_update or site_update_seen or site_release_busy or site_release in ('live', 'went_back') or (site_update_request and site_details == site_update_request)">
                         <field name="site_update" class="mb-2"/>
                         <field name="site_update_request" invisible="1"/>
                         <button name="action_update_progress" type="object" string="Progress" invisible="not site_update_request"/>
