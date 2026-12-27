@@ -127,8 +127,12 @@ class InvitationCopyUnavailable(Stopped):
 
 
 def unchanged_refresh(testing: LaneReading, witness: Witness, problem: str | None = None) -> MoveResult:
-    active = testing.active
     witness.tell("check for production data", problem or "Prelaunch production has no data to restore.")
+    return unmoved(testing, problem)
+
+
+def unmoved(testing: LaneReading, problem: str | None = None) -> MoveResult:
+    active = testing.active
     return MoveResult(
         product=testing.product,
         lane=testing.lane,
@@ -1359,10 +1363,21 @@ class BedLanes(Lanes):
             return self.accepted_move(target, accepted, witness)
         original = self.store.settings_before_testing_move(generation) if target.lane == "testing" else None
         if target.lane == "testing":
+            if not witness.cancel_asked() and (tested := self.already_tested(target, generation)):
+                return unmoved(tested)
             target = target.model_copy(update={"public_host": self.store.configured_testing_host(target.product)})
         return self.move_with_backup(
             target, generation, attempt, witness, original=original, testing_settings_change=original is not None
         )
+
+    def already_tested(self, target: LaneBuild, generation: str) -> LaneReading | None:
+        if not self.store.is_release_request(generation):
+            return None
+        testing = self.read(Scope(lane=(target.product, target.lane), storage=False)).lane(target.product, target.lane)
+        active = testing.active
+        if active is None or active.build != target.build or active.other_image or not isinstance(active.generation, str):
+            return None
+        return testing if self.store.passed_on_testing(target.product, active.generation) else None
 
     def move_preview(self, target: LaneBuild, generation: str, attempt: int, witness: Witness) -> MoveResult:
         try:

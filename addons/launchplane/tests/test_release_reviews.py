@@ -4701,6 +4701,51 @@ class TestReleaseReviews(HttpCase):
             raise AssertionError("Acceptance did not produce a release.")
         self.assertEqual(accepted.invitation.build, BUILD)
 
+    def test_a_release_of_the_build_that_passed_on_testing_opens_without_moving_testing(self) -> None:
+        name = str(self.product.name)
+        active = self.production_source.model_copy(
+            update={"lane": "testing", "container": "tested", "generation": self.reading.testing, "build": BUILD}
+        )
+        host = Mock()
+        lanes = BedLanes(host, Mock(), self.store)
+        worker = Worker(self.store, lanes, host)
+
+        def release(serving: RunningInstance) -> tuple[MoveRequest, Mock]:
+            row = self._testing_request(BUILD)
+            route = LaneRoute(LoadedRoute(serving.container, RouteStatus.ENABLED), None)
+            reading = Mock(lane=Mock(return_value=LaneReading(name, "testing", route, instances=(serving,))))
+            taken = self.store.take_up(row.ids[0])
+            if taken is None:
+                self.fail("The release request was not taken up.")
+            with (
+                patch.object(lanes, "read", return_value=reading),
+                patch.object(lanes, "fence", return_value=Mock(verdict=Verdict.NONE)),
+                patch.object(lanes, "clean_up", return_value=[]),
+                patch.object(lanes, "move_with_backup", side_effect=Stopped("Testing was asked to move.")) as moved,
+                patch.object(release_reviews, "observe", return_value=self.reading),
+            ):
+                witness = Witness(generation=str(row.generation), attempt=taken.attempt)
+                self.assertTrue(worker.ended_or_left_open(requests.as_request(row), taken.attempt, witness, taken.again))
+            row.invalidate_recordset()
+            return row, moved
+
+        row, moved = release(active)
+        moved.assert_not_called()
+        answer = cast(dict[str, Any], row["saved_answer"])
+        self.assertEqual((row.stands, answer["outcome"]), (Stands.DONE, Outcome.UNCHANGED))
+        self.assertTrue(answer["release_review"]["review"])
+        failed = self._testing_request(BUILD, requested=False)
+        failed.record_end(Stands.FAILED)
+        failed.flush_recordset()
+        for untested in (
+            active.model_copy(update={"build": BASELINE}),
+            active.model_copy(update={"generation": str(failed.generation)}),
+        ):
+            with self.subTest(untested=untested):
+                row, moved = release(untested)
+                moved.assert_called_once()
+                self.assertFalse((row["saved_answer"] or {}).get("release_review"))
+
     def test_same_build_from_another_testing_move_needs_a_new_review(self) -> None:
         newer = self._testing_request(BUILD, requested=False)
         self._finish_testing(newer, self.reading)

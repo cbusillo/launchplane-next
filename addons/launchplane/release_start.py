@@ -81,13 +81,12 @@ def summarize(changes: tuple[MergedChange, ...]) -> str:
 
 def describe_next_step(product: Product, *, running: bool) -> str:
     client = product["client_id"]
-    first = "It goes to testing first."
     if not has_standing_acceptance(product):
-        return f"{first} If checks pass, {client.display_name} decides."
+        return f"{client.display_name} decides."
     after_hours = product.production_use != PRELAUNCH and client["launchplane_release_calendar_id"]
     when = "outside business hours" if after_hours else "right away"
     kind = "bot" if is_bot(product) else "site"
-    return " ".join(filter(None, (first, f"If checks pass, the {kind} updates {when}.", offline_line(product) if running else "")))
+    return " ".join(filter(None, (f"The {kind} updates {when}.", offline_line(product) if running else "")))
 
 
 def can_still_answer(review: ReleaseReview) -> bool:
@@ -156,6 +155,7 @@ def offer(product: Product, live: LiveVersion, update: Update) -> dict[str, obje
     changes = FIRST_LIVE if update.build == live.build else summarize(update.changes)
     return {
         "run": str(update.run),
+        "build": update.build,
         "seen": f"{live.build} {update.build}\n{changes}",
         "changes": changes,
         "next_step": describe_next_step(product, running=bool(live.build)),
@@ -214,7 +214,7 @@ class ReleaseProduct(models.Model):
         release = read_release(product)
         if release.get("run") and release["seen"] != self.env.context.get("seen"):  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
             release["blocked"] = "This changed. Reload the page."
-        shown = {name: release.get(name) for name in ("run", "changes", "next_step", "blocked", "key")}
+        shown = {name: release.get(name) for name in ("run", "build", "changes", "next_step", "blocked", "key")}
         dialog = dialogs.create([{"product_id": self.id, **shown}])
         return open_form("launchplane.release.start", dialog.ids[0], "Release this version?") | {"target": "new"}
 
@@ -225,6 +225,7 @@ class ReleaseStart(models.TransientModel):
 
     product_id = fields.Many2one("launchplane.product", required=True, readonly=True, ondelete="cascade")
     run = fields.Char(readonly=True)
+    build = fields.Char(readonly=True)
     changes = fields.Text(readonly=True)
     next_step = fields.Text(readonly=True)
     blocked = fields.Text(readonly=True)
@@ -234,6 +235,9 @@ class ReleaseStart(models.TransientModel):
         self.ensure_one()
         if self.blocked or not self.run or not self.key:
             raise UserError(self.blocked or self.env._("Reload the page and press Release."))  # pyright: ignore[reportUnknownMemberType]
+        product = records(self.env, Product).browse(self["product_id"].id)
+        if not passed_on_testing(product, str(self.build)):
+            raise UserError(self.env._("Testing changed. Reload the page."))  # pyright: ignore[reportUnknownMemberType]
         asked = Asked(
             product=self["product_id"].name, lane="testing", work=Work.MOVE, run=int(self.run), release_changes=self.changes or ""
         )
