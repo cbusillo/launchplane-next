@@ -27,9 +27,9 @@ class TestProductionRoot(HttpCase):
             revision = Path(fixture) / "revision"
             expected = "0123456789abcdef" * 2 + "01234567"
             with patch.object(controllers, "RELEASE_REVISION", revision):
-                missing = self.url_open("/launchplane/release-status?revision=1")
+                missing = self.url_open("/launchplane/release-status?revision=1")  # pyright: ignore[reportUnknownMemberType]
                 revision.write_text(expected + "\n")
-                answer = self.url_open("/launchplane/release-status?revision=1")
+                answer = self.url_open("/launchplane/release-status?revision=1")  # pyright: ignore[reportUnknownMemberType]
         self.assertEqual(missing.status_code, HTTPStatus.SERVICE_UNAVAILABLE)
         self.assertEqual(answer.status_code, HTTPStatus.OK)
         self.assertEqual(answer.text, expected)
