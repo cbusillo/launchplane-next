@@ -275,7 +275,7 @@ class StartInstance:
     generation: str | None = None
 
 
-# The instance answers at `health_path`, and then the `command` of its kind, run in it, succeeds.
+# The instance answers at `health_path`, and the `command` of its kind, run in it, succeeds.
 @dataclass(frozen=True)
 class Check:
     container: str

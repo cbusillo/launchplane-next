@@ -426,7 +426,8 @@ def test_overlay_release_checks_again_on_plain_data_before_opening(monkeypatch: 
     assert result.outcome is expected[refuse]
     on_copy, *on_plain = [data for data, _ in checks]
     assert on_copy != original
-    assert bool(on_plain) is (refuse not in ("overlay", "seal")) and set(on_plain) <= {original}
+    assert bool(on_plain) is (refuse not in ("overlay", "seal"))
+    assert set(on_plain) <= {original}
     assert all(route == BACK_SOON for _, route in checks)
     assert (proxy.loaded_to(WEB_ADDRESS) == old) is (refuse is not None)
 
@@ -437,6 +438,7 @@ def test_overlay_release_checks_again_on_plain_data_before_opening(monkeypatch: 
         (None, [True], Outcome.SWITCHED),
         ("refused while starting", [True, False], Outcome.SWITCHED),
         ("started again", [True, False], Outcome.SWITCHED),
+        ("not up for the early check", [True, False], Outcome.SWITCHED),
         ("damaged", [True, False], Outcome.CHECK_FAILED),
     ],
 )
@@ -460,6 +462,8 @@ def test_merged_data_opens_on_a_clean_early_check_or_on_one_made_in_turn(
         seen.append(data_ready)
         if fault == "started again":
             proxy.host.restarted[container] = 1
+        if fault == "not up for the early check" and data_ready:
+            raise ContainerHostRefused("The container is restarting.")
         if fault == "damaged" or (fault == "refused while starting" and data_ready):
             raise CheckFailed("The database does not store these fields.")
 
