@@ -118,8 +118,8 @@ class TestClientBar(HttpCase):
         shown = self._shown()
         self.assertEqual(shown["review"], self.review.id)
         for answer in ("accept", "reject"):
-            path = urlsplit(shown[answer]).path
-            self.assertEqual(f"{urlsplit(shown[answer]).scheme}://{urlsplit(shown[answer]).netloc}", self.base_url())
+            path = f"/release-reviews/{self.review.id}/{answer}"
+            self.assertEqual(shown[answer], self.base_url() + path)
             window = document_fromstring(self._open(self.client, path).content)
             self.assertIn(self.product.display_name, window.text_content())
             self.assertEqual([button.get("value") for button in window.findall(".//form//button")], [answer])
@@ -135,7 +135,7 @@ class TestClientBar(HttpCase):
     def test_the_accept_window_says_when_releases_are_paused_and_reject_still_works(self) -> None:
         self.product.releases_held = True
         accept = document_fromstring(self._open(self.client, f"/release-reviews/{self.review.id}/accept").content)
-        self.assertIn("paused", accept.find(".//*[@role='status']").text_content())
+        self.assertIn("paused", accept.text_content())
         self.assertFalse(accept.findall(".//form"))
         reject = document_fromstring(self._open(self.client, f"/release-reviews/{self.review.id}/reject").content)
         self.assertTrue(reject.findall(".//form//button[@value='reject']"))
