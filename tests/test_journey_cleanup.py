@@ -72,6 +72,27 @@ def test_teardown_waits_for_the_fixture_verifier_before_deleting_the_archive(mon
     assert not host.owns_guest
 
 
+def test_retirement_keeps_waiting_for_a_slow_backup(monkeypatch: pytest.MonkeyPatch) -> None:
+    host = object.__new__(BedHost)
+    host.require_booking = Mock()
+    elapsed = 0.0
+    backup_duration = 180
+
+    def advance(seconds: float) -> None:
+        nonlocal elapsed
+        elapsed += seconds
+
+    host.active_tasks = Mock(side_effect=lambda: [{"type": "vzdump"}] if elapsed < backup_duration else [])
+    retire = Mock(return_value=True)
+    monkeypatch.setattr("tests.journey_host.monotonic", lambda: elapsed)
+    monkeypatch.setattr("tests.journey_host.sleep", advance)
+
+    host.wait_to_retire(retire)
+
+    retire.assert_called_once()
+    assert elapsed >= backup_duration
+
+
 def test_cleanup_receipt_keeps_the_failed_control_command() -> None:
     errors: list[str] = []
     refused = Mock(side_effect=CalledProcessError(1, ["fixture-control", "remove"]))

@@ -23,6 +23,18 @@ for each listed guest. Retirement expires the token and removes its worker
 file, including after a failed run. The token also has a six-hour expiry
 in case cleanup cannot reach the host.
 
+For a self-release rehearsal, call `BedHost.control_backup` with the control
+bed, the allocator's existing booking and the local backup image. Pass the
+legacy install as the preparation callback. The fixture verifies the fresh
+allocation before that install, then binds only the tagged control guest and
+checks access as the backup image's own user. These are the installed
+offline helper's backup inputs. The ordinary gated move still needs its
+own rehearsal. Run long work under the allocator's usual heartbeat. The scratch guest and
+every configured outside guest must refuse the credential. On exit it
+expires the executor, removes the fixture's PBS archives and binding, and
+checks that the control guest is out of the pool. Retire the pair through
+the allocator to remove its LXC snapshot.
+
 The prior trials measured overlay setup, refusals, merge-back and restores on invented data. See the step issue for the full-size proof on restored OPW data. [Overlay trial](https://github.com/cbusillo/launchplane-next/issues/178) · [Merge-back trial](https://github.com/cbusillo/launchplane-next/issues/179) · [Step 66](https://github.com/cbusillo/launchplane-next/issues/191)
 
 
