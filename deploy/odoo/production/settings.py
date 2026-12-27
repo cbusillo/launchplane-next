@@ -154,9 +154,9 @@ if __name__ == "__main__":
         sys.exit()
     if sys.argv[1] == "--render-control-door":
         match sys.argv[2:]:
-            case [settings_file, revision, port]:
+            case [settings_file, serving_revision_arg, port]:
                 try:
-                    sys.stdout.write(render_control_door(Path(settings_file), revision, int(port)))
+                    sys.stdout.write(render_control_door(Path(settings_file), serving_revision_arg, int(port)))
                 except (OSError, *SETTINGS_ERRORS) as error:
                     sys.exit(f"Could not render the control sign-in door: {error}")
             case _:
