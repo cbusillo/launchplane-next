@@ -429,7 +429,15 @@ def test_overlay_release_checks_again_on_plain_data_before_opening(monkeypatch: 
 
 # A control release on the pretend host, with a barrier that keeps its receipt as the real one does.
 class ControlRelease:
-    def __init__(self, monkeypatch: pytest.MonkeyPatch, *, failed: bool = False, proven: bool = True, writer: bool = False) -> None:
+    def __init__(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        failed: bool = False,
+        proven: bool = True,
+        writer: bool = False,
+        hold_check: bool = True,
+    ) -> None:
         self.product = TK.model_copy(
             update={"health_path": "/web/health", "background_service": BackgroundService(command=["work"]) if writer else None}
         )
@@ -438,6 +446,8 @@ class ControlRelease:
         )
         self.lanes, self.proxy, self.old = serving(original, product=self.product) if writer else serving(original)
         self.lanes.read_product = self.read_product
+        if hold_check:
+            self.lanes.release_start = lambda _generation: None
         host = self.proxy.host
         host.instances[self.old] = host.instances[self.old].model_copy(update={"settings_revision": self.product.settings_revision})
         self.earlier = host.instances[self.old]
@@ -536,6 +546,21 @@ def host_control_fixture(
     guest.storage_busy.return_value = False
     control.proxy.host.guest_backup = guest
     return control, HostControlRelease(target, control.earlier, control.product, 11), held, guest
+
+
+def test_control_release_cannot_reach_backup_without_the_hold_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    control = ControlRelease(monkeypatch, hold_check=False)
+    target = control.target.model_copy(update={"published": True})
+    release = HostControlRelease(target, control.earlier, control.product, 11)
+    guest = Mock()
+    control.proxy.host.guest_backup = guest
+    witness = Witness(generation=GENERATION, attempt=1)
+
+    with pytest.raises(Stopped, match="hold check"):
+        move_control_release(control.lanes, release, witness, ControlBackup(ControlBackupState(), Mock()))
+
+    guest.start_backup.assert_not_called()
+    assert control.serving == control.old
 
 
 @pytest.mark.parametrize("broken", [False, True])
@@ -923,6 +948,7 @@ def test_a_control_release_cannot_fall_back_to_the_ordinary_wal_check() -> None:
     proxy = PretendProxy(PretendHost())
     lanes = lanes_on(proxy, TK)
     target = BUILD_A.model_copy(update={"product": CONTROL_PRODUCT, "lane": "production"})
+    lanes.release_start = Mock(return_value=None)
 
     with pytest.raises(Stopped, match="on its host with the NGINX write barrier"):
         lanes.move_with_backup(target, GENERATION, 1, first(), backup=(11, Mock()), check_host_backup=Mock())
@@ -935,6 +961,7 @@ def test_a_control_release_without_odoo_checks_cannot_return_to_the_earlier_buil
     lanes = lanes_on(proxy, TK)
     product = TK.model_copy(update={"health_path": "/web/health", "odoo": None})
     monkeypatch.setattr(lanes, "control_barrier", Mock(return_value=Mock(generation=GENERATION)))
+    lanes.release_start = Mock(return_value=None)
     monkeypatch.setattr(lanes, "read_product", Mock(return_value=product))
     target = BUILD_A.model_copy(
         update={"product": CONTROL_PRODUCT, "lane": "production", "settings_revision": product.settings_revision}

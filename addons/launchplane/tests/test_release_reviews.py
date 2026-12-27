@@ -53,6 +53,7 @@ from launchplane.act import (
 from launchplane.adoption import Adoption, LegacyPart, RestartPolicy
 from launchplane.backup import FRESHNESS, BackupFacts, Snapshot
 from launchplane.container_host import ContainerHost
+from launchplane.control_move import ControlBackup, ControlBackupState, ControlRelease, move_control_release
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, DockerVolumeSummary, data_sets_from
 from launchplane.guest_backup import GuestBackup, GuestBackupError, GuestBackupTaskFailed, GuestSnapshotPending
@@ -371,7 +372,7 @@ class TestReleaseReviews(HttpCase):
         self.assertIn("as soon as you accept", shown)
         self.assertIn("offline", shown)
 
-    def test_control_release_finishes_the_original_request_after_a_lost_reply(self) -> None:
+    def _serving_control(self) -> RunningInstance:
         product = self.product
         product.name = CONTROL_PRODUCT
         product.production_use = PRELAUNCH
@@ -386,16 +387,19 @@ class TestReleaseReviews(HttpCase):
             }
         )
         description = self.store.description(product)
-        original = self.production_source.model_copy(
+        return self.production_source.model_copy(
             update={
                 "product": CONTROL_PRODUCT,
                 "generation": previous.generation,
                 "settings_revision": description.settings_revision,
             },
         )
+
+    def test_control_release_finishes_the_original_request_after_a_lost_reply(self) -> None:
+        original = self._serving_control()
         request = begin_control_request(self.store, self.env, original, BUILD, 22)
         self.assertEqual(begin_control_request(self.store, self.env, original, BUILD, 22), request)
-        with self.assertRaises(Refused):
+        with cast(TestCase, self).assertRaises(Refused):
             begin_control_request(self.store, self.env, original, BASELINE, 23)
         self.assertIsNone(self.store.take_up(request.number))
         self.assertNotIn(request.number, [entry.id for entry in self.store.next_up()])
@@ -423,11 +427,51 @@ class TestReleaseReviews(HttpCase):
         )
         self.assertEqual(row.stands, Stands.DONE)
         different = move.model_copy(update={"container_receiving_visitors": "unrelated-container"})
-        with self.assertRaises(Refused):
+        with cast(TestCase, self).assertRaises(Refused):
             finish_control_request(self.store, self.env, request.generation, different, Verdict.COMMITTED, archive)
         self.assertEqual(row["saved_answer"]["control_backup"], archive.name)
         self.assertEqual(row["saved_answer"]["control_snapshot"], facts.snapshot_name)
         self.assertEqual(records(self.env, MoveRequest).search_count([("product", "=", CONTROL_PRODUCT)]), 2)
+
+    def test_control_move_reads_the_saved_hold_before_contacting_storage(self) -> None:
+        original = self._serving_control()
+        self.product.releases_held = True
+        with cast(TestCase, self).assertRaisesRegex(RefreshWaiting, escape(RELEASE_HELD)):
+            begin_control_request(self.store, self.env, original, BUILD, 22)
+
+        self.product.releases_held = False
+        request = begin_control_request(self.store, self.env, original, BUILD, 22)
+        target = LaneBuild(
+            product=CONTROL_PRODUCT,
+            lane="production",
+            build=BUILD,
+            published=True,
+            settings_revision=request.description.settings_revision,
+        )
+        release = ControlRelease(target, original, request.earlier, request.registration)
+        host, proxy = Mock(), Mock()
+        lanes = Lanes(host, proxy, self.store.product)
+        lanes.release_start = self.store.release_permission
+        route = instance.LaneRoute(
+            instance.LoadedRoute(original.container, instance.RouteStatus.ENABLED),
+            instance.WrittenRoute(original.container, datetime.now(UTC)),
+        )
+        proxy.read.return_value.route_of.return_value = route
+        reading = Mock()
+        reading.lane.return_value.data_set.return_value = SimpleNamespace(data_set=original.data_set, files=())
+        gate = Mock()
+        gate.verdict.return_value.verdict = Verdict.NONE
+        self.product.releases_held = True
+        witness = Witness(generation=request.generation, attempt=1)
+        with (
+            patch.object(lanes, "read", return_value=reading),
+            patch.object(lanes, "gate", return_value=gate),
+            cast(TestCase, self).assertRaisesRegex(RefreshWaiting, escape(RELEASE_HELD)),
+        ):
+            move_control_release(lanes, release, witness, ControlBackup(ControlBackupState(), Mock()))
+        host.open_guest_backup.assert_not_called()
+        proxy.edit.assert_not_called()
+        self.assertEqual(records(self.env, MoveRequest).browse(request.number).stands, Stands.WORKING)
 
     def test_the_card_says_the_old_version_runs_only_when_the_release_recorded_that(self) -> None:
         closed = datetime.now(UTC).replace(tzinfo=None, microsecond=0)
@@ -1672,7 +1716,8 @@ class TestReleaseReviews(HttpCase):
         _, permission = lanes.release_permission(lanes.scratch, lane, accepted, Witness(generation=generation), Verdict.NONE)
         _, writes = self.store.release_recovery(generation)
         self.product.releases_held = True
-        self.assertEqual(production.release_start(generation), RELEASE_HELD)
+        with cast(TestCase, self).assertRaisesRegex(RefreshWaiting, escape(RELEASE_HELD)):
+            production.check_release_close(generation)
         self.assertIsNone(permission())
         self.assertIsNone(writes.save("production 42|1.0|99"))
         self.assertEqual(row.release_write_position, "production 42|1.0|99")

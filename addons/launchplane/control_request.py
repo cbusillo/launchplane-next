@@ -3,6 +3,7 @@ from typing import NamedTuple
 from odoo import api
 from odoo.orm.utils import SUPERUSER_ID
 
+from launchplane.act import Lanes
 from launchplane.backup import Snapshot
 from launchplane.control_release import CONTROL_ACTOR, DIGEST, PRODUCT
 from launchplane.instance import RunningInstance, Verdict
@@ -23,21 +24,24 @@ class ControlRequest(NamedTuple):
     generation: str
     registration: int
     description: Product
+    earlier: Product
 
 
 def begin_control_request(
     store: RequestStore, env: api.Environment, original: RunningInstance, build: str, run: int
 ) -> ControlRequest:
-    if (original.product, original.lane) != (PRODUCT, "production") or not DIGEST.fullmatch(build.partition("@")[2]) or run < 1:
+    lane = "production"
+    if (original.product, original.lane) != (PRODUCT, lane) or not DIGEST.fullmatch(build.partition("@")[2]) or run < 1:
         raise Refused("The control release needs its running production instance and exact qualified image.")
     store.gate.refuse(build)
     product = store.registration(env, PRODUCT)
     review_lock(product)
-    lock_lane(env, PRODUCT, original.lane)
+    lock_lane(env, PRODUCT, lane)
     if not has_standing_acceptance(product):
         raise Refused("This request needs the Director's standing acceptance for Launchplane.")
-    description = store.released_description(env, original, product.id)
-    active = records(env, MoveRequest).search(active_lane_request_domain(PRODUCT, original.lane))
+    registration = product.ids[0]
+    earlier = store.released_product(original, registration)
+    active = records(env, MoveRequest).search(active_lane_request_domain(PRODUCT, lane))
     lock_requests(active)
     if active:
         if (
@@ -46,8 +50,11 @@ def begin_control_request(
             or (active.build, active.run, active.release_original) != (build, str(run), original.container)
         ):
             raise Refused("Finish the existing production request before starting another control release.")
-        return ControlRequest(active.id, str(active.generation), product.id, product_description(active["accepted_description"]))
-    asked = Asked(product=PRODUCT, lane=original.lane, work=Work.MOVE, build=build, run=run)
+        description = product_description(active["accepted_description"])
+        return ControlRequest(active.ids[0], str(active.generation), registration, description, earlier)
+    Lanes.require_release_close(store.hold_refusal(product))
+    description = store.with_production_release_settings(env, registration, store.description(product))
+    asked = Asked(product=PRODUCT, lane=lane, work=Work.MOVE, build=build, run=run)
     row = store.new_request(env, asked, product, description, SUPERUSER_ID, build, event=False, agent_move=False)
     row.write(
         {
@@ -58,7 +65,7 @@ def begin_control_request(
             "release_original": original.container,
         }
     )
-    return ControlRequest(row.id, str(row.generation), product.id, description)
+    return ControlRequest(row.ids[0], str(row.generation), registration, description, earlier)
 
 
 def control_request(env: api.Environment, generation: str) -> MoveRequest:
@@ -82,7 +89,7 @@ def finish_control_request(
         raise Refused("The control move does not match the original release request.")
     answer = move.model_dump(mode="json")
     switched = move.outcome in (Outcome.SWITCHED, Outcome.PUBLIC_CHECK_FAILED)
-    if switched and (verdict is not Verdict.COMMITTED or archive is None):
+    if (switched and verdict is not Verdict.COMMITTED) or (verdict is Verdict.COMMITTED and archive is None):
         raise Refused("The control move needs its confirmed switch and checked outside backup.")
     if archive is not None:
         facts = archive.facts
@@ -95,13 +102,13 @@ def finish_control_request(
         ):
             raise Refused("The checked archive belongs to another release request.")
         answer["control_backup"] = archive.name
-        if switched:
+        if verdict is Verdict.COMMITTED:
             answer["control_snapshot"] = facts.snapshot_name
     saved = store.gate.clean(answer)
     if row.stands in ENDED:
         if row.release_verdict != verdict or row["saved_answer"] != saved:
             raise Refused("This request already records a different control release result.")
-        return row.id
+        return row.ids[0]
     stands = Stands.FAILED if move.outcome in NOT_A_SUCCESS else Stands.DONE
     row.record_end(
         stands,
@@ -113,4 +120,4 @@ def finish_control_request(
             "release_backup_capture": archive.facts.capture if archive is not None else False,
         },
     )
-    return row.id
+    return row.ids[0]

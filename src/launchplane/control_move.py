@@ -90,7 +90,7 @@ def check_open_control(lanes: Lanes, release: ControlRelease, route: LaneRoute, 
     if route.sends_visitors_to != release.original.container:
         reason = "The installed control release changed before maintenance."
         raise Stopped(reason)
-    lanes.require_release_close(lanes.release_start(generation))
+    lanes.check_release_close(generation, control=True)
     check(before_close=True)
 
 
@@ -100,6 +100,7 @@ def move_control_release(
     witness: Witness,
     protection: ControlBackup,
 ) -> ControlResult:
+    lanes.control_release_permission()
     backup = protection.state
     facts = control_backup_facts(lanes, release, witness, backup)
     address = web_address_of(PRODUCT, "production")
