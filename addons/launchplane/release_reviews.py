@@ -516,11 +516,7 @@ def has_current_client(intent: MoveRequest) -> bool:
 def opening_refusal(intent: MoveRequest, product: Product) -> str | None:
     if not has_current_client(intent):
         return CLIENT_CHANGED
-    if (
-        product.production_use != PRELAUNCH
-        and is_director_client(product["client_id"])
-        and intent.release_production_use != product.production_use
-    ):
+    if intent.release_production_use != product.production_use:
         return "Production use changed. Request the tested build again."
     return None
 
@@ -835,15 +831,16 @@ def was_released_since(intent: MoveRequest) -> bool:
 
 
 def is_request_open(intent: MoveRequest) -> bool:
-    answer: dict[str, JsonValue] = intent["saved_answer"] or {}
-    invitation = answer.get("release_review")
-    if was_released_since(intent) or (isinstance(invitation, dict) and invitation.get("standing_acceptance")):
+    if was_released_since(intent):
         return False
-    if not isinstance(invitation, dict) or "review" not in invitation:
-        return True
     product = intent["product_id"]
-    review = current_review(records(intent.env, ReleaseReview), product, product["client_id"])
-    return review.build == intent.build and not review.decision and not review_expired(review)
+    review = records(intent.env, ReleaseReview).search(
+        [("product_id", "=", product.id), ("client_id", "=", product["client_id"].id), ("build", "=", intent.build)], limit=1
+    )
+    # Odoo searches times by the whole second.
+    if not review or review["create_date"] < intent["create_date"]:
+        return True
+    return review._is_current() and not review.decision and not review_expired(review)  # pyright: ignore[reportPrivateUsage]
 
 
 def retry_accepted_release(store: RequestStore, review: ReleaseReview, intent: MoveRequest) -> None:
