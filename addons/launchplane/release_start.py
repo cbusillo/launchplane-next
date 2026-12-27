@@ -270,7 +270,7 @@ class ReleaseStart(models.TransientModel):
         asked = Asked(
             product=self["product_id"].name, lane="testing", work=Work.MOVE, run=int(self.run), release_changes=self.changes or ""
         )
-        reply = admit_request(self.env, asked, self.key)
+        reply = admit_request(self.env, asked, self.key, shown_build=str(self.build))
         answer = json.loads(reply.get_data())  # pyright: ignore[reportUnknownMemberType]
         if reply.status_code != HTTPStatus.ACCEPTED:  # pyright: ignore[reportUnknownMemberType]
             raise UserError(answer["error"])

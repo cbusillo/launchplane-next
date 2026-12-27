@@ -174,7 +174,7 @@ def replay_release(env: api.Environment, asked: Asked, key: str) -> http.Respons
     return response
 
 
-def admit_request(env: api.Environment, asked: Asked, key: str) -> http.Response:
+def admit_request(env: api.Environment, asked: Asked, key: str, *, shown_build: str | None = None) -> http.Response:
     if not can_operate(env):
         return error_response("An operator is required to move this lane.", HTTPStatus.FORBIDDEN)
     if not can_work_on(env, asked.product):
@@ -193,10 +193,10 @@ def admit_request(env: api.Environment, asked: Asked, key: str) -> http.Response
         if asked.work is Work.END_MAINTENANCE:
             return error_response("Reopen production through the gated release recovery.", HTTPStatus.FORBIDDEN)
         return error_response("Production needs an accepted release.", HTTPStatus.FORBIDDEN)
-    return admit_allowed_request(env, asked, key)
+    return admit_allowed_request(env, asked, key, shown_build=shown_build)
 
 
-def admit_allowed_request(env: api.Environment, asked: Asked, key: str) -> http.Response:
+def admit_allowed_request(env: api.Environment, asked: Asked, key: str, *, shown_build: str | None = None) -> http.Response:
     actor = env.user["id"]
     try:
         asked, release_scope = name_release_request(env, asked)
@@ -212,7 +212,7 @@ def admit_allowed_request(env: api.Environment, asked: Asked, key: str) -> http.
         env.cr.rollback()
         store = RequestStore(env.registry, gate, host_id=target.id, default=target.is_default)
         try:
-            admitted = store.admit(asked, actor, key, release_scope=release_scope, agent=agent)
+            admitted = store.admit(asked, actor, key, release_scope=release_scope, agent=agent, shown_build=shown_build)
         except PreviewMoveNeedsWake as paused:
             from .preview_idle import queue_wake
 

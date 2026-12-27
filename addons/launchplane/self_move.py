@@ -1371,11 +1371,9 @@ class BedLanes(Lanes):
         )
 
     def already_tested(self, target: LaneBuild, generation: str) -> LaneReading | None:
-        if not self.store.is_release_request(generation):
+        if not self.store.only_releases(generation):
             return None
         testing = self.read(Scope(lane=(target.product, target.lane), storage=False)).lane(target.product, target.lane)
-        if any(part.generation == generation for part in testing.instances):
-            return None
         active = testing.active
         if (
             active is None

@@ -180,7 +180,6 @@ def production(api: JourneyAPI, bed: BedHost, number: int) -> dict[str, Any]:
 def release_tested(
     api: JourneyAPI, bed: BedHost, name: str, run: int, *, build: str, changes: str, source: str
 ) -> tuple[int, dict[str, Any]]:
-    move(api, name, "testing", run)
     release = api.request_release(name, run, changes, source)
     review = ticket(api.wait("tested release review", release, storage=bed.verify_archives), "release_review")
     accepted = api.accept(oid(review.get("review")), build)
