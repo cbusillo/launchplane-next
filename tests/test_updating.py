@@ -608,10 +608,10 @@ def test_control_handoff_carries_the_same_request_through_process_replacement(
     with patch.object(control.lanes, "move_with_backup", side_effect=AssertionError("the move already ended")):
         assert restart.move(control.lanes, NOBODY, permission=held) == (result, verdict)
 
-    serving = result.move.container_receiving_visitors
-    assert serving is not None
-    instance = control.proxy.host.instances[serving]
-    control.proxy.host.instances[serving] = instance.model_copy(update={"state": STOPPED})
+    recipient = result.move.container_receiving_visitors
+    assert recipient is not None
+    instance = control.proxy.host.instances[recipient]
+    control.proxy.host.instances[recipient] = instance.model_copy(update={"state": STOPPED})
     with pytest.raises(Waiting):
         restart.move(control.lanes, NOBODY, permission=held)
 
@@ -638,9 +638,11 @@ def test_control_handoff_resumes_failed_release_cleanup_without_trying_the_build
     with patch.object(control.lanes, "clean_up", side_effect=[LaunchplaneKilled, []]) as cleanup:
         with pytest.raises(LaunchplaneKilled):
             PendingControlMove(file, str).move(control.lanes, NOBODY, permission=held)
+        cleanup.assert_called_once()
+        cleanup.reset_mock()
         result, verdict = PendingControlMove(file, str).move(control.lanes, NOBODY, permission=held)
+        cleanup.assert_called_once()
     mover.assert_called_once()
-    assert cleanup.call_count == 2
     assert verdict is Verdict.NONE
     assert result.move == expected
 
@@ -692,7 +694,9 @@ def test_control_handoff_keeps_the_earlier_release_settings_revision(
     handoff = keep_control_handoff(tmp_path / "control-release.json", control, release)
     handoff = handoff.model_copy(update={"original_product": original, "description": description})
     resumed = ControlHandoff.model_validate_json(handoff.model_dump_json())
-    assert resumed.original_product.matches_revision(str(released["revision"]), "production")
+    revision = released["revision"]
+    assert isinstance(revision, str)
+    assert resumed.original_product.matches_revision(revision, "production")
     assert resumed.description.settings_revision == description.settings_revision
 
 
