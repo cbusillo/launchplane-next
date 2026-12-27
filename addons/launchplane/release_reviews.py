@@ -1691,11 +1691,15 @@ def release_note(row: ReleaseReview) -> ReleaseNote:
             summary = summary.partition("\n")[2].strip()
     if row["addresses"]:
         addresses = ReleaseAddresses.model_validate(row["addresses"])
+        host, alias = addresses.host, addresses.alias
+        previous_names = (addresses.previous_host, addresses.previous_alias)
         notes = [summary]
-        if addresses.host != addresses.previous_host:
-            notes.append(f"New address: {addresses.url}" if addresses.host else "This removes the site's public address.")
-        if addresses.alias != addresses.previous_alias:
-            notes.append(f"New address: {addresses.alias}" if addresses.alias else f"Removes address: {addresses.previous_alias}")
+        if host and host != addresses.previous_host:
+            label = "Main address" if host in previous_names else "New address"
+            notes.append(f"{label}: {addresses.url}")
+        if alias and alias not in previous_names:
+            notes.append(f"New address: https://{alias}")
+        notes.extend(f"Removes address: {name}" for name in previous_names if name and name not in (host, alias))
         summary = "\n\n".join(filter(None, notes))
     return ReleaseNote(title, summary)
 
