@@ -12,7 +12,7 @@ from launchplane.judge import Work
 from launchplane.plan import too_late_to_cancel
 from launchplane.product import Product
 from launchplane.record import ENDED, Asked, Refused, Stands
-from launchplane.steps import MoveResult, Outcome
+from launchplane.steps import Outcome
 from launchplane.worker import NOT_A_SUCCESS
 
 from .description import product_description
@@ -78,7 +78,8 @@ def control_request(env: api.Environment, generation: str) -> MoveRequest:
     return row
 
 
-def control_ending(row: MoveRequest, move: MoveResult, verdict: Verdict) -> Stands:
+def control_ending(row: MoveRequest, result: ControlResult, verdict: Verdict) -> Stands:
+    move = result.move
     if row.cancel_asked_at:
         if verdict is Verdict.ABANDONED and move.outcome is Outcome.NOT_UPDATED:
             return Stands.CANCELLED
@@ -134,7 +135,7 @@ def finish_control_request(
     if row.cancel_asked_at and verdict is Verdict.NONE:
         return None
     row.record_end(
-        control_ending(row, move, verdict),
+        control_ending(row, result, verdict),
         {
             "answer": saved,
             "error": store.gate.clean(move.error),
