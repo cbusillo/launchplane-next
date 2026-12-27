@@ -20,7 +20,14 @@ from .backup_work import ProductionStorage, current_production, production_backu
 from .boundary import process_secrets
 from .controllers import current, has_browser_session, json_response
 from .description import product_description
-from .moves import SLUG, cancel_request, keep_held_releases, release_work, retry_committed_release, retry_rollback
+from .moves import (
+    SLUG,
+    cancel_request,
+    keep_held_releases,
+    release_work,
+    retry_committed_release,
+    retry_rollback,
+)
 from .operations import Reply, forward_operation
 from .people import is_director
 from .release_reviews import (

@@ -53,6 +53,10 @@ class GuestBackupTaskFailed(GuestBackupError):
     pass
 
 
+class GuestArchiveDamaged(GuestBackupError):
+    pass
+
+
 def tar_chunks(chunks: Iterator[bytes]) -> Iterator[bytes]:
     end = b""
     size = 0
@@ -61,7 +65,7 @@ def tar_chunks(chunks: Iterator[bytes]) -> Iterator[bytes]:
         size += len(chunk)
         yield chunk
     if size % 512 or end != bytes(1024):
-        raise GuestBackupError("PBS ended the data-set tar before its closing blocks.")
+        raise GuestArchiveDamaged("PBS ended the data-set tar before its closing blocks.")
 
 
 class GuestTask(BaseModel):
@@ -91,6 +95,10 @@ class Archive(BaseModel):
     size: int
     notes: str | None = None
     verification: Verification | None = None
+
+    @property
+    def usable(self) -> bool:
+        return self.size > 0 and (self.verification is None or self.verification.state == "ok")
 
     def release(self) -> Snapshot | None:
         if self.notes is None or not self.notes.startswith(RELEASE_NOTES):
@@ -170,10 +178,11 @@ class GuestBackup:
         if config.get("hostname") != hostname:
             raise GuestBackupError("The bound LXC reports a different hostname.")
 
-    def checked_archives(self, registration: int) -> list[Snapshot]:
+    # Restoring an archive into testing is its check, so one the backup server has not verified yet counts.
+    def restorable_archives(self, registration: int) -> list[Snapshot]:
         snapshots: list[Snapshot] = []
         for archive in self.archives():
-            if archive.size <= 0 or archive.verification is None or archive.verification.state != "ok":
+            if not archive.usable:
                 continue
             if (snapshot := archive.release()) is not None and snapshot.facts.registration == registration:
                 snapshots.append(replace(snapshot, received=True))
@@ -183,11 +192,11 @@ class GuestBackup:
     def restore_data(self, snapshot: Snapshot) -> Generator[Iterator[bytes]]:
         facts = snapshot.facts
         if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", facts.data_set):
-            raise GuestBackupError("The checked archive does not identify a data set to restore.")
+            raise GuestBackupError("The backup does not identify a data set to restore.")
         if facts.registration is None or not any(
-            snapshot.matches(checked) and snapshot.name == checked.name for checked in self.checked_archives(facts.registration)
+            snapshot.matches(found) and snapshot.name == found.name for found in self.restorable_archives(facts.registration)
         ):
-            raise GuestBackupError("PBS no longer reports the exact checked archive.")
+            raise GuestBackupError("PBS no longer reports this backup, or found it damaged.")
         root = f"{self.node}/storage/{self.storage}/file-restore"
         entries = TypeAdapter(list[dict[str, object]]).validate_python(
             self.ask("GET", f"{root}/list", volume=snapshot.name, filepath="/")
@@ -198,7 +207,7 @@ class GuestBackup:
             if isinstance(name, str) and name in ("root.mpxar.didx", "root.pxar.didx") and entry.get("leaf") in (False, 0):
                 roots.add(name)
         if len(roots) != 1:
-            raise GuestBackupError("PBS did not identify one archived LXC filesystem.")
+            raise GuestArchiveDamaged("PBS did not identify one archived LXC filesystem.")
         [archive_root] = roots
         path = f"/{archive_root}/srv/launchplane/data/{facts.data_set}/plain"
         try:
@@ -212,11 +221,13 @@ class GuestBackup:
                 if response.status_code != 200 or not response.headers.get("Content-Type", "").startswith(
                     "application/octet-stream"
                 ):
-                    raise GuestBackupError(f"PBS could not open the checked data set (HTTP {response.status_code}).")
+                    raise GuestBackupError(f"PBS could not open the backed-up data set (HTTP {response.status_code}).")
                 with ZstdFile(response.raw) as stream:
                     yield tar_chunks(iter(partial(stream.read, 256 * 1024), b""))
-        except (requests.RequestException, OSError, EOFError) as error:
-            raise GuestBackupError("PBS could not stream the checked data set to testing.") from error
+        except EOFError as error:
+            raise GuestArchiveDamaged("The backed-up data set ends early.") from error
+        except (requests.RequestException, OSError) as error:
+            raise GuestBackupError("PBS could not stream the backed-up data set to testing.") from error
 
     def bind_data_volume(self, mounted: str) -> None:
         config = TypeAdapter(dict[str, object]).validate_python(self.ask("GET", f"{self.guest}/config"))
@@ -318,7 +329,7 @@ class GuestBackup:
     def release_archive(self, facts: BackupFacts) -> Snapshot | None:
         matches: list[Snapshot] = []
         for archive in self.archives():
-            if archive.size <= 0 or (archive.verification is not None and archive.verification.state != "ok"):
+            if not archive.usable:
                 continue
             snapshot = archive.release()
             if snapshot is not None and snapshot.facts == facts:

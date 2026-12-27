@@ -107,9 +107,6 @@
                                                     <t t-else="">Goes live as soon as you accept, even during your workday.</t>
                                                     <t t-out="offline"/>
                                                 </p>
-                                                <p t-if="row.id in refresh_checks and not refresh_checks[row.id]">
-                                                    Not tested on a copy of your data yet. That happens before it goes live.
-                                                </p>
                                                 <p t-if="not (has_hours or any_time)">To wait until you close, ask us to set your business hours.
                                                     <a t-if="request.env.is_system()" t-attf-href="/odoo/res.partner/#{row.client_id.id}">Set hours</a></p>
                                             </t>

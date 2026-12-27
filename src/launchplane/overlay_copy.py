@@ -7,7 +7,7 @@ import shutil
 import stat
 import subprocess
 import sys
-from collections.abc import Generator
+from collections.abc import Generator, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -129,7 +129,7 @@ class Overlay:
             for path in (self.view, self.work, self.upper):
                 remove(path)
 
-    def materialize(self) -> None:
+    def materialize(self, *, check_files: bool = False) -> None:
         with self.locked():
             if (self.attempt / "plain").exists():
                 return
@@ -137,6 +137,8 @@ class Overlay:
             remove(stage)
             stage.mkdir()
             run("cp", "-a", "--reflink=auto", "--", f"{self.base}/.", str(stage))
+            if check_files:
+                check_file_copy(self.base, stage)
             run("sync", "-f", str(stage))
             remove(self.view)
             stage.replace(self.view)
@@ -438,10 +440,10 @@ def operate_copy(command: str, overlay: Overlay, details: list[str]) -> None:
     match command, details:
         case "native", [owner, *parts]:
             prepare_native(overlay, owner, parts)
-        case "materialize", [owner]:
+        case "materialize", [owner, *parts] if parts in ([], ["files"]):
             require_owner(overlay.base.parent, owner)
             mark_owner(overlay.attempt, owner)
-            overlay.materialize()
+            overlay.materialize(check_files=bool(parts))
         case "discard", []:
             discard_native(overlay)
         case "seal", [name, snapshot]:
@@ -507,6 +509,49 @@ def finish_restore(folder: Path, owner: str, receipt: str, parts: tuple[str, ...
     run("sync", "-f", str(folder))
 
 
+def file_entries(root: Path) -> Iterator[Path]:
+    for path in root.iterdir():
+        mode = path.lstat().st_mode
+        if stat.S_ISLNK(mode) or stat.S_ISREG(mode):
+            yield path
+        elif stat.S_ISDIR(mode):
+            yield from file_entries(path)
+
+
+def file_content(path: Path) -> tuple[str, str]:
+    if path.is_symlink():
+        return "link", os.readlink(path)  # noqa: PTH115
+    with path.open("rb") as stream:
+        return "file", hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def check_file_contents(destination: Path, expected: Iterable[tuple[str, tuple[str, str]]]) -> None:
+    mismatch = "A copied file is missing or has different bytes. Retry the copy."
+    try:
+        entries = {str(path.relative_to(destination)): path for path in file_entries(destination)}
+        for name, content in expected:
+            path = entries.pop(name, None)
+            if path is None or file_content(path) != content:
+                raise CopyError(mismatch)
+        if entries:
+            raise CopyError(mismatch)
+    except OSError:
+        reason = "Could not read the files while checking the copy. Retry the copy."
+        raise CopyError(reason) from None
+
+
+def check_file_copy(source: Path, destination: Path) -> None:
+    expected = ((str(path.relative_to(source)), file_content(path)) for path in file_entries(source))
+    check_file_contents(destination, expected)
+
+
+def check_restored_files(folder: Path) -> None:
+    manifest = folder / "restore-files.json"
+    expected: dict[str, list[str]] = json.loads(manifest.read_text())
+    check_file_contents(folder / "plain", ((name, (kind, value)) for name, (kind, value) in expected.items()))
+    manifest.unlink()
+
+
 def save_preview(folder: Path, owner: str, receipt: str) -> None:
     require_owner(folder, owner)
     target = folder / "preview"
@@ -519,6 +564,8 @@ def save_preview(folder: Path, owner: str, receipt: str) -> None:
     remove(pending)
     pending.mkdir(mode=0o700)
     run("cp", "-a", "--reflink=auto", "--", str(folder / "plain"), str(pending / "plain"))
+    if json.loads(receipt)["facts"]["files"]:
+        check_file_copy(folder / "plain", pending / "plain")
     (pending / "receipt.json").write_text(receipt)
     run("sync", "-f", str(pending))
     pending.rename(target)
@@ -533,6 +580,8 @@ def restore_preview(source: Path, folder: Path, owner: str, receipt: str) -> Non
     if (saved / "receipt.json").read_text() != receipt:
         raise CopyError("The checked preview source changed before its copy was made.")
     run("cp", "-a", "--reflink=auto", "--", str(saved / "plain"), str(folder / "incoming" / "plain"))
+    if json.loads(receipt)["facts"]["files"]:
+        check_file_copy(saved / "plain", folder / "incoming" / "plain")
 
 
 def start_adoption(folder: Path, owner: str, generation: str, receipt: str) -> str:
@@ -578,6 +627,7 @@ RESTORE_COMMANDS: Final = frozenset(
         "restore-prepare",
         "restore-finish",
         "restore-preview",
+        "check-restored-files",
     }
 )
 
@@ -675,6 +725,8 @@ def operate_restore(command: str, directory: Path, source: str, destination: str
             restore_attempts(directory, owner, generation)
         case "restore-prepare", [owner, generation]:
             prepare_restore(folder, owner, generation)
+        case "check-restored-files", []:
+            check_restored_files(folder / "incoming")
         case "restore-finish", [owner, receipt, parts] if parts in ("database", "files"):
             finish_restore(folder, owner, receipt, ("database", "files") if parts == "files" else ("database",))
         case "save-preview", [owner, receipt]:
