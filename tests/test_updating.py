@@ -26,9 +26,11 @@ from launchplane.act import (
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.container_host import ContainerHost
 from launchplane.control_barrier import BarrierReceipt, BarrierUnproven
+from launchplane.control_handoff import ControlHandoff, PendingControlMove
 from launchplane.control_move import ControlBackup, ControlBackupState, move_control_release
 from launchplane.control_move import ControlRelease as HostControlRelease
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
+from launchplane.control_release import save_control_file
 from launchplane.data_set import login_of
 from launchplane.docker_answers import CommandResult, ContainerHostError, ContainerHostRefused, RollbackAddonsMissing
 from launchplane.gate import Answer as GateAnswer
@@ -545,6 +547,56 @@ def host_control_fixture(
     guest.storage_busy.return_value = False
     control.proxy.host.guest_backup = guest
     return control, HostControlRelease(target, control.earlier, control.product, 11), held, guest
+
+
+@pytest.mark.parametrize("broken", [False, True])
+def test_control_handoff_carries_the_same_request_through_process_replacement(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    broken: bool,
+) -> None:
+    control, release, held, guest = host_control_fixture(monkeypatch, broken=broken)
+    file = tmp_path / "control-release.json"
+    handoff = ControlHandoff(
+        generation=GENERATION,
+        working_image="sha256:" + "a" * 64,
+        build=release.target.build,
+        original=release.original,
+        original_product=release.original_product,
+        description=control.product,
+        registration=release.registration,
+        hostname="control.example.invalid",
+    )
+    save_control_file(file, handoff.model_dump_json())
+
+    def checked_archive(facts: BackupFacts) -> Snapshot:
+        return Snapshot("fixture-archive", "fixture-id", datetime.now(UTC), facts)
+
+    guest.start_backup.side_effect = checked_archive
+    clean = str
+    with patch.object(control.lanes, "take_release_switch", side_effect=LaunchplaneKilled), pytest.raises(LaunchplaneKilled):
+        PendingControlMove(file, clean).move(control.lanes, held)
+    pending = PendingControlMove(file, clean)
+    assert pending.handoff.backup.archive is not None
+    assert pending.handoff.original.settings_revision == release.original.settings_revision
+    result, verdict = pending.move(control.lanes, held)
+    assert verdict is Verdict.COMMITTED
+    assert result.move.data_set == release.original.data_set
+    assert result.move.outcome is (Outcome.PUBLIC_CHECK_FAILED if broken else Outcome.SWITCHED)
+    assert (result.move.container_receiving_visitors == control.old) is broken
+
+    restart = PendingControlMove(file, clean)
+    assert restart.handoff.generation == handoff.generation
+    with patch.object(control.lanes, "move_with_backup", side_effect=AssertionError("the move already ended")):
+        assert restart.move(control.lanes, held) == (result, verdict)
+
+    serving = result.move.container_receiving_visitors
+    assert serving is not None
+    instance = control.proxy.host.instances[serving]
+    control.proxy.host.instances[serving] = instance.model_copy(update={"state": STOPPED})
+    with pytest.raises(NeedsOperator):
+        restart.move(control.lanes, held)
 
 
 def test_control_release_cannot_reach_backup_without_the_hold_check(monkeypatch: pytest.MonkeyPatch) -> None:
