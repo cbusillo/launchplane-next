@@ -13,6 +13,7 @@
                     <field name="site_decide" invisible="1"/>
                     <field name="site_release" groups="base.group_system" invisible="1"/>
                     <field name="site_release_busy" groups="base.group_system" invisible="1"/>
+                    <field name="site_release_kept" groups="base.group_system" invisible="1"/>
                     <field name="site_release_request" groups="base.group_system" invisible="1"/>
                     <div class="d-flex flex-wrap align-items-center gap-2 mb-2">
                         <h1 class="mb-0"><field name="display_name" class="mb-0"/></h1>
@@ -54,7 +55,7 @@
                     <div groups="base.group_system" class="border rounded overflow-hidden mb-3" role="status" invisible="not site_release and not site_update_seen">
                         <div class="border-start border-3 border-primary p-3">
                             <div invisible="not site_release or (site_release == 'live' and site_update_seen)">
-                                <strong><field name="site_release_line"/></strong>
+                                <strong><field name="site_release_line" class="w-auto"/><span invisible="not site_release_kept or not site_live"> The <field name="site_live" class="w-auto"/> is still running.</span></strong>
                                 <field name="site_release_changes" class="mb-2" invisible="not site_release_changes or (site_update_seen and not site_release_busy)"/>
                                 <button name="action_release_details" type="object" string="Details" class="btn-link p-0" invisible="not site_release_request"/>
                             </div>

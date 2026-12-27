@@ -125,7 +125,7 @@ function recoveryAction(env, { params }) {
 
 const REFRESH_EVERY = 30_000;
 const LOOK_AGAIN_AFTER = 30 * 60_000;
-const RELEASE_FIELDS = ["site_release", "site_release_line", "site_release_changes", "site_release_request", "site_release_busy"];
+const RELEASE_FIELDS = ["site_release", "site_release_line", "site_release_kept", "site_release_changes", "site_release_request", "site_release_busy"];
 
 function siteState({ site_running, site_review, site_work }) {
     return [site_running, site_review, site_work].join();
@@ -230,8 +230,11 @@ class WorkForm extends FormController {
                     show(id, { site_now: false });
                     return;
                 }
-                releaseReads++;
+                const reading = ++releaseReads;
                 await this.model.load({ context: { ...asked.context, site_reading: id } });
+                if (reading !== releaseReads) {
+                    void showRelease(id).catch(() => {});
+                }
             } catch {
                 show(id, { site_unread: _t("Couldn't refresh. Retrying.") });
                 return;

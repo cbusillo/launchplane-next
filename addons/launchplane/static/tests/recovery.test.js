@@ -18,6 +18,7 @@ class Site extends models.Model {
     site_updates = fields.Many2many({ relation: "launchplane.product" });
     site_release = fields.Char();
     site_release_line = fields.Char();
+    site_release_kept = fields.Boolean();
     site_release_changes = fields.Text();
     site_release_request = fields.Integer();
     site_release_busy = fields.Boolean();
@@ -160,7 +161,7 @@ test("a release under way shows each step as soon as it is recorded", async () =
     Site._records = [{ ...Site._records[0], site_release: "going", site_release_line: line, site_release_request: 9, site_release_busy: true }];
     await mountView({
         type: "form", resModel: "launchplane.product", resId: 1,
-        arch: arch.replace("</form>", /* language=XML */ `<field name="site_release"/><field name="site_release_line"/><field name="site_release_changes"/>
+        arch: arch.replace("</form>", /* language=XML */ `<field name="site_release"/><field name="site_release_line"/><field name="site_release_kept"/><field name="site_release_changes"/>
             <field name="site_release_request"/><field name="site_release_busy"/></form>`),
     });
     await advanceTime(1_000);

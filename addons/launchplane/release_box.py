@@ -6,12 +6,12 @@ from typing import Any, cast
 from odoo import fields, models
 from odoo.http import request
 
-from launchplane.instance import Verdict
 from launchplane.judge import Work
 from launchplane.record import Stands
 
 from .description import site_or_bot
 from .merges import without_form_words
+from .people import who_acts
 from .recovery import (
     ACTIVE,
     SiteActions,
@@ -21,11 +21,11 @@ from .recovery import (
     open_form,
     opened_release,
     release_step,
-    version,
     work_line,
 )
 from .release_reviews import CHECKING_ON_FRESH_DATA, bullets
-from .release_state import UNDER_WAY, ReleaseState, Stage, Telling, recorded_time, release_state, tell_release
+from .release_start import can_still_answer
+from .release_state import UNDER_WAY, ReleaseState, Stage, Telling, recorded_time, release_state, tell_release, waits_for_resume
 from .reports import Product
 from .requests import MoveRequest, records
 from .reviews import ReleaseReview
@@ -39,6 +39,7 @@ UNSOLVED = (Stage.FAILED, Stage.JOBS_OFF)
 class ReleaseBox:
     stage: Stage
     line: str
+    kept_old: bool
     changes: str
     request: MoveRequest
 
@@ -61,32 +62,30 @@ def followed_request(product: Product) -> MoveRequest:
     return row
 
 
-def last_version(product: Product, before: MoveRequest) -> MoveRequest:
-    live = [("product_id", "=", product.id), ("lane", "=", "production"), ("work", "=", Work.MOVE)]
-    switched = ["|", ("stands", "=", Stands.DONE), ("release_verdict", "=", Verdict.COMMITTED)]
-    domain = fields.Domain([*live, *switched, ("id", "<", before.ids[0])])
-    return records(product.env, MoveRequest).search(domain, order="id desc", limit=1)
-
-
 def question_state(row: MoveRequest) -> ReleaseState:
     if row.stands != Stands.DONE:
         return ReleaseState(Stage.WAITING)
     step = opened_release(row)
+    review = records(row.env(su=True), ReleaseReview).browse(step.get("review") or [])
     stage = Stage.WAITING if row.retry_at else Stage.UNANSWERED
     if step.get("decision") == "reject":
         stage = Stage.REJECTED
-    elif step.get("review") and not step.get("waiting"):
+    elif review and not step.get("waiting") and can_still_answer(review):
         stage = Stage.ASKING
     return ReleaseState(stage, recorded_time(row.ended_at))
 
 
 def what_waits(row: MoveRequest, state: ReleaseState) -> str:
+    if row.lane == "testing" and row.stands != Stands.DONE:
+        return work_line(row) if who_acts(row.next_actor) else CHECKING_ON_FRESH_DATA
     if row.lane == "testing":
-        return release_step(row) if row.stands == Stands.DONE else CHECKING_ON_FRESH_DATA
+        if state.stage == Stage.WAITING:
+            return "Couldn't read the servers. Trying again."
+        unanswered = state.stage == Stage.UNANSWERED and not opened_release(row).get("waiting")
+        return "This can't be answered anymore. Release it again." if unanswered else release_step(row)
     if state.stage != Stage.WAITING:
         return ""
-    held = row.stands == Stands.WAITING and row["product_id"].releases_held
-    return "Updates are paused." if held else work_line(row)
+    return "Updates are paused." if waits_for_resume(row) else work_line(row)
 
 
 def follow_release(product: Product) -> ReleaseBox | None:
@@ -102,22 +101,21 @@ def follow_release(product: Product) -> ReleaseBox | None:
     # The page's own line says why a hotfix or a return failed, and what the server answers.
     if state.stage == Stage.FAILED and is_recovery_request(row):
         return None
-    before = row["rollback_of_id"] or review["baseline_id"] or last_version(product, row)
-    if state.stage == Stage.FAILED and not review:
-        state = replace(state, kept_old=bool(before))
+    # The page names the version it finds running. A record can't say that.
+    kept_old = state.kept_old or (state.stage == Stage.FAILED and not review)
     telling = Telling(
         clock=eastern,
         calendar=partial(eastern, show_date=True),
         thing=site_or_bot(product),
         waiting=what_waits(row, state),
-        old=f"The {version(before)}" if before else "The old version",
+        old="",
     )
-    line = tell_release(state, telling)
+    line = tell_release(replace(state, kept_old=False), telling)
     if not line:
         return None
     changes = str(review.changes if review and not review.temporary_hotfix else row.sudo()["saved_release_changes"] or "")
     details = row.browse() if question else row
-    return ReleaseBox(state.stage, line, bullets(without_form_words(changes)), details)
+    return ReleaseBox(state.stage, line, kept_old, bullets(without_form_words(changes)), details)
 
 
 class ReleasedProduct(models.Model):
@@ -125,6 +123,7 @@ class ReleasedProduct(models.Model):
 
     site_release = fields.Char(compute="_compute_release", groups="base.group_system")
     site_release_line = fields.Char(compute="_compute_release", groups="base.group_system")
+    site_release_kept = fields.Boolean(compute="_compute_release", groups="base.group_system")
     site_release_changes = fields.Text(compute="_compute_release", groups="base.group_system")
     site_release_request = fields.Integer(compute="_compute_release", groups="base.group_system")
     site_release_busy = fields.Boolean(compute="_compute_release", groups="base.group_system")
@@ -135,6 +134,7 @@ class ReleasedProduct(models.Model):
             box = follow_release(records(self.env, Product).browse(site.ids)) if director and site.ids else None
             site.site_release = box.stage if box else False
             site.site_release_line = box.line if box else False
+            site.site_release_kept = bool(box and box.kept_old)
             site.site_release_changes = box.changes if box else False
             site.site_release_request = box.request.id if box else False
             site.site_release_busy = bool(box and box.stage in UNDER_WAY)

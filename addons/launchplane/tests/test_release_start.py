@@ -495,7 +495,14 @@ class TestReleaseStart(HttpCase):
     def _box(self, product: Product) -> dict[str, Any]:
         self.env.flush_all()
         self.env.invalidate_all()
-        names = ["site_release", "site_release_line", "site_release_changes", "site_release_request", "site_release_busy"]
+        names = [
+            "site_release",
+            "site_release_line",
+            "site_release_kept",
+            "site_release_changes",
+            "site_release_request",
+            "site_release_busy",
+        ]
         params: dict[str, Any] = {"model": "launchplane.product", "method": "read", "args": [product.ids, names], "kwargs": {}}
         payload: dict[str, Any] = {"jsonrpc": "2.0", "method": "call", "id": 1, "params": params}
         with patch.object(requests, "executor_running", return_value=True):
@@ -520,16 +527,14 @@ class TestReleaseStart(HttpCase):
         release.ended_at = ended - timedelta(days=2)
         self.assertFalse(self._box(self.bot)["site_release"])
 
-    def test_a_release_that_ends_early_names_the_version_still_running(self) -> None:
+    def test_a_release_that_ends_early_leaves_naming_the_version_to_the_servers(self) -> None:
         with self._live(self.bot):
-            running = records(self.env, MoveRequest).search(
-                [("product_id", "=", self.bot.id), ("lane", "=", "production")], order="id desc", limit=1
-            )
             self._press(self._open(self.bot))
         release = self._releases(self.bot)
         release.record_end(Stands.FAILED, {"error": "The host did not answer.", "release_verdict": "none"})
         failed = self._box(self.bot)
-        self.assertIn(version(running), failed["site_release_line"])
+        self.assertTrue(failed["site_release_line"])
+        self.assertTrue(failed["site_release_kept"])
         self.assertEqual(failed["site_release_request"], release.id)
         self.assertFalse(failed["site_release_busy"])
         opened = self._call("launchplane.product", "action_release_details", self.bot.ids[0])["result"]
@@ -546,6 +551,10 @@ class TestReleaseStart(HttpCase):
         asking = self._box(self.site)
         self.assertIn(client.display_name, asking["site_release_line"])
         self.assertTrue(asking["site_release_busy"])
+        notice = review["notice_id"]
+        review["notice_id"] = False
+        self.assertFalse(self._box(self.site)["site_release_busy"])
+        review["notice_id"] = notice
         review.write({"decision": "accept", "decided_by_id": self.people["client"].id, "decided_at": fields.Datetime.now()})  # pyright: ignore[reportUnknownMemberType]
         accepted = self._request(self.site, "production", build=BUILD, stands="working", release_review_id=review.id)
         going = self._box(self.site)

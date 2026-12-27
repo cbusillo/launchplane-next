@@ -76,8 +76,13 @@ def is_scheduled(move: MoveRequest) -> bool:
     return bool(at and waits_for_release_window(move) and at > datetime.now(UTC).replace(tzinfo=None))
 
 
+def waits_for_resume(move: MoveRequest) -> bool:
+    held = move["product_id"].sudo()["releases_held"] and not move.sudo()["hotfix_hold_revision"]
+    return bool(held and move.stands == Stands.WAITING)
+
+
 def is_held_up(move: MoveRequest) -> bool:
-    held = move.stands == Stands.WAITING and move["product_id"].sudo()["releases_held"]
+    held = waits_for_resume(move)
     stopping = move.cancel_asked_at and not move.cancel_refused
     return bool(held or stopping or move.needs_operator or move.overdue or who_acts(move.next_actor))
 
