@@ -27,6 +27,8 @@ from pydantic import TypeAdapter, ValidationError
 from requests.exceptions import RequestException
 
 from launchplane.backup import BackupFacts
+from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
+from launchplane.control_roles import BACKGROUND_ROLES, ControlRoleName, ControlRoles, control_background_name
 from launchplane.data_set import (
     CLIENT_PASSWORD_VARIABLE,
     DATA_PATH,
@@ -110,6 +112,7 @@ from launchplane.instance import (
     FirstStartState,
     InstanceState,
     LaneBuild,
+    Mount,
     OdooJobs,
     OnHost,
     RunningInstance,
@@ -193,7 +196,7 @@ for db in template1 postgres app; do
     [ "$actual" = "$fresh" ] && [ "$large" = f ] || exit 42
 done
 """
-type RestartPolicy = Literal["always", "unless-stopped", "no"]
+type RestartPolicy = Literal["always", "unless-stopped", "on-failure", "no"]
 # Docker starts a container with this policy again when it crashes, and not one that was stopped through Docker.
 STAYS_STOPPED_WHEN_STOPPED: Final[RestartPolicy] = "unless-stopped"
 STOPPED: Final = ("created", "exited", "dead")
@@ -244,6 +247,7 @@ class RunOptions:
     limit: Limit | None = None
     entrypoint: list[str] | None = None
     private_volume: str | None = None
+    scoped_mounts: tuple[Mount, ...] = ()
 
 
 def endpoints(networks: dict[str, list[str]]) -> dict[str, EndpointConfig]:
@@ -425,6 +429,7 @@ class ContainerHost:
         self.sleep = sleep
         self.clock = clock
         self.restricted = restricted
+        self.control_roles: ControlRoles | None = None
         self.bot_starts = Lock()
         self.guest_backup: GuestBackup | None = None
         self.connect_guest_backup: Callable[[], GuestBackup | None] | None = None
@@ -811,6 +816,15 @@ class ContainerHost:
             else []
         )
         mounts = bot_mounts.copy()
+        mounts.extend(
+            DockerMount(
+                mount.path,
+                mount.source,
+                type="bind" if mount.source.startswith("/") else "volume",
+                read_only=mount.read_only,
+            )
+            for mount in options.scoped_mounts
+        )
         if options.private_volume:
             mounts.append(DockerMount(ODOO_PRIVATE_FILES, options.private_volume, type="volume", read_only=True, no_copy=True))
         return self.client.containers.create(
@@ -1174,10 +1188,22 @@ class ContainerHost:
             attempting(f"Starting the instance {container} from build {target.build}", self.address),
         ):
             ready = self.instance_options(target, container, use, generation)
+            if self.control_roles is not None and (target.product, target.lane) == (CONTROL_PRODUCT, "production"):
+                ready = self.with_control_role(ready, "odoo")
             if bot:
                 ready = self.bot_options(target, ready)
             ready = with_private_variables(ready, self.read_private_variables(target, target.run.private_variables))
             self.run_part(ready, use, lambda on: self.logins.make(container, on, by), by, target=target)
+
+    def with_control_role(self, options: RunOptions, name: ControlRoleName) -> RunOptions:
+        if self.control_roles is None:
+            raise ContainerHostRefused("The installed control role could not be read.")
+        role = self.control_roles.role(name)
+        environment = role.environment | options.environment
+        variable = "LAUNCHPLANE_REGISTRY_PASSWORD"
+        private = {variable: environment[variable]} if environment.get(variable) else {}
+        marked = with_private_variables(options, private)
+        return replace(marked, environment=environment, restart=role.restart, scoped_mounts=role.mounts)
 
     # The build, run once to its end as an instance of it runs on the data set: its settings, its files and a login. It is
     # on the data set's network alone, where no visitor is sent. Once it has ended and answered, it is removed.
@@ -1356,6 +1382,9 @@ class ContainerHost:
         generation: str | None = None,
         by: Witness = NOBODY,
     ) -> None:
+        if self.control_roles is not None and (target.product, target.lane) == (CONTROL_PRODUCT, "production"):
+            self.start_control_background(target, instance, use, generation, by)
+            return
         networks = [LANE_NETWORK] if use is None else [use.network]
         name = background_service_container_of(instance)
         options = part_options(target, name, "background-service", networks, command)
@@ -1372,6 +1401,60 @@ class ContainerHost:
                     options = replace(options, networks=options.networks | {network: []})
             marked = replace(options, labels=options.labels | {INSTANCE_LABEL: instance} | stamp_of(generation))
             self.run_part(marked, use, lambda _on: self.logins.given_to(instance), by, target=target)
+
+    def start_control_background(
+        self, target: LaneBuild, instance: str, use: DataSetUse | None, generation: str | None, by: Witness
+    ) -> None:
+        from launchplane.odoo import SERVER
+
+        if self.control_roles is None or use is None or use.files is None:
+            raise ContainerHostRefused("The control roles need their installed settings and current data set.")
+        with attempting("Starting the installed control worker and host reader", self.address):
+            self.connect_control_role(instance, "odoo")
+            for role in BACKGROUND_ROLES:
+                name = control_background_name(instance, role)
+                if self.find_container(name) is not None:
+                    continue
+                command = [SERVER, "lane_worker"]
+                if role == "reader":
+                    command.append("--host-operations")
+                shape = self.control_roles.role(role)
+                options = self.instance_options(target, name, use, generation, "background-service")
+                marked = replace(
+                    options,
+                    labels=options.labels | {INSTANCE_LABEL: instance},
+                    networks={network: [] for network in (use.network, *shape.networks)},
+                    command=command,
+                )
+                self.run_part(self.with_control_role(marked, role), use, lambda _on: self.logins.given_to(instance), by)
+
+    def connect_control_role(self, container: str, name: ControlRoleName) -> None:
+        if self.control_roles is None:
+            return
+        part = self.client.containers.get(container)
+        attached = part.attrs["NetworkSettings"]["Networks"]
+        for network in self.control_roles.role(name).networks:
+            if network not in attached:
+                self.client.networks.get(network).connect(part)  # pyright: ignore[reportUnknownMemberType]
+
+    def prove_control_roles(self, serving: str) -> None:
+        if self.control_roles is None:
+            return
+        with attempting("Checking the installed control roles", self.address):
+            web = self.client.containers.get(serving)
+            if not set(self.control_roles.role("odoo").networks) <= web.attrs["NetworkSettings"]["Networks"].keys():
+                raise ContainerHostRefused("The control web role has not joined its installed network.")
+            for role in BACKGROUND_ROLES:
+                name = control_background_name(serving, role)
+                part = self.find_container(name)
+                check = self.control_roles.role(role).healthcheck
+                if part is None or part.status != "running" or part.attrs["Image"] != web.attrs["Image"]:
+                    raise ContainerHostRefused(f"The control {role} has not joined the serving build.")
+                if len(check) < 2 or check[0] not in ("CMD", "CMD-SHELL"):
+                    raise ContainerHostRefused(f"The installed control {role} has no health check.")
+                command = ["sh", "-ec", check[1]] if check[0] == "CMD-SHELL" else list(check[1:])
+                if not self.run_in(name, command).succeeded:
+                    raise ContainerHostRefused(f"The control {role} did not pass its installed health check.")
 
     def options_for_odoo_jobs(
         self, target: LaneBuild, name: str, use: DataSetUse, generation: str | None, command: list[str], jobs: OdooJobs

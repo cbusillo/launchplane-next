@@ -6,6 +6,7 @@ from typing import Final
 
 from pydantic import BaseModel
 
+from launchplane.control_roles import BACKGROUND_ROLES, ControlRoles, control_background_name
 from launchplane.data_set import DATA_PATH
 from launchplane.instance import (
     BACK_SOON,
@@ -160,6 +161,7 @@ class Judgement:
     condition: Condition
     findings: tuple[Finding, ...]
     parts: Mapping[str, Standing]
+    installed_control: bool = False
 
     def about(self, subjects: Collection[str]) -> list[Finding]:
         return [finding for finding in self.findings if finding.subject in subjects]
@@ -208,6 +210,7 @@ class Judged:
     product: Product | None
     stopped_is_meant: bool
     serving: RunningInstance | None
+    control_roles: ControlRoles | None = None
 
     def network_names(self, data_set: str | None) -> set[str]:
         found = self.lane.data_set(data_set)
@@ -322,6 +325,11 @@ def instance_findings(instance: RunningInstance, of: Judged) -> list[Found]:
     # An update is on its data set's network alone: nobody is sent to it.
     of_the_lane: set[str] = set() if instance.is_update else {LANE_NETWORK}
     networks = of_the_lane | of.network_names(instance.data_set)
+    control = of.control_roles.role("odoo") if of.control_roles is not None and not instance.is_update else None
+    mounts = of.files_mounts(instance.data_set) + of.private_mounts(subject, instance.mounts, instance.settings_revision)
+    if control is not None:
+        networks.update(network for network in control.networks if network in instance.networks)
+        mounts += control.mounts
     egress = egress_name(instance.container)
     if (of.product and of.product.single_instance) or (
         serves and of.lane.lane == "testing" and of.product and of.product.run.testing_web_endpoints and egress in instance.networks
@@ -337,9 +345,7 @@ def instance_findings(instance: RunningInstance, of: Judged) -> list[Found]:
             part,
             subject,
             instance.mounts,
-            (bot_mount_of(instance),)
-            if of.product and of.product.single_instance
-            else (of.files_mounts(instance.data_set) + of.private_mounts(subject, instance.mounts, instance.settings_revision)),
+            (bot_mount_of(instance),) if of.product and of.product.single_instance else mounts,
         ),
         *([Found(Weight.UNFINISHED, subject, Kind.BESIDE, f"{part} runs beside the active one")] if beside else []),
         *([Found(Weight.FAULT, subject, Kind.NOT_ITS_BUILD, f"{part} runs {other}, which is not its build")] if other else []),
@@ -432,7 +438,12 @@ def connection_findings(running: RunningBackgroundService, beside: RunningInstan
     mounts: tuple[Mount, ...] = ()
     run = of.product.run if of.product else None
     jobs = of.product.jobs_for(of.lane.lane) if of.product else None
-    if run is not None and jobs is not None and data is not None:
+    if of.control_roles is not None:
+        role = "reader" if running.container == control_background_name(beside.container, "reader") else "worker"
+        control = of.control_roles.role(role)
+        expected.update(control.networks)
+        mounts = of.files_mounts(beside.data_set) + control.mounts
+    elif run is not None and jobs is not None and data is not None:
         if jobs.endpoints:
             expected.add(egress_name(running.container))
         if run.files is not None and len(data.files) == 1:
@@ -504,6 +515,19 @@ def one_background_service_findings(running: RunningBackgroundService, of: Judge
 def background_service_count_findings(containers: list[str], of: Judged) -> list[Found]:
     if of.serving is None or of.product is None:
         return []
+    if of.control_roles is not None:
+        expected = {control_background_name(of.serving.container, role) for role in BACKGROUND_ROLES}
+        missing, extra = expected - set(containers), set(containers) - expected
+        return [
+            *(
+                Found(Weight.UNFINISHED, of.lane.web_address, Kind.NO_BACKGROUND_SERVICE, f"The control lane has no {name}.")
+                for name in sorted(missing)
+            ),
+            *(
+                Found(Weight.WRONG, name, Kind.DOUBLED, f"{name} is not part of the serving control build.")
+                for name in sorted(extra)
+            ),
+        ]
     if not of.product.background_command(of.lane.lane):
         sentences = [(container, f"The background service {container} runs; the product has none") for container in containers]
         return [Found(Weight.WRONG, container, Kind.UNWANTED, sentence) for container, sentence in sentences]
@@ -669,10 +693,12 @@ def serving_data_set(lane: LaneReading, *, stateless: bool = False) -> str | Unr
     return instance.data_set
 
 
-def everything_found(lane: LaneReading, product: Product | ProductError, work: Work | None) -> list[Found]:
+def everything_found(
+    lane: LaneReading, product: Product | ProductError, work: Work | None, control_roles: ControlRoles | None = None
+) -> list[Found]:
     described_product = None if isinstance(product, ProductError) else product
     stopped_is_meant = lane.route.in_maintenance and work is not Work.END_MAINTENANCE
-    of = Judged(lane, described_product, stopped_is_meant, serving_instance(lane))
+    of = Judged(lane, described_product, stopped_is_meant, serving_instance(lane), control_roles)
     served = None if of.serving is None else of.serving.container
     used = None if of.serving is None else of.serving.data_set
     others = sorted((instance for instance in lane.instances if instance.container != served), key=lambda each: each.container)
@@ -733,10 +759,12 @@ def condition_of(lane: LaneReading, work: Work | None, shown_in_lane: set[Shown]
     return phase or Condition.GOOD
 
 
-def judge(lane: LaneReading, product: Product | ProductError, work: Work | None) -> Judgement:
+def judge(
+    lane: LaneReading, product: Product | ProductError, work: Work | None, *, control_roles: ControlRoles | None = None
+) -> Judgement:
     findings = tuple(
         Finding(subject=each.subject, kind=each.kind, sentence=each.sentence, shown=shown_for(each.weight, work))
-        for each in everything_found(lane, product, work)
+        for each in everything_found(lane, product, work, control_roles)
         if each.kind is not Kind.PAGE_NOT_CHECKED or work is None
     )
     if isinstance(product, ProductError):
@@ -753,6 +781,7 @@ def judge(lane: LaneReading, product: Product | ProductError, work: Work | None)
             part.container: standing_of({finding.shown for finding in findings if finding.subject == part.container}, unremarked)
             for part in parts
         },
+        installed_control=control_roles is not None,
     )
 
 
