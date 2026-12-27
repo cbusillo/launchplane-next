@@ -1,25 +1,22 @@
+import contextlib
 import io
-import json
 import shutil
 import subprocess
 import sys
 import tarfile
 from collections.abc import Generator, Iterable
-from contextlib import contextmanager
-from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
-from docker.errors import NotFound
 
 from launchplane import overlay_copy
 from launchplane import storage as lane_storage
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.container_host import ContainerHost
-from launchplane.docker_answers import ContainerHostRefused
+from launchplane.docker_answers import ContainerHostError, ContainerHostRefused
 from launchplane.instance import DataSet
 from launchplane.odoo import SCRUB_FILES
 from launchplane.steps import CloneDataSet, RestoreDataSet
@@ -83,23 +80,55 @@ def test_a_raw_copy_cannot_enter_the_testing_host_without_the_scrub_path() -> No
     assert not client.mock_calls
 
 
-@pytest.mark.parametrize("reader", ["answers", "fails", "is gone"])
-def test_a_folder_reading_needs_no_new_container_unless_the_standing_reader_cannot_answer(reader: str) -> None:
-    found = DataSet(data_set="data", product="shop", lane="production", volumes=(), networks=(), databases=())
-    observed = overlay_copy.FolderRead("shop/production", None, "")
-    seen = json.dumps([asdict(observed)])
-    client = MagicMock()
-    client.api.exec_create.return_value = {"Id": "asked"}
-    client.api.exec_start.return_value = seen.encode()
-    client.api.exec_inspect.return_value = {"ExitCode": int(reader == "fails")}
-    if reader == "is gone":
-        client.api.exec_create.side_effect = NotFound("No such container: launchplane-folder-reader")
-    helper = client.containers.create.return_value
-    helper.wait.return_value = {"StatusCode": 0}
-    helper.logs.return_value = seen.encode()
-    storage = lane_storage.Storage.on(client, "scratch", str(lane_storage.DATA))
-    assert storage.inventory_folders([found], lambda: None) == [observed]
-    assert client.containers.create.called == (reader != "answers")
+def data_set(name: str, copy_of: str | None = None) -> DataSet:
+    return DataSet(data_set=name, product="shop", lane="production", copy_of=copy_of, volumes=(), networks=(), databases=())
+
+
+def reading(root: Path) -> MagicMock:
+    def read(_task: str, action: str, _root: str, source: str, destination: str, *details: str) -> str:
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            overlay_copy.main([action, str(root), source, destination, *details])
+        return output.getvalue()
+
+    return MagicMock(side_effect=read)
+
+
+@pytest.fixture
+def merging(tmp_path: Path) -> Path:
+    root = tmp_path / "current"
+    (root / "data" / "plain").mkdir(parents=True)
+    (root / "data" / "owner").write_text("shop/production")
+    (root / "copy" / "database").mkdir(parents=True)
+    (root / "copy" / "parts").write_text("database")
+    (root / "copy" / "sealed").write_text("snapshot")
+    (root / "copy" / "database" / "merge.json").write_text('{"snapshot": "snapshot", "expected": "", "finished": false}')
+    return root
+
+
+PAIR = [data_set("data"), data_set("copy", "data")]
+
+
+def test_a_standing_reader_that_finds_the_data_spares_a_new_container(merging: Path) -> None:
+    fresh = reading(merging)
+    storage = lane_storage.Storage(str(lane_storage.DATA), fresh, standing=reading(merging))
+    assert [(row.owner, row.state) for row in storage.inventory_folders(PAIR, lambda: None)] == [
+        ("shop/production", None),
+        ("", "sealed"),
+    ]
+    assert not fresh.called
+
+
+@pytest.mark.parametrize("fault", ["looks at a replaced folder", "answers nonsense", "is gone"])
+def test_an_unfinished_merge_is_seen_even_when_the_standing_reader(merging: Path, tmp_path: Path, fault: str) -> None:
+    earlier = tmp_path / "earlier"
+    shutil.copytree(merging / "data", earlier / "data")
+    standing = {
+        "looks at a replaced folder": reading(earlier),
+        "answers nonsense": MagicMock(return_value="[]"),
+        "is gone": MagicMock(side_effect=ContainerHostError("No such container")),
+    }[fault]
+    storage = lane_storage.Storage(str(lane_storage.DATA), reading(merging), standing=standing)
+    assert storage.inventory_folders(PAIR, lambda: None)[1].state == "sealed"
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="The storage helper uses Linux copy and sync options.")
@@ -278,7 +307,7 @@ def test_testing_restore_checks_file_bytes_before_finishing(
                 break_copy(folder / "plain" / file_path, fault)
         return True
 
-    @contextmanager
+    @contextlib.contextmanager
     def helper(_client: object, command: list[str], _folder: Path, **_details: object) -> Generator[MagicMock]:
         container = MagicMock(put_archive=receive)
 

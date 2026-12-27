@@ -2,7 +2,7 @@ import json
 import re
 from collections.abc import Callable, Generator, Iterable
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import partial
 from importlib.resources import files
@@ -79,10 +79,6 @@ def storage_helper(
 
 
 def run_on(client: docker.DockerClient, address: str, *args: str) -> str:
-    if args[1] == "inventory":
-        # The host's standing reader answers without starting a container. A host where it cannot still gets its own.
-        with suppress(ContainerHostError):
-            return read_storage_on(client, address, *args)
     if args[0] == "scrub-files":
         directory = PurePosixPath(args[2])
         command = ["python3", "-c", args[1], str(directory / "plain" / "files")]
@@ -187,10 +183,12 @@ class Storage:
     root: str
     run: Callable[..., str]
     receive: Callable[[PurePosixPath, Iterable[bytes], BackupFacts], None] | None = None
+    standing: Callable[..., str] | None = None
 
     @classmethod
     def on(cls, client: docker.DockerClient, address: str, root: str) -> Storage:
-        return cls.for_location(root, partial(run_on, client, address), partial(receive_on, client, address))
+        storage = cls.for_location(root, partial(run_on, client, address), partial(receive_on, client, address))
+        return replace(storage, standing=partial(read_storage_on, client, address))
 
     @classmethod
     def for_location(
@@ -233,9 +231,19 @@ class Storage:
                 break
         return observations
 
+    # The standing reader needs no new container. Its mount can outlive the folder it was made on, so it may only confirm
+    # data it finds. Anything else is read again through a new mount.
     def read_inventory_group(self, group: tuple[DataSet, ...]) -> list[FolderRead]:
+        if self.standing is not None:
+            with suppress(ContainerHostError):
+                rows = self.read_folders(self.standing, group)
+                if all(row.error is None and (row.owner or row.state not in (None, "absent")) for row in rows):
+                    return rows
+        return self.read_folders(self.run, group)
+
+    def read_folders(self, run: Callable[..., str], group: tuple[DataSet, ...]) -> list[FolderRead]:
         locations = [(item.copy_of or item.data_set, item.data_set if item.copy_of is not None else None) for item in group]
-        raw = self.overlay("inventory", "source", "record", json.dumps(locations))
+        raw = run("overlay-data", "inventory", self.root, "source", "record", json.dumps(locations))
         try:
             rows = FOLDER_READS.validate_json(raw)
         except ValidationError:

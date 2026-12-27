@@ -2673,6 +2673,7 @@ def test_an_unavailable_clone_interpreter_refuses_the_release_while_the_original
 
     client.containers.create.side_effect = make
     client.api.volumes.return_value = {"Volumes": []}
+    client.api.exec_create.side_effect = APIError("no standing reader on this host")
     monkeypatch.setenv("LAUNCHPLANE_STORAGE_DATASET", "/srv/launchplane/data")
     host = ContainerHost(as_docker_client(client), "scratch")
     monkeypatch.setattr(proxy.host, "inspect_data", host.inspect_data)
