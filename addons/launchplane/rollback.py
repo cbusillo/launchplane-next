@@ -28,12 +28,13 @@ from .release_reviews import (
     decision_reason_store,
     lane_work_wait,
     last_switch,
+    reply_for,
     review_for,
 )
 from .reports import Product
 from .requests import MoveRequest, RequestKey, records
 from .reviews import ReleaseReview, existing_decision, review_lock
-from .store import RequestStore, lock_lane, lock_request_key, try_lane_turn
+from .store import KEEPS_HOTFIX, RequestStore, lock_lane, lock_request_key, try_lane_turn
 
 
 @dataclass(frozen=True)
@@ -163,18 +164,23 @@ def admit_rollback(env: api.Environment, name: str, number: int, digest: str, ac
     observed_after = last_switch(product)
     reading = read_production(env, product)
     store = RequestStore(env.registry, Gate(process_secrets), host_id=reading.host_id or None)
-    request = keep_rollback(
-        store, name, product.ids[0], number, target.ids[0], digest, actor, reading, observed_after, rejection=rejection
+    result = keep_rollback(
+        store, name, product.ids[0], number, target.id or None, digest, actor, reading, observed_after, rejection=rejection
     )
+    if isinstance(result, Reply):
+        return result
     with store.transaction() as transaction:
-        return rollback_reply(records(transaction, MoveRequest).browse(request))
+        return rollback_reply(records(transaction, MoveRequest).browse(result))
 
 
-def rollback_blocker(review: ReleaseReview, original: MoveRequest, *, rejected_hotfix: bool) -> MoveRequest:
+def check_rollback_turn(review: ReleaseReview, original: MoveRequest, *, rejected_hotfix: bool) -> None:
+    if not try_lane_turn(original.env, str(original.product), "production"):
+        raise ReviewNotReady("Waiting for the production lane worker to finish.", "Lane worker")
     pending = release_work(review, lock=True, lanes=("production",))
     if rejected_hotfix and original["hotfix_hold_revision"]:
         pending = keep_held_releases(pending)
-    return pending[:1]
+    if pending:
+        raise lane_work_wait(pending[:1], original.env)
 
 
 def keep_rollback(
@@ -182,14 +188,14 @@ def keep_rollback(
     name: str,
     registration: int,
     number: int,
-    target_id: int,
+    target_id: int | None,
     digest: str,
     actor: int,
     reading: ProductionReading,
     observed_after: int,
     *,
     rejection: str | None = None,
-) -> int:
+) -> int | Reply:
     with store.transaction() as env:
         if rejection is None and not is_director(env(user=actor, su=False)):
             raise Refused("Only the Director can do this.")
@@ -202,11 +208,9 @@ def keep_rollback(
         if previous and (rejection is None or not retryable_rejection(previous)):
             return previous.ids[0]
         target = store.rollback_target(original, rejected_hotfix=rejection is not None)
-        review = store.review_binding(target)
-        if not try_lane_turn(env, name, "production"):
-            raise ReviewNotReady("Waiting for the production lane worker to finish.", "Lane worker")
-        if blocker := rollback_blocker(review, original, rejected_hotfix=rejection is not None):
-            raise lane_work_wait(blocker, env)
+        review = store.review_binding(target) if target else original["release_review_id"]
+        if target:
+            check_rollback_turn(review, original, rejected_hotfix=rejection is not None)
         check_original(
             original,
             str(reading.active.generation),
@@ -214,8 +218,12 @@ def keep_rollback(
             observed_after,
             "Director" if rejection is None else "Client",
         )
-        if target.id != target_id or (production_backup_host(product).id or 0) != reading.host_id:
+        if (target.id or None) != target_id or (production_backup_host(product).id or 0) != reading.host_id:
             raise Refused("The site changed. Reload the page.")
+        if not target and rejection is not None:
+            if previous:
+                raise Refused(KEEPS_HOTFIX)
+            return reply_for(save_hotfix_rejection(store, original, actor, rejection))
         if (refusal := store.release_refusal(product, review)) and (refusal != RELEASE_HELD or rejection is None):
             raise ReviewNotReady(refusal, "Control administrator" if refusal == RELEASE_HELD else "Director")
         if previous:
@@ -272,14 +280,17 @@ def rollback_values(
     }
 
 
-def save_hotfix_rejection(store: RequestStore, original: MoveRequest, actor: int, reason: str) -> None:
+def save_hotfix_rejection(store: RequestStore, original: MoveRequest, actor: int, reason: str) -> ReleaseReview:
     from .hotfix import check_client_decision
 
     hotfix = review_for(original.env(user=actor, su=False), original["release_review_id"].id)
-    if hotfix.decision or check_client_decision(hotfix) != original:
+    if existing_decision(hotfix, actor, "reject", reason):
+        return hotfix
+    if check_client_decision(hotfix) != original:
         raise Refused("This temporary hotfix has already been reviewed or replaced.")
     store.gate.refuse(reason)
     hotfix._save_decision(actor, "reject", reason)  # pyright: ignore[reportPrivateUsage]
+    return hotfix
 
 
 def rollback_from_session(env: api.Environment, values: dict[str, JsonValue]) -> Reply:

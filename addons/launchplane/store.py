@@ -841,9 +841,13 @@ class RequestStore:
         cls.check_source(original)
         original = cls.build_origin(original)
         review = cls.review_binding(original)
-        missing = KEEPS_HOTFIX if rejected_hotfix else NO_EARLIER_ACCEPTANCE
-        baseline = cls.release_baseline(original, review, missing)
-        return cls.checked_acceptance(baseline, missing_acceptance=missing, leaving=str(original.build))
+        try:
+            baseline = cls.release_baseline(original, review)
+            return cls.checked_acceptance(baseline, leaving=str(original.build))
+        except Refused as error:
+            if not rejected_hotfix or str(error) != NO_EARLIER_ACCEPTANCE:
+                raise
+            return original.browse()
 
     @staticmethod
     def address_only(review: ReleaseReview) -> bool:

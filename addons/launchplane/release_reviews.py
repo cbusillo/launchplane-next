@@ -951,7 +951,9 @@ def decision_request(review: ReleaseReview) -> MoveRequest:
 
 
 def reply_for(review: ReleaseReview, *, admitted: bool = False) -> Reply:
-    row = visible_request(decision_request(review), review.env(su=False))
+    move = decision_request(review)
+    row = visible_request(move, review.env(su=False))
+    kept = review.temporary_hotfix and review.decision == "reject" and not move
     decided = review["decided_at"]
     number = row.ids[0] if row else None
     return Reply(
@@ -965,8 +967,8 @@ def reply_for(review: ReleaseReview, *, admitted: bool = False) -> Reply:
             "reason": review.reason or "",
             "release_now": bool(review.release_now),
             "request": number,
-            "waiting": row.wait_reason or None,
-            "next_actor": row.next_actor or None,
+            "waiting": KEEPS_HOTFIX if kept else row.wait_reason or None,
+            "next_actor": "Director" if kept else row.next_actor or None,
         },
     )
 
@@ -1691,6 +1693,8 @@ def ended_line(review: ReleaseReview, move: MoveRequest) -> str:
 
 
 def release_outcome(review: ReleaseReview, move: MoveRequest) -> str:
+    if review.temporary_hotfix and review.decision == "reject" and not move:
+        return "No earlier version was available. The Director handles the next fix."
     if not move or (review.decision == "reject" and not move["rollback_to_id"]):
         return ""
     if move.stands in (Stands.WAITING, Stands.WORKING):
@@ -1727,6 +1731,13 @@ def releases_to_bring_forward(reviews: ReleaseReview, actor: int, now: datetime)
         ):
             times[review.ids[0]] = row.retry_at
     return times
+
+
+def hotfix_without_fallback(review: ReleaseReview) -> bool:
+    try:
+        return not RequestStore.rollback_target(review._request(), rejected_hotfix=True)  # pyright: ignore[reportPrivateUsage]
+    except Refused:
+        return False
 
 
 def render_review(*, number: int | None = None, reply: Reply | None = None) -> http.Response:
@@ -1773,6 +1784,7 @@ def render_review(*, number: int | None = None, reply: Reply | None = None) -> h
         "contact": contact,
         "requests": {number: move.id for number, move in decided.items()},
         "retry_rejections": {row.id for row in shown if can_retry_rejection(row, current.env.uid)},
+        "hotfixes_without_fallback": {row.id for row in pending if row.temporary_hotfix and hotfix_without_fallback(row)},
         "undo_rejections": {row.id for row in shown if can_undo_rejection(row, current.env.uid)},
         "refusals": refusals,
         "reject_refusals": {
