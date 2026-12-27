@@ -36,7 +36,8 @@ def read_mail_key() -> str:
 def client_address(review: ReleaseReview) -> str:
     client = review["client_id"]
     can_sign_in = any(user["active"] and is_client(review.env(user=user.id, su=False)) for user in client["user_ids"])
-    return str(email_normalize(client["email"]) or "") if can_sign_in else ""
+    address: object = email_normalize(client["email"])
+    return address if can_sign_in and isinstance(address, str) else ""
 
 
 # A refresh of Testing opens a new review of the same build. The Client already has the email about it.
