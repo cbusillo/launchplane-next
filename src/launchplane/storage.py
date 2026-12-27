@@ -17,8 +17,9 @@ from docker.models.containers import Container
 from docker.types import Mount
 from pydantic import TypeAdapter, ValidationError
 
+from launchplane.archive_files import ArchiveFiles
 from launchplane.backup import BackupFacts, Snapshot
-from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, attempting, command_by_name
+from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, attempting, command_by_name, tar_of
 from launchplane.instance import DataSet, data_volume_name, is_generation
 from launchplane.overlay_copy import MOUNT_OPTIONS, FolderRead, Overlay
 from launchplane.steps import CloneDataSet
@@ -44,6 +45,7 @@ READS: Final = frozenset(
 )
 INVENTORY_FOLDERS_PER_READ: Final = 64
 FOLDER_READS: Final = TypeAdapter(list[FolderRead])
+ODOO_COPY_VOLUME_COUNT: Final = 2
 
 
 @contextmanager
@@ -94,27 +96,46 @@ def run_on(client: docker.DockerClient, address: str, *args: str) -> str:
         attempting(f"Running {args[0]} on the delegated storage", address),
         storage_helper(client, command, directory, reading=args[1] in READS, labels=labels, overlay_view=view) as helper,
     ):
-        helper.start()
-        while True:
-            try:
-                status = helper.wait(timeout=300)["StatusCode"]
-                break
-            except requests.exceptions.Timeout:
-                helper.reload()
-        output = helper.logs().decode(errors="replace").strip()
-        if status:
-            raise ContainerHostRefused(f"Storage could not complete {args[0]}: {output}")
-        return output
+        return complete_storage_command(helper, args[0])
 
 
-def receive_on(client: docker.DockerClient, address: str, folder: PurePosixPath, stream: Iterable[bytes]) -> None:
+def complete_storage_command(helper: Container, action: str) -> str:
+    helper.start()
+    while True:
+        try:
+            status = helper.wait(timeout=300)["StatusCode"]
+            break
+        except requests.exceptions.Timeout:
+            helper.reload()
+    output = helper.logs().decode(errors="replace").strip()
+    if status:
+        reason = f"Storage could not complete {action}: {output}"
+        raise ContainerHostRefused(reason)
+    return output
+
+
+def receive_on(
+    client: docker.DockerClient, address: str, folder: PurePosixPath, stream: Iterable[bytes], facts: BackupFacts
+) -> None:
+    archive = ArchiveFiles(stream) if facts.files else None
+    command = ["true"]
+    if archive is not None:
+        script = files("launchplane").joinpath("overlay_copy.py").read_text()
+        command = ["python3", "-c", script, "check-restored-files", str(folder.parent.parent), folder.parent.name, "record"]
     with (
         attempting("Restoring the checked PBS data set", address),
-        storage_helper(client, ["true"], folder, labels={SCRUB_PATH: str(folder.parent)}) as helper,
+        storage_helper(client, command, folder, labels={SCRUB_PATH: str(folder.parent)}) as helper,
     ):
-        written = helper.put_archive(str(folder), stream)  # pyright: ignore[reportUnknownMemberType]
+        written = helper.put_archive(str(folder), stream if archive is None else archive.stream())  # pyright: ignore[reportUnknownMemberType]
         if not written:
-            raise ContainerHostRefused("Docker did not confirm extraction of the checked data set.")
+            reason = "Docker did not confirm extraction of the checked data set."
+            raise ContainerHostRefused(reason)
+        if archive is not None:
+            manifest = tar_of("restore-files.json", json.dumps(archive.contents).encode(), mode=0o600)
+            if not helper.put_archive(str(folder), manifest):  # pyright: ignore[reportUnknownMemberType]
+                reason = "Docker did not receive the file list for the restored data set."
+                raise ContainerHostRefused(reason)
+            complete_storage_command(helper, "checking the restored files")
 
 
 def read_storage_on(client: docker.DockerClient, address: str, *args: str) -> str:
@@ -161,7 +182,7 @@ def read_snapshot(raw: str) -> Snapshot | None:
 class Storage:
     root: str
     run: Callable[..., str]
-    receive: Callable[[PurePosixPath, Iterable[bytes]], None] | None = None
+    receive: Callable[[PurePosixPath, Iterable[bytes], BackupFacts], None] | None = None
 
     @classmethod
     def on(cls, client: docker.DockerClient, address: str, root: str) -> Storage:
@@ -169,7 +190,7 @@ class Storage:
 
     @classmethod
     def for_location(
-        cls, root: str, run: Callable[..., str], receive: Callable[[PurePosixPath, Iterable[bytes]], None] | None = None
+        cls, root: str, run: Callable[..., str], receive: Callable[[PurePosixPath, Iterable[bytes], BackupFacts], None] | None = None
     ) -> Storage:
         if root != str(DATA):
             raise ContainerHostRefused(f"The product's data must use the delegated folder {DATA}.")
@@ -236,11 +257,11 @@ class Storage:
         if not is_generation(copy.generation):
             raise ContainerHostRefused(f"Invalid generation for the copy of {copy.source}.")
         owner = f"{copy.product}/{copy.lane}"
+        files_part = ("files",) if len(copy.volumes) == ODOO_COPY_VOLUME_COUNT else ()
         if copy.release_copy:
-            parts = ("database", "files") if len(copy.volumes) == 2 else ("database",)
-            self.overlay("native", copy.source, copy.destination, owner, *parts)
+            self.overlay("native", copy.source, copy.destination, owner, "database", *files_part)
         else:
-            self.overlay("materialize", copy.source, copy.destination, owner)
+            self.overlay("materialize", copy.source, copy.destination, owner, *files_part)
 
     def prepare_restore(self, snapshot: Snapshot, lane: str, name: str, generation: str) -> None:
         if not is_generation(generation):
@@ -255,7 +276,7 @@ class Storage:
         elif self.receive is None:
             raise ContainerHostRefused("The executor does not have a connection that can restore storage.")
         else:
-            self.receive(self.directory(name) / "incoming", stream)
+            self.receive(self.directory(name) / "incoming", stream, snapshot.facts)
         self.overlay("restore-finish", name, "record", owner, receipt, "files" if snapshot.facts.files else "database")
 
     def restored_snapshot(self, data_set: str) -> Snapshot | None:

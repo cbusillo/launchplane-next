@@ -1,0 +1,185 @@
+"""What a Client's own Testing site may show about one release. It reads only: every decision stays on Launchplane."""
+
+import re
+from binascii import Error as NotBase64
+from datetime import UTC, datetime, timedelta
+from http import HTTPStatus
+from typing import Any, Final
+from urllib.parse import urlencode
+
+from odoo import api, fields, http, models
+from odoo.tools.misc import hash_sign, verify_hash_signed  # pyright: ignore[reportUnknownVariableType]
+from werkzeug.exceptions import NotFound
+
+from launchplane.instance import Verdict
+from launchplane.public_check import Outcome, lane_public_host
+from launchplane.record import Stands
+
+from .backup_work import never_switched
+from .controllers import current, json_response
+from .home import fresh_observation, latest_public_checks, production_targets, same_target
+from .merges import without_form_words
+from .release_reviews import browser_session, render_review, review_for, unavailable_release
+from .release_start import is_unchanged
+from .requests import MoveRequest, records
+from .reviews import ReleaseReview
+from .store import RequestStore
+
+BAR_SCOPE: Final = "launchplane-client-bar"
+# A release can wait up to 15 days for a time outside business hours. The review itself ends the pass sooner.
+PASS_LIFE: Final = timedelta(days=16)
+ANSWER_VERSION: Final = 1
+# The public check runs every 30 seconds, so a finished release gets a few chances to be seen answering.
+CONFIRMING: Final = timedelta(minutes=2)
+LIST_MARKER: Final = re.compile(r"^\s*[-*•]\s+")
+ENDED: Final[tuple[str, None]] = ("ended", None)
+SAYS: Final = {
+    "ready": "New version ready",
+    "scheduled": "Goes live",
+    "waiting": "Waiting for our team",
+    "going": "Going live now",
+    "live": "Live since",
+    "failed": "Failed. The old version is still running.",
+}
+
+
+def sign_pass(review: ReleaseReview) -> str:
+    return hash_sign(review.env(su=True), BAR_SCOPE, review.ids[0], expiration=PASS_LIFE)
+
+
+def read_pass(env: api.Environment, signed: str) -> ReleaseReview:
+    reviews = records(env(su=True), ReleaseReview)
+    try:
+        number: object = verify_hash_signed(env(su=True), BAR_SCOPE, signed)
+    except ValueError, NotBase64:
+        return reviews.browse()
+    return reviews.browse(number).exists() if type(number) is int else reviews.browse()
+
+
+def is_answering_since(product: models.BaseModel, moment: datetime) -> bool:
+    number = product.ids[0]
+    check, target = latest_public_checks(product.env, [number]).get(number), production_targets(product.env).get(number)
+    healthy = check and target and same_target(check, target) and check.outcome == Outcome.HEALTHY
+    checked = check.checked if check and healthy else None
+    return isinstance(checked, datetime) and checked >= moment and fresh_observation(checked, datetime.now(UTC))
+
+
+def is_followed(row: MoveRequest) -> bool:
+    place = [("product_id", "=", row["product_id"].id), ("lane", "=", "production"), ("id", ">", row.ids[0])]
+    started = [("stands", "in", [Stands.WORKING.value, Stands.DONE.value, Stands.FAILED.value])]
+    return bool(row.search_count(fields.Domain(place) & fields.Domain(started), limit=1))
+
+
+def finished_stage(row: MoveRequest) -> tuple[str, datetime | None]:
+    ended = row.ended_at
+    if not isinstance(ended, datetime) or is_followed(row):
+        return ENDED
+    answering = is_answering_since(row["product_id"], ended)
+    if row.stands == Stands.FAILED:
+        kept = row.release_rollback_verified or never_switched(row)
+        return ("failed" if answering and kept else "waiting"), None
+    if row.release_verdict != Verdict.COMMITTED:
+        return ENDED
+    if answering:
+        return "live", ended
+    return ("going" if datetime.now(UTC) - ended.replace(tzinfo=UTC) < CONFIRMING else "waiting"), None
+
+
+def accepted_stage(review: ReleaseReview) -> tuple[str, datetime | None]:
+    row = review._request()  # pyright: ignore[reportPrivateUsage]
+    if row.stands in (Stands.DONE, Stands.FAILED):
+        return finished_stage(row)
+    if row.stands not in (Stands.WAITING, Stands.WORKING):
+        return ENDED if row else ("waiting", None)
+    if row.next_actor == "Release window" and isinstance(row.retry_at, datetime):
+        on_time = row.retry_at.replace(tzinfo=UTC) > datetime.now(UTC) and not row["product_id"]["releases_held"]
+        return ("scheduled", row.retry_at) if on_time else ("waiting", None)
+    return ("going" if row.stands == Stands.WORKING and not row.wait_reason else "waiting"), None
+
+
+def release_stage(review: ReleaseReview) -> tuple[str, datetime | None]:
+    if review["reopened_review_id"] or review["client_id"] != review["product_id"]["client_id"] or review.decision == "reject":
+        return ENDED
+    if review.decision:
+        return ENDED if review.temporary_hotfix else accepted_stage(review)
+    # An urgent fix is already live, so "New version ready" would be wrong. Its review stays on Launchplane.
+    if review.temporary_hotfix or not is_unchanged(review):
+        return ENDED
+    refused = review._refusal(accepting=False)  # pyright: ignore[reportPrivateUsage]
+    return ENDED if refused else ("ready", None)
+
+
+def list_changes(review: ReleaseReview) -> list[dict[str, str | None]]:
+    lines = (LIST_MARKER.sub("", line).strip() for line in without_form_words(str(review.changes)).splitlines())
+    return [{"text": line, "path": None} for line in lines if line]
+
+
+def reader_origin(review: ReleaseReview) -> str:
+    host = lane_public_host(review["product_id"].sudo()["testing_address"] or None)
+    return f"https://{host}" if host else ""
+
+
+def describe_release(review: ReleaseReview, own_origin: str) -> dict[str, Any]:
+    stage, at = release_stage(review)
+    if stage == "ended":
+        return {"version": ANSWER_VERSION, "stage": stage}
+    return {
+        "version": ANSWER_VERSION,
+        "stage": stage,
+        "says": SAYS[stage],
+        "at": at.replace(tzinfo=UTC).isoformat() if at else None,
+        # Testing can move on once the release is accepted, so the changes are listed only while they can be tried there.
+        "changes": list_changes(review) if stage == "ready" else [],
+        "window": f"{own_origin}/release-reviews/{review.ids[0]}",
+    }
+
+
+def allow_reader(response: http.Response, origin: str) -> http.Response:
+    response.headers["Access-Control-Allow-Origin"] = origin
+    response.headers["Vary"] = "Origin"
+    return response
+
+
+class ClientBar(http.Controller):
+    @http.route("/client-bar", type="http", auth="public", methods=["GET", "OPTIONS"], csrf=False, save_session=False)
+    def answer(self) -> http.Response:
+        incoming = current.httprequest
+        if incoming.method == "OPTIONS":
+            # The browser asks before it sends the pass, so this answer names no site and says nothing about one.
+            response = allow_reader(http.Response(status=HTTPStatus.NO_CONTENT), "*")
+            response.headers["Access-Control-Allow-Headers"] = "Authorization"
+            response.headers["Access-Control-Allow-Methods"] = "GET"
+            return response
+        review = read_pass(current.env, incoming.headers.get("Authorization", "").removeprefix("Bearer "))
+        origin = reader_origin(review) if review else ""
+        if not origin:
+            return allow_reader(json_response({"version": ANSWER_VERSION, "stage": "ended"}), "*")
+        # noinspection PyUnresolvedReferences
+        own_origin = str(review.env["ir.config_parameter"].get_str("web.base.url")).rstrip("/")  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownArgumentType]
+        return allow_reader(json_response(describe_release(review, own_origin)), origin)
+
+    @http.route("/release-reviews/<int:number>", type="http", auth="user", methods=["GET"])
+    def window(self, number: int) -> http.Response:
+        browser_session()
+        try:
+            return render_review(number=number)
+        except NotFound:
+            return unavailable_release()
+
+    @http.route("/release-reviews/<int:number>/testing", type="http", auth="user", methods=["GET"])
+    def open_testing(self, number: int) -> http.Response:
+        browser_session()
+        try:
+            review = review_for(current.env, number)
+        except NotFound:
+            return unavailable_release()
+        origin = reader_origin(review)
+        is_odoo = bool(RequestStore.description(review["product_id"].sudo()).odoo)
+        if not is_odoo or not origin or release_stage(review)[0] != "ready":
+            return http.Response(status=HTTPStatus.SEE_OTHER, headers={"Location": f"/release-reviews/{number}"})
+        landing = next((change["path"] for change in list_changes(review) if change["path"]), "/odoo")
+        # The part after # stays in the browser, so the pass reaches no server log.
+        passed = urlencode({"pass": sign_pass(review), "to": landing})
+        response = http.Response(status=HTTPStatus.SEE_OTHER, headers={"Location": f"{origin}/environment_banner/review#{passed}"})
+        response.headers["Cache-Control"] = "no-store"
+        return response

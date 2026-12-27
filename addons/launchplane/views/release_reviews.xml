@@ -138,7 +138,8 @@
                                         <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
                                         <div class="modal-header"><h3 t-attf-id="reject-title-#{row.id}" class="modal-title h5">Reject this version?</h3></div>
                                         <div class="modal-body">
-                                            <p t-if="row.temporary_hotfix">Goes back right away to the version you accepted before. <t t-if="row.id in with_data">Your data stays.</t> <t t-out="offline_lines[row.id]"/></p>
+                                            <p t-if="row.id in hotfixes_without_fallback" role="note" t-out="hotfix_without_fallback_note"/>
+                                            <p t-elif="row.temporary_hotfix">Goes back right away to the version you accepted before. <t t-if="row.id in with_data">Your data stays.</t> <t t-out="offline_lines[row.id]"/></p>
                                             <label class="form-label" t-attf-for="reject-reason-#{row.id}">What’s wrong?</label>
                                             <textarea class="form-control" name="reason" t-attf-id="reject-reason-#{row.id}" rows="3" t-att-maxlength="review_limit" required="required"/>
                                         </div>
