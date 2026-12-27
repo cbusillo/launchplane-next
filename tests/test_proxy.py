@@ -9,12 +9,14 @@ import tempfile
 import threading
 import time
 from collections.abc import Collection
+from concurrent.futures import Future
 from contextlib import closing
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath
 from typing import TypedDict, Unpack
 from unittest.mock import AsyncMock
+from urllib.parse import urlsplit
 
 import pytest
 from docker import DockerClient
@@ -33,6 +35,7 @@ from launchplane.instance import (
     Unread,
     Verdict,
     WrittenRoute,
+    events_port_for,
     new_generation,
 )
 from launchplane.judge import is_loaded_as_written
@@ -774,8 +777,77 @@ def test_an_updated_copy_must_pass_its_kind_check_even_when_http_is_steady(monke
 
     monkeypatch.setattr(host, "run_in", answer)
     with pytest.raises(CheckFailed, match="attachment mismatch"):
-        ticking(host, steady_seconds=2, check_deadline_seconds=5).check_instance("candidate", "/", ["verify"], data_ready=True)
+        ticking(host, steady_seconds=2, check_deadline_seconds=5).check_instance("candidate", "/", ["verify"], updated_copy=True)
     assert next(host.answers, None) is None
+
+
+class SiteBesideItsPage(ProxyHost):
+    """Live updates answer in the given spans of a clock that only sleep moves. The page and data checks end at `page_done`."""
+
+    def __init__(self, page_done: float, *answering: tuple[float, float], failure: Exception | None = None) -> None:
+        super().__init__({})
+        self.now, self.page_done, self.answering, self.failure = 0.0, page_done, answering, failure
+        self.page: Future[None] = Future()
+
+    def run_in(self, container: str, command: list[str]) -> CommandResult:
+        assert (container, urlsplit(command[-1]).port) == (PROXY_NAME, events_port_for(80))
+        answers = any(start <= self.now < end for start, end in self.answering)
+        return CommandResult(0, "") if answers else CommandResult(1, "Connection refused")
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+        if self.now >= self.page_done and not self.page.done():
+            if self.failure is None:
+                self.page.set_result(None)
+            else:
+                self.page.set_exception(self.failure)
+
+    def seconds_to_pass(self) -> float:
+        proxy = TraefikProxy(self, steady_seconds=3, check_deadline_seconds=20, sleep=self.sleep, clock=lambda: self.now)
+        proxy.check_websocket("candidate", 80, beside=self.page)
+        return self.now
+
+
+def test_live_updates_steady_beside_the_page_add_no_wait_of_their_own() -> None:
+    assert SiteBesideItsPage(8, (1, 99)).seconds_to_pass() == 8
+
+
+def test_live_updates_that_dropped_out_beside_the_page_must_be_steady_again() -> None:
+    assert SiteBesideItsPage(8, (1, 6), (7, 99)).seconds_to_pass() >= 10
+
+
+def test_live_updates_slower_than_the_page_keep_their_whole_deadline() -> None:
+    assert SiteBesideItsPage(15, (34, 99)).seconds_to_pass() >= 37
+
+
+def test_live_updates_that_never_answer_fail_only_at_their_own_deadline() -> None:
+    site = SiteBesideItsPage(15)
+    with pytest.raises(CheckFailed, match="Connection refused"):
+        site.seconds_to_pass()
+    assert site.now == pytest.approx(35, abs=1)
+
+
+def test_a_failed_page_ends_the_watch_on_live_updates_at_once() -> None:
+    site = SiteBesideItsPage(8, failure=CheckFailed("The page is empty"))
+    with pytest.raises(CheckFailed, match="The page is empty"):
+        site.seconds_to_pass()
+    assert site.now == 8
+
+
+@pytest.mark.parametrize("refusing", ["page", "live updates", "data"])
+def test_a_site_with_live_updates_opens_only_when_every_part_answers(monkeypatch: pytest.MonkeyPatch, refusing: str) -> None:
+    host = ProxyHost({})
+
+    def answer(container: str, command: list[str]) -> CommandResult:
+        live = str(events_port_for(80)) in command[-1]
+        part = "data" if container != PROXY_NAME else "live updates" if live else "page"
+        return CommandResult(int(part == refusing), f"{part} refused")
+
+    monkeypatch.setattr(host, "run_in", answer)
+    with pytest.raises(CheckFailed, match=f"{refusing} refused"):
+        TraefikProxy(host, steady_seconds=0, check_deadline_seconds=0.2, sleep=lambda _: None).check_instance(
+            "candidate", "/", ["verify"], events=True
+        )
 
 
 def test_an_instance_that_never_answers_fails_its_check_with_the_proxys_error() -> None:

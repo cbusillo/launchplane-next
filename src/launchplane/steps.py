@@ -275,7 +275,7 @@ class StartInstance:
     generation: str | None = None
 
 
-# The instance answers at `health_path`, and the `command` of its kind, run in it, succeeds.
+# The instance answers at `health_path`, and then the `command` of its kind, run in it, succeeds.
 @dataclass(frozen=True)
 class Check:
     container: str
@@ -293,8 +293,6 @@ class Check:
     source_attachment: bool = False
     earlier: tuple[str, Literal["before maintenance", "reopening"]] | None = None
     earlier_problem: str | None = field(default=None, compare=False)
-    # Asked of a release's start on plain files, once the checked copy was merged into them.
-    after_merge: bool = field(default=False, compare=False)
     # The log of a container Launchplane did not start may show keys it cannot hide, so a failure never quotes it.
     quotes_log: bool = field(default=True, compare=False)
 

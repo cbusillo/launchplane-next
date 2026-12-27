@@ -763,13 +763,18 @@ class PretendProxy:
                     raise CheckFailed(failure)
 
     def check_instance(
-        self, container: str, health_path: str, command: Sequence[str] = (), port: int = 80, *, data_ready: bool = False
+        self,
+        container: str,
+        health_path: str,
+        command: Sequence[str] = (),
+        port: int = 80,
+        *,
+        updated_copy: bool = False,
+        events: bool = False,
     ) -> None:
-        if data_ready:
+        if updated_copy:
             pair = self.host.instances[container].data_set
-            assert pair is not None
-            merged = any(each.copy_of == pair and each.overlay_state == "merged" for each in self.host.data_sets.values())
-            assert merged or self.host.data_sets[pair].copy_of is not None
+            assert pair is not None and self.host.data_sets[pair].copy_of is not None
         self.ports[container] = port
         self.host.record(f"check {container}{health_path}")
         self.while_checking(container)
@@ -777,6 +782,8 @@ class PretendProxy:
             raise CheckFailed("Connection refused")
         if command and container in self.failing_its_kind:
             raise CheckFailed("The check of its kind failed")
+        if events:
+            self.check_websocket(container, port)
 
     def check_websocket(self, container: str, port: int) -> None:
         assert port == self.ports[container]

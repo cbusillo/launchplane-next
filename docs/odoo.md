@@ -157,7 +157,7 @@ Defined once for the kind, in `src/launchplane/odoo.py`. The product declares on
 
 ## The check
 
-A candidate must answer `health_path` with success for 3 s, as any instance. On an updated copy, the update has already completed, so Odoo’s own shell can check the registry and files while the proxy checks HTTP. Both must pass on the candidate’s first process. The start on merged plain files overlaps them the same way. If either fails there, or Docker has started the site again, both are checked once more in turn and that answer counts. On other moves the shell runs after the steady HTTP check. The shell loads the registry for the lane's database as the server does, and the check fails unless:
+A candidate must answer `health_path` with success for 3 s, as any instance. On an updated copy, the update has already completed, so Odoo’s own shell can check the registry and files while the proxy checks HTTP. Both must pass on the candidate’s first process. On other moves the shell runs after the steady HTTP check. The shell loads the registry for the lane's database as the server does, and the check fails unless:
 
 - every declared module is installed
 - no more than one in ten of the files the database's attachment rows name is absent from the files volume, where Odoo keeps them
@@ -351,7 +351,7 @@ read the relay receipt and the Odoo queue before retrying that message. Delivery
 
 ## Show a release on the Client's Testing site
 
-A Client's own Testing site can show one release while they try it. The site only shows it: Accept and Reject happen on Launchplane, in the Client's signed-in session.
+A Client's own Testing site can show one release while they try it. The site only shows it: Accept and Reject happen in a small Launchplane window, in the Client's signed-in session.
 
 `GET /release-reviews/<number>/testing` checks that the signed-in person is the Client who was asked. It then sends them to `https://<testing>/environment_banner/review#pass=<pass>&to=<path>`. The pass names one review, can only read, and stops working when the review ends. The path is `/odoo` until a change names its own page, because the banner shows only in the back office. If the product is not Odoo, or the review can no longer be answered, the Client goes to `/release-reviews/<number>`, the page for that one review.
 
@@ -360,11 +360,13 @@ The browser asks `GET /client-bar` with `Authorization: Bearer <pass>` and no co
 ```json
 {
   "version": 1,
+  "review": 12,
   "stage": "ready",
   "says": "New version ready",
   "at": null,
   "changes": [{"text": "Each part shows which bikes it fits.", "path": null}],
-  "window": "https://launchplane.example.invalid/release-reviews/12"
+  "accept": "https://launchplane.example.invalid/release-reviews/12/accept",
+  "reject": "https://launchplane.example.invalid/release-reviews/12/reject"
 }
 ```
 
@@ -378,6 +380,8 @@ The browser asks `GET /client-bar` with `Authorization: Bearer <pass>` and no co
 | `failed` | Failed. The old version is still running. | |
 | `ended` | nothing; the answer has only `version` and `stage` | |
 
-`changes` is empty except while the stage is `ready`, because Testing can move on after that. On `ended`, delete the pass. Any other answer, or none, is a temporary failure: hide the bar and keep the pass.
+`changes` is empty and `accept` and `reject` are null except while the stage is `ready`, because Testing can move on after that. `review` stays the same for one release. On `ended`, delete the pass. Any other answer, or none, is a temporary failure: hide the bar and keep the pass.
 
 `live` and `failed` need a check that saw the site answering after the release finished. That is the public check, or the server's own check for a product without a public address. Without one, the stage is `waiting`. An urgent fix is already live when its review opens, so it shows `ended`.
+
+Open `accept` and `reject` with `window.open(address, "_blank", "noopener,noreferrer,width=480,height=420")`. A computer shows a small window and a phone shows a tab. The window says once what will happen, sends the answer through the same checks as before, and closes itself. If the answer can't be recorded, it stays open and says why. When the release waits for a time outside business hours, the Accept window also offers **Release now**, which asks for a reason. No other site can show these pages inside its own.
