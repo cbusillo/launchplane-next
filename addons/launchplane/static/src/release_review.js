@@ -16,11 +16,18 @@ document.addEventListener("click", (event) => {
     }
     event.preventDefault();
     if (link.dataset.lpDialog === "close") {
-        link.closest("dialog").close();
+        (link.closest("dialog") ?? window).close();
     } else {
         document.querySelector(link.hash).showModal();
     }
 });
+// An answer can take a while to check, so a second press sends nothing. The pressed button's value leaves first.
+document.querySelector(".lp_window form")?.addEventListener("submit", (event) =>
+    setTimeout(() => event.target.querySelectorAll("button").forEach((button) => (button.disabled = true)))
+);
+if (document.querySelector("[data-answered]")) {
+    window.close();
+}
 window.addEventListener("hashchange", openTarget);
 openTarget();
 

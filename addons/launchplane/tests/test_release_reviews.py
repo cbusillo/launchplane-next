@@ -303,6 +303,41 @@ class TestReleaseReviews(HttpCase):
         }
         return records(self.env, MoveRequest).create(values)
 
+    def _answer_in_window(self, answer: str, reason: str = "") -> Response:
+        window = f"/release-reviews/{self.number}/{answer}"
+        form = document_fromstring(self.url_open(window).content).find(".//form")  # pyright: ignore[reportUnknownMemberType]
+        if form is None:
+            raise AssertionError("The answer window has no form.")
+        fields_sent = {field.get("name"): field.get("value") for field in form.findall(".//input")}
+        sent = fields_sent | {"decision": answer} | ({"reason": reason} if answer != "accept" else {})
+        return self.url_open(form.get("action"), data=sent)  # pyright: ignore[reportUnknownMemberType]
+
+    def test_an_answer_window_records_the_answer_and_closes_or_keeps_the_question(self) -> None:
+        def answer_as_the_worker(env: api.Environment, operation: Operation, values: dict[str, Any], *, seconds: float) -> Reply:
+            reply = self._socket(env, operation, values, seconds=seconds)
+            env.cr.commit()
+            return reply
+
+        self._sign_in(self.client)
+        review = records(self.env, ReleaseReview).browse(self.number)
+        with (
+            patch.object(release_reviews, "call_operation", answer_as_the_worker),
+            patch.object(release_reviews, "observe", return_value=self.reading),
+            patch.object(release_reviews, "decision_reason_store", return_value=self.store),
+        ):
+            for answer, reason in (("reject", "The totals are wrong"), ("accept", "")):
+                with self.subTest(answer=answer):
+                    if answer == "reject":
+                        refused = document_fromstring(self._answer_in_window(answer, " ").content)
+                        self.assertFalse(refused.findall(".//*[@data-answered]"))
+                        self.assertTrue(refused.findall(".//form//textarea"))
+                    answered = document_fromstring(self._answer_in_window(answer, reason).content)
+                    self.env.invalidate_all()
+                    self.assertEqual(review.decision, answer)
+                    self.assertTrue(answered.findall(".//*[@data-answered]"))
+                    self.assertFalse(answered.findall(".//form"))
+                review.write({"decision": False, "reason": False})
+
     def test_missing_hours_notice_follows_the_contact_and_leaves_accept_available(self) -> None:
         contact = self.client["partner_id"]
         contact.write({"launchplane_release_calendar_id": self.env.company["resource_calendar_id"].id, "tz": "America/New_York"})
@@ -6125,6 +6160,7 @@ class TestReleaseReviews(HttpCase):
         proof = self._rollback_proof(fixture.active, BASELINE, "new-hostname")
         reading = replace(fixture.reading, proof=proof, addresses=ReleaseAddresses(url=address, previous_host=None))
         review = release_reviews.publish_review(self.env, self.product, reading, "Change the production address")
+        self.assertIn(address, release_reviews.release_note(review).summary)
         release = self._checked_release(review, proof, "changed-data")
         self.assertEqual(self.store.rollback_target(release), fixture.target)
         accepted = self.store.accepted_release(str(release.generation))
@@ -6143,12 +6179,29 @@ class TestReleaseReviews(HttpCase):
         addresses = ReleaseAddresses(url=url, previous_host="shop.example.org", alias=alias)
         reading = replace(fixture.reading, proof=proof, addresses=addresses)
         review = release_reviews.publish_review(self.env, self.product, reading, "Change the staff entrance")
+        note = release_reviews.release_note(review)
+        self.assertIn(f"https://{alias}", note.summary)
+        self.assertNotIn(url, note.summary)
         release = self._checked_release(review, proof, "changed-data")
         self.assertEqual(self.store.rollback_target(release), fixture.target)
         self.product.description = description | {"production_alias": "another.example.net"}
         accepted = self.store.accepted_release(str(release.generation))
         self.assertEqual(accepted and accepted.addresses, addresses)
         self.assertIn("address changed", self.store.release_permission(str(release.generation)) or "")
+
+    def test_a_promoted_second_address_stays_while_the_old_primary_goes_away(self) -> None:
+        review = records(self.env, ReleaseReview).browse(self.number)
+        promoted, removed = "staff.example.net", "shop.example.org"
+        addresses = ReleaseAddresses(url=f"https://{promoted}", previous_host=removed, previous_alias=promoted)
+        review.addresses = addresses.model_dump(mode="json")
+        summary = release_reviews.release_note(review).summary
+        self.assertEqual(summary.count(promoted), 1)
+        self.assertIn(removed, summary)
+        promoted_line = next(line for line in summary.splitlines() if promoted in line)
+        review.addresses = addresses.model_copy(update={"previous_alias": None}).model_dump(mode="json")
+        added = release_reviews.release_note(review).summary
+        added_line = next(line for line in added.splitlines() if promoted in line)
+        self.assertNotEqual(promoted_line, added_line)
 
     def test_failed_switch_cannot_unpin_the_accepted_snapshot_or_prune_during_rollback(self) -> None:
         fixture = self._rollback_fixture()
