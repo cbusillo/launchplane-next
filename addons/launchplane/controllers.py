@@ -1,11 +1,11 @@
 import json
 from collections.abc import Mapping, MutableMapping
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from http import HTTPStatus
 from typing import Any, Protocol, cast
 
-from odoo import api, http
+from odoo import api, http, models
 from odoo.http import request
 from werkzeug.datastructures import MIMEAccept
 from werkzeug.exceptions import NotFound, Unauthorized
@@ -83,6 +83,12 @@ def has_browser_session() -> bool:
     return current.session.uid == current.env.uid and "Authorization" not in current.httprequest.headers
 
 
+# Authentik is asked again each day, so a Client taken out of the group is shut out within one.
+def signed_in_lately(user: models.BaseModel) -> bool:
+    at = user["login_date"]
+    return isinstance(at, datetime) and datetime.now(UTC).replace(tzinfo=None) - at < timedelta(days=1)
+
+
 def product_form_path(env: api.Environment, number: int) -> str:
     action = env.ref("launchplane.action_products").sudo()
     return f"/odoo/{action['path']}/{number}"
@@ -105,6 +111,8 @@ class Launchplane(http.Controller):
         env = current.env
         status = HTTPStatus.UNAUTHORIZED
         if current.session.uid and current.session.uid == env.uid:
+            if is_client(env) and not signed_in_lately(env.user):
+                return http.Response(status=status, headers=[("Cache-Control", "no-store")])
             welcome = is_director(env) or is_client(env) or is_watch_viewer(env)
             status = HTTPStatus.NO_CONTENT if welcome else HTTPStatus.FORBIDDEN
         return http.Response(status=status, headers=[("Cache-Control", "no-store")])

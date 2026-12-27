@@ -36,6 +36,14 @@ class TestProductionRoot(HttpCase):
             else:
                 self.assertEqual(answer.status_code, HTTPStatus.FORBIDDEN)
         self.assertEqual(opened, ["door-client"])
+        self.authenticate("door-client", "door-client-password")  # pyright: ignore[reportUnknownMemberType]
+        home = self.url_open("/odoo/launchplane-home", allow_redirects=False)  # pyright: ignore[reportUnknownMemberType]
+        self.assertEqual((home.status_code, home.headers.get("Location")), (HTTPStatus.SEE_OTHER, "/release-reviews"))
+        signed_in = self.env["res.users"].search([("login", "=", "door-client")])["log_ids"]
+        signed_in.flush_recordset()
+        self.env.cr.execute("UPDATE res_users_log SET create_date = create_date - interval '25 hours'")  # pyright: ignore[reportUnknownMemberType]
+        signed_in.invalidate_recordset()
+        self.assertEqual(self.url_open("/launchplane/session").status_code, HTTPStatus.UNAUTHORIZED)  # pyright: ignore[reportUnknownMemberType]
         self.authenticate(None, None)  # pyright: ignore[reportUnknownMemberType]
         self.assertEqual(self.url_open("/launchplane/session").status_code, HTTPStatus.UNAUTHORIZED)  # pyright: ignore[reportUnknownMemberType]
 
@@ -131,6 +139,7 @@ class TestClientSignin(TransactionCase):
         self._production()
         contact = self.env["res.partner"].create({"name": "Named Client", "email": "named@example.test"})
         product = self._name_client(contact.ids[0])
+        theirs = self._name_client(self.env["res.partner"].create({"name": "Somebody else"}).ids[0], "Another company")
         users = self.env["res.users"].with_context(active_test=False)  # pyright: ignore[reportUnknownMemberType]
         before = users.search_count([])
         verified: dict[str, object] = {"email_verified": True}
@@ -138,6 +147,7 @@ class TestClientSignin(TransactionCase):
             {"email": "named@example.test", "groups": []},
             {"email": "named@example.test", "groups": ["Somebody else"]},
             {"email": "stranger@example.test"},
+            {"email": "named@example.test", "groups": ["Launchplane Clients", "Launchplane Staff"]},
             {"email": "named@example.test", "email_verified": False},
         )
         for claims in refused:
@@ -148,18 +158,27 @@ class TestClientSignin(TransactionCase):
         client = contact["user_ids"]
         self.assertTrue(is_client(self.env(user=client.id, su=False)))
         self.assertEqual(self.env["launchplane.product"].with_user(client).search([]), product)
-        self._signin(email="named@example.test", email_verified=True, groups=[])
-        self.assertFalse(is_client(self.env(user=client.id, su=False)), "Leaving the group kept the access.")
         with TestCase.assertRaises(self, AccessError):
-            self.env["launchplane.product"].with_user(client).search([])
+            theirs.with_user(client).read(["name"])
+        self._signin(email="named@example.test", email_verified=True, groups=["Launchplane Clients", "Launchplane Staff"])
+        self.assertTrue(is_client(self.env(user=client.id, su=False)), "A second group made the Client one of our staff.")
+        for groups, let_in in (([], False), (["Launchplane Clients"], True)):
+            self._signin(email="named@example.test", email_verified=True, groups=groups)
+            self.assertEqual(is_client(self.env(user=client.id, su=False)), let_in, f"Signed in with {groups}")
 
     def test_the_clients_group_never_changes_the_director(self) -> None:
         self._production()
-        director = cast(models.BaseModel, new_test_user(self.env, login="director@example.test", groups="base.group_system"))  # pyright: ignore[reportUnknownArgumentType]
-        director.write({"oauth_provider_id": self.provider.id, "oauth_uid": "director-subject"})
-        groups = director["group_ids"].ids
-        self._signin(sub="director-subject", email="director@example.test", email_verified=True)
-        self.assertEqual(director["group_ids"].ids, groups)
+        groups = "base.group_system,launchplane.group_director"
+        director = cast(models.BaseModel, new_test_user(self.env, login="director@example.test", groups=groups))  # pyright: ignore[reportUnknownArgumentType]
+        director.write({"email": "director@example.test"})
+        self._name_client(director["partner_id"].id)
+        before = director["group_ids"].ids
+        claims: dict[str, object] = {"sub": "director-subject", "email": "director@example.test", "email_verified": True}
+        with TestCase.assertRaises(self, AccessDenied):
+            self._signin(**claims)
+        self.assertEqual(self._signin(**(claims | {"groups": ["authentik Admins"]})), "director@example.test")
+        self.assertEqual(self._signin(**claims), "director@example.test")
+        self.assertEqual((director["group_ids"].ids, director["active"]), (before, True))
 
     def test_production_refuses_another_provider_before_lookup(self) -> None:
         alternate = self.env["auth.oauth.provider"].create(

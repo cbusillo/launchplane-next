@@ -14,9 +14,11 @@ from odoo.tools import email_normalize, single_email_re  # pyright: ignore[repor
 from .client import is_client
 from .contact_references import remove_unused_contact
 from .controllers import IncomingHTTP, current
-from .people import Configuration, is_seat, production_id
+from .people import SEAT, Configuration, has_group, is_seat, production_id
 
 HOME = "/odoo/launchplane-home"
+CLIENT_HOME = "/release-reviews"
+OUR_GROUPS = ("base.group_system", "launchplane.group_director", "launchplane.group_staff", SEAT)
 
 
 class SignInRequest(Protocol):
@@ -26,6 +28,7 @@ class SignInRequest(Protocol):
 
 class WebRoot(Protocol):
     def index(self, s_action: str | None = None, db: str | None = None, **kwargs: object) -> http.Response: ...
+    def web_client(self, s_action: str | None = None, **kwargs: object) -> http.Response: ...
 
 
 def local_destination(target: object) -> str:
@@ -43,6 +46,13 @@ class ProductionLogin(AuthentikOAuthLogin):
         if os.getenv("PLATFORM_INSTANCE") == "prod" and not current.session.uid:
             return http.Response(status=HTTPStatus.UNAUTHORIZED)
         return cast(WebRoot, super()).index(s_action=s_action, db=db, **kwargs)
+
+    @http.route()
+    def web_client(self, s_action: str | None = None, **kwargs: object) -> http.Response:
+        # Home is the Director's. A Client's own page is their releases.
+        if current.httprequest.path == HOME and current.session.uid and is_client(current.env(user=current.session.uid)):
+            return http.Response(status=303, headers={"Location": CLIENT_HOME})
+        return cast(WebRoot, super()).web_client(s_action=s_action, **kwargs)
 
     @http.route()
     def authentik_login(self, **kwargs: object) -> object:  # pyright: ignore[reportIncompatibleMethodOverride]
@@ -128,15 +138,23 @@ class Users(models.Model):
             normalized.pop("email_verified", None)
         return normalized
 
-    # A Client's groups are read again at each sign-in, so leaving the company's group takes the access away.
+    # Only an account that is a Client, or can only become one, has its groups read from Authentik.
     def _signs_in_as_client(self, provider: int, validation: dict[str, Any]) -> bool:
         # noinspection PyUnresolvedReferences
         if self.env["auth.oauth.provider"].sudo().browse(provider)["name"] != self._authentik_provider_name():  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
             return False
         claims = self._normalize_authentik_validation(validation)
+        # noinspection PyProtectedMember,PyUnresolvedReferences
+        _, named = self._authentik_group_mappings(claims)  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue, reportUnknownVariableType]
+        granted, client = cast(models.BaseModel, named)["odoo_groups"], self.env.ref("launchplane.group_client")
+        if granted["all_implied_ids"] - client["all_implied_ids"]:
+            return False
         linked = fields.Domain("oauth_provider_id", "=", provider) & fields.Domain("oauth_uid", "=", claims.get("user_id"))
         account = self.with_context({"active_test": False}).search(linked)  # pyright: ignore[reportUnknownMemberType]
-        return is_client(account.env(user=account.ids[0], su=False)) if account else self._is_client_signup(provider, claims)
+        if not account:
+            return granted == client
+        env = account.env(user=account.ids[0], su=False)
+        return is_client(env) or (granted == client and not any(has_group(env, group) for group in OUR_GROUPS))
 
     def _is_client_signup(self, provider: int, validation: dict[str, Any]) -> bool:
         # noinspection PyUnresolvedReferences
