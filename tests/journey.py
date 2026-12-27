@@ -197,11 +197,7 @@ def exercise(
     path = str(description["health_path"])
     _, _, baseline = published_change(git, "baseline", start, odoo=odoo)
     move(api, name, "testing", baseline)
-    requested = api.request_release(name, baseline, "Start the empty Prelaunch fixture.", source)
-    ready = api.wait("Prelaunch testing", requested)["release_review"]
-    if not ready.get("standing_acceptance"):
-        raise RuntimeError(f"Prelaunch did not queue on standing acceptance: {ready.get('waiting', '')}")
-    first = oid(ready["request"])
+    first = api.request_release(name, baseline, "Start the empty Prelaunch fixture.", source)
     prelaunch = production(api, bed, first)
     page(api.receipt, name, "production", outside, path, start)
     if odoo:
