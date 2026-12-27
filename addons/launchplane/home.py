@@ -54,7 +54,7 @@ from .models import DataHealth, data_health, human_age, latest_moves
 from .people import has_group, is_watch_viewer, visible_products, who_acts, who_is_needed
 from .preview_idle import is_idle_pause, latest_preview_move, preview_link
 from .reports import LIVE, PRODUCTION_USES, Product
-from .requests import PREVIEW, LaneRegistration, MoveRequest, records
+from .requests import PREVIEW, LaneRegistration, MoveRequest, client_time, is_unopened_release, records
 from .reviews import open_rejection_incidents
 from .signin import HOME
 from .sizing_status import request_restart
@@ -66,6 +66,7 @@ CHECK_GAP_GRACE = timedelta(seconds=10 * PUBLIC_CHECK_INTERVAL)
 UNREAD_NOTICE_AFTER = timedelta(minutes=2)
 PAUSED_CHECK = "Production is intentionally paused."
 HOST_UNREAD = "Server didn't answer."
+REASON_UNKNOWN = "Reason unknown."
 JOBS_OFF = "Up, but scheduled jobs are off."
 LANE_UNVERIFIED = "Live site not confirmed."
 UNKNOWN = "Unknown"
@@ -691,7 +692,7 @@ def recovery_failure_reason(move: MoveRequest, target: str, previous: str) -> st
                 return f"{target or 'The earlier version'} is missing an installed add-on."
             if problem or (move["rollback_to_id"] and answer.get("outcome") == MoveOutcome.NOT_UPDATED):
                 return str(problem or "The earlier version can't keep today's data. Start a hotfix.")
-            return "Reason unknown."
+            return REASON_UNKNOWN
 
 
 def request_problem(
@@ -704,7 +705,7 @@ def request_problem(
     actor = move.next_actor or "Control administrator"
     if failure_summary or (recovery and (recovery_failed(move) or move.needs_operator)):
         return Surface(label, recovery_failure_reason(move, target, previous), move.ids[0], actor)
-    reason = move.wait_reason or move.error or "Reason unknown."
+    reason = move.wait_reason or move.error or REASON_UNKNOWN
     return Surface(
         label,
         reason,
@@ -715,6 +716,7 @@ def request_problem(
 
 
 def move_surface(move: MoveRequest) -> Surface | None:
+    from .release_start import waits_until
     from .store import waits_for_release_window
 
     if not move:
@@ -729,7 +731,10 @@ def move_surface(move: MoveRequest) -> Surface | None:
         if not executor_running():
             return request_problem("Stuck", move)
         return Surface("Scheduled", move.client_progress or "", move.ids[0])
-    if move.stands == Stands.WORKING and move.work in (Work.MOVE, Work.REFRESH):
+    starting = is_unopened_release(move)
+    if starting and (at := waits_until(move["product_id"], move)):
+        return Surface("Scheduled", f"Goes live {client_time(move['release_client_id'], at)}.", move.ids[0])
+    if starting or (move.stands == Stands.WORKING and move.work in (Work.MOVE, Work.REFRESH)):
         return Surface("Deploying")
     return None
 
@@ -966,7 +971,7 @@ def home_rows(
         # A request on another host would ask that host which secrets to mask.
         current = current.browse([row.ids[0] for row in current if row.lane in here[row["product_id"].id]])
     moves = {(row["product_id"].id, str(row.lane)): row for row in current if row.stands == Stands.WORKING}
-    for row in current:
+    for row in current.sorted(is_unopened_release):
         moves.setdefault((row["product_id"].id, str(row.lane)), row)
     lanes = {"production", *(name for _, name in observed.checks)}
     latest = latest_moves(env, products.ids, sorted(lanes), outcomes_only=True)
