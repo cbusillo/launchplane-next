@@ -3075,11 +3075,9 @@ def test_a_refused_candidate_returns_the_serving_version_with_its_previous_kind_
 
     check = proxy.check_instance
 
-    def fail_private_check(
-        container: str, health_path: str, command: Sequence[str] = (), port: int = 80, *, updated_copy: bool = False
-    ) -> None:
+    def fail_private_check(container: str, health_path: str, command: Sequence[str] = (), port: int = 80, **start: bool) -> None:
         nonlocal cancelled
-        check(container, health_path, command, port, updated_copy=updated_copy)
+        check(container, health_path, command, port, **start)
         after_merge = proxy.host.instances[container].data_set == previous.data_set
         if command and (container == old or fault_state != "merged data" or after_merge):
             if fault_state == "cancelled" and container != old:
@@ -4268,11 +4266,9 @@ def test_a_takeover_cannot_pass_a_check_weaker_than_its_next_release(monkeypatch
     reach = proxy.check_instance
     asked: set[str] = set()
 
-    def record_check(
-        container: str, health_path: str, command: Sequence[str] = (), port: int = 80, *, updated_copy: bool = False
-    ) -> None:
+    def record_check(container: str, health_path: str, command: Sequence[str] = (), port: int = 80, **start: bool) -> None:
         asked.add(command[2].partition("<<'CHECK'\n")[2])
-        reach(container, health_path, command, port, updated_copy=updated_copy)
+        reach(container, health_path, command, port, **start)
 
     monkeypatch.setattr(proxy, "check_instance", record_check)
     result = lanes.move_with_backup(

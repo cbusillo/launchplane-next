@@ -763,7 +763,14 @@ class PretendProxy:
                     raise CheckFailed(failure)
 
     def check_instance(
-        self, container: str, health_path: str, command: Sequence[str] = (), port: int = 80, *, updated_copy: bool = False
+        self,
+        container: str,
+        health_path: str,
+        command: Sequence[str] = (),
+        port: int = 80,
+        *,
+        updated_copy: bool = False,
+        events: bool = False,
     ) -> None:
         if updated_copy:
             pair = self.host.instances[container].data_set
@@ -775,6 +782,8 @@ class PretendProxy:
             raise CheckFailed("Connection refused")
         if command and container in self.failing_its_kind:
             raise CheckFailed("The check of its kind failed")
+        if events:
+            self.check_websocket(container, port)
 
     def check_websocket(self, container: str, port: int) -> None:
         assert port == self.ports[container]

@@ -1,0 +1,18 @@
+[Unit]
+Description=Resume the saved Launchplane control release
+ConditionPathExists=/opt/launchplane-odoo/deploy/odoo/private/control-release.json
+Requires=docker.service
+Wants=network-online.target
+After=docker.service network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/launchplane-odoo/deploy/odoo/production/control-move --resume
+Restart=on-failure
+RestartPreventExitStatus=1
+RestartSec=30
+TimeoutStartSec=infinity
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
