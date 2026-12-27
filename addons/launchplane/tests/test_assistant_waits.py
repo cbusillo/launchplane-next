@@ -107,7 +107,12 @@ class TestAssistantRings(AssistantCase):
         ring = records(self.env, AssistantRing).create([{"lane_id": self.preview.id, "rung_at": LOOKED - timedelta(minutes=1)}])
         ring._keep([waiting(4, 40), waiting(5, 50)], LOOKED)  # pyright: ignore[reportPrivateUsage]
         first = records(self.env, AssistantWait).search([("chat", "=", 4)])
-        ring._keep([waiting(4, 41)], LOOKED)  # pyright: ignore[reportPrivateUsage]
+        with patch.object(type(self.env["bus.bus"]), "_sendone") as told:
+            ring._keep([waiting(4, 41)], LOOKED)  # pyright: ignore[reportPrivateUsage]
+            told.assert_called()
+            told.reset_mock()
+            ring._keep([waiting(4, 41)], LOOKED)  # pyright: ignore[reportPrivateUsage]
+            told.assert_not_called()
         self.assertEqual((first["message"], first.exists()), (41, records(self.env, AssistantWait).search([])))
         shown = product_waits(self.bikes | self.boats)
         self.assertEqual(shown.keys(), {self.bikes.id})
