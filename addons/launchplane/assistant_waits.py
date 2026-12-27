@@ -43,6 +43,11 @@ LOOK_AGAIN: Final = timedelta(minutes=1)
 _logger = logging.getLogger(__name__)
 
 
+def refresh_homes(env: api.Environment) -> None:
+    # noinspection PyUnnecessaryCast
+    cast(Any, env.ref("base.group_system").sudo())._bus_send("launchplane.progress", [])
+
+
 class AssistantRing(models.Model):
     _name = "launchplane.assistant.ring"
     _description = "Site where someone wrote to the House Assistant"
@@ -60,8 +65,7 @@ class AssistantRing(models.Model):
     def _keep(self, found: list[WaitingChat], looked_at: datetime) -> None:
         known = {wait["chat"]: wait for wait in self["wait_ids"]}
         if known.keys() != {each.chat for each in found}:
-            # noinspection PyUnnecessaryCast
-            cast(Any, self.env.ref("base.group_system"))._bus_send("launchplane.progress", [])
+            refresh_homes(self.env)
         for each in found:
             values = {"message": each.message, "who": each.who, "since": each.since.replace(tzinfo=None)}
             if wait := known.pop(each.chat, None):
@@ -97,6 +101,8 @@ class AssistantWait(models.Model):
         heard = seat["launchplane_listened_at"]
         if not heard or now - heard >= LISTENING / 4:
             seat.write({"launchplane_listened_at": now})
+        if not heard or now - heard > LISTENING:
+            refresh_homes(self.env)
         return [{"product": wait["product_id"].name, **describe_wait(wait)} for wait in self.search([])]
 
 

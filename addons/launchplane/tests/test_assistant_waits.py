@@ -85,7 +85,11 @@ class TestAssistantRings(AssistantCase):
     def test_a_person_is_told_someone_listens_only_while_the_products_own_seat_does(self) -> None:
         self._listen(self.boats_seat)
         self.assertFalse(self._ring(TESTING)["listening"])
-        self._listen(self.seat)
+        with patch.object(type(self.env["bus.bus"]), "_sendone") as told:
+            self._listen(self.seat)
+            told.assert_called_once()
+            self._listen(self.seat)
+            told.assert_called_once()
         self.assertTrue(self._ring(TESTING)["listening"])
         self.running.return_value = False
         self.assertFalse(self._ring(TESTING)["listening"])
