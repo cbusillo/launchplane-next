@@ -39,7 +39,7 @@ def test_anonymous_requests_cannot_reach_odoo(browser: requests.Session) -> None
     for method, path in routes:
         if method == "GET" and path in ("/authentik/login", "/auth_oauth/signin"):
             continue
-        if path == "/client-bar" and method in ("GET", "OPTIONS"):
+        if (path == "/client-bar" and method in ("GET", "OPTIONS")) or (method, path) == ("POST", "/house-assistant"):
             continue
         for headers in ({}, NAVIGATION) if method == "GET" else ({},):
             result = browser.request(method, URL + path, headers=headers, allow_redirects=False, timeout=10)
@@ -61,6 +61,13 @@ def test_the_release_bar_says_nothing_without_a_pass_and_opens_nothing_else(brow
     assert asked.status_code == 204 and asked.headers["Access-Control-Allow-Headers"] == "Authorization"
     for method, path in (("POST", "/client-bar"), ("GET", "/client-bar/"), ("GET", "/Client-Bar"), ("GET", "/requests")):
         assert browser.request(method, URL + path, headers=borrowed, allow_redirects=False, timeout=10).status_code in (401, 405)
+
+
+def test_a_ring_from_an_unknown_site_is_not_heard_and_opens_nothing_else(browser: requests.Session) -> None:
+    answer = browser.post(URL + "/house-assistant", headers={"Origin": "https://unknown.example"}, data="words", timeout=10)
+    assert (answer.status_code, answer.json()) == (200, {"version": 1, "listening": False})
+    for method, path in (("GET", "/house-assistant"), ("POST", "/house-assistant/"), ("POST", "/json/2/res.users/read")):
+        assert browser.request(method, URL + path, allow_redirects=False, timeout=10).status_code in (401, 405)
 
 
 def sign_in(
