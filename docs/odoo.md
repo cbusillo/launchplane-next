@@ -104,19 +104,23 @@ has no previews. Placing a preview alone does not reserve an automatic preview s
 
 For artifact lookups, previews and event intake, mount the existing GitHub App identity. In the Compose deployment, place its numeric App ID in `deploy/odoo/private/reader/app-id`, numeric installation ID in `installation-id` and signing key in `private-key.pem` in that directory. Keep the files private to the operator and the processes that use them. Each publishing lookup requests Actions read access to the one repository. GitHubKit signs the request and renews installation tokens. A missing directory or partial App setup fails closed. A literal move and a known-key replay need no App lookup.
 
+### Ask a Client about a change
+
+Open `/products/changes`, enter the product and change number, and choose **Ask Client**. This works on production for every registered product with a publisher and a separate Client. Launchplane reads the change with its read-only GitHub App and takes the repository from the product's description. The App can't read the tests of a change that is behind the default branch, so on production update that change before asking. If the repository was renamed, correct the publisher first.
+
 ### Merge a change on the bed
 
-Open `/products/changes` and enter the fixture product and change number. A signed-in administrator can also send a CSRF-protected form POST to `/products/<product>/changes/<number>/merge` with `head` and `reason`. For an internal change, include the reason it is internal. For a Client change, supply only the current head. The reply reports the outcome, reason and next actor. After a dropped connection, an open change first shows **Merge outcome unknown**. Refresh after 30 seconds. An unchanged open change can be retried, and a verified landing reports **Already merged**.
+Production can't merge yet. On the bed, open `/products/changes` and enter the fixture product and change number. A signed-in administrator can also send a CSRF-protected form POST to `/products/<product>/changes/<number>/merge` with `head` and `reason`. For an internal change, include the reason it is internal. For a Client change, supply only the current head. The reply reports the outcome, reason and next actor. After a dropped connection, an open change first shows **Merge outcome unknown**. Refresh after 30 seconds. An unchanged open change can be retried, and a verified landing reports **Already merged**.
 
 Bed Compose reads `deploy/odoo/private/merge-fixture/`. Enroll the disposable fixture by putting its product slug, repository name and immutable numeric repository ID in `fixture.json` as `product`, `repository` and `repository_id`. The `installation-token` file holds a short-lived installation token restricted to this fixture repository. Its reads must include the list of bypass actors. Internal merges use a website fixture with the Director's standing acceptance and preview lanes only. For preview review, assign the fixture a separate Client. This fixture can also have a throwaway production lane. The bed watch controls edits to its default branch and change targets. The fixture's effective rules must require protected changes and strict up-to-date checks with an empty bypass list.
 
-The fixture publisher's successful change workflow records `"test_merge":{"commit":"<checked-out merge revision>","tree":"<checked-out tree>"}` in its existing attempt's artifact manifest. `source_commit` still identifies the change head. Launchplane selects the run whose manifest identifies the test merge of that head and the current default tip. Launchplane checks the target and base again just before sending the expected-head merge, then reads back the target and resulting commit. GitHub compares only the head during the write. If a retarget races with the write and lands elsewhere, Launchplane names the branch and asks the Owner to act.
+The proof is the change's newest verified build, chosen the same way as for its preview. A product's pull request build must check out the pull request's own head commit, the one its manifest names as `source_commit`, and not GitHub's test merge. Launchplane requires the change to contain the current tip of the default branch and GitHub's test merge to have exactly the change's files. Launchplane checks the target and base again just before sending the expected-head merge, then reads back the target and resulting commit. GitHub compares only the head during the write. If a retarget races with the write and lands elsewhere, Launchplane names the branch and asks the Owner to act.
 
 If the numbered preview records a failed module update for that build, the merge waits. Open the preview request for the error, fix the update, and rerun the preview before merging.
 
 Merge reads the default branch's classic branch protection when enabled and its rulesets otherwise. Classic protection must require pull requests and include administrators.
 
-For a fixture with a separate Client, wait for the change’s CI to pass and weigh the independent review. Then select **Ask Client**. The numbered preview serves the pull request’s own verified build. Other changes can merge throughout review.
+For a product with a separate Client, wait for the change’s CI to pass and weigh the independent review. Then select **Ask Client**. The numbered preview serves the pull request’s own verified build. Other changes can merge throughout review.
 
 Preparing review wakes an idle preview. Retry preparation once the preview serves the verified build. A verified move to an idle preview also wakes it. When the move reports that it is waking, retry with the same idempotency key after it opens. A new pull request build waits for a wake while the preview is idle.
 
@@ -353,7 +357,7 @@ read the relay receipt and the Odoo queue before retrying that message. Delivery
 
 A Client's own Testing site can show one release while they try it. The site only shows it: Accept and Reject happen in a small Launchplane window, in the Client's signed-in session.
 
-`GET /release-reviews/<number>/testing` checks that the signed-in person is the Client who was asked. It then sends them to `https://<testing>/environment_banner/review#pass=<pass>&to=<path>`. The pass names one review, can only read, and stops working when the review ends. The path is `/odoo` until a change names its own page, because the banner shows only in the back office. If the product is not Odoo, or the review can no longer be answered, the Client goes to `/release-reviews/<number>`, the page for that one review.
+`GET /release-reviews/<number>/testing` checks that the signed-in person is the Client who was asked. It then sends them to `https://<testing>/environment_banner/review#pass=<pass>&to=<path>`. The pass names one review, can only read, and stops working when the review ends. The path is the first one a change links to, or `/odoo` when none does. If the product is not Odoo, or the review can no longer be answered, the Client goes to `/release-reviews/<number>`, the page for that one review.
 
 The browser asks `GET /client-bar` with `Authorization: Bearer <pass>` and no cookies. Only a page on that product's Testing address can read the answer.
 
@@ -364,7 +368,7 @@ The browser asks `GET /client-bar` with `Authorization: Bearer <pass>` and no co
   "stage": "ready",
   "says": "New version ready",
   "at": null,
-  "changes": [{"text": "Each part shows which bikes it fits.", "path": null}],
+  "changes": [{"text": "Each part shows which bikes it fits.", "path": "/odoo/parts"}],
   "accept": "https://launchplane.example.invalid/release-reviews/12/accept",
   "reject": "https://launchplane.example.invalid/release-reviews/12/reject"
 }
@@ -379,6 +383,8 @@ The browser asks `GET /client-bar` with `Authorization: Bearer <pass>` and no co
 | `live` | Live since | when the release finished |
 | `failed` | Failed. The old version is still running. | |
 | `ended` | nothing; the answer has only `version` and `stage` | |
+
+A change becomes a link when it holds a Markdown link to a path on the site: `Client change: [Each part shows which bikes it fits.](/odoo/parts)` in a pull request's `## Client test notes`, or the same in a `release_changes` line. On an Odoo site use a back office path, because the bar doesn't show on public pages. Any other link stays plain text. The lists show only the words.
 
 `changes` is empty and `accept` and `reject` are null except while the stage is `ready`, because Testing can move on after that. `review` stays the same for one release. On `ended`, delete the pass. Any other answer, or none, is a temporary failure: hide the bar and keep the pass.
 
