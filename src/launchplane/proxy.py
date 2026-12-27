@@ -1069,16 +1069,18 @@ class TraefikProxy:
         now = self.clock()
         deadline = now + self.check_deadline_seconds
         answering_since: float | None = None
+        waiting = beside is not None
         while True:
-            waiting = beside is not None and not beside.done()
-            if beside is not None and not waiting:
-                beside.result()
+            if beside is not None and waiting:
+                waiting = not beside.done()
+                if not waiting:
+                    beside.result()
+                now = self.clock()
+                deadline = now + self.check_deadline_seconds
             quick = waiting or answering_since is not None
             seconds = CHECK_REQUEST_SECONDS if quick else max(1, ceil(deadline - now))
             result = self.request_instance(container, health_path, port, seconds=seconds)
             now = self.clock()
-            if waiting:
-                deadline = now + self.check_deadline_seconds
             if now >= deadline and (page or not result.succeeded):
                 url = instance_url(container, port) + health_path
                 reason = f"{url} did not reach steady health within {self.check_deadline_seconds:g} s. {result.output}"

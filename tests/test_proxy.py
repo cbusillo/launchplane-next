@@ -790,7 +790,8 @@ class SiteBesideItsPage(ProxyHost):
         self.page: Future[None] = Future()
 
     def run_in(self, container: str, command: list[str]) -> CommandResult:
-        assert (container, urlsplit(command[-1]).port) == (PROXY_NAME, events_port_for(80))
+        asked = urlsplit(command[-1])
+        assert (container, asked.port, asked.path) == (PROXY_NAME, events_port_for(80), "/websocket/health")
         answers = any(start <= self.now < end for start, end in self.answering)
         return CommandResult(0, "") if answers else CommandResult(1, "Connection refused")
 
@@ -809,29 +810,51 @@ class SiteBesideItsPage(ProxyHost):
 
 
 def test_live_updates_steady_beside_the_page_add_no_wait_of_their_own() -> None:
-    assert SiteBesideItsPage(8, (1, 99)).seconds_to_pass() == 8
+    site = SiteBesideItsPage(8, (1, 99))
+    assert site.seconds_to_pass() == site.page_done
 
 
 def test_live_updates_that_dropped_out_beside_the_page_must_be_steady_again() -> None:
-    assert SiteBesideItsPage(8, (1, 6), (7, 99)).seconds_to_pass() >= 10
+    back_at = 7
+    seconds = SiteBesideItsPage(8, (1, 6), (back_at, 99)).seconds_to_pass()
+    assert seconds - back_at == pytest.approx(3, abs=0.5)
 
 
 def test_live_updates_slower_than_the_page_keep_their_whole_deadline() -> None:
-    assert SiteBesideItsPage(15, (34, 99)).seconds_to_pass() >= 37
+    page_done, last_moment = 15, 15 + 19.5
+    seconds = SiteBesideItsPage(page_done, (last_moment, 99)).seconds_to_pass()
+    assert seconds - last_moment == pytest.approx(3, abs=0.5)
 
 
-def test_live_updates_that_never_answer_fail_only_at_their_own_deadline() -> None:
+def test_live_updates_that_never_answer_fail_at_their_own_deadline() -> None:
     site = SiteBesideItsPage(15)
     with pytest.raises(CheckFailed, match="Connection refused"):
         site.seconds_to_pass()
-    assert site.now == pytest.approx(35, abs=1)
+    assert site.now - site.page_done == pytest.approx(20, abs=0.5)
 
 
 def test_a_failed_page_ends_the_watch_on_live_updates_at_once() -> None:
     site = SiteBesideItsPage(8, failure=CheckFailed("The page is empty"))
     with pytest.raises(CheckFailed, match="The page is empty"):
         site.seconds_to_pass()
-    assert site.now == 8
+    assert site.now == site.page_done
+
+
+def test_an_updated_copy_begins_its_page_data_and_live_updates_together(monkeypatch: pytest.MonkeyPatch) -> None:
+    host = ProxyHost({})
+    together = threading.Barrier(3, timeout=5)
+    begun: set[str] = set()
+
+    def answer(container: str, command: list[str]) -> CommandResult:
+        part = "data" if container != PROXY_NAME else str(urlsplit(command[-1]).port)
+        if part not in begun:
+            begun.add(part)
+            together.wait()
+        return CommandResult(0, "")
+
+    monkeypatch.setattr(host, "run_in", answer)
+    proxy = TraefikProxy(host, steady_seconds=0, sleep=lambda _: None)
+    proxy.check_instance("candidate", "/", ["verify"], updated_copy=True, events=True)
 
 
 @pytest.mark.parametrize("refusing", ["page", "live updates", "data"])
