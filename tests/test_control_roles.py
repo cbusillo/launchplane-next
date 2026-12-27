@@ -152,8 +152,8 @@ def test_the_control_move_starts_a_missing_host_reader_even_when_its_worker_runs
     )
     reader = worker.model_copy(update={"container": control_background_name(instance, "reader")})
     lane = LaneReading(PRODUCT, "production", LaneRoute(None, None), background_services=(worker,))
-    scopes: dict[ControlRoleName, ControlRoleScope] = dict.fromkeys(BACKGROUND_ROLES, ControlRoleScope(mounts=(), networks=()))
-    judged = Judgement(lane, Work.MOVE, Condition.UNDER_WAY, (), {}, control_roles=ControlScopes(scopes))
+    scope = ControlRoleScope(mounts=(), networks=())
+    judged = Judgement(lane, Work.MOVE, Condition.UNDER_WAY, (), {}, control_roles=ControlScopes({"worker": scope, "reader": scope}))
     start = StartBackgroundService(target, instance, None, (), None)
 
     assert background_service_step(judged, start, ()) == start
