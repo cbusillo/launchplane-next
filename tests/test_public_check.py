@@ -189,10 +189,12 @@ def test_mixed_dns_answer_refuses_the_entire_destination(private: str) -> None:
 
 @pytest.mark.parametrize(
     ("launchplane", "expected"),
-    [("https://launchplane.example", "preview-7.shop.launchplane.example"), ("https://control.test", None), ("", None)],
+    [
+        ("https://launchplane.example", "preview-7.shop.launchplane.example"),
+        ("http://launchplane.example:8701", None),
+        ("https://control.test", None),
+        ("", None),
+    ],
 )
-def test_a_preview_is_public_only_under_a_public_launchplane(
-    monkeypatch: pytest.MonkeyPatch, launchplane: str, expected: str | None
-) -> None:
-    monkeypatch.setenv("LAUNCHPLANE_NOTICE_ORIGIN", launchplane)
-    assert public_preview_host("shop", "preview-7") == expected
+def test_a_preview_is_public_only_under_a_public_launchplane(launchplane: str, expected: str | None) -> None:
+    assert public_preview_host("shop", "preview-7", launchplane) == expected

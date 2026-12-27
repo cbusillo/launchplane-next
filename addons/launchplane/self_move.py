@@ -4,6 +4,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from hmac import compare_digest
+from os import environ
 from typing import Any, NamedTuple, Never, override
 
 from docker.errors import APIError
@@ -1310,7 +1311,8 @@ class BedLanes(Lanes):
         if is_control(target.product, target.lane):
             raise Stopped(RELEASES_ITSELF)
         if PREVIEW.fullmatch(target.lane):
-            public_host = public_preview_host(target.product, target.lane)
+            launchplane = environ.get("LAUNCHPLANE_NOTICE_ORIGIN", "")
+            public_host = public_preview_host(target.product, target.lane, launchplane)
             return self.move_preview(target.model_copy(update={"public_host": public_host}), generation, attempt, witness)
         self.store.check_writer_host(target.product)
         if target.lane == "production":

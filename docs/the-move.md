@@ -125,8 +125,9 @@ A preview's address comes from Launchplane's own. With Launchplane at
 `https://preview-17.shop.launchplane.example`. The next move of a preview
 installs it beside the internal name. For each product with previews, point one
 wildcard name, `*.shop.launchplane.example`, and its certificate at the server
-that holds them, and pass the original Host through. Anyone who has the address
-can open the preview, as on Testing. A Launchplane without
+that holds them, and pass the original Host through. A preview placed on another
+server needs its own name at the outside proxy. Anyone who has the address can
+open the preview, as on Testing. A Launchplane without a public HTTPS
 `LAUNCHPLANE_NOTICE_ORIGIN` gives previews only their internal name.
 
 - Routes are one file per lane, such as `testing.test-bed-site.test.yml`, in the folder `routes` of the volume `launchplane-proxy-routes`. Retiring a lane deletes its file.
