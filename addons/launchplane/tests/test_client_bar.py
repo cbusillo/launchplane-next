@@ -1,11 +1,12 @@
 from datetime import UTC, datetime, timedelta
+from threading import Event
 from typing import Any, cast
 from unittest import TestCase
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 from lxml.html import document_fromstring
-from odoo import models
+from odoo import fields, models
 from odoo.tests import HttpCase, new_test_user  # pyright: ignore[reportUnknownVariableType]
 from odoo.tools.misc import hash_sign  # pyright: ignore[reportUnknownVariableType]
 from requests import Response
@@ -15,7 +16,7 @@ from launchplane.judge import Work
 from launchplane.public_check import Outcome
 from launchplane.record import Stands
 
-from .. import client_bar, release_reviews, release_start, requests
+from .. import client_bar, client_email, release_start, requests
 from ..reports import Product
 from ..requests import MoveRequest, records
 from ..reviews import ReleaseReview
@@ -305,30 +306,42 @@ class TestClientBar(HttpCase):
         self.product.sudo().testing_address = False
         self.assertEqual(self._offered(), ["accept", "reject"])
 
-    def test_the_client_gets_one_email_and_none_before_launchplane_can_send(self) -> None:
-        mails = self.env["mail.mail"].sudo()
-        self.client["partner_id"].email = "client@bikes.example"
+    def test_a_waiting_client_gets_one_email_that_leads_to_testing(self) -> None:
+        contact = self.client["partner_id"]
+        contact.email = "client@bikes.example"
+        self.env.company["email"] = "shop@launchplane.example"
         self.review.changes = "[Each part shows which bikes it fits.](/odoo/parts)"
-        notice = self.env["mail.message"].create({"body": "Release"})
-        asked = self._request("testing", BUILD)
-        with patch.object(release_reviews, "notify_client", return_value=notice.id):
-            release_reviews.opened_review(self.review, asked)
-            self.assertFalse(mails.search([("email_to", "=", "client@bikes.example")]))
-            self.review["notice_id"] = False
-            self.env["ir.mail_server"].create({"name": "Fixture", "smtp_host": "mail.example.invalid"})
-            self.client["partner_id"].email = "client@bikes.example, someone@else.example"
-            release_reviews.opened_review(self.review, asked)
-            self.assertFalse(mails.search([("email_to", "like", "bikes.example")]), "An email went to two addresses.")
-            self.client["partner_id"].email, self.review["notice_id"] = "client@bikes.example", False
-            refreshed = self.review.copy({"notice_id": False})
-            for review in (self.review, self.review, refreshed):
-                release_reviews.opened_review(review, asked)
-        mail = mails.search([("email_to", "=", "client@bikes.example")])
-        self.assertEqual(len(mail), 1)
-        self.assertIn(self.product.display_name, mail["subject"])
-        body = document_fromstring(str(mail["body_html"]))
+        self.review["notice_id"] = self.env["mail.message"].create({"body": "Release"})
+        registry, stopped = self.env.registry, Event()
+        with patch.object(type(self.env["ir.mail_server"]), "send_email") as send:
+            client_email.send_waiting_emails(registry, stopped)
+            send.assert_not_called()
+            with patch.object(client_email, "read_mail_key", return_value="fixture-key"):
+                contact.email = "client@bikes.example, someone@else.example"
+                client_email.send_waiting_emails(registry, stopped)
+                contact.email = "client@bikes.example"
+                self.client["group_ids"] = [fields.Command.unlink(self.env.ref("launchplane.group_client").ids[0])]
+                client_email.send_waiting_emails(registry, stopped)
+                send.assert_not_called()
+                self.client["group_ids"] = [fields.Command.link(self.env.ref("launchplane.group_client").ids[0])]
+                send.side_effect = ConnectionError("fixture")
+                client_email.send_waiting_emails(registry, stopped)
+                self.env.invalidate_all()
+                self.assertFalse(self.review["emailed_at"])
+                send.side_effect = None
+                send.reset_mock()
+                client_email.send_waiting_emails(registry, stopped)
+                self.env.invalidate_all()
+                refreshed = self.review.copy()
+                client_email.send_waiting_emails(registry, stopped)
+        send.assert_called_once()
+        message = send.call_args.args[0]
+        self.assertEqual(message["To"], "client@bikes.example")
+        self.assertIn(self.product.display_name, message["Subject"])
+        html = next(part for part in message.walk() if part.get_content_type() == "text/html").get_content()
+        body = document_fromstring(html)
         self.assertIn("Each part shows which bikes it fits.", body.text_content())
-        self.assertNotIn("/odoo/parts", str(mail["body_html"]))
+        self.assertNotIn("/odoo/parts", html)
         address = f"{self.base_url()}/release-reviews/{self.review.id}/testing"
         self.assertEqual([link.get("href") for link in body.iter("a")], [address])
         followed = self._open(self.client, urlsplit(address).path).headers["Location"]

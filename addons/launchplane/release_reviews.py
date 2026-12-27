@@ -15,7 +15,6 @@ from odoo.exceptions import AccessError
 from odoo.http import request
 from odoo.orm.registry import Registry
 from odoo.orm.utils import SUPERUSER_ID
-from odoo.tools import email_normalize  # pyright: ignore[reportUnknownVariableType]
 from psycopg2 import Error as DatabaseError
 from werkzeug.exceptions import Forbidden, NotFound
 
@@ -854,34 +853,6 @@ def own_origin(env: api.Environment) -> str:
     return str(env(su=True)["ir.config_parameter"].get_str("web.base.url")).rstrip("/")  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownArgumentType]
 
 
-# A refresh of Testing opens a new review of the same build. The Client already has the email about it.
-def was_emailed(review: ReleaseReview) -> bool:
-    earlier = [
-        ("product_id", "=", review["product_id"].id),
-        ("client_id", "=", review["client_id"].id),
-        ("build", "=", review.build),
-        ("id", "<", review.id),
-        ("notice_id", "!=", False),
-    ]
-    return bool(review.search_count(fields.Domain(earlier), limit=1))
-
-
-def email_client(review: ReleaseReview) -> None:
-    env, address = review.env, email_normalize(review["client_id"]["email"])  # pyright: ignore[reportUnknownVariableType]
-    if not address or was_emailed(review) or not env["ir.mail_server"].search_count([], limit=1):
-        return
-    name = review["product_id"].display_name
-    shown = {"changes": listed_changes(review), "link": f"{own_origin(env)}/release-reviews/{review.ids[0]}/testing"}
-    env["mail.mail"].create(
-        {
-            "subject": f"New version ready for {name}",
-            "body_html": env["ir.qweb"]._render("launchplane.release_email", shown),  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue, reportUnknownMemberType]
-            "email_from": env.company["email_formatted"],
-            "email_to": address,
-        }
-    )
-
-
 def tell_hotfix_client(row: MoveRequest) -> None:
     review: ReleaseReview = row["release_review_id"]
     if (
@@ -1007,7 +978,6 @@ def opened_review(review: ReleaseReview, intent: MoveRequest) -> dict[str, JsonV
     if not review["notice_id"]:
         if notice := notify_client(review, intent):
             review["notice_id"] = notice
-            email_client(review)
         else:
             return {
                 "review": review.ids[0],
