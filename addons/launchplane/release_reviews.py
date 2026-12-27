@@ -1595,18 +1595,6 @@ def browser_session() -> None:
         raise Forbidden("A signed-in Client session is required.")
 
 
-def shown_status(review: ReleaseReview) -> dict[str, JsonValue]:
-    if wait := review_wait(review, current.env):
-        return wait
-    try:
-        reply = call_operation(current.env, "release_status", {"number": review.ids[0]}, seconds=45)
-        if isinstance(reply.body, dict):
-            return reply.body
-    except OperationsUnavailable:
-        return {"error": RELEASE_UNAVAILABLE, "next_actor": "Testing operator"}
-    return {"error": RELEASE_UNAVAILABLE, "next_actor": "Testing operator"}
-
-
 RELEASE_NOW_ENDED = "It can't start sooner now."
 RELEASE_RESCHEDULED = "The time changed. Check it and try again."
 
@@ -1896,9 +1884,8 @@ def render_review(*, number: int | None = None, reply: Reply | None = None, answ
     release_now_times = releases_to_bring_forward(reviews, current.env.uid, now.replace(tzinfo=None))
     shown.extend(row for row in reviews if row.id in release_now_times and row not in shown)
     schedules = {row.id: release_schedule(row, now) for row in pending}
-    # A window opens at once. The answer itself reads the servers before it counts.
-    read_status = partial(review_wait, env=current.env) if answer else shown_status
-    readiness = {} if contact else {row.id: read_status(row) or {} for row in pending}
+    # The answer itself reads the servers before it counts.
+    readiness = {} if contact else {row.id: review_wait(row, current.env) or {} for row in pending}
     refusals = {
         number: client_release_message(reading.get("error"), reading.get("next_actor")) for number, reading in readiness.items()
     }
@@ -1913,7 +1900,7 @@ def render_review(*, number: int | None = None, reply: Reply | None = None, answ
         if not row.temporary_hotfix
         and (row.id in release_times or (row["client_id"]["launchplane_release_calendar_id"] and schedules[row.id] is None))
     }
-    if answer == "release_now" and number not in early:
+    if answer == "release_now" and number not in early | release_now_times.keys():
         answer = "accept"
     from .rollback import can_retry_rejection
 
@@ -1922,7 +1909,7 @@ def render_review(*, number: int | None = None, reply: Reply | None = None, answ
         "reviews": shown,
         "answer": answer,
         "answered": reply is not None and reply.status < HTTPStatus.BAD_REQUEST,
-        "own_window": bool(answer),
+        "on_testing": {row.id for row in pending if not row.temporary_hotfix and row["product_id"].sudo()["testing_address"]},
         "early": early,
         "changes": {row.ids[0]: bullets(f"{note.title}\n{note.summary}") for row in shown if (note := release_note(row))},
         "adoption_pauses": {

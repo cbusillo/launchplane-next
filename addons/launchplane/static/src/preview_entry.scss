@@ -178,10 +178,4 @@ body:has(.lp_preview_entry, .lp_production_secrets, .lp_release_review) {
         background-color: var(--lp-border);
         color: var(--lp-strong) !important;
     }
-
-    dialog:target {
-        display: block;
-        position: static;
-        margin-top: 1rem;
-    }
 }

@@ -23,7 +23,7 @@
         <t t-set="hotfix" t-value="row.temporary_hotfix"/>
         <form method="post" t-attf-action="/release-reviews/#{row.id}/decision">
             <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
-            <input t-if="own_window" type="hidden" name="window" t-att-value="answer"/>
+            <input type="hidden" name="window" t-att-value="answer"/>
             <input t-if="answer == 'release_now' and row.decision" type="hidden" name="scheduled" t-att-value="requests[row.id]"/>
             <div class="modal-header">
                 <h3 t-attf-id="#{answer.replace('_', '-')}-title-#{row.id}" class="modal-title h5">
@@ -59,7 +59,7 @@
                 <button class="btn btn-primary" name="decision" t-att-value="answer" t-att-disabled="answer == 'accept' and no_window and not hotfix"
                         t-out="{'accept': 'Keep' if hotfix else 'Accept', 'reject': 'Reject', 'release_now': 'Release now'}[answer]"/>
                 <a class="btn btn-secondary" role="button" data-lp-dialog="close" t-attf-href="#review-#{row.id}">Cancel</a>
-                <a t-if="own_window and answer == 'accept' and row.id in early" class="btn btn-secondary ms-auto" t-attf-href="/release-reviews/#{row.id}/release_now">Release now</a>
+                <a t-if="answer == 'accept' and row.id in early" class="btn btn-secondary ms-auto" t-attf-href="/release-reviews/#{row.id}/release_now">Release now</a>
             </div>
         </form>
     </template>
@@ -70,13 +70,14 @@
                 <script defer="defer" src="/launchplane/static/src/release_review.js"/>
                 <p class="px-3 pt-3 mb-0 text-body-secondary" t-field="row.product_id.display_name"/>
                 <t t-set="refusal" t-value="(reject_refusals if answer == 'reject' else refusals).get(row.id)"/>
-                <div t-if="row.decision or error or refusal" class="modal-body" role="status">
+                <t t-set="sooner" t-value="answer == 'release_now' and row.id in release_now_times"/>
+                <div t-if="(row.decision and not sooner) or error or refusal" class="modal-body" role="status">
                     <strong t-if="row.decision" t-field="row.decision"/>
                     <p t-out="error or refusal or outcomes.get(row.id)"/>
                     <a t-if="contact" class="btn btn-secondary" t-att-href="contact">Contact us</a>
                     <a class="btn btn-secondary" role="button" data-lp-dialog="close" href="#">Close</a>
                 </div>
-                <t t-if="not row.decision and not refusal and not contact" t-call="launchplane.release_answer"/>
+                <t t-if="(sooner or not row.decision) and not refusal and not contact" t-call="launchplane.release_answer"/>
             </main>
         </t>
     </template>
@@ -170,7 +171,7 @@
                                                                        t-out="client_time(row.client_id, scheduled_at)"/>.</p>
                                 <div class="d-flex flex-wrap gap-2">
                                     <a t-if="requests.get(row.id)" class="btn btn-secondary" t-attf-href="/odoo/launchplane-requests/#{requests[row.id]}">Progress</a>
-                                    <a t-if="scheduled_at" class="btn btn-secondary" role="button" data-lp-dialog="open" t-attf-href="#release-now-#{row.id}">Release now</a>
+                                    <a t-if="scheduled_at" class="btn btn-secondary" target="_blank" t-attf-href="/release-reviews/#{row.id}/release_now">Release now</a>
                                     <form t-if="row.id in undo_rejections" method="post" t-attf-action="/release-reviews/#{row.id}/decision">
                                         <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
                                         <button class="btn btn-secondary" name="decision" value="undo_rejection">Undo</button>
@@ -181,31 +182,16 @@
                                         <button class="btn btn-primary" name="decision" value="reject">Try again</button>
                                     </form>
                                 </div>
-                                <dialog t-if="scheduled_at" t-attf-id="release-now-#{row.id}" t-attf-aria-labelledby="release-now-title-#{row.id}">
-                                    <t t-call="launchplane.release_answer" answer="'release_now'"/>
-                                </dialog>
                             </t>
                             <t t-else="">
                                 <p t-if="refusals.get(row.id)" role="alert" t-out="refusals[row.id]"/>
                                 <p t-if="reject_refusals.get(row.id)" role="alert" t-out="reject_refusals[row.id]"/>
-                                <t t-set="ready" t-value="not contact and not refusals.get(row.id)"/>
-                                <div class="d-flex flex-wrap gap-2">
-                                    <a t-if="ready" class="btn btn-primary" role="button" data-lp-dialog="open" t-attf-href="#accept-#{row.id}"
+                                <a t-if="row.id in on_testing" class="btn btn-primary" t-attf-href="/release-reviews/#{row.id}/testing">Open testing</a>
+                                <div t-else="" class="d-flex flex-wrap gap-2">
+                                    <a t-if="not contact and not refusals.get(row.id)" class="btn btn-primary" target="_blank" t-attf-href="/release-reviews/#{row.id}/accept"
                                        t-out="'Keep' if row.temporary_hotfix else 'Accept'"/>
-                                    <button t-else="" class="btn btn-primary" name="decision" value="accept" disabled="disabled"
-                                            t-out="'Keep' if row.temporary_hotfix else 'Accept'"/>
-                                    <a t-if="not reject_refusals.get(row.id)" class="btn btn-secondary" role="button" data-lp-dialog="open" t-attf-href="#reject-#{row.id}">Reject</a>
-                                    <a t-if="ready and row.id in early" class="btn btn-secondary" role="button" data-lp-dialog="open" t-attf-href="#release-now-#{row.id}">Release now</a>
+                                    <a t-if="not reject_refusals.get(row.id)" class="btn btn-secondary" target="_blank" t-attf-href="/release-reviews/#{row.id}/reject">Reject</a>
                                 </div>
-                                <dialog t-if="ready" t-attf-id="accept-#{row.id}" t-attf-aria-labelledby="accept-title-#{row.id}">
-                                    <t t-call="launchplane.release_answer" answer="'accept'"/>
-                                </dialog>
-                                <dialog t-if="ready and row.id in early" t-attf-id="release-now-#{row.id}" t-attf-aria-labelledby="release-now-title-#{row.id}">
-                                    <t t-call="launchplane.release_answer" answer="'release_now'"/>
-                                </dialog>
-                                <dialog t-if="not reject_refusals.get(row.id)" t-attf-id="reject-#{row.id}" t-attf-aria-labelledby="reject-title-#{row.id}">
-                                    <t t-call="launchplane.release_answer" answer="'reject'"/>
-                                </dialog>
                             </t>
                         </div>
                     </div>
