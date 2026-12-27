@@ -531,10 +531,11 @@ def host_control_fixture(
     control = ControlRelease(monkeypatch, failed=broken)
     target = control.target.model_copy(update={"published": True})
     held = Mock(return_value=None)
+    control.lanes.release_start = held
     guest = Mock()
     guest.storage_busy.return_value = False
     control.proxy.host.guest_backup = guest
-    return control, HostControlRelease(target, control.earlier, control.product, 11, held), held, guest
+    return control, HostControlRelease(target, control.earlier, control.product, 11), held, guest
 
 
 @pytest.mark.parametrize("broken", [False, True])
@@ -575,14 +576,14 @@ def test_host_control_release_uses_the_saved_backup_and_the_shared_move(monkeypa
     if not broken:
         control.receipt = None
         control.barrier.is_open.return_value = True
-        guest.release_archive.return_value = recovered.archive
+        guest.release_archive.side_effect = GuestBackupUnavailable("PBS stopped answering after the switch.")
         reread = move_control_release(
             control.lanes, release, Witness(generation=GENERATION, attempt=3), ControlBackup(stored[-1], stored.append)
         )
         assert reread.move.outcome is steps.Outcome.SWITCHED
         assert reread.archive == recovered.archive
         guest.start_backup.assert_called_once()
-        guest.release_archive.assert_called_once_with(recovered.archive.facts)
+        guest.release_archive.assert_not_called()
 
 
 @pytest.mark.parametrize("interrupt_resume", [False, True])
@@ -623,7 +624,7 @@ def test_host_control_release_recovers_a_deferred_seal(monkeypatch: pytest.Monke
 
     assert deferred.value.recovered
     assert control.serving == control.old
-    assert (saved.reopened, saved.task) == (True, None)
+    assert (saved.reopened, saved.task, saved.archive) == (True, None, None)
     assert saved.capture is not None
     assert all(pair.generation != GENERATION for pair in control.proxy.host.data_sets.values())
     busy = False
@@ -693,7 +694,6 @@ def test_a_lost_control_rollback_reply_keeps_the_checked_backup_capture(monkeypa
 
     assert archive is not None
     capture = archive.facts.capture
-    open_backup = host.open_guest_backup
     helper_failed = ContainerHostRefused("The control storage helper did not answer.")
     monkeypatch.setattr(host, "open_guest_backup", Mock(side_effect=helper_failed))
     edit = cast(Callable[..., str], control.proxy.edit)
@@ -713,13 +713,8 @@ def test_a_lost_control_rollback_reply_keeps_the_checked_backup_capture(monkeypa
     assert control.proxy.written[address] == control.old
     assert saved.capture == capture
     monkeypatch.setattr(control.proxy, "edit", edit)
-    monkeypatch.setattr(host, "open_guest_backup", open_backup)
-
-    def read_checked_archive(facts: BackupFacts) -> Snapshot | None:
-        return archive if archive is not None and facts == archive.facts else None
-
-    guest.release_archive.side_effect = read_checked_archive
     returned = move_control_release(control.lanes, release, Witness(generation=GENERATION, attempt=3), ControlBackup(saved, record))
+    guest.release_archive.assert_not_called()
     assert returned.move.outcome is Outcome.PUBLIC_CHECK_FAILED
     assert returned.archive == archive
     assert returned.move.data_set == control.earlier.data_set
