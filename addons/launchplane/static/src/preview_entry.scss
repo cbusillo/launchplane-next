@@ -108,6 +108,44 @@ body:has(.lp_preview_entry, .lp_production_secrets, .lp_release_review) {
     }
 }
 
+// One line over the Testing site, however long its list of changes is.
+.lp_site_page {
+    display: flex;
+    flex-direction: column;
+    height: 100dvh;
+
+    .lp_site_bar, .dropdown-menu { background: var(--lp-card); color: var(--lp-text); }
+    .dropdown-item-text { color: var(--lp-text); }
+    a:not(.btn), summary { color: var(--lp-link) !important; }
+    // Odoo colors its buttons through the frame of its own pages, which this page does without.
+    .btn-primary {
+        background: var(--lp-brand);
+        border-color: var(--lp-brand);
+        color: #fff;
+    }
+    .dropdown-menu {
+        inset: auto 0 auto auto;
+        width: max-content;
+        max-width: unquote("min(24rem, 72vw)");
+        max-height: calc(100dvh - 5rem);
+        overflow-y: auto;
+    }
+    iframe {
+        flex: 1;
+        width: 100%;
+        border: 0;
+        background: #fff;
+        color-scheme: light;
+    }
+    &:has(details[open]) iframe { pointer-events: none; }
+
+    @media (max-width: 767.98px) {
+        .lp_site_bar { position: relative; }
+        details { position: static !important; }
+        .dropdown-menu { right: .5rem; }
+    }
+}
+
 .lp_window {
     max-width: 32rem;
     :is(.modal-header, .modal-body, .modal-footer) { padding: .75rem 1rem; }
