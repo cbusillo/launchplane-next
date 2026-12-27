@@ -59,8 +59,8 @@ def test_only_the_sites_active_style_and_its_public_font_are_kept(tmp_path: Path
     attachments = Mock()
     attachments.search.return_value = []
 
-    def browse(numbers: Iterable[int]) -> Mock:
-        found = Mock()
+    def browse(numbers: Iterable[int] = ()) -> Mock:
+        found = Mock(ids=list(numbers))
         found.exists.return_value = [family] if family.id in numbers else []
         found.mapped.return_value = []
         return found
@@ -95,6 +95,7 @@ def test_only_the_sites_active_style_and_its_public_font_are_kept(tmp_path: Path
         **(base | {"res_model": "ir.ui.menu", "res_id": 14, "res_field": "web_icon_data"}),
         id=15,
         raw=image,
+        checksum=hashlib.sha256(image).hexdigest(),
         store_fname=False,
     )
     attachments.search.return_value = [icon]
