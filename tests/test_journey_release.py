@@ -20,7 +20,7 @@ def test_journey_rolls_back_to_a_baseline_the_client_accepted(monkeypatch: pytes
     ]
     api.prepare_change.return_value = 31
     api.merge_change.return_value = "landed"
-    api.testing_follows_main.return_value = {"build": changed}
+    api.await_testing.return_value = {"build": changed}
     api.rollback.return_value = 14
 
     def accept(_review: int, build: str) -> int:
@@ -81,4 +81,4 @@ def test_journey_fails_when_testing_does_not_take_the_merged_build_by_itself(mon
     monkeypatch.setattr(journey_api, "sleep", Mock())
 
     with pytest.raises(TimeoutError):
-        api.testing_follows_main("journey-fixture", 103)
+        api.await_testing("journey-fixture", 103)

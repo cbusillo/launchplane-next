@@ -230,7 +230,7 @@ def exercise(
     git.confirmed_merge(change, revision)
     clear_merge(name)
     tested = git.publication(landed, "push")
-    verified = api.testing_follows_main(name, tested)
+    verified = api.await_testing(name, tested)
     page(api.receipt, name, "testing", str(bed.settings["scratch_origin"]), path, wanted)
     if odoo:
         refresh(api, name, bed)

@@ -123,7 +123,7 @@ class JourneyAPI:
             sleep(2)
         raise TimeoutError(f"Launchplane did not finish {step} in {timeout:g} seconds.")
 
-    def testing_follows_main(self, product: str, run: int) -> dict[str, Any]:
+    def await_testing(self, product: str, run: int) -> dict[str, Any]:
         deadline = monotonic() + 300
         while monotonic() < deadline:
             self.guard()
@@ -136,7 +136,8 @@ class JourneyAPI:
             if found:
                 return self.wait("Testing follows main", max(found))
             sleep(5)
-        raise TimeoutError("Testing did not take the merged build by itself.")
+        reason = "Testing did not take the merged build by itself."
+        raise TimeoutError(reason)
 
     def request_release(self, product: str, run: int, description: str, source: str) -> int:
         return self.admit(
