@@ -4,6 +4,7 @@ const changes = page.querySelector("details");
 const dialog = page.querySelector("dialog");
 const CHECK_AGAIN = 3000;
 let answered = "";
+let timer;
 
 function timeOf(at) {
     const when = new Date(at);
@@ -12,22 +13,21 @@ function timeOf(at) {
 }
 
 async function follow() {
+    clearTimeout(timer);
     const headers = { Authorization: `Bearer ${page.dataset.pass}` };
     const release = await fetch("/client-bar", { headers, credentials: "omit", cache: "no-store" })
         .then((answer) => answer.json())
         .catch(() => null);
-    if (!release) {
-        return page.dataset.stage === "going" && setTimeout(follow, CHECK_AGAIN);
+    const { stage, says, at } = release || page.dataset;
+    page.dataset.stage = stage;
+    if (release && stage !== "ready") {
+        page.querySelectorAll("[data-ready]").forEach((element) => element.remove());
+        const said = stage === "ended" ? answered || "No longer waiting" : says;
+        page.querySelector("[data-progress]").textContent = at ? `${said} ${timeOf(at)}` : said;
     }
-    page.dataset.stage = release.stage;
-    if (release.stage === "ready") {
-        return;
-    }
-    page.querySelectorAll("[data-ready]").forEach((element) => element.remove());
-    const said = release.stage === "ended" ? answered || "No longer waiting" : release.says;
-    page.querySelector("[data-progress]").textContent = release.at ? `${said} ${timeOf(release.at)}` : said;
-    if (release.stage === "going") {
-        setTimeout(follow, CHECK_AGAIN);
+    if (stage === "going") {
+        clearTimeout(timer);
+        timer = setTimeout(follow, CHECK_AGAIN);
     }
 }
 
@@ -39,6 +39,8 @@ async function show(address, options) {
     } else if ("answered" in shown.dataset) {
         answered = options.body.get("decision") === "reject" ? "Rejected" : "";
         dialog.close();
+        page.querySelectorAll("[data-ready]").forEach((element) => element.remove());
+        page.dataset.stage = answered ? "ended" : "going";
         await follow();
     } else {
         dialog.replaceChildren(shown);
@@ -52,15 +54,15 @@ page.addEventListener("click", async (event) => {
         dialog.close();
     } else if (link && (link.dataset.answer || dialog.contains(link)) && link.pathname.startsWith("/release-reviews/")) {
         event.preventDefault();
-        await show(link.href);
-        dialog.showModal();
+        await show(link.href).then(() => dialog.open || dialog.showModal(), () => location.assign(link.href));
     }
 });
 dialog.addEventListener("submit", async (event) => {
     event.preventDefault();
     const body = new URLSearchParams(new FormData(event.target, event.submitter));
     event.submitter.disabled = true;
-    await show(event.target.action, { method: "POST", body }).catch(() => (event.submitter.disabled = false));
+    // With no reply nobody knows whether the answer counted, and a fresh page does.
+    await show(event.target.action, { method: "POST", body }).catch(() => location.reload());
 });
 
 const seen = `launchplane.release.${page.dataset.review}`;

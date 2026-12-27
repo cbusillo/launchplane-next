@@ -270,8 +270,11 @@ class TestClientBar(HttpCase):
         buttons = [link.get("href") for link in page.iter("a") if link.get("data-answer")]
         shown = self._shown()
         self.assertEqual(buttons, [shown["accept"], shown["reject"]])
-        signed = next(element.get("data-pass") for element in page.iter("div") if element.get("data-pass"))
+        (signed,) = (signed for element in page.iter("div") if (signed := element.get("data-pass")))
         self.assertEqual(self._ask(signed).json(), shown)
+        (sandbox,) = (str(frame.get("sandbox")).split() for frame in page.iter("iframe"))
+        self.assertIn("allow-scripts", sandbox)
+        self.assertFalse([allowed for allowed in sandbox if "top-navigation" in allowed], "The site could move the page.")
         self.assertEqual(self._open(self.other, f"/release-reviews/{self.review.id}/testing").status_code, 404)
 
     def test_a_website_page_follows_the_release_and_then_ends(self) -> None:
