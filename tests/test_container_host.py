@@ -805,7 +805,10 @@ def test_a_server_whose_logins_cannot_be_read_is_read_with_why_and_never_as_havi
     assert 'database "app" does not exist' in server.unheld_logins.why
 
 
-def test_slow_storage_round_trips_leave_time_to_read_the_database(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("restored", ["refresh-fixture", "preview-fixture"])
+def test_slow_storage_round_trips_leave_time_to_read_the_database(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, restored: str
+) -> None:
     docker = RecordingDocker()
     host = ContainerHost(docker.as_client(), "test", storage_root=str(storage.DATA), restricted=True)
     start = time.monotonic()
@@ -842,7 +845,7 @@ def test_slow_storage_round_trips_leave_time_to_read_the_database(tmp_path: Path
                 "Options": {"type": "none", "o": "bind", "device": str(storage.DATA / name / view / "database")},
             }
         )
-    source = tmp_path / "refresh-fixture"
+    source = tmp_path / restored
     (source / "plain").mkdir(parents=True)
     facts = BackupFacts(
         product="shop",
