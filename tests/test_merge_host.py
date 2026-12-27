@@ -130,10 +130,10 @@ def test_a_review_reads_its_repository_with_the_read_only_app_and_keeps_its_iden
         assert host.identity.repository_id == FIXTURE.repository_id
     with pytest.raises(GitHostError, match="different change"), review_host(FIXTURE.repository, FIXTURE.repository_id) as host:
         host.review_body(1, BASE)
+    assert set(asked) == {(FIXTURE.repository, True)}
     repository["full_name"] = "fixture/renamed"
     with pytest.raises(MergeRefused, match="fixture/renamed"), review_host(FIXTURE.repository):
         pytest.fail("A renamed repository opened a review.")
-    assert set(asked) == {(FIXTURE.repository, True)}
 
 
 @pytest.mark.parametrize(
