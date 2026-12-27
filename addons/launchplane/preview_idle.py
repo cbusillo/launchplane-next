@@ -63,6 +63,7 @@ class PreviewComment:
 class PreviewReading:
     build: str | None
     paused: bool = False
+    address: str = ""
 
 
 def pending_idle_pause(env: api.Environment, product: int, lane: str) -> bool:
@@ -316,20 +317,19 @@ def preview_product(env: api.Environment, product: str, lane: str) -> Product:
     return row
 
 
-def preview_state(env: api.Environment, product: Product, lane: str) -> tuple[bool, bool]:
-    observed = describe_preview(env, product, lane, inventory.read_snapshot(env))
-    return bool(observed.build), observed.paused
-
-
 def describe_preview(env: api.Environment, product: Product, lane: str, snapshot: inventory.Snapshot) -> PreviewReading:
     key = str(product.name), lane
     if snapshot.lanes.get(key) != product.id:
         return PreviewReading("")
-    build = snapshot.serving_builds.get(key, "")
-    if build:
-        return PreviewReading(build)
     reading = inventory.LaneInventory.model_validate_json(snapshot.body)
+    if build := snapshot.serving_builds.get(key, ""):
+        return PreviewReading(build, address=serving_address(reading, web_address_of(*key)))
     return PreviewReading("", paused_preview(env, reading, product.ids[0], key))
+
+
+def serving_address(reading: inventory.LaneInventory, web_address: str) -> str:
+    named = (each.public_host for each in reading.web_addresses if each.web_address == web_address)
+    return next(named, None) or web_address
 
 
 def paused_preview(env: api.Environment, reading: inventory.LaneInventory, product_id: int, key: tuple[str, str]) -> bool:
@@ -376,11 +376,11 @@ class PreviewEntry(http.Controller):
         if not (row := preview_product(current.env, product, lane)):
             return preview_problem(HTTPStatus.NOT_FOUND, {"error": "Preview unavailable."})
         try:
-            serving, paused = preview_state(current.env, row, lane)
+            preview = describe_preview(current.env, row, lane, inventory.read_snapshot(current.env))
         except inventory.InventoryUnavailable:
-            serving = paused = False
-        if serving:
-            return http.request.redirect(public_lane_url(web_address_of(product, lane)), local=False)  # pyright: ignore[reportUnknownMemberType]
+            preview = PreviewReading(None)
+        if preview.build:
+            return http.request.redirect(public_lane_url(preview.address), local=False)  # pyright: ignore[reportUnknownMemberType]
         from .merges import client_review, note_title, review_note
 
         review = client_review(current.env, preview=(row.ids[0], number))[:1]
@@ -392,7 +392,7 @@ class PreviewEntry(http.Controller):
                 "title": note_title(review_note(review)) if review else "",
                 "preview": number,
                 "link": preview_link(product, number),
-                "paused": paused and not working,
+                "paused": preview.paused and not working,
                 "wake_on_visit": not waking,
                 "working": working,
             },
@@ -404,8 +404,7 @@ class PreviewEntry(http.Controller):
         if not (row := preview_product(current.env, product, lane)):
             return preview_problem(HTTPStatus.NOT_FOUND, {"error": "Preview unavailable."})
         try:
-            _, paused = preview_state(current.env, row, lane)
-            if paused:
+            if describe_preview(current.env, row, lane, inventory.read_snapshot(current.env)).paused:
                 queue_wake(current.env, row, lane)
         except (Refused, ContainerHostError, inventory.InventoryUnavailable) as error:
             return preview_problem(

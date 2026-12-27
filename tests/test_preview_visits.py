@@ -18,6 +18,12 @@ def test_preview_idle_time_comes_from_visitors_and_ignores_internal_checks() -> 
     assert lane_visits(log) == {("fixture", "preview-3"): opened, ("fixture", "production"): datetime(2026, 12, 10, 15, tzinfo=UTC)}
 
 
+def test_a_visit_to_the_public_preview_address_keeps_that_preview_awake() -> None:
+    opened = datetime(2026, 12, 8, 15, tzinfo=UTC)
+    log = json.dumps({"RequestHost": "preview-3.fixture.launchplane.example:443", "StartUTC": opened.isoformat()})
+    assert lane_visits(log) == {("fixture", "preview-3"): opened}
+
+
 def test_existing_preview_routes_remain_readable_after_visit_logging_is_added() -> None:
     preview = web_address_of("fixture", "preview-3")
     written_at = datetime(2026, 12, 8, tzinfo=UTC)

@@ -101,6 +101,7 @@ A login the server answered as made or removed, and a making read back, are the 
   - **The cancel wins** when the gate has no verdict for the request's generation. The gate then says `abandoned` for good, no switch of it can rename, and the worker puts the lane back: it removes what the generation made and nothing else. The request ends as `cancelled`. A Launchplane killed just after the cancel won, also before the call was answered, puts the lane back when it takes the request up again.
   - **The cancel is too late** once the gate says `committed`, also while the proxy has not loaded the renamed file and the old build still answers. The call answers `409` at once, `cancel_refused` says the rename was the boundary, and the release is finished as asked, also after a kill.
   - **The gate gives no answer,** since the host cannot be reached or the gate's command fails: the call answers `503` with the reason. The cancel stays asked in the record and is carried to the gate again by the worker of the request, where it wins or is too late like any other.
+- **Launchplane updating itself:** the existing request saves the cancel for the control host. It answers `503` while the gate has yet to confirm. Check the request to see whether the cancel won or the switch had already committed.
 - **A retire, or beginning or ending maintenance, being worked:** the request is marked in the record. Its worker reads the mark before its next action and puts the lane back, or finds it too late and says why in `cancel_refused`.
 - **Ended:** nothing changes.
 

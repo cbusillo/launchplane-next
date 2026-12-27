@@ -9,6 +9,7 @@ from launchplane.control_move import ControlResult
 from launchplane.control_release import CONTROL_ACTOR, DIGEST, PRODUCT
 from launchplane.instance import RunningInstance, Verdict
 from launchplane.judge import Work
+from launchplane.plan import too_late_to_cancel
 from launchplane.product import Product
 from launchplane.record import ENDED, Asked, Refused, Stands
 from launchplane.steps import Outcome
@@ -77,13 +78,23 @@ def control_request(env: api.Environment, generation: str) -> MoveRequest:
     return row
 
 
+def control_ending(row: MoveRequest, result: ControlResult, verdict: Verdict) -> Stands:
+    move = result.move
+    if row.cancel_asked_at:
+        if verdict is Verdict.ABANDONED and move.outcome is Outcome.NOT_UPDATED:
+            return Stands.CANCELLED
+        if verdict is Verdict.COMMITTED and not row.cancel_refused:
+            row.cancel_refused = too_late_to_cancel(move.web_address)
+    return Stands.FAILED if move.outcome in NOT_A_SUCCESS else Stands.DONE
+
+
 def finish_control_request(
     store: RequestStore,
     env: api.Environment,
     generation: str,
     result: ControlResult,
     verdict: Verdict,
-) -> int:
+) -> int | None:
     move, archive = result.move, result.archive
     row = control_request(env, generation)
     lock_requests(row)
@@ -121,9 +132,10 @@ def finish_control_request(
             reason = "This request already records a different control release result."
             raise Refused(reason)
         return row.ids[0]
-    stands = Stands.FAILED if move.outcome in NOT_A_SUCCESS else Stands.DONE
+    if row.cancel_asked_at and verdict is Verdict.NONE:
+        return None
     row.record_end(
-        stands,
+        control_ending(row, result, verdict),
         {
             "answer": saved,
             "error": store.gate.clean(move.error),

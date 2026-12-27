@@ -75,6 +75,14 @@ def lane_public_host(address: str | None) -> str | None:
     return host if host and not host.endswith(f".{LANE_DOMAIN}") else None
 
 
+def public_preview_host(product: str, preview: str, launchplane: str) -> str | None:
+    try:
+        parent = lane_public_host(launchplane)
+    except ValueError:
+        return None
+    return f"{preview}.{product}.{parent}" if parent else None
+
+
 def globally_routed(host: str) -> bool:
     address = ip_address(host)
     if isinstance(address, IPv6Address) and (mapped := address.ipv4_mapped) is not None:

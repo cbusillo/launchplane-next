@@ -63,6 +63,7 @@ from .self_move import BedLanes
 from .store import (
     PreviewMoveNeedsWake,
     RequestStore,
+    is_host_control_request,
     lock_lane,
     lock_requests,
     set_testing_hold,
@@ -387,12 +388,26 @@ def cancel_request(
         return error_response("Name a rollback request.", HTTPStatus.UNPROCESSABLE_CONTENT)
     if problem := cancellation_permission(env, visible, director_session=director_session):
         return error_response(problem, HTTPStatus.FORBIDDEN)
+    if is_host_control_request(visible):
+        return queue_control_cancel(env, visible.sudo())
     if forward:
         arguments: dict[str, JsonValue] = {"number": number}
         if unless_started:
             arguments["unless_started"] = True
         return forward_operation(env, "cancel", arguments)
     return cancel_on_host(env, visible, unless_started=unless_started)
+
+
+def queue_control_cancel(env: api.Environment, row: MoveRequest) -> http.Response:
+    store = RequestStore(env.registry, Gate(process_secrets), default=True)
+    lock_requests(row)
+    store.cancel_locked(row, env.uid)
+    kept = with_history(row)
+    if reason := why_not_cancelled(kept):
+        return error_response(reason, HTTPStatus.CONFLICT)
+    if kept.stands == Stands.CANCELLED:
+        return located(kept, row.ids[0], HTTPStatus.OK)
+    return error_response("Cancellation was saved. The control host has not yet confirmed the gate.", HTTPStatus.SERVICE_UNAVAILABLE)
 
 
 def retry_rollback(env: api.Environment, number: int, *, director_session: bool, forward: bool = False) -> http.Response:
@@ -561,7 +576,9 @@ def cancellation_permission(env: api.Environment, row: MoveRequest, *, director_
             if env.is_admin() or row["asked_by_id"].id == env.uid
             else "Only the requesting agent or administrator can cancel retirement."
         )
-    if row.lane == "production" and (not env.is_admin() or not (row["release_review_id"] or is_unopened_release(row))):
+    if row.lane == "production" and (
+        not env.is_admin() or not (row["release_review_id"] or is_unopened_release(row) or is_host_control_request(row))
+    ):
         return "Only an administrator can cancel an accepted production release."
     if not env.is_admin():
         if owns_disposable_request(env, row):
