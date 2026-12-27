@@ -2852,6 +2852,16 @@ class TestReleaseReviews(HttpCase):
             again = lanes.check_version(request, 3)
             self.assertEqual((again.outcome, again.data_set), (Outcome.CHECKED, active.data_set))
             self.assertEqual(restore.call_count, 2)
+            with (
+                patch.object(self.store, "tested_backup", return_value=None),
+                patch.object(lanes, "production_for_testing", side_effect=ContainerHostError("Production did not answer.")),
+            ):
+                taken = self.store.take_up(request.id)
+                if taken is None:
+                    raise AssertionError("The check was not taken up.")
+                Worker(self.store, lanes, host).ended_or_left_open(request, taken.attempt, NOBODY, again=False)
+        row.invalidate_recordset()
+        self.assertEqual(row.stands, Stands.WAITING, "A check that cannot read production must not hold Testing.")
         proxy.switch.assert_not_called()
         self.assertFalse(row.displaced_data_set)
 

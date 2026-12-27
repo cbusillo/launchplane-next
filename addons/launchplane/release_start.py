@@ -150,8 +150,7 @@ def moving_line(row: MoveRequest) -> str:
     return BEING_TESTED if moving else str(row["work_progress"])
 
 
-def untested(product: Product, build: str) -> dict[str, object]:
-    check = read_lane(product, "testing")
+def untested(product: Product, build: str, check: LaneCheck | None) -> dict[str, object]:
     if passed_on_testing(product, build, check):
         return {}
     move = last_testing_move(product.env(su=True), product.ids[0], build)
@@ -163,13 +162,13 @@ def untested(product: Product, build: str) -> dict[str, object]:
 
 
 # A version is offered only once it passed on fresh live data. `check` names the build that can be checked again.
-def unchecked(product: Product, build: str, live: LiveVersion) -> dict[str, object]:
+def unchecked(product: Product, build: str, live: LiveVersion, check: LaneCheck | None) -> dict[str, object]:
     env = product.env(su=True)
     description = RequestStore.description(product)
     requests = records(env, MoveRequest)
     if description.odoo is None or requests.browse(last_switch(product) or ()).work != Work.MOVE:
         return {}
-    serving = observed_move(requests, product, "testing", read_lane(product, "testing"))
+    serving = observed_move(requests, product, "testing", check)
     testing = testing_description(description, serving)
     if live.instance is None or not isinstance(testing, Description):
         return {"blocked": f"{UNSURE} Running version unknown."}
@@ -237,9 +236,8 @@ def newest_release(product: Product, live: LiveVersion) -> dict[str, object]:
         return {"blocked": "Up to date"}
     if answered := client_answer(product, update.build):
         return answered
-    if waiting := untested(product, update.build):
-        return waiting
-    if waiting := unchecked(product, update.build, live):
+    check = read_lane(product, "testing")
+    if waiting := untested(product, update.build, check) or unchecked(product, update.build, live, check):
         return waiting
     if not update.changes and update.build != live.build and not has_standing_acceptance(product):
         client = product["client_id"].display_name
@@ -292,7 +290,7 @@ class ReleaseStart(models.TransientModel):
         product = records(self.env, Product).browse(self["product_id"].id)
         try:
             check, live = read_lane(product, "testing"), read_live(product)
-            ready = passed_on_testing(product, str(self.build), check) and not unchecked(product, str(self.build), live)
+            ready = passed_on_testing(product, str(self.build), check) and not unchecked(product, str(self.build), live, check)
         except (ContainerHostError, InventoryUnavailable) as error:
             raise UserError(str(error)) from error
         if not ready:

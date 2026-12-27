@@ -1492,9 +1492,16 @@ class BedLanes(Lanes):
     @override
     def check_version(self, request: Request, attempt: int, witness: Witness = NOBODY) -> MoveResult:
         # An earlier attempt may have passed and stopped before its copy was gone.
-        if self.retire_refresh_candidate(request, attempt, witness) and (passed := self.passed_already(request)):
-            return passed
-        result = self.refresh(request, attempt, witness)
+        retired = self.retire_refresh_candidate(request, attempt, witness)
+        try:
+            if retired and (passed := self.passed_already(request)):
+                return passed
+            result = self.refresh(request, attempt, witness)
+        except (ContainerHostError, ProxyError) as error:
+            if isinstance(error, ContainerHostRefused):
+                raise
+            # Nothing of the copy is left, so a newer version or a fix may reach Testing before the next try.
+            raise RefreshWaiting(str(error), "Testing operator") from error
         if not self.retire_refresh_candidate(request, attempt, witness):
             raise Waiting("Could not confirm that the checked copy is gone.")
         return result
