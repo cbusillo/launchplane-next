@@ -650,27 +650,24 @@ def test_host_control_release_recovers_a_deferred_seal(
     assert all(pair.generation != GENERATION for pair in control.proxy.host.data_sets.values())
     busy = False
 
-    attempt = 2
-    if interrupt_resume:
+    def interrupt_retry() -> None:
+        nonlocal arm_hold_during_resume
         arm_hold_during_resume = True
         with pytest.raises(RefreshWaiting):
-            move_control_release(
-                control.lanes, release, Witness(generation=GENERATION, attempt=attempt), ControlBackup(saved, record)
-            )
+            move_control_release(control.lanes, release, Witness(generation=GENERATION, attempt=2), ControlBackup(saved, record))
         assert saved.refusal is not None
         assert not saved.reopened
         assert control.serving == control.old
         held.return_value = None
-        attempt += 1
         with pytest.raises(HostBackupWaiting) as restored:
-            move_control_release(
-                control.lanes, release, Witness(generation=GENERATION, attempt=attempt), ControlBackup(saved, record)
-            )
+            move_control_release(control.lanes, release, Witness(generation=GENERATION, attempt=3), ControlBackup(saved, record))
         assert restored.value.recovered
         assert control.serving == control.old
         assert saved.reopened
-        attempt += 1
 
+    if interrupt_resume:
+        interrupt_retry()
+    attempt = 4 if interrupt_resume else 2
     finish = move_control_release(
         control.lanes, release, Witness(generation=GENERATION, attempt=attempt), ControlBackup(saved, record)
     )
@@ -729,6 +726,21 @@ def test_a_failed_host_backup_ends_its_request_on_the_serving_build(monkeypatch:
     assert saved.result.move.error == "The saved PBS task failed."
     assert saved.result.move.outcome is Outcome.CHECK_FAILED
     assert saved.result.move.container_receiving_visitors == control.old == control.serving
+    assert not control.barrier.arm.called
+
+
+def test_a_new_qualified_build_can_replace_an_open_control_request(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    control, release, held, guest = host_control_fixture(monkeypatch)
+    journal = host_control_journal(tmp_path / "release.json", release, task="running-task")
+    reason = "A newer qualified build was requested."
+    publish = Mock(return_value=1)
+
+    finish_control_request(control.lanes, journal, held, publish, superseded=Stopped(reason))
+
+    published = publish.call_args.args[0]
+    assert published.result.move.error == reason
+    assert published.result.move.container_receiving_visitors == control.old == control.serving
+    guest.check_backup.assert_not_called()
     assert not control.barrier.arm.called
 
 

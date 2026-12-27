@@ -14,7 +14,10 @@ if [[ -n $checkout_changes ]]; then
     echo 'Run the installed control release from its clean checkout.' >&2
     exit 1
 fi
-if systemctl is-active --quiet launchplane-production-release.timer; then
+timer=$(systemctl show --value --property=ActiveState launchplane-production-release.timer)
+timer_install=$(systemctl show --value --property=UnitFileState launchplane-production-release.timer)
+service=$(systemctl show --value --property=ActiveState launchplane-production-release.service)
+if [[ $timer != inactive || $timer_install == enabled* || ( $service != inactive && $service != failed ) ]]; then
     echo 'Finish legacy recovery and disable its release timer before using the shared control move.' >&2
     exit 1
 fi
@@ -28,19 +31,22 @@ driver=(
     --mount "type=bind,source=$deploy,target=/control"
     --mount "type=bind,source=$checkout/src,target=/host-source,readonly"
     -e PYTHONPATH=/host-source
-    --entrypoint /venv/bin/python "$driver_image" -m launchplane.control_runner
 )
+program=(--entrypoint /venv/bin/python "$driver_image" -m launchplane.control_runner)
 unit=(systemd-run --quiet --wait --pipe --collect --unit=launchplane-control-move)
-state=$("${driver[@]}" state)
-read -r action serving <<< "$state"
+state=$("${driver[@]}" "${program[@]}" state)
+read -r action pending serving <<< "$state"
 if [[ $action == resume ]]; then
-    if [[ $serving != "$requested" ]]; then
-        echo "Finish the active control release for $serving before requesting another build." >&2
+    if [[ $pending == "$requested" ]]; then
+        exec "${unit[@]}" "${driver[@]}" --name launchplane-control-move "${program[@]}" resume "$requested"
+    fi
+    if [[ -z $serving ]]; then
+        echo "Finish the active control release for $pending before requesting another build." >&2
         exit 1
     fi
-    exec "${unit[@]}" "${driver[@]}" resume "$requested"
+else
+    test "$action" = start
 fi
-test "$action" = start
 
 repository=${LAUNCHPLANE_RELEASE_REPOSITORY:-cbusillo/launchplane-next}
 git_url=${LAUNCHPLANE_RELEASE_GIT:-https://github.com/$repository.git}
@@ -53,4 +59,4 @@ git -C "$source" fetch --no-tags "$git_url" \
 checked=$(python3 "$checkout/deploy/odoo/production/bed_pass.py" --requested-build "$source" "$registry" "$requested" "$serving")
 read -r revision run attempt image <<< "$checked"
 docker pull "$image"
-exec "${unit[@]}" "${driver[@]}" start "$revision" "$serving" "$image" "$run" "$attempt"
+exec "${unit[@]}" "${driver[@]}" --name launchplane-control-move "${program[@]}" start "$revision" "$serving" "$image" "$run" "$attempt"

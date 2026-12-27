@@ -384,6 +384,7 @@ class TestReleaseReviews(HttpCase):
             "publishing_run": 22,
             "publishing_attempt": 1,
             "verdict": Verdict.COMMITTED,
+            "completed_at": datetime.now(UTC).isoformat(),
             "result": {
                 "move": {"product": "launchplane", "lane": "production", "build": BUILD, "outcome": Outcome.SWITCHED},
                 "archive": {"name": "checked-control-archive", "facts": {"generation": generation}},

@@ -3,37 +3,38 @@ import json
 import re
 import shlex
 import sys
-from collections.abc import Generator
-from contextlib import contextmanager
 from fcntl import LOCK_EX, LOCK_NB, flock
 from pathlib import Path
+from typing import Final
 
 import docker
+from pydantic import ValidationError
 
 from launchplane.act import Lanes, NeedsOperator, RefreshWaiting, Stopped
 from launchplane.container_host import ContainerHost
-from launchplane.control_barrier import ControlDoor, loopback_proxy
+from launchplane.control_barrier import BarrierUnproven, ControlDoor, loopback_proxy
 from launchplane.control_history import history_script, read_control_script, shell_output
 from launchplane.control_journal import ControlJournal, ControlRecord, finish_control_request
 from launchplane.control_release import PRODUCT, write_control_record
+from launchplane.docker_answers import ContainerHostError
 from launchplane.guest_backup import GuestBackup, GuestBinding
 from launchplane.instance import InstanceState, LaneBuild, RunningInstance, new_generation, web_address_of
 from launchplane.judge import is_loaded_as_written
 from launchplane.odoo import SERVER
 from launchplane.product import Product
-from launchplane.proxy import PROXY_NAME, TraefikProxy
-from launchplane.record import RELEASE_HELD
+from launchplane.proxy import PROXY_NAME, ProxyError, TraefikProxy
+from launchplane.record import RELEASE_HELD, Interrupted
+from launchplane.secret_boundary import cleaned
 from launchplane.worker import NOT_A_SUCCESS
 
-DEPLOYMENT = Path("/control")
-LANE = (PRODUCT, "production")
-ADDRESS = web_address_of(*LANE)
-REQUEST = DEPLOYMENT / "private" / "control-release.json"
+DEPLOYMENT: Final = Path("/control")
+LANE: Final = (PRODUCT, "production")
+ADDRESS: Final = web_address_of(*LANE)
+REQUEST: Final = DEPLOYMENT / "private" / "control-release.json"
 
 
-@contextmanager
-def control_turn() -> Generator[None]:
-    legacy = DEPLOYMENT / "offline-backups"
+def require_legacy_idle(deployment: Path) -> None:
+    legacy = deployment / "offline-backups"
     with (legacy / "release.lock").open("a") as release, (legacy / "upgrade.lock").open("a") as upgrade:
         try:
             flock(release, LOCK_EX | LOCK_NB)
@@ -44,7 +45,6 @@ def control_turn() -> Generator[None]:
         if any((legacy / phase).exists() for phase in ("pending", "activating")):
             reason = "Finish the installed legacy recovery before using the shared control move."
             raise NeedsOperator(reason)
-        yield
 
 
 def control_proxy(host: ContainerHost) -> TraefikProxy:
@@ -135,8 +135,8 @@ def begin_control(host: ContainerHost, proxy: TraefikProxy, request: Path, args:
     )
 
 
-def launch(host: ContainerHost, proxy: TraefikProxy, request: Path, origin: str) -> int:
-    journal = ControlJournal(request)
+def launch(host: ContainerHost, proxy: TraefikProxy, origin: str, *, superseded: str = "") -> int:
+    journal = ControlJournal(REQUEST, lambda value: cleaned(value, host.secrets.secrets_seen()))
     record = journal.record
     product = record.original_product
     if product.odoo is None:
@@ -175,20 +175,63 @@ def launch(host: ContainerHost, proxy: TraefikProxy, request: Path, origin: str)
                 "publishing_attempt",
                 "verdict",
                 "result",
+                "completed_at",
             },
         )
-        value = shell_output(host, result.move.container_receiving_visitors, shell, history_script, payload)
+        serving = currently_serving(host, proxy)
+        value = shell_output(host, serving.container, shell, history_script, payload)
         return int(value["request"])
 
-    number = finish_control_request(lanes, journal, release_permission, publish)
+    why_replaced = f"A newer qualified build {superseded} was requested before this release closed the site."
+    replaced = Stopped(why_replaced) if superseded else None
+    number = finish_control_request(lanes, journal, release_permission, publish, superseded=replaced)
     if journal.record.result is None:
         missing_result = "The release record does not identify the result."
         raise NeedsOperator(missing_result)
     move = journal.record.result.move
-    sys.stdout.write(f"Control release request {number}: {move.outcome}. Serving {move.container_receiving_visitors}.\n")
+    sys.stdout.write(
+        f"Control release request {number}: {move.outcome}. Served {move.container_receiving_visitors} at completion.\n"
+    )
     if move.error:
         sys.stderr.write(move.error + "\n")
     return int(move.outcome in NOT_A_SUCCESS)
+
+
+def release_state(host: ContainerHost, proxy: TraefikProxy) -> str:
+    pending = ControlJournal(REQUEST).record if REQUEST.is_file() else None
+    if pending is not None and pending.request_id is None:
+        try:
+            serving = revision_of(host, currently_serving(host, proxy))
+        except NeedsOperator:
+            serving = ""
+        return f"resume {pending.revision} {serving}"
+    serving = revision_of(host, currently_serving(host, proxy))
+    return f"start - {serving}"
+
+
+def run_request(host: ContainerHost, proxy: TraefikProxy, args: argparse.Namespace) -> int:
+    if not re.fullmatch(r"[0-9a-f]{40}", args.revision):
+        reason = "Request the full tested control revision."
+        raise Stopped(reason)
+    require_legacy_idle(DEPLOYMENT)
+    active = ControlJournal(REQUEST).record if REQUEST.is_file() else None
+    host.connect_guest_backup = backup_binding
+    settings = json.loads((DEPLOYMENT / "private/production-sign-in.json").read_text())
+    origin = settings["web_base_url"].removeprefix("https://")
+    if args.action == "start":
+        if active is not None and active.request_id is None:
+            if revision_of(host, currently_serving(host, proxy)) != args.serving:
+                reason = "The serving build changed. Request the release again."
+                raise Stopped(reason)
+            if (DEPLOYMENT / "private/release-status/closed").exists():
+                reason = "Finish the existing control release before requesting another build."
+                raise Stopped(reason)
+            launch(host, proxy, origin, superseded=args.revision)
+        begin_control(host, proxy, REQUEST, args)
+    elif active is None or active.revision != args.revision:
+        reason = "The active control release changed. Read it again from the host."
+        raise Stopped(reason)
+    return launch(host, proxy, origin)
 
 
 def main() -> None:
@@ -209,33 +252,20 @@ def main() -> None:
     try:
         proxy = control_proxy(host)
         if args.action == "state":
-            pending = ControlJournal(REQUEST).record if REQUEST.is_file() else None
-            if pending is not None and pending.request_id is None:
-                sys.stdout.write(f"resume {pending.revision}\n")
-            else:
-                serving = revision_of(host, currently_serving(host, proxy))
-                sys.stdout.write(f"start {serving}\n")
+            sys.stdout.write(release_state(host, proxy) + "\n")
             return
-        if not re.fullmatch(r"[0-9a-f]{40}", args.revision):
-            parser.error("Request the full tested control revision.")
-        with control_turn():
-            active = ControlJournal(REQUEST).record if REQUEST.is_file() else None
-            pending = active is not None and active.request_id is None
-            if args.action == "start":
-                if pending:
-                    parser.error("Finish the existing control release before requesting another build.")
-                begin_control(host, proxy, REQUEST, args)
-            elif active is None or active.revision != args.revision:
-                parser.error("The active control release changed. Read it again from the host.")
-            host.connect_guest_backup = backup_binding
-            settings = json.loads((DEPLOYMENT / "private/production-sign-in.json").read_text())
-            status = launch(host, proxy, REQUEST, settings["web_base_url"].removeprefix("https://"))
-            raise SystemExit(status)
+        raise SystemExit(run_request(host, proxy, args))
     except RefreshWaiting as error:
-        message = f"{error}\nNext actor is {error.actor}."
+        reason = cleaned(str(error), host.secrets.secrets_seen())
+        message = f"{reason}\nNext actor is {error.actor}."
         raise SystemExit(message) from None
-    except Stopped as error:
-        raise SystemExit(str(error)) from None
+    except (Stopped, ContainerHostError, ProxyError, BarrierUnproven, Interrupted) as error:
+        reason = cleaned(str(error), host.secrets.secrets_seen())
+        message = f"{reason}\nNext actor is the control administrator."
+        raise SystemExit(message) from None
+    except ValidationError:
+        reason = "Could not read the installed control release record. Next actor is the control administrator."
+        raise SystemExit(reason) from None
     finally:
         host.close()
 

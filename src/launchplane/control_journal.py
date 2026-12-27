@@ -1,4 +1,5 @@
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from time import sleep
@@ -14,7 +15,7 @@ from launchplane.product import Product
 from launchplane.record import Event, Interrupted, Reply
 from launchplane.steps import Command, MoveResult, Outcome, Sent
 from launchplane.telling import Answered, Said, Witness
-from launchplane.worker import SECONDS_BEFORE_TAKING_UP_AGAIN, prior_commands
+from launchplane.worker import SECONDS_BEFORE_TAKING_UP_AGAIN, with_move_history
 
 
 class HostEvent(Event):
@@ -34,6 +35,7 @@ class ControlRecord(BaseModel, extra="forbid", frozen=True):
     backup: ControlBackupState = Field(default_factory=ControlBackupState)
     events: list[HostEvent] = Field(default_factory=list[HostEvent])
     result: ControlResult | None = None
+    completed_at: datetime | None = None
     verdict: Verdict | None = None
     request_id: int | None = None
 
@@ -54,8 +56,9 @@ class ControlRecord(BaseModel, extra="forbid", frozen=True):
 
 
 class ControlJournal:
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, clean: Callable[[str], str] = lambda value: value) -> None:
         self.path = path
+        self.clean = clean
         self.record: ControlRecord = ControlRecord.model_validate_json(path.read_bytes())
         if not is_generation(self.record.generation):
             reason = "The pending control release does not name a gate generation."
@@ -75,15 +78,15 @@ class ControlJournal:
 
     def witness(self) -> Witness:
         group = self.record.generation
-        return Witness(
+        witness = Witness(
             tell=self.note,
             hold=self.hold,
             generation=group,
             attempt=self.record.attempt,
             write=self.sending,
             wait_for_read=lambda: sleep(SECONDS_BEFORE_TAKING_UP_AGAIN),
-            previous_commands=prior_commands(self.record.events),
         )
+        return with_move_history(witness, self.record.events)
 
     def note(self, did: str, error: str | None) -> None:
         self.append(did, error)
@@ -94,8 +97,8 @@ class ControlJournal:
             id=number,
             at=datetime.now(UTC),
             attempt=self.record.attempt,
-            did=did,
-            error=error,
+            did=self.clean(did),
+            error=self.clean(error) if error is not None else None,
             action=sent if isinstance(sent, Sent) else None,
             command=sent if isinstance(sent, Command) else None,
         )
@@ -108,7 +111,9 @@ class ControlJournal:
         def answered(said: Said | None, error: str | None) -> None:
             reply = Reply() if said is None else Reply(made=said is Said.CHANGED, already=said is Said.ALREADY, at=datetime.now(UTC))
             events = list(self.record.events)
-            events[number] = events[number].model_copy(update={"outcome": reply, "error": error})
+            events[number] = events[number].model_copy(
+                update={"outcome": reply, "error": self.clean(error) if error is not None else None}
+            )
             self.update(events=events)
 
         return answered
@@ -118,7 +123,12 @@ class ControlJournal:
 
 
 def finish_control_request(
-    lanes: Lanes, journal: ControlJournal, release_permission: Callable[[], str | None], publish: Callable[[ControlRecord], int]
+    lanes: Lanes,
+    journal: ControlJournal,
+    release_permission: Callable[[], str | None],
+    publish: Callable[[ControlRecord], int],
+    *,
+    superseded: Stopped | None = None,
 ) -> int:
     record = journal.record
     if record.request_id is not None:
@@ -127,19 +137,26 @@ def finish_control_request(
         journal.update(attempt=record.attempt + 1)
         witness = journal.witness()
         release = ControlRelease(record.target, record.original, record.original_product, record.registration, release_permission)
-        try:
-            result = move_control_release(lanes, release, witness, ControlBackup(record.backup, journal.save_backup))
-        except Waiting:
-            raise
-        except Stopped as error:
-            result = failed_before_closing(lanes, journal, error)
-        journal.update(result=result)
-    verdict = confirm_control_result(lanes, journal)
+        if superseded is not None:
+            result = failed_before_closing(lanes, journal, superseded)
+        else:
+            try:
+                result = move_control_release(lanes, release, witness, ControlBackup(record.backup, journal.save_backup))
+            except Waiting:
+                raise
+            except Stopped as error:
+                result = failed_before_closing(lanes, journal, error)
+        move = result.move
+        safe = move.model_copy(
+            update={
+                "did": [journal.clean(line) for line in move.did],
+                "not_answered": [journal.clean(line) for line in move.not_answered],
+                "error": journal.clean(move.error) if move.error is not None else None,
+            }
+        )
+        journal.update(result=replace(result, move=safe), completed_at=datetime.now(UTC))
     if journal.record.verdict is None:
-        journal.update(verdict=verdict)
-    elif journal.record.verdict is not verdict:
-        reason = "The gate result changed before the control release record was published."
-        raise NeedsOperator(reason)
+        journal.update(verdict=confirm_control_result(lanes, journal))
     request_id = publish(journal.record)
     journal.update(request_id=request_id)
     return request_id
@@ -149,12 +166,15 @@ def failed_before_closing(lanes: Lanes, journal: ControlJournal, error: Stopped)
     record = journal.record
     address = web_address_of(record.target.product, record.target.lane)
     verdict = lanes.gate(journal.witness()).verdict(address, record.generation)
-    route = lanes.proxy.read().route_of(address)
+    lane = lanes.read(Scope(lane=(record.target.product, record.target.lane))).lane(record.target.product, record.target.lane)
+    route, serving = lane.route, lane.active
     if (
         verdict.verdict is not Verdict.NONE
         or not is_loaded_as_written(route)
         or route.in_maintenance
-        or route.sends_visitors_to != record.original.container
+        or serving is None
+        or serving.state is not InstanceState.RUNNING
+        or serving.other_image
     ):
         raise error
     move = MoveResult(
@@ -163,8 +183,8 @@ def failed_before_closing(lanes: Lanes, journal: ControlJournal, error: Stopped)
         build=record.target.build,
         web_address=address,
         outcome=Outcome.CHECK_FAILED,
-        container_receiving_visitors=record.original.container,
-        data_set=record.original.data_set,
+        container_receiving_visitors=serving.container,
+        data_set=serving.data_set,
         error=str(error),
     )
     return ControlResult(move, None)

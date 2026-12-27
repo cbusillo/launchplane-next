@@ -208,6 +208,20 @@ def prior_commands(events: Collection[Event]) -> tuple[tuple[Command, bool], ...
     return tuple(commands)
 
 
+def with_move_history(witness: Witness, events: Collection[Event]) -> Witness:
+    return replace(
+        witness,
+        previous_commands=prior_commands(events),
+        earlier_checks={
+            event.did.removeprefix(EARLIER_CHECK): event.error for event in events if event.did.startswith(EARLIER_CHECK)
+        },
+        earlier_problems={
+            event.did.removeprefix(EARLIER_PROBLEM): event.error for event in events if event.did.startswith(EARLIER_PROBLEM)
+        },
+        capacity_checks=frozenset(event.did for event in events if not event.error and event.did.startswith(CAPACITY_CHECK)),
+    )
+
+
 def failed_bot_restarts(kept: Kept | None) -> frozenset[str]:
     events = kept.events if kept else []
     cancelled = kept.cancel_asked_at if kept and kept.rollback_to_id else None
@@ -373,21 +387,9 @@ class Worker:
         if kept is None:
             return witness
         return replace(
-            witness,
+            with_move_history(witness, kept.events),
             look=self.reading_back(kept, witness.attempt),
-            previous_commands=previous_commands(kept),
             failed_bot_restarts=failed_bot_restarts(kept),
-            earlier_checks={
-                event.did.removeprefix(EARLIER_CHECK): event.error for event in kept.events if event.did.startswith(EARLIER_CHECK)
-            },
-            earlier_problems={
-                event.did.removeprefix(EARLIER_PROBLEM): event.error
-                for event in kept.events
-                if event.did.startswith(EARLIER_PROBLEM)
-            },
-            capacity_checks=frozenset(
-                event.did for event in kept.events if not event.error and event.did.startswith(CAPACITY_CHECK)
-            ),
         )
 
     def fenced_ending(self, request: Request, attempt: int, witness: Witness, ending: Ending) -> Ending:
