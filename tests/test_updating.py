@@ -555,6 +555,10 @@ def host_control_journal(path: Path, release: HostControlRelease, *, task: str |
     return ControlJournal(path)
 
 
+def control_test_archive(name: str, facts: BackupFacts) -> Snapshot:
+    return Snapshot(name, name, datetime.now(UTC), facts)
+
+
 @pytest.mark.parametrize("broken", [False, True])
 def test_host_control_release_uses_the_saved_backup_and_the_shared_move(monkeypatch: pytest.MonkeyPatch, *, broken: bool) -> None:
     control, release, held, guest = host_control_fixture(monkeypatch, broken=broken)
@@ -610,11 +614,8 @@ def test_host_control_release_recovers_a_deferred_seal(
     control, release, held, guest = host_control_fixture(monkeypatch)
     saved = ControlBackupState(task="old-task")
 
-    def archive_named(name: str, facts: BackupFacts) -> Snapshot:
-        return Snapshot(name, name, datetime.now(UTC), facts)
-
-    guest.check_backup.side_effect = lambda _task, facts: archive_named("old-archive", facts)
-    guest.start_backup.side_effect = partial(archive_named, "fresh-archive")
+    guest.check_backup.side_effect = control_test_archive
+    guest.start_backup.side_effect = partial(control_test_archive, "fresh-archive")
     fold = control.proxy.host.overlay_step
     arm_hold_during_resume = False
 
