@@ -353,7 +353,7 @@ read the relay receipt and the Odoo queue before retrying that message. Delivery
 
 A Client's own Testing site can show one release while they try it. The site only shows it: Accept and Reject happen in a small Launchplane window, in the Client's signed-in session.
 
-`GET /release-reviews/<number>/testing` checks that the signed-in person is the Client who was asked. It then sends them to `https://<testing>/environment_banner/review#pass=<pass>&to=<path>`. The pass names one review, can only read, and stops working when the review ends. The path is `/odoo` until a change names its own page, because the banner shows only in the back office. If the product is not Odoo, or the review can no longer be answered, the Client goes to `/release-reviews/<number>`, the page for that one review.
+`GET /release-reviews/<number>/testing` checks that the signed-in person is the Client who was asked. It then sends them to `https://<testing>/environment_banner/review#pass=<pass>&to=<path>`. The pass names one review, can only read, and stops working when the review ends. The path is the first one a change links to, or `/odoo` when none does. If the product is not Odoo, or the review can no longer be answered, the Client goes to `/release-reviews/<number>`, the page for that one review.
 
 The browser asks `GET /client-bar` with `Authorization: Bearer <pass>` and no cookies. Only a page on that product's Testing address can read the answer.
 
@@ -364,7 +364,7 @@ The browser asks `GET /client-bar` with `Authorization: Bearer <pass>` and no co
   "stage": "ready",
   "says": "New version ready",
   "at": null,
-  "changes": [{"text": "Each part shows which bikes it fits.", "path": null}],
+  "changes": [{"text": "Each part shows which bikes it fits.", "path": "/odoo/parts"}],
   "accept": "https://launchplane.example.invalid/release-reviews/12/accept",
   "reject": "https://launchplane.example.invalid/release-reviews/12/reject"
 }
@@ -379,6 +379,8 @@ The browser asks `GET /client-bar` with `Authorization: Bearer <pass>` and no co
 | `live` | Live since | when the release finished |
 | `failed` | Failed. The old version is still running. | |
 | `ended` | nothing; the answer has only `version` and `stage` | |
+
+A change becomes a link when it holds a Markdown link to a path on the site: `Client change: [Each part shows which bikes it fits.](/odoo/parts)` in a pull request's `## Client test notes`, or the same in a `release_changes` line. On an Odoo site use a back office path, because the bar doesn't show on public pages. Any other link stays plain text. The lists show only the words.
 
 `changes` is empty and `accept` and `reject` are null except while the stage is `ready`, because Testing can move on after that. `review` stays the same for one release. On `ended`, delete the pass. Any other answer, or none, is a temporary failure: hide the bar and keep the pass.
 
