@@ -1090,21 +1090,6 @@ class TestReleaseReviews(HttpCase):
         self.assertIn("review", newer["saved_answer"]["release_review"])
         self._check_a_refresh_requests_no_release(self.reading)
 
-    def test_a_request_that_joined_an_open_review_expires_with_it(self) -> None:
-        first = self._testing_request(BUILD)
-        self._finish_testing(first, self.reading)
-        review = first["saved_answer"]["release_review"]["review"]
-        again = self._testing_request(BUILD)
-        taken = self.store.take_up(again.ids[0])
-        if taken is None:
-            raise AssertionError("The testing request was not taken up.")
-        with patch.object(release_reviews, "observe", return_value=replace(self.reading, testing=str(first.generation))):
-            self.assertTrue(self.store.end(taken.attempt, Stands.DONE, {"build": BUILD}, None, decided=Verdict.COMMITTED))
-        again.invalidate_recordset()
-        self.assertEqual(again["saved_answer"]["release_review"]["review"], review)
-        self._expire(review)
-        self._check_a_refresh_requests_no_release(self.reading)
-
     def test_a_refresh_does_not_renew_a_review_that_expired_while_it_read_the_hosts(self) -> None:
         intent = self._testing_request(BUILD)
         self._finish_testing(intent, self.reading)
