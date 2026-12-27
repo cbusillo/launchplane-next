@@ -1,11 +1,12 @@
 from datetime import UTC, datetime, timedelta
+from threading import Event
 from typing import Any, cast
 from unittest import TestCase
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 from lxml.html import document_fromstring
-from odoo import models
+from odoo import fields, models
 from odoo.tests import HttpCase, new_test_user  # pyright: ignore[reportUnknownVariableType]
 from odoo.tools.misc import hash_sign  # pyright: ignore[reportUnknownVariableType]
 from requests import Response
@@ -15,7 +16,7 @@ from launchplane.judge import Work
 from launchplane.public_check import Outcome
 from launchplane.record import Stands
 
-from .. import client_bar, release_start, requests
+from .. import client_bar, client_email, release_start, requests
 from ..reports import Product
 from ..requests import MoveRequest, records
 from ..reviews import ReleaseReview
@@ -292,6 +293,49 @@ class TestClientBar(HttpCase):
         self.assertEqual(self._ask(client_bar.sign_pass(self.review)).headers["Access-Control-Allow-Origin"], TESTING)
         sent = self._open(self.client, f"/release-reviews/{self.review.id}/testing")
         self.assertTrue(sent.headers["Location"].startswith(f"{TESTING}/environment_banner/review#"))
+
+    def test_a_waiting_client_gets_one_email_that_leads_to_testing(self) -> None:
+        contact = self.client["partner_id"]
+        contact.email = "client@bikes.example"
+        self.env.company["email"] = "shop@launchplane.example"
+        self.review.changes = "[Each part shows which bikes it fits.](/odoo/parts)"
+        self.review["notice_id"] = self.env["mail.message"].create({"body": "Release"})
+        registry, stopped = self.env.registry, Event()
+        with patch.object(type(self.env["ir.mail_server"]), "send_email") as send:
+            client_email.send_waiting_emails(registry, stopped)
+            send.assert_not_called()
+            with patch.object(client_email, "read_mail_key", return_value="fixture-key"):
+                contact.email = "client@bikes.example, someone@else.example"
+                client_email.send_waiting_emails(registry, stopped)
+                contact.email = "client@bikes.example"
+                self.client["group_ids"] = [fields.Command.unlink(self.env.ref("launchplane.group_client").ids[0])]
+                client_email.send_waiting_emails(registry, stopped)
+                send.assert_not_called()
+                self.client["group_ids"] = [fields.Command.link(self.env.ref("launchplane.group_client").ids[0])]
+                send.side_effect = ConnectionError("fixture")
+                client_email.send_waiting_emails(registry, stopped)
+                self.env.invalidate_all()
+                self.assertFalse(self.review["emailed_at"])
+                send.side_effect = None
+                send.reset_mock()
+                client_email.send_waiting_emails(registry, stopped)
+                self.env.invalidate_all()
+                refreshed = self.review.copy()
+                client_email.send_waiting_emails(registry, stopped)
+        send.assert_called_once()
+        message = send.call_args.args[0]
+        self.assertEqual(message["To"], "client@bikes.example")
+        self.assertIn(self.product.display_name, message["Subject"])
+        html = next(part for part in message.walk() if part.get_content_type() == "text/html").get_content()
+        body = document_fromstring(html)
+        self.assertIn("Each part shows which bikes it fits.", body.text_content())
+        self.assertNotIn("/odoo/parts", html)
+        address = f"{self.base_url()}/release-reviews/{self.review.id}/testing"
+        self.assertEqual([link.get("href") for link in body.iter("a")], [address])
+        followed = self._open(self.client, urlsplit(address).path).headers["Location"]
+        self.assertEqual(urlsplit(followed).path, f"/release-reviews/{refreshed.id}/testing")
+        refreshed.build = BASELINE
+        self.assertNotIn(str(refreshed.id), urlsplit(self._open(self.client, urlsplit(address).path).headers["Location"]).path)
 
     def test_the_bar_ends_with_the_review(self) -> None:
         changes: tuple[dict[str, Any], ...] = (

@@ -42,9 +42,10 @@ type Operation = Literal[
     "site_backups",
     "site_power",
     "site_slow",
+    "change",
 ]
 SOCKET = Path("/run/launchplane-operations/reader.sock")
-WORKER_OPERATIONS = ("store_odoo_secrets", "site_backups")
+WORKER_OPERATIONS = ("store_odoo_secrets", "site_backups", "change")
 PRIVATE_SETTINGS_SOCKET = SOCKET.with_name("private-settings.sock")
 DATABASE_ATTEMPTS = 3
 
@@ -104,7 +105,7 @@ def call_operation(env: api.Environment, operation: Operation, arguments: dict[s
     connection = SocketConnection(seconds, PRIVATE_SETTINGS_SOCKET) if operation in WORKER_OPERATIONS else SocketConnection(seconds)
     try:
         with closing(connection):
-            connection.request("POST", "/", call.model_dump_json(), {"Content-Type": "application/json"})
+            connection.request("POST", "/", call.model_dump_json().encode(), {"Content-Type": "application/json"})
             with connection.getresponse() as answer:
                 if answer.status != HTTPStatus.OK:
                     raise OperationsUnavailable("The control host reader refused the operation.")
@@ -194,6 +195,12 @@ def gate_operation(env: api.Environment, call: Call) -> Reply:
         if call.bearer:
             return Reply(status=403, body={"error": "A signed-in Client session is required."})
         return decide_from_session(env, call.arguments)
+    if call.operation == "change":
+        from .merges import change_operation
+
+        if call.bearer:
+            return Reply(status=403, body={"error": "A signed-in administrator session is required."})
+        return change_operation(env, call.arguments)
     if call.operation in ("hotfix", "rollback", "site_power", "site_slow", *WORKER_OPERATIONS):
         return director_operation(env, call)
     number = call.arguments["number"]
