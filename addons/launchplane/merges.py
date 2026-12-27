@@ -695,7 +695,7 @@ def show_change(product: str = "", change: int = 0, result: Result | None = None
 
 LIST_MARKER = re.compile(r"^\s*[-*•]\s+")
 # A Markdown link to a page on the product's own site.
-SITE_LINK = re.compile(r"\[([^\[\]]+)\]\((/(?![/\\])[^\s()\\]*)\)")
+SITE_LINK = re.compile(r"\[([^\[\]]+)]\((/(?![/\\])[^\s()\\]*)\)")
 
 
 class ReleaseChange(NamedTuple):
