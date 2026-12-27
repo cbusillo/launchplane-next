@@ -479,6 +479,7 @@ class TestReleaseReviews(HttpCase):
         original = self._serving_control()
         request = control_request.begin_control_request(self.store, self.env, original, BUILD, 22)
         row = records(self.env, MoveRequest).browse(request.number)
+        self.assertTrue(moves.cancellation_permission(self.env(user=self.client.id, su=False), row))
         with patch.object(moves, "current", Mock(env=self.env)), patch.object(moves, "forward_operation") as forward:
             response = moves.Moves().cancel(request.number)
         self.assertEqual(response.status_code, HTTPStatus.SERVICE_UNAVAILABLE)

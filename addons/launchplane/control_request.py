@@ -9,9 +9,10 @@ from launchplane.control_move import ControlResult
 from launchplane.control_release import CONTROL_ACTOR, DIGEST, PRODUCT
 from launchplane.instance import RunningInstance, Verdict
 from launchplane.judge import Work
+from launchplane.plan import too_late_to_cancel
 from launchplane.product import Product
 from launchplane.record import ENDED, Asked, Refused, Stands
-from launchplane.steps import Outcome
+from launchplane.steps import MoveResult, Outcome
 from launchplane.worker import NOT_A_SUCCESS
 
 from .description import product_description
@@ -77,6 +78,15 @@ def control_request(env: api.Environment, generation: str) -> MoveRequest:
     return row
 
 
+def control_ending(row: MoveRequest, move: MoveResult, verdict: Verdict) -> Stands:
+    if row.cancel_asked_at:
+        if verdict is Verdict.ABANDONED and move.outcome is Outcome.NOT_UPDATED:
+            return Stands.CANCELLED
+        if verdict is Verdict.COMMITTED and not row.cancel_refused:
+            row.cancel_refused = too_late_to_cancel(move.web_address)
+    return Stands.FAILED if move.outcome in NOT_A_SUCCESS else Stands.DONE
+
+
 def finish_control_request(
     store: RequestStore,
     env: api.Environment,
@@ -123,17 +133,12 @@ def finish_control_request(
         return row.ids[0]
     if row.cancel_asked_at and verdict is Verdict.NONE:
         return None
-    refused = "The control release already switched." if row.cancel_asked_at and verdict is Verdict.COMMITTED else row.cancel_refused
-    stands = Stands.CANCELLED if verdict is Verdict.ABANDONED else Stands.DONE
-    if stands is Stands.DONE and move.outcome in NOT_A_SUCCESS:
-        stands = Stands.FAILED
     row.record_end(
-        stands,
+        control_ending(row, move, verdict),
         {
             "answer": saved,
             "error": store.gate.clean(move.error),
             "release_verdict": verdict,
-            "cancel_refused": refused,
             "release_rollback_verified": move.outcome is Outcome.PUBLIC_CHECK_FAILED,
             "release_backup_capture": archive.facts.capture if archive is not None else False,
         },
