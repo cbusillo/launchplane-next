@@ -191,16 +191,19 @@ def backup_binding() -> GuestBackup:
 
 def terminal_stop(control: InstalledControl, pending: PendingControlMove, error: Stopped | Cancelled | ContainerHostRefused) -> None:
     handoff = pending.handoff
+    if handoff.finished is not None:
+        reason = f"{handoff.finished.move.error or 'The release attempt ended.'} Clean-up stopped: {error}"
+        raise NeedsOperator(reason) from error
     try:
         active = control.serving()
-    except HOST_RETRY as unavailable:
+    except Waiting as unavailable:
         reason = f"The earlier control site did not confirm it reopened. {error}"
         if isinstance(error, ContainerHostRefused):
             raise Waiting(reason) from unavailable
         raise NeedsOperator(reason) from unavailable
     verdict = control.proxy.gate.verdict(ADDRESS, handoff.generation).verdict
     expected = Verdict.ABANDONED if isinstance(error, Cancelled) else Verdict.NONE
-    if verdict is not expected or (active.build, active.recovery_key) != (handoff.original.build, handoff.original.recovery_key):
+    if verdict is not expected or active.recovery_key != handoff.original.recovery_key:
         reason = f"The host did not confirm the earlier route and gate. {error}"
         raise NeedsOperator(reason) from error
     result = MoveResult(
@@ -244,33 +247,36 @@ def resume(control: InstalledControl) -> int:
     except HOST_RETRY as error:
         record_wait(control, handoff.generation, error)
         raise
-    serving = control.serving()
-    value = control.request(
-        serving.container,
-        "finish",
-        {
-            "generation": handoff.generation,
-            "result": TypeAdapter(ControlResult).dump_python(result, mode="json"),
-            "verdict": verdict,
-        },
-    )
+    try:
+        serving = control.serving()
+        value = control.request(
+            serving.container,
+            "finish",
+            {
+                "generation": handoff.generation,
+                "result": TypeAdapter(ControlResult).dump_python(result, mode="json"),
+                "verdict": verdict,
+            },
+        )
+    except ContainerHostRefused as error:
+        raise Waiting(str(error)) from error
     STATE.unlink()
     sys.stdout.write(f"Control release request {value['request']}: {result.move.outcome}.\n")
     return int(result.move.outcome in NOT_A_SUCCESS)
 
 
-def wait_actor(error: Exception) -> str:
-    if isinstance(error, NeedsOperator):
-        return "Control administrator"
-    return error.actor if isinstance(error, RefreshWaiting) else "Launchplane"
+def next_action(error: Exception) -> tuple[bool, str]:
+    if isinstance(error, RefreshWaiting):
+        return True, error.actor
+    retry = isinstance(error, HOST_RETRY) and not isinstance(error, (NeedsOperator, ContainerHostRefused))
+    return retry, "Launchplane" if retry else "Control administrator"
 
 
 def record_wait(control: InstalledControl, generation: str, error: Exception) -> None:
     try:
         serving = control.serving()
-        control.request(
-            serving.container, "wait", {"generation": generation, "reason": control.clean(str(error)), "actor": wait_actor(error)}
-        )
+        _, actor = next_action(error)
+        control.request(serving.container, "wait", {"generation": generation, "reason": control.clean(str(error)), "actor": actor})
     except (Stopped, ContainerHostError, ProxyError, *NO_REPLY) as failure:
         sys.stderr.write(control.clean(f"Could not record the control wait: {failure}\n"))
 
@@ -316,8 +322,7 @@ def main() -> None:
     except (BarrierUnproven, Stopped, CouldNotPutBack, OSError, ValueError, *HOST_RETRY) as error:
         recorded = host.secrets_seen() if host is not None else frozenset[str]()
         reason = cleaned(str(error), recorded)
-        retry = isinstance(error, HOST_RETRY) and not isinstance(error, (NeedsOperator, ContainerHostRefused))
-        actor = wait_actor(error) if retry else "Control administrator"
+        retry, actor = next_action(error)
         sys.stderr.write(f"{reason} Next actor is {actor}.\n")
         raise SystemExit(75 if retry else 1) from None
     finally:

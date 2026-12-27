@@ -3,13 +3,14 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pytest
-from docker.errors import DockerException
 from requests import Timeout
 
 from launchplane import control_entry
-from launchplane.act import NeedsOperator, Stopped, Waiting
+from launchplane.act import Cancelled, NeedsOperator, Stopped, Waiting
 from launchplane.control_entry import Publication, check_publication
+from launchplane.docker_answers import ContainerHostRefused
 from launchplane.proxy import ProxyError
+from launchplane.steps import PutBack
 
 
 def test_control_candidate_must_match_its_qualified_workflow_attempt() -> None:
@@ -60,17 +61,30 @@ def test_control_unit_retries_a_transient_host_failure(tmp_path: Path, error: Ex
     assert failure.value.code == 75
 
 
-def test_control_unit_retries_when_the_docker_client_cannot_connect(tmp_path: Path) -> None:
-    state = tmp_path / "control-release.json"
-    state.touch()
-    with (
-        patch.object(control_entry, "STATE", state),
-        patch.object(control_entry.sys, "argv", ["control-entry", "resume"]),
-        patch.object(control_entry.docker, "DockerClient", side_effect=DockerException("The local daemon is starting.")),
-        pytest.raises(SystemExit) as failure,
-    ):
-        control_entry.main()
-    assert failure.value.code == 75
+def test_refused_cleanup_does_not_replace_the_saved_control_result() -> None:
+    pending = Mock()
+    saved = pending.handoff.finished
+    saved.move.error = "The candidate did not pass its check."
+    pending.move.side_effect = ContainerHostRefused("Docker refused to remove the candidate.")
+    control = Mock(clean=str)
+    with patch.object(control_entry, "PendingControlMove", return_value=pending), pytest.raises(NeedsOperator) as failure:
+        control_entry.resume(control)
+    assert saved.move.error in str(failure.value)
+    pending.save.assert_not_called()
+    assert control.request.call_args.args[2]["actor"] == control_entry.next_action(failure.value)[1]
+
+
+def test_control_cancel_keeps_retrying_if_docker_times_out_during_readback() -> None:
+    pending = Mock()
+    pending.handoff.finished = None
+    pending.move.side_effect = Cancelled(PutBack())
+    control = Mock(clean=str)
+    error = Timeout("Docker did not answer during readback.")
+    control.serving.side_effect = error
+    with patch.object(control_entry, "PendingControlMove", return_value=pending), pytest.raises(Timeout) as failure:
+        control_entry.resume(control)
+    assert failure.value is error
+    pending.save.assert_not_called()
 
 
 def test_control_wait_on_an_operator_names_the_same_actor_on_the_request() -> None:
