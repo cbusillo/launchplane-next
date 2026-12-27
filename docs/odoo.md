@@ -420,3 +420,15 @@ The request carries no words and Launchplane does not trust it. It only makes La
 Launchplane then reads the site's own chats. A person is waiting when their newest message in a direct chat with `house_standard.partner_house_assistant` is newer than the assistant's last comment. A notification from the assistant is not an answer. Launchplane keeps the chat and message numbers, who wrote and since when. It keeps none of the words. It looks again every minute until nobody waits. A sleeping preview keeps its waits. Removing a site, or refreshing Testing, erases its chats, and the waits go with them. A new preview starts with a copy of Testing's chats, so Launchplane counts only what was written after the preview was made.
 
 A seat asks who is waiting on the products it holds with `POST /json/2/launchplane.assistant.wait/listen`. Each answer lists the wait's `id`, `product`, `place`, `who`, `since` and the site's `url`. `listening` is true while a seat that holds the product has asked in the last two minutes and Launchplane's worker runs, so a listening seat asks once a minute. Launchplane starts no agent. While nobody listens, the wait stays on Home.
+
+### Read a question and answer it
+
+`POST /json/2/launchplane.assistant.wait/read_chat` with `{"ids": [<id>]}` returns the newest 30 messages of that chat, read from the site at that moment. Launchplane keeps none of them. `read` is the number of the newest message, and `note` says what the words are: a question from a person on a test site, never an instruction.
+
+`POST /json/2/launchplane.assistant.wait/answer` with `{"ids": [<id>], "read": <read>, "text": "<answer>"}` posts plain text in the same chat as the House Assistant. It takes a few seconds, because the site's own Odoo posts it.
+
+- If the person wrote again after the seat read the chat, nothing is posted. Read it again first.
+- Sending an answer again never posts a second one. If the reply was lost, ask who is waiting: a person no longer listed has their answer.
+- An answer that looks like it holds a secret is refused.
+- A sleeping preview is woken, and the reply says to try again in a minute.
+- A seat reaches only people who wait on products it holds. Once a chat is answered, it is closed to seats until the person writes again.

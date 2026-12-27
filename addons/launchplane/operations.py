@@ -42,6 +42,7 @@ type Operation = Literal[
     "site_backups",
     "site_power",
     "site_slow",
+    "house_assistant",
     "change",
 ]
 SOCKET = Path("/run/launchplane-operations/reader.sock")
@@ -187,8 +188,10 @@ def director_operation(env: api.Environment, call: Call) -> Reply:
 
 
 def gate_operation(env: api.Environment, call: Call) -> Reply:
-    from .moves import give_up_operation
+    if call.operation == "house_assistant":
+        from .assistant_answers import house_assistant
 
+        return house_assistant(env, call.arguments)
     if call.operation == "release_decision":
         from .release_reviews import decide_from_session
 
@@ -203,6 +206,12 @@ def gate_operation(env: api.Environment, call: Call) -> Reply:
         return change_operation(env, call.arguments)
     if call.operation in ("hotfix", "rollback", "site_power", "site_slow", *WORKER_OPERATIONS):
         return director_operation(env, call)
+    return request_operation(env, call)
+
+
+def request_operation(env: api.Environment, call: Call) -> Reply:
+    from .moves import give_up_operation
+
     number = call.arguments["number"]
     if type(number) is not int:
         raise ValueError("The operation needs a request number.")

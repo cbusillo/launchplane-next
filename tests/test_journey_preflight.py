@@ -7,6 +7,7 @@ import pytest
 import requests
 
 from tests import journey_host
+from tests.bed_host import Pair
 from tests.journey_host import TAG, TEMPLATE_TAG, BedHost
 
 
@@ -151,6 +152,18 @@ def test_a_control_backup_token_excludes_its_own_scratch_guest() -> None:
     host.remote.return_value = json.dumps({"members": [{"vmid": 300}, {"vmid": 301}, {"storage": host.storage}]})
     with pytest.raises(RuntimeError):
         host.verify_executor_guests()
+
+
+def test_a_booked_pair_on_the_backup_host_proves_its_ownership() -> None:
+    pair = Pair(300)
+    configs = [json.dumps(pair.identity(guest) | {"tags": TAG}) for guest in pair.guests]
+    host = object.__new__(BedHost)
+    host.node = "bed"
+    host.remote = Mock(side_effect=configs)
+    host.check_booked_pair(Mock(number=pair.control, label=pair.label))
+    host.remote.side_effect = configs
+    with pytest.raises(RuntimeError, match="ownership"):
+        host.check_booked_pair(Mock(number=pair.control, label=Pair(300).label))
 
 
 def test_control_backup_retires_the_binding_if_its_scope_probe_fails(monkeypatch: pytest.MonkeyPatch) -> None:
