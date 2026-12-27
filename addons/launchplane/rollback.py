@@ -4,6 +4,7 @@ from hashlib import sha256
 from http import HTTPStatus
 
 from docker.errors import DockerException
+from markupsafe import Markup
 from odoo import api, http
 
 from launchplane.act import Lanes, RefreshWaiting, Scope
@@ -28,6 +29,7 @@ from .release_reviews import (
     decision_reason_store,
     lane_work_wait,
     last_switch,
+    notify_release_account,
     reply_for,
     review_for,
 )
@@ -165,7 +167,16 @@ def admit_rollback(env: api.Environment, name: str, number: int, digest: str, ac
     reading = read_production(env, product)
     store = RequestStore(env.registry, Gate(process_secrets), host_id=reading.host_id or None)
     result = keep_rollback(
-        store, name, product.ids[0], number, target.id or None, digest, actor, reading, observed_after, rejection=rejection
+        store,
+        name,
+        product.ids[0],
+        number,
+        next(iter(target.ids), None),
+        digest,
+        actor,
+        reading,
+        observed_after,
+        rejection=rejection,
     )
     if isinstance(result, Reply):
         return result
@@ -174,7 +185,7 @@ def admit_rollback(env: api.Environment, name: str, number: int, digest: str, ac
 
 
 def check_rollback_turn(review: ReleaseReview, original: MoveRequest, *, rejected_hotfix: bool) -> None:
-    if not try_lane_turn(original.env, str(original.product), "production"):
+    if not try_lane_turn(original.env, str(review["product_id"].name), "production"):
         raise ReviewNotReady("Waiting for the production lane worker to finish.", "Lane worker")
     pending = release_work(review, lock=True, lanes=("production",))
     if rejected_hotfix and original["hotfix_hold_revision"]:
@@ -218,12 +229,12 @@ def keep_rollback(
             observed_after,
             "Director" if rejection is None else "Client",
         )
-        if (target.id or None) != target_id or (production_backup_host(product).id or 0) != reading.host_id:
+        if next(iter(target.ids), None) != target_id or (production_backup_host(product).id or 0) != reading.host_id:
             raise Refused("The site changed. Reload the page.")
         if not target and rejection is not None:
             if previous:
                 raise Refused(KEEPS_HOTFIX)
-            return reply_for(save_hotfix_rejection(store, original, actor, rejection))
+            return reply_for(save_hotfix_rejection(store, original, actor, rejection, no_rollback=True))
         if (refusal := store.release_refusal(product, review)) and (refusal != RELEASE_HELD or rejection is None):
             raise ReviewNotReady(refusal, "Control administrator" if refusal == RELEASE_HELD else "Director")
         if previous:
@@ -280,16 +291,30 @@ def rollback_values(
     }
 
 
-def save_hotfix_rejection(store: RequestStore, original: MoveRequest, actor: int, reason: str) -> ReleaseReview:
+def save_hotfix_rejection(
+    store: RequestStore, original: MoveRequest, actor: int, reason: str, *, no_rollback: bool = False
+) -> ReleaseReview:
     from .hotfix import check_client_decision
 
     hotfix = review_for(original.env(user=actor, su=False), original["release_review_id"].id)
-    if existing_decision(hotfix, actor, "reject", reason):
-        return hotfix
+    if hotfix.decision:
+        if no_rollback and existing_decision(hotfix, actor, "reject", reason):
+            return hotfix
+        raise Refused("This temporary hotfix has already been reviewed or replaced.")
     if check_client_decision(hotfix) != original:
         raise Refused("This temporary hotfix has already been reviewed or replaced.")
     store.gate.refuse(reason)
     hotfix._save_decision(actor, "reject", reason)  # pyright: ignore[reportPrivateUsage]
+    if no_rollback:
+        requester = original["asked_by_id"]
+        notify_release_account(
+            original,
+            requester["partner_id"],
+            requester,
+            Markup('<p>%s: %s</p><p>%s</p><p>%s <a href="/odoo/launchplane-requests/%s">Open request</a></p>')
+            % (original["product_id"].display_name, "The Client rejected the urgent fix.", reason, KEEPS_HOTFIX, original.id),
+            private=True,
+        )
     return hotfix
 
 

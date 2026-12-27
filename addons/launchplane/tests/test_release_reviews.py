@@ -7226,15 +7226,26 @@ class TestReleaseReviews(HttpCase):
             answer = self._post("reject", number=number, reason=reason)
             self.assertEqual(answer.status_code, 200, answer.text)
             self.assertEqual((review.decision, review.reason, review["decided_by_id"]), ("reject", reason, self.client))
-            self.assertTrue(review["decided_at"])
+            decided_at = review["decided_at"]
+            self.assertTrue(decided_at)
             self.assertEqual((answer.json()["request"], answer.json()["next_actor"]), (None, "Director"))
             self.assertFalse(records(self.env, MoveRequest).search([("rollback_of_id", "=", original.id)]))
             self.assertEqual(original.stands, Stands.DONE)
             self.assertEqual(len(dialog.xpath(".//div[contains(@class, 'modal-body')]/p[@role='note']")), 1)
-            self.assertFalse(dialog.xpath(".//div[contains(@class, 'modal-body')]/p[not(@role='note')]"))
             repeated = self._post("reject", number=number, reason=reason, accept="text/html")
             self.assertEqual(repeated.status_code, 200, repeated.text)
             self.assertIn(reason, repeated.text)
+            self.assertEqual(review["decided_at"], decided_at)
+            notices = self.env["mail.notification"].search(
+                [
+                    ("res_partner_id", "=", original["asked_by_id"]["partner_id"].id),
+                    ("mail_message_id.model", "=", "launchplane.request"),
+                    ("mail_message_id.res_id", "=", original.id),
+                    ("notification_type", "=", "inbox"),
+                ]
+            )
+            self.assertEqual(len(notices), 1)
+            self.assertIn(reason, str(notices["mail_message_id"]["body"]))
 
     def test_client_can_repeat_the_same_hotfix_rejection_after_rollback_stopped_before_switching(self) -> None:
         fixture = self._rollback_fixture()

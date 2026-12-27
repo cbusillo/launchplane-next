@@ -724,28 +724,33 @@ def reopen_after_read(store: RequestStore, number: int, name: str, retry: dateti
 
 def notify_client(review: ReleaseReview, intent: MoveRequest) -> int | None:
     partner: models.BaseModel = review["client_id"]
-    accounts: models.BaseModel = partner["user_ids"]
+    body = Markup('<p>%s: %s <a href="/release-reviews">Open</a></p>') % (
+        review["product_id"].display_name,
+        "Urgent fix is live. Keep or reject it." if review.temporary_hotfix else "New release to review.",
+    )
+    return notify_release_account(intent, partner, partner["user_ids"], body)
+
+
+def notify_release_account(
+    intent: MoveRequest, partner: models.BaseModel, accounts: models.BaseModel, body: Markup, *, private: bool = False
+) -> int | None:
     users = accounts.filtered(
         lambda user: (
             user["active"]
-            and not has_group(review.env(user=user.ids[0], su=False), "launchplane.group_agent")
+            and not has_group(intent.env(user=user.ids[0], su=False), "launchplane.group_agent")
             and intent.with_user(user).has_access("read")
         )
     )
     if not users:
         return None
-    message = review.env["mail.message"].create(
+    message = intent.env["mail.message"].create(
         {
             "model": "launchplane.request",
             "res_id": intent.id,
-            "message_type": "comment",
-            "subtype_id": review.env.ref("mail.mt_comment").id,
+            "message_type": "user_notification" if private else "comment",
+            "subtype_id": intent.env.ref("mail.mt_note" if private else "mail.mt_comment").id,
             "partner_ids": [fields.Command.link(partner.ids[0])],
-            "body": Markup('<p>%s: %s <a href="/release-reviews">Open</a></p>')
-            % (
-                review["product_id"].display_name,
-                ("Urgent fix is live. Keep or reject it." if review.temporary_hotfix else "New release to review."),
-            ),
+            "body": body,
         }
     )
     recipient = users.filtered(lambda user: message.with_user(user).has_access("read"))[:1]
@@ -950,10 +955,19 @@ def decision_request(review: ReleaseReview) -> MoveRequest:
     return row
 
 
+def rejected_hotfix_without_rollback(review: ReleaseReview, move: MoveRequest) -> bool:
+    return bool(review.temporary_hotfix and review.decision == "reject" and not move)
+
+
+def decision_progress(review: ReleaseReview, move: MoveRequest, row: MoveRequest) -> dict[str, JsonValue]:
+    if rejected_hotfix_without_rollback(review, move) and review._is_current():  # pyright: ignore[reportPrivateUsage]
+        return {"waiting": KEEPS_HOTFIX, "next_actor": "Director"}
+    return {"waiting": row.wait_reason or None, "next_actor": row.next_actor or None}
+
+
 def reply_for(review: ReleaseReview, *, admitted: bool = False) -> Reply:
     move = decision_request(review)
     row = visible_request(move, review.env(su=False))
-    kept = review.temporary_hotfix and review.decision == "reject" and not move
     decided = review["decided_at"]
     number = row.ids[0] if row else None
     return Reply(
@@ -967,8 +981,7 @@ def reply_for(review: ReleaseReview, *, admitted: bool = False) -> Reply:
             "reason": review.reason or "",
             "release_now": bool(review.release_now),
             "request": number,
-            "waiting": KEEPS_HOTFIX if kept else row.wait_reason or None,
-            "next_actor": "Director" if kept else row.next_actor or None,
+            **decision_progress(review, move, row),
         },
     )
 
@@ -1348,14 +1361,14 @@ def live_invitation(row: MoveRequest, saved: dict[str, JsonValue]) -> dict[str, 
 
 
 def decision_state(review: ReleaseReview, env: api.Environment) -> dict[str, JsonValue]:
-    request_row = visible_request(decision_request(review), env)
+    move = decision_request(review)
+    request_row = visible_request(move, env)
     return {
         "review": review.ids[0],
         "decision": str(review.decision),
         "request": request_row.ids[0] if request_row else None,
         "request_state": str(request_row.stands) if request_row else None,
-        "waiting": request_row.wait_reason or None,
-        "next_actor": request_row.next_actor or None,
+        **decision_progress(review, move, request_row),
     }
 
 
@@ -1693,8 +1706,8 @@ def ended_line(review: ReleaseReview, move: MoveRequest) -> str:
 
 
 def release_outcome(review: ReleaseReview, move: MoveRequest) -> str:
-    if review.temporary_hotfix and review.decision == "reject" and not move:
-        return "No earlier version was available. The Director handles the next fix."
+    if rejected_hotfix_without_rollback(review, move):
+        return "No earlier version was available."
     if not move or (review.decision == "reject" and not move["rollback_to_id"]):
         return ""
     if move.stands in (Stands.WAITING, Stands.WORKING):

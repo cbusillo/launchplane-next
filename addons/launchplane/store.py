@@ -118,6 +118,10 @@ NO_EARLIER_ACCEPTANCE = "There is no earlier verified release accepted by the cu
 KEEPS_HOTFIX = "No earlier release accepted by this Client is left to go back to, so the live site keeps this hotfix."
 
 
+class NoEarlierAcceptance(Refused):
+    pass
+
+
 def lock_request_key(env: api.Environment, digest: str) -> None:
     env.cr.execute("SELECT pg_advisory_xact_lock(1, hashtext(%s))", [digest])  # pyright: ignore[reportUnknownMemberType]
 
@@ -821,7 +825,7 @@ class RequestStore:
             if target.stands == Stands.DONE and review.decision == "accept" and target.build not in unusable:
                 return target
             previous = cls.release_baseline(previous, review, missing_acceptance)
-        raise Refused(missing_acceptance)
+        raise NoEarlierAcceptance(missing_acceptance)
 
     @staticmethod
     def release_baseline(row: MoveRequest, review: ReleaseReview, missing_acceptance: str = NO_EARLIER_ACCEPTANCE) -> MoveRequest:
@@ -833,7 +837,7 @@ class RequestStore:
             or previous.build != review.baseline
             or previous.ids[0] >= row.ids[0]
         ):
-            raise Refused(missing_acceptance)
+            raise NoEarlierAcceptance(missing_acceptance)
         return previous
 
     @classmethod
@@ -844,8 +848,8 @@ class RequestStore:
         try:
             baseline = cls.release_baseline(original, review)
             return cls.checked_acceptance(baseline, leaving=str(original.build))
-        except Refused as error:
-            if not rejected_hotfix or str(error) != NO_EARLIER_ACCEPTANCE:
+        except NoEarlierAcceptance:
+            if not rejected_hotfix:
                 raise
             return original.browse()
 
