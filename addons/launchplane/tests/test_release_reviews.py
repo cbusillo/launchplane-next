@@ -2519,6 +2519,9 @@ class TestReleaseReviews(HttpCase):
             with cast(TestCase, self).assertRaisesRegex(Stopped, "fresh production data"):
                 lanes.require_release_start(accepted, self.production_source, "release", backup)
             backup.assert_not_called()
+            with patch.object(lanes, "retest_release", return_value=self.proof):
+                retried = lanes.require_release_start(replace(accepted, retry=True), self.production_source, "retry", Mock())
+            self.assertEqual(retried, self.proof)
             hotfix = replace(accepted, temporary_hotfix=True)
             self.assertEqual(lanes.require_release_start(hotfix, self.production_source, "release", backup), proof)
         backup.assert_called_once()
@@ -3471,7 +3474,7 @@ class TestReleaseReviews(HttpCase):
             set_testing_hold(self.env, self.product, False)
             self.assertEqual(self._run_move(headers, run=125).status_code, 202)
 
-    def test_a_release_uses_a_seats_waiting_refresh_and_the_seat_can_no_longer_cancel_it(self) -> None:
+    def test_a_release_waits_for_a_seats_refresh_which_stays_the_seats_to_cancel(self) -> None:
         model = records(self.env, MoveRequest)
         review = records(self.env, ReleaseReview).browse(self.number)
         route = f"/lanes/{self.product.name}/testing/refresh"
@@ -3504,17 +3507,13 @@ class TestReleaseReviews(HttpCase):
             request_id = required["refresh"]
             if type(request_id) is not int:
                 raise AssertionError("The invitation did not return its refresh request.")
-            release_refresh = model.browse(request_id)
-            self.assertEqual(release_refresh, refresh)
-            self.assertEqual(refresh.stands, Stands.WAITING)
-            self.assertFalse(release_refresh.legacy_import)
-            self.assertFalse(release_refresh.build)
-            self.assertEqual(release_refresh["asked_by_id"], seat)
-            refusal = self.url_open(f"/requests/{request_id}/cancel", headers=headers, json={}, method="POST")  # pyright: ignore[reportUnknownMemberType]
-            self.assertEqual(refusal.status_code, 403, refusal.text)
-            self.assertEqual(moves.give_up_operation(self.env(user=seat.ids[0], su=False), request_id).status_code, 403)
+            self.assertEqual(request_id, refresh.id)
+            self.assertEqual((refresh.stands, refresh["asked_by_id"]), (Stands.WAITING, seat))
+            self.assertFalse(moves.cancellation_permission(self.env(user=seat.ids[0], su=False), refresh))
+            self.store.cancel(refresh.ids[0], seat.ids[0])
+            refresh.invalidate_recordset()
+            self.assertEqual(release_reviews.refresh_wait(refresh, required)["next_actor"], "Release requester")
             self.assertEqual(release.stands, Stands.WAITING)
-            self.assertIsNotNone(self.store.take_up(refresh.ids[0]))
 
     def test_a_release_waits_for_a_seat_refresh_and_never_replaces_it(self) -> None:
         records(self.env, ReleaseReview).browse(self.number).decision = "reject"

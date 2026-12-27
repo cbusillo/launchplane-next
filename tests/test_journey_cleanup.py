@@ -53,6 +53,8 @@ def test_teardown_waits_for_the_fixture_verifier_before_deleting_the_archive(mon
     host.guest = 319
     host.name = "fixture"
     host.pool = "fixture-pool"
+    host.started = {}
+    host.checked = set()
     host.receipt = Mock()
     guest = {"vmid": host.guest, "name": host.name, "pool": host.pool, "tags": TAG, "status": "stopped"}
     archive = {"ctime": 23}
@@ -96,6 +98,19 @@ def test_cleanup_receipt_keeps_the_failed_control_command() -> None:
     refused = Mock(side_effect=CalledProcessError(1, ["fixture-control", "remove"]))
     cleanup_call(refused, errors, "remove fixture records")
     assert errors and "fixture-control" in errors[0]
+
+
+def test_verification_does_not_run_while_proxmox_is_writing_an_archive(monkeypatch: pytest.MonkeyPatch) -> None:
+    host = object.__new__(BedHost)
+    host.guest = 305
+    archives = Mock(return_value=[])
+    pbs = Mock()
+    monkeypatch.setattr(host, "active_tasks", Mock(return_value=[{"type": "vzdump"}]))
+    monkeypatch.setattr(host, "archives", archives)
+    monkeypatch.setattr(host, "pbs_change", pbs)
+    host.verify_archives()
+    archives.assert_not_called()
+    pbs.assert_not_called()
 
 
 @pytest.mark.parametrize("same_head", [True, False])

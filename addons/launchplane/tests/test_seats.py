@@ -252,7 +252,6 @@ class TestSeats(HttpCase):
                 "asked_by_id": actor.id,
                 "lane": lane,
                 "work": work,
-                "agent_move": True,
             }
         )
 

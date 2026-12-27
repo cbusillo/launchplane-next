@@ -147,14 +147,20 @@ def production(api: JourneyAPI, bed: BedHost, number: int) -> dict[str, Any]:
     row.raise_for_status()
     generation = str(row.json()["generation"])
 
-    def kept() -> str | None:
+    def verified() -> str | None:
+        bed.verify_archives()
         for stored in map(Archive.model_validate, bed.archives()):
             proof = stored.release()
-            if proof and proof.facts.generation == generation and proof.facts.release_build == moved["build"] and stored.usable:
+            if (
+                proof
+                and proof.facts.generation == generation
+                and proof.facts.release_build == moved["build"]
+                and stored.ctime in bed.checked
+            ):
                 return stored.volid
         return None
 
-    archive = wait_for("the release's PBS archive", kept)
+    archive = wait_for("exact PBS verification", verified)
     rows = json.loads(
         bed.remote(
             "pvesh",
