@@ -105,7 +105,7 @@ def call_operation(env: api.Environment, operation: Operation, arguments: dict[s
     connection = SocketConnection(seconds, PRIVATE_SETTINGS_SOCKET) if operation in WORKER_OPERATIONS else SocketConnection(seconds)
     try:
         with closing(connection):
-            connection.request("POST", "/", call.model_dump_json(), {"Content-Type": "application/json"})
+            connection.request("POST", "/", call.model_dump_json().encode(), {"Content-Type": "application/json"})
             with connection.getresponse() as answer:
                 if answer.status != HTTPStatus.OK:
                     raise OperationsUnavailable("The control host reader refused the operation.")
