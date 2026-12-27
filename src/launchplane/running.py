@@ -6,6 +6,7 @@ from launchplane.act import Status
 from launchplane.instance import (
     DataSet,
     HostNetwork,
+    InstanceState,
     Reading,
     RunningBackgroundService,
     RunningInstance,
@@ -55,11 +56,11 @@ def unfit_to_serve(judged: Judgement) -> list[str]:
     serving = judged.lane.active
     if serving is None:
         return []
-    beside = {instance.container for instance in judged.lane.instances} - {serving.container}
+    set_aside = {instance.container for instance in judged.lane.instances if instance.state is InstanceState.STOPPED}
     return [
         finding.sentence
         for finding in left_for_a_move(judged, serving)
-        if finding.kind is not Kind.PAGE_NOT_CHECKED and finding.subject not in beside
+        if finding.kind is not Kind.PAGE_NOT_CHECKED and finding.subject not in set_aside - {serving.container}
     ]
 
 

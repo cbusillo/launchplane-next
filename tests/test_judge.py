@@ -256,8 +256,12 @@ def test_the_three_lists_of_sentences_are_the_findings_by_how_each_is_shown() ->
 def test_a_lane_that_answers_is_still_unfit_when_a_part_of_it_is_wrong() -> None:
     logins = (with_database(D1, unheld_logins=LOGINS_NOT_TOLD),)
     stopped = (background_service_of(NEW_ON_D1, None),)
-    assert lane_answer(serving(NEW_ON_D1, OLD_ON_D1, data_sets=logins).judged(None)).unfit == []
-    for given in (serving(NEW_ON_D1, background_services=stopped), serving(NEW_ON_D1, background_services=())):
+    assert lane_answer(serving(NEW_ON_D1, changed(OLD_ON_D1, state=STOPPED), data_sets=logins).judged(None)).unfit == []
+    for given in (
+        serving(NEW_ON_D1, OLD_ON_D1),
+        serving(NEW_ON_D1, background_services=stopped),
+        serving(NEW_ON_D1, background_services=()),
+    ):
         assert lane_answer(given.judged(None)).unfit
 
 
