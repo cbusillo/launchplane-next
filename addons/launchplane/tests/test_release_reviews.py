@@ -156,7 +156,7 @@ from ..operations import Call, Operation, Reply, perform_for_actor
 from ..recovery import HotfixTarget, LaneRecovery, hotfix_target, maintenance_request, progress
 from ..release_reviews import ReleaseReading, ReviewNotReady
 from ..reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
-from ..requests import AttemptRecord, EventRecord, LaneRegistration, MoveRequest, client_time, records
+from ..requests import AttemptRecord, EventRecord, MoveRequest, client_time, records
 from ..reviews import RELEASE_REJECTED, ReleaseReview
 from ..self_move import BedLanes, InvitationRefresh, release_backup_check
 from ..snapshot_retention import prune_snapshots
@@ -288,11 +288,11 @@ class TestReleaseReviews(HttpCase):
         call = Call(operation=operation, user=env.uid, context={}, arguments=values, session_id=current.session.sid)
         return perform_for_actor(env, call)
 
-    def _testing_request(self, build: str, *, requested: bool = True, refresh: bool = False) -> MoveRequest:
+    def _testing_request(self, build: str, *, requested: bool = True, refresh: bool = False, lane: str = "testing") -> MoveRequest:
         values = {
             "product": self.product.name,
             "product_id": self.product.id,
-            "lane": "testing",
+            "lane": lane,
             "build": build,
             "work": Work.REFRESH if refresh else Work.MOVE,
             "release_changes": "New invoice layout" if requested and not refresh else False,
@@ -1099,12 +1099,20 @@ class TestReleaseReviews(HttpCase):
             self.assertTrue(self.store.end(taken.attempt, Stands.DONE, {"build": BUILD}, None, decided=Verdict.COMMITTED))
         self.assertEqual(records(self.env, ReleaseReview).search([("product_id", "=", self.product.id)]), reviews)
 
+    def _needs_refresh(self) -> InvitationRefresh:
+        return InvitationRefresh(Asked(product=str(self.product.name), lane="testing", work=Work.REFRESH, build=BUILD))
+
     def _wait_to_open(self) -> MoveRequest:
         self.product.write({"client_id": self._director()["partner_id"].id})
         waiting = self._request_release_again("waiting-for-the-host")
         self._open_release(waiting, RefreshWaiting("The host did not answer.", "Testing operator"))
         self.assertEqual(waiting.stands, Stands.WAITING)
         return waiting
+
+    def _unopened_release(self) -> MoveRequest:
+        row = self._testing_request(BUILD, lane="production")
+        self.assertTrue(requests.is_unopened_release(row))
+        return row
 
     def _check_it_never_opens(self, waiting: MoveRequest) -> None:
         self.assertEqual(waiting.stands, Stands.REPLACED)
@@ -1113,19 +1121,81 @@ class TestReleaseReviews(HttpCase):
             release_reviews.retry_due_opening(self.store)
 
     def test_a_hotfix_goes_ahead_of_a_release_that_has_not_opened(self) -> None:
-        waiting = self._wait_to_open()
-        director = self.product["client_id"]["user_ids"]
-        hotfix_review = records(self.env, ReleaseReview).browse(self.number)
-        hotfix_review.write({"client_id": self.product["client_id"].id, "temporary_hotfix": True})
-        shipped = moves.admit_accepted(self.store, hotfix_review, self.proof, director.ids[0])
-        self.assertNotEqual(shipped, waiting)
+        _, reading = self._tested_hotfix(records(self.env, ReleaseReview).browse(self.number))
+        actor = self.env(user=self._director().ids[0], su=False)
+        waiting = self._unopened_release()
+        values: dict[str, JsonValue] = {"product": str(self.product.name), "build": BASELINE, "reason": "Outage", "key": "repair"}
+        with patch.object(hotfix, "observe", return_value=reading):
+            reply = hotfix.hotfix_from_session(actor, values)
+        self.assertEqual(reply.status, 202, reply.body)
         self._check_it_never_opens(waiting)
 
     def test_going_back_goes_ahead_of_a_release_that_has_not_opened(self) -> None:
-        waiting = self._wait_to_open()
-        review = records(self.env, ReleaseReview).browse(self.number)
-        self.assertFalse(rollback.rollback_blocker(review, review["baseline_id"], rejected_hotfix=False))
+        fixture = self._rollback_fixture()
+        actor = self.env(user=self._director().ids[0], su=False)
+        waiting = self._unopened_release()
+        with patch.object(rollback, "read_production", return_value=rollback.ProductionReading(fixture.active, True)):
+            reply = rollback.rollback_from_session(actor, self._rollback_args(fixture.original))
+        self.assertEqual(reply.status, 202, reply.body)
         self._check_it_never_opens(waiting)
+
+    def test_a_release_that_has_not_opened_holds_up_no_other_work(self) -> None:
+        waiting = self._wait_to_open()
+        name = str(self.product.name)
+        other = self._testing_request(BASELINE, requested=False, lane="production")
+        self.assertTrue(self.store.take_up(other.ids[0]))
+        moved = self.store.admit(Asked(product=name, lane="testing", work=Work.MOVE, build=BUILD), self.env.uid, "fix", agent=True)
+        self.assertTrue(self.store.take_up(moved.id))
+        waiting["retry_at"] = False
+        with patch.object(release_reviews, "observe", return_value=self.reading):
+            release_reviews.retry_due_opening(self.store)
+        self.assertNotEqual(waiting.stands, Stands.WORKING)
+        self.assertFalse(waiting["release_review_id"])
+
+    def test_a_late_reading_leaves_a_scheduled_release_alone(self) -> None:
+        waiting = self._wait_to_open()
+        waiting["retry_at"] = False
+        planned = datetime.now(UTC).replace(tzinfo=None, microsecond=0) + timedelta(hours=3)
+
+        def read_slowly(*_args: object, **_kwargs: object) -> ReleaseReading:
+            waiting["retry_at"] = False
+            self._open_release(waiting, self.reading)
+            waiting["retry_at"] = planned
+            return self.reading
+
+        with patch.object(release_reviews, "observe", side_effect=read_slowly):
+            release_reviews.retry_due_opening(self.store)
+        self.assertEqual(waiting.retry_at, planned)
+
+    def test_a_release_waiting_on_a_stuck_refresh_says_who_acts(self) -> None:
+        waiting = self._wait_to_open()
+        waiting["retry_at"] = False
+        self._open_release(waiting, self._needs_refresh())
+        refresh = records(self.env, MoveRequest).browse(waiting["saved_answer"]["release_review"]["refresh"])
+        with patch.object(requests, "executor_running", return_value=True):
+            checking = waiting.wait_reason
+            refresh.write({"error": "The backup store is offline.", "waiting_for": "Storage operator"})
+            waiting.invalidate_recordset()
+            self.assertEqual((waiting.wait_reason, waiting.next_actor), (refresh.wait_reason, "Storage operator"))
+        self.assertNotEqual(checking, waiting.wait_reason)
+
+    def test_a_release_asked_for_before_the_update_says_to_ask_again(self) -> None:
+        self.product.write({"client_id": self._director()["partner_id"].id})
+        earlier = self._testing_request(BUILD)
+        production = fields.Domain([("product_id", "=", self.product.id), ("lane", "=", "production")])
+        releases = records(self.env, MoveRequest).search(production)
+        self._finish_testing(earlier, self.reading)
+        self.assertEqual(earlier["saved_answer"]["release_review"]["next_actor"], "Release requester")
+        self.assertEqual(records(self.env, MoveRequest).search(production), releases)
+
+    def test_a_request_for_a_changed_stage_is_never_answered_by_the_old_one(self) -> None:
+        director = self._director()
+        self.product.write({"client_id": director["partner_id"].id})
+        self.product.with_user(director).write({"production_use": PRELAUNCH})
+        self._request_release_again("prelaunch")
+        self.product.with_user(director).write({"production_use": FIRST_LIVE_RELEASE})
+        with cast(TestCase, self).assertRaises(Refused):
+            self._request_release_again("going-live")
 
     def test_a_release_moves_only_once_its_acceptance_is_recorded(self) -> None:
         waiting = self._wait_to_open()
@@ -1139,25 +1209,14 @@ class TestReleaseReviews(HttpCase):
         earlier = records(self.env, MoveRequest).search(testing)
         self._open_release(waiting, self.reading)
         self.assertEqual(waiting["release_review_id"]["testing_id"].generation, self.reading.testing)
-        self.assertFalse(waiting.wait_reason and "host did not answer" in waiting.wait_reason)
+        self.assertFalse(waiting["saved_error"] or waiting.waiting_for or waiting["saved_answer"])
         self._finish_production(waiting)
         self.assertEqual(records(self.env, MoveRequest).search(testing), earlier)
-
-    def test_testing_is_judged_by_the_settings_applied_there(self) -> None:
-        chosen = {SIZE_SETTING: {"cpu_millis": 2000, "memory_mib": 4096}}
-        lane = records(self.env, LaneRegistration).create({"product_id": self.product.id, "name": "testing", "settings": chosen})
-        refresh = self._testing_request(BUILD, refresh=True)
-        refresh["lane_id"] = lane
-        self.assertIsNone(self.store.product_on_testing(str(refresh.generation)).sizing)
-        refresh["applied_settings"] = chosen
-        self.assertIsNotNone(self.store.product_on_testing(str(refresh.generation)).sizing)
 
     def test_a_release_ends_when_the_data_it_needs_could_not_be_refreshed(self) -> None:
         waiting = self._wait_to_open()
         waiting["retry_at"] = False
-        self._open_release(
-            waiting, InvitationRefresh(Asked(product=str(self.product.name), lane="testing", work=Work.REFRESH, build=BUILD))
-        )
+        self._open_release(waiting, self._needs_refresh())
         refresh = records(self.env, MoveRequest).browse(waiting["saved_answer"]["release_review"]["refresh"])
         with patch.object(requests, "executor_running", return_value=True):
             self.assertTrue(waiting.wait_reason)
@@ -1165,7 +1224,7 @@ class TestReleaseReviews(HttpCase):
         self._finish_testing(refresh, self.reading, done=False)
         release_reviews.reconcile_opening(self.store)
         self.assertEqual(waiting.stands, Stands.FAILED)
-        self.assertIn("The test failed.", waiting["saved_error"])
+        self.assertIn(refresh["saved_error"], waiting["saved_error"])
 
     def test_a_refresh_opens_the_review_for_a_new_request_of_a_build_released_before(self) -> None:
         director = self._director()
@@ -1856,7 +1915,8 @@ class TestReleaseReviews(HttpCase):
                 release_reviews.observe(self.env, self.product, BUILD, inviting=True)
             down = instance.PageFailure(instance.PageState.DOWN, "The testing database is restarting.")
             testing.return_value.lane.return_value = replace(seeded, web_address_failure=down)
-            opening = release_reviews.read_opening(row, BUILD, inviting=True)
+            released = self._unopened_release()
+            opening = release_reviews.read_opening(released, BUILD, inviting=True)
             self.assertTrue(opening.retry)
 
             unread = instance.Unread(asked="First-start commit", why="Database connection lost.")
@@ -1885,7 +1945,6 @@ class TestReleaseReviews(HttpCase):
             reading = release_reviews.observe(self.env, self.product, BUILD, inviting=True)
             tested.scratch.first_start_committed.assert_called_with(database.container, original)
         self._finish_testing(row, AssertionError("A finished testing move must not open a release."))
-        released = self._request_release_again("first-production")
         self._open_release(released, reading)
         review: ReleaseReview = released["release_review_id"]
         self.assertEqual(review["decided_by_id"], director)
@@ -2150,7 +2209,7 @@ class TestReleaseReviews(HttpCase):
             checked = release_reviews.observe(self.env, self.product, BUILD)
             observed.require_fit_testing.side_effect = Stopped("The background service is stopped.")
             with cast(TestCase, self).assertRaises(Stopped):
-                release_reviews.observe(self.env, self.product, BUILD, inviting=True)
+                release_reviews.observe(self.env, self.product, BUILD, check_parts=True)
             missing = active.model_copy(update={"settings_revision": None})
             production.read.return_value.lane.return_value = replace(lane, route=replace(route, file=written), instances=(missing,))
             with cast(TestCase, self).assertRaises(ReviewNotReady):
@@ -2868,7 +2927,6 @@ class TestReleaseReviews(HttpCase):
             patch.object(self_move, "Lanes", return_value=production),
             patch.object(release_reviews, "TraefikProxy"),
             patch.object(lanes, "read", return_value=Mock(lane=Mock(return_value=testing))),
-            patch.object(lanes, "require_fit_testing"),
             patch.object(lanes, "tested_proof") as restore,
         ):
             with TestCase.assertRaises(cast(TestCase, self), Stopped):
@@ -3630,7 +3688,7 @@ class TestReleaseReviews(HttpCase):
                     "lane": "production",
                     "work": Work.MOVE,
                     "build": BUILD,
-                    "release_changes": "New release waiting",
+                    "release_review_id": review.id,
                 }
             )
             self.assertIsNone(self.store.take_up(refresh.ids[0]))

@@ -74,7 +74,16 @@ from .operations import OperationsUnavailable, Reply, call_operation
 from .people import has_group, is_director, is_director_client, is_seat, production_id, who_acts
 from .report_links import product_report_link
 from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
-from .requests import AttemptRecord, LaneRegistration, MoveRequest, client_time, is_unopened_release, records, wait_fingerprint
+from .requests import (
+    AttemptRecord,
+    LaneRegistration,
+    MoveRequest,
+    client_time,
+    is_unopened_release,
+    records,
+    release_refresh,
+    wait_fingerprint,
+)
 from .reviews import (
     RELEASE_ALREADY_DECIDED,
     RELEASE_REJECTED,
@@ -114,6 +123,7 @@ RELEASE_UNDO_ENDED = "This can't be undone anymore."
 REJECTION_OUTAGE_MESSAGE = "We can't reach your site and we've been alerted. Your answer was not saved."
 RELEASE_INPUT = "Choose Accept, Release now, or Reject. Enter a reason for Release now or Reject."
 REVIEW_CLIENT_CHANGED = "The product's Client review changed. Request a new release review."
+ASK_AGAIN = "Launchplane was updated while this release waited. Request it again."
 CLIENT_CHANGED = "Ask again for a release to the product's current Client."
 HOTFIX_LIVE = "This temporary hotfix has already shipped. Choose Accept or Reject."
 _logger = logging.getLogger(__name__)
@@ -141,11 +151,11 @@ def assignments(env: api.Environment, product: Product) -> tuple[int, int]:
     return int(testing), int(production)
 
 
-def serving_generation(lanes: BedLanes, testing: LaneReading, *, inviting: bool) -> str:
+def serving_generation(lanes: BedLanes, testing: LaneReading, *, check_parts: bool) -> str:
     active = testing.active
     if active is None or not isinstance(active.generation, str):
         raise Refused("Launchplane can't tell which version passed its checks in Testing.")
-    if inviting:
+    if check_parts:
         lanes.require_fit_testing(testing, lanes.store.product_on_testing(active.generation))
     return active.generation
 
@@ -159,6 +169,7 @@ def observe(
     invited_at: datetime | None = None,
     without_backup: bool = False,
     hotfix: bool = False,
+    check_parts: bool = False,
 ) -> ReleaseReading:
     name = str(product.name)
     description = RequestStore.description(product)
@@ -190,7 +201,7 @@ def observe(
         storage = ProductionStorage.for_product(store, name)
         if storage is None:
             raise Refused("Production needs a separate backup source.")
-        testing_generation = serving_generation(lanes, serving, inviting=inviting)
+        testing_generation = serving_generation(lanes, serving, check_parts=check_parts)
         with storage.open(host, reading=True) as source:
             production = Lanes(source, storage.proxy(source), store.product).read(Scope(lane=(name, "production"), storage=False))
             lane = production.lane(name, "production")
@@ -525,6 +536,8 @@ def opening_refusal(intent: MoveRequest, product: Product) -> str | None:
         return CLIENT_CHANGED
     if intent.release_production_use != product.production_use:
         return "Production use changed. Request the tested build again."
+    if intent.lane == "testing" and has_standing_acceptance(product):
+        return ASK_AGAIN
     return None
 
 
@@ -539,7 +552,7 @@ class Opening:
 
 
 def requested_release(row: MoveRequest, build: str, *, linked: bool = False) -> MoveRequest:
-    if row.lane != "testing" or not row["product_id"] or not build or has_standing_acceptance(row["product_id"]):
+    if row.lane != "testing" or not row["product_id"] or not build:
         return row.browse()
     if row.work == Work.MOVE:
         return (
@@ -563,7 +576,7 @@ def requested_release(row: MoveRequest, build: str, *, linked: bool = False) -> 
     )
     if not intent or not is_request_open(intent):
         return row.browse()
-    if linked and saved_invitation(intent).get("refresh") != row.id:
+    if (linked or has_standing_acceptance(row["product_id"])) and saved_invitation(intent).get("refresh") != row.id:
         return row.browse()
     return intent
 
@@ -592,7 +605,9 @@ def read_opening(intent: MoveRequest, build: str, *, inviting: bool, unavailable
     try:
         if inviting and not unavailable:
             rehearse_if_needed(intent.env, product, build)
-        return Opening(number, observe(intent.env, product, build, inviting=inviting, without_backup=unavailable))
+        # A request on testing had its parts checked by the move itself.
+        parts = intent.lane == "production"
+        return Opening(number, observe(intent.env, product, build, inviting=inviting, without_backup=unavailable, check_parts=parts))
     except InvitationRefresh as error:
         return Opening(number, refresh=error.asked)
     except (RefreshWaiting, ReviewNotReady) as error:
@@ -680,7 +695,7 @@ def keep_latest_opening(row: MoveRequest, *, due_by: datetime | None = None) -> 
         order="ended_at desc,id desc",
         limit=1,
     )
-    if latest != row or not is_request_open(row) or has_standing_acceptance(row["product_id"]):
+    if latest != row or not is_request_open(row):
         row.retry_at = False
         return False
     return True
@@ -691,11 +706,6 @@ def reconcile_opening(store: RequestStore) -> None:
         retry_due_opening(store)
     except Exception as error:  # noqa: BLE001
         _logger.warning("Could not retry opening a release review (%s). Lane work can continue.", type(error).__name__)
-
-
-def release_refresh(row: MoveRequest) -> MoveRequest:
-    number = saved_invitation(row).get("refresh")
-    return records(row.env, MoveRequest).browse(number if type(number) is int else []).exists()
 
 
 def is_ready_to_open(row: MoveRequest, now: datetime) -> bool:
@@ -737,9 +747,10 @@ def reopen_after_read(store: RequestStore, number: int, name: str, retry: dateti
             lock_lane(env, name, "testing")
             lock_requests(row)
             has_proof = opening.reading is not None or opening.refresh is not None
+            still_open = is_unopened_release if row.lane == "production" else keep_latest_opening
             if (
                 (has_proof or row.retry_at == retry)
-                and (is_unopened_release(row) or keep_latest_opening(row))
+                and still_open(row)
                 and next(iter(store.last_turn_attempt(row["product_id"], "testing").ids), 0) == observed_after
             ):
                 if row.lane == "production":
@@ -749,7 +760,7 @@ def reopen_after_read(store: RequestStore, number: int, name: str, retry: dateti
 
 
 def read_due_opening(row: MoveRequest) -> Opening:
-    refresh = release_refresh(row) if row.lane == "production" else row.browse()
+    refresh = release_refresh(row)
     if not refresh:
         return read_opening(row, str(row.build), inviting=True)
     if refresh.stands != Stands.DONE:
@@ -792,7 +803,7 @@ def open_release(store: RequestStore, row: MoveRequest, opening: Opening) -> Non
             with row.env.cr.savepoint():
                 release_with_standing_acceptance(store, row, opening.reading)
     except (Refused, CarriesASecret, ProductError) as error:
-        ended = CLEAR_RELEASE_WINDOW | {"retry_at": False, "release_verdict": Verdict.NONE.value}
+        ended = CLEAR_RELEASE_WINDOW | {"retry_at": False, "answer": False, "release_verdict": Verdict.NONE.value}
         row.record_end(Stands.FAILED, ended | {"error": store.gate.clean(str(error))}, at=now)
 
 

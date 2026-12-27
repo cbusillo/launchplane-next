@@ -6,7 +6,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from docker.errors import DockerException
-from odoo import api, http
+from odoo import api, fields, http
 from odoo.exceptions import AccessError
 from pydantic import BaseModel
 
@@ -49,6 +49,8 @@ from .operations import forward_operation
 from .people import can_hold_testing, can_operate, can_work_on, is_director
 from .reports import Product as ProductRecord
 from .requests import (
+    LANE_WORK,
+    UNOPENED_RELEASE,
     MoveRequest,
     is_disposable_copy_operation,
     is_routine_lane,
@@ -266,13 +268,12 @@ def name_release_request(env: api.Environment, asked: Asked) -> tuple[Asked, tup
 def release_work(
     source: ReleaseReview | MoveRequest, *, lock: bool = False, lanes: tuple[str, ...] = ("testing", "production")
 ) -> MoveRequest:
-    pending = records(source.env, MoveRequest).search(
-        [
-            ("product", "=", source["product_id"]["name"]),
-            ("lane", "in", lanes),
-            ("stands", "in", [Stands.WORKING.value, Stands.WAITING.value]),
-        ]
-    )
+    unfinished = [
+        ("product", "=", source["product_id"]["name"]),
+        ("lane", "in", lanes),
+        ("stands", "in", [Stands.WORKING.value, Stands.WAITING.value]),
+    ]
+    pending = records(source.env, MoveRequest).search(fields.Domain(unfinished) & LANE_WORK)
     if lock and pending:
         lock_requests(pending)
     return pending.filtered(lambda row: row.stands in (Stands.WORKING, Stands.WAITING))
@@ -322,12 +323,11 @@ def keep_held_releases(pending: MoveRequest) -> MoveRequest:
     return pending - held
 
 
-# Nothing has run for an unopened release, so a hotfix or a rollback goes ahead of it.
-def set_aside_unopened_releases(pending: MoveRequest) -> MoveRequest:
-    unopened = pending.filtered(is_unopened_release)
-    unopened.record_end(Stands.REPLACED)
-    unopened.flush_recordset(["stands"])
-    return pending - unopened
+# A hotfix or a rollback goes ahead of a release that has not opened, so it cannot open over them later.
+def set_aside_unopened_releases(product: ProductRecord) -> None:
+    waiting = records(product.env, MoveRequest).search(fields.Domain("product_id", "=", product.id) & UNOPENED_RELEASE)
+    lock_requests(waiting)
+    waiting.filtered(is_unopened_release).record_end(Stands.REPLACED)
 
 
 def admit_accepted(
@@ -343,7 +343,8 @@ def admit_accepted(
     from .release_reviews import require_no_failed_copy
 
     pending = review_work(review, lock=True)
-    pending = pending - asked if asked else set_aside_unopened_releases(pending)
+    if not asked:
+        set_aside_unopened_releases(review["product_id"])
     if hold_revision:
         if blocker := keep_held_releases(pending)[:1]:
             raise Refused(f"Request {blocker.id} is still waiting or working. Check it before starting the hotfix.")

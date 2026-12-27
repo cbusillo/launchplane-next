@@ -179,7 +179,7 @@ def admit_rollback(env: api.Environment, name: str, number: int, digest: str, ac
 
 
 def rollback_blocker(review: ReleaseReview, original: MoveRequest, *, rejected_hotfix: bool) -> MoveRequest:
-    pending = set_aside_unopened_releases(release_work(review, lock=True, lanes=("production",)))
+    pending = release_work(review, lock=True, lanes=("production",))
     if rejected_hotfix and original["hotfix_hold_revision"]:
         pending = keep_held_releases(pending)
     return pending[:1]
@@ -215,6 +215,7 @@ def keep_rollback(
             raise ReviewNotReady("Waiting for the production lane worker to finish.", "Lane worker")
         if blocker := rollback_blocker(review, original, rejected_hotfix=rejection is not None):
             raise lane_work_wait(blocker, env)
+        set_aside_unopened_releases(product)
         check_original(
             original,
             str(reading.active.generation),
