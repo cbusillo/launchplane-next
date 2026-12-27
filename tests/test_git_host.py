@@ -27,13 +27,7 @@ from launchplane.down_alert import eastern_time
 from launchplane.git_host import (
     PREVIEW_COMMENT,
     BuildNotPublished,
-    Change,
-    Commit,
     GitHostError,
-    Manifest,
-    MergeFixture,
-    MergeHost,
-    MergeReadiness,
     NotABuild,
     ProductionBuild,
     main_build,
@@ -151,55 +145,10 @@ def test_a_run_without_a_pull_request_cannot_admit_a_preview(builds_from: Callab
         verify_run(builds_from(answers()), PUBLISHER, RUN, preview=7)
 
 
-def test_verified_manifest_reads_test_merge_proof_without_changing_the_published_image(
-    builds_from: Callable[[Runs], GitHub[Any]],
-) -> None:
-    fixtures = answers()
-    proof = {"commit": "a" * 40, "tree": "b" * 40}
-    fixtures[RUN]["manifest"]["test_merge"] = proof
-    with builds_from(fixtures) as client:
-        manifest = verified_manifest(client, PUBLISHER, RUN)
-        assert manifest.test_merge is not None
-        assert manifest.test_merge.model_dump() == proof
-        assert verify_run(client, PUBLISHER, RUN) == build_of(RUN)
-        assert verified_manifest(client, PUBLISHER, LATER_RUN).test_merge is None
-
-
 TIP = str(answers()[RUN]["run"]["head_sha"])
 ATTEMPT = 2
 RUN_PATH = f"/repos/{REPOSITORY}/actions/workflows/{WORKFLOW.rsplit('/', 1)[-1]}/runs"
 JOB_PATH = f"/repos/{REPOSITORY}/actions/runs/{RUN}/attempts/{ATTEMPT}/jobs"
-
-
-def test_merge_lookup_finds_the_matching_base_past_a_newer_run_on_the_same_head(monkeypatch: pytest.MonkeyPatch) -> None:
-    fixture = MergeFixture.model_validate(
-        {
-            "product": "bed-site",
-            "repository": REPOSITORY,
-            "repository_id": 42,
-        }
-    )
-    base, candidate, tree, other = (letter * 40 for letter in "abcd")
-    change = Change(42, "Internal", "main", base, TIP, "open", MergeReadiness.READY, candidate, False, "main")
-    commit = Commit(candidate, tree, (base, TIP))
-    proof = {"commit": candidate, "tree": tree}
-
-    def manifest_for(_client: GitHub[Any], _source: Publisher, run: int) -> Manifest:
-        return Manifest.model_validate(
-            answers()[RUN]["manifest"] | {"test_merge": proof if run == RUN else {"commit": other, "tree": tree}}
-        )
-
-    def respond(request: httpx2.Request) -> httpx2.Response:
-        assert request.url.path == RUN_PATH
-        first = "page" not in request.url.params
-        run = answers()[RUN]["run"] | {"id": LATER_RUN if first else RUN, "event": "pull_request"}
-        headers = {"link": f'<https://api.github.com{RUN_PATH}?page=2>; rel="next"'} if first else {}
-        return httpx2.Response(200, json={"total_count": 2, "workflow_runs": [run]}, headers=headers)
-
-    monkeypatch.setattr("launchplane.git_host.verified_manifest", manifest_for)
-    with GitHub(transport=httpx2.MockTransport(respond), http_cache=False) as client:
-        match = MergeHost(client, fixture).candidate_publication(PUBLISHER, change, commit)
-    assert match is not None and match.commit == commit and match.publication.run == RUN
 
 
 class PublicActions(NamedTuple):

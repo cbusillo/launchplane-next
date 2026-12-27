@@ -43,16 +43,10 @@ class BuildNotPublished(NotABuild):
     pass
 
 
-class TestMerge(BaseModel):
-    commit: str = Field(pattern=r"^[0-9a-f]{40}$")
-    tree: str = Field(pattern=r"^[0-9a-f]{40}$")
-
-
 class Manifest(BaseModel):
     source_commit: str
     repository: str = Field(validation_alias=AliasPath("image", "repository"))
     digest: str = Field(validation_alias=AliasPath("image", "digest"), pattern=r"^sha256:[0-9a-f]{64}$")
-    test_merge: TestMerge | None = None
 
 
 def reader_directory() -> Path:
@@ -820,46 +814,6 @@ class MergeHost:
         if value["sha"] != revision:
             raise GitHostError("The git host returned a different revision.")
         return Commit(revision, value["tree"]["sha"], tuple(parent["sha"] for parent in value["parents"]))
-
-    def candidate_publication(
-        self, source: Publisher, change: Change, candidate: Commit, *, preview: bool = False
-    ) -> CheckedChange | None:
-        owner, name = source.repository.split("/", 1)
-        runs = self.client.rest.paginate(
-            self.client.rest.actions.list_workflow_runs,
-            lambda response: response.parsed_data.workflow_runs,
-            owner,
-            name,
-            source.workflow.rsplit("/", 1)[-1],
-            event="pull_request",
-            head_sha=change.head,
-            status="success",
-            per_page=100,
-        )
-        missing: GitHostError | None = None
-        for run in runs:
-            attempt = run.run_attempt
-            if not isinstance(attempt, int) or attempt < 1:
-                continue
-            if (run.event, run.head_sha, run.conclusion) != ("pull_request", change.head, "success"):
-                continue
-            try:
-                if preview:
-                    target = PublicationTarget(self.identity.repository_id, change.head, change.number, attempt)
-                    manifest = verified_manifest(self.client, source, run.id, expected=target)
-                else:
-                    manifest = verified_manifest(self.client, source, run.id)
-            except NotABuild:
-                continue
-            except GitHostError as error:
-                missing = error
-                continue
-            proof = manifest.test_merge
-            if proof and (manifest.source_commit, proof.commit, proof.tree) == (change.head, candidate.revision, candidate.tree):
-                return CheckedChange(candidate, Publication(run.id, attempt, f"{manifest.repository}@{manifest.digest}"))
-        if missing:
-            raise missing
-        return None
 
     def preview(self, source: Publisher, change: Change) -> Publication | None:
         return EventSource(self.client, source, self.identity.repository_id).publication(change.head, change.number)
