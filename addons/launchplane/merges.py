@@ -360,7 +360,7 @@ def check_readiness(host: MergeHost, change: Change, *, preview: bool) -> Result
     return None
 
 
-def ready_change(host: MergeHost, source: Publisher, change: Change, *, client: bool) -> CheckedChange | Result:
+def ready_change(host: MergeHost, source: Publisher, change: Change) -> CheckedChange | Result:
     if wait := check_readiness(host, change, preview=False):
         return wait
     if host.merge_base(change) != change.base:
@@ -369,8 +369,10 @@ def ready_change(host: MergeHost, source: Publisher, change: Change, *, client: 
     candidate = host.commit(change.candidate)
     if candidate.parents != (change.base, change.head):
         return waiting("Waiting for a test merge of the current base and head.", "Git host")
-    checked = host.candidate_publication(source, change, candidate, preview=client)
-    return checked or waiting("Waiting for a build manifest for this test merge.", "CI")
+    if host.commit(change.head).tree != candidate.tree:
+        return waiting("Merging would change this change's files. Update it from the default branch.", "Change author")
+    publication = host.preview(source, change)
+    return CheckedChange(candidate, publication) if publication else waiting("Waiting for a verified build of this change.", "CI")
 
 
 def landed_change(host: MergeHost, change: Change, head: str, receipt: MergeReceipt | None = None) -> Commit | Result:
@@ -539,7 +541,7 @@ def evaluate_attempt(
 ) -> Result:
     if head and head != change.head:
         return waiting("Changed head. Open the current change before merging.", "Change author")
-    checked = ready_change(host, source, change, client=bool(review))
+    checked = ready_change(host, source, change)
     if isinstance(checked, Result):
         return checked
     if preview_update_failed(receipts.env, product, change.number, checked.publication.build):

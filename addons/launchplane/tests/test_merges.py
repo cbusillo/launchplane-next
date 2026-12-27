@@ -19,7 +19,6 @@ from launchplane.act import run_update
 from launchplane.docker_answers import CommandResult
 from launchplane.git_host import (
     Change,
-    CheckedChange,
     Commit,
     GitHostError,
     MergeFixture,
@@ -88,7 +87,6 @@ class TestMerges(TransactionCase):
         self.host.merge_base.return_value = BASE
         self.host.same_change.return_value = True
         self.host.checks_passed.return_value = True
-        self.host.candidate_publication.return_value = CheckedChange(Commit(CANDIDATE, TREE, (BASE, HEAD)), Publication(1, 1, BUILD))
         self.receipts = records(self.env, merges.MergeReceipt)
         self.request = SimpleNamespace(session=SimpleNamespace(uid=self.admin.ids[0]), httprequest=SimpleNamespace(headers={}))
         TestCase.enterContext(self, patch.object(self.env.registry, "cursor", return_value=nullcontext(self.env.cr)))
@@ -486,7 +484,7 @@ class TestMerges(TransactionCase):
         self.assertEqual(self._merge(new.head).status, HTTPStatus.CONFLICT)
         self.host.merge.assert_not_called()
         self.host.commit.return_value = Commit(CANDIDATE, TREE, (new.base, new.head))
-        self.host.candidate_publication.return_value = CheckedChange(self.host.commit.return_value, Publication(2, 1, "new"))
+        self.host.preview.return_value = Publication(2, 1, "new")
         self.host.merge.side_effect = MergeRefused("Git host refused.")
         self.assertEqual(self._merge(new.head).status, HTTPStatus.CONFLICT)
         self.host.merge.side_effect = None
@@ -588,11 +586,17 @@ class TestMerges(TransactionCase):
         self.assertFalse(merges.admin_session(self.env(user=self.admin.ids[0], su=False)))
         self.host.merge.assert_not_called()
 
-    def test_build_of_a_different_test_merge_waits_even_if_host_is_green(self) -> None:
-        self.host.candidate_publication.return_value = None
+    def test_a_change_without_its_own_verified_build_waits_even_if_host_is_green(self) -> None:
+        self.host.preview.return_value = None
         result = merges.run(self.env(user=self.admin.ids[0], su=False), FIXTURE.product, 42, HEAD, "Internal")
-        self.assertEqual(result.status, HTTPStatus.CONFLICT)
-        self.assertIn("build manifest for this test merge", result.reason)
+        self.assertEqual((result.status, result.next_actor), (HTTPStatus.CONFLICT, "CI"))
+        self.host.merge.assert_not_called()
+
+    def test_a_merge_that_would_land_other_files_than_the_change_waits(self) -> None:
+        commits = {CANDIDATE: Commit(CANDIDATE, "f" * 40, (BASE, HEAD)), HEAD: Commit(HEAD, TREE, (BASE,))}
+        self.host.commit.side_effect = commits.__getitem__
+        result = merges.run(self.env(user=self.admin.ids[0], su=False), FIXTURE.product, 42, HEAD, "Internal")
+        self.assertEqual((result.status, result.next_actor), (HTTPStatus.CONFLICT, "Change author"))
         self.host.merge.assert_not_called()
 
     def test_merge_uses_the_checked_candidate_after_mergeability_settles(self) -> None:
@@ -602,7 +606,7 @@ class TestMerges(TransactionCase):
         result = merges.run(self.env(user=self.admin.ids[0], su=False), FIXTURE.product, 42, HEAD, "Internal")
         self.assertEqual(result.landed, LANDED, result.reason)
         self.host.rules.assert_called_once_with(BASE)
-        self.host.candidate_publication.assert_called_once_with(SOURCE, CHANGE, Commit(CANDIDATE, TREE, (BASE, HEAD)), preview=False)
+        self.host.preview.assert_called_once_with(SOURCE, CHANGE)
         self.host.merge.assert_called_once_with(CHANGE)
 
     def test_merge_waits_when_the_reread_is_still_unknown(self) -> None:
