@@ -5,7 +5,7 @@ from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from threading import Event
-from typing import Any, Final
+from typing import Any, Final, cast
 from urllib.parse import urlsplit
 
 from docker.errors import DockerException
@@ -60,6 +60,9 @@ class AssistantRing(models.Model):
 
     def _keep(self, found: list[WaitingChat], looked_at: datetime) -> None:
         known = {wait["chat"]: wait for wait in self["wait_ids"]}
+        if known.keys() != {each.chat for each in found}:
+            # noinspection PyUnnecessaryCast
+            cast(Any, self.env.ref("base.group_system"))._bus_send("launchplane.progress", [])
         for each in found:
             values = {"message": each.message, "who": each.who, "since": each.since.replace(tzinfo=None)}
             if wait := known.pop(each.chat, None):

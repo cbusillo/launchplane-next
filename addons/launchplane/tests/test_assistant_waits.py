@@ -27,7 +27,7 @@ def waiting(chat: int, message: int, who: str = "Pat Example") -> WaitingChat:
     return WaitingChat(chat=chat, message=message, who=who, since=datetime(2026, 12, 27, 20, 30, tzinfo=UTC))
 
 
-class TestAssistantRings(HttpCase):
+class AssistantCase(HttpCase):
     def setUp(self) -> None:
         super().setUp()
         self.bikes = self._product("bikes", testing_address=TESTING, public_address="https://bikes.example")
@@ -55,6 +55,8 @@ class TestAssistantRings(HttpCase):
         seat.write({"launchplane_seat_product_ids": [fields.Command.set(product.ids)]})
         return seat
 
+
+class TestAssistantRings(AssistantCase):
     def _ring(self, origin: str) -> dict[str, Any]:
         response = self.url_open("/house-assistant", headers={"Origin": origin}, method="POST")  # pyright: ignore[reportUnknownMemberType]
         self.assertEqual(response.status_code, 200)
@@ -112,7 +114,12 @@ class TestAssistantRings(HttpCase):
         ring = records(self.env, AssistantRing).create([{"lane_id": self.preview.id, "rung_at": LOOKED - timedelta(minutes=1)}])
         ring._keep([waiting(4, 40), waiting(5, 50)], LOOKED)  # pyright: ignore[reportPrivateUsage]
         first = records(self.env, AssistantWait).search([("chat", "=", 4)])
-        ring._keep([waiting(4, 41)], LOOKED)  # pyright: ignore[reportPrivateUsage]
+        with patch.object(type(self.env["bus.bus"]), "_sendone") as told:
+            ring._keep([waiting(4, 41)], LOOKED)  # pyright: ignore[reportPrivateUsage]
+            told.assert_called()
+            told.reset_mock()
+            ring._keep([waiting(4, 41)], LOOKED)  # pyright: ignore[reportPrivateUsage]
+            told.assert_not_called()
         self.assertEqual((first["message"], first.exists()), (41, records(self.env, AssistantWait).search([])))
         shown = product_waits(self.bikes | self.boats)
         self.assertEqual(shown.keys(), {self.bikes.id})
@@ -157,7 +164,7 @@ class TestLooks(TransactionCase):
         self.assertEqual({(wait["ring_id"], wait["who"]) for wait in waits}, {(asleep, "Pat Example"), (busy, "Sam Example")})
 
 
-class TestWaitingChats(TransactionCase):
+class ChatCase(TransactionCase):
     def setUp(self) -> None:
         super().setUp()
         self.helper = self.env["res.partner"].create([{"name": "House Assistant"}])
@@ -182,6 +189,8 @@ class TestWaitingChats(TransactionCase):
         [(found,)] = self.env.cr.fetchall()
         return {each["chat"]: (each["message"], each["who"]) for each in found}
 
+
+class TestWaitingChats(ChatCase):
     def test_a_person_waits_until_the_assistant_really_answers(self) -> None:
         pat, sam = self.people
         asked, answered = self._chat(self.helper, pat), self._chat(self.helper, sam)
