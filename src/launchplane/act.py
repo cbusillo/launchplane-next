@@ -235,10 +235,9 @@ class Proxy(Protocol):
         command: Sequence[str] = (),
         port: int = DEFAULT_HTTP_PORT,
         *,
-        events: bool = False,
-        updated_copy: bool = False,
-        merged: bool = False,
+        data_ready: bool = False,
     ) -> None: ...
+    def check_websocket(self, container: str, port: int) -> None: ...
     def check_canonical(self, container: str, port: int, website_url: str, *, match_origin: bool) -> None: ...
     def why_control_health_fails(self, web_address: str, container: str) -> PageFailure | None: ...
     def why_web_address_fails(
@@ -2229,6 +2228,17 @@ class Lanes:
         witness.earlier_problems[key] = previous
         return replace(check, earlier_problem=previous)
 
+    # Merged data was complete before its site started, so its check can overlap the start as the copy's does. Only a clean
+    # pass by the first process counts. Anything else is checked in turn, and that answer stands.
+    def check_start(self, check: steps.Check) -> None:
+        ask = partial(self.proxy.check_instance, check.container, check.health_path, check.command, check.port)
+        if check.after_merge and check.command:
+            with suppress(CheckFailed):
+                ask(data_ready=True)
+                if not self.host.restarts(check.container):
+                    return
+        ask(data_ready=check.first_process)
+
     @observing()
     def check(self, check: steps.Check, *, with_log: bool) -> Event:
         with_log = with_log and check.quotes_log
@@ -2246,15 +2256,9 @@ class Lanes:
             if check.heartbeat:
                 self.proxy.heartbeat(check.container, check.health_path, check.port, wait=True)
             else:
-                self.proxy.check_instance(
-                    check.container,
-                    check.health_path,
-                    check.command,
-                    check.port,
-                    events=check.events,
-                    updated_copy=check.first_process,
-                    merged=check.after_merge,
-                )
+                self.check_start(check)
+            if check.events:
+                self.proxy.check_websocket(check.container, check.port)
             if check.website_url:
                 self.proxy.check_canonical(check.container, check.port, check.website_url, match_origin=check.match_origin)
             if check.first_process and (restarts := self.host.restarts(check.container)):

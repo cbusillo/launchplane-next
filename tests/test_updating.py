@@ -424,12 +424,48 @@ def test_overlay_release_checks_again_on_plain_data_before_opening(monkeypatch: 
     assert result.data_set == original
     expected = {None: Outcome.SWITCHED, "overlay": Outcome.CHECK_FAILED, "seal": Outcome.NOT_UPDATED, "plain": Outcome.CHECK_FAILED}
     assert result.outcome is expected[refuse]
-    assert len(checks) == (1 if refuse in ("overlay", "seal") else 2)
-    assert checks[0][0] != original
-    if len(checks) == 2:
-        assert checks[1][0] == original
+    on_copy, *on_plain = [data for data, _ in checks]
+    assert on_copy != original
+    assert bool(on_plain) is (refuse not in ("overlay", "seal")) and set(on_plain) <= {original}
     assert all(route == BACK_SOON for _, route in checks)
     assert (proxy.loaded_to(WEB_ADDRESS) == old) is (refuse is not None)
+
+
+@pytest.mark.parametrize(
+    ("fault", "starts_checked", "outcome"),
+    [
+        (None, [True], Outcome.SWITCHED),
+        ("refused while starting", [True, False], Outcome.SWITCHED),
+        ("started again", [True, False], Outcome.SWITCHED),
+        ("damaged", [True, False], Outcome.CHECK_FAILED),
+    ],
+)
+def test_merged_data_opens_on_a_clean_early_check_or_on_one_made_in_turn(
+    monkeypatch: pytest.MonkeyPatch, fault: str | None, starts_checked: list[bool], outcome: Outcome
+) -> None:
+    lanes, proxy, old = serving()
+    original = proxy.host.instances[old].data_set
+    proxy.host.instances[old] = proxy.host.instances[old].model_copy(update={"settings_revision": TK.settings_revision})
+    mount_release_overlays(monkeypatch, proxy)
+    check = proxy.check_instance
+    seen: list[bool] = []
+
+    def check_start(
+        container: str, health_path: str, command: Sequence[str] = (), port: int = 80, *, data_ready: bool = False
+    ) -> None:
+        check(container, health_path, command, port, data_ready=data_ready)
+        found = proxy.host.instances[container]
+        if found.generation != GENERATION or found.data_set != original:
+            return
+        seen.append(data_ready)
+        if fault == "started again":
+            proxy.host.restarted[container] = 1
+        if fault == "damaged" or (fault == "refused while starting" and data_ready):
+            raise CheckFailed("The database does not store these fields.")
+
+    monkeypatch.setattr(proxy, "check_instance", check_start)
+    result = lanes.move(BUILD_B, GENERATION, 1, first())
+    assert (seen, result.outcome) == (starts_checked, outcome)
 
 
 # A control release on the pretend host, with a barrier that keeps its receipt as the real one does.
@@ -3075,9 +3111,11 @@ def test_a_refused_candidate_returns_the_serving_version_with_its_previous_kind_
 
     check = proxy.check_instance
 
-    def fail_private_check(container: str, health_path: str, command: Sequence[str] = (), port: int = 80, **start: bool) -> None:
+    def fail_private_check(
+        container: str, health_path: str, command: Sequence[str] = (), port: int = 80, *, data_ready: bool = False
+    ) -> None:
         nonlocal cancelled
-        check(container, health_path, command, port, **start)
+        check(container, health_path, command, port, data_ready=data_ready)
         after_merge = proxy.host.instances[container].data_set == previous.data_set
         if command and (container == old or fault_state != "merged data" or after_merge):
             if fault_state == "cancelled" and container != old:
@@ -4266,9 +4304,11 @@ def test_a_takeover_cannot_pass_a_check_weaker_than_its_next_release(monkeypatch
     reach = proxy.check_instance
     asked: set[str] = set()
 
-    def record_check(container: str, health_path: str, command: Sequence[str] = (), port: int = 80, **start: bool) -> None:
+    def record_check(
+        container: str, health_path: str, command: Sequence[str] = (), port: int = 80, *, data_ready: bool = False
+    ) -> None:
         asked.add(command[2].partition("<<'CHECK'\n")[2])
-        reach(container, health_path, command, port, **start)
+        reach(container, health_path, command, port, data_ready=data_ready)
 
     monkeypatch.setattr(proxy, "check_instance", record_check)
     result = lanes.move_with_backup(
