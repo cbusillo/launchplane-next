@@ -80,10 +80,18 @@ def refresh_release_status(installed: Path, template: Path, revision: str) -> st
     return location.sub(lambda _: new[0].replace("@REVISION@", revision), current)
 
 
+def door_template(settings: Settings, revision: str) -> str:
+    nginx = Path("production/door.conf").read_text()
+    return (
+        nginx.replace("@SITE@", https_host(settings["web_base_url"]))
+        .replace("@PROXY@", settings["proxy_address"])
+        .replace("@REVISION@", revision)
+    )
+
+
 def prepare(settings: Settings, revision: str, image: str, watch_slot: str = "") -> None:
     origin = settings["web_base_url"]
-    nginx = Path("production/door.conf").read_text()
-    nginx = nginx.replace("@SITE@", https_host(origin)).replace("@PROXY@", settings["proxy_address"]).replace("@REVISION@", revision)
+    nginx = door_template(settings, revision)
     write_file(Path("private/production-sign-in.json"), json.dumps(settings))
     variables = {
         "COMPOSE_FILE": "compose.yaml:production/compose.yaml",
@@ -126,9 +134,30 @@ def render_ports(nginx: str, base: int) -> str:
     return nginx.replace("@LISTEN@", listen).replace("@WEB@", str(base + 8701)).replace("@SOCKET@", str(base + 8702))
 
 
+def render_control_door(installed_settings: Path, revision: str, proxy_port: int) -> str:
+    if not re.fullmatch(r"[0-9a-f]{40}", revision) or not 1 <= proxy_port <= 65535:
+        reason = "Supply the serving revision and the installed loopback HTTPS port."
+        raise ValueError(reason)
+    settings = read_settings(installed_settings.read_text())
+    upstream = f"https://127.0.0.1:{proxy_port}"
+    return (
+        render_ports(door_template(settings, revision), 0)
+        .replace("http://127.0.0.1:8701", upstream)
+        .replace("http://127.0.0.1:8702", upstream)
+    )
+
+
 if __name__ == "__main__":
     if sys.argv[1] == "--refresh-release-status":
         sys.stdout.write(refresh_release_status(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4]))
+        sys.exit()
+    if sys.argv[1] == "--render-control-door":
+        if len(sys.argv) != 5:
+            sys.exit("Supply the installed sign-in file, serving revision and loopback HTTPS port.")
+        try:
+            sys.stdout.write(render_control_door(Path(sys.argv[2]), sys.argv[3], int(sys.argv[4])))
+        except (OSError, *SETTINGS_ERRORS) as error:
+            sys.exit(f"Could not render the control sign-in door: {error}")
         sys.exit()
     try:
         requested_settings = read_settings(sys.argv[1])
