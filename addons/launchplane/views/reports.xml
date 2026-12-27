@@ -49,10 +49,14 @@
                                decoration-warning="site_backup and ('Last backup' in site_backup or 'No backup' in site_backup or 'failed' in site_backup)"/>
                     </p>
                     <p role="status" invisible="not site_progress or site_progress == site_release_line or (site_release_busy and site_details == site_release_request)"><field name="site_progress"/></p>
-                    <div groups="base.group_system" class="mb-3" role="status" invisible="not site_update or site_update_seen or site_release_busy or site_release == 'live' or (site_release == 'went_back' and site_update in ('Up to date', 'Checking for a new version…')) or (site_update_request and site_update_request in (site_details, site_release_request))">
+                    <div groups="base.group_system" class="mb-3" role="status" invisible="not site_update or site_update_seen or site_release_busy or (site_release == 'live' and not site_update_check) or (site_release == 'went_back' and site_update in ('Up to date', 'Checking for a new version…')) or (site_update_request and not site_update_check and site_update_request in (site_details, site_release_request))">
                         <field name="site_update" class="mb-2"/>
                         <field name="site_update_request" invisible="1"/>
-                        <button name="action_update_progress" type="object" string="Progress" invisible="not site_update_request"/>
+                        <field name="site_update_check" invisible="1"/>
+                        <div class="d-flex gap-2 flex-wrap">
+                            <button name="action_update_progress" type="object" string="Progress" invisible="not site_update_request"/>
+                            <button name="action_check_again" type="object" string="Check again" invisible="not site_update_check"/>
+                        </div>
                     </div>
                     <div groups="base.group_system" class="border rounded overflow-hidden mb-3" role="status" invisible="not site_release and not site_update_seen">
                         <div class="border-start border-3 border-primary p-3">

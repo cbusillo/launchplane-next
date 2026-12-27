@@ -168,6 +168,7 @@ class Site(models.Model):
     site_update_again = fields.Boolean(compute="_compute_update", groups="base.group_system")
     site_update_left = fields.Boolean(compute="_compute_update", groups="base.group_system")
     site_update_request = fields.Integer(compute="_compute_update", groups="base.group_system")
+    site_update_check = fields.Boolean(compute="_compute_update", groups="base.group_system")
     site_alias = fields.Char(compute="_compute_check", groups="base.group_system")
     site_keys = fields.Text(compute="_compute_check", groups="base.group_system")
     site_director = fields.Boolean(compute="_compute_check", groups="base.group_system")
@@ -276,7 +277,9 @@ class Site(models.Model):
         for site in self:
             director = bool(request and signed_in_director())
             site.site_update = "Checking for a new version…" if director else False
-            site.site_update_seen = site.site_update_again = site.site_update_left = site.site_update_request = False
+            site.site_update_seen = site.site_update_again = site.site_update_left = site.site_update_request = (
+                site.site_update_check
+            ) = False
             if director and self.env.context.get("site_update_reading") == site.id:  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
                 product = records(self.env, Product).browse(site.ids)
                 release = read_release(product)
@@ -285,6 +288,7 @@ class Site(models.Model):
                 site.site_update = describe_update(release)
                 site.site_update_seen = release.get("seen")
                 site.site_update_request = release.get("request_id")
+                site.site_update_check = bool(release.get("check"))
 
     def _visible_version(self, product: Product, snapshot: inventory.Snapshot) -> dict[str, Any]:
         check = observe(snapshot).checks.get((self.ids[0], "production"))
@@ -343,14 +347,24 @@ class Site(models.Model):
             raise UserError(describe_update(release))
         return recovery.open_form("launchplane.request", release["request_id"], "Update")
 
+    def action_check_again(self) -> dict[str, Any]:
+        cast(recovery.SiteActions, self)._check_director()  # pyright: ignore[reportPrivateUsage]
+        release = read_release(records(self.env, Product).browse(self.ids))
+        if not release.get("check"):
+            raise UserError(describe_update(release))
+        return self._ask_testing(Work.CHECK, "Check", release["check"])
+
     def action_refresh(self) -> dict[str, Any]:
         cast(recovery.SiteActions, self)._check_director()  # pyright: ignore[reportPrivateUsage]
+        return self._ask_testing(Work.REFRESH, "Refresh")
+
+    def _ask_testing(self, work: Work, title: str, build: str | None = None) -> dict[str, Any]:
         # noinspection PyProtectedMember
-        response = Moves._admit(Asked(product=str(self["name"]), lane="testing", work=Work.REFRESH))  # pyright: ignore[reportPrivateUsage]
+        response = Moves._admit(Asked(product=str(self["name"]), lane="testing", work=work, build=build))  # pyright: ignore[reportPrivateUsage]
         data = response.get_json()
         if response.status_code != HTTPStatus.ACCEPTED:
             raise UserError(data["error"])
-        return recovery.open_form("launchplane.request", data["id"], "Refresh")
+        return recovery.open_form("launchplane.request", data["id"], title)
 
     def action_restart(self) -> None:
         cast(recovery.SiteActions, self)._check_director()  # pyright: ignore[reportPrivateUsage]
