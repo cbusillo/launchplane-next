@@ -42,15 +42,13 @@ def ticket(reply: dict[str, Any], field: str) -> dict[str, Any]:
     return cast(dict[str, Any], value)
 
 
-def form(session: requests.Session, path: str, action: str, *, build: str = "") -> dict[str, str]:
+def form(session: requests.Session, path: str, action: str) -> dict[str, str]:
     reply = session.get(f"{LAUNCHPLANE_URL}{path}", timeout=30)
     reply.raise_for_status()
     page = html.document_fromstring(reply.content)
     matches = [node for node in page.forms if node.get("action") == action]
     if not matches:
         raise RuntimeError(f"Launchplane did not show the form for {action}.")
-    if build and not any(build in row.text_content() for row in matches[0].iterancestors("article", "div")):
-        raise RuntimeError("The release review did not show the expected build.")
     values = {str(name): str(value) for name, value in matches[0].form_values()}
     if not values.get("csrf_token"):
         raise RuntimeError("The review form did not identify this browser session.")
@@ -192,7 +190,11 @@ class JourneyAPI:
 
     def accept(self, review: int, build: str) -> int:
         action = f"/release-reviews/{review}/decision"
-        values = form(self.client, "/release-reviews", action, build=build)
+        shown = self.client.get(f"{LAUNCHPLANE_URL}/release-reviews/{review}", timeout=30)
+        shown.raise_for_status()
+        if build not in shown.text:
+            raise RuntimeError("The release review did not show the expected build.")
+        values = form(self.client, f"/release-reviews/{review}/accept", action)
         status, reply = self.post(action, {"csrf_token": values["csrf_token"], "decision": "accept"}, client=True)
         if status != 202 or reply.get("decision") != "accept":
             raise RuntimeError("The Client decision did not queue the release. See the receipt.")
