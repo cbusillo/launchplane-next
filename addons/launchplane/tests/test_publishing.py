@@ -726,8 +726,8 @@ class TestPublishing(TransactionCase):
     def test_a_persons_refresh_goes_before_a_check_unless_it_waits(self) -> None:
         _live, version = self._start_checking()
         self._switch("testing", version)
-        check = self._checks().ensure_one()
         refresh = self.store.admit(Asked(product="site", lane="testing", work=Work.REFRESH), self.env.uid, "refresh")
+        check = self._checks().ensure_one()
         self.assertEqual(self.store.next_up()[0].id, refresh.id)
         records(self.env, store.MoveRequest).browse(refresh.id).retry_at = datetime.now(UTC).replace(tzinfo=None) + timedelta(
             minutes=1

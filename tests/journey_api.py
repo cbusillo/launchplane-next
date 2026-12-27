@@ -149,6 +149,8 @@ class JourneyAPI:
             opened = ticket(self.wait("tested release review", number), "release_review")
             if review := opened.get("review"):
                 return oid(review)
+            if check := opened.get("check"):
+                self.wait("check on fresh data", oid(check), timeout=900)
             sleep(5)
         raise TimeoutError("The version did not pass on fresh data in time for its review.")
 

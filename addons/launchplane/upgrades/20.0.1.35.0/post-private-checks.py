@@ -11,7 +11,7 @@ def migrate(cr: Cursor, _version: str) -> None:
            AND build IS NOT NULL AND legacy_import IS NULL
            AND NOT EXISTS (
                  SELECT FROM launchplane_event event JOIN launchplane_attempt attempt ON attempt.id = event.attempt_id
-                  WHERE attempt.request_id = request.id AND event.saved_action IS NOT NULL
+                  WHERE attempt.request_id = request.id AND event.saved_action->>'web_address' IS NOT NULL
            );
 
         UPDATE launchplane_request request

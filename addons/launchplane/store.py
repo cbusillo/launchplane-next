@@ -472,14 +472,17 @@ def began(row: MoveRequest) -> datetime:
 # A version is checked once, and again when Testing or production has switched since. Age never makes a check due.
 def build_due_for_check(product: ProductRecord, description: Product) -> str | None:
     wanted = version_to_check(product, description)
-    requests = records(product.env, MoveRequest)
-    if wanted is None or requests.search_count(active_lane_request_domain(str(product.name), "testing"), limit=1):
+    active = records(product.env, MoveRequest).search(active_lane_request_domain(str(product.name), "testing"))
+    if wanted is None or active.filtered(lambda row: row.work != Work.REFRESH or row.stands != Stands.WAITING):
         return None
     build, since = wanted
     tried = checks_of(product, build).filtered(
         lambda row: row.stands in (Stands.DONE, Stands.FAILED) or (row.stands == Stands.CANCELLED and row["cancel_asked_by_id"])
     )
     return None if any(row.ended_at and row.ended_at >= since and began(row) >= since for row in tried) else build
+
+
+ENDED_WITHOUT_AN_ANSWER = (Stands.FAILED, Stands.CANCELLED, Stands.REPLACED)
 
 
 def checks_of(product: ProductRecord, build: str) -> MoveRequest:
@@ -501,9 +504,8 @@ def passed_check(
 ) -> tuple[MoveRequest, Snapshot] | None:
     since = live_since(product)
     found: list[tuple[MoveRequest, Snapshot]] = []
-    for row in checks_of(product, build).filtered(
-        lambda row: row["passed_backup_id"] and not row["passed_backup_id"].replica_problem
-    ):
+    passed = checks_of(product, build).filtered(lambda row: row["passed_backup_id"] and row.stands not in ENDED_WITHOUT_AN_ANSWER)
+    for row in passed.filtered(lambda row: not row["passed_backup_id"].replica_problem):
         snapshot = recorded_snapshot(row["passed_backup_id"])
         if (
             snapshot
@@ -829,11 +831,14 @@ class RequestStore:
 
     @staticmethod
     def matches_check(row: Backup, proof: InvitationBackup) -> bool:
-        passed = [
-            ("passed_backup_id", "=", row.id),
-            ("build", "=", proof.build),
-            ("passed_settings", "=", proof.testing_settings),
-        ]
+        passed = fields.Domain(
+            [
+                ("passed_backup_id", "=", row.id),
+                ("stands", "not in", ENDED_WITHOUT_AN_ANSWER),
+                ("build", "=", proof.build),
+                ("passed_settings", "=", proof.testing_settings),
+            ]
+        )
         return (
             proof.snapshot is not None
             and BackupFacts.model_validate(row["facts"]) == proof.snapshot.facts

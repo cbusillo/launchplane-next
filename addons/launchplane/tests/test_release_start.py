@@ -488,6 +488,11 @@ class TestReleaseStart(HttpCase):
             self.env.flush_all()
             passed["passed_backup_id"]["captured_at"] = datetime.now(UTC).replace(tzinfo=None)
             self.assertFalse(self._open(self.site)["blocked"])
+            for ended in (Stands.CANCELLED, Stands.FAILED):
+                passed.record_end(ended)
+                self._not_ready(self.site)
+            passed.record_end(Stands.DONE)
+            self.env.flush_all()
             self.assertIn("error", self._call("launchplane.product", "action_check_again", self.site.ids[0]))
 
     def _not_ready(self, product: Product) -> dict[str, Any]:
