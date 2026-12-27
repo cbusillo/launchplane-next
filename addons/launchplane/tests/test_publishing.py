@@ -690,7 +690,7 @@ class TestPublishing(TransactionCase):
         self.assertEqual((check.build, check["asked_by_id"].id, check.agent_move), (newer, False, True))
         self.assertEqual(self._checks(), check, "A check under way is enough.")
         for ended in (Stands.DONE, Stands.FAILED, Stands.CANCELLED):
-            check.record_end(ended)
+            check.record_end(ended, {"cancel_asked_by_id": self.env.uid})
             self.assertEqual(self._checks(), check, f"A {ended} check was repeated.")
         self.now = datetime.now(UTC).replace(tzinfo=None)
         self._switch("production", live)
@@ -723,14 +723,16 @@ class TestPublishing(TransactionCase):
             self._follow(git_host.Update(9, version), self._serving(version, str(moved.generation)))
             self.assertEqual(self._testing_moves()[-1:], check)
 
-    def test_a_check_waiting_for_its_next_try_lets_a_persons_refresh_go_first(self) -> None:
+    def test_a_persons_refresh_goes_before_a_check_unless_it_waits(self) -> None:
         _live, version = self._start_checking()
         self._switch("testing", version)
         check = self._checks().ensure_one()
         refresh = self.store.admit(Asked(product="site", lane="testing", work=Work.REFRESH), self.env.uid, "refresh")
-        self.assertEqual(self.store.next_up()[0].id, check.id)
-        check.retry_at = datetime.now(UTC).replace(tzinfo=None) + timedelta(minutes=1)
         self.assertEqual(self.store.next_up()[0].id, refresh.id)
+        records(self.env, store.MoveRequest).browse(refresh.id).retry_at = datetime.now(UTC).replace(tzinfo=None) + timedelta(
+            minutes=1
+        )
+        self.assertEqual(self.store.next_up()[0].id, check.id, "A refresh that waits holds up the check.")
 
     def test_a_hotfix_that_ships_the_version_ends_its_waiting_check(self) -> None:
         _live, fix = self._start_checking()
@@ -755,6 +757,22 @@ class TestPublishing(TransactionCase):
         self.store.cancel(release.ids[0], self.env.uid)
         self._follow(git_host.Update(9, self.image))
         self.assertEqual(self._testing_moves()[-1:].build, self.image, "A cancelled release still holds up newer versions.")
+
+    def test_a_releases_check_gives_way_once_a_hotfix_ships_the_version(self) -> None:
+        _live, version = self._start_checking()
+        self._switch("testing", version)
+        check = self._checks().ensure_one()
+        with (
+            patch.object(store, "has_standing_acceptance", return_value=True),
+            patch.object(git_host, "published_build", return_value=version),
+        ):
+            asked = self.store.admit(self.asked.model_copy(update={"release_changes": "Larger text"}), self.env.uid, "release")
+        self.assertEqual(asked.lane, "production")
+        with self.raises(Refused):
+            self._follow(git_host.Update(9, self.image))
+        self._switch("production", version)
+        self.assertIsNone(self.store.take_up(check.ids[0]), "A check nobody needs still holds Testing.")
+        self.assertEqual(check.stands, Stands.REPLACED)
 
     def test_one_unreadable_repository_does_not_keep_the_next_product_off_testing(self) -> None:
         from threading import Event

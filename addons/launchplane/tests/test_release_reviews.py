@@ -282,10 +282,16 @@ class TestReleaseReviews(HttpCase):
                 "stands": Stands.DONE,
                 "ended_at": datetime.now(UTC).replace(tzinfo=None),
                 "passed_backup_id": backup.id,
-                "passed_build": build,
                 "passed_settings": "testing",
             }
         )
+
+    def _awaited_check(self) -> requests.Request:
+        release = self._testing_request(BUILD, lane="production")
+        asked = Asked(product=str(self.product.name), lane="testing", work=Work.CHECK, build=BUILD)
+        invitation = self.store.invitation_check(self.env, asked, self.product.ids[0])
+        release["answer"] = {"release_review": invitation}
+        return requests.as_request(records(self.env, MoveRequest).browse(cast(int, invitation["check"])))
 
     def _running_check(self, build: str) -> MoveRequest:
         row = self._testing_request(build, requested=False)
@@ -2815,8 +2821,7 @@ class TestReleaseReviews(HttpCase):
 
     def test_a_passed_check_is_recorded_and_its_copy_deleted_without_touching_testing(self) -> None:
         self.product.description = ODOO_DESCRIPTION
-        asked = Asked(product=str(self.product.name), lane="testing", work=Work.CHECK, build=BUILD)
-        request = self.store.admit(asked, self.env.uid, "private-check")
+        request = self._awaited_check()
         row = records(self.env, MoveRequest).browse(request.id)
         host, proxy = Mock(), Mock()
         proxy.gate.fence.return_value.verdict = proxy.gate.verdict.return_value.verdict = Verdict.NONE
@@ -2842,23 +2847,20 @@ class TestReleaseReviews(HttpCase):
             patch.object(lanes, "restore_copy", side_effect=[Stopped("The home page failed."), checked, checked]) as restore,
         ):
             with cast(TestCase, self).assertRaisesRegex(Stopped, "home page failed"):
-                lanes.check_version(request, 1)
-            clean_up.side_effect = [[], ContainerHostRefused("The copy is in use."), ContainerHostRefused("The copy is in use.")]
-            with cast(TestCase, self).assertRaisesRegex(Waiting, "copy is gone"):
-                lanes.check_version(request, 1)
+                lanes.refresh(request, 1)
+            clean_up.side_effect = ContainerHostRefused("The copy is in use.")
+            with cast(TestCase, self).assertRaisesRegex(Waiting, "copy is in use"):
+                lanes.refresh(request, 1)
             self.assertFalse(row["passed_backup_id"], "A pass was recorded while its copy was still there.")
             clean_up.side_effect = None
             done.clear()
-            self.assertEqual(lanes.check_version(request, 2).outcome, Outcome.CHECKED)
+            self.assertEqual(lanes.refresh(request, 2).outcome, Outcome.CHECKED)
             self.assertTrue(restore.call_args.kwargs["private"])
-            self.assertEqual((row["passed_backup_id"], row.passed_build), (self.backup, BUILD))
+            self.assertEqual((row["passed_backup_id"], bool(row.passed_settings)), (self.backup, True))
             self.assertEqual(done[-1:], ["copy deleted"])
-            again = lanes.check_version(request, 3)
-            self.assertEqual((again.outcome, again.data_set), (Outcome.CHECKED, active.data_set))
             self.assertEqual(restore.call_count, 3)
             with (
-                patch.object(self.store, "tested_backup", return_value=None),
-                patch.object(lanes, "production_for_testing", side_effect=ContainerHostError("Production did not answer.")),
+                patch.object(lanes, "refresh_backup", side_effect=ContainerHostError("Production did not answer.")),
             ):
                 taken = self.store.take_up(request.id)
                 if taken is None:
@@ -4123,11 +4125,7 @@ class TestReleaseReviews(HttpCase):
     def test_a_testing_hold_never_stops_a_check_that_leaves_testing_alone(self) -> None:
         self.product.description = ODOO_DESCRIPTION
         set_testing_hold(self.env, self.product, True)
-        asked = Asked(product=str(self.product.name), lane="testing", work=Work.CHECK, build=BUILD)
-        wanted = self.store.invitation_check(self.env, asked, self.product.ids[0])
-        request = self.store.read(cast(int, wanted["check"]))
-        if request is None:
-            raise AssertionError("The release asked for no check.")
+        request = self._awaited_check()
         self.assertIsNotNone(self.store.take_up(request.id))
         lanes = BedLanes(Mock(), Mock(), self.store)
         active = self.production_source.model_copy(update={"lane": "testing", "build": BUILD})
@@ -4181,12 +4179,6 @@ class TestReleaseReviews(HttpCase):
         with cast(TestCase, self).assertRaises(InvitationCheck):
             invite(active, production, now)
         self.product.description = ODOO_DESCRIPTION
-        failed = self._testing_request(BUILD, requested=False)
-        failed.write({"work": Work.REFRESH, "build": False, "stands": Stands.FAILED})
-        with cast(TestCase, self).assertRaises(InvitationCheck):
-            invite(active, production, now)
-        failed.stands = Stands.CANCELLED
-        self.assertEqual(invite(active, production, now), proof)
         switched = self._testing_request(BASELINE, requested=False, lane="production")
         switched.record_end(Stands.DONE, {"release_verdict": Verdict.COMMITTED}, at=now.replace(tzinfo=None) + timedelta(minutes=1))
         with cast(TestCase, self).assertRaises(InvitationCheck):
@@ -4197,9 +4189,7 @@ class TestReleaseReviews(HttpCase):
             invite(active, production, now)
 
     def test_a_release_takes_a_new_backup_when_the_newest_is_too_old_and_restores_it_unverified(self) -> None:
-        request = self.store.admit(
-            Asked(product=self.proof.product, lane="testing", work=Work.CHECK, build=BUILD), self.env.uid, "for-a-release"
-        )
+        request = self._awaited_check()
         self.assertIsNotNone(self.store.take_up(request.id))
         witness = Witness(generation=request.generation, attempt=1)
         stale = replace(self.snapshot, created=datetime.now(UTC) - FRESHNESS - timedelta(seconds=1))

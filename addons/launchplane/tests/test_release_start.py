@@ -159,7 +159,7 @@ class TestReleaseStart(HttpCase):
         )
         backup["captured_at"] = taken.replace(tzinfo=None)
         settings = RequestStore.description(product).settings_revision_for("testing")
-        passed = {"passed_backup_id": backup.id, "passed_build": build, "passed_settings": settings}
+        passed = {"passed_backup_id": backup.id, "passed_settings": settings}
         return self._request(product, "testing", work=Work.CHECK, build=build, **passed)
 
     def _call(self, model: str, method: str, number: int, **keywords: object) -> dict[str, Any]:
@@ -471,7 +471,7 @@ class TestReleaseStart(HttpCase):
             check.record_end(Stands.FAILED)
             shown["failed"] = self._not_ready(self.site)
             self.assertEqual(shown["failed"]["site_update_request"], check.id)
-            check.stands = "cancelled"
+            check.record_end(Stands.CANCELLED, {"cancel_asked_by_id": self.env.uid})
             shown["stopped"] = self._not_ready(self.site)
             passed = self._passed(self.site, hours_ago=25)
             shown["too old"] = self._not_ready(self.site)
@@ -487,9 +487,6 @@ class TestReleaseStart(HttpCase):
             again.stands = "failed"
             self.env.flush_all()
             passed["passed_backup_id"]["captured_at"] = datetime.now(UTC).replace(tzinfo=None)
-            self._not_ready(self.site)
-            again.stands = "cancelled"
-            self.env.flush_all()
             self.assertFalse(self._open(self.site)["blocked"])
             self.assertIn("error", self._call("launchplane.product", "action_check_again", self.site.ids[0]))
 

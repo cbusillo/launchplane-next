@@ -1486,35 +1486,11 @@ class BedLanes(Lanes):
                 ) from cleanup_error
             if not retired and isinstance(error, RefreshWaiting):
                 raise Waiting(str(error)) from error
+            unread = isinstance(error, (ContainerHostError, ProxyError)) and not isinstance(error, ContainerHostRefused)
+            if retired and unread and request.work is Work.CHECK:
+                # Its copy is gone, so a newer version or a fix may reach Testing before the next try.
+                raise RefreshWaiting(str(error), "Testing operator") from error
             raise
-
-    # The version is tried on a private copy of live data that is then deleted. Testing keeps its data and its visitors.
-    @override
-    def check_version(self, request: Request, attempt: int, witness: Witness = NOBODY) -> MoveResult:
-        try:
-            if self.delete_private_copy(request, attempt, witness) and (passed := self.passed_already(request)):
-                return passed
-            return self.refresh(request, attempt, witness)
-        except (ContainerHostError, ProxyError) as error:
-            if isinstance(error, ContainerHostRefused):
-                raise
-            # Nothing of the copy is left, so a newer version or a fix may reach Testing before the next try.
-            raise RefreshWaiting(str(error), "Testing operator") from error
-
-    # The check stays open until its copy is gone, so none is left behind.
-    def delete_private_copy(self, request: Request, attempt: int, witness: Witness) -> bool:
-        try:
-            return self.retire_refresh_candidate(request, attempt, witness)
-        except (Stopped, ContainerHostError, ProxyError) as error:
-            wait = NeedsOperator if isinstance(error, NeedsOperator) else Waiting
-            raise wait(f"Could not confirm that the checked copy is gone. {error}") from error
-
-    def passed_already(self, request: Request) -> MoveResult | None:
-        testing = self.read(Scope(lane=(request.product, request.lane), storage=False)).lane(request.product, request.lane)
-        if request.product_id is None or request.build is None or testing.active is None:
-            return None
-        proof = self.tested_proof(testing, request.product_id, request.build, datetime.now(UTC))
-        return unmoved(testing).model_copy(update={"outcome": Outcome.CHECKED}) if proof else None
 
     def retire_refresh_candidate(self, request: Request, attempt: int, witness: Witness) -> bool:
         lane = (request.product, request.lane, request.generation, attempt)
@@ -1569,11 +1545,11 @@ class BedLanes(Lanes):
                 if cancelled is not None:
                     cancelled.put_back.data_sets_kept = [name for name in cancelled.put_back.data_sets_kept if name not in removed]
         if result.outcome == Outcome.CHECKED and replica is not None:
-            if not self.delete_private_copy(request, attempt, witness):
+            if not self.retire_refresh_candidate(request, attempt, witness):
                 raise Waiting("The check was stopped before its copy was gone.")
-            self.store.record_pass(request, replica, target.build, target.settings_revision)
+            self.store.record_pass(request, replica, target.settings_revision)
         if result.outcome == Outcome.SWITCHED:
-            self.confirm_refresh(request, result, witness, target.settings_revision)
+            self.confirm_refresh(request, result, witness)
         return result
 
     def refresh_backup(self, request: Request, description: Product, witness: Witness) -> Snapshot:
@@ -1644,7 +1620,7 @@ class BedLanes(Lanes):
                 f"Testing serves its new data. Displaced data set {name} could not be retired or secured: {error}"
             ) from error
 
-    def confirm_refresh(self, request: Request, result: MoveResult, witness: Witness, settings: str | None) -> None:
+    def confirm_refresh(self, request: Request, result: MoveResult, witness: Witness) -> None:
         lane = self.scratch.read_for_move((request.product, request.lane))
         pair = next((each for each in lane.data_sets if each.data_set == result.data_set), None)
         if pair is None or pair.generation != request.generation or request.product_id is None:
@@ -1660,7 +1636,7 @@ class BedLanes(Lanes):
             raise Stopped("The replica that supplied the testing copy no longer has a verified receipt.")
         self.finish_displaced(request, result, witness)
         if request.legacy_import is None:
-            self.store.record_pass(request, replica, result.build, settings)
+            self.store.checked_replica(request.product_id, replica)
 
     def backup_for_refresh(self, request: Request, witness: Witness) -> Snapshot:
         registration = request.product_id
@@ -1674,12 +1650,9 @@ class BedLanes(Lanes):
         at = datetime.now(UTC)
         production = self.production_for_testing(request.product)
         with self.production_pbs(request.product) as guest:
+            archives = guest.restorable_archives(registration)
             since = self.store.live_since(registration)
-            found = [
-                copy
-                for copy in guest.restorable_archives(registration)
-                if copy.is_from_production(production) and (since is None or copy.created >= since)
-            ]
+            found = [copy for copy in archives if copy.is_from_production(production) and (since is None or copy.created >= since)]
             copies = [copy for copy in found if not copy.needs_refresh_at(at)]
             for copy in copies:
                 self.store.record_replica(registration, copy)
@@ -1690,8 +1663,10 @@ class BedLanes(Lanes):
                 return recheck
             if any(copy.facts.generation == request.generation for copy in copies):
                 raise Stopped("The backup taken for this request failed its restore. Ask again to take another.")
-            if any(copy.facts.generation == request.generation for copy in found):
-                raise Stopped("The backup taken for this request is more than 24 hours old. Ask again to take another.")
+            if any(copy.facts.generation == request.generation for copy in archives):
+                raise Stopped(
+                    "The backup taken for this request is too old or from before production changed. Ask again to take another."
+                )
             self.request_refresh_archive(request, production, guest, witness)
         raise RefreshWaiting("Waiting for a new production backup. Testing still serves its previous data.", "Storage operator")
 

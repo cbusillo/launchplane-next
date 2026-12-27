@@ -1908,9 +1908,6 @@ class Lanes:
     def refresh(self, request: Request, attempt: int, witness: Witness = NOBODY) -> MoveResult:
         raise Stopped("No backup storage is configured for testing refresh.")
 
-    def check_version(self, request: Request, attempt: int, witness: Witness = NOBODY) -> MoveResult:
-        raise Stopped("No backup storage is configured to check a version on fresh data.")
-
     # The gate is a command in the proxy's container, so a proxy that is absent or stopped is started before a move asks.
     def gate(self, by: Witness = NOBODY) -> AskedGate:
         if not self.proxy.is_running():

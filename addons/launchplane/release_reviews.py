@@ -1021,7 +1021,7 @@ def completed(model: MoveRequest, product: Product, lane: str, generation: str) 
 
 
 def checked_at(review: ReleaseReview) -> object:
-    passed = [("passed_backup_id", "=", review.sudo()["backup_id"].id or 0), ("passed_build", "=", review.build)]
+    passed = [("passed_backup_id", "=", review.sudo()["backup_id"].id or 0), ("build", "=", review.build)]
     return records(review.env(su=True), MoveRequest).search(passed, order="id desc", limit=1).ended_at
 
 

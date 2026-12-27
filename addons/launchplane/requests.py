@@ -191,9 +191,8 @@ class MoveRequest(models.Model):
     testing_settings_move = fields.Boolean(readonly=True, copy=False)
     displaced_data_set = fields.Char(readonly=True)
     accepted_backup_id = fields.Many2one("launchplane.backup", readonly=True, ondelete="restrict")
-    # The version that passed on a copy of this backup, with the settings Testing had then.
+    # What a version's check passed on: this backup, with the settings Testing had then.
     passed_backup_id = fields.Many2one("launchplane.backup", readonly=True, ondelete="restrict", copy=False)
-    passed_build = fields.Char(readonly=True, copy=False)
     passed_settings = fields.Char(readonly=True, copy=False)
     release_changes = fields.Text(compute="_compute_diagnostics")
     saved_release_changes = fields.Text(groups=".", copy=False)
@@ -531,12 +530,19 @@ def is_disposable_copy_operation(work: Work | str, lane: str) -> bool:
     return (work == Work.REFRESH and lane == "testing") or (work == Work.RETIRE and is_routine_lane(lane))
 
 
-# Whether a release still waits for this check, read from the open releases so nothing outlives them.
+# Whether a release that can still open waits for this check, read from the releases so nothing outlives them.
 def is_check_awaited(row: MoveRequest) -> bool:
+    from .release_reviews import is_request_open, opening_refusal
+
     releases = records(row.env(su=True), MoveRequest).search(
         [("product_id", "=", row["product_id"].id), ("build", "=", row.build), ("saved_release_changes", "!=", False)]
     )
-    return any(is_unopened_release(release) or invitation_check(release).ids == row.ids for release in releases)
+    return any(
+        invitation_check(release).ids == row.ids
+        and not opening_refusal(release, release["product_id"])
+        and (is_unopened_release(release) or is_request_open(release))
+        for release in releases
+    )
 
 
 def release_bound(row: MoveRequest) -> bool:
