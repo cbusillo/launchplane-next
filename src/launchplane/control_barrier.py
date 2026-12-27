@@ -286,12 +286,12 @@ class ControlWriteBarrier:
         if current is None or (current[0] and not allow_open):
             raise BarrierUnproven(reason)
         opened, proof, position = current
-        if proof != receipt.proof and not self.proves_restart(receipt, opened, proof, position):
+        if proof != receipt.proof and not self.proves_restart(receipt, proof, position, opened=opened):
             raise BarrierUnproven(reason)
         return receipt, opened
 
     @staticmethod
-    def proves_restart(receipt: BarrierReceipt, opened: bool, proof: Proof, position: FencePosition) -> bool:
+    def proves_restart(receipt: BarrierReceipt, proof: Proof, position: FencePosition, *, opened: bool) -> bool:
         saved = receipt.proof
         return (
             not opened
