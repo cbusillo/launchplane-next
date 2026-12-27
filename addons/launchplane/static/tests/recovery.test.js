@@ -157,7 +157,7 @@ test("a release under way shows each step as soon as it is recorded", async () =
             ? { id: 1, site_check: "Up · Checked 3:00 PM ET" }
             : { id: 1, site_update: "Up to date", site_update_seen: false, site_update_request: 0 }];
     });
-    Object.assign(MockServer.env["launchplane.product"][0], { site_release: "going", site_release_line: line, site_release_request: 9, site_release_busy: true });
+    Site._records = [{ ...Site._records[0], site_release: "going", site_release_line: line, site_release_request: 9, site_release_busy: true }];
     await mountView({
         type: "form", resModel: "launchplane.product", resId: 1,
         arch: arch.replace("</form>", /* language=XML */ `<field name="site_release"/><field name="site_release_line"/><field name="site_release_changes"/>
@@ -166,6 +166,6 @@ test("a release under way shows each step as soon as it is recorded", async () =
     await advanceTime(1_000);
     expect(".o_field_widget[name=site_release_line]").toHaveText(line);
     line = "Live since 3:01 PM ET.";
-    MockServer.env["bus.bus"]._sendone(getService("bus_service").addChannel ? "broadcast" : "", "launchplane.progress", [9]);
+    MockServer.env["bus.bus"]._sendone("broadcast", "launchplane.progress", [9]);
     await waitFor(`.o_field_widget[name=site_release_line]:contains("${line}")`);
 });

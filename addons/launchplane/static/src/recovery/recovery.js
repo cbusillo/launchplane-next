@@ -195,9 +195,12 @@ class WorkForm extends FormController {
             }
             const [release] = await orm.silent.read("launchplane.product", [id], RELEASE_FIELDS);
             delete release.id;
-            if (release.site_release_request !== this.model.root.data.site_release_request) {
+            const { site_release_request, site_release_busy } = this.model.root.data;
+            // The other lines still tell the last step. The servers answer for them next.
+            if (release.site_release_request !== site_release_request || release.site_release_busy !== site_release_busy) {
                 update.values = {};
                 show(id, { site_update: "", site_update_seen: false, site_update_request: 0 });
+                show(id, { site_progress: "" });
             }
             show(id, release);
         };
