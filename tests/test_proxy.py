@@ -832,7 +832,8 @@ def test_live_updates_slower_than_the_page_keep_their_whole_deadline() -> None:
 
 
 def test_a_stalled_probe_beside_the_page_does_not_spend_the_live_updates_deadline() -> None:
-    assert SiteBesideItsPage(30, (31, 999), probe_seconds=25).seconds_to_pass() > 30
+    site = SiteBesideItsPage(30, (31, 999), probe_seconds=25)
+    assert site.seconds_to_pass() > site.page_done
 
 
 def test_live_updates_that_never_answer_fail_at_their_own_deadline() -> None:
