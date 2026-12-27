@@ -352,7 +352,6 @@ def owns_disposable_request(env: api.Environment, row: MoveRequest) -> bool:
         and not is_control(str(row.product), str(row.lane))
         and row["asked_by_id"].id == env.uid
         and not release_bound(row)
-        and (row.agent_move or row.work != Work.REFRESH)
     )
 
 

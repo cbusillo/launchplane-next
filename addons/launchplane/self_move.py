@@ -1215,7 +1215,8 @@ class BedLanes(Lanes):
         ):
             raise Stopped("Production changed since the release was reviewed.")
         self.require_release_close(self.store.release_permission(generation, starting=not resuming))
-        if not (resuming or accepted.temporary_hotfix) and isinstance(invitation, InvitationBackup) and not invitation.snapshot:
+        untested = isinstance(invitation, InvitationBackup) and not (invitation.snapshot or resuming or accepted.temporary_hotfix)
+        if untested and not accepted.retry:
             raise Stopped("This version has not passed on Testing with fresh production data. Request the release again.")
         stateless = isinstance(invitation, WebsiteInvitation) or (accepted.rollback and accepted.description.guest_backup_only)
         if stateless and not accepted.first_production and not (accepted.settings_change and accepted.description.odoo):
@@ -1232,7 +1233,7 @@ class BedLanes(Lanes):
         self.require_release_window(generation)
         check_host_backup()
         proof = invitation
-        if isinstance(invitation, InvitationBackup) and invitation.snapshot is not None:
+        if isinstance(invitation, InvitationBackup) and (invitation.snapshot is not None or untested):
             proof = self.require_tested_release(
                 invitation,
                 retry_generation=generation if accepted.retry else None,
@@ -1286,8 +1287,10 @@ class BedLanes(Lanes):
         return proof
 
     def require_invitation_backup(self, proof: InvitationBackup) -> None:
-        if proof.snapshot is not None and (
-            proof.snapshot.needs_refresh_at(proof.invited_at) or not self.store.can_use_replica(proof.registration, proof.snapshot)
+        if (
+            proof.snapshot is None
+            or proof.snapshot.needs_refresh_at(proof.invited_at)
+            or not self.store.can_use_replica(proof.registration, proof.snapshot)
         ):
             raise RefreshWaiting("The invitation's tested backup is no longer verified.", "Storage operator")
 

@@ -1526,6 +1526,7 @@ class RequestStore:
         if lane.hold_since:
             resume = "request the release again" if re_request_release else "request a testing refresh"
             return {"waiting": f"Staff testing. Clear the hold and {resume}.", "next_actor": "Tester"}
+        # A refresh somebody already asked for serves the release too, and stays theirs.
         pending = records(env, MoveRequest).search(
             [
                 ("product_id", "=", registration),
@@ -1537,11 +1538,6 @@ class RequestStore:
             limit=1,
         )
         if pending:
-            # The release uses a Seat's refresh as it is, and from then on the Seat cannot cancel it.
-            if pending.agent_move:
-                pending.agent_move = False
-                if pending.stands == Stands.WAITING:
-                    pending.write(CLEAR_RELEASE_WINDOW | {"retry_at": False})
             return {
                 "refresh": pending.ids[0],
                 "waiting": f"Waiting for testing refresh request {pending.id}.",
