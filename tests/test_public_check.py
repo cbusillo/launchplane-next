@@ -193,6 +193,7 @@ def test_mixed_dns_answer_refuses_the_entire_destination(private: str) -> None:
         ("https://launchplane.example", "preview-7.shop.launchplane.example"),
         ("http://launchplane.example:8701", None),
         ("https://control.test", None),
+        ("https://[", None),
         ("", None),
     ],
 )
