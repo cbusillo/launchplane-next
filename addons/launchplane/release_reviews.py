@@ -114,6 +114,7 @@ RELEASE_INPUT = "Choose Accept, Release now, or Reject. Enter a reason for Relea
 REVIEW_CLIENT_CHANGED = "The product's Client review changed. Request a new release review."
 CLIENT_CHANGED = "Ask again for a release to the product's current Client."
 HOTFIX_LIVE = "This temporary hotfix has already shipped. Choose Accept or Reject."
+HOTFIX_WITHOUT_FALLBACK = "No earlier version. The fix stays live. The Director reviews your answer."
 _logger = logging.getLogger(__name__)
 
 
@@ -1707,6 +1708,8 @@ def ended_line(review: ReleaseReview, move: MoveRequest) -> str:
 
 def release_outcome(review: ReleaseReview, move: MoveRequest) -> str:
     if rejected_hotfix_without_rollback(review, move):
+        if review._is_current():  # pyright: ignore[reportPrivateUsage]
+            return HOTFIX_WITHOUT_FALLBACK
         return "No earlier version was available."
     if not move or (review.decision == "reject" and not move["rollback_to_id"]):
         return ""
@@ -1798,6 +1801,7 @@ def render_review(*, number: int | None = None, reply: Reply | None = None) -> h
         "requests": {number: move.id for number, move in decided.items()},
         "retry_rejections": {row.id for row in shown if can_retry_rejection(row, current.env.uid)},
         "hotfixes_without_fallback": {row.id for row in pending if row.temporary_hotfix and hotfix_without_fallback(row)},
+        "hotfix_without_fallback_note": HOTFIX_WITHOUT_FALLBACK,
         "undo_rejections": {row.id for row in shown if can_undo_rejection(row, current.env.uid)},
         "refusals": refusals,
         "reject_refusals": {

@@ -311,8 +311,8 @@ def save_hotfix_rejection(
             original,
             requester["partner_id"],
             requester,
-            Markup('<p>%s: %s</p><p>%s</p><p>%s <a href="/odoo/launchplane-requests/%s">Open request</a></p>')
-            % (original["product_id"].display_name, "The Client rejected the urgent fix.", reason, KEEPS_HOTFIX, original.id),
+            Markup('<p>%s rejected the fix for %s.</p><p>%s</p><p>%s <a href="/odoo/launchplane-requests/%s">Open request</a></p>')
+            % (hotfix["decided_by_id"].name, original["product_id"].display_name, reason, KEEPS_HOTFIX, original.id),
             private=True,
         )
     return hotfix
