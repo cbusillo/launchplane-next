@@ -1,7 +1,8 @@
 from odoo.sql_db import Cursor
 
 
-# A release's refresh that has not reached its switch would replace what people entered on Testing, so it becomes a check.
+# A release's refresh would replace what people entered on Testing, so it becomes a check. One whose present attempt may
+# already have sent its switch finishes as a refresh. A waiting one put its switch off.
 def migrate(cr: Cursor, _version: str) -> None:
     cr.execute(  # pyright: ignore[reportUnknownMemberType]
         """
@@ -9,9 +10,12 @@ def migrate(cr: Cursor, _version: str) -> None:
            SET work = 'checking'
          WHERE work = 'refreshing' AND stands IN ('waiting', 'working') AND lane = 'testing'
            AND build IS NOT NULL AND legacy_import IS NULL
-           AND NOT EXISTS (
-                 SELECT FROM launchplane_event event JOIN launchplane_attempt attempt ON attempt.id = event.attempt_id
-                  WHERE attempt.request_id = request.id AND event.saved_action->>'web_address' IS NOT NULL
+           AND (
+                 stands = 'waiting' OR NOT EXISTS (
+                       SELECT FROM launchplane_event event
+                        WHERE event.attempt_id = (SELECT max(id) FROM launchplane_attempt WHERE request_id = request.id)
+                          AND event.saved_action->>'web_address' IS NOT NULL
+                 )
            );
 
         UPDATE launchplane_request request
