@@ -17,6 +17,7 @@ from launchplane.worker import NOT_A_SUCCESS
 
 from .boundary import process_secrets
 from .description import product_description
+from .reports import Product as ProductRecord
 from .requests import MoveRequest, records
 from .reviews import review_lock
 from .store import RequestStore, active_lane_request_domain, is_host_control_request, lock_lane, lock_requests
@@ -25,9 +26,38 @@ from .store import RequestStore, active_lane_request_domain, is_host_control_req
 class ControlRequest(NamedTuple):
     number: int
     generation: str
+    build: str
     registration: int
     description: Product
     earlier: Product
+
+
+def active_control_request(env: api.Environment, product: ProductRecord) -> MoveRequest:
+    review_lock(product)
+    lock_lane(env, PRODUCT, "production")
+    active = records(env, MoveRequest).search(active_lane_request_domain(PRODUCT, "production"))
+    lock_requests(active)
+    return active
+
+
+def prepared_request(store: RequestStore, active: MoveRequest, original: RunningInstance, registration: int) -> ControlRequest:
+    if (
+        len(active) != 1
+        or not is_host_control_request(active)
+        or active.release_original != original.container
+        or active.accepted_build != active.build
+        or not DIGEST.fullmatch(str(active.accepted_build).partition("@")[2])
+    ):
+        reason = "Finish the existing production request before starting another control release."
+        raise Refused(reason)
+    return ControlRequest(
+        active.ids[0],
+        str(active.generation),
+        str(active.accepted_build),
+        registration,
+        product_description(active["accepted_description"]),
+        store.released_product(original, registration),
+    )
 
 
 def begin_control_request(
@@ -39,22 +69,15 @@ def begin_control_request(
         raise Refused(reason)
     store.gate.refuse(build)
     product = store.registration(env, PRODUCT)
-    review_lock(product)
-    lock_lane(env, PRODUCT, lane)
+    active = active_control_request(env, product)
     registration = product.ids[0]
-    earlier = store.released_product(original, registration)
-    active = records(env, MoveRequest).search(active_lane_request_domain(PRODUCT, lane))
-    lock_requests(active)
     if active:
-        if (
-            len(active) != 1
-            or not is_host_control_request(active)
-            or (active.build, active.run, active.release_original) != (build, str(run), original.container)
-        ):
+        request = prepared_request(store, active, original, registration)
+        if (request.build, active.run) != (build, str(run)):
             reason = "Finish the existing production request before starting another control release."
             raise Refused(reason)
-        description = product_description(active["accepted_description"])
-        return ControlRequest(active.ids[0], str(active.generation), registration, description, earlier)
+        return request
+    earlier = store.released_product(original, registration)
     Lanes.require_release_close(store.control_standing_refusal(product) or store.hold_refusal(product))
     description = store.with_production_release_settings(env, registration, store.description(product))
     asked = Asked(product=PRODUCT, lane=lane, work=Work.MOVE, build=build, run=run)
@@ -68,7 +91,23 @@ def begin_control_request(
             "release_original": original.container,
         }
     )
-    return ControlRequest(row.ids[0], str(row.generation), registration, description, earlier)
+    return ControlRequest(row.ids[0], str(row.generation), build, registration, description, earlier)
+
+
+def recover_control_request(store: RequestStore, env: api.Environment, original: RunningInstance) -> ControlRequest | str | None:
+    if (original.product, original.lane) != (PRODUCT, "production"):
+        reason = "The saved control request needs its earlier production instance."
+        raise Refused(reason)
+    product = store.registration(env, PRODUCT)
+    active = active_control_request(env, product)
+    if not active:
+        return None
+    if len(active) == 1 and is_host_control_request(active) and active.release_original != original.container:
+        reason = "The host release record is missing and the route no longer names the earlier control build."
+        active.write({"error": reason, "waiting_for": "Control administrator"})
+        return reason
+    registration = product.ids[0]
+    return prepared_request(store, active, original, registration)
 
 
 def control_request(env: api.Environment, generation: str) -> MoveRequest:
@@ -123,9 +162,7 @@ def finish_control_request(
             reason = "This request already records a different control release result."
             raise Refused(reason)
         return row.ids[0]
-    stands = Stands.CANCELLED if verdict is Verdict.ABANDONED else Stands.DONE
-    if stands is Stands.DONE and move.outcome in NOT_A_SUCCESS:
-        stands = Stands.FAILED
+    stands = Stands.FAILED if move.outcome in NOT_A_SUCCESS else Stands.DONE
     row.record_end(
         stands,
         {
@@ -141,15 +178,22 @@ def finish_control_request(
 
 def host_request(env: api.Environment, action: str, data: dict[str, JsonValue]) -> JsonValue:
     store = RequestStore(env.registry, Gate(process_secrets), default=True)
-    if action == "begin":
+    if action in ("begin", "recover"):
         original = RunningInstance.model_validate(data["original"])
-        build = TypeAdapter(str).validate_python(data["build"])
-        run = TypeAdapter(int).validate_python(data["run"], strict=True)
-        request = begin_control_request(store, env, original, build, run)
+        if action == "begin":
+            build = TypeAdapter(str).validate_python(data["build"])
+            run = TypeAdapter(int).validate_python(data["run"], strict=True)
+            request = begin_control_request(store, env, original, build, run)
+        else:
+            request = recover_control_request(store, env, original)
+            if request is None:
+                return {}
+            if isinstance(request, str):
+                return {"blocked": request}
         handoff = ControlHandoff(
             generation=request.generation,
             working_image=TypeAdapter(str).validate_python(data["working_image"]),
-            build=build,
+            build=request.build,
             original=original,
             original_product=request.earlier,
             description=request.description,

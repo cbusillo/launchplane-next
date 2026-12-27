@@ -16,11 +16,11 @@ from launchplane.act import Cancelled, CouldNotPutBack, Lanes, NeedsOperator, Re
 from launchplane.container_host import ANSWER_TIMEOUT_SECONDS, DOCKER_API_VERSION, ContainerHost
 from launchplane.control_barrier import BarrierUnproven, ControlDoor, loopback_proxy
 from launchplane.control_handoff import ControlHandoff, FinishedControlMove, PendingControlMove
-from launchplane.control_move import ControlResult
+from launchplane.control_move import ControlBackupState, ControlResult
 from launchplane.control_release import PRODUCT, save_control_file
 from launchplane.docker_answers import NO_REPLY, ContainerHostError, ContainerHostRefused
 from launchplane.guest_backup import GuestBackup, GuestBinding
-from launchplane.instance import InstanceState, LaneReading, RunningInstance, Verdict, web_address_of
+from launchplane.instance import InstanceState, LaneReading, RunningInstance, Verdict, new_generation, web_address_of
 from launchplane.judge import is_loaded_as_written
 from launchplane.odoo import SERVER
 from launchplane.proxy import PROXY_NAME, ProxyError, TraefikProxy
@@ -114,28 +114,57 @@ def check_publication(host: ContainerHost, publication: Publication) -> None:
         raise Stopped(reason)
 
 
-def prepare(control: InstalledControl, publication: Publication, serving_revision: str) -> None:
+def prepare(control: InstalledControl, publication: Publication | None, serving_revision: str) -> None:
     if STATE.exists():
         reason = "The control site already has a release to resume."
         raise Stopped(reason)
-    original = control.serving()
+    try:
+        original = control.serving()
+    except Waiting as error:
+        if publication is None:
+            reason = "The host record is missing and the earlier control route is not open."
+            raise NeedsOperator(reason) from error
+        raise
     container = control.host.find_container(original.container)
     image = container.image if container is not None else None
     if image is None or image.labels.get("org.opencontainers.image.revision") != serving_revision:
         reason = "The working control build changed after qualification."
         raise Stopped(reason)
-    check_publication(control.host, publication)
     original_facts: dict[str, JsonValue] = original.model_dump(mode="json")
     original_facts.update(settings_revision=original.settings_revision, size_mark=original.size_mark, events=original.events)
     payload: dict[str, JsonValue] = {
         "original": original_facts,
-        "build": publication.build,
-        "run": publication.run,
         "working_image": image.id,
         "hostname": control.door.hostname,
     }
-    received = control.request(original.container, "begin", payload)
+    if publication is None:
+        received = control.request(original.container, "recover", payload)
+        if not received:
+            return
+        if received.get("blocked"):
+            reason = "The control administrator needs to reconcile the missing host record with the serving release."
+            raise NeedsOperator(reason)
+    else:
+        check_publication(control.host, publication)
+        received = control.request(original.container, "begin", payload | {"build": publication.build, "run": publication.run})
     handoff = ControlHandoff.model_validate(received["handoff"])
+    if publication is None:
+        gate = control.proxy.gate
+        if gate.verdict(ADDRESS, handoff.generation).verdict not in (Verdict.NONE, Verdict.ABANDONED):
+            reason = "The saved control release has already switched. Its host record is needed to finish it safely."
+            control.request(
+                original.container, "wait", {"generation": handoff.generation, "reason": reason, "actor": "Control administrator"}
+            )
+            raise NeedsOperator(reason)
+        handoff = handoff.model_copy(
+            update={
+                "attempt": gate.recovery_attempt(ADDRESS, handoff.generation),
+                "backup": ControlBackupState(capture=new_generation()),
+            }
+        )
+        sys.stdout.write(
+            f"Recovered control request {received['request']} for {handoff.build}. Ask again for another build when it ends.\n"
+        )
     save_control_file(STATE, handoff.model_dump_json())
     sys.stdout.write(f"Control release request {received['request']} is saved.\n")
 
@@ -209,25 +238,33 @@ def resume(control: InstalledControl) -> int:
         except (Stopped, Cancelled, ContainerHostRefused) as error:
             terminal_stop(control, pending, error)
             result, verdict = pending.move(lanes, witness, permission=permission)
+        value = record_result(control, handoff.generation, result, verdict)
+        if value["request"] is None:
+            move = result.move.model_copy(update={"outcome": Outcome.NOT_UPDATED})
+            pending.save(pending.handoff.model_copy(update={"finished": FinishedControlMove(move)}))
+            if lanes.abandon(*LANE, handoff.generation) is not None:
+                reason = "The control gate changed while recording the cancelled request. Read its route and gate."
+                raise NeedsOperator(reason)
+            result, verdict = pending.move(lanes, witness, permission=permission)
+            value = record_result(control, handoff.generation, result, verdict)
     except HOST_RETRY as error:
         record_wait(control, handoff.generation, error)
         raise
-    try:
-        serving = control.serving()
-        value = control.request(
-            serving.container,
-            "finish",
-            {
-                "generation": handoff.generation,
-                "result": TypeAdapter(ControlResult).dump_python(result, mode="json"),
-                "verdict": verdict,
-            },
-        )
-    except ContainerHostRefused as error:
-        raise Waiting(str(error)) from error
     STATE.unlink()
     sys.stdout.write(f"Control release request {value['request']}: {result.move.outcome}.\n")
     return int(result.move.outcome in NOT_A_SUCCESS)
+
+
+def record_result(control: InstalledControl, generation: str, result: ControlResult, verdict: Verdict) -> dict[str, JsonValue]:
+    try:
+        serving = control.serving()
+        return control.request(
+            serving.container,
+            "finish",
+            {"generation": generation, "result": TypeAdapter(ControlResult).dump_python(result, mode="json"), "verdict": verdict},
+        )
+    except ContainerHostRefused as error:
+        raise Waiting(str(error)) from error
 
 
 def next_action(error: Exception) -> tuple[bool, str]:
@@ -295,6 +332,7 @@ def main() -> None:
     stage.add_argument("run", type=int)
     stage.add_argument("attempt", type=int)
     stage.add_argument("build")
+    commands.add_parser("recover").add_argument("serving")
     commands.add_parser("resume")
     args = parser.parse_args()
     if args.action == "resume" and not STATE.exists():
@@ -309,7 +347,7 @@ def main() -> None:
         host = connected
         run_entry(connected, args)
     except (BarrierUnproven, Stopped, CouldNotPutBack, OSError, ValueError, *HOST_RETRY) as error:
-        retry, actor = next_action(error)
+        retry, actor = next_action(error) if args.action == "resume" else (False, "Control administrator")
         sys.stderr.write(f"{journal_reason(error, args.action)} Next actor is {actor}.\n")
         raise SystemExit(EX_TEMPFAIL if retry else 1) from None
     finally:
@@ -321,6 +359,9 @@ def run_entry(host: ContainerHost, args: argparse.Namespace) -> None:
     control = installed_control(host, resuming=args.action == "resume")
     if args.action == "resume":
         raise SystemExit(resume(control))
+    if args.action == "recover":
+        prepare(control, None, args.serving)
+        return
     publication = Publication(revision=args.revision, run=args.run, attempt=args.attempt, build=args.build)
     if not re.fullmatch(r"[0-9a-f]{40}", publication.revision):
         reason = "Supply the full qualified control revision."

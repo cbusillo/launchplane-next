@@ -9,10 +9,14 @@ from requests import Timeout
 from launchplane import control_entry
 from launchplane.act import Cancelled, NeedsOperator, RefreshWaiting, Stopped, Waiting
 from launchplane.control_entry import Publication, check_publication
+from launchplane.control_handoff import ControlHandoff, FinishedControlMove
+from launchplane.control_move import ControlResult
 from launchplane.docker_answers import ContainerHostRefused
+from launchplane.instance import InstanceState, RunningInstance, Verdict
+from launchplane.product import Product
 from launchplane.proxy import ProxyError
 from launchplane.record import RELEASE_HELD
-from launchplane.steps import PutBack
+from launchplane.steps import MoveResult, Outcome, PutBack
 
 
 def test_control_candidate_must_match_its_qualified_workflow_attempt() -> None:
@@ -29,6 +33,54 @@ def test_control_candidate_must_match_its_qualified_workflow_attempt() -> None:
 
     image.labels["launchplane.run-attempt"] = str(publication.attempt)
     check_publication(host, publication)
+
+
+@pytest.mark.parametrize("verdict", [Verdict.NONE, Verdict.COMMITTED])
+def test_a_lost_control_file_can_only_resume_before_the_switch(tmp_path: Path, verdict: Verdict) -> None:
+    state = tmp_path / "control-release.json"
+    working_image = "sha256:" + "a" * 64
+    original = RunningInstance(
+        product="launchplane",
+        lane="production",
+        build="control:earlier",
+        container="earlier",
+        state=InstanceState.RUNNING,
+        networks=(),
+    )
+    handoff = ControlHandoff(
+        generation="fixture-generation",
+        working_image=working_image,
+        build="control:qualified",
+        original=original,
+        original_product=Product(),
+        description=Product(),
+        registration=1,
+        hostname="example.invalid",
+    )
+    control = Mock()
+    revision = "a" * 40
+    control.serving.return_value = original
+    control.host.find_container.return_value.image = Mock(
+        id=working_image,
+        labels={"org.opencontainers.image.revision": revision},
+    )
+    control.request.return_value = {"handoff": handoff.model_dump(mode="json"), "request": 42}
+    control.proxy.gate.verdict.return_value.verdict = verdict
+    last_attempt = 7
+    control.proxy.gate.recovery_attempt.return_value = last_attempt
+    with patch.object(control_entry, "STATE", state), patch.object(control_entry, "check_publication") as qualify:
+        if verdict is Verdict.COMMITTED:
+            with pytest.raises(NeedsOperator, match="has already switched"):
+                control_entry.prepare(control, None, revision)
+            assert not state.exists()
+        else:
+            control_entry.prepare(control, None, revision)
+            recovered = ControlHandoff.model_validate_json(state.read_bytes())
+            assert recovered.generation == handoff.generation
+            assert recovered.build == handoff.build
+            assert recovered.attempt == last_attempt
+            assert recovered.backup.capture is not None
+        qualify.assert_not_called()
 
 
 def test_control_backup_never_connects_using_a_different_guests_binding(tmp_path: Path) -> None:
@@ -115,6 +167,40 @@ def test_control_cancel_keeps_retrying_if_docker_times_out_during_readback() -> 
         control_entry.resume(control)
     assert failure.value is error
     pending.save.assert_not_called()
+
+
+def test_final_cancel_saves_an_unsettled_result_before_asking_the_gate() -> None:
+    move = MoveResult(
+        product="launchplane",
+        lane="production",
+        build="control:qualified",
+        web_address=control_entry.ADDRESS,
+        outcome=Outcome.CHECK_FAILED,
+        container_receiving_visitors="earlier",
+    )
+    pending = Mock()
+    pending.move.return_value = ControlResult(move, None), Verdict.NONE
+    control = Mock()
+    lanes = Mock()
+    reason = "The gate reply was lost."
+    lost = Timeout(reason)
+
+    def lose_abandon_reply(_product: str, _lane: str, _generation: str) -> None:
+        intended = FinishedControlMove(move.model_copy(update={"outcome": Outcome.NOT_UPDATED}))
+        pending.handoff.model_copy.assert_called_once_with(update={"finished": intended})
+        pending.save.assert_called_once_with(pending.handoff.model_copy.return_value)
+        raise lost
+
+    lanes.abandon.side_effect = lose_abandon_reply
+    with (
+        patch.object(control_entry, "PendingControlMove", return_value=pending),
+        patch.object(control_entry, "Lanes", return_value=lanes),
+        patch.object(control_entry, "record_result", return_value={"request": None}),
+        patch.object(control_entry, "record_wait") as record,
+        pytest.raises(Timeout),
+    ):
+        control_entry.resume(control)
+    record.assert_called_once_with(control, pending.handoff.generation, lost)
 
 
 def test_control_wait_on_an_operator_names_the_same_actor_on_the_request() -> None:
