@@ -784,14 +784,19 @@ def test_an_updated_copy_must_pass_its_kind_check_even_when_http_is_steady(monke
 class SiteBesideItsPage(ProxyHost):
     """Live updates answer in the given spans of a clock that only sleep moves. The page and data checks end at `page_done`."""
 
-    def __init__(self, page_done: float, *answering: tuple[float, float], failure: Exception | None = None) -> None:
+    def __init__(
+        self, page_done: float, *answering: tuple[float, float], failure: Exception | None = None, probe_seconds: float = 0
+    ) -> None:
         super().__init__({})
+        self.probe_seconds = probe_seconds
         self.now, self.page_done, self.answering, self.failure = 0.0, page_done, answering, failure
         self.page: Future[None] = Future()
 
     def run_in(self, container: str, command: list[str]) -> CommandResult:
         asked = urlsplit(command[-1])
         assert (container, asked.port, asked.path) == (PROXY_NAME, events_port_for(80), "/websocket/health")
+        if self.probe_seconds:
+            self.sleep(self.probe_seconds)
         answers = any(start <= self.now < end for start, end in self.answering)
         return CommandResult(0, "") if answers else CommandResult(1, "Connection refused")
 
@@ -824,6 +829,10 @@ def test_live_updates_slower_than_the_page_keep_their_whole_deadline() -> None:
     page_done, last_moment = 15, 15 + 19.5
     seconds = SiteBesideItsPage(page_done, (last_moment, 99)).seconds_to_pass()
     assert seconds - last_moment == pytest.approx(3, abs=0.5)
+
+
+def test_a_stalled_probe_beside_the_page_does_not_spend_the_live_updates_deadline() -> None:
+    assert SiteBesideItsPage(30, (31, 999), probe_seconds=25).seconds_to_pass() > 30
 
 
 def test_live_updates_that_never_answer_fail_at_their_own_deadline() -> None:

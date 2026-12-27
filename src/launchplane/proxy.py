@@ -1081,7 +1081,7 @@ class TraefikProxy:
             seconds = CHECK_REQUEST_SECONDS if quick else max(1, ceil(deadline - now))
             result = self.request_instance(container, health_path, port, seconds=seconds)
             now = self.clock()
-            if now >= deadline and (page or not result.succeeded):
+            if not waiting and now >= deadline and (page or not result.succeeded):
                 url = instance_url(container, port) + health_path
                 reason = f"{url} did not reach steady health within {self.check_deadline_seconds:g} s. {result.output}"
                 raise CheckFailed(reason.strip())
