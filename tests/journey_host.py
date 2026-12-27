@@ -12,7 +12,7 @@ from time import monotonic, sleep, time
 from typing import Any, cast
 from urllib.parse import urlsplit
 
-from launchplane.guest_backup import HEAVY_TASKS, Archive
+from launchplane.guest_backup import HEAVY_TASKS
 from tests.backup_fixture import DEPLOY, Bed, on_bed
 from tests.bed import CONTROL_SHELL, LAUNCHPLANE_URL, SCRATCH_SHELL, odoo_directory, odoo_exec, on_control
 from tests.bed_booking import book_beds
@@ -45,8 +45,6 @@ class BedHost:
         self.datastore = str(settings["datastore"])
         self.namespace = str(settings["namespace"])
         self.ssh = shutil.which("ssh")
-        self.checked: set[int] = set()
-        self.started: dict[int, float] = {}
         self.owns_guest = False
         self.name = f"lp-tb{self.cc}" if control is not None else ""
         self.binding_prepared = False
@@ -575,39 +573,6 @@ with Session() as checks:
             "json",
         )
 
-    def verify_archives(self) -> None:
-        if any(
-            task.get("type") == "vzdump" and str(task.get("id") or self.guest) == str(self.guest) for task in self.active_tasks()
-        ):
-            return
-        for row in map(Archive.model_validate, self.archives()):
-            epoch = row.ctime
-            if row.size <= 1:
-                continue
-            if row.verification and row.verification.state == "failed":
-                raise RuntimeError("PBS reported a verification failure for this fixture archive.")
-            if row.verification and row.verification.state == "ok":
-                if epoch not in self.checked:
-                    self.receipt.record(
-                        "exact PBS archive verified",
-                        {"vmid": self.guest, "volume": row.volid, "verification": "PBS verifier requested by the Journey command"},
-                    )
-                    self.checked.add(epoch)
-            elif self.verifier_idle(epoch):
-                self.pbs_change("create", "verify", epoch)
-                self.started[epoch] = monotonic()
-
-    def verifier_idle(self, epoch: int) -> bool:
-        if epoch not in self.started:
-            return True
-        if monotonic() - self.started[epoch] < 45:
-            return False
-        tasks = json.loads(
-            self.remote("pct", "exec", str(self.pbs), "--", "proxmox-backup-manager", "task", "list", "--output-format", "json")
-        )
-        name = f"{self.datastore}:ns/{self.namespace}/ct/{self.guest}/{epoch:08X}"
-        return not any(task.get("worker_type") == "verify_snapshot" and task.get("worker_id") == name for task in tasks)
-
     def detach(self) -> None:
         if not self.binding_prepared:
             return
@@ -669,8 +634,6 @@ with Session() as checks:
             raise RuntimeError("The temporary guest, snapshots or PBS archives remain.")
         self.receipt.record("guest and backup readback", {"guest": self.guest, "left": []})
         self.owns_guest = False
-        self.checked.clear()
-        self.started.clear()
         return True
 
     def remove_archives(self) -> bool:

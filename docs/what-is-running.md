@@ -141,7 +141,7 @@ Setup checks for a recorded publisher and leftover scratch data before it deploy
 
 The Studio's full-suite runner uses the same Proxmox booking as the Journey. It holds that booking through each group's allocation, `setup-bed-tests` command, and verified retirement. The final inventory and bearer revocation still run through `setup-bed-tests`. A busy booking stops the run before it allocates.
 
-Testing refresh on a throwaway bed needs an invented production LXC with a checked PBS archive. Use the prepared production host binding and scoped Proxmox token described in [Copying a lane’s data](copying.md#attach-a-disposable-bed). The scratch guest uses its normal data folder.
+Testing refresh on a throwaway bed needs an invented production LXC with a PBS archive. Use the prepared production host binding and scoped Proxmox token described in [Copying a lane’s data](copying.md#attach-a-disposable-bed). The scratch guest uses its normal data folder.
 
 If a prior migration left the assigned throwaway control bed pending, test setup uses the installed recovery tool to restore its checked pre-upgrade data before trying the new checkout. An upgrade that already reached activation still requires its recorded recovery.
 

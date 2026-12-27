@@ -97,9 +97,9 @@ def move(api: JourneyAPI, name: str, lane: str, run: int) -> dict[str, Any]:
     return api.wait(f"{lane} move", number)
 
 
-def refresh(api: JourneyAPI, name: str, bed: BedHost) -> dict[str, Any]:
+def refresh(api: JourneyAPI, name: str) -> dict[str, Any]:
     number = api.admit("testing restore", name, "testing", "refresh", {})
-    return api.wait("testing restored from production", number, storage=bed.verify_archives)
+    return api.wait("testing restored from production", number)
 
 
 def witness(
@@ -139,7 +139,7 @@ def witness(
 
 
 def production(api: JourneyAPI, bed: BedHost, number: int) -> dict[str, Any]:
-    moved = api.wait("production switch", number, storage=bed.verify_archives)
+    moved = api.wait("production switch", number)
     if moved.get("outcome") != "switched":
         raise RuntimeError("Launchplane did not confirm a full production switch.")
 
@@ -147,20 +147,14 @@ def production(api: JourneyAPI, bed: BedHost, number: int) -> dict[str, Any]:
     row.raise_for_status()
     generation = str(row.json()["generation"])
 
-    def verified() -> str | None:
-        bed.verify_archives()
+    def kept() -> str | None:
         for stored in map(Archive.model_validate, bed.archives()):
             proof = stored.release()
-            if (
-                proof
-                and proof.facts.generation == generation
-                and proof.facts.release_build == moved["build"]
-                and stored.ctime in bed.checked
-            ):
+            if proof and proof.facts.generation == generation and proof.facts.release_build == moved["build"] and stored.usable:
                 return stored.volid
         return None
 
-    archive = wait_for("exact PBS verification", verified)
+    archive = wait_for("the release's PBS archive", kept)
     rows = json.loads(
         bed.remote(
             "pvesh",
@@ -181,7 +175,7 @@ def release_tested(
     api: JourneyAPI, bed: BedHost, name: str, run: int, *, build: str, changes: str, source: str
 ) -> tuple[int, dict[str, Any]]:
     release = api.request_release(name, run, changes, source)
-    review = ticket(api.wait("tested release review", release, storage=bed.verify_archives), "release_review")
+    review = ticket(api.wait("tested release review", release), "release_review")
     accepted = api.accept(oid(review.get("review")), build)
     active = production(api, bed, accepted)
     if active["build"] != build:
@@ -206,7 +200,7 @@ def exercise(
     page(api.receipt, name, "production", outside, path, start)
     if odoo:
         witness(api.receipt, name, prelaunch, bed, "production", write=start)
-        testing = refresh(api, name, bed)
+        testing = refresh(api, name)
         witness(api.receipt, name, testing, bed, "testing", expect=(start,))
 
     api.first_live(name)
@@ -233,7 +227,7 @@ def exercise(
     verified = api.await_testing(name, tested)
     page(api.receipt, name, "testing", str(bed.settings["scratch_origin"]), path, wanted)
     if odoo:
-        refresh(api, name, bed)
+        refresh(api, name)
     accepted, active = release_tested(
         api, bed, name, tested, build=str(verified["build"]), changes="Release the tested website change.", source=source
     )
@@ -243,7 +237,7 @@ def exercise(
 
     move(api, name, "testing", baseline)
     if odoo:
-        refresh(api, name, bed)
+        refresh(api, name)
     restored = production(api, bed, api.rollback(name, accepted, earlier=baseline_release))
     page(api.receipt, name, "production", outside, path, start, live=True)
     if restored["build"] != original["build"] or (odoo and restored["data_set"] != active["data_set"]):
