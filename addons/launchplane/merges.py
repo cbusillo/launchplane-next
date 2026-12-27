@@ -168,10 +168,11 @@ def in_flight(receipts: MergeReceipt, identity: RepositoryIdentity) -> MergeRece
     )
 
 
-def current_review(env: api.Environment, repository: str | int, number: int) -> MergeReceipt:
-    return merge_receipts(env).search(
-        [("repository", "=", str(repository)), ("change", "=", number), ("tree", "=", False)], order="id desc", limit=1
-    )
+def current_review(env: api.Environment, product: Product, number: int, repository: str | int = "") -> MergeReceipt:
+    scope = fields.Domain([("product_id", "=", product.id), ("change", "=", number), ("tree", "=", False)])
+    if repository:
+        scope &= fields.Domain("repository", "=", str(repository))
+    return merge_receipts(env).search(scope, order="id desc", limit=1)
 
 
 def lock_repository(env: api.Environment, repository: int | str) -> bool:
@@ -222,7 +223,7 @@ def record_client_review(
     row, current_source = change_source(env, str(product.name), internal=False)
     if (row.id, row["client_id"].id, current_source) != (product.id, product["client_id"].id, source):
         return waiting("The product or its Client changed. Prepare the preview again.")
-    review = current_review(env, repository, change.number)
+    review = current_review(env, row, change.number, repository)
     if review != existing:
         return waiting("The review changed. Refresh the change before asking again.")
     if review and not review.finished:
@@ -277,13 +278,13 @@ def prepare_client_review(env: api.Environment, product: str, number: int) -> Re
         with review_host(source.repository) as host:
             repository = host.identity.repository_id
             change = host.change(number)
-            if wait := check_readiness(host, change, preview=True):
+            if wait := check_readiness(host, change, preview=True) or check_behind_change(product, source, change):
                 return wait
             publication = host.preview(source, change)
             if not publication:
                 return waiting("Waiting for a verified build of this change.", "CI")
             base = host.merge_base(change)
-            existing = current_review(env, repository, number)
+            existing = current_review(env, row, number, repository)
             unchanged = bool(existing and not existing.finished and matches_review(host, existing, change, base))
         preview = read_preview(env, row, number)
         serving = preview.build
@@ -327,9 +328,11 @@ def client_review(env: api.Environment, number: int | None = None, *, preview: t
     return receipts.search(fields.Domain(scope), order="id desc")
 
 
-def check_behind_change(change: Change) -> Result | None:
+def check_behind_change(product: str, source: Publisher, change: Change) -> Result | None:
+    if change.readiness != MergeReadiness.BEHIND:
+        return None
     try:
-        fixture = merge_fixture()
+        fixture = fixture_for(product, source)
     except MergeRefused:
         return waiting("The change is behind the default branch. Update it before asking the Client.", "Change author")
     with fixture_host(fixture) as host:
@@ -344,9 +347,7 @@ def check_readiness(host: MergeHost, change: Change, *, preview: bool) -> Result
     if change.readiness == MergeReadiness.CONFLICT:
         return waiting("The change has conflicts.", "Change author")
     if change.readiness == MergeReadiness.BEHIND:
-        if not preview:
-            return waiting("The change is behind the default branch.", "Change author")
-        return check_behind_change(change)
+        return None if preview else waiting("The change is behind the default branch.", "Change author")
     if change.readiness == MergeReadiness.REQUIREMENTS:
         if host.waiting_for_review(change):
             return waiting("Waiting for required host review.", "Required reviewer")
@@ -501,7 +502,7 @@ def reserve_merge(
             product, current_source = change_source(journal, name, internal=not review)
             if current_source != source:
                 return waiting("The publisher changed. Check the change again.")
-            if review and (review.finished or current_review(journal, identity.repository_id, change.number) != review):
+            if review and (review.finished or current_review(journal, product, change.number, identity.repository_id) != review):
                 return waiting("The preview review changed. Check the change again.")
             if review and (product.id, product["client_id"].id) != (review["product_id"].id, review["client_id"].id):
                 return waiting("The Client changed. Prepare the current preview again.")
@@ -569,6 +570,12 @@ def evaluate_attempt(
         return reconcile(host, observed, head, receipt, already=False)
 
 
+def check_approval(product: Product, review: MergeReceipt) -> Result | None:
+    if not review or (review.finished and not review.landed) or review["client_id"] != product["client_id"]:
+        return waiting("Prepare this change for Client review.")
+    return None if review["approved_by_id"] else waiting_on_review(review)
+
+
 def run(env: api.Environment, product: str, number: int, head: str = "", reason: str = "") -> Result:
     if not admin_session(env):
         return Result("refused", "Only a signed-in administrator can merge a change.", status=HTTPStatus.FORBIDDEN)
@@ -580,14 +587,13 @@ def run(env: api.Environment, product: str, number: int, head: str = "", reason:
         if internal and head and not reason:
             return waiting("Give the reason this change is internal.")
         if not internal:
-            review = merge_receipts(env).search(
-                [("product_id", "=", row.id), ("change", "=", number), ("tree", "=", False)], order="id desc", limit=1
-            )
-            if not review or (review.finished and not review.landed) or review["client_id"] != row["client_id"]:
-                return waiting("Prepare this change for Client review.")
-            if not review["approved_by_id"]:
-                return waiting_on_review(review)
-        fixture = fixture_for(product, source)
+            review = current_review(env, row, number)
+            if wait := check_approval(row, review):
+                return wait
+        try:
+            fixture = fixture_for(product, source)
+        except MergeRefused as error:
+            return waiting(f"The Client approved this change. {error}" if review else str(error))
         with env.registry.cursor() as journal, fixture_host(fixture) as host:
             return run_merge(env(cr=journal), host, row.ids[0], source, number, head, reason, review)
     except MergeRefused as error:
@@ -658,7 +664,7 @@ def is_current_decline(review: MergeReceipt) -> bool:
         review.finished
         and review["declined_by_id"]
         and not review.landed
-        and review.ids == current_review(review.env, str(review.repository), review.change).ids
+        and review.ids == current_review(review.env, review["product_id"], review.change, str(review.repository)).ids
     )
 
 

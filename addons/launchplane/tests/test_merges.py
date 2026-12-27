@@ -175,9 +175,32 @@ class TestMerges(TransactionCase):
                 self.assertEqual(bool(review["approved_by_id"]), approve)
                 self.assertEqual(bool(review["declined_by_id"]), not approve)
                 self.request.session.uid = self.admin.ids[0]
-                self.assertEqual(merges.run(admin, str(product.name), CHANGE.number, HEAD).status, HTTPStatus.CONFLICT)
+                after = merges.run(admin, str(product.name), CHANGE.number, HEAD)
+                self.assertEqual(after.status, HTTPStatus.CONFLICT)
+                self.assertEqual("The Client approved" in after.reason, approve)
         self.host.merge.assert_not_called()
         shop_host.merge.assert_not_called()
+
+    def test_products_sharing_a_repository_keep_each_clients_own_review(self) -> None:
+        self._assign_client()
+        first = self._open_review()
+        neighbor = review_client(self.env, "neighbor-review-fixture")
+        shop = self.product.copy({"name": "shop", "client_id": neighbor["partner_id"].id})
+        admin = self.env(user=self.admin.ids[0], su=False)
+        with patch.object(merges, "read_preview", return_value=PreviewReading(BUILD)):
+            second = merges.prepare_client_review(admin, str(shop.name), CHANGE.number)
+        self.assertNotEqual(second.review, first.id)
+        self.assertFalse(first.finished)
+        self.assertEqual(merges.run(admin, FIXTURE.product, CHANGE.number).review, first.id)
+
+    def test_a_behind_change_never_borrows_another_repositorys_checks(self) -> None:
+        self._assign_client()
+        self.host.change.return_value = replace(CHANGE, readiness=MergeReadiness.BEHIND)
+        other = replace(SOURCE, repository="fixture/other")
+        self.product.write({"description": {"publisher": asdict(other)}})
+        result = merges.prepare_client_review(self.env(user=self.admin.ids[0], su=False), FIXTURE.product, CHANGE.number)
+        self.assertIsNone(result.review)
+        self.host.checks_passed.assert_not_called()
 
     def test_production_never_asks_about_a_behind_change_whose_checks_it_cannot_read(self) -> None:
         self._assign_client()
@@ -416,9 +439,8 @@ class TestMerges(TransactionCase):
             other = merges.prepare_client_review(admin, FIXTURE.product, later.number)
             if other.review is None:
                 raise AssertionError(other.reason)
-            self.assertEqual(
-                self._decide(client, merges.current_review(self.env, FIXTURE.repository_id, later.number)).outcome, "approved"
-            )
+            waiting = merges.current_review(self.env, self.product, later.number, FIXTURE.repository_id)
+            self.assertEqual(self._decide(client, waiting).outcome, "approved")
         self.request.session.uid = self.admin.ids[0]
         self.host.change.side_effect = [later, replace(later, merged=True, candidate=LANDED)]
         self.host.landed.return_value = Commit(LANDED, TREE, (BASE, HEAD))
