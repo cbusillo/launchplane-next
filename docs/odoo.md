@@ -104,9 +104,13 @@ has no previews. Placing a preview alone does not reserve an automatic preview s
 
 For artifact lookups, previews and event intake, mount the existing GitHub App identity. In the Compose deployment, place its numeric App ID in `deploy/odoo/private/reader/app-id`, numeric installation ID in `installation-id` and signing key in `private-key.pem` in that directory. Keep the files private to the operator and the processes that use them. Each publishing lookup requests Actions read access to the one repository. GitHubKit signs the request and renews installation tokens. A missing directory or partial App setup fails closed. A literal move and a known-key replay need no App lookup.
 
+### Ask a Client about a change
+
+Open `/products/changes`, enter the product and change number, and choose **Ask Client**. This works on production for every registered product with a publisher and a separate Client. Launchplane reads the change with its read-only GitHub App and takes the repository from the product's description. The App can't read the tests of a change that is behind the default branch, so on production update that change before asking. If the repository was renamed, correct the publisher first.
+
 ### Merge a change on the bed
 
-Open `/products/changes` and enter the fixture product and change number. A signed-in administrator can also send a CSRF-protected form POST to `/products/<product>/changes/<number>/merge` with `head` and `reason`. For an internal change, include the reason it is internal. For a Client change, supply only the current head. The reply reports the outcome, reason and next actor. After a dropped connection, an open change first shows **Merge outcome unknown**. Refresh after 30 seconds. An unchanged open change can be retried, and a verified landing reports **Already merged**.
+Production can't merge yet. On the bed, open `/products/changes` and enter the fixture product and change number. A signed-in administrator can also send a CSRF-protected form POST to `/products/<product>/changes/<number>/merge` with `head` and `reason`. For an internal change, include the reason it is internal. For a Client change, supply only the current head. The reply reports the outcome, reason and next actor. After a dropped connection, an open change first shows **Merge outcome unknown**. Refresh after 30 seconds. An unchanged open change can be retried, and a verified landing reports **Already merged**.
 
 Bed Compose reads `deploy/odoo/private/merge-fixture/`. Enroll the disposable fixture by putting its product slug, repository name and immutable numeric repository ID in `fixture.json` as `product`, `repository` and `repository_id`. The `installation-token` file holds a short-lived installation token restricted to this fixture repository. Its reads must include the list of bypass actors. Internal merges use a website fixture with the Director's standing acceptance and preview lanes only. For preview review, assign the fixture a separate Client. This fixture can also have a throwaway production lane. The bed watch controls edits to its default branch and change targets. The fixture's effective rules must require protected changes and strict up-to-date checks with an empty bypass list.
 
@@ -116,7 +120,7 @@ If the numbered preview records a failed module update for that build, the merge
 
 Merge reads the default branch's classic branch protection when enabled and its rulesets otherwise. Classic protection must require pull requests and include administrators.
 
-For a fixture with a separate Client, wait for the change’s CI to pass and weigh the independent review. Then select **Ask Client**. The numbered preview serves the pull request’s own verified build. Other changes can merge throughout review.
+For a product with a separate Client, wait for the change’s CI to pass and weigh the independent review. Then select **Ask Client**. The numbered preview serves the pull request’s own verified build. Other changes can merge throughout review.
 
 Preparing review wakes an idle preview. Retry preparation once the preview serves the verified build. A verified move to an idle preview also wakes it. When the move reports that it is waking, retry with the same idempotency key after it opens. A new pull request build waits for a wake while the preview is idle.
 
