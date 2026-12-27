@@ -154,7 +154,7 @@ timings="$nightly/bed-durations.txt"
 timing_input="$timings"
 if [[ ! -r $timing_input ]]; then timing_input="$watch/bed-durations.txt"; fi
 bed_status=0
-uv run python -m tests.nightly_beds prox-main "$watch/keys/bed_ed25519" "$run/collection.json" "$out" \
+uv run python -m tests.nightly_beds "$HOME/.config/launchplane-next-builder/test-pool.json" "$watch/keys/bed_ed25519" "$run/collection.json" "$out" \
     --qualify "$sha" "${run:t}" --durations "$timing_input" --github-results "$run/github-results.json" > "$run/receipt.json" || bed_status=$?
 unit_status=0
 wait "$unit_pid" || unit_status=$?

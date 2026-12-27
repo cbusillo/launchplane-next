@@ -315,6 +315,8 @@ def exercise_settings(base: str) -> None:
 ADDRESS = "form.example.invalid"
 OLD, FRONT, INGRESS = "old-web", "old-front", "old-ingress"
 REGISTRY_IMAGE = "registry:2"
+TAKEOVER_BASE = "python:3.14-alpine"
+TAKEOVER_IMAGES = (TAKEOVER_BASE, REGISTRY_IMAGE, TRAEFIK_IMAGE, BACK_SOON_PAGE.image)
 OLD_ROUTES = f"""
 tls: {{stores: {{default: {{defaultCertificate: {{certFile: /old/cert.pem, keyFile: /old/key.pem}}}}}}}}
 http:
@@ -463,9 +465,10 @@ def public_page_is_wrong() -> Any:  # noqa: ANN401 the type of a patch is privat
 
 def exercise_takeover(base: str) -> None:
     client = docker.DockerClient(base_url="unix:///var/run/docker.sock")
-    for image in (base, REGISTRY_IMAGE, TRAEFIK_IMAGE, BACK_SOON_PAGE.image):
-        client.images.pull(image)
     host = ContainerHost(client, "/var/run/docker.sock")
+    for image in TAKEOVER_IMAGES:
+        if not host.images.has_image(image):
+            client.images.pull(image)
     proxy = TraefikProxy(host, direct_origin="https://127.0.0.1")
     gateway = str(client.networks.get("bridge").attrs["IPAM"]["Config"][0]["Gateway"])
     with (

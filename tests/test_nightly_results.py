@@ -101,14 +101,14 @@ def test_qualification_requires_exact_github_results_and_only_runs_remaining_gro
         qualify=(revision, run),
         github_results=verified,
         durations=None,
-        host="test-host",
+        pool=tmp_path / "pool.json",
         identity=tmp_path / "identity",
         output=output,
     )
     groups = [nightly_beds.Group(module, [studio, hosted]), nightly_beds.Group(DNS_MODULE, [dns])]
 
-    def run_remaining(_host: str, _identity: Path, destination: Path, planned: list[nightly_beds.Group], *, full: bool) -> bool:
-        assert full
+    def run_remaining(_pool: Path, _identity: Path, destination: Path, planned: list[nightly_beds.Group], *, workers: int) -> bool:
+        assert workers == nightly_beds.ACTIVE_PAIRS
         destination.mkdir()
         assert [node for group in planned for node in group.cases] == [studio]
         assert run_shard(tmp_path, destination / "bed-1.args", [studio]).returncode == 0

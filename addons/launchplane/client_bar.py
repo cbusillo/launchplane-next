@@ -138,6 +138,10 @@ def describe_release(review: ReleaseReview, own: str) -> dict[str, Any]:
     }
 
 
+def can_answer_on_testing(review: ReleaseReview) -> bool:
+    return bool(reader_origin(review)) and release_stage(review)[0] == "ready"
+
+
 def render_site(review: ReleaseReview, release: dict[str, Any], origin: str, landing: str) -> http.Response:
     shown = {"review": review, "release": release, "site": origin, "start": f"{origin}{landing}", "signed": sign_pass(review)}
     response = request.render("launchplane.release_site_page", shown)  # pyright: ignore[reportUnknownMemberType]
