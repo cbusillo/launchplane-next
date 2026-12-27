@@ -3409,17 +3409,20 @@ class TestReleaseReviews(HttpCase):
             self.assertEqual(blocked.status_code, 409, blocked.text)
             self.assertEqual(release.stands, Stands.WAITING)
 
-    def test_waiting_release_move_runs_ahead_of_a_seat_refresh(self) -> None:
+    def test_a_release_waits_for_a_seat_refresh_and_never_replaces_it(self) -> None:
         records(self.env, ReleaseReview).browse(self.number).decision = "reject"
         route = f"/lanes/{self.product.name}/testing/refresh"
         with self._routine_publisher() as (_, headers):
             refresh = self.url_open(route, headers=headers, json={}, method="POST")  # pyright: ignore[reportUnknownMemberType]
             self.assertEqual(refresh.status_code, 202, refresh.text)
+            waiting = records(self.env, MoveRequest).browse(refresh.json()["id"])
+            refused = self._run_move(headers, release_changes="Fixture release")
+            self.assertEqual(refused.status_code, 409, refused.text)
+            self.assertEqual(waiting.stands, Stands.WAITING)
+            waiting.record_end(Stands.DONE)
+            waiting.flush_recordset()
             release = self._run_move(headers, release_changes="Fixture release")
             self.assertEqual(release.status_code, 202, release.text)
-            head = next(row for row in self.store.next_up() if row.lane == "testing")
-            self.assertEqual(head.id, release.json()["id"])
-            self.assertIsNotNone(self.store.take_up(head.id))
 
     def test_release_invitation_does_not_reuse_a_working_seat_refresh(self) -> None:
         records(self.env, ReleaseReview).browse(self.number).decision = "reject"

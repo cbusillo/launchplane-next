@@ -372,7 +372,7 @@ def automatic_request(row: MoveRequest) -> bool:
 
 
 def keep_waiting_work(active: MoveRequest, asked: Asked) -> None:
-    waiting = active.filtered(lambda row: row.stands == Stands.WAITING and row.work != Work.REFRESH)[:1]
+    waiting = active.filtered(lambda row: row.stands == Stands.WAITING)[:1]
     if asked.release_changes and waiting:
         raise Refused(f"Testing has work waiting. Request the release once request {waiting.id} has finished.")
 
