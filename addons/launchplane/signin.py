@@ -11,6 +11,7 @@ from odoo.exceptions import AccessDenied
 from odoo.http import request
 from odoo.tools import email_normalize, single_email_re  # pyright: ignore[reportUnknownVariableType]
 
+from .client import is_client
 from .contact_references import remove_unused_contact
 from .controllers import IncomingHTTP, current
 from .people import Configuration, is_seat, production_id
@@ -63,6 +64,11 @@ class Users(models.Model):
 
     launchplane_fallback_partner_id = fields.Many2one("res.partner", copy=False, groups=fields.NO_ACCESS)
 
+    # Production signs in only accounts it already has. A Client the company names in Authentik gets one on the first visit.
+    @property
+    def _authentik_callback_mode(self) -> str | None:
+        return "provision" if self.env.context.get("launchplane_client_sign_in") else None  # pyright: ignore[reportUnknownMemberType]
+
     def _check_credentials(self, credential: dict[str, Any], env: Any) -> dict[str, Any]:  # noqa: ANN401
         if is_seat(self.env(user=self, su=False)):
             raise AccessDenied()
@@ -107,9 +113,10 @@ class Users(models.Model):
     @api.model
     def _auth_oauth_signin(self, provider: int, validation: dict[str, Any], params: dict[str, Any]) -> str | None:
         # The shared callback refreshes the token before it reconciles groups.
+        users = self.with_context(launchplane_client_sign_in=self._signs_in_as_client(provider, validation))  # pyright: ignore[reportUnknownMemberType]
         with self.env.cr.savepoint() as attempt:
             # noinspection PyProtectedMember,PyUnresolvedReferences,PyUnnecessaryCast
-            login = cast(str | None, super()._auth_oauth_signin(provider, validation, params))  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
+            login = cast(str | None, super(Users, users)._auth_oauth_signin(provider, validation, params))  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
             if not login:
                 attempt.rollback()
             return login
@@ -120,6 +127,16 @@ class Users(models.Model):
         if not validation.get("email"):
             normalized.pop("email_verified", None)
         return normalized
+
+    # A Client's groups are read again at each sign-in, so leaving the company's group takes the access away.
+    def _signs_in_as_client(self, provider: int, validation: dict[str, Any]) -> bool:
+        # noinspection PyUnresolvedReferences
+        if self.env["auth.oauth.provider"].sudo().browse(provider)["name"] != self._authentik_provider_name():  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
+            return False
+        claims = self._normalize_authentik_validation(validation)
+        linked = [("oauth_provider_id", "=", provider), ("oauth_uid", "=", claims.get("user_id"))]
+        account = self.with_context({"active_test": False}).search(linked)  # pyright: ignore[reportUnknownMemberType]
+        return is_client(account.env(user=account.ids[0], su=False)) if account else self._is_client_signup(provider, claims)
 
     def _is_client_signup(self, provider: int, validation: dict[str, Any]) -> bool:
         # noinspection PyUnresolvedReferences

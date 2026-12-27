@@ -15,6 +15,7 @@ from launchplane.down_alert import CONTROL_PRODUCT_PAGE
 from launchplane.secret_boundary import JsonValue, cleaned_value
 
 from .boundary import HistoryChecks, history_for_request, process_secrets
+from .client import is_client
 from .inventory import InventoryUnavailable, read_running
 from .people import is_director, is_watch_viewer
 from .requests import MoveRequest, as_request, readable_links, records, with_history
@@ -104,7 +105,8 @@ class Launchplane(http.Controller):
         env = current.env
         status = HTTPStatus.UNAUTHORIZED
         if current.session.uid and current.session.uid == env.uid:
-            status = HTTPStatus.NO_CONTENT if is_director(env) or is_watch_viewer(env) else HTTPStatus.FORBIDDEN
+            welcome = is_director(env) or is_client(env) or is_watch_viewer(env)
+            status = HTTPStatus.NO_CONTENT if welcome else HTTPStatus.FORBIDDEN
         return http.Response(status=status, headers=[("Cache-Control", "no-store")])
 
     @http.route("/<any(running,requests):_collection>", type="http", auth="none", methods=["GET"], save_session=False)

@@ -7,9 +7,11 @@ from unittest.mock import patch
 
 from odoo import models
 from odoo.addons.authentik_sso.tests.fixtures.id_tokens import AuthentikSigner, application_claims
-from odoo.exceptions import AccessDenied
-from odoo.tests import HttpCase, TransactionCase
+from odoo.exceptions import AccessDenied, AccessError
+from odoo.tests import HttpCase, TransactionCase, new_test_user  # pyright: ignore[reportUnknownVariableType]
 from requests import Session
+
+from ..client import is_client
 
 
 class TestProductionRoot(HttpCase):
@@ -17,6 +19,25 @@ class TestProductionRoot(HttpCase):
         with patch.dict(os.environ, {"PLATFORM_INSTANCE": "prod"}):
             response = self.url_open("/", allow_redirects=False)  # pyright: ignore[reportUnknownMemberType]
         self.assertEqual(response.status_code, HTTPStatus.UNAUTHORIZED)
+
+    def test_the_door_opens_for_a_client_and_not_for_other_accounts(self) -> None:
+        welcome = {
+            "door-client": "launchplane.group_client",
+            "door-staff": "launchplane.group_staff",
+            "door-other": "base.group_user",
+        }
+        opened: list[str] = []
+        for login, group in welcome.items():
+            new_test_user(self.env, login=login, password=f"{login}-password", groups=group)
+            self.authenticate(login, f"{login}-password")  # pyright: ignore[reportUnknownMemberType]
+            answer = self.url_open("/launchplane/session")  # pyright: ignore[reportUnknownMemberType]
+            if answer.status_code == HTTPStatus.NO_CONTENT:
+                opened.append(login)
+            else:
+                self.assertEqual(answer.status_code, HTTPStatus.FORBIDDEN)
+        self.assertEqual(opened, ["client"])
+        self.authenticate(None, None)  # pyright: ignore[reportUnknownMemberType]
+        self.assertEqual(self.url_open("/launchplane/session").status_code, HTTPStatus.UNAUTHORIZED)  # pyright: ignore[reportUnknownMemberType]
 
 
 class TestClientSignin(TransactionCase):
@@ -99,6 +120,44 @@ class TestClientSignin(TransactionCase):
         login = self._signin(named._generate_signup_token(), email=named.email, email_verified=True)
         self.assertEqual(self.env["res.users"].search([("login", "=", login)])["partner_id"], named)
         self.assertEqual(partners.search_count([]), before)
+
+    def _production(self) -> None:
+        parameters: Any = self.env["ir.config_parameter"]
+        parameters.set_str("authentik_sso.callback_mode", "existing_user")
+        parameters.set_int("launchplane.production_provider", self.provider.id)
+        self.provider["enabled"] = True
+
+    def test_production_gives_only_the_companys_named_client_an_account(self) -> None:
+        self._production()
+        contact = self.env["res.partner"].create({"name": "Named Client", "email": "named@example.test"})
+        product = self._name_client(contact.ids[0])
+        users = self.env["res.users"].with_context(active_test=False)  # pyright: ignore[reportUnknownMemberType]
+        before = users.search_count([])
+        for claims in (
+            {"email": "named@example.test", "groups": []},
+            {"email": "named@example.test", "groups": ["Somebody else"]},
+            {"email": "stranger@example.test"},
+            {"email": "named@example.test", "email_verified": False},
+        ):
+            with self.subTest(claims=claims), TestCase.assertRaises(self, AccessDenied):
+                self._signin(**({"email_verified": True} | claims))
+            self.assertEqual(users.search_count([]), before)
+        self._signin(email="named@example.test", email_verified=True)
+        client = contact["user_ids"]
+        self.assertTrue(is_client(self.env(user=client.id, su=False)))
+        self.assertEqual(self.env["launchplane.product"].with_user(client).search([]), product)
+        self._signin(email="named@example.test", email_verified=True, groups=[])
+        self.assertFalse(is_client(self.env(user=client.id, su=False)), "Leaving the group kept the access.")
+        with TestCase.assertRaises(self, AccessError):
+            self.env["launchplane.product"].with_user(client).search([])
+
+    def test_the_clients_group_never_changes_the_director(self) -> None:
+        self._production()
+        director: Any = new_test_user(self.env, login="director@example.test", groups="base.group_system")
+        director.write({"oauth_provider_id": self.provider.id, "oauth_uid": "director-subject"})
+        groups = director["group_ids"].ids
+        self._signin(sub="director-subject", email="director@example.test", email_verified=True)
+        self.assertEqual(director["group_ids"].ids, groups)
 
     def test_production_refuses_another_provider_before_lookup(self) -> None:
         alternate = self.env["auth.oauth.provider"].create(
