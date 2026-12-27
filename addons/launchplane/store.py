@@ -1240,6 +1240,7 @@ class RequestStore:
 
     def ask_for_release(self, product: ProductRecord, asked: Asked, by: int, build: str | None, testing: MoveRequest) -> MoveRequest:
         from .moves import release_blocker
+        from .release_reviews import opening_refusal
 
         env = product.env
         require_idle_testing(testing, asked)
@@ -1251,13 +1252,9 @@ class RequestStore:
         pending = pending.filtered(lambda row: row.stands in (Stands.WAITING, Stands.WORKING))
         unopened = unopened.filtered(is_unopened_release)
         wanted = asked.model_copy(update={"lane": "production", "build": build})
-        intent = {"asked_by_id": by, "release_client_id": product["client_id"].id}
+        # A request that something overtook ends by itself, so a new one is never answered with it.
         same = unopened.filtered(
-            lambda row: (
-                as_request(row).asked() == wanted
-                and row.release_production_use == product.production_use
-                and all(row[name].id == value for name, value in intent.items())
-            )
+            lambda row: as_request(row).asked() == wanted and row["asked_by_id"].id == by and not opening_refusal(row, product)
         )
         if same:
             return same
@@ -1268,8 +1265,9 @@ class RequestStore:
         lane = records(env, LaneRegistration).search([("product_id", "=", product.id), ("name", "=", "production")], limit=1)
         return records(env, MoveRequest).create(
             wanted.model_dump(mode="json")
-            | intent
             | {
+                "asked_by_id": by,
+                "release_client_id": product["client_id"].id,
                 "run": str(asked.run) if asked.run is not None else False,
                 "asked_by": self.gate.clean(actor_label(env, by)),
                 "release_production_use": product.production_use,

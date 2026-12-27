@@ -958,9 +958,9 @@ def release_with_standing_acceptance(store: RequestStore, row: MoveRequest, read
         raise Refused(RELEASE_REJECTED)
     actor = production_id(review.env, "admin")
     if not actor or not is_director(review.env(user=actor, su=False)):
-        raise Refused("Record the Director's account before releasing under standing acceptance.")
+        raise ReviewNotReady("Record the Director's account before releasing under standing acceptance.", "Control administrator")
     if refusal := review._refusal(accepting=True):  # pyright: ignore[reportPrivateUsage]
-        raise Refused(refusal)
+        raise ReviewNotReady(refusal, refusal_actor(refusal))
     proof = match_review(review, reading)
     review._save_decision(actor, "accept", "Director's standing acceptance.")  # pyright: ignore[reportPrivateUsage]
     admit_accepted(store, review, proof, actor, asked=row)
