@@ -11,11 +11,13 @@ from odoo import fields, models
 from odoo.tests import HttpCase, new_test_user  # pyright: ignore[reportUnknownVariableType]
 
 import launchplane.git_host as git_host
+from launchplane.backup import BackupFacts, Snapshot
 from launchplane.git_host import GitHostError, MergedChange, NotABuild, Update
 from launchplane.judge import Work
 from launchplane.record import Gate, Stands
 
 from .. import boundary, moves, release_start, requests, sites, store
+from ..backups import Backup, receipt
 from ..boundary import process_secrets
 from ..home import Observed
 from ..inventory import InventoryUnavailable
@@ -102,9 +104,13 @@ class TestReleaseStart(HttpCase):
         )
 
     @contextmanager
-    def _live(self, product: Product, update: Update | None = UPDATE, *, tested: str = BUILD, unfit: str = "") -> Generator[Mock]:
+    def _live(
+        self, product: Product, update: Update | None = UPDATE, *, tested: str = BUILD, unfit: str = "", checked: bool = True
+    ) -> Generator[Mock]:
         live = self._request(product, "production", release_verdict="committed", ended_at=fields.Datetime.now())  # pyright: ignore[reportUnknownMemberType]
         self._request(product, "testing", run="77")
+        if checked and product == self.site:
+            self._passed(product, build=tested)
         testing = self._request(product, "testing", build=tested)
         checks = {
             (product.ids[0], row.lane): SimpleNamespace(
@@ -117,6 +123,8 @@ class TestReleaseStart(HttpCase):
                     generation=row.generation,
                     build=row.build,
                     other_image=None,
+                    data_set=row.lane,
+                    settings_revision="live",
                 ),
             )
             for row in (live, testing)
@@ -132,6 +140,26 @@ class TestReleaseStart(HttpCase):
             patch.object(git_host, "published_build", return_value=BUILD),
         ):
             yield newest
+
+    def _passed(self, product: Product, *, build: str = BUILD, hours_ago: int = 0) -> MoveRequest:
+        facts = BackupFacts(
+            product=str(product.name),
+            lane="production",
+            data_set="production",
+            generation="check",
+            build=BASELINE,
+            settings_revision="live",
+            files=True,
+            registration=product.ids[0],
+        )
+        taken = datetime.now(UTC).replace(microsecond=0) - timedelta(hours=hours_ago)
+        backup = records(self.env, Backup).search([("product_id", "=", product.id)], limit=1) or records(self.env, Backup).create(
+            receipt(product.ids[0], Snapshot("production@check", "check", taken, facts, received=True))
+        )
+        backup["captured_at"] = taken.replace(tzinfo=None)
+        settings = RequestStore.description(product).settings_revision_for("testing")
+        passed = {"passed_backup_id": backup.id, "passed_build": build, "passed_settings": settings}
+        return self._request(product, "testing", work=Work.CHECK, build=build, **passed)
 
     def _call(self, model: str, method: str, number: int, **keywords: object) -> dict[str, Any]:
         params: dict[str, Any] = {"model": model, "method": method, "args": [[number]], "kwargs": keywords}
@@ -217,7 +245,7 @@ class TestReleaseStart(HttpCase):
         params: dict[str, Any] = {
             "model": "launchplane.product",
             "method": "read",
-            "args": [product.ids, ["site_update", "site_update_seen", "site_update_request"]],
+            "args": [product.ids, ["site_update", "site_update_seen", "site_update_request", "site_update_check"]],
             "kwargs": {"context": {"site_update_reading": product.ids[0]}},
         }
         payload: dict[str, Any] = {"jsonrpc": "2.0", "method": "call", "id": 1, "params": params}
@@ -421,6 +449,33 @@ class TestReleaseStart(HttpCase):
     def test_a_version_is_not_ready_while_a_part_of_testing_is_wrong(self) -> None:
         with self._live(self.site, unfit="The background service is stopped"):
             self._not_ready(self.site)
+
+    def test_a_version_is_offered_only_once_it_passed_on_fresh_live_data(self) -> None:
+        with self._live(self.site, checked=False):
+            shown = {"not checked yet": self._not_ready(self.site)}
+            self.assertFalse(shown["not checked yet"]["site_update_check"])
+            check = self._request(self.site, "testing", work=Work.CHECK, build=BUILD, stands="failed")
+            shown["failed"] = self._not_ready(self.site)
+            self.assertEqual(shown["failed"]["site_update_request"], check.id)
+            check.stands = "cancelled"
+            shown["stopped"] = self._not_ready(self.site)
+            passed = self._passed(self.site, hours_ago=25)
+            shown["too old"] = self._not_ready(self.site)
+            self.assertEqual(len({each["site_update"] for each in shown.values()}), len(shown))
+            for name in ("failed", "stopped", "too old"):
+                self.assertTrue(shown[name]["site_update_check"], name)
+
+            answer = self._call("launchplane.product", "action_check_again", self.site.ids[0])
+            self.env.invalidate_all()
+            again = records(self.env, MoveRequest).browse(answer["result"]["res_id"])
+            self.assertEqual((again.work, again.build, again.lane), (Work.CHECK, BUILD, "testing"))
+            self.assertEqual(self._not_ready(self.site)["site_update_request"], again.id)
+            again.stands = "failed"
+            self.env.flush_all()
+
+            passed["passed_backup_id"]["captured_at"] = datetime.now(UTC).replace(tzinfo=None)
+            self.assertFalse(self._open(self.site)["blocked"])
+            self.assertIn("error", self._call("launchplane.product", "action_check_again", self.site.ids[0]))
 
     def _not_ready(self, product: Product) -> dict[str, Any]:
         self.env.invalidate_all()

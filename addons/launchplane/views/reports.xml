@@ -47,6 +47,8 @@
                         <field name="site_update" class="mb-2"/>
                         <field name="site_update_request" invisible="1"/>
                         <button name="action_update_progress" type="object" string="Progress" invisible="not site_update_request"/>
+                        <field name="site_update_check" invisible="1"/>
+                        <button name="action_check_again" type="object" string="Check again" invisible="not site_update_check"/>
                     </div>
                     <div groups="base.group_system" class="border rounded overflow-hidden mb-3" role="status" invisible="not site_update_seen">
                         <div class="border-start border-3 border-primary p-3">

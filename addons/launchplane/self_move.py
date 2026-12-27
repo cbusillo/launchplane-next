@@ -121,16 +121,15 @@ from .backups import (
     ReleaseInvitation,
     RollbackProof,
     WebsiteInvitation,
-    tested_backup,
 )
 from .reports import PRELAUNCH
 from .requests import PREVIEW, MoveRequest, records
 from .store import RequestStore, check_retirement
 
 
-class InvitationRefresh(RefreshWaiting):
+class InvitationCheck(RefreshWaiting):
     def __init__(self, asked: Asked) -> None:
-        super().__init__("Testing needs a verified backup restore before its invitation.", "Lane worker")
+        super().__init__("This version needs a check on fresh data before its invitation.", "Lane worker")
         self.asked = asked
 
 
@@ -269,11 +268,11 @@ class BedLanes(Lanes):
         proof = self.tested_proof(testing, registration, build, at, production=production)
         if proof is not None:
             return proof
-        asked = Asked(product=product, lane="testing", work=Work.REFRESH, build=build)
+        asked = Asked(product=product, lane="testing", work=Work.CHECK, build=build)
         if defer:
-            raise InvitationRefresh(asked)
+            raise InvitationCheck(asked)
         with self.store.transaction() as env:
-            wait = self.store.invitation_refresh(env, asked, registration)
+            wait = self.store.invitation_check(env, asked, registration)
         raise RefreshWaiting(str(wait["waiting"]), str(wait["next_actor"]))
 
     # noinspection PytestFixtureUninjectedReferenceInspection
@@ -318,17 +317,15 @@ class BedLanes(Lanes):
     def tested_proof(
         self, testing: LaneReading, registration: int, build: str, at: datetime, *, production: RunningInstance | None = None
     ) -> InvitationBackup | None:
-        product, data_set = testing.product, serving_data_set(testing)
-        if not isinstance(data_set, str):
+        active = testing.active
+        if active is None or not isinstance(serving_data_set(testing), str):
             raise Stopped("The testing data set could not be identified.")
-        storage = self.scratch.lane_storage()
-        origin = storage.restored_snapshot(data_set)
-        production = production or self.production_for_testing(product)
-        replicas = [origin] if origin is not None and origin.is_from_production(production) else []
-        verified = self.store.verified_replicas(registration, replicas)
-        if (replica := tested_backup(verified, build, data_set, at)) and origin is not None and replica.matches(origin):
-            return InvitationBackup(registration, product, build, data_set, replica, at)
-        return None
+        production = production or self.production_for_testing(testing.product)
+        passed = self.store.tested_backup(registration, active, production) if active.build == build else None
+        if passed is None or passed[0].needs_refresh_at(at):
+            return None
+        backup, settings = passed
+        return InvitationBackup(registration, testing.product, build, settings, backup, at)
 
     @contextmanager
     def production_pbs(self, product: str) -> Generator[GuestBackup]:
@@ -1285,11 +1282,11 @@ class BedLanes(Lanes):
             raise
         except Stopped as error:
             raise RefreshWaiting(
-                "The release needs this build checked on current production data in Testing.", "Testing operator"
+                "The release needs this build on Testing, checked on current production data.", "Testing operator"
             ) from error
         tested = self.tested_proof(testing, proof.registration, proof.build, datetime.now(UTC))
         if tested is None:
-            raise RefreshWaiting("The refreshed testing copy needs a verified backup.", "Testing operator")
+            raise RefreshWaiting("The release needs this build checked on current production data.", "Testing operator")
         proof = replace(tested, invited_at=proof.invited_at)
         self.require_invitation_backup(proof)
         self.store.bind_retry_backup(generation, proof)
@@ -1443,6 +1440,8 @@ class BedLanes(Lanes):
         witness: Witness,
         source: Snapshot | None,
         take: Take,
+        *,
+        private: bool = False,
     ) -> MoveResult:
         prefix = "refresh" if target.lane == "testing" else "preview"
         fresh = FreshNames(self.name_fresh(target).container, f"{prefix}-{generation}-{attempt}")
@@ -1450,7 +1449,7 @@ class BedLanes(Lanes):
         def decide(judged: Judgement, done: tuple[HostEvent, ...], cancel: Cancel | None) -> Decision:
             move = self.release(judged, done, target, product, generation, attempt, witness, fresh=fresh)
             self.check_public_host(move, cancel)
-            return decide_refresh(move, cancel, source)
+            return decide_refresh(move, cancel, source, private=private)
 
         return settle(*self.judging(target.product, target.lane, product, Work.REFRESH), decide, take, witness)
 
@@ -1488,6 +1487,24 @@ class BedLanes(Lanes):
             if not retired and isinstance(error, RefreshWaiting):
                 raise Waiting(str(error)) from error
             raise
+
+    # The version is tried on a private copy of live data that is then deleted. Testing keeps its data and its visitors.
+    @override
+    def check_version(self, request: Request, attempt: int, witness: Witness = NOBODY) -> MoveResult:
+        # An earlier attempt may have passed and stopped before its copy was gone.
+        if self.retire_refresh_candidate(request, attempt, witness) and (passed := self.passed_already(request)):
+            return passed
+        result = self.refresh(request, attempt, witness)
+        if not self.retire_refresh_candidate(request, attempt, witness):
+            raise Waiting("Could not confirm that the checked copy is gone.")
+        return result
+
+    def passed_already(self, request: Request) -> MoveResult | None:
+        testing = self.read(Scope(lane=(request.product, request.lane), storage=False)).lane(request.product, request.lane)
+        if request.product_id is None or request.build is None or testing.active is None:
+            return None
+        proof = self.tested_proof(testing, request.product_id, request.build, datetime.now(UTC))
+        return unmoved(testing).model_copy(update={"outcome": Outcome.CHECKED}) if proof else None
 
     def retire_refresh_candidate(self, request: Request, attempt: int, witness: Witness) -> bool:
         lane = (request.product, request.lane, request.generation, attempt)
@@ -1531,7 +1548,8 @@ class BedLanes(Lanes):
         cancelled = None
         try:
             take = partial(self.take_refresh, request, replica, description.lane_settings())
-            result = self.restore_copy(target, description, generation, attempt, witness, replica, take)
+            private = request.work is Work.CHECK
+            result = self.restore_copy(target, description, generation, attempt, witness, replica, take, private=private)
         except Cancelled as error:
             cancelled = error
             raise
@@ -1540,8 +1558,10 @@ class BedLanes(Lanes):
                 removed = self.scratch.discard_restores(target.product, target.lane, generation)
                 if cancelled is not None:
                     cancelled.put_back.data_sets_kept = [name for name in cancelled.put_back.data_sets_kept if name not in removed]
+        if result.outcome == Outcome.CHECKED and replica is not None:
+            self.store.record_pass(request, replica, target.build, target.settings_revision)
         if result.outcome == Outcome.SWITCHED:
-            self.confirm_refresh(request, result, witness)
+            self.confirm_refresh(request, result, witness, target.settings_revision)
         return result
 
     def refresh_backup(self, request: Request, description: Product, witness: Witness) -> Snapshot:
@@ -1549,7 +1569,8 @@ class BedLanes(Lanes):
         return self.backup_for_refresh(request, witness)
 
     def check_refresh_source(self, request: Request, description: Product, reading: LaneReading) -> None:
-        self.check_hold(request, self.store.refresh_hold(request.generation))
+        if request.work is not Work.CHECK:
+            self.check_hold(request, self.store.refresh_hold(request.generation))
         if description.database is None:
             raise Stopped("This product has no testing data to refresh.")
         if description.odoo is None:
@@ -1611,7 +1632,7 @@ class BedLanes(Lanes):
                 f"Testing serves its new data. Displaced data set {name} could not be retired or secured: {error}"
             ) from error
 
-    def confirm_refresh(self, request: Request, result: MoveResult, witness: Witness) -> None:
+    def confirm_refresh(self, request: Request, result: MoveResult, witness: Witness, settings: str | None) -> None:
         lane = self.scratch.read_for_move((request.product, request.lane))
         pair = next((each for each in lane.data_sets if each.data_set == result.data_set), None)
         if pair is None or pair.generation != request.generation or request.product_id is None:
@@ -1627,7 +1648,7 @@ class BedLanes(Lanes):
             raise Stopped("The replica that supplied the testing copy no longer has a verified receipt.")
         self.finish_displaced(request, result, witness)
         if request.legacy_import is None:
-            self.store.checked_replica(request.product_id, replica, build=result.build, data_set=result.data_set)
+            self.store.record_pass(request, replica, result.build, settings)
 
     def backup_for_refresh(self, request: Request, witness: Witness) -> Snapshot:
         registration = request.product_id

@@ -278,14 +278,11 @@ def release_work(
     return pending.filtered(lambda row: row.stands in (Stands.WORKING, Stands.WAITING))
 
 
+# A check leaves Testing and production alone, so it never holds up a release or a hotfix.
 def review_work(review: ReleaseReview, *, lock: bool = False) -> MoveRequest:
-    pending = release_work(review, lock=lock)
+    pending = release_work(review, lock=lock).filtered(lambda row: row.work != Work.CHECK)
     queued = pending.filtered(lambda row: row.lane == "testing" and row.stands == Stands.WAITING and not row["attempt_ids"])
-    return pending - queued.filtered(
-        lambda row: (
-            (row.agent_move and not release_bound(row)) or (review.temporary_hotfix and row.work == Work.REFRESH and bool(row.build))
-        )
-    )
+    return pending - queued.filtered(lambda row: row.agent_move and not release_bound(row))
 
 
 def release_blocker(pending: MoveRequest, build: str) -> MoveRequest:

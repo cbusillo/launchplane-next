@@ -2396,6 +2396,33 @@ def test_the_preview_source_runs_its_checks_without_testing_credentials_or_route
     assert any(update.testing_endpoints for update in configured)
 
 
+@pytest.mark.parametrize("private", [True, False])
+def test_a_private_copy_stops_where_a_refresh_would_switch(monkeypatch: pytest.MonkeyPatch, private: bool) -> None:
+    move = Mock(done=())
+    move.gate.verdict = Verdict.NONE
+    move.answer.return_value = "checked"
+    monkeypatch.setattr(refreshing.plan, "in_service", Mock(return_value=None))
+    monkeypatch.setattr(refreshing, "replace", Mock(return_value=move))
+    refused, switch = steps.Stop("The home page failed."), steps.Switch(WEB_ADDRESS, "candidate", GENERATION, 1)
+    for reached in (refused, switch):
+        monkeypatch.setattr(refreshing.plan, "switch_or_check", Mock(return_value=reached))
+        decision = refreshing.decide(move, None, Mock(), private=private)
+        assert decision == (refreshing.plan.Done("checked") if private and reached is switch else reached)
+
+
+def test_a_private_copy_is_never_saved_for_previews(monkeypatch: pytest.MonkeyPatch) -> None:
+    snapshot = Mock()
+    move = Mock(product=TK, target=BUILD_B, generation=GENERATION)
+    move.fresh = FreshNames("replacement", "copy")
+    move.done = (steps.RestoreDataSet(snapshot, BUILD_B.product, BUILD_B.lane, "copy", GENERATION, scrub_odoo_files=True),)
+    move.lane.data_set.return_value = Mock(storage_ready=True, testing_copy=True, files=("files",))
+    saving, checking = steps.Stop("saving it for previews"), steps.Stop("checking the copy")
+    monkeypatch.setattr(refreshing, "checked_preview_source", Mock(return_value=saving))
+    monkeypatch.setattr(refreshing.plan, "prepared", Mock(return_value=checking))
+    assert refreshing.prepare_copy(move, snapshot, private=False) == saving
+    assert refreshing.prepare_copy(move, snapshot, private=True) == checking
+
+
 def test_a_failed_import_reports_the_step_and_exit_without_disclosing_private_output() -> None:
     private_value = "Someone's private invoice and address"
     child = (

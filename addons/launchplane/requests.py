@@ -191,6 +191,10 @@ class MoveRequest(models.Model):
     testing_settings_move = fields.Boolean(readonly=True, copy=False)
     displaced_data_set = fields.Char(readonly=True)
     accepted_backup_id = fields.Many2one("launchplane.backup", readonly=True, ondelete="restrict")
+    # The version that passed on a copy of this backup, with the settings Testing had then.
+    passed_backup_id = fields.Many2one("launchplane.backup", readonly=True, ondelete="restrict", copy=False)
+    passed_build = fields.Char(readonly=True, copy=False)
+    passed_settings = fields.Char(readonly=True, copy=False)
     release_changes = fields.Text(compute="_compute_diagnostics")
     saved_release_changes = fields.Text(groups=".", copy=False)
     release_source = fields.Char(compute="_compute_diagnostics")
@@ -208,7 +212,7 @@ class MoveRequest(models.Model):
     release_retry = fields.Boolean(default=False, required=True, readonly=True, copy=False)
     accepted_build = fields.Char(readonly=True)
     invited_at = fields.Datetime(readonly=True)
-    accepted_testing_data_set = fields.Char(readonly=True)
+    accepted_testing_settings = fields.Char(readonly=True)
     accepted_description = fields.Json(readonly=True)
     release_original = fields.Char(readonly=True)
     release_write_position = fields.Char(readonly=True)
@@ -266,13 +270,13 @@ class MoveRequest(models.Model):
     _generation = models.Constraint("unique(generation)", "A release generation identifies one request.")
     _place = models.UniqueIndex(
         "(product, lane, stands) WHERE stands = 'working' OR "
-        "(stands = 'waiting' AND work <> 'refreshing' AND hotfix_hold_revision IS NULL AND rollback_of_id IS NULL "
+        "(stands = 'waiting' AND work NOT IN ('refreshing', 'checking') AND hotfix_hold_revision IS NULL AND rollback_of_id IS NULL "
         "AND (lane <> 'production' OR saved_release_changes IS NULL OR release_review_id IS NOT NULL))"
     )
     _recovery_place = models.UniqueIndex(
         "(product, lane) WHERE stands = 'waiting' AND (hotfix_hold_revision IS NOT NULL OR rollback_of_id IS NOT NULL)"
     )
-    _refresh_place = models.UniqueIndex("(product, lane) WHERE stands = 'waiting' AND work = 'refreshing'")
+    _refresh_place = models.UniqueIndex("(product, lane, work) WHERE stands = 'waiting' AND work IN ('refreshing', 'checking')")
 
     @api.private
     def record_end(self, stands: Stands, vals: dict[str, Any] | None = None, *, at: datetime | None = None) -> None:
@@ -402,8 +406,8 @@ class MoveRequest(models.Model):
     def _retry_reason(self) -> tuple[str, str]:
         from .people import who_acts
 
-        # The refresh keeps its own reason, for whoever can read it.
-        if who_acts(actor := release_refresh(self).next_actor):
+        # The check keeps its own reason, for whoever can read it.
+        if who_acts(actor := release_check(self).next_actor):
             return self.error or "", str(actor)
         reason = (self.error or "") if self.retry_at or self.waiting_for else ""
         return reason, self.waiting_for or ("Control administrator" if self.needs_operator else "Lane worker")
@@ -535,7 +539,7 @@ def release_bound(row: MoveRequest) -> bool:
         or row.sudo()["settings_source_id"]
         or row["accepted_backup_id"]
         or row.release_backup_reopened
-        or (row.work == Work.REFRESH.value and row.build)
+        or (row.work == Work.CHECK.value and not row.agent_move)
     )
 
 
@@ -564,10 +568,10 @@ def is_unopened_release(row: MoveRequest) -> bool:
     return bool(waiting and row.sudo()["saved_release_changes"] and not row["release_review_id"])
 
 
-def release_refresh(row: MoveRequest) -> MoveRequest:
+def release_check(row: MoveRequest) -> MoveRequest:
     answer: dict[str, Any] = row.sudo()["saved_answer"] or {}
     opening: dict[str, Any] = answer.get("release_review") or {}
-    number: int | None = opening.get("refresh") if is_unopened_release(row) else None
+    number: int | None = opening.get("check") if is_unopened_release(row) else None
     return row.sudo().browse(number or []).exists()
 
 

@@ -235,7 +235,7 @@ def opened_release(row: MoveRequest) -> dict[str, Any]:
 
 def next_release_request(row: MoveRequest) -> MoveRequest:
     step = opened_release(row)
-    return records(row.env, MoveRequest).browse(step.get("request") or step.get("refresh") or []).exists() - row
+    return records(row.env, MoveRequest).browse(step.get("request") or step.get("check") or []).exists() - row
 
 
 def release_step(row: MoveRequest) -> str:
