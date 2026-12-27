@@ -3,6 +3,8 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pytest
+from docker.errors import DockerException
+from requests import Timeout
 
 from launchplane import control_entry
 from launchplane.act import NeedsOperator, Stopped, Waiting
@@ -41,19 +43,45 @@ def test_control_backup_never_connects_using_a_different_guests_binding(tmp_path
     connect.assert_not_called()
 
 
-def test_control_unit_retries_a_transient_proxy_failure(tmp_path: Path) -> None:
+@pytest.mark.parametrize("error", [ProxyError("Proxy did not answer."), Timeout("Docker response timed out.")])
+def test_control_unit_retries_a_transient_host_failure(tmp_path: Path, error: Exception) -> None:
     state = tmp_path / "control-release.json"
     state.touch()
     with (
         patch.object(control_entry, "STATE", state),
         patch.object(control_entry.sys, "argv", ["control-entry", "resume"]),
+        patch.object(control_entry.docker, "DockerClient"),
         patch.object(control_entry, "ContainerHost"),
         patch.object(control_entry, "installed_control"),
-        patch.object(control_entry, "resume", side_effect=ProxyError("The fixture proxy did not answer.")),
+        patch.object(control_entry, "resume", side_effect=error),
         pytest.raises(SystemExit) as failure,
     ):
         control_entry.main()
     assert failure.value.code == 75
+
+
+def test_control_unit_retries_when_the_docker_client_cannot_connect(tmp_path: Path) -> None:
+    state = tmp_path / "control-release.json"
+    state.touch()
+    with (
+        patch.object(control_entry, "STATE", state),
+        patch.object(control_entry.sys, "argv", ["control-entry", "resume"]),
+        patch.object(control_entry.docker, "DockerClient", side_effect=DockerException("The local daemon is starting.")),
+        pytest.raises(SystemExit) as failure,
+    ):
+        control_entry.main()
+    assert failure.value.code == 75
+
+
+def test_control_wait_on_an_operator_names_the_same_actor_on_the_request() -> None:
+    control = Mock(clean=str)
+    error = NeedsOperator("The active container differs from the route.")
+    control_entry.record_wait(control, "fixture-request", error)
+    control.request.assert_called_once_with(
+        control.serving.return_value.container,
+        "wait",
+        {"generation": "fixture-request", "reason": str(error), "actor": "Control administrator"},
+    )
 
 
 def test_control_stop_behind_the_closed_door_keeps_the_failure_for_the_administrator() -> None:

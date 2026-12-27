@@ -9,16 +9,15 @@ from socket import gethostname
 from typing import Final
 
 import docker
-from docker.errors import DockerException
 from pydantic import BaseModel, JsonValue, TypeAdapter
 
 from launchplane.act import Cancelled, CouldNotPutBack, Lanes, NeedsOperator, RefreshWaiting, Scope, Stopped, Waiting
-from launchplane.container_host import ContainerHost
+from launchplane.container_host import ANSWER_TIMEOUT_SECONDS, DOCKER_API_VERSION, ContainerHost
 from launchplane.control_barrier import BarrierUnproven, ControlDoor, loopback_proxy
 from launchplane.control_handoff import ControlHandoff, FinishedControlMove, PendingControlMove
 from launchplane.control_move import ControlResult
 from launchplane.control_release import PRODUCT, save_control_file
-from launchplane.docker_answers import ContainerHostError
+from launchplane.docker_answers import NO_REPLY, ContainerHostError, ContainerHostRefused
 from launchplane.guest_backup import GuestBackup, GuestBinding
 from launchplane.instance import InstanceState, LaneReading, RunningInstance, Verdict, web_address_of
 from launchplane.judge import is_loaded_as_written
@@ -34,6 +33,7 @@ LANE: Final = (PRODUCT, "production")
 ADDRESS: Final = web_address_of(*LANE)
 STATE: Final = DEPLOYMENT / "private/control-release.json"
 REPLY: Final = "CONTROL-REQUEST "
+HOST_RETRY: Final = (Waiting, ContainerHostError, ProxyError, *NO_REPLY)
 
 
 class Publication(BaseModel, extra="forbid", frozen=True):
@@ -189,17 +189,20 @@ def backup_binding() -> GuestBackup:
     return guest
 
 
-def terminal_stop(control: InstalledControl, pending: PendingControlMove, error: Stopped | Cancelled) -> None:
+def terminal_stop(control: InstalledControl, pending: PendingControlMove, error: Stopped | Cancelled | ContainerHostRefused) -> None:
     handoff = pending.handoff
     try:
         active = control.serving()
-    except (Waiting, ContainerHostError, ProxyError) as unavailable:
+    except HOST_RETRY as unavailable:
         reason = f"The earlier control site did not confirm it reopened. {error}"
+        if isinstance(error, ContainerHostRefused):
+            raise Waiting(reason) from unavailable
         raise NeedsOperator(reason) from unavailable
     verdict = control.proxy.gate.verdict(ADDRESS, handoff.generation).verdict
     expected = Verdict.ABANDONED if isinstance(error, Cancelled) else Verdict.NONE
     if verdict is not expected or (active.build, active.recovery_key) != (handoff.original.build, handoff.original.recovery_key):
-        raise error
+        reason = f"The host did not confirm the earlier route and gate. {error}"
+        raise NeedsOperator(reason) from error
     result = MoveResult(
         product=PRODUCT,
         lane="production",
@@ -231,20 +234,16 @@ def resume(control: InstalledControl) -> int:
 
     witness = Witness(cancel_asked=lambda: cancelled)
     try:
-        result, verdict = pending.move(lanes, witness, permission=permission)
-    except (Waiting, ContainerHostError, ProxyError, DockerException) as error:
         try:
-            serving = control.serving()
-            actor = error.actor if isinstance(error, RefreshWaiting) else "Launchplane"
-            control.request(
-                serving.container, "wait", {"generation": handoff.generation, "reason": control.clean(str(error)), "actor": actor}
-            )
-        except Stopped, ContainerHostError, ProxyError:
-            pass
+            result, verdict = pending.move(lanes, witness, permission=permission)
+        except Waiting:
+            raise
+        except (Stopped, Cancelled, ContainerHostRefused) as error:
+            terminal_stop(control, pending, error)
+            result, verdict = pending.move(lanes, witness, permission=permission)
+    except HOST_RETRY as error:
+        record_wait(control, handoff.generation, error)
         raise
-    except (Stopped, Cancelled) as error:
-        terminal_stop(control, pending, error)
-        result, verdict = pending.move(lanes, witness, permission=permission)
     serving = control.serving()
     value = control.request(
         serving.container,
@@ -258,6 +257,22 @@ def resume(control: InstalledControl) -> int:
     STATE.unlink()
     sys.stdout.write(f"Control release request {value['request']}: {result.move.outcome}.\n")
     return int(result.move.outcome in NOT_A_SUCCESS)
+
+
+def wait_actor(error: Exception) -> str:
+    if isinstance(error, NeedsOperator):
+        return "Control administrator"
+    return error.actor if isinstance(error, RefreshWaiting) else "Launchplane"
+
+
+def record_wait(control: InstalledControl, generation: str, error: Exception) -> None:
+    try:
+        serving = control.serving()
+        control.request(
+            serving.container, "wait", {"generation": generation, "reason": control.clean(str(error)), "actor": wait_actor(error)}
+        )
+    except (Stopped, ContainerHostError, ProxyError, *NO_REPLY) as failure:
+        sys.stderr.write(control.clean(f"Could not record the control wait: {failure}\n"))
 
 
 def installed_control(host: ContainerHost, *, resuming: bool) -> InstalledControl:
@@ -290,35 +305,35 @@ def main() -> None:
     args = parser.parse_args()
     if args.action == "resume" and not STATE.exists():
         return
-    host = ContainerHost(
-        docker.DockerClient(base_url="unix:///var/run/docker.sock"), "/var/run/docker.sock", storage_root="/srv/launchplane/data"
-    )
+    host: ContainerHost | None = None
     try:
-        control = installed_control(host, resuming=args.action == "resume")
-        if args.action == "prepare":
-            publication = Publication(revision=args.revision, run=args.run, attempt=args.attempt, build=args.build)
-            if not re.fullmatch(r"[0-9a-f]{40}", publication.revision):
-                reason = "Supply the full qualified control revision."
-                raise Stopped(reason)
-            prepare(control, publication, args.serving)
-        else:
-            raise SystemExit(resume(control))
-    except RefreshWaiting as error:
-        sys.stderr.write(f"{cleaned(str(error), host.secrets_seen())} Next actor is {error.actor}.\n")
-        raise SystemExit(75) from None
-    except (NeedsOperator, BarrierUnproven) as error:
-        reason = cleaned(str(error), host.secrets_seen())
-        message = f"{reason} Next actor is the control administrator."
-        raise SystemExit(message) from None
-    except (Waiting, ContainerHostError, ProxyError, DockerException) as error:
-        sys.stderr.write(f"{cleaned(str(error), host.secrets_seen())} Next actor is Launchplane.\n")
-        raise SystemExit(75) from None
-    except (Stopped, CouldNotPutBack, OSError, ValueError) as error:
-        reason = cleaned(str(error), host.secrets_seen())
-        message = f"{reason} Next actor is the control administrator."
-        raise SystemExit(message) from None
+        host = ContainerHost(
+            docker.DockerClient(base_url="unix:///var/run/docker.sock", version=DOCKER_API_VERSION, timeout=ANSWER_TIMEOUT_SECONDS),
+            "/var/run/docker.sock",
+            storage_root="/srv/launchplane/data",
+        )
+        run_entry(host, args)
+    except (BarrierUnproven, Stopped, CouldNotPutBack, OSError, ValueError, *HOST_RETRY) as error:
+        recorded = host.secrets_seen() if host is not None else frozenset[str]()
+        reason = cleaned(str(error), recorded)
+        retry = isinstance(error, HOST_RETRY) and not isinstance(error, (NeedsOperator, ContainerHostRefused))
+        actor = wait_actor(error) if retry else "Control administrator"
+        sys.stderr.write(f"{reason} Next actor is {actor}.\n")
+        raise SystemExit(75 if retry else 1) from None
     finally:
-        host.close()
+        if host is not None:
+            host.close()
+
+
+def run_entry(host: ContainerHost, args: argparse.Namespace) -> None:
+    control = installed_control(host, resuming=args.action == "resume")
+    if args.action == "resume":
+        raise SystemExit(resume(control))
+    publication = Publication(revision=args.revision, run=args.run, attempt=args.attempt, build=args.build)
+    if not re.fullmatch(r"[0-9a-f]{40}", publication.revision):
+        reason = "Supply the full qualified control revision."
+        raise Stopped(reason)
+    prepare(control, publication, args.serving)
 
 
 if __name__ == "__main__":
