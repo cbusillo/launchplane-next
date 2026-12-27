@@ -26,6 +26,7 @@ from launchplane.act import (
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.container_host import ContainerHost
 from launchplane.control_barrier import BarrierReceipt, BarrierUnproven
+from launchplane.control_journal import ControlJournal, ControlRecord, finish_control_request
 from launchplane.control_move import ControlBackup, ControlBackupState, move_control_release
 from launchplane.control_move import ControlRelease as HostControlRelease
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
@@ -656,6 +657,48 @@ def test_host_control_release_recovers_a_deferred_seal(monkeypatch: pytest.Monke
     assert finish.archive is not None
     assert finish.archive.facts.capture == saved.capture
     assert saved.refusal is None
+
+
+def test_the_host_release_result_survives_a_lost_reply_from_the_record_writer(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    control, release, held, guest = host_control_fixture(monkeypatch)
+
+    def start_backup(facts: BackupFacts) -> Snapshot:
+        return Snapshot("checked-archive", "fixture-id", datetime.now(UTC), facts)
+
+    guest.start_backup.side_effect = start_backup
+    path = tmp_path / "release.json"
+    request = ControlRecord(
+        generation=GENERATION,
+        revision="a" * 40,
+        publishing_run=22,
+        publishing_attempt=1,
+        target=release.target,
+        original=release.original,
+        original_product=release.original_product,
+        registration=release.registration,
+    )
+    path.write_text(request.model_dump_json())
+    reported: list[ControlRecord] = []
+
+    def lose_reply(record: ControlRecord) -> int:
+        reported.append(record)
+        raise LaunchplaneKilled
+
+    with pytest.raises(LaunchplaneKilled):
+        finish_control_request(control.lanes, ControlJournal(path), held, lose_reply)
+
+    recovered = ControlJournal(path)
+    assert recovered.record.original.settings_revision == release.original.settings_revision
+    assert recovered.record.result is not None
+    assert recovered.record.result.move.outcome is Outcome.SWITCHED
+    assert recovered.record.result.archive is not None
+    assert recovered.record.events
+    report = Mock(return_value=91)
+    assert finish_control_request(control.lanes, recovered, held, report) == 91
+    report.assert_called_once_with(reported[0])
+    guest.start_backup.assert_called_once()
 
 
 def test_a_held_host_control_release_can_be_cancelled_before_its_backup(monkeypatch: pytest.MonkeyPatch) -> None:

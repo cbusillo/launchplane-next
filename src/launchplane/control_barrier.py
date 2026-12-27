@@ -1,17 +1,15 @@
-import os
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from fcntl import LOCK_EX, LOCK_NB, flock
 from http.client import HTTPConnection
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 from typing import Final, Literal
 
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from launchplane.container_host import ContainerHost
-from launchplane.control_release import PRODUCT
+from launchplane.control_release import PRODUCT, write_control_record
 from launchplane.data_set import Ask
 from launchplane.docker_answers import ContainerHostError
 from launchplane.down_alert import TIMEOUT, Door, read_release_status
@@ -129,17 +127,7 @@ class ControlWriteBarrier:
 
     def save(self, receipt: BarrierReceipt) -> None:
         try:
-            with NamedTemporaryFile(dir=self.closed.parent, delete=False) as temporary:
-                pending = Path(temporary.name)
-                temporary.write(receipt.model_dump_json().encode())
-                temporary.flush()
-                os.fsync(temporary.fileno())
-            pending.replace(self.closed)
-            descriptor = os.open(self.closed.parent, os.O_RDONLY)
-            try:
-                os.fsync(descriptor)
-            finally:
-                os.close(descriptor)
+            write_control_record(self.closed, receipt.model_dump_json())
         except OSError as error:
             raise BarrierUnproven("The write-barrier receipt could not be saved.") from error
 

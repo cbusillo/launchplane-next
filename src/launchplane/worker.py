@@ -196,10 +196,12 @@ def retirement_ending(answer: RetireResult, named: str | None, kept: Kept | None
 
 
 def previous_commands(kept: Kept | None) -> tuple[tuple[Command, bool], ...]:
-    if kept is None:
-        return ()
+    return prior_commands(kept.events if kept is not None else ())
+
+
+def prior_commands(events: Collection[Event]) -> tuple[tuple[Command, bool], ...]:
     commands: list[tuple[Command, bool]] = []
-    for event in kept.events:
+    for event in events:
         command = event.command
         if command is not None and command.verb in ("start", "stop") and (event.is_own or event.has_no_answer):
             commands.append((command, event.is_own))

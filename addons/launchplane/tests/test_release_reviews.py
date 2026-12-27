@@ -14,6 +14,7 @@ from pathlib import Path
 from re import escape
 from runpy import run_path
 from tempfile import TemporaryDirectory
+from textwrap import indent
 from threading import Event
 from time import monotonic, sleep
 from types import SimpleNamespace
@@ -53,6 +54,7 @@ from launchplane.act import (
 from launchplane.adoption import Adoption, LegacyPart, RestartPolicy
 from launchplane.backup import FRESHNESS, BackupFacts, Snapshot
 from launchplane.container_host import ContainerHost
+from launchplane.control_history import history_script
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, DockerVolumeSummary, data_sets_from
 from launchplane.guest_backup import GuestBackup, GuestBackupError, GuestBackupTaskFailed, GuestSnapshotPending
 from launchplane.host_backup import BackupRefusal
@@ -367,6 +369,39 @@ class TestReleaseReviews(HttpCase):
         shown = window.text_content()
         self.assertIn("as soon as you accept", shown)
         self.assertIn("offline", shown)
+
+    def test_the_host_records_a_finished_control_release_once(self) -> None:
+        product = self.product
+        product.name = "launchplane"
+        generation = instance.new_generation()
+        data = {
+            "generation": generation,
+            "registration": product.id,
+            "target": {"build": BUILD},
+            "original": {"container": "earlier-control"},
+            "original_product": product["description"],
+            "revision": "a" * 40,
+            "publishing_run": 22,
+            "publishing_attempt": 1,
+            "verdict": Verdict.COMMITTED,
+            "result": {
+                "move": {"product": "launchplane", "lane": "production", "build": BUILD, "outcome": Outcome.SWITCHED},
+                "archive": {"name": "checked-control-archive", "facts": {"generation": generation}},
+            },
+        }
+        namespace = {"env": self.env, "input_args": data}
+        exec(f"def keep_record():\n{indent(history_script.strip(), '    ')}", namespace)  # noqa: S102
+        keep_record = cast(Callable[[], dict[str, int]], namespace["keep_record"])
+        with patch.object(self.env.cr, "commit") as commit:
+            initial = keep_record()
+            self.assertEqual(keep_record(), initial)
+        commit.assert_called_once()
+        row = records(self.env, MoveRequest).browse(initial["request"])
+        self.assertEqual(row.stands, Stands.DONE)
+        self.assertEqual(row.release_verdict, Verdict.COMMITTED)
+        self.assertEqual(row["saved_answer"]["control_backup"], "checked-control-archive")
+        self.assertEqual(row["saved_answer"]["control_snapshot"], f"lp-{generation}")
+        self.assertEqual(records(self.env, MoveRequest).search_count([("generation", "=", generation)]), 1)
 
     def test_the_card_says_the_old_version_runs_only_when_the_release_recorded_that(self) -> None:
         closed = datetime.now(UTC).replace(tzinfo=None, microsecond=0)
