@@ -2,11 +2,14 @@ import json
 import os
 from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
+from functools import partial
+from http.server import BaseHTTPRequestHandler
 from io import BytesIO
 from pathlib import Path
+from socketserver import UnixStreamServer
 from tempfile import TemporaryDirectory
-from threading import Event
-from typing import cast
+from threading import Event, Thread
+from typing import cast, override
 from unittest import TestCase
 from unittest.mock import MagicMock, Mock, patch
 from zipfile import ZipFile
@@ -23,7 +26,7 @@ from launchplane.docker_answers import ContainerHostError
 from launchplane.guest_backup import GuestBinding
 from launchplane.instance import Verdict
 from launchplane.record import CarriesASecret, Gate, Reply, Stands
-from launchplane.secret_boundary import SECRET_REMOVED
+from launchplane.secret_boundary import SECRET_REMOVED, JsonValue
 from launchplane.worker import Worker
 
 from .. import backups, boundary, executor, hosts, inventory, moves, operations, self_move
@@ -447,3 +450,32 @@ class TestAnswerBoundary(HttpCase):
         self.assertEqual(response.json()["result"][0]["error"], f"Docker did not answer. {SECRET_REMOVED}")
         self.assertEqual(response.json()["result"][0]["wait_reason"], response.json()["result"][0]["error"])
         self.assertEqual(response.json()["result"][0]["next_actor"], "Lane worker")
+
+
+class TestTypedWords(TransactionCase):
+    def test_words_typed_on_a_phone_reach_the_control_host_whole(self) -> None:
+        typed, heard = "It\u2019s the wrong price \N{BICYCLE}", list[JsonValue]()
+
+        class Reader(BaseHTTPRequestHandler):
+            # noinspection PyPep8Naming
+            def do_POST(self) -> None:
+                call = Call.model_validate_json(self.rfile.read(int(self.headers["Content-Length"])))
+                heard.append(call.arguments["reason"])
+                body = operations.Reply(status=200, body=heard[0]).model_dump_json().encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            @override
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        with TemporaryDirectory() as folder, UnixStreamServer(str(path := Path(folder) / "reader.sock"), Reader) as reader:
+            Thread(target=reader.handle_request, daemon=True).start()
+            with (
+                patch.object(operations, "authentication", return_value=("fixture", "")),
+                patch.object(operations, "SocketConnection", partial(operations.SocketConnection, path=path)),
+            ):
+                reply = operations.call_operation(self.env, "release_decision", {"reason": typed}, seconds=5)
+        self.assertEqual((heard, reply.body), ([typed], typed))

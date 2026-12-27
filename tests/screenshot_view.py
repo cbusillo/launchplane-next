@@ -24,7 +24,7 @@ VIEWPORTS: dict[str, ViewportSize] = {
 }
 
 SEED = """
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from odoo import Command
 from launchplane.public_check import Outcome
@@ -60,6 +60,12 @@ seat = env["res.users"].create({
     "name": "Example seat", "login": "example-seat",
     "launchplane_seat_product_ids": [Command.set([product.id for product in products])],
     "group_ids": [Command.set([env.ref("launchplane.group_agent").id])],
+})
+now = datetime.now().replace(microsecond=0)
+preview = env["launchplane.lane.registration"].create({"product_id": products[2].id, "name": "preview-12"})
+ring = env["launchplane.assistant.ring"].create({"lane_id": preview.id, "rung_at": now, "looked_at": now})
+env["launchplane.assistant.wait"].create({
+    "ring_id": ring.id, "chat": 4, "message": 40, "who": "Pat Example", "since": now - timedelta(minutes=8),
 })
 asks = env["launchplane.question"].with_user(seat)
 questions = asks.create([

@@ -106,19 +106,30 @@ For artifact lookups, previews and event intake, mount the existing GitHub App i
 
 ### Ask a Client about a change
 
-Open `/products/changes`, enter the product and change number, and choose **Ask Client**. This works on production for every registered product with a publisher and a separate Client. Launchplane reads the change with its read-only GitHub App and takes the repository from the product's description. The App can't read the tests of a change that is behind the default branch, so on production update that change before asking. If the repository was renamed, correct the publisher first.
+Open `/products/changes`, enter the product and change number, and choose **Ask Client**. This works on production for every registered product with a publisher and a separate Client. Launchplane reads the change with its read-only GitHub App and takes the repository from the product's description. That App can't read the tests of a change that is behind the default branch, so the worker reads them with the merge App below. Without that App, update the change before asking. A change that edits files in `.github/workflows` is refused before the Client is asked, because Launchplane isn't allowed to merge it. If the repository was renamed, correct the publisher first.
 
-### Merge a change on the bed
+### Merge a change
 
-Production can't merge yet. On the bed, open `/products/changes` and enter the fixture product and change number. A signed-in administrator can also send a CSRF-protected form POST to `/products/<product>/changes/<number>/merge` with `head` and `reason`. For an internal change, include the reason it is internal. For a Client change, supply only the current head. The reply reports the outcome, reason and next actor. After a dropped connection, an open change first shows **Merge outcome unknown**. Refresh after 30 seconds. An unchanged open change can be retried, and a verified landing reports **Already merged**.
+Open `/products/changes` and enter the product and change number. The page asks the worker, which alone holds the merge credential. A signed-in administrator can also send a CSRF-protected form POST to `/products/<product>/changes/<number>/merge` with `head` and `reason`. For an internal change, include the reason it is internal. For a Client change, supply only the current head. The reply reports the outcome, reason and next actor. After a dropped connection, an open change first shows **Merge outcome unknown**. Refresh after 30 seconds. An unchanged open change can be retried, and a verified landing reports **Already merged**.
 
-Bed Compose reads `deploy/odoo/private/merge-fixture/`. Enroll the disposable fixture by putting its product slug, repository name and immutable numeric repository ID in `fixture.json` as `product`, `repository` and `repository_id`. The `installation-token` file holds a short-lived installation token restricted to this fixture repository. Its reads must include the list of bypass actors. Internal merges use a website fixture with the Director's standing acceptance and preview lanes only. For preview review, assign the fixture a separate Client. This fixture can also have a throwaway production lane. The bed watch controls edits to its default branch and change targets. The fixture's effective rules must require protected changes and strict up-to-date checks with an empty bypass list.
+Launchplane reviews or merges a change only when one registered product owns the repository. Before it records a review or reserves a merge, it asks GitHub for the numeric ID behind every product's publisher. GitHub follows a renamed repository's old name, so two names for one repository count as one. Launchplane then locks the product list and checks that nothing changed since it asked. If GitHub can't find a product's repository, reviews and merges wait for every product, and the page names the repository to correct. The control product never qualifies. Merges without a Client, with a written reason, need [Prelaunch](../README.md#words), or a website with preview lanes only whose Client is the Director.
+
+**On production,** the merge App is **Launchplane Merge**. Put its numeric App ID in `deploy/odoo/private/merge-app/app-id`, its numeric installation ID in `installation-id` and its signing key in `private-key.pem`. Give the worker user read access and keep them private. Only production's worker mounts that folder, in place of a test bed's. For each request the worker asks GitHub for a short-lived token limited to that one repository. Opening a change's page asks for read access only. A merge, and removing the merged branch, ask to write contents and pull requests. Without the key, the page says that Launchplane can't merge. Production ignores a test bed's token.
+
+For each new product:
+
+1. The Director installs the App on that repository.
+2. An agent adds the App to the bypass list of the two rulesets that stop anyone else from updating the default branch: **Only the owner and automation update the default branch** and **Only the owner and automation change branches**. Leave **Code-owner review for DIRECTION.md** and the classic branch protection as they are. The second ruleset also covers deleting the merged branch.
+
+This fits a default branch with classic protection. A repository with rulesets only can't merge through Launchplane yet, because that check needs an empty bypass list.
+
+**On a test bed,** `deploy/odoo/private/merge-fixture/installation-token` holds a short-lived installation token restricted to the product's disposable repository. A bed never gets the App's key, and ignores one. The bed watch controls edits to the fixture's default branch and change targets.
 
 The proof is the change's newest verified build, chosen the same way as for its preview. A product's pull request build must check out the pull request's own head commit, the one its manifest names as `source_commit`, and not GitHub's test merge. Launchplane requires the change to contain the current tip of the default branch and GitHub's test merge to have exactly the change's files. Launchplane checks the target and base again just before sending the expected-head merge, then reads back the target and resulting commit. GitHub compares only the head during the write. If a retarget races with the write and lands elsewhere, Launchplane names the branch and asks the Owner to act.
 
 If the numbered preview records a failed module update for that build, the merge waits. Open the preview request for the error, fix the update, and rerun the preview before merging.
 
-Merge reads the default branch's classic branch protection when enabled and its rulesets otherwise. Classic protection must require pull requests and include administrators.
+Merge reads the default branch's classic branch protection when enabled and its rulesets otherwise. Either must require pull requests and strict up-to-date checks. Classic protection must include administrators. Rulesets read this way must have an empty bypass list.
 
 For a product with a separate Client, wait for the change’s CI to pass and weigh the independent review. Then select **Ask Client**. The numbered preview serves the pull request’s own verified build. Other changes can merge throughout review.
 
@@ -357,7 +368,9 @@ read the relay receipt and the Odoo queue before retrying that message. Delivery
 
 A Client's own Testing site can show one release while they try it. The site only shows it: Accept and Reject happen in a small Launchplane window, in the Client's signed-in session.
 
-`GET /release-reviews/<number>/testing` checks that the signed-in person is the Client who was asked. It then sends them to `https://<testing>/environment_banner/review#pass=<pass>&to=<path>`. The pass names one review, can only read, and stops working when the review ends. The path is the first one a change links to, or `/odoo` when none does. If the product is not Odoo, or the review can no longer be answered, the Client goes to `/release-reviews/<number>`, the page for that one review.
+`GET /release-reviews/<number>/testing` checks that the signed-in person is the Client who was asked. It then sends them to `https://<testing>/environment_banner/review#pass=<pass>&to=<path>`. The pass names one review, can only read, and stops working when the review ends. The path is the first one a change links to, or `/odoo` when none does. If the review can no longer be answered, the Client goes to `/release-reviews/<number>`, the page for that one review.
+
+A website that is not Odoo is shown on that address itself: the bar on top and the Testing site below it, opened at the first linked page. Accept and Reject open the same windows inside the page. Nothing is added to the site, and the page can show only that review's Testing address. A browser can refuse to keep a sign-in or a cart for a site shown inside another page, and a site can forbid being shown that way. A proxy in front of it that sends `X-Frame-Options: SAMEORIGIN`, which many do by default, forbids it too: turn that off for the Testing address, or the area below the bar stays empty. **New tab** opens the site by itself.
 
 The browser asks `GET /client-bar` with `Authorization: Bearer <pass>` and no cookies. Only a page on that product's Testing address can read the answer.
 
@@ -391,3 +404,19 @@ A change becomes a link when it holds a Markdown link to a path on the site: `Cl
 `live` and `failed` need a check that saw the site answering after the release finished. That is the public check, or the server's own check for a product without a public address. Without one, the stage is `waiting`. An urgent fix is already live when its review opens, so it shows `ended`.
 
 Open `accept` and `reject` with `window.open(address, "_blank", "noopener,noreferrer,width=480,height=420")`. A computer shows a small window and a phone shows a tab. The window says once what will happen, sends the answer through the same checks as before, and closes itself. If the answer can't be recorded, it stays open and says why. When the release waits for a time outside business hours, the Accept window also offers **Release now**, which asks for a reason. No other site can show these pages inside its own.
+
+## Hear people who write to the House Assistant
+
+When a person writes to the House Assistant on a Testing site or a preview, their browser tells Launchplane that someone is waiting:
+
+`POST /house-assistant`, with no body and no cookies. The browser's `Origin` header names the site.
+
+```json
+{"version": 1, "listening": true}
+```
+
+The request carries no words and Launchplane does not trust it. It only makes Launchplane look at a site it already runs, once for all the requests that arrive together. An address that is not an Odoo product's Testing site or preview changes nothing. A live site never learns Launchplane's address, and Launchplane never looks at one.
+
+Launchplane then reads the site's own chats. A person is waiting when their newest message in a direct chat with `house_standard.partner_house_assistant` is newer than the assistant's last comment. A notification from the assistant is not an answer. Launchplane keeps the chat and message numbers, who wrote and since when. It keeps none of the words. It looks again every minute until nobody waits. A sleeping preview keeps its waits. Removing a site, or refreshing Testing, erases its chats, and the waits go with them. A new preview starts with a copy of Testing's chats, so Launchplane counts only what was written after the preview was made.
+
+A seat asks who is waiting on the products it holds with `POST /json/2/launchplane.assistant.wait/listen`. Each answer lists the wait's `id`, `product`, `place`, `who`, `since` and the site's `url`. `listening` is true while a seat that holds the product has asked in the last two minutes and Launchplane's worker runs, so a listening seat asks once a minute. Launchplane starts no agent. While nobody listens, the wait stays on Home.

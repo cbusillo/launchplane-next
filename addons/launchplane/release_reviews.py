@@ -68,7 +68,7 @@ from .client import is_client
 from .controllers import browser_problem, current, has_browser_session, json_response
 from .description import goes_offline, product_description, site_or_bot
 from .hosts import default_host_record, lane_host
-from .merges import client_note, note_title, read_changes, without_form_words
+from .merges import ReleaseChange, client_note, note_title, read_changes, without_form_words
 from .moves import SLUG, admit_accepted, release_blocker, review_work
 from .operations import OperationsUnavailable, Reply, call_operation
 from .people import has_group, is_director, is_director_client, is_seat, production_id, who_acts
@@ -848,6 +848,11 @@ def notify_release_account(
     return message.ids[0]
 
 
+def own_origin(env: api.Environment) -> str:
+    # noinspection PyUnresolvedReferences
+    return str(env(su=True)["ir.config_parameter"].get_str("web.base.url")).rstrip("/")  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownArgumentType]
+
+
 def tell_hotfix_client(row: MoveRequest) -> None:
     review: ReleaseReview = row["release_review_id"]
     if (
@@ -1564,18 +1569,6 @@ def browser_session() -> None:
         raise Forbidden("A signed-in Client session is required.")
 
 
-def shown_status(review: ReleaseReview) -> dict[str, JsonValue]:
-    if wait := review_wait(review, current.env):
-        return wait
-    try:
-        reply = call_operation(current.env, "release_status", {"number": review.ids[0]}, seconds=45)
-        if isinstance(reply.body, dict):
-            return reply.body
-    except OperationsUnavailable:
-        return {"error": RELEASE_UNAVAILABLE, "next_actor": "Testing operator"}
-    return {"error": RELEASE_UNAVAILABLE, "next_actor": "Testing operator"}
-
-
 RELEASE_NOW_ENDED = "It can't start sooner now."
 RELEASE_RESCHEDULED = "The time changed. Check it and try again."
 
@@ -1716,6 +1709,10 @@ def address_note(row: ReleaseReview) -> str:
         notes.append(f"New address: https://{alias}")
     notes.extend(f"Removes address: {name}" for name in previous_names if name and name not in (host, alias))
     return "\n\n".join(notes)
+
+
+def listed_changes(row: ReleaseReview) -> list[ReleaseChange]:
+    return read_changes(f"{row.changes}\n{address_note(row)}")
 
 
 def release_note(row: ReleaseReview) -> ReleaseNote:
@@ -1871,9 +1868,8 @@ def render_review(*, number: int | None = None, reply: Reply | None = None, answ
     release_now_times = releases_to_bring_forward(reviews, current.env.uid, now.replace(tzinfo=None))
     shown.extend(row for row in reviews if row.id in release_now_times and row not in shown)
     schedules = {row.id: release_schedule(row, now) for row in pending}
-    # A window opens at once. The answer itself reads the servers before it counts.
-    read_status = partial(review_wait, env=current.env) if answer else shown_status
-    readiness = {} if contact else {row.id: read_status(row) or {} for row in pending}
+    # The answer itself reads the servers before it counts.
+    readiness = {} if contact else {row.id: review_wait(row, current.env) or {} for row in pending}
     refusals = {
         number: client_release_message(reading.get("error"), reading.get("next_actor")) for number, reading in readiness.items()
     }
@@ -1888,8 +1884,9 @@ def render_review(*, number: int | None = None, reply: Reply | None = None, answ
         if not row.temporary_hotfix
         and (row.id in release_times or (row["client_id"]["launchplane_release_calendar_id"] and schedules[row.id] is None))
     }
-    if answer == "release_now" and number not in early:
+    if answer == "release_now" and number not in early | release_now_times.keys():
         answer = "accept"
+    from .client_bar import can_answer_on_testing
     from .rollback import can_retry_rejection
 
     decided = {row.id: decision_request(row) for row in shown if row.decision}
@@ -1897,7 +1894,7 @@ def render_review(*, number: int | None = None, reply: Reply | None = None, answ
         "reviews": shown,
         "answer": answer,
         "answered": reply is not None and reply.status < HTTPStatus.BAD_REQUEST,
-        "own_window": bool(answer),
+        "on_testing": {row.id for row in pending if can_answer_on_testing(row)},
         "early": early,
         "changes": {row.ids[0]: bullets(f"{note.title}\n{note.summary}") for row in shown if (note := release_note(row))},
         "adoption_pauses": {
