@@ -10,6 +10,7 @@ from typing import Any, Final, Literal, Protocol
 from pydantic import TypeAdapter
 
 from launchplane import copying, maintenance, plan, steps, updating
+from launchplane.backup import BackupFacts, Snapshot
 from launchplane.container_host import ContainerHost, PartStopped
 from launchplane.control_barrier import BarrierBusy, BarrierReceipt, BarrierUnproven, ControlDoor, ControlWriteBarrier, DoorNotOpen
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
@@ -17,7 +18,12 @@ from launchplane.data_set import Ask, psql_command
 from launchplane.docker_answers import CommandResult, ContainerHostError, ContainerHostRefused, observing
 from launchplane.gate import ALREADY, LOST, GateAddressTaken, GateRouteChanged
 from launchplane.gate import Answer as GateAnswer
-from launchplane.guest_backup import GuestBackupUnavailable
+from launchplane.guest_backup import (
+    GuestBackup,
+    GuestBackupTaskFailed,
+    GuestBackupUnavailable,
+    GuestSnapshotPending,
+)
 from launchplane.host_backup import BackupRefusal
 from launchplane.instance import (
     BACK_SOON,
@@ -29,6 +35,7 @@ from launchplane.instance import (
     InstanceState,
     LaneBuild,
     LaneReading,
+    LaneRoute,
     LoadedRoute,
     OldSite,
     OnHost,
@@ -150,6 +157,8 @@ class InstanceHost(Protocol):
     def start_part(self, container: str, by: Witness) -> None: ...
     def stop_part(self, container: str, by: Witness) -> None: ...
     def stop_database(self, container: str) -> None: ...
+    def open_guest_backup(self) -> GuestBackup | None: ...
+
     def delete_data_set(self, found: DataSet, *, automatic: bool = False) -> None: ...
     def retire_instance(self, container: str, by: Witness) -> None: ...
     def remove_unheld_logins(self, database: str, by: Witness, *, release_copy_of: str | None = None) -> Unread | None: ...
@@ -577,6 +586,120 @@ def settle[Answer](
         done.append(taken_and_told(step, take, witness, back=back))
 
 
+def check_guest_release_backup(
+    guest: GuestBackup,
+    facts: BackupFacts,
+    read_task: Callable[[], str | None],
+    record_task: Callable[[str], None],
+    site_state: str,
+) -> Snapshot:
+    task = read_task()
+    result = guest.check_backup(task, facts) if task else guest.start_backup(facts)
+    if isinstance(result, str):
+        record_task(result)
+    if not isinstance(result, Snapshot):
+        reason = f"The release is waiting for its PBS backup. {site_state}"
+        raise RefreshWaiting(reason, "Launchplane")
+    return result
+
+
+def check_release_storage(guest: GuestBackup, facts: BackupFacts, *, in_maintenance: bool, site_state: str) -> None:
+    if facts.data_set and not in_maintenance and guest.storage_busy():
+        reason = f"The release is waiting for storage jobs. {site_state}"
+        raise RefreshWaiting(reason, "Launchplane")
+    if not facts.data_set:
+        name = facts.snapshot_name
+        try:
+            guest.check_snapshot(name, facts, guest.snapshot(name, facts))
+        except GuestSnapshotPending as error:
+            raise RefreshWaiting(str(error), "Launchplane") from error
+
+
+def release_backup_check(check: Callable[[], None], record_wait: Callable[[BackupRefusal], None]) -> Callable[..., None]:
+    checked = False
+
+    def check_once(*, before_close: bool = False) -> None:
+        nonlocal checked
+        if checked:
+            return
+        try:
+            check()
+        except (GuestBackupTaskFailed, RefreshWaiting) as error:
+            if before_close:
+                if isinstance(error, GuestBackupTaskFailed):
+                    raise Stopped(str(error)) from error
+                raise
+            defer = HostBackupWaiting(BackupRefusal.UNREAD)
+            record_wait(defer.refusal)
+            raise defer from error
+        checked = True
+
+    return check_once
+
+
+def owns_maintenance(route: LaneRoute, witness: Witness) -> bool:
+    return route.in_maintenance and route.installed_by.partition(" ")[0] == witness.generation
+
+
+def release_can_start(route: LaneRoute, verdict: Verdict, witness: Witness) -> bool:
+    return verdict is Verdict.NONE and not owns_maintenance(route, witness) and not witness.cancel_asked()
+
+
+@dataclass(frozen=True)
+class ReleaseBackupRecovery:
+    refusal: BackupRefusal | None
+    reopened: bool
+    save_wait: Callable[..., None]
+
+    def pending(self, route: LaneRoute, verdict: Verdict, witness: Witness, check: Callable[[], None]) -> BackupRefusal | None:
+        if self.refusal is not None and not self.reopened:
+            return self.refusal
+        if verdict is Verdict.NONE and owns_maintenance(route, witness) and not witness.cancel_asked():
+            try:
+                check()
+            except HostBackupWaiting as error:
+                return error.refusal
+        return None
+
+    def reopening(self, refusal: BackupRefusal) -> None:
+        self.save_wait(refusal, discard_capture=True)
+
+    def resume(self) -> None:
+        self.save_wait(self.refusal, resuming=True)
+
+    def verified(self, *, switching: bool) -> None:
+        if self.reopened and not switching:
+            self.save_wait(None)
+
+
+@contextmanager
+def recover_deferred_backup(
+    lanes: Lanes, target: LaneBuild, original: str, witness: Witness, recovery: ReleaseBackupRecovery
+) -> Generator[None]:
+    try:
+        yield
+    except HostBackupWaiting as error:
+        if error.recovered:
+            lane = lanes.read(Scope(lane=(target.product, target.lane))).lane(target.product, target.lane)
+            witness.hold()
+            clear_unpublished_copy(lanes.host, lane, original, witness.generation)
+            recovery.save_wait(error.refusal, reopened=True)
+        raise
+
+
+def clear_unpublished_copy(host: InstanceHost, lane: LaneReading, original: str, generation: str) -> None:
+    serving = lane.active
+    if not is_loaded_as_written(lane.route) or serving is None or serving.container != original or not serving.data_set:
+        reason = "Confirm the original production instance is serving before clearing the unused release copy."
+        raise NeedsOperator(reason)
+    copies = [pair for pair in lane.data_sets if pair.generation == generation]
+    if any(not pair.release_copy or pair.copy_of != serving.data_set or pair.data_set == serving.data_set for pair in copies):
+        reason = "Could not identify the unused release copy on production."
+        raise NeedsOperator(reason)
+    for pair in copies:
+        host.delete_data_set(pair, automatic=True)
+
+
 # During a verified return this release restarts the earlier build's background service.
 def writer_generations(barrier: ControlWriteBarrier | None, witness: Witness, earlier: RunningInstance | None) -> set[str]:
     try:
@@ -921,7 +1044,7 @@ class Lanes:
             nonlocal deferred
             if isinstance(action, steps.EditRoute) and action.to == BACK_SOON and action.was is None:
                 return self.take_release_close(take, action, by, check_host_backup, resume_backup)
-            self.invalidate_backup_before_reopening(action, deferred, release_reopening)
+            self.invalidate_backup_before_reopening(action, deferred, release_reopening, by)
             event = self.try_release_step(
                 take, action, by, check_copy_room, record_start_refusal=requested_rollback and product.guest_backup_only
             )
@@ -1436,11 +1559,17 @@ class Lanes:
             check_copy_room(by)
         return event
 
-    @staticmethod
     def invalidate_backup_before_reopening(
-        action: Action, deferred: steps.BackupDeferred | None, reopening: Callable[[BackupRefusal], None]
+        self,
+        action: Action,
+        deferred: steps.BackupDeferred | None,
+        reopening: Callable[[BackupRefusal], None],
+        witness: Witness,
     ) -> None:
-        if deferred is not None and isinstance(action, steps.EditRoute) and action.to not in (None, BACK_SOON):
+        if deferred is None or not isinstance(action, steps.EditRoute) or action.to in (None, BACK_SOON):
+            return
+        verdict = self.gate(witness).verdict(action.web_address, witness.generation).verdict
+        if verdict is Verdict.NONE:
             reopening(deferred.refusal)
 
     def take_release_close(

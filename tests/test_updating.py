@@ -5,7 +5,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
-from typing import NamedTuple
+from typing import NamedTuple, cast
 from unittest.mock import Mock, call, patch
 
 import pytest
@@ -23,8 +23,11 @@ from launchplane.act import (
     Stopped,
     Waiting,
 )
+from launchplane.backup import BackupFacts, Snapshot
 from launchplane.container_host import ContainerHost
 from launchplane.control_barrier import BarrierReceipt, BarrierUnproven
+from launchplane.control_move import ControlBackup, ControlBackupState, move_control_release
+from launchplane.control_move import ControlRelease as HostControlRelease
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.data_set import login_of
 from launchplane.docker_answers import CommandResult, ContainerHostError, ContainerHostRefused, RollbackAddonsMissing
@@ -520,6 +523,207 @@ def test_control_release_keeps_maintenance_until_the_switch_or_return_is_proven(
     assert (result.container_receiving_visitors == old) == failed
     assert result.data_set == earlier.data_set
     barrier.open_door.assert_called_once_with(returned=failed)
+
+
+def host_control_fixture(
+    monkeypatch: pytest.MonkeyPatch, *, broken: bool = False
+) -> tuple[ControlRelease, HostControlRelease, Mock, Mock]:
+    control = ControlRelease(monkeypatch, failed=broken)
+    target = control.target.model_copy(update={"published": True})
+    held = Mock(return_value=None)
+    guest = Mock()
+    guest.storage_busy.return_value = False
+    control.proxy.host.guest_backup = guest
+    return control, HostControlRelease(target, control.earlier, control.product, 11, held), held, guest
+
+
+@pytest.mark.parametrize("broken", [False, True])
+def test_host_control_release_uses_the_saved_backup_and_the_shared_move(monkeypatch: pytest.MonkeyPatch, *, broken: bool) -> None:
+    control, release, held, guest = host_control_fixture(monkeypatch, broken=broken)
+    held.return_value = RELEASE_HELD
+    by = Witness(generation=GENERATION, attempt=1)
+    stored: list[ControlBackupState] = []
+    task = "fixture-backup-task"
+    guest.start_backup.return_value = task
+
+    def checked_archive(saved_task: str, facts: BackupFacts) -> Snapshot:
+        assert saved_task == task
+        return Snapshot("checked-fixture", "archive-id", datetime.now(UTC), facts)
+
+    guest.check_backup.side_effect = checked_archive
+
+    with pytest.raises(RefreshWaiting):
+        move_control_release(control.lanes, release, by, ControlBackup(ControlBackupState(), stored.append))
+    guest.start_backup.assert_not_called()
+
+    held.return_value = None
+    with pytest.raises(RefreshWaiting):
+        move_control_release(control.lanes, release, by, ControlBackup(ControlBackupState(), stored.append))
+    assert stored[-1].task == task
+
+    recovered = move_control_release(
+        control.lanes, release, Witness(generation=GENERATION, attempt=2), ControlBackup(stored[-1], stored.append)
+    )
+
+    guest.start_backup.assert_called_once()
+    assert recovered.archive is not None
+    assert recovered.archive.facts.release_build == release.target.build
+    expected = steps.Outcome.PUBLIC_CHECK_FAILED if broken else steps.Outcome.SWITCHED
+    assert recovered.move.outcome is expected
+    assert recovered.move.data_set == control.earlier.data_set
+    assert (recovered.move.container_receiving_visitors == control.old) is broken
+    if not broken:
+        control.receipt = None
+        control.barrier.is_open.return_value = True
+        guest.release_archive.return_value = recovered.archive
+        reread = move_control_release(
+            control.lanes, release, Witness(generation=GENERATION, attempt=3), ControlBackup(stored[-1], stored.append)
+        )
+        assert reread.move.outcome is steps.Outcome.SWITCHED
+        assert reread.archive == recovered.archive
+        guest.start_backup.assert_called_once()
+        guest.release_archive.assert_called_once_with(recovered.archive.facts)
+
+
+@pytest.mark.parametrize("interrupt_resume", [False, True])
+def test_host_control_release_recovers_a_deferred_seal(monkeypatch: pytest.MonkeyPatch, *, interrupt_resume: bool) -> None:
+    control, release, held, guest = host_control_fixture(monkeypatch)
+    saved = ControlBackupState(task="old-task")
+
+    def checked_archive(_task: str, facts: BackupFacts) -> Snapshot:
+        return Snapshot("old-archive", "old-id", datetime.now(UTC), facts)
+
+    def ready_archive(facts: BackupFacts) -> Snapshot:
+        return Snapshot("fresh-archive", "fresh-id", datetime.now(UTC), facts)
+
+    guest.check_backup.side_effect = checked_archive
+    guest.start_backup.side_effect = ready_archive
+    fold = control.proxy.host.overlay_step
+    busy = True
+    arm_hold_during_resume = False
+
+    def seal(step: steps.OverlayStep) -> None:
+        if busy and step.operation == "seal":
+            reason = "The storage job is still running."
+            raise GuestBackupUnavailable(reason)
+        fold(step)
+
+    def record(state: ControlBackupState) -> None:
+        nonlocal saved, arm_hold_during_resume
+        saved = state
+        if arm_hold_during_resume and saved.capture and saved.refusal is not None and not saved.reopened:
+            held.return_value = RELEASE_HELD
+            arm_hold_during_resume = False
+
+    monkeypatch.setattr(control.proxy.host, "overlay_step", seal)
+    with pytest.raises(HostBackupWaiting) as deferred:
+        move_control_release(
+            control.lanes, release, Witness(generation=GENERATION, attempt=1, wait_for_read=Mock()), ControlBackup(saved, record)
+        )
+
+    assert deferred.value.recovered
+    assert control.serving == control.old
+    assert (saved.reopened, saved.task) == (True, None)
+    assert saved.capture is not None
+    assert all(pair.generation != GENERATION for pair in control.proxy.host.data_sets.values())
+    busy = False
+
+    attempt = 2
+    if interrupt_resume:
+        arm_hold_during_resume = True
+        with pytest.raises(RefreshWaiting):
+            move_control_release(
+                control.lanes, release, Witness(generation=GENERATION, attempt=attempt), ControlBackup(saved, record)
+            )
+        assert saved.refusal is not None
+        assert not saved.reopened
+        assert control.serving == control.old
+        held.return_value = None
+        attempt += 1
+        with pytest.raises(HostBackupWaiting) as restored:
+            move_control_release(
+                control.lanes, release, Witness(generation=GENERATION, attempt=attempt), ControlBackup(saved, record)
+            )
+        assert restored.value.recovered
+        assert control.serving == control.old
+        assert saved.reopened
+        attempt += 1
+
+    finish = move_control_release(
+        control.lanes, release, Witness(generation=GENERATION, attempt=attempt), ControlBackup(saved, record)
+    )
+    assert finish.move.outcome is Outcome.SWITCHED
+    assert finish.archive is not None
+    assert finish.archive.facts.capture == saved.capture
+    assert saved.refusal is None
+
+
+def test_a_held_host_control_release_can_be_cancelled_before_its_backup(monkeypatch: pytest.MonkeyPatch) -> None:
+    control, release, held, guest = host_control_fixture(monkeypatch)
+    held.return_value = RELEASE_HELD
+    witness = Witness(generation=GENERATION, attempt=1, cancel_asked=lambda: True)
+
+    with pytest.raises(Cancelled):
+        move_control_release(control.lanes, release, witness, ControlBackup(ControlBackupState(), Mock()))
+
+    guest.start_backup.assert_not_called()
+    held.assert_not_called()
+    assert control.serving == control.old
+
+
+def test_a_lost_control_rollback_reply_keeps_the_checked_backup_capture(monkeypatch: pytest.MonkeyPatch) -> None:
+    control, release, _held, guest = host_control_fixture(monkeypatch, broken=True)
+    host = control.proxy.host
+    saved = ControlBackupState()
+    archive: Snapshot | None = None
+
+    def start_backup(facts: BackupFacts) -> Snapshot:
+        nonlocal archive
+        created = Snapshot("fixture-release-archive", "fixture-id", datetime.now(UTC), facts)
+        archive = created
+        return created
+
+    def record(state: ControlBackupState) -> None:
+        nonlocal saved
+        saved = state
+
+    guest.start_backup.side_effect = start_backup
+    with patch.object(control.lanes, "take_release_switch", side_effect=LaunchplaneKilled), pytest.raises(LaunchplaneKilled):
+        move_control_release(control.lanes, release, Witness(generation=GENERATION, attempt=1), ControlBackup(saved, record))
+
+    assert archive is not None
+    capture = archive.facts.capture
+    open_backup = host.open_guest_backup
+    helper_failed = ContainerHostRefused("The control storage helper did not answer.")
+    monkeypatch.setattr(host, "open_guest_backup", Mock(side_effect=helper_failed))
+    edit = cast(Callable[..., str], control.proxy.edit)
+    address = web_address_of(CONTROL_PRODUCT, "production")
+
+    def lose_reply(*args: object, **kwargs: object) -> str:
+        result = edit(*args, **kwargs)
+        if control.proxy.written.get(address) == control.old:
+            assert control.proxy.gate.verdict(address, GENERATION).verdict is Verdict.COMMITTED
+            raise LaunchplaneKilled
+        return result
+
+    monkeypatch.setattr(control.proxy, "edit", lose_reply)
+    with pytest.raises(LaunchplaneKilled):
+        move_control_release(control.lanes, release, Witness(generation=GENERATION, attempt=2), ControlBackup(saved, record))
+
+    assert control.proxy.written[address] == control.old
+    assert saved.capture == capture
+    monkeypatch.setattr(control.proxy, "edit", edit)
+    monkeypatch.setattr(host, "open_guest_backup", open_backup)
+
+    def read_checked_archive(facts: BackupFacts) -> Snapshot | None:
+        return archive if archive is not None and facts == archive.facts else None
+
+    guest.release_archive.side_effect = read_checked_archive
+    returned = move_control_release(control.lanes, release, Witness(generation=GENERATION, attempt=3), ControlBackup(saved, record))
+    assert returned.move.outcome is Outcome.PUBLIC_CHECK_FAILED
+    assert returned.archive == archive
+    assert returned.move.data_set == control.earlier.data_set
+    assert control.serving == control.old
 
 
 @pytest.mark.parametrize("confirmed", [True, False])
