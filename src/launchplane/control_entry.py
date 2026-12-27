@@ -249,23 +249,24 @@ def record_wait(control: InstalledControl, generation: str, error: Exception) ->
 def journal_reason(error: Exception, action: str) -> str:
     match error:
         case BarrierUnproven():
-            return "The control write barrier could not be verified."
+            reason = "The control write barrier could not be verified."
         case CouldNotPutBack():
-            return "The cancelled control release could not be fully removed."
+            reason = "The cancelled control release could not be fully removed."
         case RefreshWaiting(actor="Storage operator"):
-            return "The outside release backup could not be confirmed."
+            reason = "The outside release backup could not be confirmed."
         case RefreshWaiting() if str(error) == RELEASE_HELD:
-            return RELEASE_HELD
+            reason = RELEASE_HELD
         case RefreshWaiting(actor="Control administrator"):
-            return "The control service could not confirm its return from maintenance."
+            reason = "The control service could not confirm its return from maintenance."
         case RefreshWaiting():
-            return "The control release is waiting for the release storage to finish."
+            reason = "The control release is waiting for the release storage to finish."
         case NeedsOperator():
-            return "The control site could not confirm a safe way to resume."
+            reason = "The control site could not confirm a safe way to resume."
         case _ if action == "prepare":
-            return "The host refused to prepare the release. Check the installed site, qualification and any active request."
+            reason = "The host refused to prepare the release. Check the installed site, qualification and any active request."
         case _:
-            return "The host could not confirm the control release step. Check the saved release and which build is serving."
+            reason = "The host could not confirm the control release step. Check the saved release and which build is serving."
+    return reason
 
 
 def installed_control(host: ContainerHost, *, resuming: bool) -> InstalledControl:
