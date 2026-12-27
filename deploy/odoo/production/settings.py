@@ -4,10 +4,11 @@ import sys
 from hashlib import sha256
 from ipaddress import IPv4Address
 from pathlib import Path
-from typing import TypedDict
+from typing import Final, TypedDict
 from urllib.parse import urlsplit
 
 SETTINGS_ERRORS = (KeyError, TypeError, ValueError, AttributeError)
+TCP_PORTS: Final = range(1, 2**16)
 # The host operator sets these in the installed .env. A release never chooses the control data mounts itself.
 INSTALLED = ("LAUNCHPLANE_CONTROL_DATASET", "LAUNCHPLANE_CONTROL_DATA_COMPOSE")
 
@@ -135,7 +136,7 @@ def render_ports(nginx: str, base: int) -> str:
 
 
 def render_control_door(installed_settings: Path, revision: str, proxy_port: int) -> str:
-    if not re.fullmatch(r"[0-9a-f]{40}", revision) or not 1 <= proxy_port <= 65535:
+    if not re.fullmatch(r"[0-9a-f]{40}", revision) or proxy_port not in TCP_PORTS:
         reason = "Supply the serving revision and the installed loopback HTTPS port."
         raise ValueError(reason)
     settings = read_settings(installed_settings.read_text())
@@ -152,12 +153,14 @@ if __name__ == "__main__":
         sys.stdout.write(refresh_release_status(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4]))
         sys.exit()
     if sys.argv[1] == "--render-control-door":
-        if len(sys.argv) != 5:
-            sys.exit("Supply the installed sign-in file, serving revision and loopback HTTPS port.")
-        try:
-            sys.stdout.write(render_control_door(Path(sys.argv[2]), sys.argv[3], int(sys.argv[4])))
-        except (OSError, *SETTINGS_ERRORS) as error:
-            sys.exit(f"Could not render the control sign-in door: {error}")
+        match sys.argv[2:]:
+            case [settings_file, revision, port]:
+                try:
+                    sys.stdout.write(render_control_door(Path(settings_file), revision, int(port)))
+                except (OSError, *SETTINGS_ERRORS) as error:
+                    sys.exit(f"Could not render the control sign-in door: {error}")
+            case _:
+                sys.exit("Supply the installed sign-in file, serving revision and loopback HTTPS port.")
         sys.exit()
     try:
         requested_settings = read_settings(sys.argv[1])
