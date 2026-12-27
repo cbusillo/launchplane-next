@@ -114,7 +114,7 @@ RELEASE_INPUT = "Choose Accept, Release now, or Reject. Enter a reason for Relea
 REVIEW_CLIENT_CHANGED = "The product's Client review changed. Request a new release review."
 CLIENT_CHANGED = "Ask again for a release to the product's current Client."
 HOTFIX_LIVE = "This temporary hotfix has already shipped. Choose Accept or Reject."
-HOTFIX_WITHOUT_FALLBACK = "No earlier version. The fix stays live. The Director reviews your answer."
+HOTFIX_WITHOUT_FALLBACK = "There's no earlier version to go back to, so this fix stays live. We'll read your answer."
 _logger = logging.getLogger(__name__)
 
 
