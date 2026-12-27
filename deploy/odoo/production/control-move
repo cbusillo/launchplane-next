@@ -15,6 +15,7 @@ run_driver() {
         --hostname "$(hostname -s)" \
         --mount type=bind,source=/var/run/docker.sock,target=/var/run/docker.sock \
         --mount "type=bind,source=$deploy,target=/control" \
+        --mount "type=bind,source=$deploy/executor-tls,target=/control/executor-tls,readonly" \
         --entrypoint /venv/bin/python "$image" -m launchplane.control_entry "$@"
 }
 
@@ -50,6 +51,7 @@ if (( ${#web[@]} != 1 )); then
 fi
 driver=$(docker inspect --format '{{.Image}}' "${web[0]}")
 serving=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$driver")
+if [[ $1 == "$serving" ]]; then exit 0; fi
 
 repository=${LAUNCHPLANE_RELEASE_REPOSITORY:-cbusillo/launchplane-next}
 origin=${LAUNCHPLANE_RELEASE_GIT:-https://github.com/$repository.git}
@@ -61,7 +63,7 @@ git -C "$source" fetch --no-tags "$origin" \
     +refs/heads/main:refs/heads/main +refs/heads/bed-suite-passed:refs/heads/bed-suite-passed
 qualified=$(python3 production/bed_pass.py --requested-build "$source" "$registry" "$1" "$serving")
 read -r revision run attempt image <<< "$qualified"
-if [[ $revision == "$serving" ]]; then exit 0; fi
 docker pull "$image"
 run_driver "$driver" prepare "$serving" "$revision" "$run" "$attempt" "$image"
-systemctl start launchplane-control-move.service
+systemctl start --no-block launchplane-control-move.service
+printf 'Follow the release with journalctl -u launchplane-control-move.service.\n'

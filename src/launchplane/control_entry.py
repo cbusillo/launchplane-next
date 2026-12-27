@@ -14,7 +14,7 @@ from pydantic import BaseModel, JsonValue, TypeAdapter
 
 from launchplane.act import Cancelled, CouldNotPutBack, Lanes, NeedsOperator, RefreshWaiting, Scope, Stopped, Waiting
 from launchplane.container_host import ContainerHost
-from launchplane.control_barrier import ControlDoor, loopback_proxy
+from launchplane.control_barrier import BarrierUnproven, ControlDoor, loopback_proxy
 from launchplane.control_handoff import ControlHandoff, FinishedControlMove, PendingControlMove
 from launchplane.control_move import ControlResult
 from launchplane.control_release import PRODUCT, save_control_file
@@ -26,7 +26,7 @@ from launchplane.odoo import SERVER
 from launchplane.proxy import PROXY_NAME, ProxyError, TraefikProxy
 from launchplane.secret_boundary import cleaned
 from launchplane.steps import MoveResult, Outcome, PutBack
-from launchplane.telling import Witness
+from launchplane.telling import NOBODY, Witness
 from launchplane.worker import NOT_A_SUCCESS
 
 DEPLOYMENT: Final = Path("/control")
@@ -46,6 +46,12 @@ class Publication(BaseModel, extra="forbid", frozen=True):
 class ControlPermission(BaseModel, extra="forbid", frozen=True):
     refusal: str | None
     cancelled: bool
+
+
+class PriorRequest(BaseModel, extra="forbid", frozen=True):
+    generation: str
+    build: str
+    original: str
 
 
 @dataclass(frozen=True)
@@ -132,9 +138,41 @@ def prepare(control: InstalledControl, publication: Publication, serving_revisio
         "working_image": image.id,
         "hostname": control.door.hostname,
     }
+    prior = control.request(original.container, "pending", {})
+    if prior:
+        request = PriorRequest.model_validate(prior)
+        if request.build != publication.build:
+            finish_before_maintenance(control, request, original)
     received = control.request(original.container, "begin", payload)
-    handoff = ControlHandoff.model_validate(received)
+    handoff = ControlHandoff.model_validate(received["handoff"])
     save_control_file(STATE, handoff.model_dump_json())
+    sys.stdout.write(f"Control release request {received['request']} is saved.\n")
+
+
+def finish_before_maintenance(control: InstalledControl, request: PriorRequest, original: RunningInstance) -> None:
+    gate = control.proxy.gate.verdict(ADDRESS, request.generation).verdict
+    if gate is not Verdict.NONE or request.original != original.container:
+        reason = "Read the earlier control request on its host before replacing it."
+        raise NeedsOperator(reason)
+    move = MoveResult(
+        product=PRODUCT,
+        lane="production",
+        build=request.build,
+        web_address=ADDRESS,
+        outcome=Outcome.NOT_UPDATED,
+        container_receiving_visitors=original.container,
+        data_set=original.data_set,
+        error="A newer qualified control build was requested before this move started.",
+    )
+    control.request(
+        original.container,
+        "finish",
+        {
+            "generation": request.generation,
+            "result": TypeAdapter(ControlResult).dump_python(ControlResult(move, None), mode="json"),
+            "verdict": gate,
+        },
+    )
 
 
 def backup_binding() -> GuestBackup:
@@ -153,7 +191,11 @@ def backup_binding() -> GuestBackup:
 
 def terminal_stop(control: InstalledControl, pending: PendingControlMove, error: Stopped | Cancelled) -> None:
     handoff = pending.handoff
-    active = control.serving()
+    try:
+        active = control.serving()
+    except (Waiting, ContainerHostError, ProxyError) as unavailable:
+        reason = f"The earlier control site did not confirm it reopened. {error}"
+        raise NeedsOperator(reason) from unavailable
     verdict = control.proxy.gate.verdict(ADDRESS, handoff.generation).verdict
     expected = Verdict.ABANDONED if isinstance(error, Cancelled) else Verdict.NONE
     if verdict is not expected or (active.build, active.recovery_key) != (handoff.original.build, handoff.original.recovery_key):
@@ -190,10 +232,10 @@ def resume(control: InstalledControl) -> int:
     witness = Witness(cancel_asked=lambda: cancelled)
     try:
         result, verdict = pending.move(lanes, witness, permission=permission)
-    except Waiting as error:
+    except (Waiting, ContainerHostError, ProxyError, DockerException) as error:
         try:
             serving = control.serving()
-            actor = error.actor if isinstance(error, RefreshWaiting) else "Control administrator"
+            actor = error.actor if isinstance(error, RefreshWaiting) else "Launchplane"
             control.request(
                 serving.container, "wait", {"generation": handoff.generation, "reason": control.clean(str(error)), "actor": actor}
             )
@@ -218,7 +260,7 @@ def resume(control: InstalledControl) -> int:
     return int(result.move.outcome in NOT_A_SUCCESS)
 
 
-def installed_control(host: ContainerHost) -> InstalledControl:
+def installed_control(host: ContainerHost, *, resuming: bool) -> InstalledControl:
     proxy = host.find_container(PROXY_NAME)
     if proxy is None:
         reason = "Adopt the control site on its private loopback route before releasing it."
@@ -226,6 +268,9 @@ def installed_control(host: ContainerHost) -> InstalledControl:
     bindings = proxy.attrs["HostConfig"]["PortBindings"]
     [port] = bindings["443/tcp"]
     private = TraefikProxy.on_control(host, int(port["HostPort"]))
+    if resuming and proxy.status != "running":
+        loopback_proxy(host, private, require_running=False)
+        host.start_part(PROXY_NAME, NOBODY)
     loopback_proxy(host, private)
     settings = TypeAdapter(dict[str, JsonValue]).validate_json((DEPLOYMENT / "private/production-sign-in.json").read_bytes())
     hostname = str(settings["web_base_url"]).removeprefix("https://")
@@ -249,7 +294,7 @@ def main() -> None:
         docker.DockerClient(base_url="unix:///var/run/docker.sock"), "/var/run/docker.sock", storage_root="/srv/launchplane/data"
     )
     try:
-        control = installed_control(host)
+        control = installed_control(host, resuming=args.action == "resume")
         if args.action == "prepare":
             publication = Publication(revision=args.revision, run=args.run, attempt=args.attempt, build=args.build)
             if not re.fullmatch(r"[0-9a-f]{40}", publication.revision):
@@ -261,14 +306,14 @@ def main() -> None:
     except RefreshWaiting as error:
         sys.stderr.write(f"{cleaned(str(error), host.secrets_seen())} Next actor is {error.actor}.\n")
         raise SystemExit(75) from None
-    except NeedsOperator as error:
+    except (NeedsOperator, BarrierUnproven) as error:
         reason = cleaned(str(error), host.secrets_seen())
         message = f"{reason} Next actor is the control administrator."
         raise SystemExit(message) from None
-    except Waiting as error:
+    except (Waiting, ContainerHostError, ProxyError, DockerException) as error:
         sys.stderr.write(f"{cleaned(str(error), host.secrets_seen())} Next actor is Launchplane.\n")
         raise SystemExit(75) from None
-    except (Stopped, CouldNotPutBack, ContainerHostError, ProxyError, DockerException, OSError, ValueError) as error:
+    except (Stopped, CouldNotPutBack, OSError, ValueError) as error:
         reason = cleaned(str(error), host.secrets_seen())
         message = f"{reason} Next actor is the control administrator."
         raise SystemExit(message) from None

@@ -86,10 +86,10 @@ class ControlDoor:
         return ControlWriteBarrier(host, self.closed, generation, protected_door)
 
 
-def loopback_proxy(host: ContainerHost, proxy: TraefikProxy) -> str:
+def loopback_proxy(host: ContainerHost, proxy: TraefikProxy, *, require_running: bool = True) -> str:
     container = host.find_container(PROXY_NAME)
     identity = container.id if container is not None else None
-    if proxy.host is not host or container is None or not identity or container.status != "running":
+    if proxy.host is not host or container is None or not identity or (require_running and container.status != "running"):
         raise BarrierUnproven("The local proxy for the control site's private route could not be identified.")
     try:
         ports = TypeAdapter(dict[str, list[dict[str, str]]]).validate_python(container.attrs["HostConfig"]["PortBindings"])

@@ -397,19 +397,19 @@ class TestReleaseReviews(HttpCase):
     def test_control_release_finishes_the_original_request_after_a_lost_reply(self) -> None:
         original = self._serving_control()
         request = control_request.begin_control_request(self.store, self.env, original, BUILD, 22)
-        prepared = ControlHandoff.model_validate(
-            control_request.host_request(
-                self.env,
-                "begin",
-                {
-                    "original": original.model_dump(mode="json") | {"settings_revision": original.settings_revision},
-                    "run": 22,
-                    "build": BUILD,
-                    "working_image": "sha256:" + "c" * 64,
-                    "hostname": "control.example.invalid",
-                },
-            )
+        response = control_request.host_request(
+            self.env,
+            "begin",
+            {
+                "original": original.model_dump(mode="json") | {"settings_revision": original.settings_revision},
+                "run": 22,
+                "build": BUILD,
+                "working_image": "sha256:" + "c" * 64,
+                "hostname": "control.example.invalid",
+            },
         )
+        self.assertIsInstance(response, dict)
+        prepared = ControlHandoff.model_validate(cast(dict[str, object], response)["handoff"])
         self.assertEqual(prepared.generation, request.generation)
         self.assertEqual(prepared.original.settings_revision, original.settings_revision)
         self.assertEqual(control_request.begin_control_request(self.store, self.env, original, BUILD, 22), request)
@@ -455,6 +455,44 @@ class TestReleaseReviews(HttpCase):
         self.assertEqual(row["saved_answer"]["control_backup"], archive.name)
         self.assertEqual(row["saved_answer"]["control_snapshot"], facts.snapshot_name)
         self.assertEqual(records(self.env, MoveRequest).search_count([("product", "=", CONTROL_PRODUCT)]), 2)
+
+    def test_control_host_records_the_wait_and_finishes_a_cancel_on_the_same_request(self) -> None:
+        original = self._serving_control()
+        request = control_request.begin_control_request(self.store, self.env, original, BUILD, 22)
+        row = records(self.env, MoveRequest).browse(request.number)
+        reason = "The fixture backup is still running."
+        control_request.host_request(
+            self.env,
+            "wait",
+            {"generation": request.generation, "reason": reason, "actor": "Launchplane"},
+        )
+        self.assertEqual(row.error, reason)
+        self.assertEqual(row.waiting_for, "Launchplane")
+        self.assertEqual(
+            control_request.host_request(self.env, "pending", {}),
+            {"generation": request.generation, "build": BUILD, "original": original.container},
+        )
+        result = MoveResult(
+            product=CONTROL_PRODUCT,
+            lane="production",
+            build=BUILD,
+            web_address=instance.web_address_of(CONTROL_PRODUCT, "production"),
+            outcome=Outcome.NOT_UPDATED,
+            container_receiving_visitors=original.container,
+            data_set=original.data_set,
+        )
+        closed = control_request.host_request(
+            self.env,
+            "finish",
+            {
+                "generation": request.generation,
+                "result": {"move": result.model_dump(mode="json"), "archive": None},
+                "verdict": Verdict.ABANDONED,
+            },
+        )
+        self.assertEqual(closed, {"request": request.number})
+        self.assertEqual(row.stands, Stands.CANCELLED)
+        self.assertEqual(control_request.host_request(self.env, "pending", {}), {})
 
     def test_control_move_reads_the_saved_hold_before_contacting_storage(self) -> None:
         original = self._serving_control()

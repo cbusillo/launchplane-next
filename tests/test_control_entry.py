@@ -5,8 +5,9 @@ from unittest.mock import Mock, patch
 import pytest
 
 from launchplane import control_entry
-from launchplane.act import Stopped
+from launchplane.act import NeedsOperator, Stopped, Waiting
 from launchplane.control_entry import Publication, check_publication
+from launchplane.proxy import ProxyError
 
 
 def test_control_candidate_must_match_its_qualified_workflow_attempt() -> None:
@@ -38,3 +39,48 @@ def test_control_backup_never_connects_using_a_different_guests_binding(tmp_path
     ):
         control_entry.backup_binding()
     connect.assert_not_called()
+
+
+def test_control_unit_retries_a_transient_proxy_failure(tmp_path: Path) -> None:
+    state = tmp_path / "control-release.json"
+    state.touch()
+    with (
+        patch.object(control_entry, "STATE", state),
+        patch.object(control_entry.sys, "argv", ["control-entry", "resume"]),
+        patch.object(control_entry, "ContainerHost"),
+        patch.object(control_entry, "installed_control"),
+        patch.object(control_entry, "resume", side_effect=ProxyError("The fixture proxy did not answer.")),
+        pytest.raises(SystemExit) as failure,
+    ):
+        control_entry.main()
+    assert failure.value.code == 75
+
+
+def test_control_stop_behind_the_closed_door_keeps_the_failure_for_the_administrator() -> None:
+    control = Mock()
+    control.serving.side_effect = Waiting("The fixture door is closed.")
+    reason = "The fixture could not remove the old container."
+    with pytest.raises(NeedsOperator) as failure:
+        control_entry.terminal_stop(control, Mock(), Stopped(reason))
+    assert reason in str(failure.value)
+
+
+def test_control_resume_restarts_its_existing_private_proxy(tmp_path: Path) -> None:
+    requested = tmp_path / "private"
+    requested.mkdir()
+    (requested / "production-sign-in.json").write_text(json.dumps({"web_base_url": "https://control.example.invalid"}))
+    host = Mock()
+    proxy = host.find_container.return_value
+    proxy.id = "private-proxy"
+    proxy.status = "exited"
+    port = 19443
+    proxy.attrs = {"HostConfig": {"PortBindings": {"443/tcp": [{"HostIp": "127.0.0.1", "HostPort": str(port)}]}}}
+
+    def start(_name: str, _witness: object) -> None:
+        proxy.status = "running"
+
+    host.start_part.side_effect = start
+    with patch.object(control_entry, "DEPLOYMENT", tmp_path):
+        installed = control_entry.installed_control(host, resuming=True)
+    host.start_part.assert_called_once()
+    assert installed.proxy.control_port == port

@@ -1,6 +1,6 @@
 from typing import NamedTuple
 
-from odoo import api
+from odoo import api, fields
 from odoo.orm.utils import SUPERUSER_ID
 from pydantic import JsonValue, TypeAdapter
 
@@ -146,7 +146,7 @@ def host_request(env: api.Environment, action: str, data: dict[str, JsonValue]) 
         build = TypeAdapter(str).validate_python(data["build"])
         run = TypeAdapter(int).validate_python(data["run"], strict=True)
         request = begin_control_request(store, env, original, build, run)
-        return ControlHandoff(
+        handoff = ControlHandoff(
             generation=request.generation,
             working_image=TypeAdapter(str).validate_python(data["working_image"]),
             build=build,
@@ -155,7 +155,18 @@ def host_request(env: api.Environment, action: str, data: dict[str, JsonValue]) 
             description=request.description,
             registration=request.registration,
             hostname=TypeAdapter(str).validate_python(data["hostname"]),
-        ).model_dump(mode="json")
+        )
+        return {"request": request.number, "handoff": handoff.model_dump(mode="json")}
+    if action == "pending":
+        active = records(env, MoveRequest).search(
+            active_lane_request_domain(PRODUCT, "production") & fields.Domain("asked_by", "=", CONTROL_ACTOR),
+            limit=1,
+        )
+        return (
+            {"generation": str(active.generation), "build": str(active.build), "original": str(active.release_original)}
+            if active
+            else {}
+        )
     generation = TypeAdapter(str).validate_python(data["generation"])
     row = control_request(env, generation)
     if action == "permission":
