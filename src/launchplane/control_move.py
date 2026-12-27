@@ -89,6 +89,7 @@ def check_open_control(
     route: LaneRoute,
     check_backup: Callable[..., None],
     check_permission: Callable[[], None],
+    cancelled: Callable[[], bool],
 ) -> None:
     if not is_loaded_as_written(route) or route.sends_visitors_to is None:
         reason = "Waiting for the control proxy to confirm which instance is serving."
@@ -97,7 +98,8 @@ def check_open_control(
         reason = "The installed control release changed before maintenance."
         raise Stopped(reason)
     check_permission()
-    check_backup(before_close=True)
+    if not cancelled():
+        check_backup(before_close=True)
 
 
 def move_control_release(
@@ -137,7 +139,9 @@ def move_control_release(
     check_once = release_backup_check(check, save_wait)
     recovering = recovery.pending(route, verdict, witness, check_once)
     if recovering is None and release_can_start(route, verdict, witness):
-        check_open_control(release, route, check_once, partial(lanes.check_release_close, witness.generation, permission))
+        check_open_control(
+            release, route, check_once, partial(lanes.check_release_close, witness.generation, permission), witness.cancel_asked
+        )
 
     def verify(step: VerifyReleaseBackup) -> None:
         if step.facts != facts:

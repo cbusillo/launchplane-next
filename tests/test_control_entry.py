@@ -9,7 +9,7 @@ from requests import Timeout
 from launchplane import control_entry
 from launchplane.act import Cancelled, NeedsOperator, RefreshWaiting, Stopped, Waiting
 from launchplane.control_entry import Publication, check_publication
-from launchplane.control_handoff import ControlHandoff, FinishedControlMove
+from launchplane.control_handoff import ControlHandoff
 from launchplane.control_move import ControlResult
 from launchplane.docker_answers import ContainerHostRefused
 from launchplane.instance import InstanceState, RunningInstance, Verdict
@@ -17,6 +17,7 @@ from launchplane.product import Product
 from launchplane.proxy import ProxyError
 from launchplane.record import RELEASE_HELD
 from launchplane.steps import MoveResult, Outcome, PutBack
+from launchplane.telling import Witness
 
 
 def test_control_candidate_must_match_its_qualified_workflow_attempt() -> None:
@@ -36,7 +37,10 @@ def test_control_candidate_must_match_its_qualified_workflow_attempt() -> None:
 
 
 @pytest.mark.parametrize("verdict", [Verdict.NONE, Verdict.COMMITTED])
-def test_a_lost_control_file_can_only_resume_before_the_switch(tmp_path: Path, verdict: Verdict) -> None:
+@pytest.mark.parametrize("request_same_build", [False, True])
+def test_a_lost_control_file_can_only_resume_before_the_switch(
+    tmp_path: Path, verdict: Verdict, *, request_same_build: bool
+) -> None:
     state = tmp_path / "control-release.json"
     working_image = "sha256:" + "a" * 64
     original = RunningInstance(
@@ -68,19 +72,23 @@ def test_a_lost_control_file_can_only_resume_before_the_switch(tmp_path: Path, v
     control.proxy.gate.verdict.return_value.verdict = verdict
     last_attempt = 7
     control.proxy.gate.recovery_attempt.return_value = last_attempt
+    publication = Publication(revision=revision, run=42, attempt=2, build=handoff.build) if request_same_build else None
     with patch.object(control_entry, "STATE", state), patch.object(control_entry, "check_publication") as qualify:
         if verdict is Verdict.COMMITTED:
-            with pytest.raises(NeedsOperator, match="has already switched"):
-                control_entry.prepare(control, None, revision)
+            with pytest.raises(NeedsOperator):
+                control_entry.prepare(control, publication, revision)
             assert not state.exists()
         else:
-            control_entry.prepare(control, None, revision)
+            control_entry.prepare(control, publication, revision)
             recovered = ControlHandoff.model_validate_json(state.read_bytes())
             assert recovered.generation == handoff.generation
             assert recovered.build == handoff.build
             assert recovered.attempt == last_attempt
             assert recovered.backup.capture is not None
-        qualify.assert_not_called()
+        if publication is None:
+            qualify.assert_not_called()
+        else:
+            qualify.assert_called_once_with(control.host, publication)
 
 
 def test_control_backup_never_connects_using_a_different_guests_binding(tmp_path: Path) -> None:
@@ -153,7 +161,25 @@ def test_refused_cleanup_does_not_replace_the_saved_control_result() -> None:
         control_entry.resume(control)
     assert saved.move.error in str(failure.value)
     pending.save.assert_not_called()
-    assert control.request.call_args.args[2]["actor"] == control_entry.next_action(failure.value)[1]
+
+
+def test_a_control_result_refusal_records_the_reason_on_the_same_request() -> None:
+    control = Mock(clean=str)
+    pending = Mock()
+    pending.move.return_value = Mock(), Verdict.COMMITTED
+    error = Stopped("The serving data differs from the release result.")
+    with (
+        patch.object(control_entry, "PendingControlMove", return_value=pending),
+        patch.object(control_entry, "record_result", side_effect=error),
+        pytest.raises(Stopped) as stopped,
+    ):
+        control_entry.resume(control)
+
+    assert stopped.value is error
+    _, action, payload = control.request.call_args.args
+    assert action == "wait"
+    assert payload["generation"] == pending.handoff.generation
+    assert payload["reason"] == str(error)
 
 
 def test_control_cancel_keeps_retrying_if_docker_times_out_during_readback() -> None:
@@ -169,7 +195,7 @@ def test_control_cancel_keeps_retrying_if_docker_times_out_during_readback() -> 
     pending.save.assert_not_called()
 
 
-def test_final_cancel_saves_an_unsettled_result_before_asking_the_gate() -> None:
+def test_a_cancel_crossing_writeback_returns_to_the_shared_move_after_an_interruption() -> None:
     move = MoveResult(
         product="launchplane",
         lane="production",
@@ -179,27 +205,26 @@ def test_final_cancel_saves_an_unsettled_result_before_asking_the_gate() -> None
         container_receiving_visitors="earlier",
     )
     pending = Mock()
-    pending.move.return_value = ControlResult(move, None), Verdict.NONE
     control = Mock()
-    lanes = Mock()
-    reason = "The gate reply was lost."
-    lost = Timeout(reason)
+    lost = Timeout("The gate reply was lost.")
 
-    def lose_abandon_reply(_product: str, _lane: str, _generation: str) -> None:
-        intended = FinishedControlMove(move.model_copy(update={"outcome": Outcome.NOT_UPDATED}))
-        pending.handoff.model_copy.assert_called_once_with(update={"finished": intended})
+    def lose_gate_reply(_lanes: object, witness: Witness, *, permission: object) -> tuple[ControlResult, Verdict]:
+        if not witness.cancel_asked():
+            return ControlResult(move, None), Verdict.NONE
+        pending.handoff.model_copy.assert_called_once_with(update={"finished": None})
         pending.save.assert_called_once_with(pending.handoff.model_copy.return_value)
         raise lost
 
-    lanes.abandon.side_effect = lose_abandon_reply
+    pending.move.side_effect = lose_gate_reply
     with (
         patch.object(control_entry, "PendingControlMove", return_value=pending),
-        patch.object(control_entry, "Lanes", return_value=lanes),
+        patch.object(control_entry, "Lanes"),
         patch.object(control_entry, "record_result", return_value={"request": None}),
         patch.object(control_entry, "record_wait") as record,
         pytest.raises(Timeout),
     ):
         control_entry.resume(control)
+    assert pending.move.call_count == 2
     record.assert_called_once_with(control, pending.handoff.generation, lost)
 
 

@@ -6,6 +6,7 @@ from http.client import HTTPConnection
 from pathlib import Path
 from typing import Final, Literal
 
+from docker.models.containers import Container
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from launchplane.container_host import ContainerHost
@@ -123,26 +124,27 @@ class ControlDoor:
         return ControlWriteBarrier(host, self.closed, generation, protected_door)
 
 
+def loopback_port(container: Container) -> int:
+    try:
+        ports = TypeAdapter(dict[str, list[dict[str, str]]]).validate_python(container.attrs["HostConfig"]["PortBindings"])
+        [binding] = ports[f"{PRODUCT_HTTPS_PORT}/tcp"]
+        port = int(binding["HostPort"])
+    except (KeyError, TypeError, ValueError) as error:
+        raise BarrierUnproven("The control proxy did not report its listening ports.") from error
+    if len(ports) != 1:
+        raise BarrierUnproven("The control proxy must publish only its private HTTPS listener.")
+    if binding.get("HostIp") != "127.0.0.1" or binding["HostPort"] != str(port) or not 0 < port < 65536:
+        raise BarrierUnproven("The control proxy and its release probe must use the same loopback-only HTTPS port.")
+    return port
+
+
 def loopback_proxy(host: ContainerHost, proxy: TraefikProxy, *, require_running: bool = True) -> str:
     container = host.find_container(PROXY_NAME)
     identity = container.id if container is not None else None
     if proxy.host is not host or container is None or not identity or (require_running and container.status != "running"):
         raise BarrierUnproven("The local proxy for the control site's private route could not be identified.")
-    try:
-        ports = TypeAdapter(dict[str, list[dict[str, str]]]).validate_python(container.attrs["HostConfig"]["PortBindings"])
-    except (KeyError, TypeError, ValidationError) as error:
-        raise BarrierUnproven("The control proxy did not report its listening ports.") from error
-    bindings = ports.get(f"{PRODUCT_HTTPS_PORT}/tcp", [])
-    if len(ports) != 1 or len(bindings) != 1:
-        raise BarrierUnproven("The control proxy must publish only its private HTTPS listener.")
-    [binding] = bindings
-    port = proxy.control_port
-    if (
-        port is None
-        or binding.get("HostIp") != "127.0.0.1"
-        or binding.get("HostPort") != str(port)
-        or proxy.direct_origin != f"https://127.0.0.1:{port}"
-    ):
+    port = loopback_port(container)
+    if proxy.control_port != port or proxy.direct_origin != f"https://127.0.0.1:{port}":
         raise BarrierUnproven("The control proxy and its release probe must use the same loopback-only HTTPS port.")
     return identity
 

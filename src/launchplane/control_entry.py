@@ -14,7 +14,7 @@ from pydantic import BaseModel, JsonValue, TypeAdapter
 
 from launchplane.act import Cancelled, CouldNotPutBack, Lanes, NeedsOperator, RefreshWaiting, Scope, Stopped, Waiting
 from launchplane.container_host import ANSWER_TIMEOUT_SECONDS, DOCKER_API_VERSION, ContainerHost
-from launchplane.control_barrier import BarrierUnproven, ControlDoor, loopback_proxy
+from launchplane.control_barrier import BarrierUnproven, ControlDoor, loopback_port, loopback_proxy
 from launchplane.control_handoff import ControlHandoff, FinishedControlMove, PendingControlMove
 from launchplane.control_move import ControlBackupState, ControlResult
 from launchplane.control_release import PRODUCT, save_control_file
@@ -26,7 +26,7 @@ from launchplane.odoo import SERVER
 from launchplane.proxy import PROXY_NAME, ProxyError, TraefikProxy
 from launchplane.record import RELEASE_HELD
 from launchplane.secret_boundary import cleaned
-from launchplane.steps import MoveResult, Outcome, PutBack
+from launchplane.steps import MoveResult, Outcome
 from launchplane.telling import NOBODY, Witness
 from launchplane.worker import NOT_A_SUCCESS
 
@@ -36,6 +36,7 @@ ADDRESS: Final = web_address_of(*LANE)
 STATE: Final = DEPLOYMENT / "private/control-release.json"
 REPLY: Final = "CONTROL-REQUEST "
 HOST_RETRY: Final = (Waiting, ContainerHostError, ProxyError, *NO_REPLY)
+REQUEST_UNANSWERED: Final = (Stopped, CouldNotPutBack, ContainerHostError, ProxyError, *NO_REPLY)
 
 
 class Publication(BaseModel, extra="forbid", frozen=True):
@@ -148,24 +149,24 @@ def prepare(control: InstalledControl, publication: Publication | None, serving_
         check_publication(control.host, publication)
         received = control.request(original.container, "begin", payload | {"build": publication.build, "run": publication.run})
     handoff = ControlHandoff.model_validate(received["handoff"])
-    if publication is None:
-        gate = control.proxy.gate
-        if gate.verdict(ADDRESS, handoff.generation).verdict not in (Verdict.NONE, Verdict.ABANDONED):
-            reason = "The saved control release has already switched. Its host record is needed to finish it safely."
-            control.request(
-                original.container, "wait", {"generation": handoff.generation, "reason": reason, "actor": "Control administrator"}
-            )
-            raise NeedsOperator(reason)
-        handoff = handoff.model_copy(
-            update={
-                "attempt": gate.recovery_attempt(ADDRESS, handoff.generation),
-                "backup": ControlBackupState(capture=new_generation()),
-            }
+    gate = control.proxy.gate
+    if gate.verdict(ADDRESS, handoff.generation).verdict not in (Verdict.NONE, Verdict.ABANDONED):
+        reason = "The saved control release has already switched. Its host record is needed to finish it safely."
+        control.request(
+            original.container, "wait", {"generation": handoff.generation, "reason": reason, "actor": "Control administrator"}
         )
+        raise NeedsOperator(reason)
+    handoff = handoff.model_copy(
+        update={
+            "attempt": gate.recovery_attempt(ADDRESS, handoff.generation),
+            "backup": ControlBackupState(capture=new_generation()),
+        }
+    )
+    save_control_file(STATE, handoff.model_dump_json())
+    if publication is None:
         sys.stdout.write(
             f"Recovered control request {received['request']} for {handoff.build}. Ask again for another build when it ends.\n"
         )
-    save_control_file(STATE, handoff.model_dump_json())
     sys.stdout.write(f"Control release request {received['request']} is saved.\n")
 
 
@@ -225,29 +226,31 @@ def resume(control: InstalledControl) -> int:
         reply = control.request(handoff.original.container, "permission", {"generation": generation})
         decision = ControlPermission.model_validate(reply)
         cancelled = decision.cancelled
-        if cancelled and lanes.abandon(*LANE, generation) is None:
-            raise Cancelled(PutBack())
-        return decision.refusal
+        return None if cancelled else decision.refusal
 
     witness = Witness(cancel_asked=lambda: cancelled)
-    try:
+
+    def move() -> tuple[ControlResult, Verdict]:
         try:
-            result, verdict = pending.move(lanes, witness, permission=permission)
+            return pending.move(lanes, witness, permission=permission)
         except Waiting:
             raise
         except (Stopped, Cancelled, ContainerHostRefused) as error:
             terminal_stop(control, pending, error)
-            result, verdict = pending.move(lanes, witness, permission=permission)
+            return pending.move(lanes, witness, permission=permission)
+
+    try:
+        result, verdict = move()
         value = record_result(control, handoff.generation, result, verdict)
         if value["request"] is None:
-            move = result.move.model_copy(update={"outcome": Outcome.NOT_UPDATED})
-            pending.save(pending.handoff.model_copy(update={"finished": FinishedControlMove(move)}))
-            if lanes.abandon(*LANE, handoff.generation) is not None:
-                reason = "The control gate changed while recording the cancelled request. Read its route and gate."
-                raise NeedsOperator(reason)
-            result, verdict = pending.move(lanes, witness, permission=permission)
+            cancelled = True
+            pending.save(pending.handoff.model_copy(update={"finished": None}))
+            result, verdict = move()
             value = record_result(control, handoff.generation, result, verdict)
-    except HOST_RETRY as error:
+            if value["request"] is None:
+                reason = "The control gate has not confirmed the cancellation."
+                raise Waiting(reason)
+    except REQUEST_UNANSWERED as error:
         record_wait(control, handoff.generation, error)
         raise
     STATE.unlink()
@@ -311,9 +314,7 @@ def installed_control(host: ContainerHost, *, resuming: bool) -> InstalledContro
     if proxy is None:
         reason = "Adopt the control site on its private loopback route before releasing it."
         raise Stopped(reason)
-    bindings = proxy.attrs["HostConfig"]["PortBindings"]
-    [port] = bindings["443/tcp"]
-    private = TraefikProxy.on_control(host, int(port["HostPort"]))
+    private = TraefikProxy.on_control(host, loopback_port(proxy))
     if resuming and proxy.status != "running":
         loopback_proxy(host, private, require_running=False)
         host.start_part(PROXY_NAME, NOBODY)
