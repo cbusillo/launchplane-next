@@ -66,7 +66,10 @@ class FullCollection:
         self.groups = {}
         for item in session.items:
             node = item.nodeid
-            name = node.partition("[")[0] if item.get_closest_marker("isolated_bed") else node.partition("::")[0]
+            module = node.partition("::")[0]
+            isolated = item.get_closest_marker("isolated_bed")
+            shared = isolated and isolated.kwargs.get("shared_as")
+            name = f"{module}::{shared}" if shared else node.partition("[")[0] if isolated else module
             self.groups.setdefault(name, []).append(node)
 
 

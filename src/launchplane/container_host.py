@@ -103,6 +103,7 @@ from launchplane.instance import (
     LANE_NETWORK,
     LAUNCHPLANE_ORIGIN_VARIABLE,
     ODOO_PRIVATE_FILES,
+    PREVIEW,
     SITE_LANE_VARIABLE,
     DataSet,
     DataSetDatabase,
@@ -137,7 +138,7 @@ from launchplane.job_egress import (
     routes_for,
 )
 from launchplane.legacy_import import LEGACY_SOURCE
-from launchplane.overlay_copy import FolderRead, uses_restore_receipt
+from launchplane.overlay_copy import FolderRead
 from launchplane.secret_scan import CONFIG as SCANNER_CONFIG
 from launchplane.secret_scan import COPY_CONFIG, COPY_MODULE, COPY_SCANNER, GITLEAKS
 from launchplane.sizing import MIB, MILLICPU, SIZE_LABEL, Limit, room_after_reserve, unclaimed
@@ -310,9 +311,10 @@ def part_options(target: LaneBuild, container: str, part: Part, networks: list[s
     return RunOptions(target.build, container, labels, {network: [] for network in networks}, command)
 
 
-# Only Testing learns where Launchplane is, so its release bar can never show on the live site.
+# Only Testing and previews learn where Launchplane is, so no release bar or House Assistant can call it from the live site.
 def site_environment(lane: str) -> dict[str, str]:
-    origin = os.environ.get("LAUNCHPLANE_NOTICE_ORIGIN") if lane == "testing" else None
+    is_test_site = lane == "testing" or PREVIEW.fullmatch(lane)
+    origin = os.environ.get("LAUNCHPLANE_NOTICE_ORIGIN") if is_test_site else None
     return {SITE_LANE_VARIABLE: site_lane(lane)} | ({LAUNCHPLANE_ORIGIN_VARIABLE: origin} if origin else {})
 
 
@@ -657,31 +659,22 @@ class ContainerHost:
     def read_storage(self, found: list[DataSet], volumes: object) -> list[DataSet]:
         listed = checked(DOCKER_VOLUME_LIST, volumes, "volume list").volumes or []
         options = {volume.name: volume.options for volume in listed if volume.driver == "local"}
-        if self.restricted and self.inventory_deadline is not None:
-            try:
-                observed = self.lane_storage().inventory_folders(found, self.require_inventory_time)
-            except ContainerHostError as error:
-                return [item.model_copy(update={"storage_ready": False, "storage_error": str(error)}) for item in found]
-            return [self.read_folder_data(item, options, row) for item, row in zip(found, observed, strict=True)]
-        return [self.read_folder_data(item, options) for item in found]
-
-    def read_folder_data(
-        self, data: DataSet, options: dict[str, dict[str, str] | None], observed: FolderRead | None = None
-    ) -> DataSet:
         try:
-            if observed is None:
-                storage = self.lane_storage()
-                source = data.copy_of or data.data_set
-                restored = uses_restore_receipt(source) and storage.restored_snapshot(source) is not None
-                owner = storage.owner(source) if data.copy_of is None else ""
-                state = None if data.copy_of is None else storage.overlay("state", source, data.data_set).strip()
-                observed = FolderRead(owner, state, "")
-            else:
-                if observed.error is not None:
-                    raise ContainerHostError(observed.error)
-                restored = read_snapshot(observed.receipt) is not None
+            observed = self.lane_storage().inventory_folders(found, self.require_inventory_time)
         except ContainerHostError as error:
-            return data.model_copy(update={"storage_ready": False, "storage_error": str(error)})
+            return [item.model_copy(update={"storage_ready": False, "storage_error": str(error)}) for item in found]
+        return [self.read_folder_data(item, options, row) for item, row in zip(found, observed, strict=True)]
+
+    def read_folder_data(self, data: DataSet, options: dict[str, dict[str, str] | None], observed: FolderRead) -> DataSet:
+        def unread(reason: str) -> DataSet:
+            return data.model_copy(update={"storage_ready": False, "storage_error": reason})
+
+        if observed.error is not None:
+            return unread(observed.error)
+        try:
+            restored = read_snapshot(observed.receipt) is not None
+        except ContainerHostError as error:
+            return unread(str(error))
         ready = observed.owner == f"{data.product}/{data.lane}" if data.copy_of is None else observed.state in ("mounted", "plain")
         return data.model_copy(
             update={

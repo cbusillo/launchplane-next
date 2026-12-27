@@ -1,22 +1,26 @@
 from datetime import UTC, datetime, timedelta
+from threading import Event
 from typing import Any, cast
 from unittest import TestCase
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
-from odoo import models
+from lxml.html import document_fromstring
+from odoo import fields, models
 from odoo.tests import HttpCase, new_test_user  # pyright: ignore[reportUnknownVariableType]
 from odoo.tools.misc import hash_sign  # pyright: ignore[reportUnknownVariableType]
 from requests import Response
 
+from launchplane.git_host import MergedChange
 from launchplane.judge import Work
 from launchplane.public_check import Outcome
 from launchplane.record import Stands
 
-from .. import client_bar, requests
+from .. import client_bar, client_email, release_start, requests
 from ..reports import Product
 from ..requests import MoveRequest, records
 from ..reviews import ReleaseReview
+from ..sites import describe_update
 from .test_release_reviews import BASELINE, BUILD, ODOO_DESCRIPTION
 
 TESTING = "https://testing.bikes.example"
@@ -113,6 +117,62 @@ class TestClientBar(HttpCase):
             ["Each part shows which bikes it fits.", "Search parts by bike.", "-10% on clearance."],
         )
 
+    def test_a_change_leads_to_its_page_and_every_list_says_the_same_words(self) -> None:
+        notes = (
+            "[Each part shows which bikes it fits.](/odoo/parts)",
+            "Search parts by [bike](/odoo/parts-by-bike).",
+            "Clear alerts with the new command (/clear).",
+        )
+        merged = tuple(MergedChange(title="", body=f"## Client test notes\nClient change: {note}") for note in notes)
+        self.review.changes = release_start.summarize(merged)
+        self.assertEqual(
+            self._shown()["changes"],
+            [
+                {"text": "Each part shows which bikes it fits.", "path": "/odoo/parts"},
+                {"text": "Search parts by bike.", "path": "/odoo/parts-by-bike"},
+                {"text": "Clear alerts with the new command (/clear).", "path": None},
+            ],
+        )
+        said = [change["text"] for change in self._shown()["changes"]]
+        director = describe_update({"run": "1", "changes": self.review.changes}).splitlines()
+        self.assertEqual(len(director), len(said))
+        for line, words in zip(director, said, strict=True):
+            self.assertTrue(line.endswith(words), line)
+        landing = urlsplit(self._open(self.client, f"/release-reviews/{self.review.id}/testing").headers["Location"])
+        self.assertEqual(parse_qs(landing.fragment)["to"], ["/odoo/parts"])
+
+    def test_only_a_page_on_the_same_site_becomes_a_link(self) -> None:
+        for place in ("https://elsewhere.example/parts", "//elsewhere.example", "/\\elsewhere.example", "javascript:alert(1)"):
+            with self.subTest(place=place):
+                self.review.changes = f"[New parts page]({place})"
+                self.assertIsNone(self._shown()["changes"][0]["path"])
+
+    def test_each_button_opens_its_own_window_for_the_asked_client_only(self) -> None:
+        shown = self._shown()
+        self.assertEqual(shown["review"], self.review.id)
+        for answer in ("accept", "reject"):
+            path = f"/release-reviews/{self.review.id}/{answer}"
+            self.assertEqual(shown[answer], self.base_url() + path)
+            window = document_fromstring(self._open(self.client, path).content)
+            self.assertIn(self.product.display_name, window.text_content())
+            self.assertEqual([button.get("value") for button in window.findall(".//form//button")], [answer])
+            self.assertEqual(self._open(self.other, path).status_code, 404)
+
+    def test_a_release_with_nothing_to_wait_for_has_no_release_now(self) -> None:
+        for path in ("release_now", "accept", "accept?answer=other"):
+            with self.subTest(path=path):
+                window = document_fromstring(self._open(self.client, f"/release-reviews/{self.review.id}/{path}").content)
+                self.assertEqual([button.get("value") for button in window.findall(".//form//button")], ["accept"])
+        self.assertEqual(self._open(self.client, f"/release-reviews/{self.review.id}?answer=other").status_code, 200)
+
+    def test_the_accept_window_says_when_releases_are_paused_and_reject_still_works(self) -> None:
+        self.product.releases_held = True
+        accept = document_fromstring(self._open(self.client, f"/release-reviews/{self.review.id}/accept").content)
+        self.assertIn("paused", accept.text_content())
+        self.assertFalse(accept.findall(".//form"))
+        reject = document_fromstring(self._open(self.client, f"/release-reviews/{self.review.id}/reject").content)
+        self.assertTrue(reject.findall(".//form//button[@value='reject']"))
+
     def test_a_browser_may_send_the_pass_from_another_site(self) -> None:
         asked = {"Origin": TESTING, "Access-Control-Request-Method": "GET", "Access-Control-Request-Headers": "authorization"}
         answer = self.opener.options(f"{self.base_url()}/client-bar", headers=asked)
@@ -131,15 +191,17 @@ class TestClientBar(HttpCase):
 
     def test_a_pass_cannot_decide_or_open_the_window(self) -> None:
         signed = {"Authorization": f"Bearer {client_bar.sign_pass(self.review)}"}
-        window = f"/release-reviews/{self.review.id}"
-        for path, data in ((window, None), (f"{window}/decision", {"decision": "accept"})):
+        review = f"/release-reviews/{self.review.id}"
+        for path, data in ((review, None), (f"{review}/accept", None), (f"{review}/decision", {"decision": "accept"})):
             answer = self.url_open(path, data=data, headers=signed, allow_redirects=False)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
             self.assertNotEqual(answer.status_code, 200)
         self.env.invalidate_all()
         self.assertFalse(self.review.decision)
 
     def test_live_is_said_only_while_the_released_site_is_seen_answering(self) -> None:
-        row = self._accept(Stands.WORKING, release_switch_sent=True)
+        row = self._accept(Stands.WAITING)
+        self.assertEqual(self._shown()["stage"], "going", "A release the worker is about to take looked stuck.")
+        row.write({"stands": "working", "release_switch_sent": True})
         self.assertEqual(self._shown()["stage"], "going")
         row.write({"stands": "done", "release_verdict": "committed", "ended_at": self._ago(minutes=1)})
         self._see(Outcome.HEALTHY, self._ago(minutes=2))
@@ -158,9 +220,13 @@ class TestClientBar(HttpCase):
         self.product.sudo().public_address = address
         self.assertEqual(self._shown()["stage"], "live")
         later = self._request("production", BASELINE, stands="working")
-        for stands in ("working", "failed"):
-            later.stands = stands
-            self.assertEqual(self._shown()["stage"], "ended")
+        self.assertEqual(self._shown()["stage"], "ended")
+        later.stands = "failed"
+        self.assertEqual(self._shown()["stage"], "live", "Something that never switched ended the bar.")
+        later.release_switch_sent = True
+        self.assertEqual(self._shown()["stage"], "ended", "A later switch nobody could confirm still read as live.")
+        later.write({"stands": "done", "release_verdict": "committed"})
+        self.assertEqual(self._shown()["stage"], "ended")
 
     def test_the_old_version_is_claimed_only_while_it_is_seen_answering(self) -> None:
         row = self._accept(Stands.FAILED, release_verdict="none", ended_at=self._ago(minutes=1))
@@ -188,21 +254,100 @@ class TestClientBar(HttpCase):
         self._request("testing", BASELINE, release_verdict="committed", ended_at=self._ago(minutes=1))
         self.assertEqual(self._shown()["stage"], "ended")
         self._accept(Stands.WAITING)
-        self.assertEqual(self._shown()["changes"], [])
+        shown = self._shown()
+        self.assertEqual((shown["changes"], shown["accept"], shown["reject"]), ([], None, None))
         sent = self._open(self.client, f"/release-reviews/{self.review.id}/testing")
         self.assertEqual(urlsplit(sent.headers["Location"]).path, f"/release-reviews/{self.review.id}")
         self.assertNotIn(TESTING, sent.headers["Location"])
 
-    def test_a_site_without_the_odoo_banner_opens_the_release_page(self) -> None:
+    def test_a_website_is_shown_below_the_bar_and_can_only_be_its_own_testing_site(self) -> None:
         self.product.sudo().description = {"database": {"image": "postgres:18"}}
-        sent = self._open(self.client, f"/release-reviews/{self.review.id}/testing")
-        self.assertEqual(urlsplit(sent.headers["Location"]).path, f"/release-reviews/{self.review.id}")
+        self.review.changes = "The parts list shows [prices](/parts)\nFaster pages."
+        answer = self._open(self.client, f"/release-reviews/{self.review.id}/testing")
+        page = document_fromstring(answer.content)
+        self.assertEqual([frame.get("src") for frame in page.iter("iframe")], [f"{TESTING}/parts"])
+        self.assertIn(f"frame-src {TESTING};", answer.headers["Content-Security-Policy"])
+        self.assertEqual([link.get("href") for link in page.iter("a") if link.get("target") == "site"], [f"{TESTING}/parts"])
+        buttons = [link.get("href") for link in page.iter("a") if link.get("data-answer")]
+        shown = self._shown()
+        self.assertEqual(buttons, [shown["accept"], shown["reject"]])
+        (signed,) = (signed for element in page.iter("div") if (signed := element.get("data-pass")))
+        self.assertEqual(self._ask(signed).json(), shown)
+        (sandbox,) = (str(frame.get("sandbox")).split() for frame in page.iter("iframe"))
+        self.assertIn("allow-scripts", sandbox)
+        self.assertFalse([allowed for allowed in sandbox if "top-navigation" in allowed], "The site could move the page.")
+        self.assertEqual(self._open(self.other, f"/release-reviews/{self.review.id}/testing").status_code, 404)
+
+    def test_a_website_page_follows_the_release_and_then_ends(self) -> None:
+        self.product.sudo().description = {"database": {"image": "postgres:18"}}
+        self._accept(Stands.WAITING)
+        page = document_fromstring(self._open(self.client, f"/release-reviews/{self.review.id}/testing").content)
+        self.assertFalse([link for link in page.iter("a") if link.get("data-answer")])
+        self.assertTrue(list(page.iter("iframe")))
+        self.review.decision = "reject"
+        ended = self._open(self.client, f"/release-reviews/{self.review.id}/testing")
+        self.assertEqual(urlsplit(ended.headers["Location"]).path, f"/release-reviews/{self.review.id}")
 
     def test_a_testing_address_with_a_path_still_matches_the_browser(self) -> None:
         self.product.sudo().testing_address = "https://Testing.Bikes.example:443/shop/"
         self.assertEqual(self._ask(client_bar.sign_pass(self.review)).headers["Access-Control-Allow-Origin"], TESTING)
         sent = self._open(self.client, f"/release-reviews/{self.review.id}/testing")
         self.assertTrue(sent.headers["Location"].startswith(f"{TESTING}/environment_banner/review#"))
+
+    def _offered(self) -> list[str]:
+        page = document_fromstring(self._open(self.client, "/release-reviews").content)
+        return [str(link.get("href")).rpartition("/")[2] for link in page.findall(".//section//a[@class]")]
+
+    def test_the_release_page_sends_a_client_to_testing_only_while_they_can_answer_there(self) -> None:
+        self.assertEqual(self._offered(), ["testing"])
+        self.review.invited_at = self._ago(hours=25)
+        self.assertEqual(self._offered(), ["reject"], "An expired question led nowhere.")
+        self.review.invited_at = self._ago(hours=1)
+        self.product.sudo().testing_address = False
+        self.assertEqual(self._offered(), ["accept", "reject"])
+
+    def test_a_waiting_client_gets_one_email_that_leads_to_testing(self) -> None:
+        contact = self.client["partner_id"]
+        contact.email = "client@bikes.example"
+        self.env.company["email"] = "shop@launchplane.example"
+        self.review.changes = "[Each part shows which bikes it fits.](/odoo/parts)"
+        self.review["notice_id"] = self.env["mail.message"].create({"body": "Release"})
+        registry, stopped = self.env.registry, Event()
+        with patch.object(type(self.env["ir.mail_server"]), "send_email") as send:
+            client_email.send_waiting_emails(registry, stopped)
+            send.assert_not_called()
+            with patch.object(client_email, "read_mail_key", return_value="fixture-key"):
+                contact.email = "client@bikes.example, someone@else.example"
+                client_email.send_waiting_emails(registry, stopped)
+                contact.email = "client@bikes.example"
+                self.client["group_ids"] = [fields.Command.unlink(self.env.ref("launchplane.group_client").ids[0])]
+                client_email.send_waiting_emails(registry, stopped)
+                send.assert_not_called()
+                self.client["group_ids"] = [fields.Command.link(self.env.ref("launchplane.group_client").ids[0])]
+                send.side_effect = ConnectionError("fixture")
+                client_email.send_waiting_emails(registry, stopped)
+                self.env.invalidate_all()
+                self.assertFalse(self.review["emailed_at"])
+                send.side_effect = None
+                send.reset_mock()
+                client_email.send_waiting_emails(registry, stopped)
+                self.env.invalidate_all()
+                refreshed = self.review.copy()
+                client_email.send_waiting_emails(registry, stopped)
+        send.assert_called_once()
+        message = send.call_args.args[0]
+        self.assertEqual(message["To"], "client@bikes.example")
+        self.assertIn(self.product.display_name, message["Subject"])
+        html = next(part for part in message.walk() if part.get_content_type() == "text/html").get_content()
+        body = document_fromstring(html)
+        self.assertIn("Each part shows which bikes it fits.", body.text_content())
+        self.assertNotIn("/odoo/parts", html)
+        address = f"{self.base_url()}/release-reviews/{self.review.id}/testing"
+        self.assertEqual([link.get("href") for link in body.iter("a")], [address])
+        followed = self._open(self.client, urlsplit(address).path).headers["Location"]
+        self.assertEqual(urlsplit(followed).path, f"/release-reviews/{refreshed.id}/testing")
+        refreshed.build = BASELINE
+        self.assertNotIn(str(refreshed.id), urlsplit(self._open(self.client, urlsplit(address).path).headers["Location"]).path)
 
     def test_the_bar_ends_with_the_review(self) -> None:
         changes: tuple[dict[str, Any], ...] = (

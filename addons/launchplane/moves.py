@@ -374,6 +374,7 @@ def cancel_request(
     director_session: bool = False,
     settings_only: bool = False,
     rollback_only: bool = False,
+    unless_started: bool = False,
 ) -> http.Response:
     if not can_operate(env):
         return error_response("An operator is required to cancel a move.", HTTPStatus.FORBIDDEN)
@@ -387,8 +388,11 @@ def cancel_request(
     if problem := cancellation_permission(env, visible, director_session=director_session):
         return error_response(problem, HTTPStatus.FORBIDDEN)
     if forward:
-        return forward_operation(env, "cancel", {"number": number})
-    return cancel_on_host(env, visible)
+        arguments: dict[str, JsonValue] = {"number": number}
+        if unless_started:
+            arguments["unless_started"] = True
+        return forward_operation(env, "cancel", arguments)
+    return cancel_on_host(env, visible, unless_started=unless_started)
 
 
 def retry_rollback(env: api.Environment, number: int, *, director_session: bool, forward: bool = False) -> http.Response:
@@ -495,15 +499,20 @@ def retry_committed_release(env: api.Environment, number: int, *, director_sessi
     )
 
 
-def cancel_on_host(env: api.Environment, visible: MoveRequest) -> http.Response:
+ALREADY_STARTED = "It's already starting, so it wasn't cancelled."
+
+
+def cancel_on_host(env: api.Environment, visible: MoveRequest, *, unless_started: bool = False) -> http.Response:
     number = visible.ids[0]
     actor = env.user["id"]
     committed = False
     try:
         with execution(env, request_host(visible)) as (host, store, lanes):
-            row = store.cancel(number, actor)
+            row = store.cancel(number, actor, unless_started=unless_started)
             if row is None:
                 return error_response(f"Launchplane's record holds no request {number}.", HTTPStatus.NOT_FOUND)
+            if unless_started and row.stands != Stands.CANCELLED:
+                return error_response(ALREADY_STARTED, HTTPStatus.CONFLICT)
             host.read_secrets()
             if Work(row.work).switches_route and row.stands == Stands.WORKING and not row.cancel_refused:
                 reason = lanes.abandon(row.product, row.lane, row.generation)
