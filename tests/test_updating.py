@@ -4,6 +4,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
+from json import loads
 from pathlib import Path
 from typing import NamedTuple, cast
 from unittest.mock import Mock, call, patch
@@ -11,7 +12,7 @@ from unittest.mock import Mock, call, patch
 import pytest
 from docker.errors import APIError
 
-from launchplane import refreshing, steps, updating
+from launchplane import control_handoff, refreshing, steps, updating
 from launchplane.act import (
     Cancelled,
     HostBackupWaiting,
@@ -26,9 +27,11 @@ from launchplane.act import (
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.container_host import ContainerHost
 from launchplane.control_barrier import BarrierReceipt, BarrierUnproven
-from launchplane.control_move import ControlBackup, ControlBackupState, move_control_release
+from launchplane.control_handoff import ControlHandoff, PendingControlMove
+from launchplane.control_move import ControlBackup, ControlBackupState, ControlResult, move_control_release
 from launchplane.control_move import ControlRelease as HostControlRelease
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
+from launchplane.control_release import save_control_file
 from launchplane.data_set import login_of
 from launchplane.docker_answers import CommandResult, ContainerHostError, ContainerHostRefused, RollbackAddonsMissing
 from launchplane.gate import Answer as GateAnswer
@@ -545,6 +548,156 @@ def host_control_fixture(
     guest.storage_busy.return_value = False
     control.proxy.host.guest_backup = guest
     return control, HostControlRelease(target, control.earlier, control.product, 11), held, guest
+
+
+def keep_control_handoff(file: Path, control: ControlRelease, release: HostControlRelease) -> ControlHandoff:
+    handoff = ControlHandoff(
+        generation=GENERATION,
+        working_image="sha256:" + "a" * 64,
+        build=release.target.build,
+        original=release.original,
+        original_product=release.original_product,
+        description=control.product,
+        registration=release.registration,
+        hostname="control.example.invalid",
+    )
+    save_control_file(file, handoff.model_dump_json())
+
+    return handoff
+
+
+@pytest.mark.parametrize("broken", [False, True])
+def test_control_handoff_carries_the_same_request_through_process_replacement(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    broken: bool,
+) -> None:
+    control, release, held, guest = host_control_fixture(monkeypatch, broken=broken)
+    file = tmp_path / "control-release.json"
+    handoff = keep_control_handoff(file, control, release)
+
+    def checked_archive(facts: BackupFacts) -> Snapshot:
+        return Snapshot("fixture-archive", "fixture-id", datetime.now(UTC), facts)
+
+    guest.start_backup.side_effect = checked_archive
+    clean = str
+    earlier_problem = "The earlier build already reported this problem."
+
+    def interrupt(_action: steps.Switch, witness: Witness, *_args: object) -> None:
+        witness.tell(f"{EARLIER_PROBLEM}{control.old}", earlier_problem)
+        raise LaunchplaneKilled
+
+    with patch.object(control.lanes, "take_release_switch", side_effect=interrupt), pytest.raises(LaunchplaneKilled):
+        PendingControlMove(file, clean).move(control.lanes, NOBODY, permission=held)
+    pending = PendingControlMove(file, clean)
+    assert pending.handoff.backup.archive is not None
+    assert pending.handoff.original.settings_revision == release.original.settings_revision
+    with patch.object(control.lanes, "move_with_backup", wraps=control.lanes.move_with_backup) as resumed:
+        result, verdict = pending.move(control.lanes, NOBODY, permission=held)
+    resumed_witness: Witness = resumed.call_args.args[3]
+    assert control.old in resumed_witness.commanded("stop")
+    assert resumed_witness.earlier_problems[control.old] == earlier_problem
+    assert verdict is Verdict.COMMITTED
+    assert result.move.data_set == release.original.data_set
+    assert result.move.outcome is (Outcome.PUBLIC_CHECK_FAILED if broken else Outcome.SWITCHED)
+    assert (result.move.container_receiving_visitors == control.old) is broken
+
+    restart = PendingControlMove(file, clean)
+    assert restart.handoff.generation == handoff.generation
+    with patch.object(control.lanes, "move_with_backup", side_effect=AssertionError("the move already ended")):
+        assert restart.move(control.lanes, NOBODY, permission=held) == (result, verdict)
+
+    recipient = result.move.container_receiving_visitors
+    assert recipient is not None
+    instance = control.proxy.host.instances[recipient]
+    control.proxy.host.instances[recipient] = instance.model_copy(update={"state": STOPPED})
+    with pytest.raises(Waiting):
+        restart.move(control.lanes, NOBODY, permission=held)
+
+
+def test_control_handoff_resumes_failed_release_cleanup_without_trying_the_build_again(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    control, release, held, _guest = host_control_fixture(monkeypatch)
+    file = tmp_path / "control-release.json"
+    keep_control_handoff(file, control, release)
+    expected = steps.MoveResult(
+        product=CONTROL_PRODUCT,
+        lane="production",
+        build=release.target.build,
+        web_address=web_address_of(CONTROL_PRODUCT, "production"),
+        outcome=Outcome.CHECK_FAILED,
+        container_receiving_visitors=control.old,
+        data_set=release.original.data_set,
+        error="The candidate did not pass its check.",
+    )
+    mover = Mock(return_value=ControlResult(expected, None))
+    monkeypatch.setattr(control_handoff, "move_control_release", mover)
+    with patch.object(control.lanes, "clean_up", side_effect=[LaunchplaneKilled, []]) as cleanup:
+        with pytest.raises(LaunchplaneKilled):
+            PendingControlMove(file, str).move(control.lanes, NOBODY, permission=held)
+        cleanup.assert_called_once()
+        cleanup.reset_mock()
+        result, verdict = PendingControlMove(file, str).move(control.lanes, NOBODY, permission=held)
+        cleanup.assert_called_once()
+    mover.assert_called_once()
+    assert verdict is Verdict.NONE
+    assert result.move == expected
+
+
+@pytest.mark.parametrize("already_serving", [False, True])
+def test_control_worker_start_failure_leaves_only_a_closed_site_in_recovery(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    already_serving: bool,
+) -> None:
+    control = ControlRelease(monkeypatch)
+    facts = control.product.model_dump(mode="json")
+    facts["odoo"]["production_jobs"] = {}
+    control.product = Product.model_validate(facts)
+    control.earlier = control.earlier.model_copy(update={"settings_revision": control.product.settings_revision})
+    control.proxy.host.instances[control.old] = control.earlier
+    control.target = control.target.model_copy(update={"settings_revision": control.product.settings_revision})
+
+    host = control.proxy.host
+    reason = "The fixture worker could not start."
+    refused = Mock(wraps=host.start_background_service, side_effect=ContainerHostRefused(reason))
+    monkeypatch.setattr(host, "start_background_service", refused)
+    if already_serving:
+        control.target = control.target.model_copy(update={"build": control.earlier.build})
+        assert control.release().outcome is Outcome.BACKGROUND_SERVICE_FAILED
+        assert control.receipt is None
+        return
+
+    with pytest.raises(RefreshWaiting) as failure:
+        control.release()
+    assert reason in str(failure.value)
+    assert control.receipt is not None
+    control.barrier.open_door.assert_not_called()
+
+    refused.side_effect = None
+    assert control.release(2).outcome is Outcome.SWITCHED
+    control.barrier.open_door.assert_called_once_with(returned=False)
+
+
+def test_control_handoff_keeps_the_earlier_release_settings_revision(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    control, release, _held, _guest = host_control_fixture(monkeypatch)
+    fixture = Path(__file__).resolve().parents[1] / "addons/launchplane/tests/released_odoo.json"
+    released: dict[str, object] = loads(fixture.read_text())
+    original = Product.model_validate(released["description"])
+    description = control.product.model_copy(update={"testing_settings": {"fixture": True}})
+    handoff = keep_control_handoff(tmp_path / "control-release.json", control, release)
+    handoff = handoff.model_copy(update={"original_product": original, "description": description})
+    resumed = ControlHandoff.model_validate_json(handoff.model_dump_json())
+    revision = released["revision"]
+    assert isinstance(revision, str)
+    assert resumed.original_product.matches_revision(revision, "production")
+    assert resumed.description.settings_revision == description.settings_revision
 
 
 def test_control_release_cannot_reach_backup_without_the_hold_check(monkeypatch: pytest.MonkeyPatch) -> None:
