@@ -1,24 +1,32 @@
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from time import sleep
 
 from pydantic import BaseModel, Field, field_serializer
 
-from launchplane.act import Lanes, NeedsOperator, Scope
+from launchplane.act import Lanes, NeedsOperator, Scope, Waiting
 from launchplane.control_move import ControlBackup, ControlBackupState, ControlRelease, ControlResult, move_control_release
 from launchplane.control_release import DIGEST, PRODUCT, save_control_file
+from launchplane.docker_answers import LoginRemovalRefused
 from launchplane.instance import InstanceState, LaneBuild, RunningInstance, Verdict, is_generation, web_address_of
 from launchplane.judge import is_loaded_as_written
 from launchplane.product import Product
 from launchplane.record import Event, Reply
-from launchplane.steps import Command, Sent
+from launchplane.steps import Command, MoveResult, Sent
 from launchplane.telling import CAPACITY_CHECK, EARLIER_CHECK, EARLIER_PROBLEM, Answered, Said, Witness
-from launchplane.worker import SECONDS_BEFORE_TAKING_UP_AGAIN, with_move_history
+from launchplane.worker import NOT_A_SUCCESS, SECONDS_BEFORE_TAKING_UP_AGAIN, with_move_history
 
 
 class RecoveryEvent(Event):
     id: int
+
+
+@dataclass(frozen=True)
+class FinishedControlMove:
+    move: MoveResult
+    verdict: Verdict
 
 
 class ControlHandoff(BaseModel, extra="forbid", frozen=True):
@@ -33,8 +41,16 @@ class ControlHandoff(BaseModel, extra="forbid", frozen=True):
     attempt: int = 0
     backup: ControlBackupState = Field(default_factory=ControlBackupState)
     evidence: list[RecoveryEvent] = Field(default_factory=list[RecoveryEvent])
-    result: ControlResult | None = None
-    verdict: Verdict | None = None
+    finished: FinishedControlMove | None = None
+
+    @field_serializer("original_product", "description")
+    def preserve_release_description(self, product: Product) -> Mapping[str, object]:
+        description = product.model_dump(mode="json", exclude_unset=True)
+        if product.testing_settings:
+            description["testing_settings"] = product.testing_settings
+        if product.odoo is not None and "earlier_update" in product.odoo.model_fields_set:
+            description["odoo"]["update"] = product.odoo.earlier_update
+        return description
 
     @field_serializer("original")
     def preserve_instance_settings(self, original: RunningInstance) -> Mapping[str, object]:
@@ -100,10 +116,11 @@ class PendingControlMove:
 
         return answer
 
-    def start_attempt(self) -> Witness:
+    def start_attempt(self, by: Witness) -> Witness:
         self.save(self.handoff.model_copy(update={"attempt": self.handoff.attempt + 1}))
         handoff = self.handoff
-        witness = Witness(
+        witness = replace(
+            by,
             tell=self.note,
             write=self.writing,
             generation=handoff.generation,
@@ -115,11 +132,11 @@ class PendingControlMove:
     def save_backup(self, backup: ControlBackupState) -> None:
         self.save(self.handoff.model_copy(update={"backup": backup}))
 
-    def move(self, lanes: Lanes, permission: Callable[[str], str | None]) -> tuple[ControlResult, Verdict]:
-        if self.handoff.result is not None and self.handoff.verdict is not None:
-            self.confirm_result(lanes, self.handoff.result, self.handoff.verdict)
-            return self.handoff.result, self.handoff.verdict
-        witness = self.start_attempt()
+    def move(self, lanes: Lanes, witness: Witness, *, permission: Callable[[str], str | None]) -> tuple[ControlResult, Verdict]:
+        if finished := self.handoff.finished:
+            self.confirm_result(lanes, finished)
+            return ControlResult(finished.move, self.handoff.backup.archive), finished.verdict
+        witness = self.start_attempt(witness)
         backup = ControlBackup(self.handoff.backup, self.save_backup)
         result = move_control_release(lanes, self.handoff.release(), witness, backup, permission=permission)
         move = result.move
@@ -130,25 +147,50 @@ class PendingControlMove:
                 "error": self.clean(move.error) if move.error else None,
             },
         )
-        result = ControlResult(safe, result.archive)
+        finished = self.finish_move(lanes, witness, safe)
+        self.save(self.handoff.model_copy(update={"finished": finished}))
+        return ControlResult(finished.move, self.handoff.backup.archive), finished.verdict
+
+    def finish_move(self, lanes: Lanes, witness: Witness, move: MoveResult) -> FinishedControlMove:
         address = web_address_of(PRODUCT, "production")
         verdict = lanes.gate(witness).verdict(address, witness.generation).verdict
-        self.save(self.handoff.model_copy(update={"result": result, "verdict": verdict}))
-        return result, verdict
+        if verdict is not Verdict.NONE:
+            return FinishedControlMove(move, verdict)
+        lane = (PRODUCT, "production", witness.generation, witness.attempt)
+        if lanes.fence(*lane, witness).verdict is not Verdict.NONE:
+            reason = "The gate changed after the control move. Read the committed route before finishing the request."
+            raise Waiting(reason)
+        if move.outcome in NOT_A_SUCCESS:
+            try:
+                missing = "; ".join(lanes.clean_up(*lane, witness, logins=True))
+            except LoginRemovalRefused as error:
+                missing = str(error)
+            if missing:
+                move = move.model_copy(
+                    update={"error": self.clean(f"{move.error or ''} Clean-up did not finish: {missing}".strip())}
+                )
+        return FinishedControlMove(move, Verdict.NONE)
 
-    def confirm_result(self, lanes: Lanes, result: ControlResult, verdict: Verdict) -> None:
+    def confirm_result(self, lanes: Lanes, finished: FinishedControlMove) -> None:
         handoff = self.handoff
         witness = Witness(generation=handoff.generation, attempt=handoff.attempt)
         lane = lanes.read(Scope(lane=(PRODUCT, "production"), storage=False)).lane(PRODUCT, "production")
         active = lane.active
+        if not lane.route.proxy_runs:
+            lanes.gate(witness)
+        if not is_loaded_as_written(lane.route):
+            reason = "Waiting for the control proxy to load its serving route before recording the release."
+            raise Waiting(reason)
+        if lane.route.sends_visitors_to != finished.move.container_receiving_visitors:
+            reason = "The control route no longer names the instance that completed the release."
+            raise NeedsOperator(reason)
+        if active is None or active.state is not InstanceState.RUNNING:
+            reason = "Waiting for the control instance to return before recording the release."
+            raise Waiting(reason)
         if (
-            not is_loaded_as_written(lane.route)
-            or lane.route.in_maintenance
-            or active is None
-            or active.state is not InstanceState.RUNNING
-            or active.other_image
-            or (active.container, active.data_set) != (result.move.container_receiving_visitors, result.move.data_set)
-            or lanes.gate(witness).verdict(lane.web_address, handoff.generation).verdict is not verdict
+            active.other_image
+            or (active.container, active.data_set) != (finished.move.container_receiving_visitors, finished.move.data_set)
+            or lanes.gate(witness).verdict(lane.web_address, handoff.generation).verdict is not finished.verdict
         ):
             reason = "The control route and gate did not confirm the release result. Check the serving instance before recording it."
             raise NeedsOperator(reason)

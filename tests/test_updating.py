@@ -4,6 +4,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
+from json import loads
 from pathlib import Path
 from typing import NamedTuple, cast
 from unittest.mock import Mock, call, patch
@@ -575,12 +576,22 @@ def test_control_handoff_carries_the_same_request_through_process_replacement(
 
     guest.start_backup.side_effect = checked_archive
     clean = str
-    with patch.object(control.lanes, "take_release_switch", side_effect=LaunchplaneKilled), pytest.raises(LaunchplaneKilled):
-        PendingControlMove(file, clean).move(control.lanes, held)
+    earlier_problem = "The earlier build already reported this problem."
+
+    def interrupt(_action: steps.Switch, witness: Witness, *_args: object) -> None:
+        witness.tell(f"{EARLIER_PROBLEM}{control.old}", earlier_problem)
+        raise LaunchplaneKilled
+
+    with patch.object(control.lanes, "take_release_switch", side_effect=interrupt), pytest.raises(LaunchplaneKilled):
+        PendingControlMove(file, clean).move(control.lanes, NOBODY, permission=held)
     pending = PendingControlMove(file, clean)
     assert pending.handoff.backup.archive is not None
     assert pending.handoff.original.settings_revision == release.original.settings_revision
-    result, verdict = pending.move(control.lanes, held)
+    with patch.object(control.lanes, "move_with_backup", wraps=control.lanes.move_with_backup) as resumed:
+        result, verdict = pending.move(control.lanes, NOBODY, permission=held)
+    resumed_witness: Witness = resumed.call_args.args[3]
+    assert control.old in resumed_witness.commanded("stop")
+    assert resumed_witness.earlier_problems[control.old] == earlier_problem
     assert verdict is Verdict.COMMITTED
     assert result.move.data_set == release.original.data_set
     assert result.move.outcome is (Outcome.PUBLIC_CHECK_FAILED if broken else Outcome.SWITCHED)
@@ -589,14 +600,35 @@ def test_control_handoff_carries_the_same_request_through_process_replacement(
     restart = PendingControlMove(file, clean)
     assert restart.handoff.generation == handoff.generation
     with patch.object(control.lanes, "move_with_backup", side_effect=AssertionError("the move already ended")):
-        assert restart.move(control.lanes, held) == (result, verdict)
+        assert restart.move(control.lanes, NOBODY, permission=held) == (result, verdict)
 
     serving = result.move.container_receiving_visitors
     assert serving is not None
     instance = control.proxy.host.instances[serving]
     control.proxy.host.instances[serving] = instance.model_copy(update={"state": STOPPED})
-    with pytest.raises(NeedsOperator):
-        restart.move(control.lanes, held)
+    with pytest.raises(Waiting):
+        restart.move(control.lanes, NOBODY, permission=held)
+
+
+def test_control_handoff_keeps_the_earlier_release_settings_revision(monkeypatch: pytest.MonkeyPatch) -> None:
+    control, release, _held, _guest = host_control_fixture(monkeypatch)
+    fixture = Path(__file__).resolve().parents[1] / "addons/launchplane/tests/released_odoo.json"
+    released: dict[str, object] = loads(fixture.read_text())
+    original = Product.model_validate(released["description"])
+    description = control.product.model_copy(update={"testing_settings": {"fixture": True}})
+    handoff = ControlHandoff(
+        generation=GENERATION,
+        working_image="sha256:" + "a" * 64,
+        build=release.target.build,
+        original=release.original,
+        original_product=original,
+        description=description,
+        registration=release.registration,
+        hostname="control.example.invalid",
+    )
+    resumed = ControlHandoff.model_validate_json(handoff.model_dump_json())
+    assert resumed.original_product.matches_revision(str(released["revision"]), "production")
+    assert resumed.description.settings_revision == description.settings_revision
 
 
 def test_control_release_cannot_reach_backup_without_the_hold_check(monkeypatch: pytest.MonkeyPatch) -> None:
