@@ -86,6 +86,7 @@ from .reviews import (
     client_reviews,
     current_review,
     existing_decision,
+    has_standing_acceptance,
     open_rejection_incidents,
     review_lock,
     uses_standing_acceptance,
@@ -557,8 +558,9 @@ def requested_release(row: MoveRequest, build: str, *, linked: bool = False) -> 
         order="id desc",
         limit=1,
     )
-    product: Product = row["product_id"]
-    if intent and (linked or is_director_client(product["client_id"])):
+    if not intent or was_released_since(intent):
+        return row.browse()
+    if linked or has_standing_acceptance(row["product_id"]):
         answer: dict[str, JsonValue] = intent["saved_answer"] or {}
         invitation = answer.get("release_review")
         if not isinstance(invitation, dict) or invitation.get("refresh") != row.id:
@@ -780,7 +782,7 @@ def opening_result(store: RequestStore, opening: Opening, intent: MoveRequest) -
     if opening.refresh is not None:
         try:
             return store.invitation_refresh(
-                env, opening.refresh, product.ids[0], re_request_release=is_director_client(product["client_id"])
+                env, opening.refresh, product.ids[0], re_request_release=has_standing_acceptance(product)
             )
         except (Refused, CarriesASecret, ProductError) as error:
             return {"waiting": str(error), "next_actor": "Control administrator"}
@@ -815,6 +817,21 @@ def is_new_release_intent(intent: MoveRequest, previous: MoveRequest) -> bool:
     asked = intent["create_date"]
     ended = previous.ended_at
     return intent.ids[0] > previous.ids[0] and isinstance(asked, datetime) and isinstance(ended, datetime) and asked > ended
+
+
+def was_released_since(intent: MoveRequest) -> bool:
+    released = intent.search(
+        [
+            ("product_id", "=", intent["product_id"].id),
+            ("lane", "=", "production"),
+            ("build", "=", intent.build),
+            ("release_review_id", "!=", False),
+            ("release_verdict", "=", Verdict.COMMITTED),
+        ],
+        order="id desc",
+        limit=1,
+    )
+    return bool(released) and not is_new_release_intent(intent, released)
 
 
 def retry_accepted_release(store: RequestStore, review: ReleaseReview, intent: MoveRequest) -> None:

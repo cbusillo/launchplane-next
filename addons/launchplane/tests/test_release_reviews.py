@@ -980,6 +980,103 @@ class TestReleaseReviews(HttpCase):
         self._finish_testing(refresh, AssertionError("A routine testing refresh must not request production."))
         self.assertFalse(refresh["saved_answer"].get("release_review"))
 
+    def _release_the_requested_build(self) -> MoveRequest:
+        intent = self._request_release_again("requested-release")
+        self._finish_testing(intent, self.reading)
+        answer = intent["saved_answer"]["release_review"]
+        if review := answer.get("review"):
+            self._sign_in(self.client)
+            reading = replace(self.reading, testing=str(intent.generation))
+            with (
+                patch.object(release_reviews, "call_operation", self._socket),
+                patch.object(release_reviews, "observe", return_value=reading),
+            ):
+                accepted = self._post("accept", number=review)
+            self.assertEqual(accepted.status_code, 202, accepted.text)
+            answer = accepted.json()
+        release = records(self.env, MoveRequest).browse(answer["request"])
+        self._finish_production(release)
+        return release
+
+    def _put_a_newer_build_in_production(self) -> ReleaseReading:
+        newer = records(self.env, MoveRequest).create(
+            {
+                "product": self.product.name,
+                "product_id": self.product.id,
+                "lane": "production",
+                "build": BASELINE,
+                "work": Work.MOVE,
+                "stands": Stands.DONE,
+                "release_verdict": Verdict.COMMITTED,
+            }
+        )
+        return replace(self.reading, original=str(newer.generation))
+
+    def _check_a_refresh_requests_no_release(self, reading: ReleaseReading) -> None:
+        self._finish_testing(self._testing_request(BUILD, requested=False), reading)
+        reviews = records(self.env, ReleaseReview).search([("product_id", "=", self.product.id)])
+        production = [("product_id", "=", self.product.id), ("lane", "=", "production")]
+        releases = records(self.env, MoveRequest).search(production)
+        refresh = self._testing_request(BUILD, refresh=True)
+        self._finish_testing(refresh, reading)
+        self.assertEqual(records(self.env, MoveRequest).search(production), releases, refresh["saved_answer"])
+        self.assertEqual(records(self.env, ReleaseReview).search([("product_id", "=", self.product.id)]), reviews)
+        self.assertFalse(refresh["saved_answer"].get("release_review"))
+
+    def _start_going_live(self) -> None:
+        director = self._director()
+        for stage in (PRELAUNCH, FIRST_LIVE_RELEASE):
+            self.product.with_user(director).write({"production_use": stage})
+
+    def test_refreshing_a_released_build_put_back_on_testing_asks_the_client_nothing(self) -> None:
+        self._start_going_live()
+        self._release_the_requested_build()
+        self.assertEqual(self.product.production_use, LIVE)
+        self._check_a_refresh_requests_no_release(self._put_a_newer_build_in_production())
+
+    def test_refreshing_a_released_build_put_back_on_testing_releases_nothing_for_a_director_client(self) -> None:
+        self._start_going_live()
+        director = self.env["res.users"].search([("login", "=", "rollback-director")])
+        self.product.write({"client_id": director["partner_id"].id})
+        self._release_the_requested_build()
+        self.assertEqual(self.product.production_use, LIVE)
+        self._check_a_refresh_requests_no_release(self._put_a_newer_build_in_production())
+
+    def test_refreshing_a_released_build_put_back_on_testing_releases_nothing_in_prelaunch(self) -> None:
+        self.product.with_user(self._director()).write({"production_use": PRELAUNCH})
+        self._release_the_requested_build()
+        self._check_a_refresh_requests_no_release(self._put_a_newer_build_in_production())
+
+    def test_a_refresh_does_not_restart_a_cancelled_prelaunch_release(self) -> None:
+        self.product.with_user(self._director()).write({"production_use": PRELAUNCH})
+        cancelled = self._queue_prelaunch_release()
+        self.assertIsNotNone(self.store.cancel(cancelled.ids[0], self.env.uid))
+        self._check_a_refresh_requests_no_release(self.reading)
+
+    def test_a_refresh_opens_the_review_for_a_new_request_of_a_build_released_before(self) -> None:
+        director = self._director()
+        self.product.with_user(director).write({"production_use": PRELAUNCH})
+        released = self._queue_prelaunch_release()
+        self._finish_production(released)
+        self.product.with_user(director).write({"production_use": FIRST_LIVE_RELEASE})
+        reading = replace(self.reading, baseline=BUILD, original=str(released.generation))
+        intent = self._request_release_again("going-live")
+        taken = self.store.take_up(intent.ids[0])
+        if taken is None:
+            raise AssertionError("The testing request was not taken up.")
+        set_testing_hold(self.env, self.product, True)
+        needed = InvitationRefresh(Asked(product=str(self.product.name), lane="testing", work=Work.REFRESH, build=BUILD))
+        with patch.object(release_reviews, "observe", side_effect=needed):
+            self.assertTrue(self.store.end(taken.attempt, Stands.DONE, {"build": BUILD}, None, decided=Verdict.COMMITTED))
+        intent.invalidate_recordset()
+        self.assertEqual(intent["saved_answer"]["release_review"]["next_actor"], "Tester")
+        set_testing_hold(self.env, self.product, False)
+        refresh = self._testing_request(BUILD, refresh=True)
+        self._finish_testing(refresh, reading)
+        review = records(self.env, ReleaseReview).browse(refresh["saved_answer"]["release_review"]["review"])
+        self.assertFalse(review.decision)
+        self.assertEqual(review["client_id"], self.client["partner_id"])
+
     def test_an_invalid_rehearsal_profile_refuses_the_review_without_stopping_the_worker(self) -> None:
         store = Mock()
         store.turn.return_value = nullcontext(lambda: True)

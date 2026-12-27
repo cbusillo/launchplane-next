@@ -275,7 +275,7 @@ The review reads the contact card when it opens. The same rules apply to website
 
 The Accept window shows how long the last successful release paused the site. It records who decided, their choice and any reason. The same release checks apply in every case.
 
-A normal testing move has no release intent. When the Client must decide, a passing requested build opens the release review after any required testing refresh. The request answer's `release_review` gives the review number, wait and next actor. The Client receives one Odoo inbox notice, regardless of email preference. If the assigned Client changes, request the release again for the new Client. Each Client can see only their own release-related requests. The worker releases an accepted build through the production gate.
+A normal testing move has no release intent. When the Client must decide, a passing requested build opens the release review after any required testing refresh. The request answer's `release_review` gives the review number, wait and next actor. The Client receives one Odoo inbox notice, regardless of email preference. If the assigned Client changes, request the release again for the new Client. Each Client can see only their own release-related requests. The worker releases an accepted build through the production gate. Refreshing Testing for a build that was already released asks for nothing.
 
 If a Client-accepted release fails or is cancelled before sending the switch, request the same build again from testing. Launchplane keeps the Client's decision and runs the production checks again. If production changed or Launchplane cannot confirm where the earlier attempt stopped, the Client gets a new review once Launchplane verifies what is serving production.
 
