@@ -123,6 +123,21 @@ class JourneyAPI:
             sleep(2)
         raise TimeoutError(f"Launchplane did not finish {step} in {timeout:g} seconds.")
 
+    def testing_follows_main(self, product: str, run: int) -> dict[str, Any]:
+        deadline = monotonic() + 300
+        while monotonic() < deadline:
+            self.guard()
+            reply = self.reader.get(f"{LAUNCHPLANE_URL}/requests", timeout=30)
+            reply.raise_for_status()
+            rows = [row for group in reply.json().values() for row in group]
+            found = [
+                oid(row["id"]) for row in rows if (row["product"], row["lane"], str(row["run"])) == (product, "testing", str(run))
+            ]
+            if found:
+                return self.wait("Testing follows main", max(found))
+            sleep(5)
+        raise TimeoutError("Testing did not take the merged build by itself.")
+
     def request_release(self, product: str, run: int, description: str, source: str) -> int:
         return self.admit(
             "request release", product, "testing", "move", {"run": run, "release_changes": description, "release_source": source}

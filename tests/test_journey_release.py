@@ -2,7 +2,7 @@ from unittest.mock import Mock, call
 
 import pytest
 
-from tests import journey
+from tests import journey, journey_api
 from tests.journey_api import JourneyAPI
 from tests.journey_git import FixtureGit
 from tests.journey_host import BedHost
@@ -20,6 +20,7 @@ def test_journey_rolls_back_to_a_baseline_the_client_accepted(monkeypatch: pytes
     ]
     api.prepare_change.return_value = 31
     api.merge_change.return_value = "landed"
+    api.testing_follows_main.return_value = {"build": changed}
     api.rollback.return_value = 14
 
     def accept(_review: int, build: str) -> int:
@@ -67,3 +68,17 @@ def test_journey_refuses_a_rollback_to_another_release(monkeypatch: pytest.Monke
         api.rollback("journey-fixture", 13, earlier=12)
 
     post.assert_called_once()
+
+
+def test_journey_fails_when_testing_does_not_take_the_merged_build_by_itself(monkeypatch: pytest.MonkeyPatch) -> None:
+    api = object.__new__(JourneyAPI)
+    other = {"id": 7, "product": "journey-fixture", "lane": "testing", "run": "101"}
+    reader = Mock()
+    reader.get.return_value.json.return_value = {"unfinished": [], "ended": [other]}
+    monkeypatch.setattr(api, "guard", Mock(), raising=False)
+    monkeypatch.setattr(api, "reader", reader, raising=False)
+    monkeypatch.setattr(journey_api, "monotonic", Mock(side_effect=[0, 1, 301]))
+    monkeypatch.setattr(journey_api, "sleep", Mock())
+
+    with pytest.raises(TimeoutError):
+        api.testing_follows_main("journey-fixture", 103)
