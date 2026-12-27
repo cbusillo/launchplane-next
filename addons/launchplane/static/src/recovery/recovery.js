@@ -125,8 +125,18 @@ function recoveryAction(env, { params }) {
 
 const REFRESH_EVERY = 30_000;
 const LOOK_AGAIN_AFTER = 30 * 60_000;
+const RELEASE_FIELDS = ["site_release", "site_release_line", "site_release_changes", "site_release_request", "site_release_busy"];
+
+function siteState({ site_running, site_review, site_work }) {
+    return [site_running, site_review, site_work].join();
+}
 
 class WorkForm extends FormController {
+    async onRootLoaded() {
+        await super.onRootLoaded();
+        this.keepUpdate?.();
+    }
+
     async onPagerUpdate(params) {
         this.buttonWorking = false;
         await super.onPagerUpdate(params);
@@ -178,6 +188,26 @@ class WorkForm extends FormController {
                 show(id, values);
             }
         };
+        // The records answer at once. The rest of the page waits for the servers.
+        const showRelease = async (id) => {
+            if (!RELEASE_FIELDS.every((name) => name in this.model.root.data)) {
+                return;
+            }
+            const [release] = await orm.silent.read("launchplane.product", [id], RELEASE_FIELDS);
+            delete release.id;
+            if (release.site_release_request !== this.model.root.data.site_release_request) {
+                update.values = {};
+                show(id, { site_update: "", site_update_seen: false, site_update_request: 0 });
+            }
+            show(id, release);
+        };
+        // Closing a window makes Odoo read the form again, without the answer about a new version.
+        this.keepUpdate = () => {
+            const { data, resId } = this.model.root;
+            if (update.id === resId && (update.state === null || update.state === siteState(data))) {
+                show(resId, update.values);
+            }
+        };
         const refreshSite = async (id) => {
             const asked = this.model.root;
             try {
@@ -200,8 +230,7 @@ class WorkForm extends FormController {
             if (!("site_update" in this.model.root.data)) {
                 return;
             }
-            const { site_running, site_review, site_work } = this.model.root.data;
-            const state = [site_running, site_review, site_work].join();
+            const state = siteState(this.model.root.data);
             update.state ??= state;
             if (update.id !== id || update.state !== state) {
                 void lookForUpdate(id, state);
@@ -234,7 +263,13 @@ class WorkForm extends FormController {
             }
             unsubscribe = bus.subscribe("launchplane.progress", (ids) => {
                 const record = this.model.root;
-                const current = record.resModel === "launchplane.request" ? [record.resId] : record.data["site_updates"]?.resIds || [];
+                const { data, resId } = record;
+                const site = record.resModel === "launchplane.product";
+                // An answer from a Client starts a request this page has not seen.
+                if (site && !document.hidden && (data["site_release_busy"] || ids.includes(data["site_release_request"]))) {
+                    void showRelease(resId).catch(() => {});
+                }
+                const current = site ? [...(data["site_updates"]?.resIds || []), data["site_release_request"]] : [resId];
                 if (current.some((id) => ids.includes(id))) {
                     refresh();
                 }

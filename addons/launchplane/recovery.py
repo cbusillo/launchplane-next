@@ -24,7 +24,7 @@ from .backup_work import (
     rollback_can_retry,
 )
 from .controllers import current
-from .description import goes_offline, product_description, site_or_bot
+from .description import goes_offline, product_description
 from .home import (
     LaneCheck,
     address_down,
@@ -55,7 +55,7 @@ def is_bot(product: models.BaseModel) -> bool:
 
 
 def offline_line(product: models.BaseModel) -> str:
-    return f"The {site_or_bot(product)} is offline briefly." if goes_offline(product) else ""
+    return f"{product.display_name} will be offline for a moment." if goes_offline(product) else ""
 
 
 def eastern(value: datetime, *, show_date: bool = False) -> str:

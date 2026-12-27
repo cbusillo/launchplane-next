@@ -1,5 +1,6 @@
 import json
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from http import HTTPStatus
 from typing import Any
 
@@ -11,7 +12,7 @@ from launchplane.docker_answers import ContainerHostError
 from launchplane.git_host import GitHostError, MergedChange, Update, newest_update
 from launchplane.judge import Work
 from launchplane.product import ProductError
-from launchplane.record import Asked, Stands
+from launchplane.record import Asked, Refused, Stands
 from launchplane.running import InstanceAnswer
 
 from .home import LaneCheck, observe
@@ -22,7 +23,7 @@ from .moves import admit_request
 from .people import visible_products
 from .recovery import (
     ACTIVE,
-    is_bot,
+    eastern,
     next_release_request,
     observed_move,
     offline_line,
@@ -30,7 +31,7 @@ from .recovery import (
     opened_release,
 )
 from .release_reviews import REVIEW_LIMIT, last_switch, review_expired
-from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
+from .reports import FIRST_LIVE_RELEASE, LIVE, Product
 from .requests import MoveRequest, records
 from .reviews import RELEASE_REJECTED, ReleaseReview, current_review, has_standing_acceptance
 from .store import RequestStore, automatic_request, is_testing_held, last_testing_move, was_review_testing_replaced
@@ -80,14 +81,17 @@ def summarize(changes: tuple[MergedChange, ...]) -> str:
     return text if len(text) <= REVIEW_LIMIT else text[:REVIEW_LIMIT].rpartition("\n")[0]
 
 
-def describe_next_step(product: Product, *, running: bool) -> str:
-    client = product["client_id"]
+def describe_press(product: Product, *, running: bool) -> str:
+    offline = offline_line(product) if running else ""
     if not has_standing_acceptance(product):
-        return f"{client.display_name} decides."
-    after_hours = product.production_use != PRELAUNCH and client["launchplane_release_calendar_id"]
-    when = "outside business hours" if after_hours else "right away"
-    kind = "bot" if is_bot(product) else "site"
-    return " ".join(filter(None, (f"The {kind} updates {when}.", offline_line(product) if running else "")))
+        return f"{product['client_id'].display_name} decides first. {offline}".strip()
+    planned = {"product_id": product.id, "client_id": product["client_id"].id, "production_use": product.production_use}
+    now = datetime.now(UTC)
+    try:
+        at = records(product.env(su=True), ReleaseReview).new(planned)._release_at(now)  # pyright: ignore[reportPrivateUsage]
+    except Refused as refusal:
+        return str(refusal)
+    return f"Goes live {eastern(at, show_date=True)}. {offline}".strip() if at > now else offline
 
 
 def can_still_answer(review: ReleaseReview) -> bool:
@@ -171,7 +175,7 @@ def offer(product: Product, live: LiveVersion, update: Update) -> dict[str, obje
         "build": update.build,
         "seen": f"{live.build} {update.build}\n{changes}",
         "changes": changes,
-        "next_step": describe_next_step(product, running=bool(live.build)),
+        "next_step": describe_press(product, running=bool(live.build)),
         "key": f"release-from-screen:{product.id}:{update.run}:{latest.id or 0}",
     }
 
@@ -258,10 +262,9 @@ class ReleaseStart(models.TransientModel):
             product=self["product_id"].name, lane="testing", work=Work.MOVE, run=int(self.run), release_changes=self.changes or ""
         )
         reply = admit_request(self.env, asked, self.key, shown_build=str(self.build))
-        answer = json.loads(reply.get_data())  # pyright: ignore[reportUnknownMemberType]
         if reply.status_code != HTTPStatus.ACCEPTED:  # pyright: ignore[reportUnknownMemberType]
-            raise UserError(answer["error"])
-        return open_form("launchplane.request", answer["id"], "Update")
+            raise UserError(json.loads(reply.get_data())["error"])  # pyright: ignore[reportUnknownMemberType]
+        return {"type": "ir.actions.act_window_close"}
 
 
 class ReleaseRequest(models.Model):
