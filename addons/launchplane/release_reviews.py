@@ -1909,6 +1909,7 @@ def render_review(*, number: int | None = None, reply: Reply | None = None, answ
         if contact
         else client_release_message(body.get("error"), body.get("next_actor"), decision_status=reply.status if reply else None),
         "contact": contact,
+        "requests": {number: move.id for number, move in decided.items()},
         "retry_rejections": {row.id for row in shown if can_retry_rejection(row, current.env.uid)},
         "hotfixes_without_fallback": {row.id for row in pending if row.temporary_hotfix and hotfix_without_fallback(row)},
         "hotfix_without_fallback_note": HOTFIX_WITHOUT_FALLBACK,
