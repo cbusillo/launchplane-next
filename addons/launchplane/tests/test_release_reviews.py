@@ -4711,23 +4711,23 @@ class TestReleaseReviews(HttpCase):
         worker = Worker(self.store, lanes, host)
 
         def release(serving: RunningInstance) -> tuple[MoveRequest, Mock]:
-            row = self._testing_request(BUILD)
+            request_row = self._testing_request(BUILD)
             route = LaneRoute(LoadedRoute(serving.container, RouteStatus.ENABLED), None)
             reading = Mock(lane=Mock(return_value=LaneReading(name, "testing", route, instances=(serving,))))
-            taken = self.store.take_up(row.ids[0])
+            taken = self.store.take_up(request_row.ids[0])
             if taken is None:
                 self.fail("The release request was not taken up.")
             with (
                 patch.object(lanes, "read", return_value=reading),
                 patch.object(lanes, "fence", return_value=Mock(verdict=Verdict.NONE)),
                 patch.object(lanes, "clean_up", return_value=[]),
-                patch.object(lanes, "move_with_backup", side_effect=Stopped("Testing was asked to move.")) as moved,
+                patch.object(lanes, "move_with_backup", side_effect=Stopped("Testing was asked to move.")) as move,
                 patch.object(release_reviews, "observe", return_value=self.reading),
             ):
-                witness = Witness(generation=str(row.generation), attempt=taken.attempt)
-                self.assertTrue(worker.ended_or_left_open(requests.as_request(row), taken.attempt, witness, taken.again))
-            row.invalidate_recordset()
-            return row, moved
+                witness = Witness(generation=str(request_row.generation), attempt=taken.attempt)
+                self.assertTrue(worker.ended_or_left_open(requests.as_request(request_row), taken.attempt, witness, taken.again))
+            request_row.invalidate_recordset()
+            return request_row, move
 
         row, moved = release(active)
         moved.assert_not_called()
@@ -4744,7 +4744,7 @@ class TestReleaseReviews(HttpCase):
             with self.subTest(untested=untested):
                 row, moved = release(untested)
                 moved.assert_called_once()
-                self.assertFalse((row["saved_answer"] or {}).get("release_review"))
+                self.assertNotIn("release_review", cast(dict[str, Any], row["saved_answer"] or {}))
 
     def test_same_build_from_another_testing_move_needs_a_new_review(self) -> None:
         newer = self._testing_request(BUILD, requested=False)

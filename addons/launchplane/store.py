@@ -1,5 +1,5 @@
 from collections.abc import Callable, Generator
-from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from math import ceil
@@ -607,9 +607,11 @@ class RequestStore:
     def passed_on_testing(self, name: str, generation: str) -> bool:
         from .release_reviews import completed
 
-        with self.transaction() as env, suppress(Refused):
-            return bool(completed(records(env, MoveRequest), self.registration(env, name), "testing", generation))
-        return False
+        with self.transaction() as env:
+            try:
+                return bool(completed(records(env, MoveRequest), self.registration(env, name), "testing", generation))
+            except Refused:
+                return False
 
     def configured_testing_host(self, name: str) -> str | None:
         with self.transaction() as env:
