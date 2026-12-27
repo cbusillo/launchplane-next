@@ -1670,7 +1670,7 @@ def linked_release_title(row: ReleaseReview) -> str:
         if source is not None:
             body = linked_change_body(source.repository, str(row.source_link))
             if body is not None:
-                return note_title(client_note(body))
+                return note_title(client_note(body, keep_links=True))
     except GitHostError, ProductError:
         return ""
     return ""

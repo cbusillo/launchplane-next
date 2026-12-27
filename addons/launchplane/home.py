@@ -49,7 +49,7 @@ from .event_intake import oldest_wake
 from .executor import executor_running
 from .holds import product_holds
 from .hosts import HostRecord, default_host_record, host_connection
-from .merges import first_change
+from .merges import note_title
 from .models import DataHealth, data_health, human_age, latest_moves
 from .people import has_group, is_watch_viewer, visible_products, who_acts, who_is_needed
 from .preview_idle import is_idle_pause, latest_preview_move, preview_link
@@ -349,7 +349,7 @@ def live_release_title(env: api.Environment, number: int, generation: str | None
 def release_title(move: MoveRequest) -> str:
     review = move["release_review_id"]
     for note in (review["changes"] if review and not review["temporary_hotfix"] else "", move["saved_release_changes"]):
-        title = first_change(str(note or ""))
+        title = note_title(str(note or ""))
         if title and not RELEASE_IDENTIFIER.search(title):
             return title
     return ""

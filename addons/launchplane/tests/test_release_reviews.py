@@ -5883,6 +5883,12 @@ class TestReleaseReviews(HttpCase):
             self.assertEqual(updated.text_content().count(updated_title), 1)
             self.assertIn(updated_summary, updated.text_content())
 
+            review.changes = f"{updated_title}\n{updated_summary}"
+            change.body = f"## Client test notes\n[{updated_title}](/odoo/repairs)"
+            linked = document_fromstring(self.url_open("/release-reviews").content)  # pyright: ignore[reportUnknownMemberType]
+            self.assertEqual(linked.text_content().count(updated_title), 1)
+            self.assertNotIn("/odoo/repairs", linked.text_content())
+
             stored_title = "The repair form adds a pickup field."
             review.changes = stored_title
             change.body = "## Engineering\nPrivate heading"
