@@ -24,7 +24,7 @@ from launchplane.instance import LaneReading, Reading
 from launchplane.judge import Work
 from launchplane.product import ProductError
 from launchplane.proxy import ProxyError, TraefikProxy
-from launchplane.record import Asked, CarriesASecret, Gate, RecordError, Refused, Stands
+from launchplane.record import Asked, CarriesASecret, Gate, RecordError, Refused
 from launchplane.workflow import Publisher
 
 from .boundary import process_secrets
@@ -38,7 +38,6 @@ from .store import (
     PreviewPaused,
     Published,
     RequestStore,
-    last_testing_move,
     reopen_preview,
     reserved_previews,
 )
@@ -314,10 +313,6 @@ def follow_main(registry: Registry, number: int) -> None:
     newest = git_host.newest_update(source, None)
     if newest is None:
         return
-    with registry.cursor() as cr:
-        tried = last_testing_move(api.Environment(cr, SUPERUSER_ID, {}), number, newest.build)
-        if tried.stands in (Stands.FAILED, Stands.CANCELLED):
-            return
     with suppress(EventUnchanged):
         admit_event(registry, name, number, source, "testing", newest)
 

@@ -12,6 +12,7 @@ from launchplane.git_host import GitHostError, MergedChange, Update, newest_upda
 from launchplane.judge import Work
 from launchplane.product import ProductError
 from launchplane.record import Asked, Stands
+from launchplane.running import InstanceAnswer
 
 from .home import LaneCheck, observe
 from .hosts import lane_host
@@ -132,27 +133,46 @@ def passed_on_testing(product: Product, build: str, check: LaneCheck | None) -> 
     return bool(observed_move(records(product.env(su=True), MoveRequest), product, "testing", check))
 
 
+def testing_line(row: MoveRequest) -> str:
+    moving = automatic_request(row) and row.next_actor in (False, "Lane worker")
+    return BEING_TESTED if moving else str(row["work_progress"])
+
+
 def untested(product: Product, build: str) -> dict[str, object]:
     check = read_lane(product, "testing")
     if passed_on_testing(product, build, check):
         return {}
-    env = product.env(su=True)
-    move = last_testing_move(env, product.ids[0], build)
+    move = last_testing_move(product.env(su=True), product.ids[0], build)
     if move.stands == Stands.FAILED:
         return {"blocked": "The new version failed on Testing.", "request_id": move.id}
     if move.stands == Stands.CANCELLED or not (check and check.active):
         return {"blocked": "There's a new version, but it isn't running on Testing. Ask an agent."}
+    return held_off_testing(product) or on_its_way(product, build, check.active)
+
+
+def held_off_testing(product: Product) -> dict[str, object]:
+    env = product.env(su=True)
     if is_testing_held(env, product.ids[0]):
         return {"blocked": "A new version waits. Testing is on hold."}
     review = current_review(records(env, ReleaseReview), product, product["client_id"])
     if not has_standing_acceptance(product) and can_still_answer(review):
         return {"blocked": f"A new version waits. {product['client_id'].display_name} is reviewing the last one."}
-    ahead = records(env, MoveRequest).search(
-        [("product_id", "=", product.id), ("lane", "=", "testing"), ("stands", "in", ACTIVE)], order="id"
+    return {}
+
+
+def on_its_way(product: Product, build: str, active: InstanceAnswer) -> dict[str, object]:
+    testing = records(product.env(su=True), MoveRequest).search(
+        [("product_id", "=", product.id), ("lane", "=", "testing")], order="id"
     )
-    if first := ahead.filtered(lambda row: not automatic_request(row))[:1]:
-        return {"blocked": f"A new version waits. {first['work_progress']}", "request_id": first.id}
-    return {"blocked": BEING_TESTED, "request_id": ahead[:1].id}
+    ahead = testing.filtered(lambda row: row.stands in ACTIVE)
+    if asked := ahead.filtered(lambda row: not automatic_request(row))[:1]:
+        return {"blocked": f"A new version waits. {asked['work_progress']}", "request_id": asked.id}
+    if ahead:
+        return {"blocked": testing_line(ahead[:1]), "request_id": ahead[:1].id}
+    if active.build != build:
+        return {"blocked": BEING_TESTED}
+    serving = testing.filtered(lambda row: row.generation == active.generation)
+    return {"blocked": "The new version isn't working on Testing.", "request_id": serving.id}
 
 
 def offer(product: Product, live: LiveVersion, update: Update) -> dict[str, object]:
@@ -172,8 +192,7 @@ def waiting_work(product: Product) -> dict[str, object]:
     unfinished = on_release_lanes(product) & fields.Domain("stands", "in", ACTIVE)
     active = records(product.env, MoveRequest).search(unfinished, order="lane, id desc")
     if pending := active.filtered(lambda row: not gives_way(row))[:1]:
-        moving = automatic_request(pending) and not pending.wait_reason
-        return {"blocked": BEING_TESTED if moving else pending["work_progress"], "request_id": pending.id}
+        return {"blocked": testing_line(pending), "request_id": pending.id}
     return {}
 
 

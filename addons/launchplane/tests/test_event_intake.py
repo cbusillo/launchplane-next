@@ -48,6 +48,9 @@ class TestSourceEvents(HttpCase):
                 stopped.set()
             return ""
 
+        def wait_for_end(_registry: object, ended: Event) -> None:
+            ended.wait()
+
         def wait_for_housekeeping(*_args: object) -> None:
             housekeeping_started.set()
             allow_second.set()
@@ -66,7 +69,7 @@ class TestSourceEvents(HttpCase):
             patch.object(hosts, "discover_hosts", return_value=[]),
             patch.object(home, "run_public_checks") as public_checks,
             patch.object(production_secrets, "serve_private_settings") as private_settings,
-            patch.object(event_intake, "run_testing_updates", side_effect=lambda _registry, ended: ended.wait()),
+            patch.object(event_intake, "run_testing_updates", side_effect=wait_for_end),
             patch.object(event_intake, "WAKE_INTERVAL", 0),
             patch.object(event_intake, "pending_wakes", side_effect=pending_wakes),
             patch.object(event_intake, "reconcile", side_effect=reconcile),

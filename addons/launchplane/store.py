@@ -432,8 +432,10 @@ def check_event_requests(active: MoveRequest) -> None:
         raise Refused("Waiting for the existing human or release-bound lane request.")
 
 
-def check_running_testing(observed: LaneReading) -> None:
-    if not observed.instances:
+def check_testing_update(env: api.Environment, product: int, build: str, observed: LaneReading) -> None:
+    tried = last_testing_move(env, product, build)
+    stopping = tried.stands in (Stands.WAITING, Stands.WORKING) and tried.cancel_asked_at
+    if stopping or tried.stands in (Stands.FAILED, Stands.CANCELLED) or not observed.instances:
         raise EventUnchanged()
     if observed.route.in_maintenance:
         raise Refused("Testing is in maintenance.")
@@ -464,7 +466,7 @@ def check_event(
 
     testing = asked.lane == "testing"
     if testing:
-        check_running_testing(observed)
+        check_testing_update(env, product.ids[0], publication.build, observed)
     check_paused_preview(env, product.ids[0], observed, publication.build)
     serving = observed.active
     if (
@@ -1597,7 +1599,7 @@ class RequestStore:
                         )
                     )
                     and as_request(r).asked() == verified
-                    and (event is not None or r.stands == Stands.WORKING or not automatic_request(r))
+                    and (event is not None or not testing_move or r.stands == Stands.WORKING or not automatic_request(r))
                     and (event is None or r.stands == Stands.WAITING or not any(other.stands == Stands.WAITING for other in active))
                 )
             )[:1]
