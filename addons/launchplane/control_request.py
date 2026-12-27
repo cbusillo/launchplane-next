@@ -2,18 +2,20 @@ from typing import NamedTuple
 
 from odoo import api
 from odoo.orm.utils import SUPERUSER_ID
-from pydantic import JsonValue
+from pydantic import JsonValue, TypeAdapter
 
 from launchplane.act import Lanes
+from launchplane.control_handoff import ControlHandoff
 from launchplane.control_move import ControlResult
 from launchplane.control_release import CONTROL_ACTOR, DIGEST, PRODUCT
 from launchplane.instance import RunningInstance, Verdict
 from launchplane.judge import Work
 from launchplane.product import Product
-from launchplane.record import ENDED, Asked, Refused, Stands
+from launchplane.record import ENDED, Asked, Gate, Refused, Stands
 from launchplane.steps import Outcome
 from launchplane.worker import NOT_A_SUCCESS
 
+from .boundary import process_secrets
 from .description import product_description
 from .requests import MoveRequest, records
 from .reviews import review_lock
@@ -121,7 +123,9 @@ def finish_control_request(
             reason = "This request already records a different control release result."
             raise Refused(reason)
         return row.ids[0]
-    stands = Stands.FAILED if move.outcome in NOT_A_SUCCESS else Stands.DONE
+    stands = Stands.CANCELLED if verdict is Verdict.ABANDONED else Stands.DONE
+    if stands is Stands.DONE and move.outcome in NOT_A_SUCCESS:
+        stands = Stands.FAILED
     row.record_end(
         stands,
         {
@@ -133,3 +137,37 @@ def finish_control_request(
         },
     )
     return row.ids[0]
+
+
+def host_request(env: api.Environment, action: str, data: dict[str, JsonValue]) -> JsonValue:
+    store = RequestStore(env.registry, Gate(process_secrets), default=True)
+    if action == "begin":
+        original = RunningInstance.model_validate(data["original"])
+        build = TypeAdapter(str).validate_python(data["build"])
+        run = TypeAdapter(int).validate_python(data["run"], strict=True)
+        request = begin_control_request(store, env, original, build, run)
+        return ControlHandoff(
+            generation=request.generation,
+            working_image=TypeAdapter(str).validate_python(data["working_image"]),
+            build=build,
+            original=original,
+            original_product=request.earlier,
+            description=request.description,
+            registration=request.registration,
+            hostname=TypeAdapter(str).validate_python(data["hostname"]),
+        ).model_dump(mode="json")
+    generation = TypeAdapter(str).validate_python(data["generation"])
+    row = control_request(env, generation)
+    if action == "permission":
+        return {"refusal": store.release_permission(generation), "cancelled": bool(row.cancel_asked_at)}
+    if action == "wait":
+        lock_requests(row)
+        if row.stands not in ENDED:
+            row.write({"error": store.gate.clean(data["reason"]), "waiting_for": data["actor"]})
+        return {"request": row.ids[0]}
+    if action == "finish":
+        result = TypeAdapter(ControlResult).validate_python(data["result"])
+        verdict = TypeAdapter(Verdict).validate_python(data["verdict"])
+        return {"request": finish_control_request(store, env, generation, result, verdict)}
+    reason = "The host did not name a control release operation."
+    raise Refused(reason)

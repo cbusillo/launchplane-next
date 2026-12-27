@@ -53,6 +53,7 @@ from launchplane.act import (
 from launchplane.adoption import Adoption, LegacyPart, RestartPolicy
 from launchplane.backup import FRESHNESS, BackupFacts, Snapshot
 from launchplane.container_host import ContainerHost
+from launchplane.control_handoff import ControlHandoff
 from launchplane.control_move import ControlBackup, ControlBackupState, ControlRelease, ControlResult, move_control_release
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, DockerVolumeSummary, ReplicaDamaged, data_sets_from
@@ -396,6 +397,21 @@ class TestReleaseReviews(HttpCase):
     def test_control_release_finishes_the_original_request_after_a_lost_reply(self) -> None:
         original = self._serving_control()
         request = control_request.begin_control_request(self.store, self.env, original, BUILD, 22)
+        prepared = ControlHandoff.model_validate(
+            control_request.host_request(
+                self.env,
+                "begin",
+                {
+                    "original": original.model_dump(mode="json") | {"settings_revision": original.settings_revision},
+                    "run": 22,
+                    "build": BUILD,
+                    "working_image": "sha256:" + "c" * 64,
+                    "hostname": "control.example.invalid",
+                },
+            )
+        )
+        self.assertEqual(prepared.generation, request.generation)
+        self.assertEqual(prepared.original.settings_revision, original.settings_revision)
         self.assertEqual(control_request.begin_control_request(self.store, self.env, original, BUILD, 22), request)
         with cast(TestCase, self).assertRaises(Refused):
             control_request.begin_control_request(self.store, self.env, original, BASELINE, 23)
@@ -468,15 +484,20 @@ class TestReleaseReviews(HttpCase):
         gate = Mock()
         gate.verdict.return_value.verdict = Verdict.NONE
         self.product.releases_held = True
+
+        def read_hold(generation: str) -> str | None:
+            reply = control_request.host_request(self.env, "permission", {"generation": generation})
+            self.assertIsInstance(reply, dict)
+            refusal = reply["refusal"] if isinstance(reply, dict) else None
+            return str(refusal) if refusal is not None else None
+
         witness = Witness(generation=request.generation, attempt=1)
         with (
             patch.object(lanes, "read", return_value=reading),
             patch.object(lanes, "gate", return_value=gate),
             cast(TestCase, self).assertRaisesRegex(RefreshWaiting, escape(RELEASE_HELD)),
         ):
-            move_control_release(
-                lanes, release, witness, ControlBackup(ControlBackupState(), Mock()), permission=self.store.release_permission
-            )
+            move_control_release(lanes, release, witness, ControlBackup(ControlBackupState(), Mock()), permission=read_hold)
         host.open_guest_backup.assert_not_called()
         proxy.edit.assert_not_called()
         self.assertEqual(records(self.env, MoveRequest).browse(request.number).stands, Stands.WORKING)

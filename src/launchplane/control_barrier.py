@@ -73,14 +73,17 @@ class ControlDoor:
     hostname: str
     port: int = 8780
 
+    @property
+    def closed(self) -> Path:
+        return self.deployment / "private/release-status/closed"
+
     def barrier(self, host: ContainerHost, proxy: TraefikProxy, generation: str) -> ControlWriteBarrier:
-        closed = self.deployment / "private/release-status/closed"
         identity = loopback_proxy(host, proxy)
 
         def protected_door() -> Door:
             return nginx_door(self.hostname, self.port) if loopback_proxy(host, proxy) == identity else Door.FAILED
 
-        return ControlWriteBarrier(host, closed, generation, protected_door)
+        return ControlWriteBarrier(host, self.closed, generation, protected_door)
 
 
 def loopback_proxy(host: ContainerHost, proxy: TraefikProxy) -> str:

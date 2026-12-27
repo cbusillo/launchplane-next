@@ -1253,7 +1253,8 @@ class Lanes:
             return
         if result.outcome is steps.Outcome.BACKGROUND_SERVICE_FAILED and barrier.receipt() is not None:
             problem = result.error or "The control worker failed to start."
-            raise RefreshWaiting(f"The control site is still in maintenance. {problem}", "Control administrator")
+            reason = f"The control site is still in maintenance. {problem}"
+            raise RefreshWaiting(reason, "Control administrator")
         if result.outcome not in (steps.Outcome.SWITCHED, steps.Outcome.PUBLIC_CHECK_FAILED):
             return
         returned = result.outcome is steps.Outcome.PUBLIC_CHECK_FAILED

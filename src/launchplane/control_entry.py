@@ -1,0 +1,280 @@
+import argparse
+import json
+import re
+import shlex
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from socket import gethostname
+from typing import Final
+
+import docker
+from docker.errors import DockerException
+from pydantic import BaseModel, JsonValue, TypeAdapter
+
+from launchplane.act import Cancelled, CouldNotPutBack, Lanes, NeedsOperator, RefreshWaiting, Scope, Stopped, Waiting
+from launchplane.container_host import ContainerHost
+from launchplane.control_barrier import ControlDoor, loopback_proxy
+from launchplane.control_handoff import ControlHandoff, FinishedControlMove, PendingControlMove
+from launchplane.control_move import ControlResult
+from launchplane.control_release import PRODUCT, save_control_file
+from launchplane.docker_answers import ContainerHostError
+from launchplane.guest_backup import GuestBackup, GuestBinding
+from launchplane.instance import InstanceState, LaneReading, RunningInstance, Verdict, web_address_of
+from launchplane.judge import is_loaded_as_written
+from launchplane.odoo import SERVER
+from launchplane.proxy import PROXY_NAME, ProxyError, TraefikProxy
+from launchplane.secret_boundary import cleaned
+from launchplane.steps import MoveResult, Outcome, PutBack
+from launchplane.telling import Witness
+from launchplane.worker import NOT_A_SUCCESS
+
+DEPLOYMENT: Final = Path("/control")
+LANE: Final = (PRODUCT, "production")
+ADDRESS: Final = web_address_of(*LANE)
+STATE: Final = DEPLOYMENT / "private/control-release.json"
+REPLY: Final = "CONTROL-REQUEST "
+
+
+class Publication(BaseModel, extra="forbid", frozen=True):
+    revision: str
+    run: int
+    attempt: int
+    build: str
+
+
+class ControlPermission(BaseModel, extra="forbid", frozen=True):
+    refusal: str | None
+    cancelled: bool
+
+
+@dataclass(frozen=True)
+class InstalledControl:
+    host: ContainerHost
+    proxy: TraefikProxy
+    door: ControlDoor
+
+    def serving(self) -> RunningInstance:
+        found = self.read_lane()
+        active = found.active
+        if self.door.closed.exists() or not is_loaded_as_written(found.route) or found.route.in_maintenance or active is None:
+            reason = "The control proxy has no confirmed serving instance. Resume the existing release."
+            raise Waiting(reason)
+        if active.state is not InstanceState.RUNNING or active.other_image:
+            reason = "The serving control image could not be verified."
+            raise NeedsOperator(reason)
+        return active
+
+    def read_lane(self) -> LaneReading:
+        return Lanes(self.host, self.proxy).read(Scope(lane=LANE, storage=False)).lane(*LANE)
+
+    def request(self, container: str, action: str, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        data = json.dumps(payload)
+        code = (
+            "import json\nfrom odoo.addons.launchplane.control_request import host_request\n"
+            "from launchplane.act import RefreshWaiting, Stopped\nfrom launchplane.record import Refused\n"
+            "try:\n"
+            f"    value = host_request(env, {action!r}, json.loads({data!r}))\n"
+            "    env.cr.commit()\n"
+            "    reply = {'value': value}\n"
+            "except RefreshWaiting as error:\n"
+            "    reply = {'why': str(error), 'actor': error.actor}\n"
+            "except (Refused, Stopped) as error:\n"
+            "    reply = {'why': str(error)}\n"
+            f"print({REPLY!r} + json.dumps(reply))\n"
+        )
+        command = shlex.join([SERVER, "shell", "--no-http", "--log-level=error"])
+        process = self.host.run_in(container, ["sh", "-ec", f"printf %s {shlex.quote(code)} | {command}"])
+        matches = [line.removeprefix(REPLY) for line in process.output.splitlines() if line.startswith(REPLY)]
+        if not process.succeeded or len(matches) != 1:
+            reason = "The serving Odoo process could not confirm its control release request."
+            raise Waiting(reason)
+        reply = TypeAdapter(dict[str, JsonValue]).validate_json(matches[0])
+        if why := reply.get("why"):
+            if actor := reply.get("actor"):
+                raise RefreshWaiting(str(why), str(actor))
+            raise Stopped(str(why))
+        return TypeAdapter(dict[str, JsonValue]).validate_python(reply["value"])
+
+    def clean(self, value: str) -> str:
+        return cleaned(value, self.host.secrets_seen())
+
+
+def check_publication(host: ContainerHost, publication: Publication) -> None:
+    image = host.client.images.get(publication.build)
+    expected = {
+        "org.opencontainers.image.revision": publication.revision,
+        "launchplane.run-id": str(publication.run),
+        "launchplane.run-attempt": str(publication.attempt),
+    }
+    if not expected.items() <= image.labels.items():
+        reason = "The candidate image does not match the qualified publication."
+        raise Stopped(reason)
+
+
+def prepare(control: InstalledControl, publication: Publication, serving_revision: str) -> None:
+    if STATE.exists():
+        reason = "The control site already has a release to resume."
+        raise Stopped(reason)
+    original = control.serving()
+    container = control.host.find_container(original.container)
+    image = container.image if container is not None else None
+    if image is None or image.labels.get("org.opencontainers.image.revision") != serving_revision:
+        reason = "The working control build changed after qualification."
+        raise Stopped(reason)
+    check_publication(control.host, publication)
+    original_facts: dict[str, JsonValue] = original.model_dump(mode="json")
+    original_facts.update(settings_revision=original.settings_revision, size_mark=original.size_mark, events=original.events)
+    payload: dict[str, JsonValue] = {
+        "original": original_facts,
+        "build": publication.build,
+        "run": publication.run,
+        "working_image": image.id,
+        "hostname": control.door.hostname,
+    }
+    received = control.request(original.container, "begin", payload)
+    handoff = ControlHandoff.model_validate(received)
+    save_control_file(STATE, handoff.model_dump_json())
+
+
+def backup_binding() -> GuestBackup:
+    executor = DEPLOYMENT / "executor-tls"
+    details = executor / "control"
+    binding = GuestBinding.model_validate_json((details / "guest.json").read_bytes())
+    if binding.hostname != gethostname():
+        reason = "The outside backup binding names a different control guest."
+        raise Stopped(reason)
+    guest = GuestBackup.connect(
+        binding.origin, binding.node, binding.storage, binding.vmid, executor / "proxmox.token", details / "proxmox-ca.pem"
+    )
+    guest.check_guest(binding.hostname)
+    return guest
+
+
+def terminal_stop(control: InstalledControl, pending: PendingControlMove, error: Stopped | Cancelled) -> None:
+    handoff = pending.handoff
+    active = control.serving()
+    verdict = control.proxy.gate.verdict(ADDRESS, handoff.generation).verdict
+    expected = Verdict.ABANDONED if isinstance(error, Cancelled) else Verdict.NONE
+    if verdict is not expected or (active.build, active.recovery_key) != (handoff.original.build, handoff.original.recovery_key):
+        raise error
+    result = MoveResult(
+        product=PRODUCT,
+        lane="production",
+        build=handoff.build,
+        web_address=ADDRESS,
+        outcome=Outcome.NOT_UPDATED if isinstance(error, Cancelled) else Outcome.CHECK_FAILED,
+        container_receiving_visitors=active.container,
+        data_set=active.data_set,
+        error=control.clean(str(error)),
+    )
+    pending.save(handoff.model_copy(update={"finished": FinishedControlMove(result)}))
+
+
+def resume(control: InstalledControl) -> int:
+    pending = PendingControlMove(STATE, control.clean)
+    handoff = pending.handoff
+    control.host.connect_guest_backup = backup_binding
+    lanes = Lanes(control.host, control.proxy, lambda _product: handoff.description, control_door=control.door)
+    cancelled = False
+
+    def permission(generation: str) -> str | None:
+        nonlocal cancelled
+        reply = control.request(handoff.original.container, "permission", {"generation": generation})
+        decision = ControlPermission.model_validate(reply)
+        cancelled = decision.cancelled
+        if cancelled and lanes.abandon(*LANE, generation) is None:
+            raise Cancelled(PutBack())
+        return decision.refusal
+
+    witness = Witness(cancel_asked=lambda: cancelled)
+    try:
+        result, verdict = pending.move(lanes, witness, permission=permission)
+    except Waiting as error:
+        try:
+            serving = control.serving()
+            actor = error.actor if isinstance(error, RefreshWaiting) else "Control administrator"
+            control.request(
+                serving.container, "wait", {"generation": handoff.generation, "reason": control.clean(str(error)), "actor": actor}
+            )
+        except Stopped, ContainerHostError, ProxyError:
+            pass
+        raise
+    except (Stopped, Cancelled) as error:
+        terminal_stop(control, pending, error)
+        result, verdict = pending.move(lanes, witness, permission=permission)
+    serving = control.serving()
+    value = control.request(
+        serving.container,
+        "finish",
+        {
+            "generation": handoff.generation,
+            "result": TypeAdapter(ControlResult).dump_python(result, mode="json"),
+            "verdict": verdict,
+        },
+    )
+    STATE.unlink()
+    sys.stdout.write(f"Control release request {value['request']}: {result.move.outcome}.\n")
+    return int(result.move.outcome in NOT_A_SUCCESS)
+
+
+def installed_control(host: ContainerHost) -> InstalledControl:
+    proxy = host.find_container(PROXY_NAME)
+    if proxy is None:
+        reason = "Adopt the control site on its private loopback route before releasing it."
+        raise Stopped(reason)
+    bindings = proxy.attrs["HostConfig"]["PortBindings"]
+    [port] = bindings["443/tcp"]
+    private = TraefikProxy.on_control(host, int(port["HostPort"]))
+    loopback_proxy(host, private)
+    settings = TypeAdapter(dict[str, JsonValue]).validate_json((DEPLOYMENT / "private/production-sign-in.json").read_bytes())
+    hostname = str(settings["web_base_url"]).removeprefix("https://")
+    return InstalledControl(host, private, ControlDoor(DEPLOYMENT, hostname))
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Prepare or resume a qualified release of the local control site.")
+    commands = parser.add_subparsers(dest="action", required=True)
+    stage = commands.add_parser("prepare")
+    stage.add_argument("serving")
+    stage.add_argument("revision")
+    stage.add_argument("run", type=int)
+    stage.add_argument("attempt", type=int)
+    stage.add_argument("build")
+    commands.add_parser("resume")
+    args = parser.parse_args()
+    if args.action == "resume" and not STATE.exists():
+        return
+    host = ContainerHost(
+        docker.DockerClient(base_url="unix:///var/run/docker.sock"), "/var/run/docker.sock", storage_root="/srv/launchplane/data"
+    )
+    try:
+        control = installed_control(host)
+        if args.action == "prepare":
+            publication = Publication(revision=args.revision, run=args.run, attempt=args.attempt, build=args.build)
+            if not re.fullmatch(r"[0-9a-f]{40}", publication.revision):
+                reason = "Supply the full qualified control revision."
+                raise Stopped(reason)
+            prepare(control, publication, args.serving)
+        else:
+            raise SystemExit(resume(control))
+    except RefreshWaiting as error:
+        sys.stderr.write(f"{cleaned(str(error), host.secrets_seen())} Next actor is {error.actor}.\n")
+        raise SystemExit(75) from None
+    except NeedsOperator as error:
+        reason = cleaned(str(error), host.secrets_seen())
+        message = f"{reason} Next actor is the control administrator."
+        raise SystemExit(message) from None
+    except Waiting as error:
+        sys.stderr.write(f"{cleaned(str(error), host.secrets_seen())} Next actor is Launchplane.\n")
+        raise SystemExit(75) from None
+    except (Stopped, CouldNotPutBack, ContainerHostError, ProxyError, DockerException, OSError, ValueError) as error:
+        reason = cleaned(str(error), host.secrets_seen())
+        message = f"{reason} Next actor is the control administrator."
+        raise SystemExit(message) from None
+    finally:
+        host.close()
+
+
+if __name__ == "__main__":
+    main()
