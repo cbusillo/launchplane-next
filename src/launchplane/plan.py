@@ -550,7 +550,7 @@ def in_service(move: Move) -> Action | Stop | None:
 # The background service of the instance that serves: started where the product has one, watched while it comes up,
 # and replaced when it is anything else that is wrong.
 def background_service_step(judged: Judgement, start: StartBackgroundService, done: tuple[Event, ...]) -> Action | Stop | None:
-    if judged.installed_control:
+    if judged.control_roles is not None:
         return control_background_step(judged, start, done)
     own = next((part for part in judged.lane.background_services if part.instance == start.instance), None)
     name = background_service_container_of(start.instance)
@@ -568,13 +568,13 @@ def background_service_step(judged: Judgement, start: StartBackgroundService, do
 
 
 def control_background_step(judged: Judgement, start: StartBackgroundService, done: tuple[Event, ...]) -> Action | Stop | None:
-    name = background_service_container_of(start.instance)
+    names = [control_background_name(start.instance, role) for role in BACKGROUND_ROLES]
     for event in done:
-        if isinstance(event, BackgroundServiceRefused) and event.container == name:
+        if isinstance(event, BackgroundServiceRefused) and event.container in names:
             return Stop(event.report)
     by_name = {part.container: part for part in judged.lane.background_services if part.instance == start.instance}
-    for role in BACKGROUND_ROLES:
-        part = by_name.get(control_background_name(start.instance, role))
+    for name in names:
+        part = by_name.get(name)
         if part is None:
             return start
         if step := check_background_service(judged, part, start in done):
@@ -592,9 +592,7 @@ def check_background_service(judged: Judgement, part: RunningBackgroundService, 
 
 def jobs_require_service(move: Move, serving: RunningInstance) -> bool:
     # Adoption can only reopen the same site. Its jobs stop with it even after an interrupted start.
-    if (move.first_production and move.placed_data) or not (
-        move.judged.installed_control or move.product.has_production_jobs(move.lane.lane)
-    ):
+    if (move.first_production and move.placed_data) or not move.judged.requires_production_services(move.product):
         return False
     name = background_service_container_of(serving.container)
     return (
@@ -659,9 +657,7 @@ def finish(move: Move, serving: RunningInstance) -> Step[MoveResult] | CannotPut
     )
     step = background_service_step(judged, start, done)
     if isinstance(step, Stop):
-        if move.gate.verdict is Verdict.COMMITTED and not (
-            judged.installed_control or move.product.has_production_jobs(move.lane.lane)
-        ):
+        if move.gate.verdict is Verdict.COMMITTED and not judged.requires_production_services(move.product):
             return Stop(f"The background service did not stay up: {step.reason}")
         return old_part_step(move, serving.container) or Done(
             move.answer(outcome=Outcome.BACKGROUND_SERVICE_FAILED, error=step.reason)

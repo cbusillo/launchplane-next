@@ -1,12 +1,15 @@
-from typing import Literal
+from collections.abc import Mapping
+from pathlib import PurePosixPath
+from typing import Final, Literal
 
 from pydantic import BaseModel, Field
 
 from launchplane.instance import Mount, background_service_container_of
+from launchplane.odoo import FILES_PATH
 
 type ControlRoleName = Literal["odoo", "worker", "reader"]
 
-DATA_MOUNTS = {"/etc/odoo.conf", "/var/run/postgresql", "/volumes/data"}
+REPLACED_MOUNTS: Final = {"/etc/odoo.conf", "/var/run/postgresql"}
 BACKGROUND_ROLES: tuple[ControlRoleName, ...] = ("worker", "reader")
 
 
@@ -27,6 +30,9 @@ class ComposeName(BaseModel):
 
 class ComposeHealth(BaseModel):
     test: list[str]
+    interval: str
+    timeout: str
+    retries: int
 
 
 class ComposeRole(BaseModel):
@@ -43,12 +49,18 @@ class ComposeControlServices(BaseModel):
     reader: ComposeRole
 
 
-class ControlRole(BaseModel):
-    environment: dict[str, str] = Field(repr=False)
+class ControlRoleScope(BaseModel, frozen=True):
     mounts: tuple[Mount, ...]
     networks: tuple[str, ...]
+
+
+type ControlScopes = Mapping[ControlRoleName, ControlRoleScope]
+
+
+class ControlRole(ControlRoleScope, frozen=True):
+    environment: dict[str, str] = Field(repr=False)
     restart: Literal["on-failure", "unless-stopped"]
-    healthcheck: tuple[str, ...] = ()
+    healthcheck: ComposeHealth | None = None
 
 
 class ControlRoles(BaseModel):
@@ -67,9 +79,17 @@ class ControlRoles(BaseModel):
                     read_only=mount.read_only,
                 )
                 for mount in service.volumes
-                if mount.target not in DATA_MOUNTS
+                if mount.target not in REPLACED_MOUNTS and not PurePosixPath(mount.target).is_relative_to(FILES_PATH)
             ),
             networks=tuple(self.networks[key].name for key in service.networks),
             restart=service.restart,
-            healthcheck=tuple(service.healthcheck.test) if service.healthcheck else (),
+            healthcheck=service.healthcheck,
         )
+
+    def scopes(self) -> ControlScopes:
+        names: tuple[ControlRoleName, ...] = ("odoo", *BACKGROUND_ROLES)
+        scopes: dict[ControlRoleName, ControlRoleScope] = {}
+        for name in names:
+            role = self.role(name)
+            scopes[name] = ControlRoleScope(mounts=role.mounts, networks=role.networks)
+        return scopes

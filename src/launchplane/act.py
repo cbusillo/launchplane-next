@@ -14,7 +14,7 @@ from launchplane.backup import BackupFacts, Snapshot
 from launchplane.container_host import ContainerHost, PartStopped
 from launchplane.control_barrier import BarrierBusy, BarrierReceipt, BarrierUnproven, ControlDoor, ControlWriteBarrier, DoorNotOpen
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
-from launchplane.control_roles import ControlRoles
+from launchplane.control_roles import ControlScopes
 from launchplane.data_set import Ask, psql_command
 from launchplane.docker_answers import CommandResult, ContainerHostError, ContainerHostRefused, observing
 from launchplane.gate import ALREADY, LOST, GateAddressTaken, GateRouteChanged
@@ -2056,9 +2056,10 @@ class Lanes:
 
         return read_lane, judge_lane
 
-    def control_roles_for(self, product: str, lane: str) -> ControlRoles | None:
+    def control_roles_for(self, product: str, lane: str) -> ControlScopes | None:
         if (product, lane) == (CONTROL_PRODUCT, "production") and isinstance(self.host, ContainerHost):
-            return self.host.control_roles
+            roles = self.host.control_roles
+            return roles.scopes() if roles is not None else None
         return None
 
     @staticmethod

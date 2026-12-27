@@ -231,7 +231,7 @@ def bring_back(
             f"the web address still shows the back soon page: {'; '.join(problems)}. {changes_so_far(done)} "
             "Beginning maintenance again stops what was started."
         )
-    deferred_jobs = product.has_production_jobs(lane.lane)
+    deferred_jobs = judged.requires_production_services(product)
     background = None if deferred_jobs else background_service_step(judged, done)
     return (
         background

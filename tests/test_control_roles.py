@@ -3,6 +3,7 @@ import secrets
 import shutil
 import subprocess
 from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -10,12 +11,32 @@ import pytest
 
 from launchplane.container_host import ContainerHost
 from launchplane.control_release import PRODUCT
-from launchplane.control_roles import ControlRoles, control_background_name
-from launchplane.instance import DataSetUse, InstanceState, LaneBuild, LaneReading, LaneRoute, RunningBackgroundService
-from launchplane.judge import Condition, Judgement, Work
+from launchplane.control_roles import (
+    BACKGROUND_ROLES,
+    ComposeHealth,
+    ControlRoles,
+    ControlRoleScope,
+    ControlScopes,
+    control_background_name,
+)
+from launchplane.docker_answers import CommandResult
+from launchplane.instance import (
+    LANE_NETWORK,
+    DataSetUse,
+    InstanceState,
+    LaneBuild,
+    LaneReading,
+    LaneRoute,
+    LoadedRoute,
+    RouteStatus,
+    RunningBackgroundService,
+    RunningInstance,
+    WrittenRoute,
+)
+from launchplane.judge import Condition, Judgement, Kind, Work, judge
 from launchplane.plan import background_service_step
 from launchplane.product import Product
-from launchplane.steps import StartBackgroundService
+from launchplane.steps import BackgroundServiceRefused, StartBackgroundService, Stop
 
 OPERATIONS = "/run/launchplane-operations"
 EXECUTOR = "/run/launchplane/executor-tls"
@@ -23,7 +44,8 @@ GUEST_ACCESS = "/run/launchplane/guest-access"
 PRODUCTION_SETTINGS = "/run/launchplane/production-settings"
 
 
-def test_the_shared_move_preserves_the_installed_control_role_access() -> None:
+@pytest.mark.parametrize("data_compose", ["production/default-control-data.yaml", "production/control-data.yaml"])
+def test_the_shared_move_preserves_the_installed_control_role_access(data_compose: str) -> None:
     docker = shutil.which("docker")
     if docker is None:
         pytest.skip("requires Docker Compose to render the installed control roles")
@@ -44,7 +66,7 @@ def test_the_shared_move_preserves_the_installed_control_role_access() -> None:
             "json",
         ],
         cwd=deployment,
-        env=os.environ | {"LAUNCHPLANE_DOOR_CONFIG": "fixture", "LAUNCHPLANE_CONTROL_DATA_COMPOSE": ""},
+        env=os.environ | {"LAUNCHPLANE_DOOR_CONFIG": "fixture", "LAUNCHPLANE_CONTROL_DATA_COMPOSE": data_compose},
         capture_output=True,
         check=True,
         text=True,
@@ -85,7 +107,8 @@ def test_the_shared_move_preserves_the_installed_control_role_access() -> None:
     assert "lane_worker" in reader.command and "--host-operations" in reader.command
     assert worker.restart == profile.services.worker.restart
     for role in (web, worker, reader):
-        assert set(role.volumes.values()) == {"/volumes/data"}
+        [data] = role.volumes.values()
+        assert not any(Path(mount.path).is_relative_to(data) for mount in role.scoped_mounts)
         assert not any(mount.path.endswith("docker.sock") for mount in role.scoped_mounts)
     web_mounts, worker_mounts, reader_mounts = (
         {mount.path: mount for mount in role.scoped_mounts} for role in (web, worker, reader)
@@ -119,9 +142,43 @@ def test_the_control_move_starts_a_missing_host_reader_even_when_its_worker_runs
     )
     reader = worker.model_copy(update={"container": control_background_name(instance, "reader")})
     lane = LaneReading(PRODUCT, "production", LaneRoute(None, None), background_services=(worker,))
-    judged = Judgement(lane, Work.MOVE, Condition.UNDER_WAY, (), {}, installed_control=True)
+    scopes = dict.fromkeys(BACKGROUND_ROLES, ControlRoleScope(mounts=(), networks=()))
+    judged = Judgement(lane, Work.MOVE, Condition.UNDER_WAY, (), {}, control_roles=scopes)
     start = StartBackgroundService(target, instance, None, (), None)
 
     assert background_service_step(judged, start, ()) == start
     both = replace(judged, lane=replace(lane, background_services=(reader, worker)))
     assert background_service_step(both, start, ()) is None
+    failure = BackgroundServiceRefused(reader.container, "The host reader could not start.")
+    refused = background_service_step(both, start, (failure,))
+    assert isinstance(refused, Stop)
+    assert refused.reason == failure.report
+
+
+def test_the_adopted_control_web_may_only_use_its_installed_outside_network() -> None:
+    scope = ControlRoleScope(mounts=(), networks=("installed-control",))
+    web = RunningInstance(
+        product=PRODUCT,
+        lane="production",
+        build="control:fixture",
+        container="control-web",
+        state=InstanceState.RUNNING,
+        networks=(LANE_NETWORK, *scope.networks),
+    )
+    route = LaneRoute(LoadedRoute(web.container, RouteStatus.ENABLED), WrittenRoute(web.container, datetime.now(UTC)))
+    networks = {LANE_NETWORK: True, "installed-control": False, "outside": False}
+    lane = LaneReading(PRODUCT, "production", route, instances=(web,), network_quiet=networks)
+    scopes: ControlScopes = {"odoo": scope}
+
+    assert not judge(lane, Product(), Work.MOVE, control_roles=scopes).of_kind(Kind.MISPLACED)
+    other = web.model_copy(update={"networks": (*web.networks, "outside")})
+    assert judge(replace(lane, instances=(other,)), Product(), Work.MOVE, control_roles=scopes).of_kind(Kind.MISPLACED)
+
+
+def test_a_control_reader_can_finish_loading_before_its_health_check_passes() -> None:
+    host = ContainerHost(Mock(), "fixture", sleep=Mock(), storage_root="")
+    check = ComposeHealth(test=["CMD", "read-socket"], interval="2s", timeout="3s", retries=3)
+    answers = [CommandResult(exit_code=1, output="still loading"), CommandResult(exit_code=0, output="")]
+    with patch.object(host, "run_in", side_effect=answers) as probe:
+        host.await_control_role("control-reader", "reader", check)
+    assert probe.call_count == len(answers)

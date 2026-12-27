@@ -28,7 +28,7 @@ from requests.exceptions import RequestException
 
 from launchplane.backup import BackupFacts
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
-from launchplane.control_roles import BACKGROUND_ROLES, ControlRoleName, ControlRoles, control_background_name
+from launchplane.control_roles import BACKGROUND_ROLES, ComposeHealth, ControlRoleName, ControlRoles, control_background_name
 from launchplane.data_set import (
     CLIENT_PASSWORD_VARIABLE,
     DATA_PATH,
@@ -1450,11 +1450,19 @@ class ContainerHost:
                 check = self.control_roles.role(role).healthcheck
                 if part is None or part.status != "running" or part.attrs["Image"] != web.attrs["Image"]:
                     raise ContainerHostRefused(f"The control {role} has not joined the serving build.")
-                if len(check) < 2 or check[0] not in ("CMD", "CMD-SHELL"):
-                    raise ContainerHostRefused(f"The installed control {role} has no health check.")
-                command = ["sh", "-ec", check[1]] if check[0] == "CMD-SHELL" else list(check[1:])
-                if not self.run_in(name, command).succeeded:
-                    raise ContainerHostRefused(f"The control {role} did not pass its installed health check.")
+                self.await_control_role(name, role, check)
+
+    def await_control_role(self, name: str, role: ControlRoleName, check: ComposeHealth | None) -> None:
+        if check is None or len(check.test) < 2 or check.test[0] not in ("CMD", "CMD-SHELL"):
+            raise ContainerHostRefused(f"The installed control {role} has no health check.")
+        command = ["sh", "-ec", check.test[1]] if check.test[0] == "CMD-SHELL" else check.test[1:]
+        interval = float(check.interval.removesuffix("s"))
+        for attempt in range(check.retries):
+            if attempt:
+                self.sleep(interval)
+            if self.run_in(name, ["timeout", check.timeout, *command]).succeeded:
+                return
+        raise ContainerHostRefused(f"The control {role} did not pass its installed health check.")
 
     def options_for_odoo_jobs(
         self, target: LaneBuild, name: str, use: DataSetUse, generation: str | None, command: list[str], jobs: OdooJobs
