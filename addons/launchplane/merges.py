@@ -593,7 +593,7 @@ def run(env: api.Environment, product: str, number: int, head: str = "", reason:
         try:
             fixture = fixture_for(product, source)
         except MergeRefused as error:
-            return waiting(f"The Client approved this change. {error}" if review else str(error))
+            return waiting(f"The Client approved version {str(review.head)[:12]}. {error}" if review else str(error))
         with env.registry.cursor() as journal, fixture_host(fixture) as host:
             return run_merge(env(cr=journal), host, row.ids[0], source, number, head, reason, review)
     except MergeRefused as error:

@@ -177,7 +177,7 @@ class TestMerges(TransactionCase):
                 self.request.session.uid = self.admin.ids[0]
                 after = merges.run(admin, str(product.name), CHANGE.number, HEAD)
                 self.assertEqual(after.status, HTTPStatus.CONFLICT)
-                self.assertEqual("The Client approved" in after.reason, approve)
+                self.assertEqual(HEAD[:12] in after.reason, approve)
         self.host.merge.assert_not_called()
         shop_host.merge.assert_not_called()
 
