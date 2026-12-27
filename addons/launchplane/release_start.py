@@ -17,7 +17,7 @@ from launchplane.running import InstanceAnswer
 from .home import LaneCheck, observe
 from .hosts import lane_host
 from .inventory import InventoryUnavailable, read_from_host
-from .merges import client_note, note_title
+from .merges import client_note, first_line
 from .moves import admit_request
 from .people import visible_products
 from .recovery import (
@@ -74,7 +74,7 @@ def read_live(product: Product) -> LiveVersion:
 
 
 def summarize(changes: tuple[MergedChange, ...]) -> str:
-    titles = [note_title(client_note(change.body)) or note_title(change.title) for change in changes]
+    titles = [first_line(client_note(change.body, keep_links=True)) or first_line(change.title) for change in changes]
     seen = [title for title in titles if not title.casefold().startswith(NOTHING_TO_TEST)]
     text = "\n".join(seen) or ("Behind-the-scenes work only." if titles else "No description.")
     return text if len(text) <= REVIEW_LIMIT else text[:REVIEW_LIMIT].rpartition("\n")[0]

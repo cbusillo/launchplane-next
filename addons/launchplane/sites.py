@@ -30,7 +30,7 @@ from .home import (
     release_title,
     same_target,
 )
-from .merges import first_change
+from .merges import note_title
 from .models import data_health
 from .moves import Moves
 from .operations import OperationsUnavailable, Reply, call_operation
@@ -377,9 +377,9 @@ class SiteUpdate(models.Model):
                 row.site_note = "Resize" if plan.memory_mib else "Restart"
                 continue
             row.site_title = recovery.version_date(job.sudo())
-            note = release_title(recovery.version_source(job.sudo())) if director else first_change(str(job.release_changes or ""))
+            note = release_title(recovery.version_source(job.sudo())) if director else note_title(str(job.release_changes or ""))
             if review := row._open_review():
-                note = first_change(str(review.changes)) or note
+                note = note_title(str(review.changes)) or note
             if row["rollback_to_id"]:
                 note = f"Back to {note or f'the {row.site_title} version'}"
             elif job.sudo()["settings_source_id"]:
