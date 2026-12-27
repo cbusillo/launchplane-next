@@ -10,14 +10,16 @@ from odoo.tests import HttpCase, new_test_user  # pyright: ignore[reportUnknownV
 from odoo.tools.misc import hash_sign  # pyright: ignore[reportUnknownVariableType]
 from requests import Response
 
+from launchplane.git_host import MergedChange
 from launchplane.judge import Work
 from launchplane.public_check import Outcome
 from launchplane.record import Stands
 
-from .. import client_bar, requests
+from .. import client_bar, release_start, requests
 from ..reports import Product
 from ..requests import MoveRequest, records
 from ..reviews import ReleaseReview
+from ..sites import describe_update
 from .test_release_reviews import BASELINE, BUILD, ODOO_DESCRIPTION
 
 TESTING = "https://testing.bikes.example"
@@ -113,6 +115,36 @@ class TestClientBar(HttpCase):
             [change["text"] for change in answer.json()["changes"]],
             ["Each part shows which bikes it fits.", "Search parts by bike.", "-10% on clearance."],
         )
+
+    def test_a_change_leads_to_its_page_and_every_list_says_the_same_words(self) -> None:
+        notes = (
+            "[Each part shows which bikes it fits.](/odoo/parts)",
+            "Search parts by [bike](/odoo/parts-by-bike).",
+            "Clear alerts with the new command (/clear).",
+        )
+        merged = tuple(MergedChange(title="", body=f"## Client test notes\nClient change: {note}") for note in notes)
+        self.review.changes = release_start.summarize(merged)
+        self.assertEqual(
+            self._shown()["changes"],
+            [
+                {"text": "Each part shows which bikes it fits.", "path": "/odoo/parts"},
+                {"text": "Search parts by bike.", "path": "/odoo/parts-by-bike"},
+                {"text": "Clear alerts with the new command (/clear).", "path": None},
+            ],
+        )
+        said = [change["text"] for change in self._shown()["changes"]]
+        director = describe_update({"run": "1", "changes": self.review.changes}).splitlines()
+        self.assertEqual(len(director), len(said))
+        for line, words in zip(director, said, strict=True):
+            self.assertTrue(line.endswith(words), line)
+        landing = urlsplit(self._open(self.client, f"/release-reviews/{self.review.id}/testing").headers["Location"])
+        self.assertEqual(parse_qs(landing.fragment)["to"], ["/odoo/parts"])
+
+    def test_only_a_page_on_the_same_site_becomes_a_link(self) -> None:
+        for place in ("https://elsewhere.example/parts", "//elsewhere.example", "/\\elsewhere.example", "javascript:alert(1)"):
+            with self.subTest(place=place):
+                self.review.changes = f"[New parts page]({place})"
+                self.assertIsNone(self._shown()["changes"][0]["path"])
 
     def test_each_button_opens_its_own_window_for_the_asked_client_only(self) -> None:
         shown = self._shown()

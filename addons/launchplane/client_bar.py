@@ -1,6 +1,5 @@
 """What a Client's own Testing site may show about one release. It reads only: every decision stays on Launchplane."""
 
-import re
 from binascii import Error as NotBase64
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
@@ -18,9 +17,10 @@ from launchplane.record import Stands
 from .backup_work import never_switched
 from .controllers import current, json_response
 from .home import fresh_observation, latest_public_checks, production_targets, same_target
-from .merges import without_form_words
+from .merges import read_changes
 from .release_reviews import (
     ANSWERS,
+    address_note,
     browser_session,
     is_serving_release,
     render_review,
@@ -39,7 +39,6 @@ PASS_LIFE: Final = timedelta(days=16)
 ANSWER_VERSION: Final = 1
 # The public check runs every 30 seconds, so a finished release gets a few chances to be seen answering.
 CONFIRMING: Final = timedelta(minutes=2)
-LIST_MARKER: Final = re.compile(r"^\s*[-*•]\s+")
 ENDED: Final[tuple[str, None]] = ("ended", None)
 SAYS: Final = {
     "ready": "New version ready",
@@ -112,8 +111,7 @@ def release_stage(review: ReleaseReview) -> tuple[str, datetime | None]:
 
 
 def list_changes(review: ReleaseReview) -> list[dict[str, str | None]]:
-    lines = (LIST_MARKER.sub("", line).strip() for line in without_form_words(str(review.changes)).splitlines())
-    return [{"text": line, "path": None} for line in lines if line]
+    return [change._asdict() for change in read_changes(f"{review.changes}\n{address_note(review)}")]
 
 
 def reader_origin(review: ReleaseReview) -> str:
