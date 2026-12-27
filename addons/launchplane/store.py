@@ -20,8 +20,8 @@ from launchplane.act import DATA_UPDATE_EXIT, NeedsOperator, ReleaseRecoveryWait
 from launchplane.adoption import Adoption
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.container_host import position_at_switch
+from launchplane.control_release import CONTROL_ACTOR, RELEASES_ITSELF, is_control
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
-from launchplane.control_release import RELEASES_ITSELF, is_control
 from launchplane.docker_answers import inventory_time_left
 from launchplane.git_host import GitHostError, NotABuild
 from launchplane.host_backup import BackupRefusal
@@ -67,7 +67,7 @@ from launchplane.record import (
 from launchplane.secret_boundary import JsonValue
 from launchplane.sizing import SIZE_SETTING, Size
 from launchplane.steps import Command, Initialize, Outcome, PutBack, Sent, Stop
-from launchplane.telling import PREVIOUS_RESTART_EXHAUSTED, REFRESH_CHECK_FAILED, REFRESH_CHECK_PASSED, UPDATE_DATA_LINE, named
+from launchplane.telling import PREVIOUS_RESTART_EXHAUSTED, UPDATE_DATA_LINE, named
 from launchplane.updating import MODULE_UPDATE_SUFFIX, NOT_FINISHED
 from launchplane.worker import SECONDS_BEFORE_TAKING_UP_AGAIN
 from launchplane.workflow import Publisher
@@ -448,6 +448,10 @@ def active_lane_request_domain(product: str, lane: str) -> fields.Domain:
     return fields.Domain(unfinished) & LANE_WORK
 
 
+def is_host_control_request(row: MoveRequest) -> bool:
+    return (row.product, row.lane, row.work, row.asked_by) == (CONTROL_PRODUCT, "production", Work.MOVE, CONTROL_ACTOR)
+
+
 def check_event_requests(active: MoveRequest) -> None:
     if any(not automatic_request(row) for row in active):
         raise Refused("Waiting for the existing human or release-bound lane request.")
@@ -687,8 +691,7 @@ class RequestStore:
             if not row or row.replica_problem or not self.matches_testing(row, proof):
                 raise Refused("The tested backup could not be confirmed for this acceptance.")
             backup_id = row.id
-        settings = self.production_lane_settings(env, proof.registration, serving=serving)
-        description = self.with_production_private_settings(description.with_lane_size(settings), settings)
+        description = self.with_production_release_settings(env, proof.registration, description, serving=serving)
         if isinstance(proof, AdoptionInvitation) and (
             not description.odoo or not description.database or proof.adoption.settings != description.settings_revision
         ):
@@ -700,6 +703,12 @@ class RequestStore:
             "invited_at": proof.invited_at.astimezone(UTC).replace(tzinfo=None),
             "accepted_description": description.model_dump(mode="json"),
         }
+
+    def with_production_release_settings(
+        self, env: api.Environment, registration: int, description: Product, *, serving: MoveRequest | None = None
+    ) -> Product:
+        settings = self.production_lane_settings(env, registration, serving=serving)
+        return self.with_production_private_settings(description.with_lane_size(settings), settings)
 
     @staticmethod
     def production_lane_settings(
@@ -1146,7 +1155,15 @@ class RequestStore:
     def release_permission(self, generation: str, *, starting: bool = True) -> str | None:
         with self.transaction() as env:
             row = records(env, MoveRequest).search([("generation", "=", generation)], limit=1)
-            refusal = self.check_release(row)
+            if is_host_control_request(row):
+                review_lock(row["product_id"])
+                refusal = (
+                    "This control release already ended."
+                    if row.stands in ENDED
+                    else self.control_standing_refusal(row["product_id"])
+                )
+            else:
+                refusal = self.check_release(row)
             if refusal or not starting or self.owns_closed_site(row):
                 return refusal
             hotfix = not row["rollback_of_id"] and row["release_review_id"].temporary_hotfix
@@ -1180,6 +1197,12 @@ class RequestStore:
         if row.stands == Stands.REPLACED:
             return "A newer accepted release replaced this request."
         return self.address_refusal(release, product) or self.review_refusal(product, review)
+
+    @staticmethod
+    def control_standing_refusal(product: ProductRecord) -> str | None:
+        if not has_standing_acceptance(product):
+            return "This request needs the Director's standing acceptance for Launchplane."
+        return None
 
     @staticmethod
     def address_refusal(release: AcceptedRelease, product: ProductRecord) -> str | None:
@@ -1554,32 +1577,6 @@ class RequestStore:
 
         return self.keep(asked, by, digest, build, source, verified_product_id, release_client=release_client, agent=agent)
 
-    def invitation_copy_failed(self, product: int | None, build: str | None) -> bool:
-        if not product or not build:
-            return False
-        with self.transaction() as env:
-            failure = REFRESH_CHECK_FAILED + build
-            result = (
-                records(env, EventRecord)
-                .sudo()
-                .search(
-                    [
-                        ("attempt_id.request_id.product_id", "=", product),
-                        ("attempt_id.request_id.work", "=", Work.REFRESH),
-                        "|",
-                        ("saved_did", "in", [failure, REFRESH_CHECK_PASSED + build]),
-                        "&",
-                        "&",
-                        ("attempt_id.request_id.build", "=", build),
-                        ("saved_did", "=like", f"{UPDATE_DATA_LINE}%"),
-                        ("saved_error", "=like", f"{DATA_UPDATE_EXIT}%"),
-                    ],
-                    order="id desc",
-                    limit=1,
-                )
-            )
-            return bool(result.saved_error)
-
     def invitation_refresh(
         self, env: api.Environment, asked: Asked, registration: int, *, re_request_release: bool = False
     ) -> dict[str, JsonValue]:
@@ -1588,14 +1585,13 @@ class RequestStore:
         if lane.hold_since:
             resume = "request the release again" if re_request_release else "request a testing refresh"
             return {"waiting": f"Staff testing. Clear the hold and {resume}.", "next_actor": "Tester"}
-        # A release must own its refresh so that a Seat cannot cancel its proof.
+        # A refresh somebody already asked for serves the release too, and stays theirs.
         pending = records(env, MoveRequest).search(
             [
                 ("product_id", "=", registration),
                 ("lane", "=", "testing"),
                 ("work", "=", Work.REFRESH),
                 ("build", "in", [asked.build, False]),
-                ("agent_move", "=", False),
                 ("stands", "in", ["waiting", "working"]),
             ],
             limit=1,
@@ -1607,9 +1603,7 @@ class RequestStore:
                 "next_actor": str(pending.next_actor or "Lane worker"),
             }
         self.gate.refuse(*said(asked))
-        request = self.keep(
-            asked, SUPERUSER_ID, key_digest(uuid4().hex), asked.build, None, registration, transaction=env, invitation=True
-        )
+        request = self.keep(asked, SUPERUSER_ID, key_digest(uuid4().hex), asked.build, None, registration, transaction=env)
         return {
             "refresh": request.id,
             "waiting": f"Testing needs a verified backup restore before its invitation. Refresh request {request.id}.",
@@ -1629,7 +1623,6 @@ class RequestStore:
         release_client: int | None = None,
         agent: bool = False,
         event: EventAdmission | None = None,
-        invitation: bool = False,
     ) -> Request:
         observation = self.observe_event(asked, verified_product_id, event) if event is not None else None
         with nullcontext(transaction) if transaction is not None else self.transaction() as env:
@@ -1670,7 +1663,6 @@ class RequestStore:
             matching = active.filtered(
                 lambda r: (
                     r["product_id"] == product
-                    and (not invitation or not r.agent_move)
                     and (not copy_work or r["asked_by_id"].id == by)
                     and (picked is None or (r.testing_settings_move and (r["applied_settings"] or {}) == picked))
                     and r.stands in ("working", "waiting")
@@ -1864,7 +1856,7 @@ class RequestStore:
             rows = records(env, MoveRequest).search(unfinished, order="id")
             now = datetime.now(UTC).replace(tzinfo=None)
             heads = [next_on_lane(lane) for lane in rows.grouped(lambda r: (r.product, r.lane)).values()]
-            ready = [row for row in heads if self.ready_for_turn(row, now)]
+            ready = [row for row in heads if not is_host_control_request(row) and self.ready_for_turn(row, now)]
             ready.sort(key=lambda row: (row.retry_at or row["create_date"], row.id))
             return [as_request(row) for row in ready]
 
@@ -1901,7 +1893,7 @@ class RequestStore:
     def take_up(self, request: int) -> Taken | None:
         with self.transaction() as env:
             row = records(env, MoveRequest).browse(request)
-            if another_production_request_goes_first(row):
+            if is_host_control_request(row) or another_production_request_goes_first(row):
                 return None
             waiting_for = None
             if row.agent_move and row.stands == Stands.WAITING:
@@ -2153,11 +2145,8 @@ class RequestStore:
     def record_replica(self, product: int, snapshot: Snapshot) -> None:
         with self.transaction() as env:
             backups = records(env, Backup)
-            row = self.backup_record(backups, product, snapshot)
-            if not row:
+            if not self.backup_record(backups, product, snapshot):
                 backups.create(receipt(product, snapshot))
-            elif not row.restore_failed and snapshot.received and BackupFacts.model_validate(row["facts"]) == snapshot.facts:
-                row.replica_problem = False
 
     def restore_failed(self, product: int, snapshot: Snapshot) -> bool:
         with self.transaction() as env:
@@ -2212,7 +2201,7 @@ class RequestStore:
                     row.write(
                         {
                             "replica_problem": problem,
-                            "restore_failed": row.restore_failed or restore_failed,
+                            "restore_failed": restore_failed,
                             "checked_at": datetime.now(UTC).replace(tzinfo=None),
                         }
                     )
@@ -2286,11 +2275,7 @@ class RequestStore:
         from .release_reviews import plan_opening, save_opening, tell_hotfix_client
 
         build = (answer or {}).get("build")
-        opening = (
-            plan_opening(self, attempt, build, decided, unavailable=(answer or {}).get("outcome") == Outcome.REFRESH_UNAVAILABLE)
-            if stands == Stands.DONE and isinstance(build, str)
-            else None
-        )
+        opening = plan_opening(self, attempt, build, decided) if stands == Stands.DONE and isinstance(build, str) else None
         with self.open_attempt(attempt, release_lock=opening is not None, release_commit=decided == Verdict.COMMITTED) as row:
             request: MoveRequest = row["request_id"]
             if (

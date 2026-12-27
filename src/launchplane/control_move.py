@@ -1,9 +1,9 @@
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from functools import partial
 
 from launchplane.act import (
     Lanes,
-    NeedsOperator,
     RefreshWaiting,
     ReleaseBackupRecovery,
     Scope,
@@ -19,12 +19,12 @@ from launchplane.backup import BackupFacts, Snapshot
 from launchplane.container_host import ContainerHost
 from launchplane.control_release import PRODUCT
 from launchplane.docker_answers import ContainerHostError
-from launchplane.guest_backup import GuestBackup, GuestBackupError, GuestBackupTaskFailed, GuestBackupUnavailable
+from launchplane.guest_backup import GuestBackup, GuestBackupError, GuestBackupTaskFailed
 from launchplane.host_backup import BackupRefusal
-from launchplane.instance import LaneBuild, LaneRoute, RunningInstance, new_generation, web_address_of
+from launchplane.instance import LaneBuild, LaneRoute, RunningInstance, Verdict, new_generation, web_address_of
 from launchplane.judge import is_loaded_as_written
 from launchplane.product import Product
-from launchplane.steps import MoveResult, Outcome, VerifyReleaseBackup
+from launchplane.steps import MoveResult, VerifyReleaseBackup
 from launchplane.telling import Witness
 
 
@@ -34,6 +34,7 @@ class ControlBackupState:
     capture: str | None = None
     refusal: BackupRefusal | None = None
     reopened: bool = False
+    archive: Snapshot | None = None
 
 
 @dataclass(frozen=True)
@@ -48,7 +49,6 @@ class ControlRelease:
     original: RunningInstance
     original_product: Product
     registration: int
-    release_permission: Callable[[], str | None]
 
 
 @dataclass(frozen=True)
@@ -84,15 +84,20 @@ def control_backup_facts(lanes: Lanes, release: ControlRelease, witness: Witness
     )
 
 
-def check_open_control(lanes: Lanes, release: ControlRelease, route: LaneRoute, check: Callable[..., None]) -> None:
+def check_open_control(
+    release: ControlRelease,
+    route: LaneRoute,
+    check_backup: Callable[..., None],
+    check_permission: Callable[[], None],
+) -> None:
     if not is_loaded_as_written(route) or route.sends_visitors_to is None:
         reason = "Waiting for the control proxy to confirm which instance is serving."
         raise Waiting(reason)
     if route.sends_visitors_to != release.original.container:
         reason = "The installed control release changed before maintenance."
         raise Stopped(reason)
-    lanes.require_release_close(release.release_permission())
-    check(before_close=True)
+    check_permission()
+    check_backup(before_close=True)
 
 
 def move_control_release(
@@ -100,10 +105,16 @@ def move_control_release(
     release: ControlRelease,
     witness: Witness,
     protection: ControlBackup,
+    *,
+    permission: Callable[[str], str | None] | None,
 ) -> ControlResult:
+    address = web_address_of(PRODUCT, "production")
+    verdict = lanes.gate(witness).verdict(address, witness.generation).verdict
+    if verdict is Verdict.NONE:
+        lanes.require_control_permission(permission)
     backup = protection.state
     facts = control_backup_facts(lanes, release, witness, backup)
-    archive: Snapshot | None = None
+    route = lanes.proxy.read().route_of(address)
 
     def save(state: ControlBackupState) -> None:
         nonlocal backup
@@ -111,25 +122,22 @@ def move_control_release(
         backup = state
 
     def check() -> None:
-        nonlocal archive
-        archive = check_control_backup(lanes, facts, lambda: backup.task, lambda task: save(replace(backup, task=task)))
+        archive = check_control_backup(lanes, facts, route, lambda: backup.task, lambda task: save(replace(backup, task=task)))
+        save(replace(backup, archive=archive))
 
     def save_wait(
         refusal: BackupRefusal | None, *, reopened: bool = False, resuming: bool = False, discard_capture: bool = False
     ) -> None:
         state = replace(backup, refusal=refusal, reopened=reopened and not resuming)
         if discard_capture:
-            state = replace(state, task=None, capture=new_generation())
+            state = replace(state, task=None, capture=new_generation(), archive=None)
         save(state)
 
     recovery = ReleaseBackupRecovery(backup.refusal, backup.reopened, save_wait)
     check_once = release_backup_check(check, save_wait)
-    address = web_address_of(PRODUCT, "production")
-    verdict = lanes.gate(witness).verdict(address, witness.generation).verdict
-    route = lanes.proxy.read().route_of(address)
     recovering = recovery.pending(route, verdict, witness, check_once)
     if recovering is None and release_can_start(route, verdict, witness):
-        check_open_control(lanes, release, route, check_once)
+        check_open_control(release, route, check_once, partial(lanes.check_release_close, witness.generation, permission))
 
     def verify(step: VerifyReleaseBackup) -> None:
         if step.facts != facts:
@@ -138,38 +146,30 @@ def move_control_release(
         check_once()
         recovery.verified(switching=step.switching)
 
-    previous_permission = lanes.release_start
-    lanes.release_start = lambda _generation: release.release_permission()
-    try:
-        with recover_deferred_backup(lanes, release.target, release.original.container, witness, recovery):
-            result = lanes.move_with_backup(
-                release.target,
-                witness.generation,
-                witness.attempt,
-                witness,
-                recover_first=witness.attempt > 1,
-                backup=(release.registration, verify),
-                check_host_backup=check_once,
-                recover_backup=recovering,
-                backup_capture=facts.capture,
-                save_deferral=save_wait,
-                release_reopening=recovery.reopening,
-                resume_backup=recovery.resume if recovery.reopened else None,
-                original=release.original_product,
-                original_instance=release.original,
-            )
-    finally:
-        lanes.release_start = previous_permission
-
-    if archive is None and result.outcome in (Outcome.SWITCHED, Outcome.PUBLIC_CHECK_FAILED):
-        archive = completed_archive(lanes, facts)
-    return ControlResult(result, archive)
+    with recover_deferred_backup(lanes, release.target, release.original.container, witness, recovery):
+        result = lanes.move_with_backup(
+            release.target,
+            witness.generation,
+            witness.attempt,
+            witness,
+            recover_first=witness.attempt > 1,
+            backup=(release.registration, verify),
+            check_host_backup=check_once,
+            recover_backup=recovering,
+            backup_capture=facts.capture,
+            save_deferral=save_wait,
+            release_reopening=recovery.reopening,
+            resume_backup=recovery.resume if recovery.reopened else None,
+            original=release.original_product,
+            original_instance=release.original,
+            control_permission=permission,
+        )
+    return ControlResult(result, backup.archive)
 
 
 def check_control_backup(
-    lanes: Lanes, facts: BackupFacts, read_task: Callable[[], str | None], record_task: Callable[[str], None]
+    lanes: Lanes, facts: BackupFacts, route: LaneRoute, read_task: Callable[[], str | None], record_task: Callable[[str], None]
 ) -> Snapshot:
-    route = lanes.proxy.read().route_of(web_address_of(PRODUCT, "production"))
     closed = route.in_maintenance
     site_state = "Production is closed." if closed else "Production still serves."
     try:
@@ -191,18 +191,3 @@ def bound_control_guest(lanes: Lanes) -> GuestBackup:
     if isinstance(lanes.host, ContainerHost):
         guest.bind_data_volume(lanes.host.lane_storage().filesystem())
     return guest
-
-
-def completed_archive(lanes: Lanes, facts: BackupFacts) -> Snapshot:
-    try:
-        observed = bound_control_guest(lanes).release_archive(facts)
-    except GuestBackupUnavailable as error:
-        reason = f"The move finished. Waiting to read the exact release archive: {error}"
-        raise RefreshWaiting(reason, "Storage operator") from error
-    except (ContainerHostError, GuestBackupError, OSError) as error:
-        reason = f"The move finished. The exact release archive could not be read: {error}"
-        raise NeedsOperator(reason) from error
-    if observed is None:
-        reason = "The move finished. The checked archive for its release record could not be confirmed."
-        raise NeedsOperator(reason)
-    return observed
