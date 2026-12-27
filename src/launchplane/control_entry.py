@@ -36,7 +36,16 @@ ADDRESS: Final = web_address_of(*LANE)
 STATE: Final = DEPLOYMENT / "private/control-release.json"
 REPLY: Final = "CONTROL-REQUEST "
 HOST_RETRY: Final = (Waiting, ContainerHostError, ProxyError, *NO_REPLY)
-REQUEST_UNANSWERED: Final = (Stopped, CouldNotPutBack, ContainerHostError, ProxyError, OSError, ValueError, *NO_REPLY)
+REQUEST_UNANSWERED: Final = (
+    BarrierUnproven,
+    Stopped,
+    CouldNotPutBack,
+    ContainerHostError,
+    ProxyError,
+    OSError,
+    ValueError,
+    *NO_REPLY,
+)
 
 
 class Publication(BaseModel, extra="forbid", frozen=True):
@@ -51,7 +60,7 @@ class ControlPermission(BaseModel, extra="forbid", frozen=True):
     cancelled: bool
 
 
-class ControlCancelRequested(Exception):
+class ControlCancelRequestedError(Exception):
     pass
 
 
@@ -231,7 +240,7 @@ def resume(control: InstalledControl) -> int:
         decision = ControlPermission.model_validate(reply)
         if decision.cancelled:
             cancelled = True
-            raise ControlCancelRequested
+            raise ControlCancelRequestedError
         return decision.refusal
 
     witness = Witness(cancel_asked=lambda: cancelled)
@@ -240,12 +249,12 @@ def resume(control: InstalledControl) -> int:
         try:
             try:
                 return pending.move(lanes, witness, permission=permission)
-            except ControlCancelRequested:
+            except ControlCancelRequestedError:
                 return pending.move(lanes, witness, permission=permission)
         except Waiting:
             raise
-        except (Stopped, Cancelled, ContainerHostRefused) as error:
-            terminal_stop(control, pending, error)
+        except (Stopped, Cancelled, ContainerHostRefused) as failure:
+            terminal_stop(control, pending, failure)
             return pending.move(lanes, witness, permission=permission)
 
     try:

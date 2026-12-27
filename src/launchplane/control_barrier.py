@@ -17,6 +17,8 @@ from launchplane.down_alert import TIMEOUT, Door, read_release_status
 from launchplane.instance import InstanceState
 from launchplane.proxy import PRODUCT_HTTPS_PORT, PROXY_NAME, TraefikProxy
 
+TCP_PORTS: Final = range(1, 2**16)
+LOOPBACK_PORT_REQUIRED: Final = "The control proxy and its release probe must use the same loopback-only HTTPS port."
 FENCE: Final = Ask(
     "SET synchronous_commit = on; ALTER DATABASE app WITH ALLOW_CONNECTIONS false;",
     database="postgres",
@@ -133,8 +135,8 @@ def loopback_port(container: Container) -> int:
         raise BarrierUnproven("The control proxy did not report its listening ports.") from error
     if len(ports) != 1:
         raise BarrierUnproven("The control proxy must publish only its private HTTPS listener.")
-    if binding.get("HostIp") != "127.0.0.1" or binding["HostPort"] != str(port) or not 0 < port < 65536:
-        raise BarrierUnproven("The control proxy and its release probe must use the same loopback-only HTTPS port.")
+    if binding.get("HostIp") != "127.0.0.1" or binding["HostPort"] != str(port) or port not in TCP_PORTS:
+        raise BarrierUnproven(LOOPBACK_PORT_REQUIRED)
     return port
 
 
@@ -145,7 +147,7 @@ def loopback_proxy(host: ContainerHost, proxy: TraefikProxy, *, require_running:
         raise BarrierUnproven("The local proxy for the control site's private route could not be identified.")
     port = loopback_port(container)
     if proxy.control_port != port or proxy.direct_origin != f"https://127.0.0.1:{port}":
-        raise BarrierUnproven("The control proxy and its release probe must use the same loopback-only HTTPS port.")
+        raise BarrierUnproven(LOOPBACK_PORT_REQUIRED)
     return identity
 
 

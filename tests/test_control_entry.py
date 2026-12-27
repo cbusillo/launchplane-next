@@ -242,9 +242,11 @@ def test_a_cancel_crossing_writeback_returns_to_the_shared_move_after_an_interru
     pending = Mock()
     control = Mock()
     lost = Timeout("The gate reply was lost.")
+    cancellation_seen: list[bool] = []
 
-    def lose_gate_reply(_lanes: object, witness: Witness, *, permission: object) -> tuple[ControlResult, Verdict]:
-        if not witness.cancel_asked():
+    def lose_gate_reply(_lanes: object, witness: Witness, **_options: object) -> tuple[ControlResult, Verdict]:
+        cancellation_seen.append(witness.cancel_asked())
+        if not cancellation_seen[-1]:
             return ControlResult(move, None), Verdict.NONE
         pending.handoff.model_copy.assert_called_once_with(update={"finished": None})
         pending.save.assert_called_once_with(pending.handoff.model_copy.return_value)
@@ -259,7 +261,7 @@ def test_a_cancel_crossing_writeback_returns_to_the_shared_move_after_an_interru
         pytest.raises(Timeout),
     ):
         control_entry.resume(control)
-    assert pending.move.call_count == 2
+    assert cancellation_seen == [False, True]
     record.assert_called_once_with(control, pending.handoff.generation, lost)
 
 
