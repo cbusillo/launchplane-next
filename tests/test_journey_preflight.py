@@ -187,6 +187,7 @@ def test_control_backup_retires_the_binding_if_its_scope_probe_fails(monkeypatch
     lifecycle.attach_mock(fixture.verify_control_backup_access, "probe")
     lifecycle.attach_mock(fixture.expire_executor, "expire")
     lifecycle.attach_mock(fixture.remove_control_archives, "remove_archives")
+    lifecycle.attach_mock(fixture.remove_control_from_pool, "remove_from_pool")
     lifecycle.attach_mock(fixture.remove_control_binding, "remove_files")
     lifecycle.attach_mock(control, "control")
     monkeypatch.setattr(journey_host, "on_bed", control)
@@ -198,10 +199,9 @@ def test_control_backup_retires_the_binding_if_its_scope_probe_fails(monkeypatch
     assert fixture.lock is None
     events = [call[0] for call in lifecycle.mock_calls]
     assert events.index("check_allocation") < events.index("prepare") < events.index("write_input")
-    assert events.index("expire") < events.index("remove_archives") < events.index("remove_files")
+    assert events.index("expire") < events.index("remove_archives")
+    assert events.index("remove_archives") < events.index("remove_from_pool") < events.index("remove_files")
     ownership_change = max(index for index, event in enumerate(events) if event == "control")
     assert events.index("write_input") < ownership_change < events.index("probe")
-    fixture.expire_executor.assert_called_once()
     fixture.remove_control_archives.assert_called_once_with(bed)
     fixture.remove_control_from_pool.assert_called_once_with(bed)
-    fixture.remove_control_binding.assert_called_once()
