@@ -1364,14 +1364,14 @@ class BedLanes(Lanes):
             return self.accepted_move(target, accepted, witness)
         original = self.store.settings_before_testing_move(generation) if target.lane == "testing" else None
         if target.lane == "testing":
-            if not witness.cancel_asked() and (tested := self.testing_for_release(target, generation)):
+            if not witness.cancel_asked() and (tested := self.proven_testing(target, generation)):
                 return unmoved(tested)
             target = target.model_copy(update={"public_host": self.store.configured_testing_host(target.product)})
         return self.move_with_backup(
             target, generation, attempt, witness, original=original, testing_settings_change=original is not None
         )
 
-    def testing_for_release(self, target: LaneBuild, generation: str) -> LaneReading | None:
+    def proven_testing(self, target: LaneBuild, generation: str) -> LaneReading | None:
         if not self.store.is_release_request(generation):
             return None
         testing = self.read(Scope(lane=(target.product, target.lane), storage=False)).lane(target.product, target.lane)

@@ -4741,13 +4741,13 @@ class TestReleaseReviews(HttpCase):
         failed = self._testing_request(BUILD, requested=False)
         failed.record_end(Stands.FAILED)
         failed.flush_recordset()
-        for refused, wrong in (
+        for refused, fault in (
             (active.model_copy(update={"build": BASELINE}), ""),
             (active.model_copy(update={"generation": str(failed.generation)}), ""),
             (active, "The background service is stopped"),
         ):
-            with self.subTest(refused=refused, wrong=wrong):
-                row, moved = release(refused, wrong)
+            with self.subTest(refused=refused, fault=fault):
+                row, moved = release(refused, fault)
                 moved.assert_not_called()
                 self.assertEqual(row.stands, Stands.FAILED)
                 self.assertNotIn("release_review", cast(dict[str, Any], row["saved_answer"] or {}))
