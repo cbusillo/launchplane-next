@@ -45,6 +45,7 @@ READS: Final = frozenset(
 )
 INVENTORY_FOLDERS_PER_READ: Final = 64
 FOLDER_READS: Final = TypeAdapter(list[FolderRead])
+ODOO_COPY_VOLUME_COUNT: Final = 2
 
 
 @contextmanager
@@ -256,7 +257,7 @@ class Storage:
         if not is_generation(copy.generation):
             raise ContainerHostRefused(f"Invalid generation for the copy of {copy.source}.")
         owner = f"{copy.product}/{copy.lane}"
-        files_part = ("files",) if len(copy.volumes) == 2 else ()
+        files_part = ("files",) if len(copy.volumes) == ODOO_COPY_VOLUME_COUNT else ()
         if copy.release_copy:
             self.overlay("native", copy.source, copy.destination, owner, "database", *files_part)
         else:
