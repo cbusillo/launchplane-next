@@ -74,11 +74,7 @@ class Publisher(BaseHTTPRequestHandler):
                 return
             self.answer({"total_count": 1, "workflow_runs": [run]})
             return
-        attempt = f"{API}/runs/{run['id']}/attempts/{run['run_attempt']}"
-        if uri.path == attempt:
-            self.answer(run)
-            return
-        if uri.path == f"{attempt}/jobs":
+        if uri.path == f"{API}/runs/{run['id']}/attempts/{run['run_attempt']}/jobs":
             digest = candidate["image"].split("@")[1]
             self.answer({"total_count": 1, "jobs": [publishing_job(run, digest)]})
             return

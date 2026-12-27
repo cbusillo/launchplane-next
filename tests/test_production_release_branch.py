@@ -113,18 +113,13 @@ case "$1:$*" in
     compose:"compose ps -aq odoo") echo maintenance; printf '%s\n' "${WEB_IDS-web}" ;;
     inspect:*com.docker.compose.oneoff*) printf '%s\n' "${WEB_IDS-web}" ;;
     run:*)
-        if [[ ${@: -4:1} == "$LAUNCHPLANE_RELEASE_IMAGE" ]]; then
-            [[ ${PUBLISHING_RERUN:-} && ${@: -3} == "$PASSED 42 3" ]]
-            printf '%s\n' "${@: -3:1}" >> "$VISITS"
-            printf '42 3 %s@%s\n' "$LAUNCHPLANE_RELEASE_IMAGE" "$IMAGE"
-            exit 0
-        fi
         printf '%s\n' "${@: -1}" >> "$VISITS"
         if [[ ${LOOKUP_ERROR:-} ]]; then exit 1; fi
         if [[ ${NO_PUBLISHER:-} ]]; then exit 0; fi
         printf '42 3 %s@%s\n' "$LAUNCHPLANE_RELEASE_IMAGE" "$IMAGE"
         ;;
     --config:*)
+        [[ ${@: -1} == "$LAUNCHPLANE_RELEASE_IMAGE@$IMAGE" ]]
         if [[ -n ${MOVE_MARKER_AFTER_PULL:-} ]]; then
             git -C "$LAUNCHPLANE_RELEASE_GIT" update-ref refs/heads/bed-suite-passed "$MOVE_MARKER_AFTER_PULL"
         fi
@@ -287,20 +282,13 @@ printf "LAUNCHPLANE_PRODUCTION_REVISION=%s\n" "$3" > "$LAUNCHPLANE_UPGRADE_DIREC
     (runner.parent / "public-lookup").unlink()
     pinned = main_after_pull == "publishing_rerun"
     if pinned:
-        wrong = f"42 3 ghcr.io/cbusillo/launchplane-next@sha256:{'2' * 64}"
-        git(remote, "update-ref", PASSED, receipt(remote, passed, json.dumps(record), wrong))
-        monkeypatch.setenv("PUBLISHING_RERUN", "1")
-        monkeypatch.setenv("LOOKUP_ERROR", "1")
-        rejected = subprocess.run([release], capture_output=True, check=False)  # noqa: S603
-        assert rejected.returncode != 0
-        assert not selected.exists()
-        (runner.parent / "public-lookup").unlink()
         publication = f"42 3 ghcr.io/cbusillo/launchplane-next@{image}"
         git(remote, "update-ref", PASSED, receipt(remote, passed, json.dumps(record), publication))
+        monkeypatch.setenv("LOOKUP_ERROR", "1")
     future = {"advanced": ahead, "rewritten": outside}.get(main_after_pull, tip)
     monkeypatch.setenv("MAIN_AFTER_PULL", future)
     subprocess.run([release], check=True)  # noqa: S603
-    assert visits.read_text().splitlines() == [passed] * (9 if pinned else 8)
+    assert visits.read_text().splitlines() == [passed] * (7 if pinned else 8)
     assert git(remote, "rev-parse", "main") == future
     if main_after_pull == "rewritten":
         assert not selected.exists()

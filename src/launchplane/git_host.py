@@ -252,15 +252,6 @@ def main_build(client: GitHub[Any], source: Publisher, commit: str) -> Productio
     return production_build(client, source, commit, runs[0])
 
 
-def published_attempt(client: GitHub[Any], source: Publisher, commit: str, run: int, attempt: int) -> ProductionBuild:
-    owner, name = source.repository.split("/")
-    found = client.rest.actions.get_workflow_run_attempt(owner, name, run, attempt).parsed_data
-    if (found.id, found.run_attempt) != (run, attempt):
-        reason = f"The git host returned a different publishing attempt for run {run}, attempt {attempt}."
-        raise NotABuild(reason)
-    return production_build(client, source, commit, found)
-
-
 def public_build(source: Publisher, number: int) -> str:
     owner, name = source.repository.split("/")
     try:
@@ -410,15 +401,10 @@ def public_reader(*, base_url: str | None = None) -> GitHub[Any]:
 
 
 def print_production_build() -> None:
-    repository, image, commit, *selected = sys.argv[1:]
-    source = Publisher(repository, ".github/workflows/ci.yml", image)
+    repository, image, commit = sys.argv[1:]
     try:
         with public_reader() as client:
-            if selected:
-                run, attempt = map(int, selected)
-                build = published_attempt(client, source, commit, run, attempt)
-            else:
-                build = main_build(client, source, commit)
+            build = main_build(client, Publisher(repository, ".github/workflows/ci.yml", image), commit)
     except BuildNotPublished as error:
         sys.stderr.write(f"No verified production image for {commit}. {error}\n")
         return
