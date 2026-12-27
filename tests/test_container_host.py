@@ -881,7 +881,7 @@ def test_slow_storage_round_trips_leave_time_to_read_the_database(
 
 
 def test_rechecking_a_move_reads_the_copy_with_its_source_and_sees_an_owner_change(tmp_path: Path) -> None:
-    def read(_task: str, action: str, _root: str, *details: str) -> str:
+    def run_overlay(_task: str, action: str, _root: str, *details: str) -> str:
         captured = StringIO()
         with redirect_stdout(captured):
             overlay_copy.main([action, str(tmp_path), *details])
@@ -892,7 +892,7 @@ def test_rechecking_a_move_reads_the_copy_with_its_source_and_sees_an_owner_chan
     (tmp_path / "copy").mkdir()
     (tmp_path / "copy" / "parts").write_text("database")
     host = ContainerHost(RecordingDocker().as_client(), "test")
-    trips = Mock(side_effect=read)
+    trips = Mock(side_effect=run_overlay)
     reader = storage.Storage.for_location(str(storage.DATA), trips)
     host.storage = reader
     original_options = reader.volume_options("shop", "testing", "source", "database", fresh=True)
