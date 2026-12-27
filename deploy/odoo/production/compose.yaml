@@ -19,6 +19,8 @@ services:
       service: worker
     environment:
       LAUNCHPLANE_NOTICE_ORIGIN: ${LAUNCHPLANE_PUBLIC_ORIGIN:-}
+    volumes:
+      - ./private/merge-app:/run/launchplane/merge-app:ro
   reader:
     extends:
       file: *control_data

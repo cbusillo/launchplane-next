@@ -203,7 +203,7 @@ def clear_merge(product: str) -> None:
     try:
         on_control(
             f"cd {directory} && if test -s private/merge-fixture/installation-token; then "
-            "docker compose exec -T odoo /venv/bin/python -; fi",
+            "docker compose exec -T worker /venv/bin/python -; fi",
             given=REVOKE,
         )
     finally:

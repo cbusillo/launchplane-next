@@ -1,31 +1,30 @@
 import base64
 import hashlib
 import json
+from functools import partial
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import httpx2
 import pytest
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
 from githubkit import GitHub
 
 from launchplane.git_host import (
     Change,
     GitHostError,
-    MergeFixture,
     MergeHost,
     MergeReadiness,
     MergeRefused,
-    merge_fixture,
+    NoMergeKey,
+    RepositoryIdentity,
+    merge_host,
     review_host,
 )
 
-FIXTURE = MergeFixture.model_validate(
-    {
-        "product": "bed-site",
-        "repository": "fixture/site",
-        "repository_id": 42,
-    }
-)
+FIXTURE = RepositoryIdentity(repository="fixture/site", repository_id=42)
 REPOSITORY = f"/repos/{FIXTURE.repository}"
 BASE = "a" * 40
 
@@ -64,13 +63,6 @@ def test_write_rechecks_the_change_target_and_base_before_sending(target: str, d
     assert calls == ["GET"]
 
 
-def test_a_bed_reads_its_configured_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    (tmp_path / "fixture.json").write_text(FIXTURE.model_dump_json())
-    monkeypatch.setenv("LAUNCHPLANE_MERGE_FIXTURE_DIRECTORY", str(tmp_path))
-    monkeypatch.delenv("PLATFORM_INSTANCE", raising=False)
-    assert merge_fixture() == FIXTURE
-
-
 @pytest.mark.parametrize(
     ("name", "identity", "allowed"),
     (
@@ -97,18 +89,63 @@ def test_fixture_scope_checks_repository_name_and_id(name: str, identity: int, a
     with GitHub(transport=httpx2.MockTransport(respond)) as client:
         host = MergeHost(client, FIXTURE)
         if allowed:
-            host.require_fixture_scope()
+            host.require_own_repository()
         else:
             with pytest.raises(MergeRefused):
-                host.require_fixture_scope()
+                host.require_own_repository()
 
 
-def test_production_refuses_a_configured_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    (tmp_path / "fixture.json").write_text(FIXTURE.model_dump_json())
-    monkeypatch.setenv("LAUNCHPLANE_MERGE_FIXTURE_DIRECTORY", str(tmp_path))
-    monkeypatch.setenv("PLATFORM_INSTANCE", "prod")
-    with pytest.raises(MergeRefused):
-        merge_fixture()
+@pytest.fixture
+def merge_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    (tmp_path / "private-key.pem").write_bytes(key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()))
+    (tmp_path / "app-id").write_text(str(uuid4().int % 10**9))
+    (tmp_path / "installation-id").write_text("12")
+    monkeypatch.setattr("launchplane.git_host.MERGE_APP", tmp_path)
+    monkeypatch.setattr("launchplane.git_host.MERGE_TOKEN", tmp_path / "absent")
+    return tmp_path
+
+
+@pytest.mark.parametrize("installed", [True, False])
+def test_a_merge_asks_for_one_repository_and_never_for_workflow_access(
+    installed: bool, merge_app: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    grants: list[dict[str, Any]] = []
+    refusal = {"message": "The repository is not accessible to the installation.", "documentation_url": "https://docs.github.com"}
+    repository = {
+        "id": FIXTURE.repository_id,
+        "full_name": FIXTURE.repository,
+        "node_id": "fixture",
+        "default_branch": "main",
+        "fork": False,
+        "allow_merge_commit": True,
+    }
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path.endswith("/access_tokens"):
+            grants.append(json.loads(request.content))
+            granted = {"token": "short-lived", "expires_at": "2099-01-01T00:00:00Z"}
+            return httpx2.Response(201, json=granted) if installed else httpx2.Response(422, json=refusal)
+        scope = {"total_count": 1, "repositories": [repository]}
+        return httpx2.Response(200, json=scope if request.url.path == "/installation/repositories" else repository)
+
+    monkeypatch.setattr("launchplane.git_host.GitHub", partial(GitHub, transport=httpx2.MockTransport(respond)))
+    if installed:
+        with merge_host(FIXTURE.repository) as host:
+            assert (host.identity, host.target) == (FIXTURE, "main")
+    else:
+        with pytest.raises(MergeRefused, match=f"can't reach {FIXTURE.repository}"), merge_host(FIXTURE.repository) as host:
+            assert host is None
+    [grant] = grants
+    assert grant["repositories"] == ["site"]
+    assert {name for name, level in grant["permissions"].items() if level == "write"} == {"contents", "pull_requests"}
+    assert "workflows" not in grant["permissions"]
+
+
+def test_without_a_merge_key_nothing_can_merge(merge_app: Path) -> None:
+    (merge_app / "private-key.pem").unlink()
+    with pytest.raises(NoMergeKey), merge_host(FIXTURE.repository) as host:
+        assert host is None
 
 
 def test_a_review_reads_its_repository_with_the_read_only_app_and_keeps_its_identity(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -226,9 +263,9 @@ def test_fixture_scope_rejects_an_installation_token_for_multiple_repositories()
 
     with (
         GitHub(transport=httpx2.MockTransport(respond)) as client,
-        pytest.raises(MergeRefused, match="scoped to this fixture repository alone"),
+        pytest.raises(MergeRefused, match="repository alone"),
     ):
-        MergeHost(client, FIXTURE).require_fixture_scope()
+        MergeHost(client, FIXTURE).require_own_repository()
 
 
 @pytest.mark.parametrize(
@@ -308,6 +345,9 @@ def test_only_the_prs_own_file_changes_survive_a_base_update() -> None:
     with GitHub(transport=httpx2.MockTransport(respond)) as client:
         host = MergeHost(client, FIXTURE)
         assert host.same_change(BASE, head, newer, rebased)
+        assert not host.changes_workflows(BASE, head)
+        files[rebased] = [after, unrelated, blob(".github/workflows/build.yml", b"on: push")]
+        assert host.changes_workflows(newer, rebased)
         for changed in (
             blob("file", b"new \n"),
             blob("file", b"new\0"),
