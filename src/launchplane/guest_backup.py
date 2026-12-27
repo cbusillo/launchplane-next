@@ -53,6 +53,10 @@ class GuestBackupTaskFailed(GuestBackupError):
     pass
 
 
+class GuestArchiveDamaged(GuestBackupError):
+    pass
+
+
 def tar_chunks(chunks: Iterator[bytes]) -> Iterator[bytes]:
     end = b""
     size = 0
@@ -61,7 +65,7 @@ def tar_chunks(chunks: Iterator[bytes]) -> Iterator[bytes]:
         size += len(chunk)
         yield chunk
     if size % 512 or end != bytes(1024):
-        raise GuestBackupError("PBS ended the data-set tar before its closing blocks.")
+        raise GuestArchiveDamaged("PBS ended the data-set tar before its closing blocks.")
 
 
 class GuestTask(BaseModel):
@@ -203,7 +207,7 @@ class GuestBackup:
             if isinstance(name, str) and name in ("root.mpxar.didx", "root.pxar.didx") and entry.get("leaf") in (False, 0):
                 roots.add(name)
         if len(roots) != 1:
-            raise GuestBackupError("PBS did not identify one archived LXC filesystem.")
+            raise GuestArchiveDamaged("PBS did not identify one archived LXC filesystem.")
         [archive_root] = roots
         path = f"/{archive_root}/srv/launchplane/data/{facts.data_set}/plain"
         try:
@@ -220,7 +224,9 @@ class GuestBackup:
                     raise GuestBackupError(f"PBS could not open the backed-up data set (HTTP {response.status_code}).")
                 with ZstdFile(response.raw) as stream:
                     yield tar_chunks(iter(partial(stream.read, 256 * 1024), b""))
-        except (requests.RequestException, OSError, EOFError) as error:
+        except EOFError as error:
+            raise GuestArchiveDamaged("The backed-up data set ends early.") from error
+        except (requests.RequestException, OSError) as error:
             raise GuestBackupError("PBS could not stream the backed-up data set to testing.") from error
 
     def bind_data_volume(self, mounted: str) -> None:

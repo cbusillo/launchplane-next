@@ -50,7 +50,14 @@ from launchplane.container_host import ContainerHost, can_reopen_database
 from launchplane.control_release import RELEASES_ITSELF, is_control
 from launchplane.docker_answers import NO_REPLY, ContainerHostError, ContainerHostRefused, ReplicaDamaged, attempting
 from launchplane.gate import LOST, Answer
-from launchplane.guest_backup import REQUEST_TIMEOUT, GuestBackup, GuestBackupError, GuestBackupTaskFailed, GuestSnapshotPending
+from launchplane.guest_backup import (
+    REQUEST_TIMEOUT,
+    GuestArchiveDamaged,
+    GuestBackup,
+    GuestBackupError,
+    GuestBackupTaskFailed,
+    GuestSnapshotPending,
+)
 from launchplane.host_backup import BackupRefusal
 from launchplane.instance import (
     BACK_SOON,
@@ -341,6 +348,8 @@ class BedLanes(Lanes):
                 raise RefreshWaiting(str(error), "Storage operator") from error
             try:
                 yield guest
+            except GuestArchiveDamaged as error:
+                raise ReplicaDamaged(str(error)) from error
             except GuestBackupError as error:
                 raise RefreshWaiting(str(error), "Storage operator") from error
 

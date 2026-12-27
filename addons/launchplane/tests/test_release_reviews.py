@@ -53,8 +53,8 @@ from launchplane.act import (
 from launchplane.adoption import Adoption, LegacyPart, RestartPolicy
 from launchplane.backup import FRESHNESS, BackupFacts, Snapshot
 from launchplane.container_host import ContainerHost
-from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, DockerVolumeSummary, data_sets_from
-from launchplane.guest_backup import GuestBackup, GuestBackupError, GuestBackupTaskFailed, GuestSnapshotPending
+from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, DockerVolumeSummary, ReplicaDamaged, data_sets_from
+from launchplane.guest_backup import GuestArchiveDamaged, GuestBackup, GuestBackupError, GuestBackupTaskFailed, GuestSnapshotPending
 from launchplane.host_backup import BackupRefusal
 from launchplane.instance import (
     DataSet,
@@ -3873,6 +3873,26 @@ class TestReleaseReviews(HttpCase):
             guest.restorable_archives.return_value = [taken, stale]
             self.assertEqual(lanes.backup_for_refresh(request, witness), taken)
         guest.start_backup.assert_called_once()
+
+    def test_a_damaged_backup_stops_the_refresh_and_an_unanswered_server_only_delays_it(self) -> None:
+        row = self._testing_request(BUILD, refresh=True)
+        request = requests.as_request(row).model_copy(update={"product_id": self.product.ids[0]})
+        lanes = BedLanes(Mock(), Mock(), self.store)
+        action = RestoreDataSet(self.snapshot, str(self.product.name), "testing", "copy", str(row.generation), scrub_odoo_files=True)
+        for error, raised, problem in (
+            (GuestBackupError("PBS did not answer."), RefreshWaiting, False),
+            (GuestArchiveDamaged("The archive has no filesystem."), ReplicaDamaged, True),
+        ):
+            source = Mock(address="production", open=Mock(return_value=nullcontext(Mock())))
+            with (
+                patch.object(self_move.ProductionStorage, "for_product", return_value=source),
+                patch.object(lanes, "require_separate_production"),
+                patch.object(lanes.scratch, "restore_data_set", side_effect=error),
+                patch.object(self.store, "checked_replica") as marked,
+                cast(TestCase, self).assertRaises(raised),
+            ):
+                lanes.restore_refresh_data(request, self.snapshot, action)
+            self.assertEqual(marked.called, problem)
 
     def test_refresh_ends_after_its_own_archive_fails_but_can_use_another_checked_copy(self) -> None:
         request = self.store.admit(Asked(product=self.proof.product, lane="testing", work=Work.REFRESH), self.env.uid, "damaged")
