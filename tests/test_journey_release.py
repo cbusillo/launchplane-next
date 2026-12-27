@@ -12,9 +12,8 @@ from tests.journey_host import BedHost
 def test_journey_rolls_back_to_a_baseline_the_client_accepted(monkeypatch: pytest.MonkeyPatch, odoo: bool) -> None:
     product, baseline, changed = "journey-fixture", "fixture@baseline", "fixture@change"
     api = Mock(spec=JourneyAPI, receipt=Mock())
-    api.request_release.side_effect = [1, 2, 3]
+    api.request_release.side_effect = [11, 2, 3]
     api.wait.side_effect = [
-        {"release_review": {"standing_acceptance": True, "request": 11}},
         {"release_review": {"review": 21}},
         {"release_review": {"review": 22}},
     ]

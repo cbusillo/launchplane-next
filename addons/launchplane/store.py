@@ -90,11 +90,13 @@ from .backups import (
 )
 from .description import product_description
 from .people import can_work_on, is_director, is_seat
-from .provenance import resolve
+from .provenance import resolve, testing_description
 from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, has_client_release, release_hold_revision
 from .reports import Product as ProductRecord
 from .requests import (
+    LANE_WORK,
     PREVIEW,
+    UNOPENED_RELEASE,
     AttemptRecord,
     EventRecord,
     LaneRegistration,
@@ -105,17 +107,29 @@ from .requests import (
     as_request,
     is_disposable_copy_operation,
     is_routine_lane,
+    is_unopened_release,
     readable_links,
     records,
     release_bound,
     wait_fingerprint,
     with_history,
 )
-from .reviews import RELEASE_REJECTED, ReleaseReview, current_review, has_standing_acceptance, review_lock, uses_standing_acceptance
+from .reviews import (
+    RELEASE_REJECTED,
+    ReleaseReview,
+    current_review,
+    has_standing_acceptance,
+    review_lock,
+    uses_standing_acceptance,
+)
 from .status import lane_owners
 
 NO_EARLIER_ACCEPTANCE = "There is no earlier verified release accepted by the current Client."
 KEEPS_HOTFIX = "No earlier release accepted by this Client is left to go back to, so the live site keeps this hotfix."
+
+
+class NoEarlierAcceptance(Refused):
+    pass
 
 
 def lock_request_key(env: api.Environment, digest: str) -> None:
@@ -211,7 +225,10 @@ def protects_release(row: MoveRequest) -> bool:
 def routine_move_wait(env: api.Environment, product: ProductRecord, *, current: MoveRequest | None = None) -> tuple[str, str] | None:
     requests = records(env, MoveRequest)
     active = requests.search(
-        [("product_id", "=", product.id), ("lane", "in", ["testing", "production"]), ("stands", "in", ["waiting", "working"])]
+        fields.Domain(
+            [("product_id", "=", product.id), ("lane", "in", ["testing", "production"]), ("stands", "in", ["waiting", "working"])]
+        )
+        & LANE_WORK
     )
     if current is not None:
         active -= current
@@ -258,7 +275,7 @@ def check_retirement(product: ProductRecord, current: MoveRequest | None = None)
         raise Refused("Only a Prelaunch production lane can be retired.")
     requests = records(env, MoveRequest)
     production = lane_request_domain(product.ids[0], "production")
-    pending = requests.search(production & fields.Domain("stands", "in", [Stands.WAITING, Stands.WORKING]))
+    pending = requests.search(fields.Domain([*production, ("stands", "in", [Stands.WAITING, Stands.WORKING])]) & LANE_WORK)
     if pending != (current or requests.browse()):
         raise Refused("Finish production work before retirement.")
     lane = records(env, LaneRegistration).search([("product_id", "=", product.id), ("name", "=", "production")])
@@ -431,7 +448,8 @@ def preview_update_failed(env: api.Environment, product: int, change: int, build
 
 
 def active_lane_request_domain(product: str, lane: str) -> fields.Domain:
-    return fields.Domain([("product", "=", product), ("lane", "=", lane), ("stands", "in", [Stands.WORKING, Stands.WAITING])])
+    unfinished = [("product", "=", product), ("lane", "=", lane), ("stands", "in", [Stands.WORKING, Stands.WAITING])]
+    return fields.Domain(unfinished) & LANE_WORK
 
 
 def is_host_control_request(row: MoveRequest) -> bool:
@@ -821,7 +839,7 @@ class RequestStore:
             if target.stands == Stands.DONE and review.decision == "accept" and target.build not in unusable:
                 return target
             previous = cls.release_baseline(previous, review, missing_acceptance)
-        raise Refused(missing_acceptance)
+        raise NoEarlierAcceptance(missing_acceptance)
 
     @staticmethod
     def release_baseline(row: MoveRequest, review: ReleaseReview, missing_acceptance: str = NO_EARLIER_ACCEPTANCE) -> MoveRequest:
@@ -833,7 +851,7 @@ class RequestStore:
             or previous.build != review.baseline
             or previous.ids[0] >= row.ids[0]
         ):
-            raise Refused(missing_acceptance)
+            raise NoEarlierAcceptance(missing_acceptance)
         return previous
 
     @classmethod
@@ -841,9 +859,13 @@ class RequestStore:
         cls.check_source(original)
         original = cls.build_origin(original)
         review = cls.review_binding(original)
-        missing = KEEPS_HOTFIX if rejected_hotfix else NO_EARLIER_ACCEPTANCE
-        baseline = cls.release_baseline(original, review, missing)
-        return cls.checked_acceptance(baseline, missing_acceptance=missing, leaving=str(original.build))
+        try:
+            baseline = cls.release_baseline(original, review)
+            return cls.checked_acceptance(baseline, leaving=str(original.build))
+        except NoEarlierAcceptance:
+            if not rejected_hotfix:
+                raise
+            return original.browse()
 
     @staticmethod
     def address_only(review: ReleaseReview) -> bool:
@@ -903,7 +925,7 @@ class RequestStore:
             if not self.matches_host(source["lane_id"]["host_id"].id):
                 raise Refused("Production changed. Check the serving request before changing its settings.")
             if source.search_count(
-                [("product_id", "=", product.id), ("lane", "=", "production"), ("stands", "in", ["waiting", "working"])],
+                [*active_lane_request_domain(name, "production"), ("product_id", "=", product.id)],
                 limit=1,
             ):
                 raise Refused("Production has a request in progress. Ask again after it finishes.")
@@ -1212,38 +1234,79 @@ class RequestStore:
             return "The product no longer declares Odoo."
         return None
 
-    def keep_accepted(self, review: ReleaseReview, proof: ReleaseInvitation, actor: int, *, hold_revision: str = "") -> MoveRequest:
+    def production_lane(self, product: ProductRecord) -> LaneRegistration:
+        lanes = records(product.env, LaneRegistration)
+        lane = lanes.search([("product_id", "=", product.id), ("name", "=", "production")], limit=1)
+        host = self.is_bot(product) and product["host_id"].id
+        return lane or lanes.create({"product_id": product.id, "name": "production", "host_id": host})
+
+    def keep_accepted(
+        self,
+        review: ReleaseReview,
+        proof: ReleaseInvitation,
+        actor: int,
+        *,
+        asked: MoveRequest | None = None,
+        hold_revision: str = "",
+    ) -> MoveRequest:
         env = review.env
         product = self.registration(env, proof.product, proof.registration)
-        model = records(env, MoveRequest)
-        lane = records(env, LaneRegistration).search([("product_id", "=", product.id), ("name", "=", "production")], limit=1)
-        if not lane:
-            lane = records(env, LaneRegistration).create(
-                {
-                    "product_id": product.id,
-                    "name": "production",
-                    "host_id": self.is_bot(product) and product["host_id"].id,
-                }
-            )
-        row = model.create(
-            self.accepted_values(env, proof, self.description(product), serving=review["baseline_id"])
-            | {
-                "product": proof.product,
-                "product_id": product.id,
-                "lane": "production",
-                "lane_id": lane.id,
-                "host_id": self.host_id,
-                "build": proof.build,
-                "work": Work.MOVE.value,
-                "release_review_id": review.id,
-                "hotfix_hold_revision": hold_revision or False,
-                "release_client_id": review["client_id"].id,
-                "asked_by_id": actor,
-                "asked_by": self.gate.clean(env["res.users"].browse(actor)["name"]),
-            }
-        )
+        accepted = self.accepted_values(env, proof, self.description(product), serving=review["baseline_id"]) | {
+            "build": proof.build,
+            "release_review_id": review.id,
+            "hotfix_hold_revision": hold_revision or False,
+            "release_client_id": review["client_id"].id,
+            "asked_by_id": actor,
+            "asked_by": self.gate.clean(env["res.users"].browse(actor)["name"]),
+            "lane_id": self.production_lane(product).id,
+        }
+        if asked:
+            row = asked
+            row.write(accepted | CLEAR_RELEASE_WINDOW | {"retry_at": False, "answer": False})
+        else:
+            place = {"product": proof.product, "product_id": product.id, "lane": "production", "host_id": self.host_id}
+            row = records(env, MoveRequest).create(accepted | place | {"work": Work.MOVE.value})
         self.wait_for_release_hours(row, datetime.now(UTC).replace(tzinfo=None))
         return row
+
+    def ask_for_release(self, product: ProductRecord, asked: Asked, by: int, build: str | None, testing: MoveRequest) -> MoveRequest:
+        from .moves import release_blocker
+        from .release_reviews import opening_refusal
+
+        env = product.env
+        require_idle_testing(testing, asked)
+        lock_lane(env, asked.product, "production")
+        model = records(env, MoveRequest)
+        pending = model.search(active_lane_request_domain(asked.product, "production"), order="id")
+        unopened = model.search(fields.Domain("product_id", "=", product.id) & UNOPENED_RELEASE)
+        lock_requests(pending | unopened)
+        pending = pending.filtered(lambda row: row.stands in (Stands.WAITING, Stands.WORKING))
+        unopened = unopened.filtered(is_unopened_release)
+        wanted = asked.model_copy(update={"lane": "production", "build": build})
+        # A request that something overtook ends by itself, so a new one is never answered with it.
+        same = unopened.filtered(
+            lambda row: as_request(row).asked() == wanted and row["asked_by_id"].id == by and not opening_refusal(row, product)
+        )
+        if same:
+            return same
+        waiting = unopened or pending.filtered(lambda row: row.stands == Stands.WAITING)
+        blocker = waiting[:1] or release_blocker(pending, str(build))
+        if blocker:
+            raise Refused(f"Production is busy. Request the release once request {blocker.id} has finished.")
+        lane = records(env, LaneRegistration).search([("product_id", "=", product.id), ("name", "=", "production")], limit=1)
+        return records(env, MoveRequest).create(
+            wanted.model_dump(mode="json")
+            | {
+                "asked_by_id": by,
+                "release_client_id": product["client_id"].id,
+                "run": str(asked.run) if asked.run is not None else False,
+                "asked_by": self.gate.clean(actor_label(env, by)),
+                "release_production_use": product.production_use,
+                "product_id": product.id,
+                "lane_id": lane.id,
+                "host_id": self.host_id or False,
+            }
+        )
 
     def bind_retry_backup(self, generation: str, proof: InvitationBackup) -> None:
         with self.transaction() as env:
@@ -1259,10 +1322,14 @@ class RequestStore:
             return None
         if row["product_id"] != product:
             raise Refused("This key belongs to a different product registration. Use a new key.")
-        if asked.release_changes and (row["release_client_id"] != product["client_id"] or row["asked_by_id"].id != by):
+        # An accepted release belongs to whoever accepted it. Its review keeps who asked.
+        asker = row["release_review_id"]["asked_by_id"] or row["asked_by_id"]
+        if asked.release_changes and (row["release_client_id"] != product["client_id"] or asker.id != by):
             raise Refused("This key belongs to an earlier release request. Use a new key.")
         kept = as_request(row)
-        if kept.asked().named() != asked.named():
+        # A release is asked for on Testing, and its request can be on Production.
+        wanted = asked.model_copy(update={"lane": kept.lane}) if asked.release_changes else asked
+        if kept.asked().named() != wanted.named():
             raise key_reused(kept)
         return kept
 
@@ -1279,6 +1346,14 @@ class RequestStore:
                 return description.with_testing_settings(settings).with_lane_size(sizing)
             except ValueError as error:
                 raise ProductError(str(error)) from error
+
+    def product_on_testing(self, generation: str) -> Product:
+        with self.transaction() as env:
+            row = records(env, MoveRequest).search([("generation", "=", generation)], limit=1)
+            product = testing_description(self.description(row["product_id"]), row)
+        if not isinstance(product, Product):
+            raise product or MissingProductRegistration("No registration describes the version on Testing.")
+        return product
 
     @staticmethod
     def move_settings(request: MoveRequest) -> dict[str, object]:
@@ -1588,6 +1663,8 @@ class RequestStore:
                 if self.event_attempt(product, asked.lane) != attempt:
                     raise Refused("The lane changed while checking the source event. Waiting to read it again.")
                 check_event(env, product, asked, publication, lane, active)
+            if asked.release_changes and has_standing_acceptance(product):
+                return self.answer(self.ask_for_release(product, asked, by, build, active), digest)
             verified = asked.model_copy(update={"build": build})
             testing_settings_move = self.selects_testing_settings(asked, description, event=event is not None)
             picked = self.testing_move_selection(product, description) if testing_settings_move else None
@@ -1627,9 +1704,13 @@ class RequestStore:
                     testing_selection=picked,
                 )
                 waiting.filtered(lambda r: r["product_id"] == product).replaced_by_id = matching
-            if event is None:
-                records(env, RequestKey).create({"digest": digest, "request_id": matching.id})
-            return as_request(matching)
+            return self.answer(matching, digest)
+
+    @staticmethod
+    def answer(row: MoveRequest, digest: str | None) -> Request:
+        if digest is not None:
+            records(row.env, RequestKey).create({"digest": digest, "request_id": row.id})
+        return as_request(row)
 
     def observe_event(
         self, asked: Asked, product_id: int | None, event: EventAdmission
@@ -1766,6 +1847,8 @@ class RequestStore:
 
     @staticmethod
     def ready_for_turn(row: MoveRequest, now: datetime) -> bool:
+        if is_unopened_release(row):
+            return False
         if row.needs_operator and (row.work == Work.RESTART or row.error == PREVIOUS_RESTART_EXHAUSTED or release_can_retry(row)):
             return False
         if row.needs_operator and failed_to_reopen(row):
@@ -1777,7 +1860,8 @@ class RequestStore:
 
         reconcile_opening(self)
         with self.transaction() as env:
-            rows = records(env, MoveRequest).search([*self.on_host(), ("stands", "in", ["working", "waiting"])], order="id")
+            unfinished = fields.Domain([*self.on_host(), ("stands", "in", ["working", "waiting"])]) & LANE_WORK
+            rows = records(env, MoveRequest).search(unfinished, order="id")
             now = datetime.now(UTC).replace(tzinfo=None)
             heads = [next_on_lane(lane) for lane in rows.grouped(lambda r: (r.product, r.lane)).values()]
             ready = [row for row in heads if not is_host_control_request(row) and self.ready_for_turn(row, now)]

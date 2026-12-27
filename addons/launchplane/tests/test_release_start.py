@@ -153,7 +153,7 @@ class TestReleaseStart(HttpCase):
         return records(self.env, MoveRequest).search([("product_id", "=", product.id), ("run", "=", str(RUN))])
 
     def test_every_press_on_one_offer_lands_on_the_same_release(self) -> None:
-        for product in (self.bot, self.site):
+        for product, lane in ((self.bot, "production"), (self.site, "testing")):
             with self.subTest(product=product.name), self._live(product) as newest:
                 dialog, other_tab = self._open(product), self._open(product)
                 newest.assert_called_with(RequestStore.description(product).publishing_source, 77)
@@ -164,7 +164,7 @@ class TestReleaseStart(HttpCase):
                 self.assertEqual(
                     {(action["res_model"], action["res_id"]) for action in pressed}, {("launchplane.request", release.id)}
                 )
-                self.assertEqual((release.lane, release.work, release.build), ("testing", Work.MOVE, BUILD))
+                self.assertEqual((release.lane, release.work, release.build), (lane, Work.MOVE, BUILD))
                 self.assertEqual(str(release.saved_release_changes).splitlines(), [WHAT_CHANGED, "Faster search"])
                 self.assertEqual(release["asked_by_id"], self.people["admin"])
                 self.assertEqual(release["release_client_id"], product["client_id"])
@@ -204,6 +204,19 @@ class TestReleaseStart(HttpCase):
                     self.assertTrue(dialog["blocked"])
                     self.assertIn("error", self._press(dialog))
         self.assertFalse(self._releases(self.bot))
+
+    def test_the_release_screen_lists_changes_past_the_request_note_limit(self) -> None:
+        detail = "Show a clearer message when the request completes and keep the new result available in the activity log."
+        titles = [f"{number}. {detail}" for number in range(1, 61)]
+        update = replace(UPDATE, changes=tuple(MergedChange(title, "") for title in titles))
+        with self._live(self.site, update):
+            offer = self._top_line(self.site)
+            shown = str(offer["site_update"])
+            self.assertTrue(all(title in shown for title in titles))
+            dialog = self._open(self.site, offer["site_update_seen"])
+            answer = self._press(dialog)
+            self.assertIn("result", answer, answer)
+            self.assertEqual(str(self._releases(self.site).saved_release_changes).splitlines(), titles)
 
     def test_only_a_client_must_know_what_changed_before_a_release_starts(self) -> None:
         with self._live(self.bot, replace(UPDATE, changes=())):
@@ -261,12 +274,6 @@ class TestReleaseStart(HttpCase):
             self.assertEqual(self._top_line(self.bot)["site_update_request"], self._releases(self.bot).id)
             opened = self._call("launchplane.product", "action_update_progress", self.bot.ids[0])["result"]
             self.assertEqual(opened["res_id"], self._releases(self.bot).id)
-
-    def test_the_longest_generated_summary_can_still_be_sent(self) -> None:
-        many = tuple(MergedChange("Longer opening hours " * 5, "") for _ in range(60))
-        with self._live(self.bot, replace(UPDATE, changes=many)):
-            self._press(self._open(self.bot))
-            self.assertTrue(self._releases(self.bot))
 
     def test_a_version_is_named_by_its_date_and_by_its_time_only_beside_another_that_day(self) -> None:
         noon = datetime(2026, 12, 21, 17, tzinfo=UTC).replace(tzinfo=None)
