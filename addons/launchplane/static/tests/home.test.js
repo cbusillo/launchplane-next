@@ -468,3 +468,21 @@ test("Home says nothing about holds when there are none", async () => {
     expect(".lp_home_product").toHaveCount(2);
     expect(":is(.lp_home_held, .lp_home_hold)").toHaveCount(0);
 });
+
+test("Home says who is waiting for the House Assistant and that no seat is listening", async () => {
+    const at = "2026-12-27T21:00:00Z";
+    const lane = { label: "Healthy" };
+    const person = { id: 7, who: "Pat Example", place: "PR #12", since: "2026-12-27T20:52:00Z", url: "https://preview-12.bikes.test/" };
+    const waits = { people: [person], heard: false };
+    onRpc("launchplane.product", "home_wake", () => "");
+    onRpc("launchplane.product", "home_dashboard", () => ({
+        at,
+        rows: [{ id: 1, name: "Bikes", previews: [], preview: lane, testing: lane, production: lane, waits }],
+        questions: null,
+    }));
+    await mountWithCleanup(registry.category("actions").get("launchplane.home"));
+    await advanceFrame();
+    expect(".lp_home_wait a").toHaveText("Pat Example wrote to the House Assistant");
+    expect(".lp_home_wait a").toHaveAttribute("href", person.url);
+    expect(".lp_home_wait span").toHaveText("PR #12 · 8 min ago · No seat is listening");
+});

@@ -5,9 +5,10 @@ import re
 import threading
 import time
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from functools import partial
 from html.parser import HTMLParser
 from importlib.resources import files
 from ipaddress import IPv4Address
@@ -1061,15 +1062,26 @@ class TraefikProxy:
 
         return candidate_page
 
-    def await_steady_http(self, container: str, health_path: str, port: int, *, page: bool = True) -> None:
+    # Beside another check it samples until that check has passed, and its own deadline runs only from then.
+    def await_steady_http(
+        self, container: str, health_path: str, port: int, *, page: bool = True, beside: Future[None] | None = None
+    ) -> None:
         now = self.clock()
         deadline = now + self.check_deadline_seconds
         answering_since: float | None = None
+        waiting = beside is not None
         while True:
-            seconds = max(1, ceil(deadline - now)) if answering_since is None else CHECK_REQUEST_SECONDS
+            if beside is not None and waiting:
+                waiting = not beside.done()
+                if not waiting:
+                    beside.result()
+                now = self.clock()
+                deadline = now + self.check_deadline_seconds
+            quick = waiting or answering_since is not None
+            seconds = CHECK_REQUEST_SECONDS if quick else max(1, ceil(deadline - now))
             result = self.request_instance(container, health_path, port, seconds=seconds)
             now = self.clock()
-            if now >= deadline and (page or not result.succeeded):
+            if not waiting and now >= deadline and (page or not result.succeeded):
                 url = instance_url(container, port) + health_path
                 reason = f"{url} did not reach steady health within {self.check_deadline_seconds:g} s. {result.output}"
                 raise CheckFailed(reason.strip())
@@ -1077,7 +1089,7 @@ class TraefikProxy:
                 answering_since = None
             elif answering_since is None:
                 answering_since = now
-            elif now - answering_since >= self.steady_seconds:
+            elif now - answering_since >= self.steady_seconds and not waiting:
                 if page:
                     self.check_page(container, port, health_path, deadline)
                 return
@@ -1110,6 +1122,17 @@ class TraefikProxy:
         port: int = DEFAULT_HTTP_PORT,
         *,
         updated_copy: bool = False,
+        events: bool = False,
+    ) -> None:
+        check = partial(self.check_page_and_kind, container, health_path, command, port, updated_copy=updated_copy)
+        if not events:
+            check()
+            return
+        with ThreadPoolExecutor(max_workers=1) as checks:
+            self.check_websocket(container, port, beside=checks.submit(check))
+
+    def check_page_and_kind(
+        self, container: str, health_path: str, command: Sequence[str], port: int, *, updated_copy: bool
     ) -> None:
         if command and updated_copy:
             # The update committed before this process started. The registry check needs the copy, not a web response.
@@ -1125,8 +1148,8 @@ class TraefikProxy:
         if not ran.succeeded:
             raise CheckFailed(kind_check_failure(container, ran.output))
 
-    def check_websocket(self, container: str, port: int) -> None:
-        self.await_steady_http(container, "/websocket/health", events_port_for(port), page=False)
+    def check_websocket(self, container: str, port: int, *, beside: Future[None] | None = None) -> None:
+        self.await_steady_http(container, "/websocket/health", events_port_for(port), page=False, beside=beside)
 
     def check_canonical(self, container: str, port: int, website_url: str, *, match_origin: bool) -> None:
         url = urlsplit(website_url)

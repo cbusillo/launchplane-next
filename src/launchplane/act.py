@@ -237,8 +237,8 @@ class Proxy(Protocol):
         port: int = DEFAULT_HTTP_PORT,
         *,
         updated_copy: bool = False,
+        events: bool = False,
     ) -> None: ...
-    def check_websocket(self, container: str, port: int) -> None: ...
     def check_canonical(self, container: str, port: int, website_url: str, *, match_origin: bool) -> None: ...
     def why_control_health_fails(self, web_address: str, container: str) -> PageFailure | None: ...
     def why_web_address_fails(
@@ -2264,10 +2264,13 @@ class Lanes:
                 self.proxy.heartbeat(check.container, check.health_path, check.port, wait=True)
             else:
                 self.proxy.check_instance(
-                    check.container, check.health_path, check.command, check.port, updated_copy=check.first_process
+                    check.container,
+                    check.health_path,
+                    check.command,
+                    check.port,
+                    updated_copy=check.first_process,
+                    events=check.events,
                 )
-            if check.events:
-                self.proxy.check_websocket(check.container, check.port)
             if check.website_url:
                 self.proxy.check_canonical(check.container, check.port, check.website_url, match_origin=check.match_origin)
             if check.first_process and (restarts := self.host.restarts(check.container)):
