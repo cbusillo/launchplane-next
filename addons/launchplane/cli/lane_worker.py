@@ -97,6 +97,7 @@ class LaneWorker(Command):
     @staticmethod
     def serve(database: str, cancelled: Event | None = None) -> bool:
         if TYPE_CHECKING:
+            from ..assistant_waits import run_assistant_looks
             from ..boundary import process_secrets
             from ..event_intake import run_housekeeping, run_testing_updates, run_wakes
             from ..executor import running_executor
@@ -106,6 +107,7 @@ class LaneWorker(Command):
             from ..self_move import BedLanes
             from ..store import RequestStore
         else:
+            from odoo.addons.launchplane.assistant_waits import run_assistant_looks
             from odoo.addons.launchplane.boundary import process_secrets
             from odoo.addons.launchplane.event_intake import run_housekeeping, run_testing_updates, run_wakes
             from odoo.addons.launchplane.executor import running_executor
@@ -136,8 +138,9 @@ class LaneWorker(Command):
                     target=serve_private_settings, args=(registry, stopped), name="private-settings", daemon=True
                 )
                 testing_updates = Thread(target=run_testing_updates, args=(registry, stopped), name="testing-updates", daemon=True)
+                assistant_looks = Thread(target=run_assistant_looks, args=(registry, stopped), name="assistant-looks", daemon=True)
                 processors = (*processors, testing_updates)
-                background = (*processors, public_checks, private_settings)
+                background = (*processors, public_checks, private_settings, assistant_looks)
             start_processors(background, stopped, shutdown)
             workers: dict[int | None, list[Thread]] = {}
             credentials: dict[tuple[int | None, Path], tuple[int, int, int, int] | None] = {}

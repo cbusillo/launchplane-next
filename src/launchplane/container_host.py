@@ -310,10 +310,11 @@ def part_options(target: LaneBuild, container: str, part: Part, networks: list[s
     return RunOptions(target.build, container, labels, {network: [] for network in networks}, command)
 
 
-# Only Testing learns where Launchplane is, so its release bar can never show on the live site.
+# The live site never learns where Launchplane is, so no release bar or House Assistant can call Launchplane from there.
 def site_environment(lane: str) -> dict[str, str]:
-    origin = os.environ.get("LAUNCHPLANE_NOTICE_ORIGIN") if lane == "testing" else None
-    return {SITE_LANE_VARIABLE: site_lane(lane)} | ({LAUNCHPLANE_ORIGIN_VARIABLE: origin} if origin else {})
+    said = site_lane(lane)
+    origin = os.environ.get("LAUNCHPLANE_NOTICE_ORIGIN") if said != "prod" else None
+    return {SITE_LANE_VARIABLE: said} | ({LAUNCHPLANE_ORIGIN_VARIABLE: origin} if origin else {})
 
 
 def on_data_set(options: RunOptions, use: DataSetUse, login: dict[str, str]) -> RunOptions:

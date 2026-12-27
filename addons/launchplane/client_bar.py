@@ -15,7 +15,7 @@ from launchplane.public_check import Outcome, lane_public_host
 from launchplane.record import Stands
 
 from .backup_work import never_switched
-from .controllers import current, json_response
+from .controllers import allow_reader, current, json_response
 from .home import fresh_observation, latest_public_checks, production_targets, same_target
 from .merges import read_changes
 from .release_reviews import (
@@ -135,12 +135,6 @@ def describe_release(review: ReleaseReview, own_origin: str) -> dict[str, Any]:
         "accept": f"{page}/accept" if stage == "ready" else None,
         "reject": f"{page}/reject" if stage == "ready" else None,
     }
-
-
-def allow_reader(response: http.Response, origin: str) -> http.Response:
-    response.headers["Access-Control-Allow-Origin"] = origin
-    response.headers["Vary"] = "Origin"
-    return response
 
 
 class ClientBar(http.Controller):

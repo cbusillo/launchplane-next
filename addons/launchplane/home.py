@@ -40,6 +40,7 @@ from launchplane.telling import CHECK_SAVED_FIELDS
 from launchplane.updating import FAILED_TO_REOPEN
 
 from . import inventory
+from .assistant_waits import product_waits
 from .backup_work import REOPEN_FAILURES, RESTART_FAILURES, release_can_retry
 from .controllers import current as current_request
 from .controllers import product_form_path
@@ -1176,9 +1177,16 @@ class HomeProduct(models.Model):
         look, changed = _changes_since(self.env, products.ids, since)
         incidents = open_incidents(self.env, products.ids)
         holds = product_holds(products)
+        waits = product_waits(products) if is_director_session(self.env) else {}
         return {
             "rows": [
-                row | {"changed": row["id"] in changed, "incidents": incidents.get(row["id"], []), "holds": holds[row["id"]]}
+                row
+                | {
+                    "changed": row["id"] in changed,
+                    "incidents": incidents.get(row["id"], []),
+                    "holds": holds[row["id"]],
+                    "waits": waits.get(row["id"], {}),
+                }
                 for row in home_rows(products, None, Observed(pending=True))
             ],
             "hosts": [host.ids[0] for host in inventory.inventory_hosts(self.env, visible_products(self.env))],

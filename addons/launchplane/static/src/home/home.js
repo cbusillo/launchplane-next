@@ -339,7 +339,7 @@ class Home extends Component {
     get rows() {
         const questions = this.state.questions;
         return this.state.rows.map((saved) => {
-            const { incidents = [], holds = {}, ...row } = this.withReadings(saved);
+            const { incidents = [], holds = {}, waits = {}, ...row } = this.withReadings(saved);
             const previews = (row.previews || []).map((lane) => this.cell(lane, "Preview"));
             const preview = previews.length ? worst(previews) : this.cell(row.preview, "Preview");
             const testing = this.cell(row.testing, "Testing");
@@ -352,6 +352,7 @@ class Home extends Component {
             return {
                 ...row,
                 incidents,
+                waits: (waits.people || []).map((wait) => ({ ...wait, age: humanAge(this.age(wait.since)), heard: waits.heard })),
                 about: [row.kind, row.client].filter(Boolean).join(" · "),
                 holds: Object.entries(holds).map(([lane, text]) => ({ lane, text, place: lane === "testing" ? "Testing" : LIVE })),
                 previews,
@@ -369,7 +370,7 @@ class Home extends Component {
     get dashboard() {
         const rows = this.rows;
         const pinned = rows.filter((row) => rank(row.production) <= 1);
-        const attention = rows.filter((row) => rank(row.state) <= 1 || rank(row.state) === 3 || row.questionCount > 0 || row.incidents.length);
+        const attention = rows.filter((row) => rank(row.state) <= 1 || rank(row.state) === 3 || row.questionCount > 0 || row.incidents.length || row.waits.length);
         attention.sort((a, b) => rank(a.state) - rank(b.state));
         const production = rows.map((row) => row.production);
         const checked = production.filter((cell) => cell.label && !["Not live", "Checking"].includes(cell.label));
