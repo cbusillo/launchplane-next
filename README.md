@@ -144,21 +144,6 @@ If a check fails, leave qualification on hold. Finish any pending recovery first
 
 The Studio advances the protected `bed-suite-passed` branch after the hosted and Studio checks pass. The receipt's first parent is the tested main commit. `bed-suite-pass` accounts for all collected cases, including each allowed fixture skip. `bed-suite-image` names the run, attempt and image digest the Studio verified before the tests. The host pulls that digest and checks those labels. Older full receipts without the image record use the existing lookup by commit. An older count-only receipt, a hand push of a main commit, or an invalid receipt leaves the site open and records the reason in the journal and on `/launchplane/release-status`.
 
-### Start a qualified release on the adopted control host
-
-After [adopting and checking the control lane](docs/copying.md#copying-a-lanes-data), run these commands from `/opt/launchplane-odoo/deploy/odoo`. Finish any pending legacy recovery and disable its timer before enabling the boot service.
-
-```sh
-sudo systemctl disable --now launchplane-production-release.timer
-sudo install -m 0644 production/launchplane-control-move.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now launchplane-control-move.service
-```
-
-When the Studio publishes the full-suite receipt, run `sudo ./production/control-move MAIN_COMMIT` on the adopted guest. Use the full commit ID from the receipt. The command checks the publication, saves the Odoo request and starts the service. The service resumes saved work at boot. Read the result with `journalctl -u launchplane-control-move.service`. To resume a saved request after fixing its reported problem, start that same service.
-
-### Legacy timer during the transition
-
 The timer reads the revision label from the local Odoo service container, even when it is stopped. It ignores one-off commands and requires exactly one service container. The candidate must still be on main and descend from that local revision. After pulling the image, the timer checks the current marker and main again. None of these checks needs the public door or a running Odoo process.
 
 When GitHub has no verified image yet, the timer logs the reason and checks again after 30 seconds, doubling the wait up to five minutes. After GitHub confirms an image, later lookups use the five-minute wait. On a verified new build it pulls the image and archives the host files from the same commit.
@@ -186,6 +171,19 @@ The stopped-container path requires this version of the installed updater. An ol
 For emergency recovery, stop `launchplane-production-release.timer` and let any active release finish or use its pending upgrade recovery. The recorded production revision is in the installed `deploy/odoo/.env`. The first-install command can be rerun from that revision. The existing Compose stack and `upgrade-offline` remain available on the guest. Restoring earlier Live data requires the Director's decision.
 
 If the signed-out write check closes the door, repair the door with the timer stopped. In the upgrade directory named by `offline-backups/activating`, clear `door-rejected` and use its `serving-image` with `./upgrade-offline`. This repeats the signed-out check on the current data.
+
+### Start a qualified release on the adopted control host
+
+After [adopting and checking the control lane](docs/copying.md#copying-a-lanes-data), run these commands from `/opt/launchplane-odoo/deploy/odoo`. Finish any pending legacy recovery and disable its timer before enabling the boot service.
+
+```sh
+sudo systemctl disable --now launchplane-production-release.timer
+sudo install -m 0644 production/launchplane-control-move.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now launchplane-control-move.service
+```
+
+When the Studio publishes the full-suite receipt and starts watching the site, run `sudo ./production/control-move MAIN_COMMIT` on the adopted guest. Use the full commit ID from the receipt. The command checks the publication, saves the Odoo request and starts the service. Once the command reports that the request is saved, the service can resume it at boot. If the command exits before that message, run it again. Read the result with `journalctl -u launchplane-control-move.service`. To resume a saved request after fixing its reported problem, start that same service.
 
 ### Send Down and recovery alerts
 
