@@ -24,12 +24,11 @@ driver_image=$(sed -n 's/^LAUNCHPLANE_ODOO_IMAGE=//p' "$deploy/.env")
 test -n "$driver_image"
 driver=(
     docker run --rm --init --pull never --network host --user root
-    --mount type=bind,source=/var/run/docker.sock,target=/var/run/docker.sock
+    --mount "type=bind,source=/var/run/docker.sock,target=/var/run/docker.sock"
     --mount "type=bind,source=$deploy,target=/control"
     --mount "type=bind,source=$checkout/src,target=/host-source,readonly"
-    --mount "type=bind,source=$checkout/deploy/odoo/production,target=/tool,readonly"
     -e PYTHONPATH=/host-source
-    --entrypoint /venv/bin/python "$driver_image" /tool/run-control-move.py
+    --entrypoint /venv/bin/python "$driver_image" -m launchplane.control_runner
 )
 unit=(systemd-run --quiet --wait --pipe --collect --unit=launchplane-control-move)
 state=$("${driver[@]}" state)

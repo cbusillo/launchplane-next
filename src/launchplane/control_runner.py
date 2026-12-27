@@ -39,9 +39,11 @@ def control_turn() -> Generator[None]:
             flock(release, LOCK_EX | LOCK_NB)
             flock(upgrade, LOCK_EX | LOCK_NB)
         except BlockingIOError:
-            raise NeedsOperator("Another control release or data operation holds the installed control state.") from None
+            reason = "Another control release or data operation holds the installed control state."
+            raise NeedsOperator(reason) from None
         if any((legacy / phase).exists() for phase in ("pending", "activating")):
-            raise NeedsOperator("Finish the installed legacy recovery before using the shared control move.")
+            reason = "Finish the installed legacy recovery before using the shared control move."
+            raise NeedsOperator(reason)
         yield
 
 
@@ -138,8 +140,8 @@ def launch(host: ContainerHost, proxy: TraefikProxy, request: Path, origin: str)
     record = journal.record
     product = record.original_product
     if product.odoo is None:
-        reason = "The adopted control registration must describe its Odoo build."
-        raise NeedsOperator(reason)
+        missing_odoo = "The adopted control registration must describe its Odoo build."
+        raise NeedsOperator(missing_odoo)
     shell = shlex.split(product.odoo.shell)
     lanes = Lanes(host, proxy, lambda _product: product, control_door=ControlDoor(DEPLOYMENT, origin))
 
@@ -180,7 +182,8 @@ def launch(host: ContainerHost, proxy: TraefikProxy, request: Path, origin: str)
 
     number = finish_control_request(lanes, journal, release_permission, publish)
     if journal.record.result is None:
-        raise NeedsOperator("The release record does not identify the result.")
+        missing_result = "The release record does not identify the result."
+        raise NeedsOperator(missing_result)
     move = journal.record.result.move
     sys.stdout.write(f"Control release request {number}: {move.outcome}. Serving {move.container_receiving_visitors}.\n")
     if move.error:
@@ -229,7 +232,8 @@ def main() -> None:
             status = launch(host, proxy, REQUEST, settings["web_base_url"].removeprefix("https://"))
             raise SystemExit(status)
     except RefreshWaiting as error:
-        raise SystemExit(f"{error}\nNext actor is {error.actor}.") from None
+        message = f"{error}\nNext actor is {error.actor}."
+        raise SystemExit(message) from None
     except Stopped as error:
         raise SystemExit(str(error)) from None
     finally:

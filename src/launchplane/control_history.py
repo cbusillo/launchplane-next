@@ -1,13 +1,13 @@
 import json
 import shlex
 import textwrap
-from typing import Any
+from typing import Any, Final
 
 from launchplane.act import NeedsOperator
 from launchplane.container_host import ContainerHost
 from launchplane.instance import RunningInstance
 
-RECEIPT_PREFIX = "LAUNCHPLANE-CONTROL "
+RECEIPT_PREFIX: Final = "LAUNCHPLANE-CONTROL "
 history_script = """
 from odoo import fields
 from launchplane.worker import NOT_A_SUCCESS

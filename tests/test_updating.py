@@ -538,6 +538,23 @@ def host_control_fixture(
     return control, HostControlRelease(target, control.earlier, control.product, 11, held), held, guest
 
 
+def host_control_journal(path: Path, release: HostControlRelease, *, task: str | None = None, attempt: int = 0) -> ControlJournal:
+    request = ControlRecord(
+        generation=GENERATION,
+        revision="a" * 40,
+        publishing_run=22,
+        publishing_attempt=1,
+        target=release.target,
+        original=release.original,
+        original_product=release.original_product,
+        registration=release.registration,
+        backup=ControlBackupState(task=task),
+        attempt=attempt,
+    )
+    path.write_text(request.model_dump_json())
+    return ControlJournal(path)
+
+
 @pytest.mark.parametrize("broken", [False, True])
 def test_host_control_release_uses_the_saved_backup_and_the_shared_move(monkeypatch: pytest.MonkeyPatch, *, broken: bool) -> None:
     control, release, held, guest = host_control_fixture(monkeypatch, broken=broken)
@@ -621,22 +638,9 @@ def test_host_control_release_recovers_a_deferred_seal(
     monkeypatch.setattr(control.proxy.host, "overlay_step", seal)
     reread = Mock()
     monkeypatch.setattr("launchplane.control_journal.sleep", reread)
-    journal = tmp_path / "release.json"
-    journal.write_text(
-        ControlRecord(
-            generation=GENERATION,
-            revision="a" * 40,
-            publishing_run=22,
-            publishing_attempt=1,
-            target=release.target,
-            original=release.original,
-            original_product=release.original_product,
-            registration=release.registration,
-            attempt=1,
-        ).model_dump_json()
-    )
+    journal = host_control_journal(tmp_path / "release.json", release, attempt=1)
     with pytest.raises(HostBackupWaiting) as deferred:
-        move_control_release(control.lanes, release, ControlJournal(journal).witness(), ControlBackup(saved, record))
+        move_control_release(control.lanes, release, journal.witness(), ControlBackup(saved, record))
 
     reread.assert_called_once()
     assert deferred.value.recovered
@@ -686,17 +690,7 @@ def test_the_host_release_result_survives_a_lost_reply_from_the_record_writer(
 
     guest.start_backup.side_effect = start_backup
     path = tmp_path / "release.json"
-    request = ControlRecord(
-        generation=GENERATION,
-        revision="a" * 40,
-        publishing_run=22,
-        publishing_attempt=1,
-        target=release.target,
-        original=release.original,
-        original_product=release.original_product,
-        registration=release.registration,
-    )
-    path.write_text(request.model_dump_json())
+    journal = host_control_journal(path, release)
     reported: list[ControlRecord] = []
 
     def lose_reply(record: ControlRecord) -> int:
@@ -704,7 +698,7 @@ def test_the_host_release_result_survives_a_lost_reply_from_the_record_writer(
         raise LaunchplaneKilled
 
     with pytest.raises(LaunchplaneKilled):
-        finish_control_request(control.lanes, ControlJournal(path), held, lose_reply)
+        finish_control_request(control.lanes, journal, held, lose_reply)
 
     recovered = ControlJournal(path)
     assert recovered.record.original.settings_revision == release.original.settings_revision
@@ -712,8 +706,9 @@ def test_the_host_release_result_survives_a_lost_reply_from_the_record_writer(
     assert recovered.record.result.move.outcome is Outcome.SWITCHED
     assert recovered.record.result.archive is not None
     assert recovered.record.events
-    report = Mock(return_value=91)
-    assert finish_control_request(control.lanes, recovered, held, report) == 91
+    number = 91
+    report = Mock(return_value=number)
+    assert finish_control_request(control.lanes, recovered, held, report) == number
     report.assert_called_once_with(reported[0])
     guest.start_backup.assert_called_once()
 
@@ -721,24 +716,14 @@ def test_the_host_release_result_survives_a_lost_reply_from_the_record_writer(
 def test_a_failed_host_backup_ends_its_request_on_the_serving_build(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     control, release, held, guest = host_control_fixture(monkeypatch)
     guest.check_backup.side_effect = GuestBackupTaskFailed("The saved PBS task failed.")
-    request = ControlRecord(
-        generation=GENERATION,
-        revision="a" * 40,
-        publishing_run=22,
-        publishing_attempt=1,
-        target=release.target,
-        original=release.original,
-        original_product=release.original_product,
-        registration=release.registration,
-        backup=ControlBackupState(task="failed-task"),
-    )
     path = tmp_path / "release.json"
-    path.write_text(request.model_dump_json())
-    publish = Mock(return_value=91)
+    journal = host_control_journal(path, release, task="failed-task")
+    number = 91
+    publish = Mock(return_value=number)
 
-    assert finish_control_request(control.lanes, ControlJournal(path), held, publish) == 91
+    assert finish_control_request(control.lanes, journal, held, publish) == number
     saved = ControlJournal(path).record
-    assert saved.request_id == 91
+    assert saved.request_id == number
     assert saved.result is not None
     assert saved.result.archive is None
     assert saved.result.move.error == "The saved PBS task failed."

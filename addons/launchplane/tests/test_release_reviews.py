@@ -391,7 +391,7 @@ class TestReleaseReviews(HttpCase):
         }
         namespace = {"env": self.env, "input_args": data}
         exec(f"def keep_record():\n{indent(history_script.strip(), '    ')}", namespace)  # noqa: S102
-        keep_record = cast(Callable[[], dict[str, int]], namespace["keep_record"])
+        keep_record = cast(Callable[[], dict[str, int]], cast(object, namespace["keep_record"]))
         with patch.object(self.env.cr, "commit") as commit:
             initial = keep_record()
             self.assertEqual(keep_record(), initial)

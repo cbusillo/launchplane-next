@@ -56,7 +56,7 @@ class ControlRecord(BaseModel, extra="forbid", frozen=True):
 class ControlJournal:
     def __init__(self, path: Path) -> None:
         self.path = path
-        self.record = ControlRecord.model_validate_json(path.read_bytes())
+        self.record: ControlRecord = ControlRecord.model_validate_json(path.read_bytes())
         if not is_generation(self.record.generation):
             reason = "The pending control release does not name a gate generation."
             raise NeedsOperator(reason)
