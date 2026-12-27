@@ -133,7 +133,7 @@ def passed_on_testing(product: Product, build: str, check: LaneCheck | None) -> 
     return bool(observed_move(records(product.env(su=True), MoveRequest), product, "testing", check))
 
 
-def testing_line(row: MoveRequest) -> str:
+def moving_line(row: MoveRequest) -> str:
     moving = automatic_request(row) and row.next_actor in (False, "Lane worker")
     return BEING_TESTED if moving else str(row["work_progress"])
 
@@ -168,7 +168,7 @@ def on_its_way(product: Product, build: str, active: InstanceAnswer) -> dict[str
     if asked := ahead.filtered(lambda row: not automatic_request(row))[:1]:
         return {"blocked": f"A new version waits. {asked['work_progress']}", "request_id": asked.id}
     if ahead:
-        return {"blocked": testing_line(ahead[:1]), "request_id": ahead[:1].id}
+        return {"blocked": moving_line(ahead[:1]), "request_id": ahead[:1].id}
     if active.build != build:
         return {"blocked": BEING_TESTED}
     serving = testing.filtered(lambda row: row.generation == active.generation)
@@ -192,7 +192,7 @@ def waiting_work(product: Product) -> dict[str, object]:
     unfinished = on_release_lanes(product) & fields.Domain("stands", "in", ACTIVE)
     active = records(product.env, MoveRequest).search(unfinished, order="lane, id desc")
     if pending := active.filtered(lambda row: not gives_way(row))[:1]:
-        return {"blocked": testing_line(pending), "request_id": pending.id}
+        return {"blocked": moving_line(pending), "request_id": pending.id}
     return {}
 
 
