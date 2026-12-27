@@ -1000,9 +1000,10 @@ class Lanes:
             return None, bool(writes and writes.verified)
         receipt = barrier.receipt()
         if receipt is not None and receipt.phase == "fenced" and move.gate.verdict is not Verdict.COMMITTED:
-            raise BarrierUnproven("The database is fenced and the control switch was not confirmed.")
+            return cls.interrupted_control_switch(move, receipt, earlier), False
         if receipt is not None and receipt.phase == "arming" and move.gate.verdict is not Verdict.COMMITTED:
-            return steps.DisarmControlBarrier(cls.plain_control_database(move)), False
+            data = cls.control_base_data(move, earlier)
+            return steps.DisarmControlBarrier(data.databases[0].container), False
         if move.gate.verdict is Verdict.COMMITTED and move.lane.route.in_maintenance:
             cls.require_control_predecessor(move, earlier)
         if receipt is None and move.gate.verdict is Verdict.COMMITTED:
@@ -1013,13 +1014,39 @@ class Lanes:
             return cls.check_open_control_database(move), False
         return checked, receipt is not None and receipt.phase == "returning"
 
-    @staticmethod
-    def plain_control_database(move: plan.Move) -> str:
-        plain = [part.data_set for part in move.lane.instances if part.generation == move.generation and not part.is_update]
-        data = move.lane.data_set(plain[0]) if len(plain) == 1 else None
+    @classmethod
+    def interrupted_control_switch(
+        cls, move: plan.Move, receipt: BarrierReceipt, earlier: RunningInstance | None
+    ) -> steps.DisarmControlBarrier:
+        route = move.lane.route
+        if (
+            move.gate.verdict is not Verdict.NONE
+            or receipt.attempt is None
+            or not 0 < receipt.attempt < move.attempt
+            or not route.in_maintenance
+            or route.installed_by.partition(" ")[0] != move.generation
+            or not is_loaded_as_written(route)
+        ):
+            reason = "The database is fenced and the control switch was not confirmed."
+            raise BarrierUnproven(reason)
+        data = cls.control_base_data(move, earlier)
+        candidates = [
+            part.container
+            for part in move.lane.instances
+            if part.generation == move.generation and not part.is_update and part.data_set == data.data_set
+        ]
+        if len(candidates) > 1:
+            reason = "The interrupted control switch named more than one candidate on current data."
+            raise BarrierUnproven(reason)
+        return steps.DisarmControlBarrier(data.databases[0].container, receipt.attempt, next(iter(candidates), None))
+
+    @classmethod
+    def control_base_data(cls, move: plan.Move, earlier: RunningInstance | None) -> DataSet:
+        cls.require_control_predecessor(move, earlier)
+        data = move.lane.data_set(earlier.data_set) if earlier is not None else None
         if data is None or len(data.databases) != 1:
             raise BarrierUnproven("The database under the unfinished write barrier could not be identified.")
-        return data.databases[0].container
+        return data
 
     @staticmethod
     def check_open_control_database(move: plan.Move) -> steps.Check | None:
@@ -1529,13 +1556,32 @@ class Lanes:
         if isinstance(action, steps.OpenControlDatabase | steps.VerifyRollback):
             return self.verify_release_writes(action, writes, write_barrier)
         if isinstance(action, steps.DisarmControlBarrier) and write_barrier is not None:
-            write_barrier.disarm(action.database)
+            self.disarm_control_barrier(action, write_barrier, target, witness)
             return action
         if isinstance(action, steps.Switch) and verify_backup is not None:
             return self.take_release_switch(action, witness, writes, write_barrier, forward, check_host_backup, first_production)
         if placed_data:
             return self.take_placed_release(action, witness, forward)
         return self.take_behind_back_soon(web_address_of(target.product, target.lane), action, witness, with_logs=True)
+
+    def disarm_control_barrier(
+        self, action: steps.DisarmControlBarrier, barrier: ControlWriteBarrier, target: LaneBuild, witness: Witness
+    ) -> None:
+        if action.fenced_attempt is not None:
+            address = web_address_of(target.product, target.lane)
+            answer = self.fence(target.product, target.lane, witness.generation, witness.attempt - 1, witness)
+            if answer.verdict is Verdict.COMMITTED:
+                reason = "The control switch settled while recovery was checking it. Retrying from the gate's result."
+                raise Waiting(reason)
+            if answer.verdict is not Verdict.NONE:
+                reason = "The database is fenced and the control switch was not confirmed."
+                raise BarrierUnproven(reason)
+            if action.candidate is not None:
+                result = self.discard(steps.Discard(address, action.candidate, witness.generation, witness.attempt), witness)
+                if not isinstance(result, steps.Discarded) or result.kept:
+                    reason = "The unswitched control candidate could not be retired."
+                    raise BarrierUnproven(reason)
+        barrier.disarm(action.database, fenced_attempt=action.fenced_attempt)
 
     def take_placed_release(self, action: Action, witness: Witness, forward: Callable[[], str | None] | None) -> Event:
         if isinstance(action, steps.EditRoute) and action.was == BACK_SOON and action.to not in (None, BACK_SOON):
@@ -1597,7 +1643,7 @@ class Lanes:
         if action.write_database is None or not action.after_merge:
             raise BarrierUnproven("The switch could not identify the checked control database on plain data.")
         self.require_release_close(forward() if forward else None)
-        barrier.arm(action.write_database)
+        barrier.arm(action.write_database, witness.attempt)
         return self.take_behind_back_soon(action.web_address, action, witness, with_logs=True)
 
     def seal_overlay(self, action: steps.OverlayStep, witness: Witness, forward: Callable[[], str | None] | None) -> Event:

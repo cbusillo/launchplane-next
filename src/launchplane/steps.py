@@ -197,6 +197,8 @@ class OpenControlDatabase:
 @dataclass(frozen=True)
 class DisarmControlBarrier:
     database: str
+    fenced_attempt: int | None = None
+    candidate: str | None = None
 
 
 @dataclass(frozen=True)
