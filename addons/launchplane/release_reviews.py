@@ -68,7 +68,7 @@ from .client import is_client
 from .controllers import browser_problem, current, has_browser_session, json_response
 from .description import goes_offline, product_description, site_or_bot
 from .hosts import default_host_record, lane_host
-from .merges import client_note, note_title, without_form_words
+from .merges import client_note, note_title, read_changes, without_form_words
 from .moves import SLUG, admit_accepted, release_blocker, review_work
 from .operations import OperationsUnavailable, Reply, call_operation
 from .people import has_group, is_director, is_director_client, is_seat, production_id, who_acts
@@ -1682,6 +1682,12 @@ class ReleaseNote:
     summary: str
 
 
+def address_note(row: ReleaseReview) -> str:
+    if not row["addresses"] or not (addresses := ReleaseAddresses.model_validate(row["addresses"])).changed:
+        return ""
+    return f"New address: {addresses.url}" if addresses.host else "This removes the site's public address."
+
+
 def release_note(row: ReleaseReview) -> ReleaseNote:
     summary = without_form_words(str(row.changes or "").strip())
     title = ""
@@ -1690,14 +1696,11 @@ def release_note(row: ReleaseReview) -> ReleaseNote:
         title = linked_release_title(row) or saved_title
         if title == saved_title:
             summary = summary.partition("\n")[2].strip()
-    if row["addresses"] and (addresses := ReleaseAddresses.model_validate(row["addresses"])).changed:
-        note = f"New address: {addresses.url}" if addresses.host else "This removes the site's public address."
-        summary = f"{summary}\n\n{note}".strip()
-    return ReleaseNote(title, summary)
+    return ReleaseNote(title, f"{summary}\n\n{address_note(row)}".strip())
 
 
 def bullets(changes: str) -> str:
-    return "\n".join(f"• {change.strip()}" for change in changes.splitlines() if change.strip())
+    return "\n".join(f"• {change.text}" for change in read_changes(changes))
 
 
 def replaces_a_version(review: ReleaseReview) -> bool:

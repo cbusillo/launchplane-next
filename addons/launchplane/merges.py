@@ -5,6 +5,7 @@ import time
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
+from typing import NamedTuple
 
 from markdown_it import MarkdownIt
 from markdown_it.token import Token
@@ -710,8 +711,32 @@ def note_line(parts: list[Token]) -> str:
 CLIENT_CHANGE = re.compile(r"(?im)^(?:[-*+] )?client change:\s*(?=\S)")
 
 
+LIST_MARKER = re.compile(r"^\s*[-*•]\s+")
+# What note_line keeps of a Markdown link that ends a change and leads to a page on the product's own site.
+CHANGE_PATH = re.compile(r" \((/(?![/\\])[^\s()]*)\)$")
+
+
 def without_form_words(text: str) -> str:
     return CLIENT_CHANGE.sub("", text)
+
+
+class ReleaseChange(NamedTuple):
+    text: str
+    path: str | None
+
+
+def read_change(line: str) -> ReleaseChange:
+    found = CHANGE_PATH.search(line)
+    return ReleaseChange(line[: found.start()], found[1]) if found else ReleaseChange(line, None)
+
+
+def read_changes(text: str) -> list[ReleaseChange]:
+    lines = (LIST_MARKER.sub("", line).strip() for line in without_form_words(text).splitlines())
+    return [read_change(line) for line in lines if line]
+
+
+def first_change(text: str) -> str:
+    return next((change.text for change in read_changes(text)), "")
 
 
 def client_note(body: str) -> str:
