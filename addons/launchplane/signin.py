@@ -134,7 +134,7 @@ class Users(models.Model):
         if self.env["auth.oauth.provider"].sudo().browse(provider)["name"] != self._authentik_provider_name():  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
             return False
         claims = self._normalize_authentik_validation(validation)
-        linked = [("oauth_provider_id", "=", provider), ("oauth_uid", "=", claims.get("user_id"))]
+        linked = fields.Domain("oauth_provider_id", "=", provider) & fields.Domain("oauth_uid", "=", claims.get("user_id"))
         account = self.with_context({"active_test": False}).search(linked)  # pyright: ignore[reportUnknownMemberType]
         return is_client(account.env(user=account.ids[0], su=False)) if account else self._is_client_signup(provider, claims)
 

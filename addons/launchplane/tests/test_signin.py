@@ -1,7 +1,7 @@
 import json
 import os
 from http import HTTPStatus
-from typing import Any
+from typing import Any, cast
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -35,7 +35,7 @@ class TestProductionRoot(HttpCase):
                 opened.append(login)
             else:
                 self.assertEqual(answer.status_code, HTTPStatus.FORBIDDEN)
-        self.assertEqual(opened, ["client"])
+        self.assertEqual(opened, ["door-client"])
         self.authenticate(None, None)  # pyright: ignore[reportUnknownMemberType]
         self.assertEqual(self.url_open("/launchplane/session").status_code, HTTPStatus.UNAUTHORIZED)  # pyright: ignore[reportUnknownMemberType]
 
@@ -133,14 +133,16 @@ class TestClientSignin(TransactionCase):
         product = self._name_client(contact.ids[0])
         users = self.env["res.users"].with_context(active_test=False)  # pyright: ignore[reportUnknownMemberType]
         before = users.search_count([])
-        for claims in (
+        verified: dict[str, object] = {"email_verified": True}
+        refused: tuple[dict[str, object], ...] = (
             {"email": "named@example.test", "groups": []},
             {"email": "named@example.test", "groups": ["Somebody else"]},
             {"email": "stranger@example.test"},
             {"email": "named@example.test", "email_verified": False},
-        ):
+        )
+        for claims in refused:
             with self.subTest(claims=claims), TestCase.assertRaises(self, AccessDenied):
-                self._signin(**({"email_verified": True} | claims))
+                self._signin(**(verified | claims))
             self.assertEqual(users.search_count([]), before)
         self._signin(email="named@example.test", email_verified=True)
         client = contact["user_ids"]
@@ -153,7 +155,7 @@ class TestClientSignin(TransactionCase):
 
     def test_the_clients_group_never_changes_the_director(self) -> None:
         self._production()
-        director: Any = new_test_user(self.env, login="director@example.test", groups="base.group_system")
+        director = cast(models.BaseModel, new_test_user(self.env, login="director@example.test", groups="base.group_system"))  # pyright: ignore[reportUnknownArgumentType]
         director.write({"oauth_provider_id": self.provider.id, "oauth_uid": "director-subject"})
         groups = director["group_ids"].ids
         self._signin(sub="director-subject", email="director@example.test", email_verified=True)
