@@ -997,9 +997,15 @@ class TestReleaseReviews(HttpCase):
         source = Mock()
         production = Mock()
         production.gate.return_value.verdict.return_value.verdict = Verdict.NONE
-        production.read.return_value.lane.return_value = LaneReading("live-adoption-fixture", "production", LaneRoute(None, None))
         lanes = BedLanes(source, Mock(), self.store)
         witness = Witness(generation=instance.new_generation(), attempt=1)
+        route = LaneRoute(
+            LoadedRoute(instance.BACK_SOON, RouteStatus.ENABLED),
+            WrittenRoute(instance.BACK_SOON, datetime.now(UTC), by=f"{witness.generation} 1"),
+            back_soon_runs=True,
+        )
+        production.read.return_value.proxy.route_of.return_value = route
+        production.read.return_value.lane.return_value = LaneReading("live-adoption-fixture", "production", route)
         accepted = Mock(switch_recorded=False)
         proof = Mock(product="live-adoption-fixture", address="https://adoption.example.invalid", settings="accepted")
         target = LaneBuild(product="live-adoption-fixture", lane="production", build=BUILD)
@@ -1014,7 +1020,6 @@ class TestReleaseReviews(HttpCase):
             patch.object(lanes, "private_destination_proof", return_value=({}, None)),
             patch.object(lanes, "check_adoption"),
             patch.object(lanes, "require_release_start"),
-            patch.object(lanes, "owns_maintenance", return_value=True),
             patch.object(lanes, "pause_legacy"),
             patch.object(lanes, "check_legacy_backup", side_effect=backup),
             patch.object(lanes, "reopen_legacy") as reopen,
