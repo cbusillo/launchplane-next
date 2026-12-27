@@ -82,6 +82,10 @@
                 <a t-attf-href="/odoo/launchplane-requests/{{incident}}">Server didn't answer a rejection</a>
                 <span class="lp_home_muted">Needs you</span>
             </p>
+            <p t-foreach="row.waits || []" t-as="wait" t-key="wait.id" class="lp_home_request lp_home_wait">
+                <a t-att-href="wait.url" target="_blank" rel="noopener"><t t-out="wait.who"/> wrote to the House Assistant</a>
+                <span class="lp_home_muted"><t t-out="wait.place"/> · <t t-out="wait.age"/><t t-if="!wait.heard"> · No seat is listening</t></span>
+            </p>
             <button t-if="row.firstQuestion" class="btn btn-link" type="button"
                     t-on-click="() => this.showQuestions(row.id, row.questionCount === 1 ? row.firstQuestion : null)">
                 Questions

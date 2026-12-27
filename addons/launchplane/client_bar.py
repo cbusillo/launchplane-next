@@ -16,7 +16,7 @@ from launchplane.public_check import Outcome, lane_public_host
 from launchplane.record import Stands
 
 from .backup_work import never_switched
-from .controllers import current, json_response
+from .controllers import allow_reader, current, json_response
 from .home import fresh_observation, latest_public_checks, production_targets, same_target
 from .release_reviews import (
     ANSWERS,
@@ -138,17 +138,15 @@ def describe_release(review: ReleaseReview, own: str) -> dict[str, Any]:
     }
 
 
+def can_answer_on_testing(review: ReleaseReview) -> bool:
+    return bool(reader_origin(review)) and release_stage(review)[0] == "ready"
+
+
 def render_site(review: ReleaseReview, release: dict[str, Any], origin: str, landing: str) -> http.Response:
     shown = {"review": review, "release": release, "site": origin, "start": f"{origin}{landing}", "signed": sign_pass(review)}
     response = request.render("launchplane.release_site_page", shown)  # pyright: ignore[reportUnknownMemberType]
     response.headers["Cache-Control"] = "no-store"
     response.headers["Content-Security-Policy"] = f"frame-src {origin}; frame-ancestors 'none'"
-    return response
-
-
-def allow_reader(response: http.Response, origin: str) -> http.Response:
-    response.headers["Access-Control-Allow-Origin"] = origin
-    response.headers["Vary"] = "Origin"
     return response
 
 
