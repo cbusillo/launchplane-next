@@ -90,11 +90,13 @@ from .backups import (
 )
 from .description import product_description
 from .people import can_work_on, is_director, is_seat
-from .provenance import resolve
+from .provenance import resolve, testing_description
 from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, has_client_release, release_hold_revision
 from .reports import Product as ProductRecord
 from .requests import (
+    LANE_WORK,
     PREVIEW,
+    UNOPENED_RELEASE,
     AttemptRecord,
     EventRecord,
     LaneRegistration,
@@ -219,7 +221,10 @@ def protects_release(row: MoveRequest) -> bool:
 def routine_move_wait(env: api.Environment, product: ProductRecord, *, current: MoveRequest | None = None) -> tuple[str, str] | None:
     requests = records(env, MoveRequest)
     active = requests.search(
-        [("product_id", "=", product.id), ("lane", "in", ["testing", "production"]), ("stands", "in", ["waiting", "working"])]
+        fields.Domain(
+            [("product_id", "=", product.id), ("lane", "in", ["testing", "production"]), ("stands", "in", ["waiting", "working"])]
+        )
+        & LANE_WORK
     )
     if current is not None:
         active -= current
@@ -266,7 +271,7 @@ def check_retirement(product: ProductRecord, current: MoveRequest | None = None)
         raise Refused("Only a Prelaunch production lane can be retired.")
     requests = records(env, MoveRequest)
     production = lane_request_domain(product.ids[0], "production")
-    pending = requests.search(production & fields.Domain("stands", "in", [Stands.WAITING, Stands.WORKING]))
+    pending = requests.search(fields.Domain([*production, ("stands", "in", [Stands.WAITING, Stands.WORKING])]) & LANE_WORK)
     if pending != (current or requests.browse()):
         raise Refused("Finish production work before retirement.")
     lane = records(env, LaneRegistration).search([("product_id", "=", product.id), ("name", "=", "production")])
@@ -439,7 +444,8 @@ def preview_update_failed(env: api.Environment, product: int, change: int, build
 
 
 def active_lane_request_domain(product: str, lane: str) -> fields.Domain:
-    return fields.Domain([("product", "=", product), ("lane", "=", lane), ("stands", "in", [Stands.WORKING, Stands.WAITING])])
+    unfinished = [("product", "=", product), ("lane", "=", lane), ("stands", "in", [Stands.WORKING, Stands.WAITING])]
+    return fields.Domain(unfinished) & LANE_WORK
 
 
 def check_event_requests(active: MoveRequest) -> None:
@@ -902,7 +908,7 @@ class RequestStore:
             if not self.matches_host(source["lane_id"]["host_id"].id):
                 raise Refused("Production changed. Check the serving request before changing its settings.")
             if source.search_count(
-                [("product_id", "=", product.id), ("lane", "=", "production"), ("stands", "in", ["waiting", "working"])],
+                [*active_lane_request_domain(name, "production"), ("product_id", "=", product.id)],
                 limit=1,
             ):
                 raise Refused("Production has a request in progress. Ask again after it finishes.")
@@ -1197,20 +1203,11 @@ class RequestStore:
             return "The product no longer declares Odoo."
         return None
 
-    def production_place(self, product: ProductRecord) -> dict[str, object]:
+    def production_lane(self, product: ProductRecord) -> LaneRegistration:
         lanes = records(product.env, LaneRegistration)
         lane = lanes.search([("product_id", "=", product.id), ("name", "=", "production")], limit=1)
-        if not lane:
-            host = self.is_bot(product) and product["host_id"].id
-            lane = lanes.create({"product_id": product.id, "name": "production", "host_id": host})
-        return {
-            "product": str(product.name),
-            "product_id": product.id,
-            "lane": "production",
-            "lane_id": lane.id,
-            "host_id": self.host_id,
-            "work": Work.MOVE.value,
-        }
+        host = self.is_bot(product) and product["host_id"].id
+        return lane or lanes.create({"product_id": product.id, "name": "production", "host_id": host})
 
     def keep_accepted(
         self,
@@ -1230,12 +1227,14 @@ class RequestStore:
             "release_client_id": review["client_id"].id,
             "asked_by_id": actor,
             "asked_by": self.gate.clean(env["res.users"].browse(actor)["name"]),
+            "lane_id": self.production_lane(product).id,
         }
         if asked:
             row = asked
             row.write(accepted | CLEAR_RELEASE_WINDOW | {"retry_at": False, "answer": False})
         else:
-            row = records(env, MoveRequest).create(accepted | self.production_place(product))
+            place = {"product": proof.product, "product_id": product.id, "lane": "production", "host_id": self.host_id}
+            row = records(env, MoveRequest).create(accepted | place | {"work": Work.MOVE.value})
         self.wait_for_release_hours(row, datetime.now(UTC).replace(tzinfo=None))
         return row
 
@@ -1245,27 +1244,38 @@ class RequestStore:
         env = product.env
         require_idle_testing(testing, asked)
         lock_lane(env, asked.product, "production")
-        pending = records(env, MoveRequest).search(active_lane_request_domain(asked.product, "production"), order="id")
-        lock_requests(pending)
+        model = records(env, MoveRequest)
+        pending = model.search(active_lane_request_domain(asked.product, "production"), order="id")
+        unopened = model.search(fields.Domain("product_id", "=", product.id) & UNOPENED_RELEASE)
+        lock_requests(pending | unopened)
         pending = pending.filtered(lambda row: row.stands in (Stands.WAITING, Stands.WORKING))
+        unopened = unopened.filtered(is_unopened_release)
         wanted = asked.model_copy(update={"lane": "production", "build": build})
-        same = pending.filtered(
-            lambda row: is_unopened_release(row) and row["asked_by_id"].id == by and as_request(row).asked() == wanted
+        intent = {"asked_by_id": by, "release_client_id": product["client_id"].id}
+        same = unopened.filtered(
+            lambda row: (
+                as_request(row).asked() == wanted
+                and row.release_production_use == product.production_use
+                and all(row[name].id == value for name, value in intent.items())
+            )
         )
         if same:
             return same
-        blocker = pending.filtered(lambda row: row.stands == Stands.WAITING)[:1] or release_blocker(pending, str(build))
+        waiting = unopened or pending.filtered(lambda row: row.stands == Stands.WAITING)
+        blocker = waiting[:1] or release_blocker(pending, str(build))
         if blocker:
             raise Refused(f"Production is busy. Request the release once request {blocker.id} has finished.")
+        lane = records(env, LaneRegistration).search([("product_id", "=", product.id), ("name", "=", "production")], limit=1)
         return records(env, MoveRequest).create(
             wanted.model_dump(mode="json")
-            | self.production_place(product)
+            | intent
             | {
                 "run": str(asked.run) if asked.run is not None else False,
-                "asked_by_id": by,
                 "asked_by": self.gate.clean(actor_label(env, by)),
-                "release_client_id": product["client_id"].id,
                 "release_production_use": product.production_use,
+                "product_id": product.id,
+                "lane_id": lane.id,
+                "host_id": self.host_id or False,
             }
         )
 
@@ -1311,14 +1321,10 @@ class RequestStore:
     def product_on_testing(self, generation: str) -> Product:
         with self.transaction() as env:
             row = records(env, MoveRequest).search([("generation", "=", generation)], limit=1)
-            try:
-                return (
-                    self.description(row["product_id"])
-                    .with_testing_settings(applied_to_lane(row))
-                    .with_lane_size(row["applied_settings"] or {})
-                )
-            except ValueError as error:
-                raise ProductError(str(error)) from error
+            product = testing_description(self.description(row["product_id"]), row)
+        if not isinstance(product, Product):
+            raise product or MissingProductRegistration("No registration describes the version on Testing.")
+        return product
 
     @staticmethod
     def move_settings(request: MoveRequest) -> dict[str, object]:
@@ -1856,7 +1862,8 @@ class RequestStore:
 
         reconcile_opening(self)
         with self.transaction() as env:
-            rows = records(env, MoveRequest).search([*self.on_host(), ("stands", "in", ["working", "waiting"])], order="id")
+            unfinished = fields.Domain([*self.on_host(), ("stands", "in", ["working", "waiting"])]) & LANE_WORK
+            rows = records(env, MoveRequest).search(unfinished, order="id")
             now = datetime.now(UTC).replace(tzinfo=None)
             heads = [next_on_lane(lane) for lane in rows.grouped(lambda r: (r.product, r.lane)).values()]
             ready = [row for row in heads if self.ready_for_turn(row, now)]
