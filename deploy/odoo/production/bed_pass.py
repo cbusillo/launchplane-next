@@ -68,9 +68,25 @@ def passed_revision(repository: Path, marker: str) -> str:
     return parent
 
 
+def publication_for(repository: Path, marker: str, registry: str) -> str:
+    if not git_read(repository, "ls-tree", "--name-only", marker, "--", "bed-suite-image"):
+        return ""
+    record = git_read(repository, "show", f"{marker}:bed-suite-image").removesuffix("\n")
+    if not re.fullmatch(rf"[1-9][0-9]* [1-9][0-9]* {re.escape(registry)}@sha256:[0-9a-f]{{64}}", record):
+        reason = "The bed receipt does not identify one published image and attempt."
+        raise ValueError(reason)
+    return record
+
+
+def main(repository: Path, marker: str, registry: str = "") -> None:
+    revision = passed_revision(repository, marker)
+    publication = publication_for(repository, marker, registry) if registry else ""
+    sys.stdout.write(f"{revision} {publication}\n" if publication else f"{revision}\n")
+
+
 if __name__ == "__main__":
     try:
-        sys.stdout.write(passed_revision(Path(sys.argv[1]), sys.argv[2]) + "\n")
+        main(Path(sys.argv[1]), *sys.argv[2:])
     except subprocess.CalledProcessError:
         sys.exit("Git could not read the nightly bed receipt or its tested commit.")
     except (KeyError, AttributeError, TypeError, ValueError, OSError) as error:
