@@ -1438,12 +1438,17 @@ class ContainerHost:
             if network not in attached:
                 self.client.networks.get(network).connect(part)  # pyright: ignore[reportUnknownMemberType]
 
-    def prove_control_roles(self, serving: str) -> None:
+    def prove_control_roles(self, serving: str, *, earlier: RunningInstance | None = None) -> None:
         if self.control_roles is None:
             return
         with attempting("Checking the installed control roles", self.address):
             web = self.client.containers.get(serving)
-            if not set(self.control_roles.role("odoo").networks) <= web.attrs["NetworkSettings"]["Networks"].keys():
+            expected = (
+                earlier.networks
+                if earlier is not None and earlier.container == serving
+                else self.control_roles.role("odoo").networks
+            )
+            if not set(expected) <= web.attrs["NetworkSettings"]["Networks"].keys():
                 reason = "The control web role has not joined its installed network."
                 raise ContainerHostRefused(reason)
             for role in BACKGROUND_ROLES:
@@ -1454,6 +1459,7 @@ class ContainerHost:
                     reason = f"The control {role} has not joined the serving build."
                     raise ContainerHostRefused(reason)
                 self.await_control_role(name, role, check)
+            self.await_control_role(serving, "reader", self.control_roles.role("reader").healthcheck)
 
     def await_control_role(self, name: str, role: ControlRoleName, check: ComposeHealth | None) -> None:
         empty = f"The installed control {role} has no health check."

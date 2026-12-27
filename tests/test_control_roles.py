@@ -23,7 +23,9 @@ from launchplane.control_roles import (
 from launchplane.docker_answers import CommandResult
 from launchplane.instance import (
     LANE_NETWORK,
+    DataSet,
     DataSetUse,
+    HostNetwork,
     InstanceState,
     LaneBuild,
     LaneReading,
@@ -34,11 +36,14 @@ from launchplane.instance import (
     RunningBackgroundService,
     RunningInstance,
     WrittenRoute,
+    new_generation,
 )
 from launchplane.judge import Condition, Judgement, Kind, Work, judge
+from launchplane.maintenance import resume_jobs
+from launchplane.odoo import FILES_PATH
 from launchplane.plan import background_service_step
 from launchplane.product import Product
-from launchplane.steps import BackgroundServiceRefused, StartBackgroundService, Stop
+from launchplane.steps import BackgroundServiceRefused, StartBackgroundService, StartStopped, Stop
 
 OPERATIONS = "/run/launchplane-operations"
 EXECUTOR = "/run/launchplane/executor-tls"
@@ -207,3 +212,72 @@ def test_a_control_reader_can_finish_loading_before_its_health_check_passes() ->
     with patch.object(host, "run_in", side_effect=answers) as probe:
         host.await_control_role("control-reader", "reader", check)
     assert probe.call_count == len(answers)
+
+
+def test_a_control_return_restarts_its_existing_roles_after_the_profile_changes() -> None:
+    product = Product.model_validate(
+        {
+            "database": {"image": "postgres:18"},
+            "odoo": {
+                "repository": "fixture/control",
+                "workflow": "ci.yml",
+                "image": "registry.example.invalid/control",
+                "addons_path": ["/opt/project/addons"],
+                "modules": ["launchplane"],
+            },
+        }
+    )
+    data_network, previous_network = "control-data", "earlier-control"
+    files = Mount(source="control-files", path=FILES_PATH)
+    web = RunningInstance(
+        product=PRODUCT,
+        lane="production",
+        build="control:earlier",
+        container="control-web",
+        state=InstanceState.RUNNING,
+        networks=(LANE_NETWORK, data_network, previous_network),
+        data_set="control-data",
+        mounts=(files,),
+        generation=new_generation(),
+        settings_revision=product.settings_revision,
+    )
+    roles = tuple(
+        RunningBackgroundService(
+            product=PRODUCT,
+            lane=web.lane,
+            build=web.build,
+            container=control_background_name(web.container, name),
+            state=InstanceState.STOPPED,
+            instance=web.container,
+            networks=(data_network, previous_network),
+            data_set=web.data_set,
+            running_for_seconds=None,
+            mounts=(files, Mount(source="earlier", path=OPERATIONS)),
+        )
+        for name in BACKGROUND_ROLES
+    )
+    route = LaneRoute(LoadedRoute(web.container, RouteStatus.ENABLED), WrittenRoute(web.container, datetime.now(UTC)))
+    data = DataSet(
+        product=PRODUCT,
+        lane=web.lane,
+        data_set="control-data",
+        networks=(HostNetwork(name=data_network, is_quiet=True),),
+        volumes=(),
+        databases=(),
+        files=(files.source,),
+    )
+    lane = LaneReading(
+        PRODUCT,
+        "production",
+        route,
+        instances=(web,),
+        background_services=roles,
+        data_sets=(data,),
+        network_quiet={LANE_NETWORK: True, data_network: True, previous_network: False},
+    )
+    scopes = ControlScopes({"odoo": ControlRoleScope(mounts=(Mount(source="new", path=OPERATIONS),), networks=())}, earlier=web)
+    judged = judge(lane, product, Work.END_MAINTENANCE, control_roles=scopes)
+
+    step = resume_jobs(judged, product, ())
+    assert isinstance(step, StartStopped)
+    assert step.container in {role.container for role in roles}

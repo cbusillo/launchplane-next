@@ -1265,7 +1265,7 @@ class Lanes:
             raise BarrierUnproven("The release did not put the earlier control build back on current data.")
         if result.container_receiving_visitors is not None:
             try:
-                barrier.host.prove_control_roles(result.container_receiving_visitors)
+                barrier.host.prove_control_roles(result.container_receiving_visitors, earlier=earlier)
             except ContainerHostError as error:
                 raise RefreshWaiting(str(error), "Control administrator") from error
         barrier.open_door(returned=returned)
