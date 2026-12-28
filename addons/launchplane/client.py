@@ -45,6 +45,13 @@ class Access(models.Model):
         }
 
 
+class Activities(models.AbstractModel):
+    _inherit = "mail.activity.mixin"
+
+    activity_ids = fields.One2many(bypass_search_access=False)
+    activity_summary = fields.Char(related_sudo=False)
+
+
 class Users(models.Model):
     _inherit = "res.users"
 

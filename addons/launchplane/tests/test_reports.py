@@ -13,6 +13,7 @@ from requests import Response
 
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.down_alert import CONTROL_PRODUCT_PAGE
+from launchplane.judge import Work
 from launchplane.public_check import Outcome
 
 
@@ -165,6 +166,44 @@ class TestReports(HttpCase):
         self.assertEqual(self._rpc("launchplane.backup", "search", [[]])["result"], backups[:1].ids)
         refused = self._rpc("launchplane.backup", "read", [backups[1:].ids, ["snapshot", "facts"]])
         self.assertIn("error", refused)
+
+    def test_only_staff_can_read_or_search_contact_notes_and_to_do_titles(self) -> None:
+        client, product = self.accounts[0]
+        cards = client["partner_id"] | self.staff["partner_id"]
+        cards.write({"comment": "Staff note"})
+        ticket = self.env["helpdesk.ticket"].create([{"name": "Report", "description": "Shared", "team_id": product["team_id"].id}])
+        move = self.env["launchplane.request"].create(
+            {"product": product["name"], "product_id": product.id, "lane": "testing", "work": Work.MOVE.value, "asked_by": "Staff"}
+        )
+        with_to_dos: tuple[Any, ...] = (ticket, move, client["partner_id"])
+        for record in with_to_dos:
+            record.activity_schedule(
+                "mail.mail_activity_data_todo", summary="Staff title", note="Staff detail", user_id=self.staff.id
+            )
+        administrator = self._make_user("reports.administrator", "base.group_system")
+        for reader, is_staff in ((client, False), (self.staff, True), (administrator, True)):
+            self._sign_in(reader)
+            for model, people in (("res.partner", cards), ("res.users", client | self.staff)):
+                with self.subTest(reader=reader["login"], model=model):
+                    for answer in (
+                        self._rpc(model, "read", [people.ids, ["comment"]]),
+                        self._rpc(model, "search_read", [[["comment", "ilike", "Staff note"]], ["name"]]),
+                    ):
+                        if is_staff:
+                            self.assertEqual(len(answer["result"]), 2)
+                        else:
+                            self.assertEqual(answer["error"]["data"]["name"], "odoo.exceptions.AccessError")
+            for record in with_to_dos:
+                with self.subTest(reader=reader["login"], model=record._name):
+                    to_do = self._rpc(record._name, "read", [record.ids, ["activity_summary", "activity_state"]])["result"][0]
+                    self.assertEqual(to_do["activity_summary"], is_staff and "Staff title")
+                    for field, text in (
+                        ("activity_summary", "Staff title"),
+                        ("activity_ids.summary", "Staff title"),
+                        ("activity_ids.note", "Staff detail"),
+                    ):
+                        found = self._rpc(record._name, "search", [[[field, "ilike", text]]])["result"]
+                        self.assertEqual(found, record.ids if is_staff else [])
 
     def test_client_cannot_replace_its_products_backup_binding(self) -> None:
         client, product = self.accounts[0]

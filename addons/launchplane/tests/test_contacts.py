@@ -139,7 +139,7 @@ class TestContacts(TransactionCase):
         agent = self._user("notes.agent", "launchplane.group_agent")
         admin = self._user("notes.admin", "base.group_system")
         contact = portal["partner_id"].with_user(director)
-        contact.write({NOTES: "Private fixture", "comment": "Shared fixture"})
+        contact.write({NOTES: "Private fixture", "function": "Shared fixture"})
         self.assertIn(f'name="{NOTES}"', self._form(director))
         self.assertEqual(contact.read([NOTES])[0][NOTES], "Private fixture")
         self.assertNotIn('name="external_ids"', self._form(portal))
@@ -148,7 +148,7 @@ class TestContacts(TransactionCase):
                 visible = contact.with_user(user)
                 self.assertNotIn(NOTES, self._form(user))
                 self.assertNotIn(NOTES, visible.fields_get([NOTES]))
-                self.assertIn("Shared fixture", visible.read(["comment"])[0]["comment"])
+                self.assertEqual("Shared fixture", visible.read(["function"])[0]["function"])
                 with cast(TestCase, self).assertRaises(AccessError):
                     visible.read([NOTES])
                 with cast(TestCase, self).assertRaises(AccessError):
