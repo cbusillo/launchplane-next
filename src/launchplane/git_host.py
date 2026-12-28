@@ -699,13 +699,37 @@ def same_text_edits(old: list[bytes], reviewed: list[bytes], new: list[bytes], c
     return True
 
 
+def suite_of(check: dict[str, Any]) -> dict[str, Any]:
+    return check.get("checkSuite") or {}
+
+
+def check_source(check: dict[str, Any]) -> tuple[str, int | None, int | None, str | None]:
+    suite = suite_of(check)
+    run: dict[str, Any] = suite.get("workflowRun") or {}
+    app: dict[str, Any] = suite.get("app") or {}
+    workflow: dict[str, Any] = run.get("workflow") or {}
+    return check["name"], app.get("databaseId"), workflow.get("databaseId"), run.get("event")
+
+
+# GitHub keeps listing a run that a newer one replaced, such as one cancelled when the description was edited.
+def newest_runs(reported: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    newest: dict[tuple[str, int | None, int | None, str | None], int] = {}
+    for check in reported:
+        source = check_source(check)
+        newest[source] = max(newest.get(source, 0), suite_of(check).get("databaseId", 0))
+    return [check for check in reported if suite_of(check).get("databaseId", 0) == newest[check_source(check)]]
+
+
+def is_failing_or_pending(check: dict[str, Any]) -> bool:
+    return (check.get("conclusion") or check.get("state")) not in ("SUCCESS", "SKIPPED", "NEUTRAL")
+
+
 # GitHub counts a skipped required check as passed. Here it has to have run.
 def has_passed(reported: list[dict[str, Any]], name: str, app: int | None) -> bool:
     results: set[str | None] = set()
     for check in reported:
-        suite: dict[str, Any] = check.get("checkSuite") or {}
-        source: dict[str, Any] = suite.get("app") or {}
-        if check["name"] == name and app in (None, -1, source.get("databaseId")):
+        reported_name, reported_app, *_ = check_source(check)
+        if reported_name == name and app in (None, -1, reported_app):
             results.add(check.get("conclusion") or check.get("state"))
     return results == {"SUCCESS"}
 
@@ -910,10 +934,12 @@ class MergeHost:
         pages = self.client.graphql.paginate(
             """query ($owner: String!, $name: String!, $head: GitObjectID!, $cursor: String) {
                 repository(owner: $owner, name: $name) {
-                    object(oid: $head) { ... on Commit { statusCheckRollup { state contexts(first: 100, after: $cursor) {
+                    object(oid: $head) { ... on Commit { statusCheckRollup { contexts(first: 100, after: $cursor) {
                         pageInfo { hasNextPage endCursor }
                         nodes {
-                            ... on CheckRun { name conclusion checkSuite { app { databaseId } } }
+                            ... on CheckRun { name conclusion checkSuite {
+                                databaseId app { databaseId } workflowRun { event workflow { databaseId } }
+                            } }
                             ... on StatusContext { name: context state }
                         }
                     } } } }
@@ -925,9 +951,9 @@ class MergeHost:
             checks = [page["repository"]["object"]["statusCheckRollup"] for page in pages]
         except GraphQLMissingPageInfo:
             return False  # Nothing has reported on this head yet.
-        if any(page["state"] != "SUCCESS" for page in checks):
+        reported = newest_runs([check for page in checks for check in page["contexts"]["nodes"]])
+        if any(is_failing_or_pending(check) for check in reported):
             return False
-        reported = [check for page in checks for check in page["contexts"]["nodes"]]
         return all(has_passed(reported, name, app) for name, app in self.required_checks(change.target))
 
     # The summary of all checks leaves out a required check that never reported.
