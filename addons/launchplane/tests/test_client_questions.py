@@ -8,16 +8,18 @@ from lxml.html import document_fromstring
 from odoo import models
 
 from launchplane.git_host import MergeHost
+from launchplane.record import Stands
 
 from .. import merges
 from ..client_questions import ClientQuestion
 from ..merges import MergeReceipt
 from ..preview_idle import PreviewReading
-from ..reports import Product
+from ..reports import PRELAUNCH, Product
 from ..requests import records
 from ..signin import STARTS
 from .test_client_bar import ClientBarCase
 from .test_merges import BASE, BUILD, CHANGE, FIXTURE, HEAD, LANDED
+from .test_release_reviews import BASELINE
 
 TITLE = "Order totals include shipping."
 
@@ -25,9 +27,9 @@ TITLE = "Order totals include shipping."
 class TestClientQuestions(ClientBarCase):
     def setUp(self) -> None:
         super().setUp()
-        self.change = self._ask(CHANGE.number)
+        self.change = self._ask_change(CHANGE.number)
 
-    def _ask(self, number: int, **values: object) -> MergeReceipt:
+    def _ask_change(self, number: int, **values: object) -> MergeReceipt:
         asked = {
             "repository": str(FIXTURE.repository_id),
             "product_id": self.product.id,
@@ -51,10 +53,10 @@ class TestClientQuestions(ClientBarCase):
 
     def _site(self, person: models.BaseModel, product: Product | None = None) -> dict[str, list[tuple[str, str]]]:
         self.authenticate(person["login"], person["login"])  # pyright: ignore[reportUnknownMemberType]
-        words = {"fields": {"changes": {}, "answer": {}}}
-        lists = {"site_waiting": words, "site_answers": words}
-        site = (product or self.product).ids
-        (shown,) = self._call("launchplane.product", "web_read", site, specification=lists)["result"]
+        lists = ("site_waiting", "site_answers")
+        words: dict[str, dict[str, str]] = {"changes": {}, "answer": {}}
+        asked = {name: {"fields": words} for name in lists}
+        (shown,) = self._call("launchplane.product", "web_read", (product or self.product).ids, specification=asked)["result"]
         return {name: [(row["changes"].splitlines()[0], row["answer"]) for row in shown[name]] for name in lists}
 
     def test_a_client_starts_on_their_only_site_and_on_the_list_when_they_have_more(self) -> None:
@@ -73,7 +75,7 @@ class TestClientQuestions(ClientBarCase):
         theirs = records(self.env, Product).create(
             [{"name": "bar-theirs", "client_id": self.other["partner_id"].id, "responsible_id": self.env.uid}]
         )
-        self._ask(7, product_id=theirs.id, client_id=self.other["partner_id"].id, title="Someone else's change")
+        self._ask_change(7, product_id=theirs.id, client_id=self.other["partner_id"].id, title="Someone else's change")
         release = "• Each part shows which bikes it fits."
         self.assertEqual(self._site(self.client), {"site_waiting": [(release, ""), (TITLE, "")], "site_answers": []})
         mine = self._call("launchplane.client.question", "search_read", [], ["changes"])["result"]
@@ -86,8 +88,35 @@ class TestClientQuestions(ClientBarCase):
         self.change.finished = True
         self.review.invited_at = self._ago(hours=25)
         self.assertEqual(self._site(self.client), {"site_waiting": [], "site_answers": []})
-        self._ask(CHANGE.number, head=LANDED)
+        self._ask_change(CHANGE.number, head=LANDED)
         self.assertEqual(self._site(self.client)["site_waiting"], [(TITLE, "")])
+        self.review.invited_at = self._ago(hours=1)
+        self.assertEqual(len(self._site(self.client)["site_waiting"]), 2)
+        self._request("testing", BASELINE, release_verdict="committed", ended_at=self._ago(minutes=1))
+        self.assertEqual(self._site(self.client)["site_waiting"], [(TITLE, "")], "Testing moved on to another version.")
+
+    def test_an_answer_about_an_earlier_version_stays_when_we_ask_again(self) -> None:
+        self.change.write({"declined_by_id": self.client.id, "finished": True})
+        self._ask_change(CHANGE.number, head=LANDED)
+        shown = self._site(self.client)
+        self.assertEqual(shown["site_waiting"][-1], (TITLE, ""))
+        ((title, answer),) = shown["site_answers"]
+        self.assertEqual(title, TITLE)
+        self.assertNotEqual(answer, "You said it isn't right.")
+
+    def test_a_release_nobody_asked_the_client_about_is_not_theirs_to_read(self) -> None:
+        self.review.write({"production_use": PRELAUNCH, "decision": "accept"})
+        self.assertEqual(self._site(self.client)["site_answers"], [])
+        read = self._call("launchplane.client.question", "search_read", [], ["headline"])["result"]
+        self.assertEqual([row["headline"] for row in read], ["New change"])
+        self.product.sudo().production_use = PRELAUNCH
+        self.assertEqual(self._call("launchplane.client.question", "search_count", [])["result"], 0)
+
+    def test_work_that_waits_for_the_client_leads_to_the_release_they_were_asked_about(self) -> None:
+        behind = self._request("testing", BASELINE, stands="waiting", waiting_for="Client")
+        self.authenticate(self.client["login"], self.client["login"])  # pyright: ignore[reportUnknownMemberType]
+        action = self._call("launchplane.request", "action_review", behind.ids)["result"]
+        self.assertEqual(action["url"], f"/release-reviews/{self.review.id}/testing")
 
     def _send(self, answer: str, **values: str) -> int:
         path = f"/change-reviews/{self.change.id}/{answer}"
@@ -120,7 +149,7 @@ class TestClientQuestions(ClientBarCase):
     def test_looks_right_and_accept_stay_on_the_site_page_as_answers(self) -> None:
         with patch.object(merges, "read_preview", return_value=PreviewReading(BUILD)):
             self.assertEqual(self._send("approve"), HTTPStatus.SEE_OTHER)
-        self.review.write({"decision": "reject", "reason": "Wrong bike", "decided_by_id": self.client.id})
+        self._accept(Stands.WAITING)
         shown = self._site(self.client)
         self.assertEqual(shown["site_waiting"], [])
         self.assertEqual(len(shown["site_answers"]), 2)

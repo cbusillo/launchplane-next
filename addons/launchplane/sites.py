@@ -459,8 +459,10 @@ class SiteUpdate(models.Model):
 
     def action_review(self) -> dict[str, Any]:
         self.ensure_one()
-        review = client_reviews(self.env).filtered_domain([("testing_id", "=", self.id)])[:1]
-        if not actionable(review) or not review._is_current():  # pyright: ignore[reportPrivateUsage]
+        # Work that waits for the Client's answer isn't the work they were asked about.
+        site = self["product_id"]
+        review = current_review(client_reviews(self.env), site, self.env.user["partner_id"])
+        if not actionable(review):
             message = "No longer waiting for a decision."
             raise UserError(message)
         return {"type": "ir.actions.act_url", "url": f"/release-reviews/{review.id}/testing", "target": "self"}

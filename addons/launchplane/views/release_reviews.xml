@@ -80,7 +80,7 @@
         <t t-set="sooner" t-value="answer == 'release_now' and sooner_at"/>
         <t t-set="settled" t-value="bool(row.decision) and not sooner"/>
         <t t-call="launchplane.answer_shell" again="back and '%s/%s%s' % (path, answer, kept)">
-            <t t-call="launchplane.answer_problem" problem="error or refused or (settled and (outcome or row.decision))"/>
+            <t t-call="launchplane.answer_problem" problem="error or refused or (settled and answered)"/>
             <t t-if="not settled and not refused and not contact" t-call="launchplane.release_answer"/>
         </t>
     </template>

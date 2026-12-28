@@ -18,7 +18,7 @@
             <page name="activity" position="after">
                 <page class="px-1 px-md-3 text-wrap" string="Answers" name="answers" groups="launchplane.group_client" invisible="not site_answers">
                     <field name="site_answers" mode="list,kanban">
-                        <list create="0" edit="0" delete="0" no_open="1">
+                        <list create="0" edit="0" delete="0" no_open="1" limit="20">
                             <field name="asked_at" string="Asked" width="140px"/>
                             <field name="changes" string="Changes"/>
                             <field name="answer" string="Your answer"/>
@@ -26,7 +26,7 @@
                             <button name="action_undo" type="object" string="Undo" class="btn-secondary" invisible="not can_undo"/>
                             <button name="action_open" type="object" string="Open" class="btn-link"/>
                         </list>
-                        <kanban create="0" edit="0" delete="0" can_open="0">
+                        <kanban create="0" edit="0" delete="0" can_open="0" limit="20">
                             <templates><t t-name="card">
                                 <field name="can_undo" invisible="1"/>
                                 <div class="lp_changes"><field name="changes" class="fw-bold"/></div>

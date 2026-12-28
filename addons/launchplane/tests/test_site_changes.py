@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 from odoo.exceptions import AccessError
 from odoo.tests.common import new_test_user  # pyright: ignore[reportUnknownVariableType]
 
-from launchplane.git_host import Commit, MergeHost, MergeReadiness, NoMergeKey, OpenChange
+from launchplane.git_host import Commit, GitHostError, MergeHost, MergeReadiness, NoMergeKey, OpenChange
 from launchplane.judge import Work
 from launchplane.record import Stands
 from launchplane.secret_boundary import JsonValue
@@ -83,6 +83,13 @@ class TestSiteChanges(MergeFixture):
         self.host.change.return_value = replace(CHANGE, readiness=MergeReadiness.BEHIND)
         waits = f"{name} said it looks right. The change is behind the default branch."
         self.assertEqual(self._shown(), (waits, "An agent", False, False))
+
+    def test_a_note_that_cannot_be_read_does_not_stop_the_question(self) -> None:
+        self._assign_client()
+        self.reader.review_body.side_effect = GitHostError("Host unavailable")
+        with patch.object(merges, "read_preview", return_value=PreviewReading(BUILD)):
+            self._row().action_ask()
+        self.assertFalse(self._open_review().title)
 
     def test_a_refused_ask_keeps_its_wake_up_and_shows_the_same_reason_as_the_check(self) -> None:
         self._assign_client()

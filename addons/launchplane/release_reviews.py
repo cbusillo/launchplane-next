@@ -1818,6 +1818,11 @@ def release_outcome(review: ReleaseReview, move: MoveRequest) -> str:
     return "Replaced by a newer one." if move.stands == Stands.REPLACED else ended_line(review, move)
 
 
+def release_answer(review: ReleaseReview, move: MoveRequest) -> str:
+    said = {"accept": "You accepted it.", "reject": "You rejected it."}.get(str(review.decision), "")
+    return f"{said} {release_outcome(review, move)}".strip() if said else ""
+
+
 def human_name(user: models.BaseModel) -> str:
     if not user or user.id == SUPERUSER_ID or is_seat(user.env(user=user, su=False)):
         return ""
@@ -1906,6 +1911,7 @@ def render_review(number: int, *, reply: Reply | None = None, answer: str = "", 
         "sooner_at": sooner_at,
         "tested_at": checked_at(row) if can_refresh else None,
         "pause": row._last_release_pause(),  # pyright: ignore[reportPrivateUsage]
+        "answered": release_answer(row, move),
         "outcome": release_outcome(row, move) if row.decision and not sooner_at else "",
         "under_way": move.stands in (Stands.WAITING, Stands.WORKING) and not waits_for_release_window(move),
         "offline_line": offline_line(row),

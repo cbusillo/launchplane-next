@@ -413,7 +413,7 @@ def prepare_review(env: api.Environment, product: str, number: int, pending: Pen
             existing = current_review(env, row, number, repository)
             was_open = bool(existing and not existing.finished)
             unchanged = was_open and matches_review(host, existing, change, base)
-            title = note_title(client_note(host.review_body(number, change.head)))
+            title = read_title(host, change)
         preview = read_preview(env, row, number)
         serving = preview.build
         if serving is None:
@@ -1024,16 +1024,27 @@ def first_line(note: str) -> str:
     return without_form_words(note.strip()).partition("\n")[0].strip()
 
 
+# The question goes out without its name rather than not at all.
+def read_title(host: MergeHost, change: Change) -> str:
+    try:
+        return note_title(client_note(host.review_body(change.number, change.head)))
+    except GitHostError:
+        return ""
+
+
 def note_title(note: str | None) -> str:
     return read_change(first_line(note or "")).text
 
 
+# What the Client said about this version, or nothing when they took it back.
 def change_answer(review: MergeReceipt) -> str:
-    if review.landed:
-        return "You said it looks right. It's in the next version."
-    if review["approved_by_id"] and not review.finished:
-        return "You said it looks right."
-    return "You said it isn't right." if is_current_decline(review) else ""
+    said = "You said it looks right." if review["approved_by_id"] else "You said it isn't right." if review["declined_by_id"] else ""
+    if not said or review.landed:
+        return f"{said} This change is in." if said else ""
+    latest = current_review(review.env, review["product_id"], review.change, str(review.repository))
+    if latest == review:
+        return said
+    return "" if review["declined_by_id"] and latest.head == review.head else f"{said} We asked again since."
 
 
 def show_review(review: MergeReceipt, answer: str = "", result: Result | None = None) -> http.Response:
