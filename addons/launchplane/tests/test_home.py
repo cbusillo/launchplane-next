@@ -33,7 +33,7 @@ from launchplane.host_tls import RENEW_BEFORE, ServerCertificate
 from launchplane.instance import DataSet, InstanceState, Verdict, web_address_of
 from launchplane.judge import Condition, Finding, Kind, Shown, Standing, WebAddressJudged, Work
 from launchplane.proxy import BACK_SOON_BODY, public_lane_url
-from launchplane.public_check import REFERENCE, Outcome, Result
+from launchplane.public_check import REFERENCE, Outcome, PublicAddressError, Result, public_url
 from launchplane.record import Gate
 from launchplane.running import InstanceAnswer, LaneAnswer, RunningAnswer
 
@@ -1352,6 +1352,19 @@ class TestHome(TransactionCase):
         product = self._product("external")
         with cast(TestCase, self).assertRaises(ValidationError), self.env.cr.savepoint():
             product.public_address = "https://user:password@example.com"
+
+    def test_an_address_without_https_is_refused_for_that_reason(self) -> None:
+        product = self._product("external")
+        with cast(TestCase, self).assertRaises(PublicAddressError) as wrong:
+            public_url("testing.example.com")
+        for typed in ("testing.example.com", "http://testing.example.com"):
+            for field in ("public_address", "testing_address", "preview_address"):
+                with cast(TestCase, self).assertRaises(ValidationError) as refused, self.env.cr.savepoint():
+                    product.write({field: typed})
+                self.assertIn(str(wrong.exception), str(refused.exception))
+        with cast(TestCase, self).assertRaises(ValidationError) as shared, self.env.cr.savepoint():
+            product.write({"public_address": "https://example.com", "testing_address": "https://example.com"})
+        self.assertNotIn(str(wrong.exception), str(shared.exception))
 
     def test_lane_hostnames_are_unique_across_products_and_lanes(self) -> None:
         first, second = self._product("first-site"), self._product("second-site")
