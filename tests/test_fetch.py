@@ -12,9 +12,17 @@ import pytest
 
 from launchplane import host_images
 from launchplane.container_host import DOCKER_API_VERSION, ContainerHost
-from launchplane.docker_answers import ContainerHostRefused
+from launchplane.docker_answers import ContainerHostError, ContainerHostRefused
 from launchplane.instance import LaneBuild
 from tests.recorded_git_host import RUN, build_of
+
+REPLIES = {
+    "missing": (404, "failed to resolve reference: not found"),
+    "denied": (500, "error from registry: denied\ndenied"),
+    "throttled": (429, "throttled"),
+    "unreachable": (500, "failed to do request: unreachable"),
+    "interrupted": (200, "interrupted"),
+}
 
 
 @dataclass
@@ -71,23 +79,13 @@ def handler(registry: Registry) -> type[BaseHTTPRequestHandler]:
             if registry.failure == "progress":
                 stream_progress(self, registry)
                 return
-            if registry.failure == "stall":
-                self.send_response(200)
-                self.end_headers()
-                registry.release.wait(5)
+            if registry.failure in REPLIES:
+                status, message = REPLIES[registry.failure]
+                reason = f"{message} {registry.password}"
+                self.reply(status, {"error": reason, "message": reason})
                 return
-            if registry.failure == "broken stream":
-                self.send_response(200)
-                self.send_header("Content-Length", "1000")
-                self.end_headers()
-                self.wfile.write(b'{"status":"downloading"}\n')
-                return
-            if registry.failure == "absent":
-                self.reply(200, {"status": "downloaded"})
-                return
-            if registry.failure or password != registry.password:
-                reason = f"access denied for {registry.password}"
-                self.reply(403 if registry.failure == "http" else 200, {"error": reason, "message": reason})
+            if password != registry.password:
+                self.reply(404, {"message": "pull access denied"})
                 return
             registry.present.add(image)
             self.reply(200, {"status": "downloaded"})
@@ -130,8 +128,9 @@ def test_continuous_pull_progress_still_reaches_the_deadline_and_disconnects(
     registry.failure = "progress"
     monkeypatch.setattr(host_images, "PULL_SECONDS", 2.0)
     target = LaneBuild(product="site", lane="testing", build=build_of(RUN), published=True)
-    with pytest.raises(ContainerHostRefused, match="deadline"):
+    with pytest.raises(ContainerHostError, match="deadline") as failure:
         host.prepare_build(target)
+    assert not isinstance(failure.value, ContainerHostRefused)
     assert registry.disconnected.wait(2)
     assert registry.pulls == [(target.build, registry.password)]
 
@@ -145,3 +144,36 @@ def test_only_a_verified_request_to_its_registry_gets_the_private_login(
     with pytest.raises(ContainerHostRefused, match="denied"):
         host.prepare_build(LaneBuild(product="site", lane="testing", build=image, published=published))
     assert registry.pulls == [(image, "")]
+
+
+@pytest.mark.parametrize("outage", ["unreachable", "throttled", "interrupted"])
+def test_a_build_waits_out_a_registry_outage_and_is_then_fetched(private_host: tuple[ContainerHost, Registry], outage: str) -> None:
+    host, registry = private_host
+    registry.failure = outage
+    target = LaneBuild(product="site", lane="testing", build=build_of(RUN), published=True)
+    with pytest.raises(ContainerHostError, match=outage) as failure:
+        host.prepare_build(target)
+    assert not isinstance(failure.value, ContainerHostRefused)
+    assert registry.password not in str(failure.value)
+    registry.failure = ""
+    host.prepare_build(target)
+    assert target.build in registry.present
+
+
+@pytest.mark.parametrize(("answer", "said"), [("missing", "not found"), ("denied", "denied")])
+def test_a_build_the_registry_will_not_give_ends_its_request(
+    private_host: tuple[ContainerHost, Registry], answer: str, said: str
+) -> None:
+    host, registry = private_host
+    registry.failure = answer
+    with pytest.raises(ContainerHostRefused, match=said):
+        host.prepare_build(LaneBuild(product="site", lane="testing", build=build_of(RUN), published=True))
+
+
+def test_only_a_build_waits_for_the_registry_and_a_helper_image_is_still_refused(
+    private_host: tuple[ContainerHost, Registry],
+) -> None:
+    host, registry = private_host
+    registry.failure = "unreachable"
+    with pytest.raises(ContainerHostRefused, match="unreachable"):
+        host.images.ensure("postgres:16")
