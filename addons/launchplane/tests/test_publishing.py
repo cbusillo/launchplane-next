@@ -483,6 +483,37 @@ class TestPublishing(TransactionCase):
         self.assertFalse(reason)
         self.assertCountEqual(admitted, [f"preview-{number}" for number in (*numbers, 100)])
 
+    def test_a_preview_nobody_remembers_is_found_on_its_server_and_removed_once_its_change_closed(self) -> None:
+        from threading import Event
+        from unittest.mock import MagicMock
+
+        from launchplane.docker_answers import ContainerHostError
+
+        from .. import event_intake
+
+        self.event_move("preview-5")
+        holds, silent = MagicMock(id=False), MagicMock(id=False)
+        holds.connect.return_value.previews_of.return_value = {5, 41, 42}
+        silent.connect.side_effect = ContainerHostError("Fixture")
+        git = MagicMock()
+        git.source = Publisher(**self.source)
+        git.previews.side_effect = GitHostError("GitHub does not answer.")
+        wake = event_intake.Wake(self.source["repository"], 1, "wake")
+        with (
+            patch.object(self.env.registry, "cursor", return_value=nullcontext(self.env.cr)),
+            patch.object(git_host, "reader", return_value=nullcontext(MagicMock())),
+            patch.object(event_intake, "EventSource", return_value=git),
+            patch.object(event_intake, "waiting_hosts", return_value=[silent, holds]),
+            patch.object(event_intake, "admit_event") as admit,
+        ):
+            self.assertTrue(event_intake.reconcile(self.env.registry, wake, Event()))
+            admit.assert_not_called()
+            git.previews.side_effect = None
+            git.previews.return_value = git_host.PreviewChanges([], {41}, {42})
+            event_intake.reconcile(self.env.registry, wake, Event())
+        git.previews.assert_called_with({5, 41, 42})
+        self.assertEqual([call.args[-2:] for call in admit.call_args_list], [("preview-41", None)])
+
     def test_repository_wake_reconciles_all_open_or_registered_previews(self) -> None:
         from threading import Event
         from unittest.mock import MagicMock

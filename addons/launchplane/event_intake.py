@@ -30,9 +30,9 @@ from launchplane.workflow import Publisher
 
 from .boundary import process_secrets
 from .controllers import current, json_response
-from .hosts import lane_host
+from .hosts import lane_host, waiting_hosts
 from .reports import Product
-from .requests import PREVIEW, MoveRequest, records
+from .requests import PREVIEW, LaneRegistration, MoveRequest, records
 from .store import (
     EventAdmission,
     EventUnchanged,
@@ -226,6 +226,28 @@ def open_preview_publication(
         return None
 
 
+# A preview can outlive its record, so the servers are asked too. One without a record gets one, which says where to remove it.
+def previews_on_servers(registry: Registry, product: str, product_id: int) -> set[int]:
+    found: set[int] = set()
+    with registry.cursor() as cr:
+        targets = waiting_hosts(api.Environment(cr, SUPERUSER_ID, {}), set(), set())
+    for target in targets:
+        try:
+            host = target.connect(process_secrets, reading=True)
+            with closing(host.client):
+                numbers = host.previews_of(product)
+        except ContainerHostError as error:
+            _logger.warning("Could not look for forgotten previews of %s on %s: %s", product, target.name, error)
+            continue
+        with registry.cursor() as cr:
+            lanes = records(api.Environment(cr, SUPERUSER_ID, {}), LaneRegistration)
+            known = set(lanes.search([("product_id", "=", product_id)]).mapped("name"))
+            forgotten = [f"preview-{number}" for number in sorted(numbers) if f"preview-{number}" not in known]
+            lanes.create([{"product_id": product_id, "name": lane, "host_id": target.id} for lane in forgotten])
+        found |= numbers
+    return found
+
+
 def reconcile(registry: Registry, wake: Wake, stopped: Event) -> str:
     with registry.cursor() as cr:
         env = api.Environment(cr, SUPERUSER_ID, {})
@@ -236,6 +258,8 @@ def reconcile(registry: Registry, wake: Wake, stopped: Event) -> str:
         product, product_id = str(record.name), record.ids[0]
         registered = {int(number[1]) for lane in reserved_previews(env, product_id) if (number := PREVIEW.fullmatch(lane))}
         bot = RequestStore.is_bot(record)
+    if not bot:
+        registered |= previews_on_servers(registry, product, product_id)
     with git_host.reader(source.repository, events=True) as client:
         git = EventSource(client, source, wake.repository_id)
         return reconcile_publications(registry, git, product, product_id, registered, stopped, previews=not bot)
