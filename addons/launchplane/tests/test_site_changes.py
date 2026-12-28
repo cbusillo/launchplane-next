@@ -285,8 +285,15 @@ class TestSiteChanges(MergeFixture):
         self.reader.checks_passed.assert_not_called()
 
     def test_a_change_launchplane_may_not_touch_shows_why_and_no_buttons(self) -> None:
-        self.product.public_address = "https://shop.example.com"
-        self.assertEqual(self._shown(), ("Direct merges need a preview-only product.", "You", False, False))
+        self._assign_client()
+        self.product["description"] = dict(self.product["description"]) | {
+            "single_instance": True,
+            "health_path": "/health",
+            "port": 8787,
+        }
+        status, who, can_ask, can_merge = self._shown()
+        self.assertIn("no preview for a Client to review", status)
+        self.assertEqual((who, can_ask, can_merge), ("You", False, False))
 
     def test_a_closed_change_leaves_the_list_and_a_failed_read_says_so(self) -> None:
         self._row()
