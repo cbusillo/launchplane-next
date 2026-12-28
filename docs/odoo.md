@@ -89,7 +89,8 @@ Odoo keeps its existing declaration under `odoo`. Declare the source once. A web
 ### Place an empty testing or preview lane
 
 A preview needs no placement. It opens on the server its product's Testing uses, or on the product's **Host** when
-Testing has none. If neither is set, no server is chosen and the preview waits until an administrator sets one.
+Testing has none. If neither is set and there is no default server, as on production, no server is chosen and the preview
+waits until an administrator sets one.
 Assign a preview only to put it somewhere else.
 
 On a saved Product form, use **Placement**. Enter `testing` or a numbered lane

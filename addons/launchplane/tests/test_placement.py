@@ -16,6 +16,7 @@ from requests import Response
 
 from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import ContainerHostError
+from launchplane.git_host import Publication
 from launchplane.instance import DataSet, InstanceState, OnHost, ProxySeen, RunningInstance, Unread, web_address_of
 from launchplane.judge import Work
 from launchplane.proxy import TraefikProxy
@@ -366,14 +367,24 @@ class TestPlacement(HttpCase):
         settings_only.write({"host_id": self.source.id})
         self.assertEqual(self._preview_server(), "source")
 
-    def test_a_preview_event_says_when_no_server_is_chosen(self) -> None:
+    def test_a_lane_registered_without_a_server_is_still_on_the_default_one(self) -> None:
+        self.registrations.create({"product_id": self.product.id, "name": "testing"})
+        with patch.dict(os.environ, LAUNCHPLANE_DEFAULT_HOST="target"):
+            self.assertEqual(self._preview_server(), "target")
+            self.registrations.create({"product_id": self.product.id, "name": "preview-6"})
+            self._testing().write({"host_id": self.source.id})
+            self.assertEqual(self._preview_server(), "target")
+
+    def test_a_preview_event_waits_and_names_the_preview_when_no_server_is_chosen(self) -> None:
         self.product.write({"host_id": False})
+        publication = Publication(7, 1, "registry.example/shop@sha256:" + "a" * 64)
         source = Publisher("example/shop", ".github/workflows/publish.yml", "registry.example/shop")
         with (
             patch.object(self.env.registry, "cursor", return_value=nullcontext(self.env.cr)),
-            cast(TestCase, self).assertRaisesRegex(Refused, "No server is chosen for preview-6"),
+            patch.dict(os.environ, LAUNCHPLANE_DEFAULT_HOST=""),
+            cast(TestCase, self).assertRaisesRegex(Refused, "preview-6"),
         ):
-            admit_event(self.env.registry, str(self.product.name), self.product.ids[0], source, "preview-6", None)
+            admit_event(self.env.registry, str(self.product.name), self.product.ids[0], source, "preview-6", publication)
 
     def test_refuses_retained_lane_data_without_a_running_instance(self) -> None:
         pair = DataSet(product=str(self.product.name), lane="testing", data_set="retained", networks=(), databases=(), volumes=())

@@ -232,11 +232,15 @@ def waiting_hosts(env: api.Environment, started: set[int | None], warned: set[in
 
 def assigned_host(product: models.BaseModel, lane: str) -> HostRecord:
     product = product.sudo()
-    registrations = product.env["launchplane.lane.registration"]
-    registration = registrations.search([("product_id", "=", product.id), ("name", "=", lane)], limit=1)
-    if PREVIEW.fullmatch(lane) and not registration["host_id"]:
-        return assigned_host(product, "testing") or product["host_id"]
-    return registration["host_id"] if registration else product["host_id"]
+    registrations = product.env["launchplane.lane.registration"].search([("product_id", "=", product.id)])
+    own = registrations.filtered(lambda row: row["name"] == lane)
+    if not PREVIEW.fullmatch(lane):
+        return own["host_id"] if own else product["host_id"]
+    default = default_host_record(product.env)
+    for registration in own + registrations.filtered(lambda row: row["name"] == "testing"):
+        if host := registration["host_id"] or default:
+            return host
+    return product["host_id"]
 
 
 def lane_host(env: api.Environment, product: str, lane: str) -> Host | None:

@@ -1874,7 +1874,7 @@ class RequestStore:
     ) -> MoveRequest:
         lanes = records(env, LaneRegistration)
         registration = lanes.search([("product_id", "=", product.id), ("name", "=", asked.lane)], limit=1)
-        if not self.matches_host(assigned_host(product, asked.lane).id):
+        if not self.matches_host(assigned_host(product, asked.lane)["id"]):
             raise Refused("The lane's host changed during admission. Retry the request.")
         if not registration:
             registration = lanes.create(
@@ -2250,7 +2250,7 @@ class RequestStore:
             lock_lane(env, name, lane_name)
             lanes = records(env, LaneRegistration)
             lane = lanes.search([("product_id", "=", product.id), ("name", "=", lane_name)], limit=1)
-            if not self.matches_host(assigned_host(product, lane_name).id):
+            if not self.matches_host(assigned_host(product, lane_name)["id"]):
                 raise Refused("The lane's host changed while checking its settings. Retry the change.")
             settings: dict[str, object] = lane["settings"] or {}
             actual = {key: value for key, value in (settings | changes).items() if value is not None}
