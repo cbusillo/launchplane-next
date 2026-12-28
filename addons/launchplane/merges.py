@@ -374,7 +374,7 @@ def check_before_asking(env: api.Environment, host: MergeHost, product: str, cha
         return wait
     if host.changes_workflows(host.merge_base(change), change.head):
         return waiting(WORKFLOW_FILES, "Change author")
-    if change.readiness != MergeReadiness.BEHIND:
+    if change.readiness == MergeReadiness.READY:
         return None
     checks = ask_worker(env, product, change.number, change.head, checks=True)
     return None if checks.outcome == "passed" else checks
@@ -392,10 +392,11 @@ def check_readiness(host: MergeHost, change: Change, *, preview: bool) -> Result
     if change.readiness == MergeReadiness.REQUIREMENTS:
         if host.waiting_for_review(change):
             return waiting("Waiting for required host review.", "Required reviewer")
-        return waiting("Required checks have not passed.", "CI or change author")
+        if not preview and not host.checks_passed(change):
+            return waiting("Required checks have not passed.", "CI or change author")
     if change.readiness == MergeReadiness.CHECKS:
         return waiting("Checks are pending or failing on this head.", "CI or change author")
-    if change.readiness != MergeReadiness.READY or (not preview and not change.candidate):
+    if change.readiness not in (MergeReadiness.READY, MergeReadiness.REQUIREMENTS) or (not preview and not change.candidate):
         return waiting("The git host is still checking mergeability.", "Git host")
     return None
 
@@ -684,7 +685,7 @@ def read_checks(env: api.Environment, product: str, number: int, head: str) -> R
                 return Result("passed", "", status=HTTPStatus.OK)
         return waiting("Waiting for checks on this head.", "CI or change author")
     except NoMergeKey:
-        return waiting("The change is behind the default branch. Update it before asking the Client.", "Change author")
+        return waiting("Launchplane has no merge key here, so it can't read this change's checks.")
     except (MergeRefused, ProductError) as error:
         return waiting(str(error))
     except GitHostError as error:

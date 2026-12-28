@@ -699,6 +699,17 @@ def same_text_edits(old: list[bytes], reviewed: list[bytes], new: list[bytes], c
     return True
 
 
+# GitHub counts a skipped required check as passed. Here it has to have run.
+def has_passed(reported: list[dict[str, Any]], name: str, app: int | None) -> bool:
+    results = [
+        check.get("conclusion") or check.get("state")
+        for check in reported
+        if check["name"] == name
+        and (app in (None, -1) or app == ((check.get("checkSuite") or {}).get("app") or {}).get("databaseId"))
+    ]
+    return bool(results) and set(results) == {"SUCCESS"}
+
+
 class MergeHost:
     def __init__(self, client: GitHub[Any], identity: RepositoryIdentity) -> None:
         self.client = client
@@ -714,7 +725,13 @@ class MergeHost:
         allowed = [(item["id"], item["full_name"].casefold()) for item in scope["repositories"]]
         if scope["total_count"] != 1 or allowed != [identity] or (repository["id"], repository["full_name"].casefold()) != identity:
             raise MergeRefused("The merge credential must reach this product's repository alone.")
-        if repository["fork"] or not repository["allow_merge_commit"]:
+        # The REST answer leaves this setting out for a read-only token.
+        owner, name = self.identity.repository.split("/", 1)
+        settings = self.client.graphql(
+            "query ($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { mergeCommitAllowed } }",
+            {"owner": owner, "name": name},
+        )["repository"]
+        if repository["fork"] or settings["mergeCommitAllowed"] is not True:
             raise MergeRefused("The repository must allow merge commits and not be a fork.")
         self.target = str(repository["default_branch"])
         self.repository_node = repository["node_id"]
@@ -787,7 +804,9 @@ class MergeHost:
             }""",
             {"owner": owner, "name": name, "number": change.number},
         )["repository"]["pullRequest"]
-        return value["headRefOid"] == change.head and value["reviewDecision"] in ("REVIEW_REQUIRED", "CHANGES_REQUESTED")
+        if value["headRefOid"] != change.head:
+            raise GitHostError("The change moved while its review was read. Check it again.")
+        return value["reviewDecision"] in ("REVIEW_REQUIRED", "CHANGES_REQUESTED")
 
     def _pull_request(self, number: int) -> dict[str, Any]:
         value = self.read(f"{self.path}/pulls/{number}")
@@ -869,13 +888,34 @@ class MergeHost:
         commit = self.client.graphql(
             """query ($owner: String!, $name: String!, $head: GitObjectID!) {
                 repository(owner: $owner, name: $name) {
-                    object(oid: $head) { ... on Commit { statusCheckRollup { state } } }
+                    object(oid: $head) { ... on Commit { statusCheckRollup { state contexts(first: 100) {
+                        pageInfo { hasNextPage }
+                        nodes {
+                            ... on CheckRun { name conclusion checkSuite { app { databaseId } } }
+                            ... on StatusContext { name: context state }
+                        }
+                    } } } }
                 }
             }""",
             {"owner": owner, "name": name, "head": change.head},
         )["repository"]["object"]
         checks: dict[str, Any] | None = commit["statusCheckRollup"] if commit else None
-        return checks is not None and checks["state"] == "SUCCESS"
+        if checks is None or checks["state"] != "SUCCESS":
+            return False
+        if checks["contexts"]["pageInfo"]["hasNextPage"]:
+            raise GitHostError("The git host returned incomplete merge evidence.")
+        reported = checks["contexts"]["nodes"]
+        return all(has_passed(reported, name, app) for name, app in self.required_checks(change.target))
+
+    # The summary of all checks leaves out a required check that never reported.
+    def required_checks(self, target: str) -> set[tuple[str, int | None]]:
+        branch = quote(target, safe="")
+        classic = self.read(f"{self.path}/branches/{branch}")["protection"]["required_status_checks"]["checks"]
+        rules = self.read_list(f"{self.path}/rules/branches/{branch}", per_page=100)
+        required = [rule["parameters"]["required_status_checks"] for rule in rules if rule["type"] == "required_status_checks"]
+        return {(check["context"], check["app_id"]) for check in classic} | {
+            (check["context"], check.get("integration_id")) for checks in required for check in checks
+        }
 
     def merge_base(self, change: Change) -> str:
         comparison = self.read(f"{self.path}/compare/{change.base}...{change.head}", per_page=1)

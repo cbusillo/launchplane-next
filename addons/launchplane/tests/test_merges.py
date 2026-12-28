@@ -89,6 +89,7 @@ class TestMerges(TransactionCase):
         self.host.merge_base.return_value = BASE
         self.host.same_change.return_value = True
         self.host.checks_passed.return_value = True
+        self.host.waiting_for_review.return_value = False
         self.host.changes_workflows.return_value = False
         self.receipts = records(self.env, merges.MergeReceipt)
         self.request = SimpleNamespace(session=SimpleNamespace(uid=self.admin.ids[0]), httprequest=SimpleNamespace(headers={}))
@@ -162,6 +163,33 @@ class TestMerges(TransactionCase):
         result = merges.prepare_client_review(self.env(user=self.admin.ids[0], su=False), PRODUCT, CHANGE.number)
         self.assertIsNone(result.review)
         self.assertEqual(result.status, HTTPStatus.CONFLICT)
+
+    def test_a_blocked_change_is_asked_about_and_merged_only_when_its_checks_and_review_pass(self) -> None:
+        self.host.change.return_value = blocked = replace(CHANGE, readiness=MergeReadiness.REQUIREMENTS)
+        self._approved()
+        admin = self.env(user=self.admin.ids[0], su=False)
+        for passed, review_needed, actor in ((False, False, "CI or change author"), (True, True, "Required reviewer")):
+            self.host.checks_passed.return_value = passed
+            self.host.waiting_for_review.return_value = review_needed
+            self.request.session.uid = self.admin.ids[0]
+            for result in (merges.prepare_client_review(admin, PRODUCT, CHANGE.number), self._merge(""), self._merge()):
+                self.assertEqual((result.status, result.next_actor), (HTTPStatus.CONFLICT, actor), result.reason)
+        self.host.submit_merge.assert_not_called()
+        self.host.checks_passed.return_value = True
+        self.host.waiting_for_review.return_value = False
+        self.host.submit_merge.side_effect = MergeRefused("The git host refused the merge.")
+        refused = self._merge()
+        self.assertEqual((refused.status, refused.reason), (HTTPStatus.CONFLICT, "The git host refused the merge."))
+        self.host.submit_merge.side_effect = None
+        self.host.change.side_effect = [blocked, replace(blocked, merged=True, candidate=LANDED)]
+        self.host.landed.return_value = Commit(LANDED, TREE, (BASE, HEAD))
+        self.assertEqual(self._merge().landed, LANDED)
+
+    def test_a_blocked_change_behind_the_default_branch_is_not_merged(self) -> None:
+        self._approved()
+        self.host.change.return_value = replace(CHANGE, base=LANDED, readiness=MergeReadiness.REQUIREMENTS)
+        self.assertEqual(self._merge().next_actor, "Change author")
+        self.host.submit_merge.assert_not_called()
 
     def test_without_a_merge_key_each_registered_product_still_asks_and_records_answers(self) -> None:
         client = self._assign_client()
@@ -263,7 +291,7 @@ class TestMerges(TransactionCase):
             result = merges.prepare_client_review(admin, PRODUCT, CHANGE.number)
         host.assert_called_once_with(SOURCE.repository, "inspect")
         self.assertIsNone(result.review)
-        self.assertEqual(result.next_actor, "Change author")
+        self.assertEqual(result.next_actor, "Administrator")
         self.assertTrue(self._open_review())
 
     def test_a_change_to_workflow_files_is_neither_asked_about_nor_merged(self) -> None:
