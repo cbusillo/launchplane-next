@@ -331,7 +331,7 @@ def owes_newer_version(env: api.Environment, product: int) -> bool:
     gave_way = records(env, MoveRequest).search(
         [("product_id", "=", product), ("work", "=", Work.MOVE), ("replaced_by_id.preview_idle_before", "!=", False)]
     )
-    latest = [last_lane_request(env, product, lane) for lane in set(gave_way.mapped("lane"))]
+    latest = [last_lane_request(env, product, lane) for lane in {str(row.lane) for row in gave_way}]
     return any(row.work == Work.END_MAINTENANCE and row.stands == Stands.DONE for row in latest)
 
 
