@@ -64,7 +64,8 @@ class TestSiteChanges(MergeFixture):
         self.assertEqual((row.title, row.status), ("Order totals include shipping.", "Not asked yet."))
         self.assertEqual((row.who, row.can_ask, row.can_ask_again, row.can_merge), ("You", True, False, False))
         with patch.object(merges, "read_preview", return_value=PreviewReading(BUILD)):
-            self.assertIsNone(row.action_ask())
+            self.assertEqual(row.action_ask()["params"]["message"], f"{name} is asked.")
+            self.assertEqual(row.action_ask()["params"]["message"], f"{name} is already asked.")
             review = self.receipts.search([("change", "=", CHANGE.number)], order="id desc", limit=1)
             self.assertEqual(self._shown(), (f"Waiting for {name}.", name, True, False))
             self._decide(client, review, approve=False)
@@ -72,8 +73,7 @@ class TestSiteChanges(MergeFixture):
             self.host.open_changes.return_value = [replace(OPENED, head=LANDED)]
             self.assertEqual(self._shown(), ("Changed since you asked.", "You", True, False))
             self.host.open_changes.return_value = [OPENED]
-            self.assertIsNone(self._row().action_ask())
-            self.assertEqual(self._shown()[0], f"{name} said it isn't right.")
+            self.assertEqual(self._row().action_ask()["params"]["message"], f"{name} said it isn't right.")
             self._decide(client, self._open_review())
             self.host.open_changes.return_value = [replace(OPENED, head=LANDED)]
             self.assertEqual(self._shown(), (f"{name} said an earlier version looks right.", "You", True, True))
@@ -192,6 +192,7 @@ class TestSiteChanges(MergeFixture):
             with patch.object(merges, "read_preview", return_value=PreviewReading("")):
                 self._work()
             self.assertEqual(self._shown()[:3], (f"Not asked. {reason}", "You", True))
+            self._press_while_the_preview_starts() if stands == Stands.FAILED else None
         accepted = SimpleNamespace(status_code=HTTPStatus.ACCEPTED)
         with patch.object(moves, "admit_request", return_value=accepted) as admit:
             self._press_while_the_preview_starts()
@@ -200,6 +201,49 @@ class TestSiteChanges(MergeFixture):
         with patch.object(merges, "read_preview", return_value=PreviewReading("")):
             self._work()
         self.assertIn("The preview is starting.", self._shown()[0])
+
+    def test_a_start_already_under_way_at_the_press_still_ends_the_ask_when_it_is_cancelled(self) -> None:
+        self._assign_client()
+        start = self._end_preview_start(Stands.WAITING)
+        self._press_while_the_preview_starts()
+        start.write({"stands": Stands.CANCELLED})
+        with patch.object(merges, "read_preview", return_value=PreviewReading("")):
+            self._work()
+        self.assertEqual(self._shown()[0], f"Not asked. {merges.PREVIEW_CANCELLED}")
+
+    def test_an_ask_kept_before_the_preview_could_start_requests_the_start_later_and_only_once(self) -> None:
+        self._assign_client()
+        row = self._row()
+        with patch.object(merges, "read_preview", return_value=PreviewReading(None)):
+            self.assertIsNone(row.action_ask())
+        self.assertIn("did not answer", self._shown()[0])
+        with (
+            patch.object(merges, "read_preview", return_value=PreviewReading("")),
+            patch.object(merges, "keep_wake", return_value=True) as wake,
+        ):
+            self._work()
+            self._work()
+        wake.assert_called_once()
+        with (
+            patch.object(merges, "read_preview", return_value=PreviewReading("")),
+            patch.object(merges, "wake_reason", return_value="Waiting for a readable host for preview-42."),
+        ):
+            self._work()
+        self.assertIn("Waiting for a readable host", self._shown()[0])
+
+    def test_a_decline_given_while_the_ask_is_prepared_stands(self) -> None:
+        client = self._assign_client()
+        review = self._open_review()
+        self._press_while_the_preview_starts()
+
+        def decline_meanwhile(*_reading: object) -> PreviewReading:
+            review.write({"finished": True, "declined_by_id": client})
+            return PreviewReading(BUILD)
+
+        with patch.object(merges, "read_preview", side_effect=decline_meanwhile):
+            self._work()
+        self.assertEqual(self.receipts.search_count([("change", "=", CHANGE.number)]), 1)
+        self.assertIn("said it isn't right.", self._shown()[0])
 
     def test_a_preview_without_a_server_says_so_and_asks_after_one_is_picked(self) -> None:
         self._assign_client()

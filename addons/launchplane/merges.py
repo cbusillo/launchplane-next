@@ -42,7 +42,7 @@ from launchplane.workflow import Publisher
 
 from . import hosts, inventory
 from .controllers import browser_problem, current, json_response, prefers_html
-from .event_intake import keep_wake
+from .event_intake import keep_wake, wake_reason
 from .operations import OperationsUnavailable, Reply, call_operation
 from .people import has_group, is_director_client, visible_products
 from .preview_idle import PreviewReading, describe_preview, pending_idle_pause, preview_link, queue_wake
@@ -111,11 +111,12 @@ class Result:
         return self.status == HTTPStatus.SERVICE_UNAVAILABLE
 
 
-# An ask the worker finishes: the version it was pressed for, and the preview's last request at that time.
+# An ask the worker finishes: its version, the preview start that had already ended by then, and whether a new one was requested.
 @dataclass(frozen=True)
 class Pending:
     head: str
-    request: int
+    ended: int
+    started: bool
 
 
 RESULT = TypeAdapter(Result)
@@ -282,6 +283,7 @@ def record_client_review(
     change: Change,
     base: str,
     existing: MergeReceipt,
+    was_open: bool,
     unchanged: bool,
     build: str,
 ) -> Result:
@@ -291,7 +293,7 @@ def record_client_review(
     if (row.id, row["client_id"].id, current_source) != (product.id, product["client_id"].id, source):
         return waiting("The product or its Client changed. Prepare the preview again.")
     review = current_review(env, row, change.number, repository)
-    if review != existing:
+    if review != existing or (review.finished and was_open):
         return waiting("The review changed. Refresh the change before asking again.")
     if review and not review.finished:
         if (review["product_id"], review["client_id"]) == (row, row["client_id"]) and unchanged:
@@ -348,22 +350,33 @@ def request_preview(
     lane = f"preview-{number}"
     if pending_idle_pause(env, row.ids[0], lane):
         return waiting("The preview is finishing its pause.", "Preview worker")
+    last = last_lane_request(env, row.ids[0], lane)
+    if pending and pending.started:
+        return follow_start(env, source, publication, pending, last)
     if paused:
         queue_wake(env, row, lane)
-    last = last_lane_request(env, row.ids[0], lane)
-    same_build = last.work == Work.MOVE and (last.run, last.build) == (str(publication.run), publication.build)
-    if pending:
-        if same_build and last.ids[0] > pending.request and last.stands in (Stands.CANCELLED, Stands.FAILED):
-            return waiting(PREVIEW_CANCELLED if last.stands == Stands.CANCELLED else PREVIEW_FAILED)
-        return waiting(PREVIEW_STARTING, "Preview worker")
-    # The worker never repeats a start someone cancelled. This press asks for it again.
-    if same_build and last.stands == Stands.CANCELLED:
-        return restart_preview(env, row, publication, last)
+    # A source event never repeats a start someone cancelled. A press does.
+    if last.stands == Stands.CANCELLED and starts_build(last, publication):
+        check_preview_limit(env(su=True), row, lane)
+        return waiting(PREVIEW_CANCELLED) if pending else restart_preview(env, row, publication, last)
     env = env(su=True)
     if not keep_wake(env, WakeHint(source.repository, repository, source.workflow)):
         return waiting("Check that the preview repository has one registered product.")
     check_preview_limit(env, row, lane)
     return waiting(PREVIEW_STARTING, "Preview worker")
+
+
+def starts_build(request: MoveRequest, publication: Publication) -> bool:
+    return request.work == Work.MOVE and (request.run, request.build) == (str(publication.run), publication.build)
+
+
+def follow_start(env: api.Environment, source: Publisher, publication: Publication, pending: Pending, last: MoveRequest) -> Result:
+    ours = last.work == Work.END_MAINTENANCE or starts_build(last, publication)
+    if ours and last.ids[0] != pending.ended:
+        if last.stands in (Stands.CANCELLED, Stands.FAILED):
+            return waiting(PREVIEW_CANCELLED if last.stands == Stands.CANCELLED else PREVIEW_FAILED)
+        return waiting(PREVIEW_STARTING, "Preview worker")
+    return waiting(wake_reason(env, source.repository) or PREVIEW_STARTING, "Preview worker")
 
 
 def prepare_client_review(env: api.Environment, product: str, number: int) -> Result:
@@ -372,7 +385,7 @@ def prepare_client_review(env: api.Environment, product: str, number: int) -> Re
 
 # With `pending`, the worker finishes what an administrator's session asked for.
 def prepare_review(env: api.Environment, product: str, number: int, pending: Pending | None = None) -> Result:
-    if not manages_changes(env):
+    if not env.user["active"] or not manages_changes(env):
         return ASK_REFUSED
     try:
         row, source = change_source(env, product, internal=False)
@@ -386,7 +399,8 @@ def prepare_review(env: api.Environment, product: str, number: int, pending: Pen
                 return waiting("Waiting for a verified build of this change.", "CI")
             base = host.merge_base(change)
             existing = current_review(env, row, number, repository)
-            unchanged = bool(existing and not existing.finished and matches_review(host, existing, change, base))
+            was_open = bool(existing and not existing.finished)
+            unchanged = was_open and matches_review(host, existing, change, base)
         preview = read_preview(env, row, number)
         serving = preview.build
         if serving is None:
@@ -401,7 +415,7 @@ def prepare_review(env: api.Environment, product: str, number: int, pending: Pen
                 return waiting("Another change is being prepared. Retry the preview.", "Launchplane")
             with env.registry.cursor() as cursor:
                 return record_client_review(
-                    env(cr=cursor), repository, owners, row, source, change, base, existing, unchanged, publication.build
+                    env(cr=cursor), repository, owners, row, source, change, base, existing, was_open, unchanged, publication.build
                 )
     except (MergeRefused, ProductError, Refused) as error:
         return waiting(str(error))

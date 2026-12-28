@@ -142,6 +142,10 @@ def pending_wakes(registry: Registry) -> list[Wake]:
         return [Wake(str(row.repository), int(row.repository_number), str(row.version)) for row in due]
 
 
+def wake_reason(env: api.Environment, repository: str) -> str:
+    return str(records(env(su=True), SourceWake).search([("repository", "=", repository)], limit=1).reason or "")
+
+
 def oldest_wake(env: api.Environment) -> datetime | None:
     found = records(env, SourceWake).sudo().search([("reason", "!=", SLEEPING_PREVIEW)], order="create_date, id", limit=1)
     return found["create_date"] if found else None

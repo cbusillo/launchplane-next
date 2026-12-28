@@ -11,11 +11,22 @@ from psycopg2 import OperationalError
 
 from launchplane.docker_answers import ContainerHostError
 from launchplane.product import ProductError
+from launchplane.record import Stands
 
-from .merges import Pending, Result, check_approval, current_review, is_current_decline, prepare_review
+from .merges import (
+    PREVIEW_STARTING,
+    MergeReceipt,
+    Pending,
+    Result,
+    check_approval,
+    current_review,
+    is_current_decline,
+    prepare_review,
+)
 from .people import AUTOMATIC
 from .reports import Product
 from .requests import records
+from .store import last_lane_request
 
 _logger = logging.getLogger(__name__)
 NEW_CLIENT = "The site's Client changed."
@@ -31,7 +42,8 @@ class ClientAsk(models.Model):
     head = fields.Char(required=True)
     client_id = fields.Many2one("res.partner", required=True, ondelete="cascade")
     actor_id = fields.Many2one("res.users", required=True, ondelete="cascade")
-    last_request = fields.Integer()
+    ended_request = fields.Integer()
+    started = fields.Boolean()
     reason = fields.Char(required=True)
     next_actor = fields.Char()
     stopped = fields.Boolean()
@@ -43,12 +55,20 @@ def find_ask(env: api.Environment, product: Product, change: int) -> ClientAsk:
     return records(env(su=True), ClientAsk).search([("product_id", "=", product.id), ("change", "=", change)], limit=1)
 
 
-def keep_ask(env: api.Environment, product: Product, change: int, pressed: Pending, result: Result) -> None:
+# The preview start that had already ended, so its end is not taken for the end of the next one.
+def ended_start(env: api.Environment, product: Product, change: int) -> int:
+    last = last_lane_request(env, product.ids[0], f"preview-{change}")
+    return last.ids[0] if last.stands in (Stands.CANCELLED, Stands.FAILED) else 0
+
+
+def keep_ask(product: Product, client: models.BaseModel, change: int, head: str, ended: int, result: Result) -> None:
+    env = product.env
     values = {
-        "head": pressed.head,
-        "client_id": product["client_id"].id,
+        "head": head,
+        "client_id": client.ids[0],
         "actor_id": env.uid,
-        "last_request": pressed.request,
+        "ended_request": ended,
+        "started": result.reason == PREVIEW_STARTING,
         "reason": result.reason,
         "next_actor": result.next_actor,
         "stopped": False,
@@ -59,27 +79,28 @@ def keep_ask(env: api.Environment, product: Product, change: int, pressed: Pendi
         records(env(su=True), ClientAsk).create([{"product_id": product.id, "change": change, **values}])
 
 
-def is_answered(product: Product, change: int, head: str) -> bool:
-    review = current_review(product.env, product, change)
+def is_answered(product: Product, review: MergeReceipt, head: str) -> bool:
     current = review.head == head and review["client_id"] == product["client_id"]
     return current and (check_approval(product, review) is None or is_current_decline(review))
 
 
 def continue_ask(ask: ClientAsk) -> None:
     product = cast(Product, ask["product_id"])
-    if is_answered(product, int(ask.change), str(ask.head)):
+    if is_answered(product, current_review(ask.env, product, int(ask.change)), str(ask.head)):
         ask.unlink()
         return
     if product["client_id"] != ask["client_id"]:
         ask.write({"reason": NEW_CLIENT, "next_actor": "Administrator", "stopped": True})
         return
     actor = ask.env(user=ask["actor_id"].id, su=False)
-    result = prepare_review(actor, str(product.name), int(ask.change), Pending(str(ask.head), int(ask.last_request)))
+    pending = Pending(str(ask.head), int(ask.ended_request), bool(ask.started))
+    result = prepare_review(actor, str(product.name), int(ask.change), pending)
     if result.review:
         ask.unlink()
         return
     waits = result.next_actor in AUTOMATIC or result.can_retry
-    ask.write({"reason": result.reason, "next_actor": result.next_actor, "stopped": not waits})
+    started = ask.started or result.reason == PREVIEW_STARTING
+    ask.write({"reason": result.reason, "next_actor": result.next_actor, "started": started, "stopped": not waits})
 
 
 def continue_asks(registry: Registry, stopped: Event) -> None:
@@ -94,5 +115,5 @@ def continue_asks(registry: Registry, stopped: Event) -> None:
                 ask = records(api.Environment(cursor, SUPERUSER_ID, {}), ClientAsk).browse(number).exists()
                 if ask and not ask.stopped:
                     continue_ask(ask)
-        except (AccessError, ContainerHostError, DockerException, OperationalError, OSError, ProductError) as error:
+        except (AccessError, ContainerHostError, DockerException, OperationalError, OSError, ProductError, ValueError) as error:
             _logger.warning("Could not continue a waiting Client question (%s). The lane worker will retry.", type(error).__name__)

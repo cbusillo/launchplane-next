@@ -21,7 +21,7 @@ from launchplane.git_host import (
 from launchplane.product import ProductError
 from launchplane.secret_boundary import JsonValue
 
-from .client_asks import ClientAsk, find_ask, is_answered, keep_ask
+from .client_asks import ClientAsk, ended_start, find_ask, is_answered, keep_ask
 from .hosts import lane_host
 from .merges import (
     CHECKS_WAIT,
@@ -29,7 +29,6 @@ from .merges import (
     NO_SERVER,
     REASON_LIMIT,
     MergeReceipt,
-    Pending,
     Result,
     admin_session,
     ask_worker,
@@ -53,7 +52,7 @@ from .recovery import open_form
 from .release_start import NOTHING_TO_TEST
 from .reports import Product
 from .requests import LaneRegistration, records
-from .store import RequestStore, last_lane_request
+from .store import RequestStore
 
 LANDED = ("merged", "already_merged")
 NEXT = {
@@ -155,6 +154,11 @@ def read_open_changes(env: api.Environment, arguments: dict[str, JsonValue]) -> 
     return Reply(status=HTTPStatus.OK, body=LISTING.dump_python(listing, mode="json"))
 
 
+def notify(message: str) -> dict[str, Any]:
+    done = {"type": "success", "message": message, "next": {"type": "ir.actions.act_window_close"}}
+    return {"type": "ir.actions.client", "tag": "display_notification", "params": done}
+
+
 class SiteChange(models.TransientModel):
     _name = "launchplane.change"
     _description = "Open change of a site"
@@ -187,13 +191,14 @@ class SiteChange(models.TransientModel):
             product, number = cast(Product, row["product_id"]), int(row.number)
             internal = merges_without_client(product)
             review = current_review(self.env, product, number)
+            answered = is_answered(product, review, str(row.head))
             review = review.filtered(lambda each, client=product["client_id"]: each["client_id"] == client)
             approved = not internal and is_approved(product, review)
             ask = find_ask(self.env, product, number)
             row.status, row.who = row._describe(review, ask, internal=internal, approved=approved)
             row.can_merge = not row.wait and (internal or approved)
             asking = ask.head == row.head and not ask.stopped
-            can_ask = not (row.wait or internal or asking or is_answered(product, number, str(row.head)))
+            can_ask = not (row.wait or internal or asking or answered)
             row.can_ask, row.can_ask_again = can_ask and not review, can_ask and bool(review)
 
     def _describe(self, review: MergeReceipt, ask: ClientAsk, *, internal: bool, approved: bool) -> tuple[str, str]:
@@ -203,7 +208,7 @@ class SiteChange(models.TransientModel):
             return f"{client} said it isn't right.", "An agent"
         if internal:
             answer, who = "Ready to merge.", "You"
-        elif approved:
+        elif approved and (same or not ask):
             answer, who = f"{client} said {'it' if same else 'an earlier version'} looks right.", "You"
         elif ask:
             answer, who = self._describe_ask(ask, client)
@@ -255,17 +260,18 @@ class SiteChange(models.TransientModel):
     def action_ask(self) -> dict[str, Any] | None:
         self.ensure_one()
         product, number = cast(Product, self["product_id"]), int(self.number)
-        if is_answered(product, number, str(self.head)):
-            return None
-        before = next(iter(last_lane_request(self.env, product.ids[0], f"preview-{number}").ids), 0)
+        client, asked = product["client_id"], current_review(self.env, product, number)
+        if is_answered(product, asked, str(self.head)):
+            return notify(str(self.status))
+        ended = ended_start(self.env, product, number)
         result = prepare_client_review(self.env, str(product.name), number)
         self.head = result.head or self.head
         if result.review:
             find_ask(self.env, product, number).unlink()
-            return None
+            return notify(f"{client.display_name} is {'already asked' if result.review in asked.ids else 'asked'}.")
         # Raising from here on would undo the preview's wake-up.
         if result.next_actor in AUTOMATIC:
-            keep_ask(self.env, product, number, Pending(str(self.head), before), result)
+            keep_ask(product, client, number, str(self.head), ended, result)
             return None
         return self._open_window("Not asked", result)
 
@@ -298,11 +304,7 @@ class SiteChange(models.TransientModel):
         self.merged = result.outcome in LANDED
         if not self.merged or result.next_actor:
             return self._open_window("Merge", result)
-        return {
-            "type": "ir.actions.client",
-            "tag": "display_notification",
-            "params": {"type": "success", "message": result.reason, "next": {"type": "ir.actions.act_window_close"}},
-        }
+        return notify(result.reason)
 
 
 class ChangedSite(models.Model):
