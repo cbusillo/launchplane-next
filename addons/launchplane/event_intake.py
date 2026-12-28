@@ -6,7 +6,6 @@ from http import HTTPStatus
 from itertools import count
 from pathlib import Path
 from threading import Event
-from typing import cast
 from uuid import uuid4
 
 from docker.errors import DockerException
@@ -390,7 +389,7 @@ def has_changed_sleep(env: api.Environment, product: int) -> bool:
 # Launchplane does not follow an archived site, so one that was just edited may have come back.
 def was_just_edited(product: Product) -> bool:
     since = datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=2 * TESTING_INTERVAL)
-    return bool(product.exists()) and cast(datetime, product["write_date"]) > since
+    return bool(product.search_count([("id", "in", product.ids), ("write_date", ">", since)], limit=1))
 
 
 def keep_testing_newest(registry: Registry, stopped: Event, *, previews: bool = False) -> None:
