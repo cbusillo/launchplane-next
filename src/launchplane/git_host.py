@@ -462,6 +462,7 @@ class PreviewChange:
     number: int
     head: str
     same_repository: bool
+    draft: bool = False
 
 
 @dataclass(frozen=True)
@@ -489,9 +490,8 @@ class EventSource:
         ):
             if change.base.repo.id != self.repository_id or change.state != "open":
                 raise GitHostError("The git host did not confirm the open changes.")
-            opened.append(
-                PreviewChange(change.number, change.head.sha, bool(change.head.repo and change.head.repo.id == self.repository_id))
-            )
+            own = bool(change.head.repo and change.head.repo.id == self.repository_id)
+            opened.append(PreviewChange(change.number, change.head.sha, own, bool(change.draft)))
         closed: set[int] = set()
         unconfirmed: set[int] = set()
         for number in registered - {change.number for change in opened}:

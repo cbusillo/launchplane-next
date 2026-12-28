@@ -52,6 +52,6 @@ def wake_hint(raw: bytes, event: str) -> WakeHint | None:
         if body.action != "completed" or run is None or run.event not in ("push", "pull_request"):
             return None
         return WakeHint(repository.full_name, repository.id, run.path)
-    if body.action not in ("opened", "reopened", "synchronize", "closed"):
+    if body.action not in ("opened", "reopened", "synchronize", "ready_for_review", "closed"):
         return None
     return WakeHint(repository.full_name, repository.id, None)

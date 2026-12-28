@@ -514,7 +514,7 @@ def test_one_unconfirmed_preview_does_not_hide_other_closed_changes() -> None:
     repository = client.rest.repos.get.return_value.parsed_data
     repository.id, repository.full_name, repository.default_branch = 42, REPOSITORY, "main"
     active = MagicMock(number=7, state="open")
-    active.base.repo.id, active.head.repo.id, active.head.sha = 42, 42, "head"
+    active.base.repo.id, active.head.repo.id, active.head.sha, active.draft = 42, 42, "head", True
     client.rest.paginate.return_value = [active]
     retired = MagicMock(number=9, state="closed")
     retired.base.repo.id = 42
@@ -526,7 +526,7 @@ def test_one_unconfirmed_preview_does_not_hide_other_closed_changes() -> None:
 
     client.rest.pulls.get.side_effect = read_change
     changes = EventSource(client, PUBLISHER, 42).previews({7, 8, 9})
-    assert changes.opened == [PreviewChange(7, "head", True)]
+    assert changes.opened == [PreviewChange(7, "head", True, draft=True)]
     assert changes.closed == {9}
     assert changes.unconfirmed == {8}
 

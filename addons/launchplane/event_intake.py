@@ -220,6 +220,10 @@ def open_preview_publication(
         return None
 
 
+def preview_numbers(lanes: set[str]) -> set[int]:
+    return {int(number[1]) for lane in lanes if (number := PREVIEW.fullmatch(lane))}
+
+
 def reconcile(registry: Registry, wake: Wake, stopped: Event) -> str:
     with registry.cursor() as cr:
         env = api.Environment(cr, SUPERUSER_ID, {})
@@ -228,11 +232,12 @@ def reconcile(registry: Registry, wake: Wake, stopped: Event) -> str:
             return ""
         record, source = match
         product, product_id = str(record.name), record.ids[0]
-        registered = {int(number[1]) for lane in reserved_previews(env, product_id) if (number := PREVIEW.fullmatch(lane))}
+        registered = preview_numbers(reserved_previews(env, product_id))
+        in_slots = preview_numbers(reserved_previews(env, product_id, slots=True))
         bot = RequestStore.is_bot(record)
     with git_host.reader(source.repository, events=True) as client:
         git = EventSource(client, source, wake.repository_id)
-        return reconcile_publications(registry, git, product, product_id, registered, stopped, previews=not bot)
+        return reconcile_publications(registry, git, product, product_id, registered, in_slots, stopped, previews=not bot)
 
 
 def listed_previews(git: EventSource, registered: set[int], waiting: list[str]) -> PreviewChanges:
@@ -249,6 +254,7 @@ def reconcile_publications(
     product: str,
     product_id: int,
     registered: set[int],
+    in_slots: set[int],
     stopped: Event,
     *,
     previews: bool = True,
@@ -273,8 +279,8 @@ def reconcile_publications(
 
     for number in sorted(changes.closed):
         deliver(f"preview-{number}", None)
-    own_changes = (row for row in changes.opened if row.same_repository)
-    for change in sorted(own_changes, key=lambda row: (row.number in registered, row.number)):
+    wanted = (row for row in changes.opened if row.same_repository and (not row.draft or row.number in in_slots))
+    for change in sorted(wanted, key=lambda row: (row.number in registered, -row.number)):
         if build := open_preview_publication(registry, product, product_id, git, change, waiting):
             deliver(f"preview-{change.number}", build)
     return next(iter(waiting), SLEEPING_PREVIEW if sleeping else "")

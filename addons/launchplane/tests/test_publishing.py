@@ -485,6 +485,42 @@ class TestPublishing(TransactionCase):
         self.assertIn("preview-100", admitted)
         self.assertEqual(len(admitted), store.PREVIEW_LIMIT)
 
+    def _wake_lanes(self, *opened: git_host.PreviewChange) -> list[str]:
+        from threading import Event
+        from unittest.mock import MagicMock
+
+        from .. import event_intake
+
+        git = MagicMock()
+        git.source = Publisher(**self.source)
+        git.previews.return_value = git_host.PreviewChanges(list(opened), set(), set())
+        git.publication.return_value = git_host.Publication(7, 1, self.image)
+        delivered: list[str] = []
+
+        def deliver(_registry: object, _product: str, _owner: int, _source: Publisher, lane: str, _build: object) -> None:
+            self.event_move(lane)
+            delivered.append(lane)
+
+        with (
+            patch.object(self.env.registry, "cursor", return_value=nullcontext(self.env.cr)),
+            patch.object(git_host, "reader", return_value=nullcontext(MagicMock())),
+            patch.object(event_intake, "EventSource", return_value=git),
+            patch.object(event_intake, "admit_event", side_effect=deliver),
+        ):
+            event_intake.reconcile(self.env.registry, event_intake.Wake(self.source["repository"], 1, "wake"), Event())
+        return delivered
+
+    def test_the_newest_ready_changes_get_the_free_preview_slots(self) -> None:
+        opened = [git_host.PreviewChange(number, "head", True, draft=number == 8) for number in range(1, 9)]
+        self.assertEqual(self._wake_lanes(*opened), [f"preview-{number}" for number in (7, 6, 5, 4, 3)])
+
+    def test_a_draft_keeps_the_preview_it_has_and_never_starts_one(self) -> None:
+        self.event_move("preview-1")
+        failed = self.event_move("preview-2")
+        records(self.env, store.MoveRequest).browse(failed.id).record_end(Stands.FAILED, {"release_verdict": "none"})
+        drafts = [git_host.PreviewChange(number, "head", True, draft=True) for number in (1, 2, 3)]
+        self.assertEqual(self._wake_lanes(*drafts), ["preview-1"])
+
     def test_a_failed_switch_that_committed_still_occupies_its_preview_slot(self) -> None:
         first = self.event_move("preview-1")
         records(self.env, store.MoveRequest).browse(first.id).write({"stands": "failed", "release_verdict": "committed"})
@@ -548,14 +584,14 @@ class TestPublishing(TransactionCase):
         )
         git.previews.side_effect = GitHostError("Preview list unavailable")
         with patch.object(event_intake, "admit_event") as admit:
-            retry = event_intake.reconcile_publications(self.env.registry, git, "site", self.site.ids[0], {5}, Event())
+            retry = event_intake.reconcile_publications(self.env.registry, git, "site", self.site.ids[0], {5}, {5}, Event())
         self.assertTrue(retry)
         self.assertNotEqual(retry, event_intake.SLEEPING_PREVIEW)
         admit.assert_not_called()
         git.previews.side_effect = None
         git.previews.return_value = PreviewChanges([], {5, 6}, set())
         with patch.object(event_intake, "admit_event", side_effect=[OSError(), None]) as admit:
-            retry = event_intake.reconcile_publications(self.env.registry, git, "site", self.site.ids[0], {5}, Event())
+            retry = event_intake.reconcile_publications(self.env.registry, git, "site", self.site.ids[0], {5}, {5}, Event())
         self.assertTrue(retry)
         self.assertEqual([call.args[-2] for call in admit.call_args_list], ["preview-5", "preview-6"])
 
