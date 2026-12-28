@@ -172,6 +172,7 @@ class DataSet(BaseModel, frozen=True):
     initializer: str | None = None
     first_start_generation: str | None = None
     set_aside: str | None = None
+    unfinished: bool = Field(default=False, exclude=True)
     copy_of: str | None = None
     release_copy: bool = Field(default=False, exclude=True)
     storage_ready: bool = False

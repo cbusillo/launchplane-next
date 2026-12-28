@@ -30,6 +30,27 @@ class TestObservationViews(TransactionCase):
                     model.search_count([])
                     read.assert_called_once()
 
+    def test_only_a_clients_activity_rows_stay_closed(self) -> None:
+        client = self.env["res.users"].create(
+            {
+                "name": "Rows",
+                "login": "rows-client",
+                "group_ids": [fields.Command.set(self.env.ref("launchplane.group_client").ids)],
+            }
+        )
+        form = self.env.ref("launchplane.product_form").id
+
+        def opens(person: models.BaseModel) -> dict[str, bool]:
+            sent = cast(Any, self.env["launchplane.product"].with_user(person)).get_views([(form, "form")])
+            (rows,) = etree.fromstring(sent["views"]["form"]["arch"]).xpath("//field[@name='site_updates']")
+            (table,), (cards,) = rows.xpath("list"), rows.xpath("kanban")
+            return {"computer": table.get("no_open") != "1", "phone": cards.get("can_open") != "0"}
+
+        # Odoo remembers the form it built last, so neither may get the other's.
+        admin = self.env.ref("base.user_admin")
+        for user, may in ((client, False), (admin, True), (client, False), (admin, True)):
+            self.assertEqual(opens(user), {"computer": may, "phone": may})
+
     def test_a_site_page_opens_for_people_who_are_not_administrators(self) -> None:
         for group in ("launchplane.group_client", "launchplane.group_staff"):
             user = self.env["res.users"].create(
