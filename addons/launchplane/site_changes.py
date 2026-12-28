@@ -22,13 +22,25 @@ from launchplane.judge import Work
 from launchplane.product import ProductError
 from launchplane.secret_boundary import JsonValue
 
-from .client_asks import ClientAsk, ended_start, find_ask, is_answered, keep_ask
+from .client_asks import NEW_CLIENT, ClientAsk, ended_start, find_ask, is_answered, keep_ask
 from .hosts import lane_host
 from .merges import (
+    BEHIND,
+    BUILD_WAIT,
+    CHECKS_PENDING,
     CHECKS_WAIT,
+    CONFLICTS,
+    HOST_CHECKING,
     MERGEABILITY_RECHECK_DELAY,
+    NEEDS_SERVER,
+    NEWER_HEAD,
+    NEWER_VERSION,
     NO_SERVER,
+    PREVIEW_CANCELLED,
+    PREVIEW_FAILED,
+    PREVIEW_STARTING,
     REASON_LIMIT,
+    REVIEW_WAIT,
     MergeReceipt,
     Result,
     admin_session,
@@ -62,6 +74,44 @@ NEXT = {
     "CI or change author": "CI or an agent",
     "Git host": "GitHub",
 }
+STATES = [
+    ("not_asked", "Not asked"),
+    ("asked", "Asked"),
+    ("approved", "Approved"),
+    ("declined", "Declined"),
+    ("changed", "Changed"),
+    ("starting", "Starting"),
+    ("waiting", "Waiting"),
+    ("no_server", "No server"),
+    ("preview_failed", "Preview failed"),
+    ("checks", "Checks"),
+    ("review", "Review"),
+    ("conflict", "Conflict"),
+    ("behind", "Behind"),
+    ("draft", "Draft"),
+    ("ready", "Ready"),
+    ("blocked", "Blocked"),
+]
+DRAFT = "Still a draft."
+# The label and the plain words for a reason. One that isn't here is Blocked and shows as the API gives it.
+REASONS = {
+    DRAFT: ("draft", "It isn't finished."),
+    CHECKS_WAIT: ("checks", "The checks haven't all passed."),
+    CHECKS_PENDING: ("checks", "The checks haven't all passed."),
+    HOST_CHECKING: ("checks", "GitHub is still checking it."),
+    REVIEW_WAIT: ("review", "It needs a review on GitHub."),
+    CONFLICTS: ("conflict", "It clashes with another change."),
+    BEHIND: ("behind", "It has to be updated first."),
+    BUILD_WAIT: ("blocked", "It has no verified build yet."),
+    NEWER_HEAD: ("changed", "It changed, so press Merge again."),
+    NEEDS_SERVER: ("no_server", "Choose a server for the preview."),
+    PREVIEW_STARTING: ("starting", PREVIEW_STARTING),
+    PREVIEW_CANCELLED: ("not_asked", PREVIEW_CANCELLED),
+    PREVIEW_FAILED: ("preview_failed", PREVIEW_FAILED),
+    NEWER_VERSION: ("changed", NEWER_VERSION),
+    NEW_CLIENT: ("not_asked", NEW_CLIENT),
+}
+UNREAD = "Couldn't read the changes. Trying again."
 
 
 @dataclass(frozen=True)
@@ -88,7 +138,7 @@ def is_approved(product: Product, review: MergeReceipt) -> bool:
 
 def read_wait(host: MergeHost, change: Change, *, merging: bool, no_merge: MergeRefused | None) -> Result | None:
     if change.state == "draft":
-        return waiting("Still a draft.", "Change author")
+        return waiting(DRAFT, "Change author")
     if merging and no_merge:
         return waiting(str(no_merge))
     wait = check_readiness(host, change, preview=not merging)
@@ -155,6 +205,12 @@ def read_open_changes(env: api.Environment, arguments: dict[str, JsonValue]) -> 
     return Reply(status=HTTPStatus.OK, body=LISTING.dump_python(listing, mode="json"))
 
 
+def explain(result: Result) -> str:
+    _, words = REASONS.get(result.reason, ("", result.reason))
+    who = NEXT.get(result.next_actor, result.next_actor)
+    return words if who in ("", "You") or result.reason == NEWER_HEAD else f"{words} Next: {who}."
+
+
 def notify(message: str) -> dict[str, Any]:
     done = {"type": "success", "message": message, "next": {"type": "ir.actions.act_window_close"}}
     return {"type": "ir.actions.client", "tag": "display_notification", "params": done}
@@ -173,7 +229,8 @@ class SiteChange(models.TransientModel):
     wait = fields.Char(readonly=True)
     next_actor = fields.Char(readonly=True)
     merged = fields.Boolean(readonly=True)
-    status = fields.Text(compute="_compute_status")
+    status = fields.Selection(STATES, compute="_compute_status")  # pyright: ignore[reportArgumentType]
+    detail = fields.Text(compute="_compute_status")
     who = fields.Char(compute="_compute_status")
     can_ask = fields.Boolean(compute="_compute_status")
     can_ask_again = fields.Boolean(compute="_compute_status")
@@ -196,39 +253,46 @@ class SiteChange(models.TransientModel):
             review = review.filtered(lambda each, client=product["client_id"]: each["client_id"] == client)
             approved = not internal and is_approved(product, review)
             ask = find_ask(self.env, product, number)
-            row.status, row.who = row._describe(review, ask, internal=internal, approved=approved)
+            row.status, row.who, row.detail = row._describe(review, ask, internal=internal, approved=approved)
             row.can_merge = not row.wait and (internal or approved)
             asking = ask.head == row.head and not ask.stopped
             can_ask = not (row.wait or internal or asking or answered)
             row.can_ask, row.can_ask_again = can_ask and not review, can_ask and bool(review)
 
-    def _describe(self, review: MergeReceipt, ask: ClientAsk, *, internal: bool, approved: bool) -> tuple[str, str]:
+    def _describe(self, review: MergeReceipt, ask: ClientAsk, *, internal: bool, approved: bool) -> tuple[str, str, str]:
         client = str(self["product_id"]["client_id"].display_name)
         same = review.head == self.head
         if same and is_current_decline(review):
-            return f"{client} said it isn't right.", "An agent"
+            return "declined", "An agent", f"{client} said it isn't right."
         if internal:
-            answer, who = "Ready to merge.", "You"
+            state, who, answer = "ready", "You", ""
         elif approved and (same or not ask):
-            answer, who = f"{client} said {'it' if same else 'an earlier version'} looks right.", "You"
+            state, who = "approved" if same else "changed", "You"
+            answer = f"{client} said {'it' if same else 'an earlier version'} looks right."
         elif ask:
-            answer, who = self._describe_ask(ask, client)
+            state, who, answer = self._describe_ask(ask, client)
         elif not review or (review.finished and not review["declined_by_id"]):
-            answer, who = "Not asked yet." if self._has_server() else "Not asked yet. The preview has no server.", "You"
+            state, who, answer = "not_asked" if self._has_server() else "no_server", "You", ""
+        elif same:
+            state, who, answer = "asked", client, ""
         else:
-            answer, who = (f"Waiting for {client}.", client) if same else ("Changed since you asked.", "You")
+            state, who = "changed", "You"
+            answer = f"{client} {'declined' if review['declined_by_id'] else 'was asked about'} an earlier version."
         if not self.wait:
-            return answer, who
+            return state, who, answer
         # What stands in the way never hides what the Client was asked or said.
-        waits = f"{answer} {self.wait}" if (review or ask) and not internal else str(self.wait)
-        return waits, NEXT.get(str(self.next_actor), str(self.next_actor))
+        said = f"{client} was asked." if state == "asked" else answer
+        state, words = REASONS.get(str(self.wait), ("blocked", str(self.wait)))
+        return state, NEXT.get(str(self.next_actor), str(self.next_actor)), words if internal else f"{said} {words}".strip()
 
-    def _describe_ask(self, ask: ClientAsk, client: str) -> tuple[str, str]:
+    def _describe_ask(self, ask: ClientAsk, client: str) -> tuple[str, str, str]:
         if ask.head != self.head:
-            return "Not asked. The change got a newer version.", "You"
+            return "changed", "You", NEWER_VERSION
         if ask.stopped:
-            return f"Not asked. {ask.reason}", "You"
-        return f"{ask.reason} {client} is asked when it's ready.", NEXT.get(str(ask.next_actor), "Launchplane")
+            state, words = REASONS.get(str(ask.reason), ("not_asked", str(ask.reason)))
+            return state, "You", words
+        state, words = REASONS.get(str(ask.reason), ("waiting", str(ask.reason)))
+        return state, NEXT.get(str(ask.next_actor), "Launchplane"), f"{words} {client} is asked when it's ready."
 
     def _has_server(self) -> bool:
         try:
@@ -244,24 +308,24 @@ class SiteChange(models.TransientModel):
 
     def _open_window(self, title: str, result: Result) -> dict[str, Any]:
         ready = result.outcome == "ready"
-        who = NEXT.get(result.next_actor, result.next_actor)
         self.write(
             {
-                "blocked": False if ready else f"{result.reason} Next: {who}." if who not in ("", "You") else result.reason,
+                "blocked": False if ready else explain(result),
                 "ready_head": result.head if ready else False,
                 "asks_reason": ready and not result.review,
                 "reason": False,
                 "needs_server": result.outcome == NO_SERVER,
             }
         )
-        return open_form("launchplane.change", self.ids[0], title) | {"target": "new"}
+        window = self.env.ref("launchplane.change_form").ids[0]
+        return open_form("launchplane.change", self.ids[0], title) | {"views": [(window, "form")], "target": "new"}
 
     def action_ask(self) -> dict[str, Any] | None:
         self.ensure_one()
         product, number = cast(Product, self["product_id"]), int(self.number)
         client, asked = product["client_id"], current_review(self.env, product, number)
         if is_answered(product, asked, str(self.head)):
-            return notify(str(self.status))
+            return notify(str(self.detail))
         ended = ended_start(self.env, product, number)
         result = prepare_client_review(self.env, str(product.name), number)
         self.head = result.head or self.head
@@ -326,9 +390,9 @@ class ChangedSite(models.Model):
         try:
             reply = call_operation(self.env, "open_changes", {"product": str(self["name"])}, seconds=60)
         except OperationsUnavailable:
-            return "Launchplane's worker did not answer. Trying again."
+            return UNREAD
         if reply.status != HTTPStatus.OK:
-            return "Launchplane's worker could not read the changes. Trying again."
+            return UNREAD
         listing = LISTING.validate_python(reply.body)
         if listing.problem:
             return listing.problem
