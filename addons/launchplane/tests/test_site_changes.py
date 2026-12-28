@@ -218,6 +218,26 @@ class TestSiteChanges(MergeFixture):
             self._work()
         self.assertEqual(self._shown()[0], "preparing")
 
+    def test_a_cancelled_second_ask_leaves_the_question_with_the_client(self) -> None:
+        self._assign_client()
+        self._open_review()
+        self._press_while_the_preview_starts()
+        self.assertEqual(self._shown()[0], "preparing")
+        self._end_preview_start(Stands.CANCELLED)
+        with patch.object(merges, "read_preview", return_value=PreviewReading("")):
+            self._work()
+        name = self.product["client_id"].display_name
+        self.assertEqual(self._shown(), ("with_client", name, True, False))
+
+    def test_an_ask_that_stopped_for_a_draft_can_go_on_when_the_draft_is_ready(self) -> None:
+        self._assign_client()
+        self._press_while_the_preview_starts()
+        self.host.change.return_value = self.reader.change.return_value = replace(CHANGE, state="draft")
+        self._work()
+        self.assertEqual(self._shown()[:2], ("in_progress", "An agent"))
+        self.host.change.return_value = self.reader.change.return_value = CHANGE
+        self.assertEqual(self._shown()[:3], ("ready_to_show", "You", True))
+
     def test_a_start_already_under_way_at_the_press_still_ends_the_ask_when_it_is_cancelled(self) -> None:
         self._assign_client()
         start = self._end_preview_start(Stands.WAITING)

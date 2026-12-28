@@ -10,6 +10,7 @@ from pydantic import TypeAdapter
 from launchplane.docker_answers import ContainerHostError
 from launchplane.git_host import (
     Change,
+    ChangedTarget,
     GitHostError,
     MergeHost,
     MergeReadiness,
@@ -37,6 +38,7 @@ from .merges import (
     NEWER_HEAD,
     NEWER_VERSION,
     NO_SERVER,
+    NOT_OPEN,
     PREVIEW_CANCELLED,
     PRODUCT_CHANGED,
     QUESTION_CHANGED,
@@ -101,8 +103,8 @@ REASONS = {
 }
 # An ask that stopped for one of these goes on with another press.
 ASK_AGAIN = (NEEDS_SERVER, PREVIEW_CANCELLED, NEWER_VERSION, NEW_CLIENT, PRODUCT_CHANGED, QUESTION_CHANGED, ASK_REFUSED.reason)
-# The list reads these for itself, so an ask that stopped for one can go on once the list finds nothing in the way.
-READ_AGAIN = (CHECKS_WAIT, CHECKS_PENDING, CONFLICTS, REVIEW_WAIT)
+# The list reads these afresh, so an ask that stopped for one says nothing more.
+READ_AGAIN = (CHECKS_WAIT, CHECKS_PENDING, CONFLICTS, REVIEW_WAIT, NOT_OPEN, str(ChangedTarget()))
 UNREAD = "Couldn't read the changes. Trying again."
 
 
@@ -208,6 +210,12 @@ def explain(result: Result) -> str:
     return words if who in ("", "You") or result.reason == NEWER_HEAD else f"{words} Next: {who}."
 
 
+# Whether an ask that stopped tells less than what the Client was asked or said.
+def is_over(ask: ClientAsk, review: MergeReceipt) -> bool:
+    asked = review.head == ask.head and not review.finished
+    return bool(ask.stopped) and (ask.reason in READ_AGAIN or (asked and ask.reason in ASK_AGAIN))
+
+
 def notify(message: str) -> dict[str, Any]:
     done = {"type": "success", "message": message, "next": {"type": "ir.actions.act_window_close"}}
     return {"type": "ir.actions.client", "tag": "display_notification", "params": done}
@@ -250,6 +258,7 @@ class SiteChange(models.TransientModel):
             review = review.filtered(lambda each, client=product["client_id"]: each["client_id"] == client)
             approved = not internal and is_approved(product, review)
             ask = find_ask(self.env, product, number)
+            ask = ask.browse() if is_over(ask, review) else ask
             row.status, row.who, row.detail = row._describe(review, ask, internal=internal, approved=approved)
             row.can_merge = not row.wait and (internal or approved)
             asking = ask.head == row.head and not ask.stopped
@@ -293,8 +302,6 @@ class SiteChange(models.TransientModel):
             # The worker tries again by itself, whoever the reason names.
             who = "GitHub" if who == "GitHub" else "Launchplane"
             return waiting_state(who), who, f"{words} {client} is asked when it's ready."
-        if reason in READ_AGAIN:
-            return "ready_to_show", "You", "Not asked yet."
         return waiting_state(who), who, words
 
     def _has_server(self) -> bool:

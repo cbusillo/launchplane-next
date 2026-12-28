@@ -136,6 +136,7 @@ NEEDS_SERVER = "This change's preview has no server."
 NEWER_VERSION = "The change got a newer version."
 PRODUCT_CHANGED = "The product or its Client changed. Prepare the preview again."
 QUESTION_CHANGED = "The review changed. Refresh the change before asking again."
+NOT_OPEN = "The change must be open, ready and sourced from this repository."
 NEWER_HEAD = "Changed head. Open the current change before merging."
 
 
@@ -491,7 +492,7 @@ def check_readiness(host: MergeHost, change: Change, *, preview: bool) -> Result
     if change.target != change.default_branch or (not preview and change.target != host.target):
         return waiting(str(ChangedTarget()), "Change author")
     if change.state != "open":
-        return waiting("The change must be open, ready and sourced from this repository.", "Change author")
+        return waiting(NOT_OPEN, "Change author")
     if change.readiness == MergeReadiness.CONFLICT:
         return waiting(CONFLICTS, "Change author")
     if change.readiness == MergeReadiness.BEHIND:
