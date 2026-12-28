@@ -3,7 +3,6 @@ import hmac
 import json
 import os
 import re
-import sys
 import time
 from collections.abc import Awaitable, Callable, Collection, Generator, Iterable, Iterator, Mapping, Set
 from concurrent.futures import ThreadPoolExecutor, wait
@@ -12,9 +11,10 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from functools import partial
 from http import HTTPStatus
+from math import ceil
 from pathlib import Path, PurePosixPath
 from threading import Lock
-from typing import Any, Final, Literal
+from typing import Any, Final, Literal, NamedTuple
 from uuid import NAMESPACE_OID, uuid5
 
 import docker
@@ -72,6 +72,7 @@ from launchplane.docker_answers import (
     ContainerHostError,
     ContainerHostRefused,
     DockerContainerDetails,
+    DockerContainerSummary,
     DockerVolumeSummary,
     InventoryDeadline,
     Listed,
@@ -156,6 +157,8 @@ WRITE_POSITION: Final = re.compile(r"(\S+ \d+)\|(\d+\.\d+)\|(\d+)")
 DOCKER_API_VERSION: Final = "1.47"
 ADDRESS_CHECKS_AT_ONCE: Final = 4
 DATABASE_CHECKS_AT_ONCE: Final = 6
+# Docker's client keeps ten connections, and the proxy is read beside these.
+DESCRIPTIONS_AT_ONCE: Final = 8
 ADDRESS_CHECK_RESERVE_SECONDS: Final = 5
 ANSWER_TIMEOUT_SECONDS: Final = 5
 RETIRE_GRACE_SECONDS: Final = 30
@@ -351,40 +354,15 @@ def helper_options(helper: HelperContainer) -> RunOptions:
 
 
 async def run_check(host: ContainerHost, container: str, command: list[str], deadline: float) -> CommandResult:
-    api = host.client.api
-    options = {
-        "address": host.address,
-        "version": api.api_version,
-        "cert": api.cert,
-        "verify": api.verify,
-        "container": container,
-        "command": command,
-        "restricted": host.restricted,
-    }
-    starting = asyncio.create_task(
-        asyncio.create_subprocess_exec(
-            sys.executable,
-            "-m",
-            "launchplane.address_check",
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-    )
+    # Nothing can stop the thread a check runs in, so Docker's client gives up on an answer that is not in by the deadline.
+    host.client.api.timeout = max(1, ceil(deadline - time.monotonic()))
+    checker = ThreadPoolExecutor(max_workers=1)
     try:
-        child = await asyncio.shield(starting)
-        output, error = await child.communicate(json.dumps(options).encode())
-    except asyncio.CancelledError:
-        child = await starting
-        with suppress(ProcessLookupError):
-            child.kill()
-        await child.wait()
-        raise
+        answer = await asyncio.get_running_loop().run_in_executor(checker, host.run_in, container, command)
+    finally:
+        checker.shutdown(wait=False, cancel_futures=True)
     inventory_time_left(deadline, "checking web addresses")
-    if child.returncode:
-        raise ContainerHostError(error.decode(errors="replace").strip() or "Docker did not finish checking the web address.")
-    code, page = json.loads(output)
-    return CommandResult(code, page)
+    return answer
 
 
 type RunCheck = Callable[[list[str]], Awaitable[CommandResult]]
@@ -402,6 +380,22 @@ def private_files(lane: str) -> Path:
 
 def odoo_bundle_root() -> Path:
     return Path(os.getenv("LAUNCHPLANE_ODOO_SETTINGS_DIR", "/run/launchplane/odoo-private-settings")).resolve()
+
+
+class PreviewRoom(NamedTuple):
+    free: int
+    sites: dict[tuple[str, str], int]
+    # What each running preview holds, and since when it runs.
+    awake: dict[tuple[str, str], tuple[int, datetime]]
+
+
+def lane_of(container: Container) -> tuple[str, str] | None:
+    product, lane = (container.labels.get(label) for label in (PRODUCT_LABEL, LANE_LABEL))
+    return (product, lane) if product and lane else None
+
+
+def is_web(container: Container) -> bool:
+    return container.labels.get(PART_LABEL, "web") == "web"
 
 
 def visible_log_tail(container: Container, *, lines: int = LOG_TAIL_LINES) -> str:
@@ -546,14 +540,39 @@ class ContainerHost:
     def room_left(self, replacing: str) -> Limit:
         return unclaimed(*self.deployment_capacity(replacing))
 
+    # Another site's next version starts beside the one that serves, so what each of them holds is kept free once more.
+    def room_for_previews(self) -> PreviewRoom:
+        with attempting("Reading the room on the server", self.address):
+            room, used = self.container_use()
+            marked: list[Container] = self.client.containers.list(all=True, ignore_removed=True, filters={"label": PRODUCT_LABEL})
+        sites: dict[Lane, int] = {}
+        awake: dict[Lane, tuple[int, datetime]] = {}
+        for container, (limit, _) in used:
+            lane = lane_of(container)
+            if lane and PREVIEW.fullmatch(lane[1]):
+                started = datetime.fromisoformat(container.attrs["State"]["StartedAt"])
+                held, earlier = awake.get(lane, (0, started))
+                awake[lane] = held + limit.memory, max(earlier, started)
+            elif lane:
+                sites[lane] = sites.get(lane, 0) + limit.memory
+        webs = [each for each in marked if (lane := lane_of(each)) and not PREVIEW.fullmatch(lane[1]) and is_web(each)]
+        if {lane_of(each) for each in webs} - {lane_of(each) for each, _ in used if is_web(each)}:
+            raise ContainerHostError("A site on this server is stopped, so the room it needs is not known.")
+        free = unclaimed(room, [limit for _, limit in used]).memory - sum(sites.values())
+        return PreviewRoom(free, sites, awake)
+
     def deployment_capacity(self, replacing: str | None = None) -> tuple[Limit, list[tuple[Limit, bool]]]:
+        room, used = self.container_use(replacing)
+        return room, [limit for _, limit in used]
+
+    def container_use(self, replacing: str | None = None) -> tuple[Limit, list[tuple[Container, tuple[Limit, bool]]]]:
         with attempting("Reading deployment capacity", self.address):
             host = HostCapacity.model_validate(self.system_information())
-            containers = self.client.containers.list(ignore_removed=True)
+            listed: list[Container] = self.client.containers.list(ignore_removed=True)
+            containers = [item for item in listed if item.id != replacing]
             with ThreadPoolExecutor(max_workers=DATABASE_CHECKS_AT_ONCE) as readers:
-                use = partial(charged_for, host)
-                observed = list(readers.map(use, (item for item in containers if item.id != replacing)))
-        return room_after_reserve(host.cpu_count * MILLICPU, host.memory), observed
+                observed = list(readers.map(partial(charged_for, host), containers))
+        return room_after_reserve(host.cpu_count * MILLICPU, host.memory), list(zip(containers, observed, strict=True))
 
     def observed_sizing(self, names: Collection[str]) -> dict[str, Limit | None]:
         with attempting("Checking container sizing", self.address):
@@ -615,12 +634,14 @@ class ContainerHost:
         instances = [
             self.held_to_its_build(each, images[each.container]) if needs_details(each) else each for each in on_host.instances
         ]
-        if storage and selected:
-            self.require_inventory_time()
-            checked_sets = self.read_storage([data_sets[index] for index in selected], volumes)
-            for index, checked_pair in zip(selected, checked_sets, strict=True):
-                data_sets[index] = checked_pair
-        self.probe_databases(data_sets, selected, held)
+        found_sets = [data_sets[index] for index in selected]
+        with ThreadPoolExecutor(max_workers=1) as beside:
+            folders = beside.submit(self.read_storage, found_sets, volumes) if storage and selected else None
+            self.probe_databases(data_sets, selected, held)
+        if folders:
+            for index, stored in zip(selected, folders.result(), strict=True):
+                probed = data_sets[index]
+                data_sets[index] = stored.model_copy(update={"databases": probed.databases, "commit_seen": probed.commit_seen})
         return replace(on_host, data_sets=data_sets, instances=instances)
 
     def probe_databases(self, pairs: list[DataSet], selected: list[int], held: Mapping[tuple[str | None, str], set[str]]) -> None:
@@ -711,13 +732,18 @@ class ContainerHost:
     def described(self, lane: Lane | str | None, *, secrets_only: bool = False) -> Listed:
         listed = self.list_marked("containers", lane, secrets_only=secrets_only)
         summaries = container_summaries(listed)
-        details: dict[str, DockerContainerDetails] = {}
-        for summary in summaries:
+
+        def describe(summary: DockerContainerSummary) -> tuple[str, DockerContainerDetails]:
             self.require_inventory_time()
             answer = self.describe_listed(summary.name)
-            details[summary.name] = checked(DOCKER_CONTAINER_DETAILS, answer, f"description of {summary.name}")
-            self.secrets.note(secrets_of(summary, details[summary.name]))
-        return Listed(summaries, details)
+            details = checked(DOCKER_CONTAINER_DETAILS, answer, f"description of {summary.name}")
+            self.secrets.note(secrets_of(summary, details))
+            return summary.name, details
+
+        # Leaving the block waits for every description, so a failed one still leaves the others' secrets noted.
+        with ThreadPoolExecutor(max_workers=DESCRIPTIONS_AT_ONCE) as readers:
+            reads = [readers.submit(describe, summary) for summary in summaries]
+        return Listed(summaries, dict(read.result() for read in reads))
 
     # Asked before an answer is made that reads nothing else, so that answer too is cleaned of what every container holds.
     @observing()
@@ -2045,6 +2071,11 @@ class ContainerHost:
         with attempting(f"Reading which lane {container} says it is on", self.address):
             details = checked(DOCKER_CONTAINER_DETAILS, self.describe(container), f"description of {container}")
         return variable_value(details.config.environment or [], SITE_LANE_VARIABLE)
+
+    def read_log_since(self, container: str, since: datetime) -> str:
+        with attempting(f"Reading the log of {container}", self.address):
+            found = self.find_container(container)
+            return found.logs(since=since).decode(errors="replace") if found is not None else ""
 
     def read_log_tail(self, container: str, *, lines: int = LOG_TAIL_LINES) -> str:
         with attempting(f"Reading the log of {container}", self.address):

@@ -136,7 +136,12 @@ class ManagedCheck(Result):
 def production_targets(env: api.Environment, public: dict[int, Target] | None = None) -> dict[int, Target]:
     targets = public_targets(env) if public is None else public.copy()
     lanes = records(env, LaneRegistration).search(
-        [("name", "=", "production"), ("product_id.production_use", "=", LIVE), ("product_id.name", "!=", CONTROL_PRODUCT)]
+        [
+            ("name", "=", "production"),
+            ("product_id.active", "=", True),
+            ("product_id.production_use", "=", LIVE),
+            ("product_id.name", "!=", CONTROL_PRODUCT),
+        ]
     )
     default = default_host_record(env)
     for lane in lanes:
@@ -718,12 +723,14 @@ def request_problem(
 
 def move_surface(move: MoveRequest) -> Surface | None:
     from .release_start import waits_until
-    from .store import waits_for_release_window
+    from .store import waits_for_release_window, waits_for_room
 
     if not move:
         return None
     if move.waiting_for == HOST_OPERATOR and executor_running():
         return Surface("Waiting", move.error or "", move.ids[0], HOST_OPERATOR, internal=True)
+    if waits_for_room(move) and executor_running():
+        return Surface("Waiting", move.error or "", move.ids[0])
     if move.error == RELEASE_HELD:
         return Surface("Waiting", "Updates are paused.", move.ids[0], "Director")
     if move.overdue or move.needs_operator:

@@ -1,5 +1,6 @@
 from collections.abc import Callable
 from itertools import chain, repeat
+from threading import Event as Signal
 from unittest.mock import Mock, patch
 
 import pytest
@@ -23,7 +24,7 @@ from launchplane.instance import (
 )
 from launchplane.judge import Condition, Work
 from launchplane.product import Product, ProductError
-from launchplane.proxy import TraefikProxy
+from launchplane.proxy import ProxyError, TraefikProxy
 from launchplane.record import Asked, Attempt, Event, Kept, Stands
 from launchplane.steps import Command, MaintenanceOutcome, Outcome, Retire, RetireOutcome
 from launchplane.telling import NOBODY, Witness
@@ -317,6 +318,29 @@ def test_the_status_call_reads_every_lane_once_and_a_call_reads_only_its_own_lan
     lanes_on(proxy).read_status()
     lanes_on(proxy).move(BUILD_A, GENERATION, 1)
     assert proxy.host.lanes_read == [None, ("site", "testing")]
+
+
+def test_a_proxy_failure_is_told_only_once_the_containers_and_their_secrets_are_read() -> None:
+    proxy = lane_brought_up_with_a()
+    proxy_failed = Signal()
+    seen: list[str] = []
+
+    def fail_at_once() -> ProxySeen:
+        proxy_failed.set()
+        raise ProxyError("The proxy said password")
+
+    def read_slowly(_lane: object) -> OnHost:
+        assert proxy_failed.wait(timeout=5)
+        seen.append("password")
+        return OnHost([], [], [])
+
+    with (
+        patch.object(proxy, "read", side_effect=fail_at_once),
+        patch.object(proxy.host, "read", side_effect=read_slowly),
+        pytest.raises(ProxyError),
+    ):
+        lanes_on(proxy).read_status()
+    assert seen == ["password"]
 
 
 def test_ending_maintenance_on_a_lane_not_in_maintenance_reads_no_container_at_all() -> None:

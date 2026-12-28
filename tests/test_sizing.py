@@ -1,15 +1,17 @@
-from unittest.mock import patch
+from datetime import UTC, datetime
+from unittest.mock import Mock, patch
 
 import pytest
 from pydantic import ValidationError
 
 from launchplane.container_host import ContainerHost
-from launchplane.docker_answers import ContainerHostRefused
+from launchplane.docker_answers import ContainerHostError, ContainerHostRefused
 from launchplane.docker_sizing import ConfiguredLimit, UsageSample, observed_limit
 from launchplane.instance import LaneBuild
 from launchplane.product import Product
 from launchplane.sizing import MIB, ODOO_BASE_MIB, Limit, OdooSize, Size
 from launchplane.steps import Outcome
+from launchplane.storage import Storage
 from launchplane.telling import Witness
 from tests.odoo_product import TK
 from tests.pretend_host import EARLIER, GENERATION, Given, lanes_on
@@ -122,3 +124,44 @@ def test_a_web_replacement_only_needs_its_own_memory_after_other_reservations() 
         host.deployment_room(Limit(1000, 3072 * MIB), Witness(), first=False, replacing="old")
         with pytest.raises(ContainerHostRefused, match="3072 MiB"):
             host.deployment_room(Limit(1000, 4096 * MIB), Witness(), first=False, replacing="old")
+
+
+def server_with(*containers: tuple[str, str, bool, int]) -> ContainerHost:
+    found: list[Mock] = []
+    for number, (lane, part, running, mib) in enumerate(containers):
+        product, name = lane.split("/")
+        labels = {"launchplane.product": product, "launchplane.lane": name, "launchplane.part": part}
+        state = {"StartedAt": f"2026-12-28T10:00:0{number}.123456789Z"}
+        caps = {"Memory": mib * MIB, "NanoCpus": 10**8}
+        found.append(Mock(id=str(number), labels=labels, running=running, attrs={"State": state, "HostConfig": caps}))
+    client = Mock()
+    client.api.info.return_value = {"NCPU": 4, "MemTotal": 10240 * MIB, "MemoryLimit": True}
+
+    def listed(*, all: bool = False, **_options: object) -> list[Mock]:
+        return [each for each in found if all or each.running]
+
+    client.containers.list.side_effect = listed
+    return ContainerHost(client, "sizing-test")
+
+
+def test_a_preview_leaves_every_other_site_room_for_its_next_version() -> None:
+    testing = (("shop/testing", "web", True, 1000), ("shop/testing", "database", True, 500), ("shop/testing", "web", False, 900))
+    host = server_with(*testing, ("shop/preview-1", "web", True, 700))
+    room = host.room_for_previews()
+    after_reserve = 10240 - 512 - 10240 * 15 // 100
+    assert room.free == (after_reserve - 1500 - 700 - 1500) * MIB
+    assert room.sites == {("shop", "testing"): 1500 * MIB}
+    assert room.awake == {("shop", "preview-1"): (700 * MIB, datetime(2026, 12, 28, 10, 0, 3, 123456, tzinfo=UTC))}
+
+
+def test_the_room_is_unknown_while_a_site_stands_still_even_if_its_database_runs() -> None:
+    host = server_with(("shop/testing", "web", False, 1000), ("shop/testing", "database", True, 500))
+    with pytest.raises(ContainerHostError, match="stopped"):
+        host.room_for_previews()
+    assert server_with(("shop/preview-1", "web", False, 1000)).room_for_previews().awake == {}
+
+
+@pytest.mark.parametrize(("free", "full"), [(14, True), (15, False)])
+def test_a_disk_is_nearly_full_when_less_is_free_than_deployments_keep(free: int, full: bool) -> None:
+    storage = Storage.for_location("/srv/launchplane/data", lambda *_: f"{free} 100")
+    assert storage.is_nearly_full() is full

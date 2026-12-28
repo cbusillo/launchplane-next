@@ -15,6 +15,7 @@ from .client import first_visitor, is_client
 from .contact_references import remove_unused_contact
 from .controllers import IncomingHTTP, client_home, current
 from .people import Configuration, is_seat, production_id
+from .reports import ARCHIVED_TOO
 
 HOME = "/odoo/launchplane-home"
 # Where Odoo opens when nobody asked for a page.
@@ -221,7 +222,7 @@ class Users(models.Model):
         return oauth_user["partner_id"] != previous_contact
 
     def _link_client(self, user: models.BaseModel, validation: dict[str, Any]) -> None:
-        if self.env["launchplane.product"].sudo().search_count([("client_id", "=", user["partner_id"].id)], limit=1):
+        if self.env["launchplane.product"].sudo().search_count([("client_id", "=", user["partner_id"].id), ARCHIVED_TOO], limit=1):
             return
         contact = self._matched_client(validation)
         contact.write({"user_ids": [fields.Command.link(user.ids[0])]})

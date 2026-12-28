@@ -50,6 +50,7 @@ WAKE_RETRY = timedelta(minutes=5)
 TESTING_INTERVAL = 120
 LOOKS_PER_PREVIEW_WAKE = 30
 SLEEPING_PREVIEW = "Waiting for a preview to open."
+APPROVED_CHANGE = "Waiting to merge a change its Client approved."
 _logger = logging.getLogger(__name__)
 
 
@@ -149,7 +150,11 @@ def wake_reason(env: api.Environment, repository: str) -> str:
 
 
 def oldest_wake(env: api.Environment) -> datetime | None:
-    found = records(env, SourceWake).sudo().search([("reason", "!=", SLEEPING_PREVIEW)], order="create_date, id", limit=1)
+    found = (
+        records(env, SourceWake)
+        .sudo()
+        .search([("reason", "not in", [SLEEPING_PREVIEW, APPROVED_CHANGE])], order="create_date, id", limit=1)
+    )
     return found["create_date"] if found else None
 
 
@@ -279,11 +284,16 @@ def reconcile_publications(
 
     for number in sorted(changes.closed):
         deliver(f"preview-{number}", None)
-    own_changes = (row for row in changes.opened if row.same_repository)
-    for change in sorted(own_changes, key=lambda row: (row.number in registered, row.number)):
+    for change in (row for row in changes.opened if row.same_repository):
         if build := open_preview_publication(registry, product, product_id, git, change, waiting):
             deliver(f"preview-{change.number}", build)
     return next(iter(waiting), SLEEPING_PREVIEW if sleeping else "")
+
+
+def waits_to_merge(registry: Registry, wake: Wake, stopped: Event) -> bool:
+    from .approved_merges import merge_approved_changes
+
+    return merge_approved_changes(registry, wake.repository, wake.repository_id, stopped)
 
 
 def run_wakes(registry: Registry, stopped: Event) -> None:
@@ -303,6 +313,8 @@ def run_wakes(registry: Registry, stopped: Event) -> None:
                 except (ValueError, ValidationError, IntegrityError) as error:
                     _logger.error("Source event processing failed (%s). The lane worker will continue.", type(error).__name__)
                     reason = "Waiting for the source event to be checked."
+                if waits_to_merge(registry, wake, stopped) and reason in ("", SLEEPING_PREVIEW):
+                    reason = APPROVED_CHANGE
                 finish_wake(registry, wake, reason)
         except OperationalError:
             _logger.warning("Could not read pending source events. The lane worker will retry.")
@@ -363,6 +375,17 @@ def keep_refusal(registry: Registry, number: int, reason: str) -> None:
                 _logger.warning("Product %s did not get its newest build on Testing. %s", number, reason)
 
 
+# A newer version can give way when its preview goes to sleep, so a preview that woke or stayed awake is looked at again.
+def has_changed_sleep(env: api.Environment, product: int) -> bool:
+    since = datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=2 * TESTING_INTERVAL)
+    changed = [
+        ("lane", "=like", "preview-%"),
+        ("work", "in", [Work.BEGIN_MAINTENANCE, Work.END_MAINTENANCE]),
+        ("ended_at", ">", since),
+    ]
+    return bool(records(env, MoveRequest).search_count([("product_id", "=", product), *changed], limit=1))
+
+
 def keep_testing_newest(registry: Registry, stopped: Event, *, previews: bool = False) -> None:
     with registry.cursor() as cr:
         products = records(api.Environment(cr, SUPERUSER_ID, {}), Product).search([("name", "!=", CONTROL_PRODUCT)]).ids
@@ -384,7 +407,9 @@ def keep_testing_newest(registry: Registry, stopped: Event, *, previews: bool = 
         except (ContainerHostError, ProductError, RecordError, Refused) as error:
             _logger.warning("Could not ask for a check of the version on Testing of product %s. %s", number, error)
         try:
-            if previews:
+            with registry.cursor() as cr:
+                due = previews or has_changed_sleep(api.Environment(cr, SUPERUSER_ID, {}), number)
+            if due:
                 wake_previews(registry, number)
         except (GitHostError, IntegrityError, ProductError) as error:
             _logger.warning("Could not look at the previews of product %s. %s", number, error)

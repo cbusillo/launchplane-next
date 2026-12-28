@@ -1499,9 +1499,7 @@ class TestHome(TransactionCase):
         number = 7
         lane = f"preview-{number}"
         now = datetime.now(UTC)
-        self._move(
-            product, lane=lane, work=Work.BEGIN_MAINTENANCE, preview_idle_before=now.replace(tzinfo=None) - preview_idle.IDLE_AGE
-        )
+        self._move(product, lane=lane, work=Work.BEGIN_MAINTENANCE, preview_idle_before=now.replace(tzinfo=None))
         observed = LaneAnswer(
             product=str(product.name),
             lane=lane,
