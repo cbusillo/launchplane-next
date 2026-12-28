@@ -28,7 +28,7 @@ from ..recovery import eastern, version
 from ..release_reviews import CHECKING_REVIEW
 from ..reports import Product
 from ..requests import MoveRequest, records
-from ..reviews import RELEASE_REJECTED, ReleaseReview
+from ..reviews import ReleaseReview
 from ..store import EVENT_ACTOR, RequestStore
 from .test_release_reviews import BASELINE, BUILD, ODOO_DESCRIPTION, transaction
 
@@ -461,8 +461,8 @@ class TestReleaseStart(HttpCase):
             review = self._review()
             self._refuses_to_start(self.site)
             self.assertEqual(self._top_line(self.site)["site_update_request"], asked.id)
-            review["decision"] = "reject"
-            self.assertEqual(self._refuses_to_start(self.site)["blocked"], RELEASE_REJECTED)
+            review.write({"decision": "reject", "reason": "The prices are wrong."})
+            self.assertIn("The prices are wrong.", self._refuses_to_start(self.site)["blocked"])
 
     def test_a_review_the_client_can_no_longer_accept_can_be_sent_again(self) -> None:
         with self._live(self.site):
@@ -597,9 +597,9 @@ class TestReleaseStart(HttpCase):
             testing.invalidate_recordset()
             self.assertTrue(testing.with_user(self.people["admin"])["release_unsettled"])
         testing.invalidate_recordset()
-        review["decision"] = "reject"
+        review.write({"decision": "reject", "reason": "The prices are wrong."})
         testing.invalidate_recordset()
-        self.assertIn(RELEASE_REJECTED, testing["work_progress"])
+        self.assertIn("The prices are wrong.", testing["work_progress"])
         self.assertFalse(testing["release_unsettled"])
         reopened = self._review(decision="accept")
         review["reopened_review_id"] = reopened.id
@@ -738,6 +738,18 @@ class TestReleaseStart(HttpCase):
         self.assertFalse(done["site_release_busy"])
         # The page drops a live release once a newer version is ready. After going back, one always is.
         self.assertNotEqual(done["site_release"], "live")
+
+    def test_a_rejection_shows_the_clients_words_and_which_version_they_mean(self) -> None:
+        with self._live(self.site):
+            self._press(self._open(self.site))
+        question = self._releases(self.site)
+        earlier = datetime.now(UTC).replace(tzinfo=None) - timedelta(days=30)
+        refresh = self._request(self.site, "testing", work=Work.REFRESH, build=False, ended_at=earlier)
+        review = self._review(testing_id=refresh.id, decision="reject", reason="The prices are wrong.")
+        question.record_end(Stands.DONE, {"answer": {"release_review": {"review": review.id}}})
+        line = self._box(self.site)["site_release_line"]
+        for told in ("The prices are wrong.", version(question), self.site["client_id"].display_name):
+            self.assertIn(told, line)
 
     def test_a_question_that_ended_without_an_answer_leaves_release_on_offer(self) -> None:
         with self._live(self.site):
@@ -913,9 +925,9 @@ class TestReleaseStart(HttpCase):
 
     def test_a_rejected_version_is_not_offered_after_another_one_was_reviewed(self) -> None:
         with self._live(self.site):
-            self._review(decision="reject")
+            self._review(decision="reject", reason="The prices are wrong.")
             self._review(build=BASELINE)
-            self.assertEqual(self._refuses_to_start(self.site)["blocked"], RELEASE_REJECTED)
+            self.assertIn("The prices are wrong.", self._refuses_to_start(self.site)["blocked"])
 
     def test_trying_an_accepted_release_again_asks_nobody_and_keeps_its_time(self) -> None:
         with self._live(self.site):

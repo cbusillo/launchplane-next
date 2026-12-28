@@ -19,7 +19,7 @@ from launchplane.product import Product
 from launchplane.record import Refused
 from launchplane.telling import Witness
 
-from .. import operations
+from .. import operations, production_secrets
 from ..production_secrets import WAITING, Edit, Entry, Settings, Version, Waiting, read_version, reminder_end, write_version
 from ..reports import Product as Registration
 from ..requests import MoveRequest, records
@@ -151,7 +151,30 @@ class TestProductionSecrets(TransactionCase):
     def settings(self, root: Path, live: Version, waiting: Waiting | None = None) -> Settings:
         product = records(self.env, Registration)
         request = records(self.env, MoveRequest)
-        return Settings(product, root, frozenset({"account", "shipping", "unset"}), request, live, waiting, request, None)
+        names = frozenset({"account", "shipping", "unset"})
+        return Settings(product, root, names, request, live, waiting, request, None, names)
+
+    def test_a_key_the_live_version_never_asked_for_does_not_read_as_set(self) -> None:
+        product = records(self.env, Registration).create(
+            [{"name": "new-key", "client_id": self.env.user["partner_id"].id, "responsible_id": self.env.uid}]
+        )
+        asked = self.production_product()
+        odoo = cast(Odoo, asked.odoo).model_copy(update={"production_secrets": ("account",), "production_destinations": {}})
+        running = asked.model_copy(update={"odoo": odoo, "odoo_bundle": "live"})
+        released = {"accepted_description": running.model_dump(mode="json"), "release_verdict": "committed", "stands": "done"}
+        lane = {"product": "new-key", "product_id": product.id, "lane": "production", "work": "moving"}
+        row = records(self.env, MoveRequest).create([lane | released])
+        with (
+            TemporaryDirectory() as folder,
+            patch.object(production_secrets, "read_production", return_value=Mock(active=Mock(generation=row.generation))),
+            patch.object(RequestStore, "released_description", return_value=running),
+        ):
+            root = Path(folder).resolve()
+            write_version(root, "live", Version({"account": b"fixture-one", "read-key": b"fixture-two"}))
+            view = Settings.read(product, root, frozenset({"account", "legacy", "read-key"}), None).view()
+        states = {row["name"]: row["state"] for row in cast(list[dict[str, str]], view["rows"])}
+        self.assertEqual(states["account"], "Set")
+        self.assertEqual(len(set(states.values())), 3, states)
 
     def test_the_keys_page_opens_before_the_first_release(self) -> None:
         product = records(self.env, Registration).create(

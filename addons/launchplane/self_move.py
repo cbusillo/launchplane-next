@@ -123,7 +123,7 @@ from .backups import (
     WebsiteInvitation,
 )
 from .reports import PRELAUNCH
-from .requests import PREVIEW, MoveRequest, records
+from .requests import BACKING_UP, PREVIEW, MoveRequest, records
 from .store import RequestStore, check_retirement
 
 
@@ -1680,7 +1680,7 @@ class BedLanes(Lanes):
                     "The backup taken for this request is too old or from before production changed. Ask again to take another."
                 )
             self.request_refresh_archive(request, production, guest, witness)
-        raise RefreshWaiting("Waiting for a new production backup. Testing still serves its previous data.", "Storage operator")
+        raise RefreshWaiting(BACKING_UP, "Lane worker")
 
     def request_refresh_archive(self, request: Request, serving: RunningInstance, guest: GuestBackup, witness: Witness) -> None:
         with self.store.turn(request.product, "production") as held:
