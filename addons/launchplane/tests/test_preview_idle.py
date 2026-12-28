@@ -31,6 +31,8 @@ from launchplane.instance import (
     web_address_of,
 )
 from launchplane.judge import Work
+from launchplane.product import ProductError
+from launchplane.proxy import ProxyError
 from launchplane.record import Asked, Gate, RecordError, Refused, Stands
 from launchplane.sizing import MIB
 from launchplane.telling import Witness
@@ -144,9 +146,22 @@ class TestPreviewIdle(TransactionCase):
 
     def test_an_unknown_size_never_counts_as_nothing(self) -> None:
         self.assertFalse(self._has_room(*self._server(-5000, testing=0)))
-        self.assertFalse(self._has_room(*self._server(0, testing=0)))
+        self.assertFalse(self._has_room(*self._server(4095, testing=0)), "An empty server says nothing about the size.")
+        self.assertTrue(self._has_room(*self._server(4096, testing=0)))
         self.assertFalse(self._has_room(*self._server(499, testing=0, preview_7=timedelta())), "It counts as the largest here.")
         self.assertTrue(self._has_room(*self._server(500, testing=0, preview_7=timedelta())))
+
+    def test_an_update_does_not_put_its_own_preview_to_sleep(self) -> None:
+        host, proxy = self._server(100, preview_7=timedelta(days=3))
+        update = self._ask(self.lane, error=ROOM_WAIT, asked_by=EVENT_ACTOR)
+        self.assertFalse(preview_idle.has_room(self.store, host, proxy, update.ids[0]))
+        self.assertEqual((update.stands, self._asleep()), (Stands.WAITING, []))
+
+    def test_a_queued_move_needs_the_size_it_was_asked_with(self) -> None:
+        host, proxy = self._server(600)
+        sized = {"sizing": {"cpu_millis": 100, "memory_mib": 2048}}
+        self.assertFalse(self._has_room(host, proxy, applied_settings=sized))
+        self.assertTrue(self._has_room(host, proxy))
 
     def test_a_preview_larger_than_the_server_puts_nothing_to_sleep(self) -> None:
         self.assertFalse(self._has_room(*self._server(-200, preview_7=timedelta(days=3))))
@@ -157,6 +172,10 @@ class TestPreviewIdle(TransactionCase):
         host.storage.is_nearly_full.return_value = True
         self.assertFalse(self._has_room(host, proxy))
         self.assertTrue(self._has_room(host, proxy, work=Work.END_MAINTENANCE))
+
+    def test_a_broken_description_is_left_for_the_start_to_report(self) -> None:
+        with patch.object(self.store, "description", side_effect=ProductError("Fixture")):
+            self.assertTrue(self._has_room(*self._server(0)))
 
     def test_a_server_that_does_not_answer_starts_nothing(self) -> None:
         host, proxy = self._server(5000)
@@ -249,6 +268,9 @@ class TestPreviewIdle(TransactionCase):
         with patch.object(preview_idle, "queue_idle_pause", side_effect=[RecordError("Database interruption"), True]) as queue:
             preview_idle.sleep_longest_unused(self.store, host, proxy, host.room_for_previews())
         self.assertEqual([call.args[2] for call in queue.call_args_list], [self.lane, "preview-8"])
+        with patch.object(preview_idle, "has_open_page", side_effect=[ProxyError("Fixture"), False]):
+            preview_idle.sleep_longest_unused(self.store, host, proxy, host.room_for_previews())
+        self.assertEqual(self._asleep(), ["preview-8"], "Who uses the older one is unknown, so it stays awake.")
 
     def test_waking_an_idle_preview_uses_maintenance_without_replacing_the_lane(self) -> None:
         pause = self._request_pause()

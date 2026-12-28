@@ -285,7 +285,7 @@ def has_open_page(host: ContainerHost, web_address: str, routes: ProxySeen) -> b
     if web in (None, BACK_SOON) or not route.events or not isinstance(route.file, WrittenRoute):
         return False
     port, established = f":{events_port_for(route.file.port):04X}", "01"
-    table = host.run_in(web, ["cat", "/proc/net/tcp", "/proc/net/tcp6"])
+    table = host.run_in(web, ["sh", "-c", "cat /proc/net/tcp*"])
     if not table.succeeded:
         raise ProxyError("The open pages of a preview could not be read.")
     return any(row[1].endswith(port) and row[3] == established for line in table.output.splitlines() if len(row := line.split()) > 3)

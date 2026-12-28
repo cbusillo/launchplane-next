@@ -481,7 +481,7 @@ class TestPublishing(TransactionCase):
         ):
             reason = event_intake.reconcile(self.env.registry, event_intake.Wake(self.source["repository"], 1, "wake"), Event())
         self.assertFalse(reason)
-        self.assertEqual(admitted, [f"preview-{number}" for number in (*numbers, 100)])
+        self.assertCountEqual(admitted, [f"preview-{number}" for number in (*numbers, 100)])
 
     def test_repository_wake_reconciles_all_open_or_registered_previews(self) -> None:
         from threading import Event

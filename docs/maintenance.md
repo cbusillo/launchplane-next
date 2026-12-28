@@ -93,7 +93,7 @@ Every web part, background service and database server is made with Docker's res
 A preview stays awake until its server needs the room. When one has to start or wake and there isn't enough, the preview used longest ago goes to sleep first, one at a time, until there is. Sleep keeps the preview's data. An open review follows the same rule.
 
 - **Room** is what a deployment would find on that server, with the same reserve. Every production and Testing site there counts twice, because its next version starts beside the one that serves. While one of them is stopped, no preview starts.
-- **What a preview needs** is its size, or what its product's Testing site uses there now. Where neither is known, it counts as the largest site on the server.
+- **What a preview needs** is its size, or what its product's Testing site uses there now. Where neither is known, it counts as the largest site on the server, or as 4 GB on an empty one.
 - **Use** is a visit or a start. A preview visited in the last 3 minutes, or with an Odoo page open, stays awake. Launchplane's own checks don't count.
 - **Disk:** no new preview starts with less than 15% of the server's disk free. Sleeping frees no disk, and nothing is deleted until a change closes.
 

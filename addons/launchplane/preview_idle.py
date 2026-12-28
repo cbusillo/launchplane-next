@@ -23,6 +23,7 @@ from launchplane.docker_answers import ContainerHostError
 from launchplane.git_host import GitHostError, publish_preview_comment, published_build
 from launchplane.instance import BACK_SOON, InstanceState, LaneReading, Reading, RunningInstance, web_address_of
 from launchplane.judge import Work
+from launchplane.power import UNLIMITED_START_MIB
 from launchplane.product import ProductError
 from launchplane.proxy import PROXY_NAME, VISITOR_GONE, ProxyError, TraefikProxy, has_open_page, lane_visits, public_lane_url
 from launchplane.record import Asked, CarriesASecret, Gate, RecordError, Refused, Stands
@@ -188,7 +189,11 @@ def has_room(store: RequestStore, host: ContainerHost, proxy: Proxy, request: in
     with store.transaction() as env:
         row = records(env, MoveRequest).browse(request)
         key, wakes = (str(row.product), str(row.lane)), row.work == Work.END_MAINTENANCE
-        size = store.description(row["product_id"]).with_lane_size(row["lane_id"]["settings"] or {}).sizing
+        settings = row["lane_id"]["settings"] if wakes else row["applied_settings"]
+        try:
+            size = store.description(row["product_id"]).with_lane_size(settings or {}).sizing
+        except ProductError:
+            return True  # The start itself says what is wrong with the description.
         # What a start takes shows once it is done. One that ran into an error holds nobody up.
         starting = [*store.on_host(), ("stands", "=", Stands.WORKING), ("lane", "=like", "preview-%"), ("saved_error", "=", False)]
         if row.search_count([*starting, ("work", "in", [Work.MOVE, Work.END_MAINTENANCE])], limit=1):
@@ -197,18 +202,21 @@ def has_room(store: RequestStore, host: ContainerHost, proxy: Proxy, request: in
         room = host.room_for_previews()
         if wakes and key in room.awake:
             return True
-        awake = {lane: held for lane, (held, _) in room.awake.items()}
-        # Without a limit, a preview takes what its Testing site does. Where nothing says, it counts as the largest site here.
+        others = {lane: use for lane, use in room.awake.items() if lane != key}
+        # Without a limit, a preview takes what its Testing site does. Where nothing says, it counts as the largest site here,
+        # and on an empty server as any site without a limit does.
+        known = [*room.sites.values(), *(held for held, _ in room.awake.values())]
         need = (
-            size.memory_mib * MIB if size else room.sites.get((key[0], "testing")) or max([1, *room.sites.values(), *awake.values()])
+            size.memory_mib * MIB if size else room.sites.get((key[0], "testing")) or max(known, default=UNLIMITED_START_MIB * MIB)
         )
-        if need <= room.free + sum(awake.values()):
+        if need <= room.free + sum(held for held, _ in others.values()):
             # Sleeping frees no disk.
             if not wakes and host.storage is not None and host.storage.is_nearly_full():
+                _logger.warning("%s/%s waits because the disk of its server is nearly full.", *key)
                 return False
             if need <= room.free:
                 return True
-            sleep_longest_unused(store, host, proxy, room)
+            sleep_longest_unused(store, host, proxy, room._replace(awake=others))
         else:
             _logger.warning("%s/%s needs %s MiB, and its server has %s MiB for previews.", *key, need // MIB, room.free // MIB)
     except (ContainerHostError, DockerException, ProxyError, ValidationError) as error:
@@ -239,7 +247,16 @@ def sleep_longest_unused(store: RequestStore, host: ContainerHost, proxy: Proxy,
         try:
             if not has_open_page(host, web_address_of(*lane), routes) and queue_idle_pause(store, *lane, now):
                 return
-        except OperationalError, ProductError, RecordError, Refused, IntegrityError, OdooValidationError:
+        except (
+            ContainerHostError,
+            OperationalError,
+            ProductError,
+            ProxyError,
+            RecordError,
+            Refused,
+            IntegrityError,
+            OdooValidationError,
+        ):
             _logger.info("Could not queue an idle pause for %s/%s. The lane worker will retry.", *lane)
 
 
@@ -437,7 +454,6 @@ class PreviewEntry(http.Controller):
 
         review = client_review(current.env, preview=(row.ids[0], number))[:1]
         pending = pending_preview_move(current.env, row.ids[0], lane)
-        working = bool(pending)
         return http.request.render(  # pyright: ignore[reportUnknownMemberType]
             "launchplane.preview_entry",
             {
@@ -445,9 +461,9 @@ class PreviewEntry(http.Controller):
                 "title": note_title(review_note(review)) if review else "",
                 "preview": number,
                 "link": preview_link(product, number),
-                "paused": preview.paused and not working,
+                "paused": preview.paused and not pending,
                 "wake_on_visit": not waking,
-                "working": working,
+                "working": bool(pending),
                 "needs_room": waits_for_room(pending),
             },
         )
