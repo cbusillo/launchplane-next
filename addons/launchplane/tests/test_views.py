@@ -40,14 +40,16 @@ class TestObservationViews(TransactionCase):
         )
         form = self.env.ref("launchplane.product_form").id
 
-        def closed(user: models.BaseModel) -> bool:
+        def opens(user: models.BaseModel) -> dict[str, bool]:
             sent = cast(Any, self.env["launchplane.product"].with_user(user)).get_views([(form, "form")])
-            rows = etree.fromstring(sent["views"]["form"]["arch"]).xpath("//field[@name='site_updates']/*")
-            return bool(rows) and all(row.get("no_open") == "1" or row.get("can_open") == "0" for row in rows)
+            (rows,) = etree.fromstring(sent["views"]["form"]["arch"]).xpath("//field[@name='site_updates']")
+            (table,), (cards,) = rows.xpath("list"), rows.xpath("kanban")
+            return {"computer": table.get("no_open") != "1", "phone": cards.get("can_open") != "0"}
 
         # Odoo remembers the form it built last, so neither may get the other's.
         admin = self.env.ref("base.user_admin")
-        self.assertEqual([closed(user) for user in (client, admin, client, admin)], [True, False, True, False])
+        for user, may in ((client, False), (admin, True), (client, False), (admin, True)):
+            self.assertEqual(opens(user), {"computer": may, "phone": may})
 
     def test_a_site_page_opens_for_people_who_are_not_administrators(self) -> None:
         for group in ("launchplane.group_client", "launchplane.group_staff"):

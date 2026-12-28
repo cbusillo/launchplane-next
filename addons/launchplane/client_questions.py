@@ -372,7 +372,7 @@ class AskedSite(models.Model):
     def _get_view_cache_key(self, view_id: int | None = None, view_type: str = "form", **options: object) -> tuple[object, ...]:
         # noinspection PyUnresolvedReferences
         key = super()._get_view_cache_key(view_id, view_type, **options)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
-        return (*cast(tuple[object, ...], key), is_client(self.env))
+        return *cast(tuple[object, ...], key), is_client(self.env)
 
     def action_new_ticket(self) -> dict[str, Any]:
         self.ensure_one()
