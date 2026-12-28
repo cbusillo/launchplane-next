@@ -18,9 +18,9 @@ from tests.bed import (
     crash_odoo_service,
     describe_bed_product,
     event_timeline,
+    forget_site,
     needs_test_bed,
     odoo_directory,
-    odoo_shell,
     on_control,
     on_scratch,
     read_product_running,
@@ -158,7 +158,7 @@ def lane() -> Iterator[None]:
         remove_fixture_lane(PRODUCT, LANE)
         on_scratch(f"if docker image inspect {UPDATE_IMAGE} >/dev/null 2>&1; then docker image rm {UPDATE_IMAGE}; fi")
         on_scratch(f"docker image rm {SOURCE_IMAGE}")
-        odoo_shell(f'env["launchplane.product"].search([("name", "=", {PRODUCT!r})]).unlink()\nenv.cr.commit()')
+        forget_site(PRODUCT)
 
 
 @pytest.mark.usefixtures("lane")

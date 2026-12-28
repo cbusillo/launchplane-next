@@ -67,6 +67,7 @@ from launchplane.docker_answers import (
     QUIET_GATEWAY_MODE,
     RELEASE_COPY_LABEL,
     SETTINGS_LABEL,
+    UNFINISHED_LABEL,
     CommandResult,
     ContainerHostError,
     ContainerHostRefused,
@@ -141,7 +142,7 @@ from launchplane.job_egress import (
     routes_for,
 )
 from launchplane.legacy_import import LEGACY_SOURCE
-from launchplane.odoo import SERVER
+from launchplane.odoo import FOUND_EMPTY, SERVER
 from launchplane.overlay_copy import FolderRead
 from launchplane.secret_scan import CONFIG as SCANNER_CONFIG
 from launchplane.secret_scan import COPY_CONFIG, COPY_MODULE, COPY_SCANNER, GITLEAKS
@@ -202,6 +203,7 @@ type RestartPolicy = Literal["always", "unless-stopped", "on-failure", "no"]
 # Docker starts a container with this policy again when it crashes, and not one that was stopped through Docker.
 STAYS_STOPPED_WHEN_STOPPED: Final[RestartPolicy] = "unless-stopped"
 STOPPED: Final = ("created", "exited", "dead")
+DATABASE_LOST: Final = ("OperationalError", "InterfaceError", "server closed the connection", "terminating connection")
 ALWAYS_RUNS: Final[RestartPolicy] = "always"
 # Docker never starts a container with this policy again, whatever becomes of it or of the host.
 RUNS_ONCE: Final[RestartPolicy] = "no"
@@ -413,6 +415,11 @@ def with_private_variables(options: RunOptions, private: dict[str, str]) -> RunO
         return options
     labels = options.labels | {SECRET_VARIABLES_LABEL: ",".join(sorted(private))}
     return replace(options, environment=options.environment | private, labels=labels)
+
+
+# 128 and up is a signal from outside. Odoo itself ends with 255, also when it only lost its database.
+def was_interrupted(code: int, log: str) -> bool:
+    return code == 0 or 128 <= code < 255 or (code == 255 and any(error in log for error in DATABASE_LOST))
 
 
 class ContainerHost:
@@ -1319,7 +1326,7 @@ class ContainerHost:
             if not committed:
                 if committed is False and login in self.logins.read_logins(database):
                     self.logins.remove(database, [login], by)
-                self.set_aside(step)
+                self.set_aside(step, unfinished=self.install_began(name))
             self.retire_container(name, by)
         if refusal is not None and not committed and not by.cancel_asked():
             raise ContainerHostRefused(f"The first start of {pair} failed. The pair was set aside. {refusal}")
@@ -1342,14 +1349,21 @@ class ContainerHost:
             raise ContainerHostError(f"Reading the first-start commit in {database} failed: {result.output}")
         return result.output.strip() == "t"
 
-    def set_aside(self, step: Initialize) -> None:
-        self.mark_set_aside(step.target.product, step.target.lane, step.found.data_set, step.found.first_start_generation)
+    # The install says so itself once it found nothing in the pair. Without that line the pair may hold somebody's data.
+    def install_began(self, name: str) -> bool:
+        writer = self.find_container(name)
+        return writer is not None and FOUND_EMPTY in writer.logs().decode(errors="replace").splitlines()
 
-    def mark_set_aside(self, product: str, lane: str, pair: str, generation: str | None) -> None:
+    def set_aside(self, step: Initialize, *, unfinished: bool = False) -> None:
+        found, target = step.found, step.target
+        self.mark_set_aside(target.product, target.lane, found.data_set, found.first_start_generation, unfinished=unfinished)
+
+    def mark_set_aside(self, product: str, lane: str, pair: str, generation: str | None, *, unfinished: bool = False) -> None:
         labels = data_set_labels(product, lane, pair) | stamp_of(generation)
         labels[PART_LABEL] = "set-aside"
+        unfinished_label = {UNFINISHED_LABEL: "true"} if unfinished else {}
         with attempting(f"Setting aside the data set {pair}", self.address):
-            marker = self.client.volumes.create(f"launchplane-data-{pair}-set-aside", labels=labels)
+            marker = self.client.volumes.create(f"launchplane-data-{pair}-set-aside", labels=labels | unfinished_label)
         if not labels.items() <= (marker.attrs.get("Labels") or {}).items():
             raise ContainerHostError(f"The set-aside marker of {pair} has conflicting labels. Its data was left alone.")
 
@@ -1371,9 +1385,11 @@ class ContainerHost:
             writer.reload()
             if writer.status in STOPPED:
                 code = writer.wait()["StatusCode"]
-                if 0 < code < 128:
-                    return writer.logs(tail=LOG_TAIL_LINES).decode(errors="replace") or f"Initializer exited {code}."
-                return None
+                log = writer.logs().decode(errors="replace")
+                said = "\n".join(log.splitlines()[-LOG_TAIL_LINES:]) or f"Initializer exited {code}."
+                if code and was_interrupted(code, log):
+                    by.tell(f"The first install in {found.data_set} was interrupted", said)
+                return None if was_interrupted(code, log) else said
             by.hold()
             if by.cancel_asked():
                 writer.stop(timeout=RETIRE_GRACE_SECONDS)
@@ -1973,7 +1989,7 @@ class ContainerHost:
                 self.require_idle_storage(found.data_set, (*found.volumes, *found.files), stopped_too=True)
                 self.storage.remove(found)
             # Last, since a copy is known as one by its volumes: one Docker refuses to delete whole is still read as a copy.
-            for volume in (*found.volumes, *found.files):
+            for volume in (*found.volumes, *found.files, *([found.set_aside] if found.unfinished and found.set_aside else [])):
                 with suppress(NotFound):
                     self.client.volumes.get(volume).remove()
 

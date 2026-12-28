@@ -191,6 +191,17 @@ For the adoption rehearsal, run `sudo ./production/control-move MAIN_COMMIT` on 
 
 Put a sending-only Resend key in `deploy/odoo/private/mail/resend-key` as plain text. Give the worker user read access to the file and keep it private. Only the worker reads it, and it sends only the email that a release waits for a Client. Launchplane has no other mail server, so Odoo's own mail stays off. The email comes from the company's name and address in Odoo's company settings, so that address needs a domain verified in Resend. A missing file sends nothing. A failed delivery is tried again while the release still waits. Remove the file to stop these emails.
 
+A product's recorded Client gets the email even before their first sign-in, so recording a Client on a live product is enough to email them once the key is there. Before a first sign-in, the email goes only to an address that belongs to one such Client, and never to one whose account was archived. Launchplane can't see the `Launchplane Clients` group, so add them to it first, or the link leads to a refused sign-in. Before adding the key, list who could be emailed in the Odoo shell:
+
+```python
+from odoo.addons.launchplane.client import client_address
+
+for product in env["launchplane.product"].search([]):
+    print(product.name, "|", product.client_id.name, "|", client_address(product.client_id) or "no email")
+```
+
+Add the key only when the Director has named every Client on that list and each address is right.
+
 ### Send Down and recovery alerts
 
 Place the existing Discord webhook URL in `deploy/odoo/private/alerts/discord-webhook` as plain text. Give the worker user read access to the file and keep it private. The worker mounts the directory read-only. A missing file leaves delivery disabled. Remove the old `private/alerts.env` after moving its URL. With a public Launchplane origin, managed notices open the product's row on Home and public checks link to the product's form. Production uses its configured origin; on a bed, set `LAUNCHPLANE_NOTICE_ORIGIN` to the control site's public origin to include links. Otherwise notices have no link. The worker retries failed delivery while fresh checks still support the notice. An interruption after Discord accepts a notice can repeat it on the next run.
@@ -292,11 +303,11 @@ The review reads the contact card when it opens. The same rules apply to website
 
 - With a calendar, the review shows the planned time. Accepting schedules the exact build for outside business hours or starts it right away when outside those hours. Choose **Release now** and give a reason to start sooner. The Client who accepted the release can also do this while it waits for its scheduled time, including an unstarted replacement after a safe interruption. Reopen the page to act on the current request. The site goes offline briefly and Launchplane saves the reason.
 - With **Any time**, **Accept** starts the release immediately.
-- With neither choice set, the Accept window says the release starts immediately, even during the workday. Administrators can open the contact card from **Set hours**. This never blocks acceptance. To change it, set the calendar or choose **Any time** on the card.
+- With neither choice set, the Accept window says the release goes live right away. This never blocks acceptance. To change it, set the calendar or choose **Any time** on the card.
 
 The Accept window shows how long the last successful release paused the site. It records who decided, their choice and any reason. The same release checks apply in every case.
 
-A normal testing move has no release intent. When the Client must decide, a passing requested build opens the release review once it has passed on fresh data. The request answer's `release_review` gives the review number, wait and next actor. The Client receives one Odoo inbox notice, regardless of email preference. Once Launchplane has [its mail key](#send-the-release-email), a Client who can sign in also gets one short email for each version, with what's new and a link to [their Testing site](docs/odoo.md#show-a-release-on-the-clients-testing-site). If the assigned Client changes, request the release again for the new Client. Each Client can see only their own release-related requests. The worker releases an accepted build through the production gate. Refreshing Testing continues a release request that is still waiting or under review. It never starts a new one, so after a release or an expired review, request the release again.
+A normal testing move has no release intent. When the Client must decide, a passing requested build opens the release review once it has passed on fresh data. The request answer's `release_review` gives the review number, wait and next actor. A Client who has signed in before receives one Odoo inbox notice, regardless of email preference. Once Launchplane has [its mail key](#send-the-release-email), a Client also gets one short email for each version, with what's new and a link to [their Testing site](docs/odoo.md#show-a-release-on-the-clients-testing-site). A Client who has never signed in gets it too, and their first sign-in opens that release. Until the Client has the notice, the email or a sign-in since, the request says they have not been told. If the assigned Client changes, request the release again for the new Client. Each Client can see only their own release-related requests. The worker releases an accepted build through the production gate. Refreshing Testing continues a release request that is still waiting or under review. It never starts a new one, so after a release or an expired review, request the release again.
 
 If a Client-accepted release fails or is cancelled before sending the switch, request the same build again from testing. Launchplane keeps the Client's decision and runs the production checks again. If production changed or Launchplane cannot confirm where the earlier attempt stopped, the Client gets a new review once Launchplane verifies what is serving production.
 
@@ -394,7 +405,7 @@ A fresh bed gets its paired scratch attachment through `./scripts/setup-bed-test
 
 Open **Helpdesk → My tickets** (or `/my/tickets`) and click **New**. Choose your product in **Team**, enter a subject and description, attach any screenshots and submit. Retrying the same form opens the same ticket. Return to the Helpdesk ticket list to read replies or continue the conversation.
 
-From a lane request, **Report a problem** opens the Helpdesk form for that registered product and links the ticket to the request. **Reports** opens Helpdesk filtered to that request.
+From a lane request, **Report a problem** opens the Helpdesk form for that registered product and links the ticket to the request. **Reports** opens Helpdesk filtered to that request. A Client finds **Report a problem** on a release's own form, under **Answers**, once that release is on its way. Rows under **Activity** open the request only for staff and administrators.
 
 Each product has one Helpdesk team. Its team leader owns new reports and receives a to-do. Staff open **Helpdesk → Tickets** to handle reports. Use **External** in chatter to reply to the Client, or add an internal note for staff. Staff can drop files into chatter. Clients can attach files in the ticket form or with the paperclip beside a reply. A ticket and its screenshots require a signed-in viewer with access to the product. A file on an internal note also requires access to that note.
 

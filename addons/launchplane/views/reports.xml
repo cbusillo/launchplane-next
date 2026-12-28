@@ -110,7 +110,7 @@
                                     <button name="action_back" type="object" string="Go back" class="btn-primary" invisible="id != parent.site_return"/>
                                     <button name="action_see_copy" type="object" string="Open testing" groups="base.group_system"
                                             invisible="id != parent.site_review or not parent.testing_address"/>
-                                    <button name="action_review" type="object" string="Review" class="btn-primary"
+                                    <button name="action_review" type="object" string="Review" class="btn-primary" groups="!launchplane.group_client"
                                             invisible="id != parent.site_review or not parent.site_decide"/>
                                 </list>
                                 <kanban create="0" edit="0" delete="0">
@@ -124,7 +124,7 @@
                                             <button name="action_back" type="object" string="Go back" class="btn-primary" invisible="id != parent.site_return"/>
                                             <button name="action_see_copy" type="object" string="Open testing" groups="base.group_system"
                                                     invisible="id != parent.site_review or not parent.testing_address"/>
-                                            <button name="action_review" type="object" string="Review" class="btn-primary"
+                                            <button name="action_review" type="object" string="Review" class="btn-primary" groups="!launchplane.group_client"
                                                     invisible="id != parent.site_review or not parent.site_decide"/>
                                         </div>
                                     </t></templates>
@@ -171,7 +171,9 @@
         <field name="model">launchplane.product</field>
         <field name="priority">40</field>
         <field name="arch" type="xml">
-            <form><sheet><group><field name="name"/><field name="label"/>
+            <form><sheet><group><field name="name" readonly="id"/>
+                <div colspan="2" class="text-muted" invisible="id">Can't be changed later.</div>
+                <field name="label"/>
                 <field name="client_id"/><field name="responsible_id"/>
                 <field name="production_use"/>
                 <field name="public_address" groups="base.group_system" placeholder="https://example.com"/>

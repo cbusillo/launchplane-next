@@ -7,13 +7,11 @@ from functools import partial
 from http import HTTPStatus
 from threading import Event
 from typing import Literal
-from urllib.parse import urlencode
 
 from docker.errors import DockerException
 from markupsafe import Markup
 from odoo import api, fields, http, models
 from odoo.exceptions import AccessError
-from odoo.http import request
 from odoo.orm.registry import Registry
 from odoo.orm.utils import SUPERUSER_ID
 from psycopg2 import Error as DatabaseError
@@ -66,14 +64,13 @@ from .backups import (
 )
 from .boundary import process_secrets
 from .client import is_client
-from .controllers import browser_problem, current, has_browser_session, json_response
-from .description import goes_offline, product_description, site_or_bot
+from .controllers import current, has_browser_session, json_response
+from .description import goes_offline, site_or_bot
 from .hosts import default_host_record, lane_host
 from .merges import ReleaseChange, client_note, note_title, read_changes, without_form_words
 from .moves import SLUG, admit_accepted, release_blocker, review_work
 from .operations import OperationsUnavailable, Reply, call_operation
 from .people import has_group, is_director, is_director_client, is_seat, production_id, who_acts
-from .report_links import product_report_link
 from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
 from .requests import (
     AttemptRecord,
@@ -102,6 +99,7 @@ from .reviews import (
     open_rejection_incidents,
     review_lock,
     uses_standing_acceptance,
+    was_told,
 )
 from .self_move import BedLanes, InvitationCheck
 from .store import (
@@ -116,8 +114,8 @@ from .store import (
 )
 
 REVIEW_LIMIT = 4000
-ANSWERS = ("accept", "reject", "release_now")
 CHECKING_REVIEW = "Checking the release review."
+NOT_TOLD = "The Client has not been told about this release yet."
 CHECKING_ON_FRESH_DATA = "Checking it on fresh data first."
 REVIEW_WINDOW = timedelta(hours=24)
 REVIEW_EXPIRED = "This review expired. Ask us to send it again."
@@ -812,9 +810,10 @@ def open_release(store: RequestStore, row: MoveRequest, opening: Opening) -> Non
 
 def notify_client(review: ReleaseReview, intent: MoveRequest) -> int | None:
     partner: models.BaseModel = review["client_id"]
-    body = Markup('<p>%s: %s <a href="/release-reviews">Open</a></p>') % (
+    body = Markup('<p>%s: %s <a href="/release-reviews/%s">Open</a></p>') % (
         review["product_id"].display_name,
         "Urgent fix is live. Keep or reject it." if review.temporary_hotfix else "New release to review.",
+        review.ids[0],
     )
     return notify_release_account(intent, partner, partner["user_ids"], body)
 
@@ -976,15 +975,8 @@ def release_with_standing_acceptance(store: RequestStore, row: MoveRequest, read
 def opened_review(review: ReleaseReview, intent: MoveRequest) -> dict[str, JsonValue]:
     if review.decision:
         return {"review": review.ids[0], "decision": str(review.decision), "next_actor": None}
-    if not review["notice_id"]:
-        if notice := notify_client(review, intent):
-            review["notice_id"] = notice
-        else:
-            return {
-                "review": review.ids[0],
-                "waiting": "The Client has no readable notification destination.",
-                "next_actor": "Control administrator",
-            }
+    if not review["notice_id"] and (notice := notify_client(review, intent)):
+        review["notice_id"] = notice
     return {"review": review.ids[0]}
 
 
@@ -1415,6 +1407,13 @@ def review_wait(review: ReleaseReview, env: api.Environment, *, include_lane_wor
     return None
 
 
+def telling_wait(review: ReleaseReview) -> dict[str, JsonValue] | None:
+    if was_told(review):
+        return None
+    wait: dict[str, JsonValue] = {"error": NOT_TOLD, "next_actor": "Control administrator"}
+    return wait
+
+
 def invitation_review(row: MoveRequest, number: int) -> ReleaseReview:
     review = records(row.env(su=True), ReleaseReview).browse(number).exists()
     while reopened := review["reopened_review_id"]:
@@ -1464,7 +1463,7 @@ def live_invitation(row: MoveRequest, saved: dict[str, JsonValue]) -> dict[str, 
         return {"waiting": "The release review could not be read.", "next_actor": "Release requester"}
     if review.decision:
         return decision_state(review, row.env)
-    if wait := review_wait(review, row.env):
+    if wait := review_wait(review, row.env) or telling_wait(review):
         return {"review": number, "waiting": wait["error"], "next_actor": wait["next_actor"]}
     return {"review": number, "waiting": CHECKING_REVIEW, "next_actor": "Testing operator"}
 
@@ -1527,12 +1526,7 @@ def review_status(env: api.Environment, number: int, *, from_request: bool = Fal
         review = request_review(env, number) if from_request else review_for(env, number)
         if from_request and review.decision:
             return Reply(status=200, body=decision_state(review, env))
-        if from_request and not review["notice_id"] and not review.search_count([("reopened_review_id", "=", review.id)], limit=1):
-            return Reply(
-                status=409,
-                body={"error": "The Client has no readable notification destination.", "next_actor": "Control administrator"},
-            )
-        if wait := review_wait(review, env):
+        if wait := review_wait(review, env) or (telling_wait(review) if from_request else None):
             return Reply(status=409, body=wait | {"review": review.ids[0]} if from_request else wait)
         if review.temporary_hotfix:
             return Reply(status=200, body={"next_actor": str(review["client_id"].name)})
@@ -1695,8 +1689,8 @@ def client_release_message(reason: JsonValue, actor: JsonValue, *, decision_stat
             "Launchplane": "Still being checked.",
         }.get(actor, "Waiting for us.")
     if decision_status is not None:
-        return "Your answer was not recorded. Go back to Releases."
-    return "Couldn't check this release. Go back to Releases."
+        return "Your answer was not recorded. Open your site and try again."
+    return "Couldn't check this release. Open your site and try again."
 
 
 def linked_release_title(row: ReleaseReview) -> str:
@@ -1797,7 +1791,7 @@ def finished_line(review: ReleaseReview, move: MoveRequest) -> str:
         return f"Went back {since}."
     if review._superseded():  # pyright: ignore[reportPrivateUsage]
         return "We went back to an earlier version."
-    return f"Live since {since}." if is_serving_release(move) else ""
+    return f"Released {since}." if is_serving_release(move) else ""
 
 
 def waits_for_us(move: MoveRequest) -> bool:
@@ -1805,8 +1799,13 @@ def waits_for_us(move: MoveRequest) -> bool:
 
 
 def under_way_line(review: ReleaseReview, move: MoveRequest) -> str:
+    from .release_state import waits_for_resume
+
+    if waits_for_resume(move):
+        return "Waiting for us."
     if waits_for_release_window(move) and isinstance(move.retry_at, datetime):
-        return f"Goes live {client_time(review['client_id'], move.retry_at)}."
+        on_time = move.retry_at.replace(tzinfo=UTC) > datetime.now(UTC)
+        return f"Goes live {client_time(review['client_id'], move.retry_at)}." if on_time else "Waiting for us."
     if move["blocked_by_id"]:
         return "Waiting its turn."
     now = "Waiting for us." if waits_for_us(move) else "Going back now." if review.decision == "reject" else "Going live now."
@@ -1817,7 +1816,7 @@ def ended_line(review: ReleaseReview, move: MoveRequest) -> str:
     going_back = review.decision == "reject"
     answer: dict[str, JsonValue] = move.sudo()["saved_answer"] or {}
     if answer.get("outcome") == Outcome.BACKGROUND_SERVICE_FAILED:
-        return f"{'Went back' if going_back else 'Live'}, but scheduled jobs are off. Waiting for us."
+        return f"{'Went back' if going_back else 'Released'}, but scheduled jobs are off. Waiting for us."
     running = "The urgent fix is still running." if going_back else "The old version is still running."
     kept = running if kept_the_old_version(review, move) else ""
     offline = closed_since(review, move)
@@ -1838,13 +1837,6 @@ def release_outcome(review: ReleaseReview, move: MoveRequest) -> str:
     if move.stands == Stands.DONE:
         return finished_line(review, move)
     return "Replaced by a newer one." if move.stands == Stands.REPLACED else ended_line(review, move)
-
-
-# A rejected urgent fix stops being current once the site goes back. Its answer stays for a day.
-def went_back_lately(review: ReleaseReview, now: datetime) -> bool:
-    decided = review["decided_at"]
-    recent = isinstance(decided, datetime) and now.replace(tzinfo=None) - decided < timedelta(days=1)
-    return bool(review.temporary_hotfix and review.decision == "reject" and recent)
 
 
 def human_name(user: models.BaseModel) -> str:
@@ -1876,148 +1868,118 @@ def hotfix_without_fallback(review: ReleaseReview) -> bool:
         return False
 
 
-def render_review(*, number: int | None = None, reply: Reply | None = None, answer: str = "", to: str = "") -> http.Response:
-    browser_session()
-    answer = answer if answer in ANSWERS else ""
-    reviews = review_for(current.env, number) if number is not None else client_reviews(current.env)
-    body = reply.body if reply and isinstance(reply.body, dict) else {}
-    now = datetime.now(UTC)
-    shown = [
-        row
-        for row in reviews
-        if answer or (number is not None and row.decision) or row._is_current() or went_back_lately(row, now)  # pyright: ignore[reportPrivateUsage]
-    ]
-    pending = [row for row in shown if not row.decision]
-    contact = product_report_link(pending[0]["product_id"]) if pending and body.get("incident_reported") is True else ""
-    release_now_times = releases_to_bring_forward(reviews, current.env.uid, now.replace(tzinfo=None))
-    shown.extend(row for row in reviews if row.id in release_now_times and row not in shown)
-    schedules = {row.id: release_schedule(row, now) for row in pending}
+# What the signed-in Client can still say about one release, and why not.
+@dataclass(frozen=True)
+class OpenAnswers:
+    accept: bool
+    reject: bool
+    sooner_at: datetime | None
+    alert: str
+
+
+def open_answers(review: ReleaseReview) -> OpenAnswers:
+    env = review.env(su=False)
+    if review.decision:
+        now = datetime.now(UTC).replace(tzinfo=None)
+        takes_back = takes_back_acceptance(review, env.uid, "reject")
+        refusal = decision_refusal(review, env.uid, "reject") if takes_back else None
+        sooner_at = releases_to_bring_forward(review, env.uid, now).get(review.ids[0])
+        return OpenAnswers(False, takes_back and not refusal, sooner_at, client_release_message(refusal, None))
     # The answer itself reads the servers before it counts.
-    readiness = {} if contact else {row.id: review_wait(row, current.env) or {} for row in pending}
-    refusals = {
-        number: client_release_message(reading.get("error"), reading.get("next_actor")) for number, reading in readiness.items()
-    }
-    release_times: dict[int, str] = {}
-    for row in pending:
-        at = schedules[row.id]
-        if at is not None and at > now:
-            release_times[row.ids[0]] = client_time(row["client_id"], at)
-    early = {
-        row.id
-        for row in pending
-        if not row.temporary_hotfix
-        and (row.id in release_times or (row["client_id"]["launchplane_release_calendar_id"] and schedules[row.id] is None))
-    }
-    if answer == "release_now" and number not in early | release_now_times.keys():
-        answer = "accept"
-    from .client_bar import can_answer_on_testing, way_back
-    from .rollback import can_retry_rejection
-
-    decided = {row.id: decision_request(row) for row in shown if row.decision}
-    context = {
-        "reviews": shown,
-        "answer": answer,
-        "to": to,
-        "kept": f"?{urlencode({'to': to})}" if to else "",
-        "back": way_back(shown[0], to) if answer and shown else "",
-        "answered": reply is not None and reply.status < HTTPStatus.BAD_REQUEST,
-        "on_testing": {row.id for row in pending if can_answer_on_testing(row)},
-        "early": early,
-        "changes": {row.ids[0]: bullets(f"{note.title}\n{note.summary}") for row in shown if (note := release_note(row))},
-        "adoption_pauses": {
-            row.id: round(Adoption.model_validate(raw).pause_seconds, 1)
-            for row in shown
-            if (raw := row.sudo()["adoption"]) and "pause_seconds" in raw
-        },
-        "requesters": {row.ids[0]: human_name(row["asked_by_id"]) for row in shown},
-        "senders": {row.ids[0]: human_name(row["relayed_by_id"]) for row in shown},
-        "client_time": client_time,
-        "error": REJECTION_OUTAGE_MESSAGE
-        if contact
-        else client_release_message(body.get("error"), body.get("next_actor"), decision_status=reply.status if reply else None),
-        "contact": contact,
-        "requests": {number: move.id for number, move in decided.items()},
-        "retry_rejections": {row.id for row in shown if can_retry_rejection(row, current.env.uid)},
-        "hotfixes_without_fallback": {row.id for row in pending if row.temporary_hotfix and hotfix_without_fallback(row)},
-        "hotfix_without_fallback_note": HOTFIX_WITHOUT_FALLBACK,
-        "undo_rejections": {row.id for row in shown if can_undo_rejection(row, current.env.uid)},
-        "refusals": refusals,
-        "reject_refusals": {
-            row.id: client_release_message(row._refusal(accepting=False), None)  # pyright: ignore[reportPrivateUsage]
-            for row in pending
-        },
-        "release_schedules": schedules,
-        "release_times": release_times,
-        "release_now_times": release_now_times,
-        "refresh_checks": {
-            row.id: checked_at(row)
-            for row in shown
-            if row["baseline_id"] and not row.temporary_hotfix and RequestStore.description(row["product_id"].sudo()).odoo
-        },
-        "release_pauses": {row.id: row._last_release_pause() for row in shown},  # pyright: ignore[reportPrivateUsage]
-        "outcomes": {
-            row.id: release_outcome(row, decided[row.id]) for row in shown if row.decision and row.id not in release_now_times
-        },
-        "under_way": any(
-            move.stands in (Stands.WAITING, Stands.WORKING) and not waits_for_release_window(move) for move in decided.values()
-        ),
-        "offline_lines": {row.id: offline_line(row) for row in shown},
-        "bots": {row.id for row in shown if site_or_bot(row["product_id"]) == "bot"},
-        "with_data": {row.id for row in shown if product_description(row["product_id"].sudo()["description"]).database},
-        "review_limit": REVIEW_LIMIT,
-    }
-    page = "launchplane.release_window" if answer else "launchplane.release_review_page"
-    response = request.render(page, context, status=reply.status if reply else 200)  # pyright: ignore[reportUnknownMemberType]
-    response.headers["Cache-Control"] = "no-store"
-    # A Testing site shares the Client's browser, so it must not be able to lay its own page over these buttons.
-    response.headers["X-Frame-Options"] = "DENY"
-    return response
+    waits = review_wait(review, env) or {}
+    refusal = client_release_message(waits.get("error"), waits.get("next_actor"))
+    reject_refusal = client_release_message(review._refusal(accepting=False), None)  # pyright: ignore[reportPrivateUsage]
+    alert = "\n".join(dict.fromkeys(each for each in (refusal, reject_refusal) if each))
+    return OpenAnswers(not refusal, not reject_refusal, None, alert)
 
 
-def unavailable_release() -> http.Response:
-    return browser_problem(
-        "No release here",
-        "",
-        HTTPStatus.NOT_FOUND,
-        link="/release-reviews",
-        label="Releases",
-    )
+def offline_note(review: ReleaseReview) -> str:
+    adoption = review.sudo()["adoption"]
+    if adoption and "pause_seconds" in adoption:
+        seconds = round(Adoption.model_validate(adoption).pause_seconds, 1)
+        return f" The site is offline for longer than {seconds} seconds, and the old system can't come back."
+    if pause := review._last_release_pause():  # pyright: ignore[reportPrivateUsage]
+        return f" Last time the {site_or_bot(review['product_id'])} was offline for {pause} {'second' if pause == 1 else 'seconds'}."
+    offline = offline_line(review)
+    return f" {offline}" if offline else ""
+
+
+@dataclass(frozen=True)
+class Consequence:
+    says: str = ""
+    possible: bool = True
+    waits: bool = False
+
+
+# Accepting sends this exact build to production, and this is where the Client is told.
+def goes_live(review: ReleaseReview, when: str = "right away") -> str:
+    return f"Exactly this version goes live {when}.{offline_note(review)}"
+
+
+def accepting_means(review: ReleaseReview) -> Consequence:
+    if review.temporary_hotfix:
+        return Consequence()
+    client, now = review["client_id"], datetime.now(UTC)
+    at = release_schedule(review, now)
+    if at is None:
+        has_hours = bool(client["launchplane_release_calendar_id"])
+        return Consequence("No time outside business hours in the next 15 days.", possible=False, waits=has_hours)
+    return Consequence(goes_live(review, client_time(client, at)), waits=True) if at > now else Consequence(goes_live(review))
+
+
+def rejecting_means(review: ReleaseReview) -> str:
+    if not review.temporary_hotfix:
+        return ""
+    if hotfix_without_fallback(review):
+        return "There's no earlier version, so this fix stays live."
+    return "Starts going back to the earlier version."
+
+
+def release_details(review: ReleaseReview) -> str:
+    client, product = review["client_id"], review["product_id"]
+
+    def at(moment: object) -> str:
+        return client_time(client, moment, compact=True) if isinstance(moment, datetime) else ""
+
+    refreshes = review["baseline_id"] and not review.temporary_hotfix and RequestStore.description(product.sudo()).odoo
+    lines = [
+        ("Now", f"{release_outcome(review, decision_request(review))} {open_answers(review).alert}".strip()),
+        ("Answered by", str(review["decided_by_id"]["name"] or "")),
+        ("Asked for by", human_name(review["asked_by_id"])),
+        ("Sent by", human_name(review["relayed_by_id"])),
+        ("Sent", at(review["create_date"])),
+        ("Answered", at(review["decided_at"])),
+        ("Tested on a copy of your data", at(checked_at(review)) if refreshes else ""),
+        ("Release", str(review.ids[0])),
+        ("Exact version", str(review.build)),
+        ("Source", str(review.source or str(review.build).partition("@")[0])),
+    ]
+    told = "\n".join(f"{label}: {value}" for label, value in lines if value)
+    adoption = review.sudo()["adoption"]
+    if review.decision == "reject" or not adoption or "pause_seconds" not in adoption:
+        return told
+    seconds = round(Adoption.model_validate(adoption).pause_seconds, 1)
+    return f"{told}\n\n{ADOPTION_DETAILS % seconds}"
+
+
+ADOPTION_DETAILS = """In the rehearsal, loading and checking the copy took %s seconds. We also stop the old site, back up its data, start the new site and check its address.
+If a check fails before the new site opens, we bring the old site back. After that we keep your new data and fix the new site. Visitors may see Back soon while we do.
+Going back works from your next release on."""  # noqa: E501
+
+
+def send_decision(env: api.Environment, values: dict[str, JsonValue]) -> Reply:
+    try:
+        return call_operation(env, "release_decision", values, seconds=45)
+    except OperationsUnavailable:
+        return Reply(status=HTTPStatus.SERVICE_UNAVAILABLE, body={"error": DECISION_UNAVAILABLE})
 
 
 class ReleaseReviews(http.Controller):
-    @http.route("/release-reviews", type="http", auth="user", methods=["GET"])
-    def review(self) -> http.Response:
-        try:
-            return render_review()
-        except Forbidden, AccessError:
-            return browser_problem(
-                "Releases",
-                "Sign in with the account that reviews this site.",
-                HTTPStatus.FORBIDDEN,
-                link="/web/login",
-                label="Sign in",
-            )
-
     @http.route("/release-reviews/<int:number>/decision", type="http", auth="user", methods=["POST"], csrf=True)
-    def decision(self, number: int, window: str = "", to: str = "", **values: JsonValue) -> http.Response:
+    def decision(self, number: int, **values: JsonValue) -> http.Response:
         browser_session()
-        try:
-            reply = call_operation(current.env, "release_decision", values | {"number": number}, seconds=45)
-        except OperationsUnavailable:
-            reply = Reply(status=503, body={"error": DECISION_UNAVAILABLE})
+        reply = send_decision(current.env, values | {"number": number})
         body = reply.body if isinstance(reply.body, dict) else {}
-        if "application/json" not in current.httprequest.headers.get("Accept", ""):
-            if body.get("reopened") is True:
-                return request.redirect("/release-reviews", code=303)  # pyright: ignore[reportUnknownMemberType]
-            current.env.cr.rollback()
-            from .client_bar import way_back
-
-            try:
-                if reply.status < HTTPStatus.BAD_REQUEST and (back := way_back(review_for(current.env, number), to)):
-                    return http.Response(status=HTTPStatus.SEE_OTHER, headers={"Location": back, "Cache-Control": "no-store"})
-                return render_review(number=number, reply=reply, answer=window, to=to)
-            except NotFound:
-                return unavailable_release()
         response = json_response(body, HTTPStatus(reply.status))
         if reply.location:
             response.headers["Location"] = reply.location

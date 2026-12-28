@@ -13,6 +13,7 @@ from tests.bed import (
     TEST_WEBSITE,
     ask,
     ask_for_admission,
+    forget_site,
     hold,
     launchplane_held,
     let_go,
@@ -177,7 +178,7 @@ def test_a_deleted_preview_registration_does_not_wedge_a_request_that_never_chan
         status, kept = ask(f"/lanes/{product}/preview-9/move", {"build": BUILD_B})
         assert status == 202, kept
         wait_until_stopped_at("before.host.read")
-        odoo_shell(f'env["launchplane.product"].search([("name", "=", {product!r})]).unlink()\nenv.cr.commit()')
+        forget_site(product)
         if cancel:
             assert ask(f"/requests/{kept['id']}/cancel", {})[0] == 202
         let_go()
@@ -239,7 +240,7 @@ def test_a_deleted_preview_registration_cancels_and_removes_its_restored_pair() 
     host.create_data_set_volume(product, lane, ordinary_pair, False, generation=generation)
 """,
             )
-            odoo_shell(f'env["launchplane.product"].search([("name", "=", {product!r})]).unlink()\nenv.cr.commit()')
+            forget_site(product)
             assert ask(f"/requests/{kept['id']}/cancel", {})[0] == 202
             let_go()
             cancelled = request_ended(kept["id"])
