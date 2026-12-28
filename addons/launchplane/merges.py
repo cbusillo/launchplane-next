@@ -47,7 +47,7 @@ from .operations import OperationsUnavailable, Reply, call_operation
 from .people import has_group, is_director_client, visible_products
 from .preview_idle import PreviewReading, describe_preview, pending_idle_pause, preview_link, queue_wake
 from .reports import PRELAUNCH, Product
-from .requests import LaneRegistration, MoveRequest, records
+from .requests import MoveRequest, records
 from .store import RequestStore, check_preview_limit, last_lane_request, preview_update_failed
 
 _logger = logging.getLogger(__name__)
@@ -173,15 +173,6 @@ def change_source(env: api.Environment, product: str, *, internal: bool) -> tupl
         return row, source
     if is_director_client(row["client_id"]) != internal:
         raise MergeRefused("This product has no separate Client to ask.")
-    if internal and description.odoo:
-        raise MergeRefused("Direct merges are for websites without a database.")
-    if internal and (
-        row.public_address
-        or records(row.env, LaneRegistration)
-        .sudo()
-        .search_count([("product_id", "=", row.id), ("name", "=", "production")], limit=1)
-    ):
-        raise MergeRefused("Direct merges need a preview-only product.")
     return row, source
 
 
