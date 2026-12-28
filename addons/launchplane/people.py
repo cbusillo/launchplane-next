@@ -3,6 +3,7 @@ from urllib.parse import urlsplit
 
 from odoo import api, fields, models
 
+from .reports import ARCHIVED_TOO
 from .reports import Product as ProductRecord
 from .requests import records
 
@@ -119,7 +120,7 @@ def can_work_on(env: api.Environment, product: str | int) -> bool:
         return True
     products = records(env(su=False), ProductRecord)
     field_name = "id" if isinstance(product, int) else "name"
-    return bool(env.user["active"] and products.search_count([(field_name, "=", product)], limit=1))
+    return bool(env.user["active"] and products.search_count([(field_name, "=", product), ARCHIVED_TOO], limit=1))
 
 
 def visible_products(env: api.Environment) -> set[int] | None:

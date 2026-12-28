@@ -1,4 +1,5 @@
 from . import (
+    test_approved_merges,
     test_assistant_answers,
     test_assistant_waits,
     test_boundary,
@@ -28,6 +29,7 @@ from . import (
 )
 
 __all__ = [
+    "test_approved_merges",
     "test_assistant_answers",
     "test_assistant_waits",
     "test_boundary",

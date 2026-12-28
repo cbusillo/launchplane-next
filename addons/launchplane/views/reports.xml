@@ -171,7 +171,10 @@
         <field name="model">launchplane.product</field>
         <field name="priority">40</field>
         <field name="arch" type="xml">
-            <form><sheet><group><field name="name" readonly="id"/>
+            <form js_class="launchplane_registration"><sheet>
+                <widget name="web_ribbon" title="Archived" bg_color="text-bg-danger" invisible="active"/>
+                <field name="active" invisible="1"/>
+                <group><field name="name" readonly="id"/>
                 <div colspan="2" class="text-muted" invisible="id">Can't be changed later.</div>
                 <field name="label"/>
                 <field name="client_id"/><field name="responsible_id"/>
@@ -200,6 +203,7 @@
         <field name="res_model">launchplane.product</field>
         <field name="view_mode">list,form</field>
         <field name="path">launchplane-products</field>
+        <field name="help" type="html"><p class="o_view_nocontent_empty_folder">No active sites</p></field>
     </record>
     <menuitem id="menu_products" parent="menu_launchplane" action="action_products" groups="group_client,group_staff,base.group_system" sequence="4"/>
     <record id="registration_list" model="ir.ui.view">
@@ -208,6 +212,16 @@
         <field name="priority">40</field>
         <field name="arch" type="xml">
             <list><field name="display_name"/><field name="client_id"/><field name="responsible_id"/></list>
+        </field>
+    </record>
+    <record id="product_search" model="ir.ui.view">
+        <field name="name">launchplane.product.search</field>
+        <field name="model">launchplane.product</field>
+        <field name="arch" type="xml">
+            <search>
+                <field name="name" string="Site" filter_domain="['|', ('name', 'ilike', self), ('label', 'ilike', self)]"/>
+                <filter name="archived" string="Archived" domain="[('active', '=', False)]" groups="base.group_system"/>
+            </search>
         </field>
     </record>
     <record id="action_registration" model="ir.actions.act_window">

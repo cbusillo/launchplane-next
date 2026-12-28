@@ -50,6 +50,7 @@ WAKE_RETRY = timedelta(minutes=5)
 TESTING_INTERVAL = 120
 LOOKS_PER_PREVIEW_WAKE = 30
 SLEEPING_PREVIEW = "Waiting for a preview to open."
+APPROVED_CHANGE = "Waiting to merge a change its Client approved."
 _logger = logging.getLogger(__name__)
 
 
@@ -149,7 +150,11 @@ def wake_reason(env: api.Environment, repository: str) -> str:
 
 
 def oldest_wake(env: api.Environment) -> datetime | None:
-    found = records(env, SourceWake).sudo().search([("reason", "!=", SLEEPING_PREVIEW)], order="create_date, id", limit=1)
+    found = (
+        records(env, SourceWake)
+        .sudo()
+        .search([("reason", "not in", [SLEEPING_PREVIEW, APPROVED_CHANGE])], order="create_date, id", limit=1)
+    )
     return found["create_date"] if found else None
 
 
@@ -285,6 +290,12 @@ def reconcile_publications(
     return next(iter(waiting), SLEEPING_PREVIEW if sleeping else "")
 
 
+def waits_to_merge(registry: Registry, wake: Wake, stopped: Event) -> bool:
+    from .approved_merges import merge_approved_changes
+
+    return merge_approved_changes(registry, wake.repository, wake.repository_id, stopped)
+
+
 def run_wakes(registry: Registry, stopped: Event) -> None:
     while not stopped.is_set():
         try:
@@ -302,6 +313,8 @@ def run_wakes(registry: Registry, stopped: Event) -> None:
                 except (ValueError, ValidationError, IntegrityError) as error:
                     _logger.error("Source event processing failed (%s). The lane worker will continue.", type(error).__name__)
                     reason = "Waiting for the source event to be checked."
+                if waits_to_merge(registry, wake, stopped) and reason in ("", SLEEPING_PREVIEW):
+                    reason = APPROVED_CHANGE
                 finish_wake(registry, wake, reason)
         except OperationalError:
             _logger.warning("Could not read pending source events. The lane worker will retry.")

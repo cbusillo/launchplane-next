@@ -36,7 +36,7 @@ from .boundary import process_secrets
 from .controllers import browser_problem, client_home, current, json_response, prefers_html
 from .hosts import Host, lane_host
 from .people import Configuration
-from .reports import Product
+from .reports import Product, product_named
 from .requests import PREVIEW, LaneRegistration, MoveRequest, records
 from .store import PreviewPaused, RequestStore, automatic_request, lock_lane, reserved_previews, waits_for_room
 
@@ -147,7 +147,7 @@ def preview_hosts(registry: Registry) -> list[tuple[Host, set[tuple[str, str]]]]
     groups: dict[str, tuple[Host, set[tuple[str, str]]]] = {}
     with registry.cursor() as cursor:
         env = api.Environment(cursor, SUPERUSER_ID, {})
-        registrations = records(env, LaneRegistration).search([("name", "=like", "preview-%")])
+        registrations = records(env, LaneRegistration).search([("name", "=like", "preview-%"), ("product_id.active", "=", True)])
         owners = {row["product_id"].ids[0] for row in registrations if row["product_id"]}
         reserved = {owner: reserved_previews(env, owner) for owner in owners}
         for registration in registrations:
@@ -378,7 +378,7 @@ def preview_part(env: api.Environment, product: int, lane: LaneReading) -> Runni
 
 def preview_product(env: api.Environment, product: str, lane: str) -> Product:
     rows = records(env, Product)
-    row = rows.search([("name", "=", product)], limit=1)
+    row = product_named(env, product)
     if not row or not records(env, LaneRegistration).sudo().search_count(
         [("product_id", "=", row.id), ("name", "=", lane)], limit=1
     ):
