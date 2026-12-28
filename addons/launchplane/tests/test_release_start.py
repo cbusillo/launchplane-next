@@ -12,12 +12,14 @@ from odoo import api, fields, http, models
 from odoo.tests import HttpCase, new_test_user  # pyright: ignore[reportUnknownVariableType]
 
 import launchplane.git_host as git_host
+from launchplane.backup import BackupFacts, Snapshot
 from launchplane.git_host import GitHostError, MergedChange, NotABuild, Update
 from launchplane.judge import Work
 from launchplane.record import Gate, Stands
 from launchplane.steps import Outcome
 
 from .. import boundary, home, moves, release_start, requests, sites, store
+from ..backups import Backup, receipt
 from ..boundary import process_secrets
 from ..home import Observed
 from ..inventory import InventoryUnavailable
@@ -113,11 +115,15 @@ class TestReleaseStart(HttpCase):
         tested: str = BUILD,
         unfit: str = "",
         serving: MoveRequest | None = None,
+        checked: bool = True,
     ) -> Generator[Mock]:
-        ended = {"release_verdict": "committed", "ended_at": fields.Datetime.now()}  # pyright: ignore[reportUnknownMemberType]
+        switched = datetime.now(UTC).replace(tzinfo=None) - timedelta(days=2)
+        ended = {"release_verdict": "committed", "ended_at": switched}
         live = serving or self._request(product, "production", **ended)
         self._request(product, "testing", run="77")
-        testing = self._request(product, "testing", build=tested)
+        if checked and product == self.site:
+            self._passed(product, build=tested)
+        testing = self._request(product, "testing", build=tested, release_verdict="committed", ended_at=switched)
         checks = {
             (product.ids[0], row.lane): SimpleNamespace(
                 serving=True,
@@ -129,6 +135,8 @@ class TestReleaseStart(HttpCase):
                     generation=row.generation,
                     build=row.build,
                     other_image=None,
+                    data_set=row.lane,
+                    settings_revision="live",
                 ),
             )
             for row in (live, testing)
@@ -144,6 +152,26 @@ class TestReleaseStart(HttpCase):
             patch.object(git_host, "published_build", return_value=BUILD),
         ):
             yield newest
+
+    def _passed(self, product: Product, *, build: str = BUILD, hours_ago: int = 0) -> MoveRequest:
+        facts = BackupFacts(
+            product=str(product.name),
+            lane="production",
+            data_set="production",
+            generation="check",
+            build=BASELINE,
+            settings_revision="live",
+            files=True,
+            registration=product.ids[0],
+        )
+        taken = datetime.now(UTC).replace(microsecond=0) - timedelta(hours=hours_ago)
+        backup = records(self.env, Backup).search([("product_id", "=", product.id)], limit=1) or records(self.env, Backup).create(
+            receipt(product.ids[0], Snapshot("production@check", "check", taken, facts, received=True))
+        )
+        backup["captured_at"] = taken.replace(tzinfo=None)
+        settings = RequestStore.description(product).settings_revision_for("testing")
+        passed = {"passed_backup_id": backup.id, "passed_settings": settings}
+        return self._request(product, "testing", work=Work.CHECK, build=build, **passed)
 
     def _call(self, model: str, method: str, number: int, **keywords: object) -> dict[str, Any]:
         params: dict[str, Any] = {"model": model, "method": method, "args": [[number]], "kwargs": keywords}
@@ -242,7 +270,14 @@ class TestReleaseStart(HttpCase):
             "method": "read",
             "args": [
                 product.ids,
-                ["site_update", "site_update_seen", "site_update_again", "site_update_left", "site_update_request"],
+                [
+                    "site_update",
+                    "site_update_seen",
+                    "site_update_again",
+                    "site_update_left",
+                    "site_update_request",
+                    "site_update_check",
+                ],
             ],
             "kwargs": {"context": {"site_update_reading": product.ids[0]}},
         }
@@ -431,8 +466,13 @@ class TestReleaseStart(HttpCase):
             review["notice_id"] = False
             self.assertFalse(self._open(self.site)["blocked"])
             review["notice_id"] = message
-            self._request(self.site, "production", release_verdict="committed", ended_at=fields.Datetime.now())  # pyright: ignore[reportUnknownMemberType]
+            changed = datetime.now(UTC).replace(tzinfo=None)
+            self._request(self.site, "production", release_verdict="committed", ended_at=changed - timedelta(days=1))
             self.assertFalse(self._open(self.site)["blocked"])
+            self._request(self.site, "production", release_verdict="committed", ended_at=changed + timedelta(minutes=1))
+            self.assertTrue(
+                self._open(self.site, seen="any")["blocked"], "The version passed on data from before production changed."
+            )
 
     def test_no_offer_while_any_work_waits_for_testing(self) -> None:
         with self._live(self.site):
@@ -488,6 +528,38 @@ class TestReleaseStart(HttpCase):
     def test_a_version_is_not_ready_while_a_part_of_testing_is_wrong(self) -> None:
         with self._live(self.site, unfit="The background service is stopped"):
             self._not_ready(self.site)
+
+    def test_a_version_is_offered_only_once_it_passed_on_fresh_live_data(self) -> None:
+        with self._live(self.site, checked=False):
+            shown = {"not checked yet": self._not_ready(self.site)}
+            self.assertFalse(shown["not checked yet"]["site_update_check"])
+            check = self._request(self.site, "testing", work=Work.CHECK, build=BUILD)
+            check.record_end(Stands.FAILED)
+            shown["failed"] = self._not_ready(self.site)
+            self.assertEqual(shown["failed"]["site_update_request"], check.id)
+            check.record_end(Stands.CANCELLED, {"cancel_asked_by_id": self.env.uid})
+            shown["stopped"] = self._not_ready(self.site)
+            passed = self._passed(self.site, hours_ago=25)
+            shown["too old"] = self._not_ready(self.site)
+            self.assertEqual(len({each["site_update"] for each in shown.values()}), len(shown))
+            for name in ("failed", "stopped", "too old"):
+                self.assertTrue(shown[name]["site_update_check"], name)
+
+            answer = self._call("launchplane.product", "action_check_again", self.site.ids[0])
+            self.env.invalidate_all()
+            again = records(self.env, MoveRequest).browse(answer["result"]["res_id"])
+            self.assertEqual((again.work, again.build, again.lane), (Work.CHECK, BUILD, "testing"))
+            self.assertEqual(self._not_ready(self.site)["site_update_request"], again.id)
+            again.stands = "failed"
+            self.env.flush_all()
+            passed["passed_backup_id"]["captured_at"] = datetime.now(UTC).replace(tzinfo=None)
+            self.assertFalse(self._open(self.site)["blocked"])
+            for ended in (Stands.CANCELLED, Stands.FAILED):
+                passed.record_end(ended)
+                self._not_ready(self.site)
+            passed.record_end(Stands.DONE)
+            self.env.flush_all()
+            self.assertIn("error", self._call("launchplane.product", "action_check_again", self.site.ids[0]))
 
     def _not_ready(self, product: Product) -> dict[str, Any]:
         self.env.invalidate_all()
@@ -816,7 +888,7 @@ class TestReleaseStart(HttpCase):
                     "accepted_build": BUILD,
                     "invited_at": review["invited_at"],
                     "accepted_description": self.site["description"],
-                    "accepted_testing_data_set": "testing",
+                    "accepted_testing_settings": "testing",
                 }
             )
             opens = datetime.now(UTC) + timedelta(hours=3)
@@ -889,7 +961,10 @@ class TestReleaseStart(HttpCase):
                 self.assertTrue(offered["site_update_left"])
                 self.assertIn(WHAT_CHANGED, offered["site_update"])
                 self.assertFalse(self._open(product)["blocked"])
-                newest.return_value = replace(UPDATE, build="fixture@sha256:" + "d" * 64)
+                newer = "fixture@sha256:" + "d" * 64
+                newest.return_value = replace(UPDATE, build=newer)
+                if product == self.site:
+                    self._passed(product, build=newer)
                 with patch.object(release_start, "passed_on_testing", return_value=True):
                     offered = self._top_line(product)
                 self.assertTrue(offered["site_update_seen"])

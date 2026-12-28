@@ -117,9 +117,20 @@ gated release path. A build rollback keeps the serving address. Point DNS and th
 outside proxy to the lane separately. Configure the outside proxy to pass the
 original Host through to the lane proxy, including on WebSocket requests.
 Launchplane verifies the responding page through the lane proxy with that Host
-and links to the address once the route is loaded. Preview addresses continue
-to use their existing entry point. Before downgrading Launchplane to a version
+and links to the address once the route is loaded. Before downgrading Launchplane to a version
 that expects single-host routes, clear the extra addresses through lane moves.
+
+Previews answer under their product's own preview address, kept on the product as
+**Previews**. With `https://shop-preview.example.com` there, preview 17 answers at
+`https://pr-17.shop-preview.example.com`. The next move of a preview installs it
+beside the internal name. Every product already has this address, its wildcard
+name and its certificate at the outside proxy. When a product's previews move to
+Launchplane, make one change there: point the existing wildcard at the server that
+holds them, and pass the original Host through. Previews still open on the old
+server stop answering at that moment, so close them or let them finish first. To
+undo it, point the wildcard back. Keep a product's previews on one server. Anyone
+who has the address can open a preview, as on Testing. A product without the
+address has previews on their internal names only.
 
 - Routes are one file per lane, such as `testing.test-bed-site.test.yml`, in the folder `routes` of the volume `launchplane-proxy-routes`. Retiring a lane deletes its file.
 - The gate's folder `gate` is beside `routes` in the same volume, so the gate's rename stays inside one file system. Reading where visitors go fetches the folder `routes` and nothing else, also while the proxy is stopped.

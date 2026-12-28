@@ -22,7 +22,7 @@ from launchplane.docker_answers import ContainerHostError
 from launchplane.instance import InstanceState, lane_at_address, site_lane, web_address_of
 from launchplane.product import ProductError
 from launchplane.proxy import ProxyError, TraefikProxy, public_lane_url
-from launchplane.public_check import lane_public_host
+from launchplane.public_check import lane_public_host, public_preview_host
 
 from .boundary import process_secrets
 from .controllers import allow_reader, current, json_response
@@ -43,6 +43,11 @@ LOOK_AGAIN: Final = timedelta(minutes=1)
 _logger = logging.getLogger(__name__)
 
 
+def refresh_homes(env: api.Environment) -> None:
+    # noinspection PyUnnecessaryCast
+    cast(Any, env.ref("base.group_system").sudo())._bus_send("launchplane.progress", [])
+
+
 class AssistantRing(models.Model):
     _name = "launchplane.assistant.ring"
     _description = "Site where someone wrote to the House Assistant"
@@ -60,8 +65,7 @@ class AssistantRing(models.Model):
     def _keep(self, found: list[WaitingChat], looked_at: datetime) -> None:
         known = {wait["chat"]: wait for wait in self["wait_ids"]}
         if known.keys() != {each.chat for each in found}:
-            # noinspection PyUnnecessaryCast
-            cast(Any, self.env.ref("base.group_system"))._bus_send("launchplane.progress", [])
+            refresh_homes(self.env)
         for each in found:
             values = {"message": each.message, "who": each.who, "since": each.since.replace(tzinfo=None)}
             if wait := known.pop(each.chat, None):
@@ -97,6 +101,8 @@ class AssistantWait(models.Model):
         heard = seat["launchplane_listened_at"]
         if not heard or now - heard >= LISTENING / 4:
             seat.write({"launchplane_listened_at": now})
+        if not heard or now - heard > LISTENING:
+            refresh_homes(self.env)
         return [{"product": wait["product_id"].name, **describe_wait(wait)} for wait in self.search([])]
 
 
@@ -108,8 +114,12 @@ class ListeningSeat(models.Model):
 
 def site_url(lane: LaneRegistration) -> str:
     product = lane["product_id"].sudo()
-    own_address = lane_public_host(product.testing_address or None) if lane.name == "testing" else None
-    return public_lane_url(own_address or web_address_of(product.name, str(lane.name)))
+    name = str(lane.name)
+    if name == "testing":
+        public_host = lane_public_host(product.testing_address or None)
+    else:
+        public_host = public_preview_host(product.preview_address or None, name)
+    return public_lane_url(public_host or web_address_of(product.name, name))
 
 
 def describe_wait(wait: AssistantWait) -> dict[str, Any]:
@@ -150,10 +160,15 @@ def lane_of_origin(env: api.Environment, origin: str) -> LaneRegistration:
     if own := lane_at_address(host):
         product, lane = records(lanes.env, Product).search([("name", "=", own[0])]), own[1]
     else:
-        claim = lanes.env["launchplane.lane.address"].search([("hostname", "=", host)])
-        product, lane = records(lanes.env, Product).browse(claim["product_id"].ids), "testing"
-        if lane_public_host(product.testing_address or None) != host:
-            return lanes.browse()
+        label, _, parent = host.partition(".")
+        lane = label.replace("pr-", "preview-", 1)
+        claim = lanes.env["launchplane.lane.address"].search([("hostname", "=", parent)])
+        product = records(lanes.env, Product).browse(claim["product_id"].ids)
+        if public_preview_host(product.preview_address or None, lane) != host:
+            claim, lane = lanes.env["launchplane.lane.address"].search([("hostname", "=", host)]), "testing"
+            product = records(lanes.env, Product).browse(claim["product_id"].ids)
+            if lane_public_host(product.testing_address or None) != host:
+                return lanes.browse()
     if not is_routine_lane(lane):
         return lanes.browse()
     found = lanes.search([("product_id", "in", product.ids), ("name", "=", lane)], limit=1)

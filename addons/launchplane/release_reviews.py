@@ -82,7 +82,7 @@ from .requests import (
     client_time,
     is_unopened_release,
     records,
-    release_refresh,
+    release_check,
     wait_fingerprint,
 )
 from .reviews import (
@@ -101,7 +101,7 @@ from .reviews import (
     review_lock,
     uses_standing_acceptance,
 )
-from .self_move import BedLanes, InvitationRefresh
+from .self_move import BedLanes, InvitationCheck
 from .store import (
     CLEAR_RELEASE_WINDOW,
     KEEPS_HOTFIX,
@@ -343,14 +343,14 @@ def invitation_evidence(
         return WebsiteInvitation(registration, production.product, build, at)
     if hotfix:
         data_set = serving_data_set(testing)
-        if not isinstance(data_set, str):
+        if testing.active is None or not isinstance(data_set, str):
             raise ReviewNotReady("Confirm the data serving testing.", "Testing operator")
-        return InvitationBackup(registration, production.product, build, data_set, None, at)
+        return InvitationBackup(registration, production.product, build, testing.active.settings_revision or data_set, None, at)
     if inviting:
         return lanes.invitation_backup(production.product, build, at, defer=True, testing=testing, production=production)
     proof = lanes.tested_proof(testing, registration, build, at, production=production)
     if proof is None:
-        raise ReviewNotReady("Refresh testing from a fresh backup of the data serving production.", "Testing operator")
+        raise ReviewNotReady("This version needs a new check on fresh data. Request the release again.", "Release requester")
     return proof
 
 
@@ -550,7 +550,7 @@ class Opening:
     reading: ReleaseReading | None = None
     reason: str = ""
     actor: str = ""
-    refresh: Asked | None = None
+    check: Asked | None = None
     retry: bool = False
 
 
@@ -563,7 +563,7 @@ def requested_release(row: MoveRequest, build: str) -> MoveRequest:
             if row.release_changes and (row["asked_by_id"] or row["release_asked_by_id"]) and row.build == build
             else row.browse()
         )
-    if row.work != Work.REFRESH:
+    if row.work not in (Work.REFRESH, Work.CHECK):
         return row.browse()
     intent = row.search(
         [
@@ -579,7 +579,7 @@ def requested_release(row: MoveRequest, build: str) -> MoveRequest:
     )
     if not intent or not is_request_open(intent):
         return row.browse()
-    if has_standing_acceptance(row["product_id"]) and saved_invitation(intent).get("refresh") != row.id:
+    if has_standing_acceptance(row["product_id"]) and saved_invitation(intent).get("check") != row.id:
         return row.browse()
     return intent
 
@@ -609,8 +609,8 @@ def read_opening(intent: MoveRequest, build: str, *, inviting: bool) -> Opening:
         # A request on testing had its parts checked by the move itself.
         parts = intent.lane == "production"
         return Opening(number, observe(intent.env, product, build, inviting=inviting, check_parts=parts))
-    except InvitationRefresh as error:
-        return Opening(number, refresh=error.asked)
+    except InvitationCheck as error:
+        return Opening(number, check=error.asked)
     except (RefreshWaiting, ReviewNotReady) as error:
         return Opening(number, reason=str(error), actor=error.actor, retry=isinstance(error, RefreshWaiting))
     except (Refused, Stopped, ProductError) as error:
@@ -711,7 +711,7 @@ def reconcile_opening(store: RequestStore) -> None:
 
 def is_ready_to_open(row: MoveRequest, now: datetime) -> bool:
     due = not row.retry_at or row.retry_at <= now
-    return is_unopened_release(row) and due and release_refresh(row).stands not in (Stands.WAITING, Stands.WORKING)
+    return is_unopened_release(row) and due and release_check(row).stands not in (Stands.WAITING, Stands.WORKING)
 
 
 def retry_due_opening(store: RequestStore) -> None:
@@ -747,7 +747,7 @@ def reopen_after_read(store: RequestStore, number: int, name: str, retry: dateti
             review_lock(row["product_id"])
             lock_lane(env, name, "testing")
             lock_requests(row)
-            has_proof = opening.reading is not None or opening.refresh is not None
+            has_proof = opening.reading is not None or opening.check is not None
             still_open = is_unopened_release if row.lane == "production" else keep_latest_opening
             if (
                 (has_proof or row.retry_at == retry)
@@ -761,11 +761,11 @@ def reopen_after_read(store: RequestStore, number: int, name: str, retry: dateti
 
 
 def read_due_opening(row: MoveRequest) -> Opening:
-    refresh = release_refresh(row)
-    if not refresh:
+    check = release_check(row)
+    if not check:
         return read_opening(row, str(row.build), inviting=True)
-    if refresh.stands != Stands.DONE:
-        reason = f"Testing's data could not be refreshed. {refresh.error or ''}".strip()
+    if check.stands != Stands.DONE:
+        reason = f"The version did not pass on fresh data. {check.error or ''}".strip()
         return Opening(row.ids[0], reason=reason, actor="Testing operator")
     return read_opening(row, str(row.build), inviting=False)
 
@@ -788,11 +788,8 @@ def wait_to_open(
 def open_release(store: RequestStore, row: MoveRequest, opening: Opening) -> None:
     now = datetime.now(UTC).replace(tzinfo=None)
     try:
-        if opening.refresh is not None:
-            refresh = store.invitation_refresh(row.env, opening.refresh, row["product_id"].id, re_request_release=True)
-            if "refresh" not in refresh:
-                raise ReviewNotReady(str(refresh["waiting"]), str(refresh["next_actor"]))
-            row["answer"] = {"release_review": refresh}
+        if opening.check is not None:
+            row["answer"] = {"release_review": store.invitation_check(row.env, opening.check, row["product_id"].id)}
             wait_to_open(store, row, CHECKING_ON_FRESH_DATA, "Launchplane")
         elif opening.retry:
             retry_at = now + timedelta(seconds=SECONDS_BEFORE_TAKING_UP_AGAIN)
@@ -870,9 +867,9 @@ def opening_result(store: RequestStore, opening: Opening, intent: MoveRequest) -
     product: Product = intent["product_id"]
     if refusal := opening_refusal(intent, product):
         return {"waiting": refusal, "next_actor": "Release requester"}
-    if opening.refresh is not None:
+    if opening.check is not None:
         try:
-            return store.invitation_refresh(env, opening.refresh, product.ids[0])
+            return store.invitation_check(env, opening.check, product.ids[0])
         except (Refused, CarriesASecret, ProductError) as error:
             return {"waiting": str(error), "next_actor": "Control administrator"}
     if opening.reading is None:
@@ -997,7 +994,7 @@ def save_opening(row: MoveRequest, opening: Opening, store: RequestStore, *, cla
     if (
         claimed_retry is not None
         and intent.retry_at != claimed_retry
-        and not {"review", "standing_acceptance", "refresh"} & result.keys()
+        and not {"review", "standing_acceptance", "check"} & result.keys()
     ):
         return
     if earlier and "review" not in result:
@@ -1028,6 +1025,11 @@ def completed(model: MoveRequest, product: Product, lane: str, generation: str) 
     if not row or (row.stands != Stands.DONE and not RequestStore.ended_after_switching(row)):
         raise Refused(f"The serving {lane} build has no completed move record.")
     return row
+
+
+def checked_at(review: ReleaseReview) -> object:
+    passed = [("passed_backup_id", "=", review.sudo()["backup_id"].id or 0), ("build", "=", review.build)]
+    return records(review.env(su=True), MoveRequest).search(passed, order="id desc", limit=1).ended_at
 
 
 def valid_release_notes(text: str) -> bool:
@@ -1323,16 +1325,16 @@ def match_review(review: ReleaseReview, reading: ReleaseReading) -> ReleaseInvit
         raise ReviewNotReady("The staged live adoption changed. Request a new release review.", "Production operator")
     invited = invitation_time(review)
     if isinstance(proof, InvitationBackup) and proof.snapshot and proof.snapshot.needs_refresh_at(invited):
-        raise ReviewNotReady("The tested backup is too old. Refresh testing before a new review.", "Testing operator")
+        raise ReviewNotReady("The tested backup is too old. Request a new release review.", "Release requester")
     backup: Backup = review["backup_id"]
     same_testing = review["testing_id"].generation == reading.testing
     if isinstance(proof, InvitationBackup) and proof.snapshot is not None:
         if (
             not same_testing
             or backup != reading.store.backup_record(backup, proof.registration, proof.snapshot)
-            or not reading.store.matches_testing(backup, proof)
+            or not reading.store.matches_check(backup, proof)
         ):
-            raise ReviewNotReady("The checked testing restore changed. Request a new release review.", "Testing operator")
+            raise ReviewNotReady("Testing or its check on fresh data changed. Request a new release review.", "Testing operator")
     elif backup:
         raise ReviewNotReady("Testing no longer has the data set in the review. Request a new release review.", "Testing operator")
     elif not same_testing:
@@ -1411,29 +1413,29 @@ def can_read_invitation(env: api.Environment, review: ReleaseReview) -> bool:
     )
 
 
-def refresh_wait(row: MoveRequest, saved: dict[str, JsonValue]) -> dict[str, JsonValue]:
-    number = saved.get("refresh")
+def check_wait(row: MoveRequest, saved: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    number = saved.get("check")
     if type(number) is not int:
         return saved
-    refresh = records(row.env, MoveRequest).search([("id", "=", number)], limit=1)
-    if not refresh or refresh["product_id"] != row["product_id"] or refresh.work != Work.REFRESH:
-        return {"waiting": "The testing refresh could not be read.", "next_actor": "Testing operator"}
-    if refresh.stands in (Stands.WAITING, Stands.WORKING):
+    check = records(row.env, MoveRequest).search([("id", "=", number)], limit=1)
+    if not check or check["product_id"] != row["product_id"] or check.work != Work.CHECK:
+        return {"waiting": "The check on fresh data could not be read.", "next_actor": "Testing operator"}
+    if check.stands in (Stands.WAITING, Stands.WORKING):
         return saved | {
-            "waiting": str(refresh.wait_reason or f"Waiting for testing refresh {number}."),
-            "next_actor": str(refresh.next_actor or "Lane worker"),
+            "waiting": str(check.wait_reason or f"Waiting for the check on fresh data. Request {number}."),
+            "next_actor": str(check.next_actor or "Lane worker"),
         }
     return {
-        "refresh": number,
-        "waiting": str(refresh.error or f"Testing refresh {number} {refresh.stands}."),
-        "next_actor": "Release requester" if refresh.stands in (Stands.REPLACED, Stands.CANCELLED) else "Testing operator",
+        "check": number,
+        "waiting": str(check.error or f"The check on fresh data {check.stands}. Request {number}."),
+        "next_actor": "Release requester" if check.stands in (Stands.REPLACED, Stands.CANCELLED) else "Testing operator",
     }
 
 
 def live_invitation(row: MoveRequest, saved: dict[str, JsonValue]) -> dict[str, JsonValue]:
     number = saved.get("review")
     if type(number) is not int:
-        return refresh_wait(row, saved)
+        return check_wait(row, saved)
     try:
         review = invitation_review(row, number)
     except NotFound:
@@ -1927,7 +1929,7 @@ def render_review(*, number: int | None = None, reply: Reply | None = None, answ
         "release_times": release_times,
         "release_now_times": release_now_times,
         "refresh_checks": {
-            row.id: row.sudo()["testing_id"].ended_at if row["backup_id"] else False
+            row.id: checked_at(row)
             for row in shown
             if row["baseline_id"] and not row.temporary_hotfix and RequestStore.description(row["product_id"].sudo()).odoo
         },
