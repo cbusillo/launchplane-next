@@ -768,27 +768,51 @@ class TestPublishing(TransactionCase):
         self.assertIsNotNone(self.store.take_up(crashing.ids[0]))
         self.assertEqual(self._taken_next(), [ordinary.id])
         self.assertIsNone(self.store.take_up(crashing.ids[0]))
-        self._began(crashing["attempt_ids"][-1:], timedelta(seconds=61))
+        self._began(crashing["attempt_ids"][-1:], store.CRASH_PAUSE)
         self.assertIsNotNone(self.store.take_up(crashing.ids[0]))
-        self._began(crashing["attempt_ids"][-1:], timedelta(seconds=61))
+        self._began(crashing["attempt_ids"][-1:], store.CRASH_PAUSE)
         self.assertIsNone(self.store.take_up(crashing.ids[0]), "Each crash in a row makes the pause longer.")
-        self._began(crashing["attempt_ids"][-1:], timedelta(seconds=121))
+        self._began(crashing["attempt_ids"][-1:], 2 * store.CRASH_PAUSE)
         self.assertIsNotNone(self.store.take_up(crashing.ids[0]))
 
     def test_a_request_caught_in_anothers_crashes_gets_a_turn_without_it(self) -> None:
         first = self._cut_off("preview-1", times=3, ago=timedelta(minutes=3))
-        second = self._cut_off("preview-2", times=3, ago=timedelta(minutes=2))
+        second = self._cut_off("preview-2", times=3, ago=timedelta(seconds=90))
         self.assertEqual(self._taken_next(), [first.id])
         self.assertIsNotNone(self.store.take_up(first.ids[0]))
         self.assertFalse(self._taken_next())
-        self._began(first["attempt_ids"][-1:], timedelta(minutes=1, seconds=30))
+        self._began(first["attempt_ids"][-1:], store.CRASH_PAUSE)
         self.assertEqual(self._taken_next(), [second.id])
+
+    def test_a_crashing_request_that_nobody_can_take_does_not_hold_back_the_next(self) -> None:
+        stuck = self._cut_off("preview-1", times=3, ago=timedelta(minutes=3))
+        waiting = self._cut_off("preview-2", times=3, ago=store.CRASH_PAUSE)
+        self.assertEqual(self._taken_next(), [stuck.id])
+        self._began(waiting["attempt_ids"][-1:], 2 * store.CRASH_PAUSE)
+        self.assertEqual(self._taken_next(), [stuck.id, waiting.id])
 
     def test_a_request_that_keeps_crashing_the_worker_says_so(self) -> None:
         crashing = self._cut_off("preview-1", times=3, ago=timedelta(minutes=3))
         with patch.object(request_model, "executor_running", return_value=True):
-            self.assertEqual(crashing.next_actor, "Control administrator")
-            self.assertIn("Give it up", str(crashing.wait_reason))
+            self.assertEqual((crashing.wait_reason, crashing.next_actor), (request_model.KEEPS_CRASHING, "Control administrator"))
+
+    def test_a_request_that_cannot_be_read_is_passed_over(self) -> None:
+        unreadable = self._cut_off("preview-1", times=1, ago=store.CRASH_PAUSE)
+        readable = self._cut_off("preview-2", times=1, ago=store.CRASH_PAUSE)
+        unreadable.flush_recordset()
+        self.env.cr.execute("UPDATE launchplane_request SET work = 'work of a later version' WHERE id = %s", [unreadable.id])  # pyright: ignore[reportUnknownMemberType]
+        unreadable.invalidate_recordset()
+        self.assertEqual(self._taken_next(), [readable.id])
+
+    def test_a_check_whose_product_cannot_be_read_waits_and_says_why(self) -> None:
+        _live, version = self._start_checking()
+        self._switch("testing", version)
+        check = self._checks().ensure_one()
+        self.env.cr.execute("UPDATE launchplane_product SET description = '{\"publisher\": 1}' WHERE id = %s", [self.site.id])  # pyright: ignore[reportUnknownMemberType]
+        self.site.invalidate_recordset()
+        self.assertIsNone(self.store.take_up(check.ids[0]))
+        self.assertEqual((check.stands, check.waiting_for), (Stands.WAITING, "Control administrator"))
+        self.assertIn("description", str(check.error))
 
     def test_a_hotfix_that_ships_the_version_ends_its_waiting_check(self) -> None:
         _live, fix = self._start_checking()

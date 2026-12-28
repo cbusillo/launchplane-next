@@ -145,9 +145,11 @@ def test_a_request_that_keeps_crashing_the_worker_stops_no_other_lane_and_can_be
         assert status == 202, crashing
         wait_until_stopped_at("before.host.read_for_move")
         marker = f"{odoo_directory()}/holds/crash-on-{crashing['id']}"
-        on_control(f"touch {marker} && kill -KILL {odoo_pid('worker'):d}")
+        pid = odoo_pid("worker")
+        assert pid > 1
+        on_control(f"touch {marker} && kill -KILL {pid:d}")
     try:
-        wait_for(lambda: "keeps stopping" in (ask(f"/requests/{crashing['id']}")[1]["wait_reason"] or ""), seconds=60)
+        wait_for(lambda: ask(f"/requests/{crashing['id']}")[1]["next_actor"] == "Control administrator", seconds=60)
         status, beside = ask(f"/lanes/{PRODUCT}/{other}/move", {"build": BUILD_A})
         assert status == 202, beside
         assert request_ended(beside["id"], seconds=180)["stands"] == "done"

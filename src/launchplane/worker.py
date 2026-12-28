@@ -291,7 +291,24 @@ class Worker:
         return False
 
     def work_next(self) -> bool:
-        return any(self.worked(request) for request in self.record.next_up())
+        return any(self.worked_or_passed_over(request) for request in self.record.next_up())
+
+    def worked_or_passed_over(self, request: Request) -> bool:
+        try:
+            return self.worked(request)
+        except Interrupted, RecordError:
+            raise
+        except Exception:  # noqa: BLE001
+            self.log_unknown_failure(request)
+            return False
+
+    def log_unknown_failure(self, request: Request) -> None:
+        secrets = self.secrets.secrets_seen()
+        log.error(
+            "%s failed in a way Launchplane does not know\n%s",
+            cleaned(request.attempted(), secrets),
+            cleaned(traceback.format_exc(), secrets),
+        )
 
     def claimed(self, lane: Lane) -> bool:
         with self.choosing:
@@ -497,12 +514,7 @@ class Worker:
         except Interrupted, RecordError:
             raise
         except Exception as error:  # noqa: BLE001
-            secrets = self.secrets.secrets_seen()
-            log.error(
-                "%s failed in a way Launchplane does not know\n%s",
-                cleaned(request.attempted(), secrets),
-                cleaned(traceback.format_exc(), secrets),
-            )
+            self.log_unknown_failure(request)
             why = f"{request.attempted()} failed unexpectedly: {error!r}"
             return Ending(Stands.FAILED, error=why, unexpected=True)
         if isinstance(answer, RetireResult):

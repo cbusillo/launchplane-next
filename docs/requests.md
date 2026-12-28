@@ -163,7 +163,7 @@ The separate Odoo executor runs four worker threads. It leaves one turn availabl
 
 The request form and API show the reason, next actor, when the wait began and when it is expected to end. The default work window is 60 seconds. The administrator can set `launchplane.expected_work_seconds` in Odoo System Parameters. A request waiting behind another uses the later of its own admission and the preceding attempt's start.
 
-Docker starts the executor again after every crash. A request it was working on is taken up again at once. From its third crash in a row, the request waits a minute, then twice as long after each crash, up to an hour. Only one such request is tried at a time, so checks, alerts and other requests run in between. The request view and API say so. To stop trying, give the request up with an administrator's scoped bearer:
+Docker starts the executor again after every crash. A request it was working on is taken up again at once. From its third crash in a row, the request waits a minute, then twice as long after each crash, up to 16 minutes. Such requests are tried one after another, so checks, alerts and other requests run in between. The request view and API say so. A request that can't be read is passed over and named in the worker's log. To stop trying, give the request up with an administrator's scoped bearer:
 
 ```sh
 curl -fS -H "Authorization: Bearer $LAUNCHPLANE_TOKEN" --json '{}' "$LAUNCHPLANE_URL/requests/$REQUEST/give-up"

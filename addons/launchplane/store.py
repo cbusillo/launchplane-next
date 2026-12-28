@@ -1,3 +1,4 @@
+import logging
 from collections.abc import Callable, Generator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
@@ -9,10 +10,11 @@ from odoo import api, fields, models
 from odoo.orm.registry import Registry
 from odoo.orm.utils import SUPERUSER_ID
 from odoo.sql_db import connection_info_for  # pyright: ignore[reportUnknownVariableType]
-
-# noinspection PyUnresolvedReferences
 from psycopg2 import OperationalError  # pyright: ignore[reportMissingModuleSource]
 from psycopg2.extensions import make_dsn  # pyright: ignore[reportMissingModuleSource]
+
+# noinspection PyUnresolvedReferences
+from pydantic import ValidationError as InvalidRequest
 
 import launchplane.git_host as git_host
 from launchplane.act import DATA_UPDATE_EXIT, NeedsOperator, ReleaseRecoveryWaiting, ReleaseWriteCheck, Stopped
@@ -335,11 +337,12 @@ def next_on_lane(lane: MoveRequest) -> MoveRequest:
     return move
 
 
+_logger = logging.getLogger(__name__)
 EVENT_ACTOR = "Git host"
 Published = git_host.Publication | git_host.Update
 PREVIEW_LIMIT = 5
-FIRST_CRASH_PAUSE = timedelta(minutes=1)
-LONGEST_CRASH_PAUSE = timedelta(hours=1)
+CRASH_PAUSE = timedelta(minutes=1)
+MOST_CRASH_DOUBLINGS = 4
 
 
 class EventUnchanged(Exception):
@@ -468,13 +471,21 @@ def version_to_check(product: ProductRecord, description: Product) -> tuple[str,
     return (str(tested.build), max(switches)) if switches else None
 
 
+def readable_request(row: MoveRequest) -> Request | None:
+    try:
+        return as_request(row)
+    except InvalidRequest as error:
+        _logger.error("Request %s could not be read, so it was passed over: %s", row.id, error)
+        return None
+
+
 def last_began(row: MoveRequest) -> datetime:
     # noinspection PyUnnecessaryCast
     return cast(datetime, row["attempt_ids"][-1:]["create_date"])
 
 
 def pause_after_crashes(row: MoveRequest) -> timedelta:
-    return min(FIRST_CRASH_PAUSE * 2 ** min(crashes_in_a_row(row) - 2, 10), LONGEST_CRASH_PAUSE)
+    return CRASH_PAUSE * 2 ** min(crashes_in_a_row(row) - 2, MOST_CRASH_DOUBLINGS)
 
 
 def began(row: MoveRequest) -> datetime:
@@ -1991,9 +2002,9 @@ class RequestStore:
         crashing = working.filtered(keeps_crashing).sorted(last_began)
         if not crashing:
             return crashing
-        last_try = last_began(crashing[-1])
-        due = crashing.filtered(lambda row: now >= last_try + pause_after_crashes(row))
-        return crashing - due[:1]
+        since = now - last_began(crashing[-1])
+        waiting = [row.ids[0] for place, row in enumerate(crashing) if since < pause_after_crashes(row) + place * CRASH_PAUSE]
+        return crashing.browse(waiting)
 
     def next_up(self) -> list[Request]:
         from .release_reviews import reconcile_opening
@@ -2010,7 +2021,7 @@ class RequestStore:
             ready = [row for row in heads if not is_host_control_request(row) and self.ready_for_turn(row, now)]
             ready.sort(key=lambda row: (row.retry_at or row["create_date"], row.id))
             held_back = self.held_back_after_crashes(env, now)
-            return [as_request(row) for row in ready if row not in held_back]
+            return [request for row in ready if row not in held_back and (request := readable_request(row))]
 
     def turn(self, product: str, lane: str) -> AbstractContextManager[Held | None]:
         # noinspection PyUnnecessaryCast
@@ -2045,7 +2056,7 @@ class RequestStore:
     def take_up(self, request: int) -> Taken | None:
         with self.transaction() as env:
             row = records(env, MoveRequest).browse(request)
-            if is_host_control_request(row) or another_production_request_goes_first(row) or self.end_overtaken_check(row):
+            if self.passes_over(row):
                 return None
             waiting_for = None
             if row.agent_move and row.stands == Stands.WAITING and row.work != Work.CHECK:
@@ -2064,13 +2075,7 @@ class RequestStore:
                     if self.wait_for_release_hold(row, now) or self.wait_for_release_hours(row, now):
                         return None
                 except Refused as error:
-                    row.write(
-                        {
-                            "error": str(error),
-                            "retry_at": now + timedelta(seconds=SECONDS_BEFORE_TAKING_UP_AGAIN),
-                            "waiting_for": "Control administrator",
-                        }
-                    )
+                    self.wait_for_administrator(row, str(error))
                     return None
             if not again and row.agent_move:
                 if waiting_for:
@@ -2085,6 +2090,18 @@ class RequestStore:
             row.write({"stands": "working", "retry_at": False} | waiting)
             attempt = records(env, AttemptRecord).create({"request_id": request})
             return Taken(attempt["id"], again)
+
+    def passes_over(self, row: MoveRequest) -> bool:
+        try:
+            return is_host_control_request(row) or another_production_request_goes_first(row) or self.end_overtaken_check(row)
+        except ProductError as error:
+            self.wait_for_administrator(row, str(error))
+            return True
+
+    @staticmethod
+    def wait_for_administrator(row: MoveRequest, why: str) -> None:
+        retry = datetime.now(UTC).replace(tzinfo=None) + timedelta(seconds=SECONDS_BEFORE_TAKING_UP_AGAIN)
+        row.write({"error": why, "retry_at": retry, "waiting_for": "Control administrator"})
 
     # Testing or production moved on while this check waited, so there is nothing left for it to answer.
     @classmethod

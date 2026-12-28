@@ -57,9 +57,7 @@ def wait_fingerprint(error: str) -> str:
 
 
 EXPECTED_WORK_SECONDS = 60
-KEEPS_CRASHING = (
-    "Launchplane's worker keeps stopping on this request. It tries again after longer and longer pauses. Give it up to stop."
-)
+KEEPS_CRASHING = "The worker keeps stopping during this request. It tries again, with longer pauses. Check the worker's log."
 EXPECTED_WORK_SETTING = "launchplane.expected_work_seconds"
 ACTOR_GROUPS = "base.group_system,launchplane.group_director,launchplane.group_staff,launchplane.group_agent"
 ACTOR_LINKS = ("asked_by_id", "cancel_asked_by_id")
