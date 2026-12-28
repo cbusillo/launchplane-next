@@ -13,12 +13,12 @@ from tests.bed import (
     odoo_shell,
     on_control,
     on_scratch,
+    read_running,
     remove_product_copies,
 )
 from tests.bed_fixture import FIELD, FIXTURE, IMAGE, NEW_RUN, OLD_RUN, publish_builds, remove_builds
 from tests.bed_odoo import (
     SignedIn,
-    data_set_of,
     describe,
     publisher_directory,
     pull_builds,
@@ -51,8 +51,11 @@ def room() -> dict[str, int]:
     return json.loads(odoo_shell(READ_ROOM, executor=True).strip().splitlines()[-1])
 
 
+# A failed update can leave its own copy of the data for a while, so the one that serves is named.
 def in_database(sql: str) -> None:
-    database = f"{PRODUCT}-{LANE}-database-{data_set_of(PRODUCT, LANE)}"
+    parts = read_running()["instances"]
+    [data_set] = [part["data_set"] for part in parts if part["receives_visitors_for"] == f"{LANE}.{PRODUCT}.test"]
+    database = f"{PRODUCT}-{LANE}-database-{data_set}"
     on_scratch(f"docker exec -i {database} psql -U postgres -d app -v ON_ERROR_STOP=1 -q", given=sql)
 
 
@@ -107,8 +110,8 @@ def test_an_odoo_preview_updates_in_place_and_keeps_its_old_copy_and_data_when_t
 
     in_database(REFUSE_THE_FIELD)
     status, failed = move(NEW_RUN)
+    record_property("addon update fails", (status, failed.get("outcome"), failed.get("error")))
     in_database("drop event trigger refuse_the_field; drop function refuse_the_field();")
-    record_property("addon update fails", (status, failed["outcome"]))
     assert (status, failed["outcome"]) == (422, "not updated"), failed
     assert serving() == ("old", 1)
 
@@ -118,6 +121,6 @@ def test_an_odoo_preview_updates_in_place_and_keeps_its_old_copy_and_data_when_t
     assert serving() == ("old", 1)
 
     status, moved = move(NEW_RUN)
-    record_property("addon update works", (status, moved["outcome"]))
+    record_property("addon update works", (status, moved.get("outcome"), moved.get("error")))
     assert (status, moved["outcome"]) == (200, "switched"), moved
     assert serving() == ("new", 1)
