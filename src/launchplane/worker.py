@@ -294,6 +294,7 @@ class Worker:
         return any(self.worked_or_passed_over(request) for request in self.record.next_up())
 
     def worked_or_passed_over(self, request: Request) -> bool:
+        # noinspection PyBroadException
         try:
             return self.worked(request)
         except Interrupted, RecordError:

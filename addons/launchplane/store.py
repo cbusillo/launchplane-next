@@ -2023,7 +2023,8 @@ class RequestStore:
             ready = [row for row in heads if not is_host_control_request(row) and self.ready_for_turn(row, now)]
             ready.sort(key=lambda row: (row.retry_at or row["create_date"], row.id))
             held_back = self.held_back_after_crashes(env, now)
-            return [request for row in ready if row not in held_back and (request := readable_request(row))]
+            requests = [readable_request(row) for row in ready if row not in held_back]
+            return [request for request in requests if request is not None]
 
     def turn(self, product: str, lane: str) -> AbstractContextManager[Held | None]:
         # noinspection PyUnnecessaryCast
