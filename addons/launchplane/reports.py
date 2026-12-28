@@ -5,6 +5,7 @@ from uuid import uuid4
 
 from odoo import api, fields, models
 from odoo.exceptions import AccessError, UserError, ValidationError
+from psycopg2.errors import ForeignKeyViolation
 
 from launchplane.judge import Work
 from launchplane.public_check import lane_public_host
@@ -170,10 +171,14 @@ class Product(models.Model):
 
     def unlink(self) -> Literal[True]:
         teams = self["team_id"]
-        with self.env.cr.savepoint():
-            result = super().unlink()
-            teams.write({"active": False, "show_in_portal": False, "portal_partner_id": False})
-        return result
+        try:
+            with self.env.cr.savepoint():
+                super().unlink()
+        except ForeignKeyViolation:
+            # noinspection PyProtectedMember
+            raise UserError(self.env._("A site with history can't be deleted.")) from None  # pyright: ignore[reportUnknownMemberType]
+        teams.unlink()
+        return True
 
     def write(self, vals: dict[str, Any]) -> Literal[True]:
         if "team_id" in vals and self.filtered_domain([("team_id", "!=", vals["team_id"])]):
@@ -207,14 +212,9 @@ class Product(models.Model):
         changed = self.filtered(lambda product: product.production_use != target)
         if not changed or self.env.su:
             return
-        if not is_director(self.env) or target == LIVE:
+        if not is_director(self.env):
             # noinspection PyProtectedMember
-            message = self.env._("Launchplane sets Live after the first live release.")  # pyright: ignore[reportUnknownMemberType]
-            raise AccessError(message)
-        if target == FIRST_LIVE_RELEASE and any(product.production_use == LIVE for product in changed):
-            # noinspection PyProtectedMember
-            message = self.env._("A Live site can't go back to Going live.")  # pyright: ignore[reportUnknownMemberType]
-            raise ValidationError(message)
+            raise AccessError(self.env._("Only the Director can do this."))  # pyright: ignore[reportUnknownMemberType]
         if target == PRELAUNCH and has_client_release(changed):
             # noinspection PyProtectedMember
             message = self.env._(  # pyright: ignore[reportUnknownMemberType]

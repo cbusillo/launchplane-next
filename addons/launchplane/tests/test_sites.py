@@ -123,7 +123,7 @@ class TestSites(TransactionCase):
             self.assertIn(self.client["partner_id"]["name"], state)
             self.assertNotEqual(state, site.site_updates.site_state)
         self.assertEqual(site.site_updates.ids, tested.ids)
-        self.assertIn(str(review.id), tested.with_user(self.client).action_review()["url"])
+        self.assertEqual(tested.with_user(self.client).action_review()["res_id"], 2 * review.ids[0] + 1)
         self.assertFalse(review.decision)
         review.invited_at = self.now - timedelta(days=7)
         with cast(TestCase, self).assertRaises(UserError):

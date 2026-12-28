@@ -100,6 +100,8 @@ def failure_report(why: str, log_tail: str) -> str:
     return f"{why}\nIts last log lines:\n{log_tail}"
 
 
+MOST_FIRST_INSTALLS: Final = 3
+
 CHANGES: Final[dict[type, Callable[[Any], str | None]]] = {
     StartProxy: lambda _step: "started the proxy",
     CreateDataSetNetwork: lambda step: f"made the network of the data set {step.data_set}",
@@ -744,22 +746,22 @@ def prepare_instance(move: Move) -> Action | Stop:
     odoo = move.product.odoo
     if move.target.lane == "testing" and odoo and odoo.testing.enabled_services(move.product.testing_settings):
         return Stop("This move cannot check the test accounts on a private copy. Refresh testing to prepare the declared services.")
+    tried = pairs_tried(move)
     if odoo and odoo.first_start:
-        number = 1
-        while lane.data_set(f"first-{move.generation}-{number}"):
-            number += 1
-        fresh = f"first-{move.generation}-{number}"
+        fresh = f"first-{move.generation}-{tried + 1}"
     data_set = move.selected_data_set(fresh)
     if isinstance(data_set, Stop):
         return data_set
     found = lane.data_set(data_set)
     if interrupted := interrupted_first_start(move, found, odoo):
-        return interrupted
+        return broken_pair_step(move) or interrupted
+    if found is None and tried >= MOST_FIRST_INSTALLS:
+        return Stop(f"The first install was interrupted {tried} times. Check the server, then ask again.")
     use = prepared(move.judged, data_set, fresh, move.product, move.done, move.generation)
     if not (use is None or isinstance(use, DataSetUse)):
         return use
     return (
-        resolve_first_start(found, move.target, selected=True, odoo=odoo)
+        first_install_step(move, found, odoo)
         or (private_destination_step(move, use) if use is not None else None)
         or StartInstance(move.target, move.fresh.container, use, move.generation)
     )
@@ -807,6 +809,25 @@ def interrupted_first_start(move: Move, found: DataSet | None, odoo: Odoo | None
     ):
         return None
     return Initialize(move.target, found, odoo.initialize(found.data_set), unopened=True)
+
+
+# A broken pair goes only once the next one exists, so the highest number says how many this request tried.
+def pairs_tried(move: Move) -> int:
+    name = f"first-{move.generation}-"
+    numbers = [found.data_set.removeprefix(name) for found in move.lane.data_sets if found.data_set.startswith(name)]
+    return max((int(number) for number in numbers if number.isdecimal()), default=0)
+
+
+def broken_pair_step(move: Move) -> DeleteDataSet | None:
+    kept = {event.container for event in move.done if isinstance(event, DeletionRefused)}
+    broken = next((each for each in move.lane.data_sets if each.unfinished and each.data_set not in kept), None)
+    return DeleteDataSet(broken, automatic=True) if broken else None
+
+
+def first_install_step(move: Move, found: DataSet | None, odoo: Odoo | None) -> Action | Wait | None:
+    step = resolve_first_start(found, move.target, selected=True, odoo=odoo)
+    installs = isinstance(step, Initialize) and step.command
+    return (broken_pair_step(move) if installs else None) or step
 
 
 def resolve_first_start(

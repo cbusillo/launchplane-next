@@ -1,3 +1,4 @@
+import json
 from contextlib import closing, suppress
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
@@ -32,13 +33,13 @@ from .home import (
 )
 from .merges import note_title
 from .models import data_health
-from .moves import Moves
+from .moves import Moves, cancel_request
 from .operations import OperationsUnavailable, Reply, call_operation
 from .people import is_director
 from .production_secrets import worker_settings
 from .release_box import failed_build, is_going
-from .release_reviews import bullets, review_expired
-from .release_start import RELEASE_LANES, read_release
+from .release_reviews import bullets
+from .release_start import RELEASE_LANES, is_unchanged, read_release
 from .reports import LIVE, Product
 from .requests import MoveRequest, records
 from .reviews import ReleaseReview, client_reviews, current_review
@@ -47,8 +48,9 @@ from .rollback import signed_in_director
 BACKUP_OVERDUE = timedelta(days=2)
 
 
+# The same rule as the bar's: a question about a version Testing no longer runs has ended. An urgent fix is live already.
 def actionable(review: ReleaseReview) -> bool:
-    return bool(review and not review.decision and (review.temporary_hotfix or not review_expired(review)))
+    return bool(review and not review.decision and (review.temporary_hotfix or is_unchanged(review)))
 
 
 def site_backups(env: api.Environment, number: JsonValue) -> Reply:
@@ -400,7 +402,7 @@ class SiteUpdate(models.Model):
                 row.site_note = "Resize" if plan.memory_mib else "Restart"
                 continue
             row.site_title = recovery.version_date(job.sudo())
-            note = release_title(recovery.version_source(job.sudo())) if director else note_title(str(job.release_changes or ""))
+            note = release_title(recovery.version_source(job.sudo())) if director else row._told_client()
             if review := row._open_review():
                 note = note_title(str(review.changes)) or note
             if row["rollback_to_id"]:
@@ -424,6 +426,11 @@ class SiteUpdate(models.Model):
                 approver = site["client_id"]
                 row.site_state = "Needs you" if approver == self.env.user["partner_id"] else f"Waiting for {approver.name}"
 
+    def _told_client(self) -> str:
+        asked: ReleaseReview = self.sudo()["release_review_id"]
+        theirs = asked["client_id"] == self.env.user["partner_id"] and asked in client_reviews(self.env)
+        return note_title(str((asked.changes if theirs else cast(MoveRequest, self).release_changes) or ""))
+
     def _open_review(self) -> ReleaseReview:
         reviews = records(self.env, ReleaseReview)
         if self["lane"] != "testing":
@@ -444,10 +451,24 @@ class SiteUpdate(models.Model):
         self.check_access("read")
         return {"type": "ir.actions.act_url", "url": self["product_id"]["testing_address"], "target": "new"}
 
+    # A request's page hides the text of an error, so a refusal is a notice.
+    def action_cancel(self) -> dict[str, Any] | None:
+        self.ensure_one()
+        if self["lane"] != "testing":
+            message = "Only work on Testing is cancelled here."
+            raise UserError(message)
+        reply = cancel_request(self.env, self.ids[0], forward=True, unless_started=True)
+        if reply.status_code < HTTPStatus.BAD_REQUEST:  # pyright: ignore[reportUnknownMemberType]
+            return None
+        refused = json.loads(reply.get_data())["error"]  # pyright: ignore[reportUnknownMemberType]
+        return {"type": "ir.actions.client", "tag": "display_notification", "params": {"type": "warning", "message": refused}}
+
     def action_review(self) -> dict[str, Any]:
         self.ensure_one()
-        review = client_reviews(self.env).filtered_domain([("testing_id", "=", self.id)])[:1]
-        if not actionable(review) or not review._is_current():  # pyright: ignore[reportPrivateUsage]
+        # Work that waits for the Client's answer isn't the work they were asked about.
+        site = self["product_id"]
+        review = current_review(client_reviews(self.env), site, self.env.user["partner_id"])
+        if not actionable(review):
             message = "No longer waiting for a decision."
             raise UserError(message)
-        return {"type": "ir.actions.act_url", "url": f"/release-reviews#review-{review.id}", "target": "self"}
+        return self.env["launchplane.client.question"].browse(2 * review.ids[0] + 1).action_open()  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue, reportUnknownVariableType]

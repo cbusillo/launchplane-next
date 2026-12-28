@@ -6,6 +6,7 @@ from http import HTTPStatus
 from pathlib import Path
 from runpy import run_path
 from types import SimpleNamespace
+from typing import Any
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
@@ -89,6 +90,7 @@ class MergeFixture(TransactionCase):
         self.host.commit.return_value = Commit(CANDIDATE, TREE, (BASE, HEAD))
         self.host.preview.return_value = Publication(1, 1, BUILD)
         self.host.merge_base.return_value = BASE
+        self.host.review_body.return_value = ""
         self.host.same_change.return_value = True
         self.host.checks_passed.return_value = True
         self.host.waiting_for_review.return_value = False
@@ -169,7 +171,7 @@ class TestMerges(MergeFixture):
 
     def _read_without_checks(self, change: Change) -> None:
         reader = Mock(spec=MergeHost, identity=FIXTURE)
-        for answer in ("preview", "merge_base", "same_change"):
+        for answer in ("preview", "merge_base", "same_change", "review_body"):
             setattr(reader, answer, getattr(self.host, answer))
         reader.change.return_value = change
         reader.waiting_for_review.return_value = False
@@ -227,7 +229,7 @@ class TestMerges(MergeFixture):
         other = replace(SOURCE, repository="fixture/shop")
         shop = self.product.copy({"name": "shop", "description": {"publisher": asdict(other)}})
         shop_host = Mock(spec=MergeHost, identity=RepositoryIdentity(repository=other.repository, repository_id=43))
-        for answer in ("change", "preview", "merge_base", "same_change"):
+        for answer in ("change", "preview", "merge_base", "same_change", "review_body"):
             getattr(shop_host, answer).return_value = getattr(self.host, answer).return_value
         hosts_by_name = {SOURCE.repository: self.host, other.repository: shop_host}
 
@@ -374,65 +376,6 @@ class TestMerges(MergeFixture):
         [wake] = pending_wakes(self.env.registry)
         self.assertEqual((wake.repository, wake.repository_id), (SOURCE.repository, FIXTURE.repository_id))
 
-    def test_a_new_review_asks_to_close_a_preview_until_a_slot_frees_up(self) -> None:
-        self._assign_client()
-        lanes = records(self.env, LaneRegistration).create(
-            [{"product_id": self.product.id, "name": f"preview-{number}"} for number in range(1, store.PREVIEW_LIMIT + 1)]
-        )
-        admin = self.env(user=self.admin.ids[0], su=False)
-        with patch.object(merges, "read_preview", return_value=PreviewReading("")):
-            result = merges.prepare_client_review(admin, PRODUCT, CHANGE.number)
-            self.assertEqual(result.next_actor, "Administrator")
-            self.assertIn("close", result.reason)
-            self.assertIsNone(result.review)
-            self.assertFalse(merges.in_flight(self.receipts, FIXTURE))
-            self.assertTrue(pending_wakes(self.env.registry))
-
-            self.host.change.return_value = replace(CHANGE, number=1)
-            existing = merges.prepare_client_review(admin, PRODUCT, 1)
-            self.assertEqual(existing.next_actor, "Preview worker")
-
-            records(self.env, MoveRequest).create(
-                {
-                    "product": self.product.name,
-                    "product_id": self.product.id,
-                    "lane": lanes[0].name,
-                    "lane_id": lanes[0].id,
-                    "work": Work.RETIRE,
-                    "stands": Stands.DONE,
-                }
-            )
-            self.host.change.return_value = CHANGE
-            retry = merges.prepare_client_review(admin, PRODUCT, CHANGE.number)
-            self.assertEqual(retry.next_actor, "Preview worker")
-
-    def test_a_settings_only_preview_still_needs_a_slot_when_manual_moves_exceed_the_limit(self) -> None:
-        self._assign_client()
-        lanes = records(self.env, LaneRegistration).create(
-            [
-                {"product_id": self.product.id, "name": f"preview-{number}"}
-                for number in range(CHANGE.number, CHANGE.number + store.PREVIEW_LIMIT + 1)
-            ]
-        )
-        admin = self.env(user=self.admin.ids[0], su=False)
-        with patch.object(merges, "read_preview", return_value=PreviewReading("")):
-            result = merges.prepare_client_review(admin, PRODUCT, CHANGE.number)
-            self.assertEqual(result.next_actor, "Administrator")
-            self.assertIn("close", result.reason)
-
-            records(self.env, MoveRequest).create(
-                {
-                    "product": self.product.name,
-                    "product_id": self.product.id,
-                    "lane": lanes[0].name,
-                    "lane_id": lanes[0].id,
-                    "work": Work.MOVE,
-                    "stands": Stands.DONE,
-                }
-            )
-            retry = merges.prepare_client_review(admin, PRODUCT, CHANGE.number)
-            self.assertEqual(retry.next_actor, "Preview worker")
-
     def _sleeping_preview(self, lane: str) -> LaneRegistration:
         registration = records(self.env, LaneRegistration).create({"product_id": self.product.id, "name": lane})
         records(self.env, MoveRequest).create(
@@ -462,6 +405,24 @@ class TestMerges(MergeFixture):
         self.assertEqual(len(wakes), 1)
         self.assertEqual(len(pending_wakes(self.env.registry)), 1)
         self.assertFalse(merges.in_flight(self.receipts, FIXTURE))
+
+    def test_a_pending_ask_wakes_a_preview_that_fell_asleep_and_says_when_it_waits_for_room(self) -> None:
+        self._assign_client()
+        registration = self._sleeping_preview(f"preview-{CHANGE.number}")
+        host = hosts.Host(None, "fixture", "tcp://fixture.example:2376", Path("/fixture"))
+        pending = merges.Pending(CHANGE.head, 0, started=True)
+        admin = self.env(user=self.admin.ids[0], su=False)
+        with (
+            patch.object(merges, "read_preview", return_value=PreviewReading("", paused=True)),
+            patch.object(preview_idle, "lane_host", return_value=host),
+        ):
+            merges.prepare_review(admin, PRODUCT, CHANGE.number, pending)
+            wake = records(self.env, MoveRequest).search(
+                [("lane_id", "=", registration.ids[0]), ("work", "=", Work.END_MAINTENANCE)]
+            )
+            self.assertEqual(len(wake), 1)
+            wake.error = store.ROOM_WAIT
+            self.assertEqual(merges.prepare_review(admin, PRODUCT, CHANGE.number, pending).reason, store.ROOM_WAIT)
 
     def test_only_approval_needs_to_wake_a_sleeping_preview(self) -> None:
         client = self._assign_client()
@@ -597,7 +558,12 @@ class TestMerges(MergeFixture):
         with patch.object(merges, "read_preview", return_value=PreviewReading(BUILD)):
             self.assertEqual(self._decide(client, review, approve=False).outcome, "declined")
             self.assertEqual(self._decide(client, review).status, HTTPStatus.CONFLICT)
-        self.assertEqual(self._merge().status, HTTPStatus.CONFLICT)
+            self.request.session.uid = self.admin.ids[0]
+            again = merges.prepare_client_review(self.env(user=self.admin.ids[0], su=False), PRODUCT, CHANGE.number)
+            self.assertEqual((again.review, again.reason), (None, merges.CLIENT_DECLINED))
+        self.assertEqual(self._merge().reason, merges.CLIENT_DECLINED)
+        self.host.change.return_value = replace(CHANGE, head=LANDED)
+        self.host.same_change.return_value = False
         fresh = self._open_review()
         self.assertNotEqual(fresh, review)
         self.assertFalse(fresh["approved_by_id"])
@@ -781,7 +747,7 @@ class TestMerges(MergeFixture):
         self.assertEqual(self._decide(client, review, approve=False).outcome, "declined")
         for change in (UNSEEN, newer):
             self.host.change.return_value = self.host.confirm_change.return_value = change
-            self.assertEqual(self._merge(change.head).reason, merges.ASK_FIRST)
+            self.assertEqual(self._merge(change.head).reason, merges.CLIENT_DECLINED)
         self.host.change.return_value = UNSEEN
         self.request.session.uid = client
         self.assertEqual(merges.undo_decline(self.env(user=client, su=False), review.ids[0]).outcome, "review_reopened")
@@ -1125,9 +1091,7 @@ class TestOwnerRace(TransactionCase):
     @staticmethod
     def _forget(product: Product) -> None:
         records(product.env, merges.MergeReceipt).search([("repository", "=", str(FIXTURE.repository_id))]).unlink()
-        team = product["team_id"]
         product.unlink()
-        team.unlink()
         product.env.cr.commit()  # pyright: ignore[reportUnknownMemberType]
 
     def test_a_product_saved_just_before_the_lock_stops_the_reservation(self) -> None:
@@ -1179,10 +1143,21 @@ class TestPreviewReview(HttpCase):
             }
         )
 
+    def _record(self, review: merges.MergeReceipt) -> dict[str, Any]:
+        shown = ["headline", "told", "details", "look", "can_agree", "can_refuse"]
+        call: dict[str, Any] = {
+            "model": "launchplane.client.question",
+            "method": "read",
+            "args": [[2 * review.ids[0]], shown],
+            "kwargs": {},
+        }
+        sent: dict[str, Any] = {"jsonrpc": "2.0", "method": "call", "params": call}
+        return self.url_open("/web/dataset/call_kw", json=sent).json()["result"][0]  # pyright: ignore[reportUnknownMemberType]
+
     def test_review_shows_only_the_current_client_note_and_works_without_it(self) -> None:
         login = "preview-client"
         review = self._review_fixture(login)
-        path = f"/change-reviews/{review.id}"
+        review.title = "The name it was asked under"
         self.authenticate(login, login)  # pyright: ignore[reportUnknownMemberType]
         host = MergeHost(Mock(), FIXTURE)
         pull: dict[str, object] = {"number": CHANGE.number, "base": {"repo": {"id": FIXTURE.repository_id}}, "head": {"sha": HEAD}}
@@ -1195,46 +1170,33 @@ class TestPreviewReview(HttpCase):
                 f"Internal summary\n## Client test notes\n`{note}`\n[Orders][link]\n"
                 "## Engineering\nInternal checks\n\n[link]: /internal-only"
             )
-            page = self._page(path)
-            self.assertEqual(page.findtext(".//h1"), note)
-            listed = self._page("/change-reviews")
-            self.assertEqual([link.text_content().strip() for link in listed.iter("a") if link.get("href") == path], [note])
-            number_label = f"Change {CHANGE.number}"
-            details = page.find(".//details")
-            if details is None:
-                raise AssertionError("The preview lost its technical details.")
-            self.assertIsNone(details.get("open"))
-            self.assertIn(number_label, details.text_content())
-            details.drop_tree()
-            self.assertNotIn(number_label, page.text_content())
-            self.assertNotIn(number_label, listed.text_content())
-            self.assertNotIn("Internal summary", page.text_content())
-            self.assertNotIn("Internal checks", page.text_content())
-            self.assertNotIn("/internal-only", page.text_content())
-            self.assertIn(preview_link(PRODUCT, CHANGE.number), [link.get("href") for link in page.iter("a")])
+            record = self._record(review)
+            self.assertEqual(record["told"].splitlines()[0], note)
+            for private in ("Internal summary", "Internal checks", "/internal-only", str(CHANGE.number)):
+                self.assertNotIn(private, record["told"])
+            self.assertIn(str(CHANGE.number), record["details"])
+            self.assertEqual(record["look"], preview_link(PRODUCT, CHANGE.number))
+            pull["body"] = "## Client test notes\nOpen an order.\n\nhttps://claude.ai/code/session_example"
+            self.assertEqual(self._record(review)["told"], "Open an order.")
             updated = "Check the new total."
             pull["body"] = (
                 f"## Client test notes\n{updated}\n\n1. Open [Orders](/orders).\n2. Add shipping.\n\n```\n## Shipping\n```"
             )
-            edited_page = self._page(path)
-            self.assertEqual(edited_page.findtext(".//h1"), updated)
-            edited = edited_page.text_content()
-            self.assertIn("/orders", edited)
-            self.assertIn("2. Add shipping.", edited)
-            self.assertIn("## Shipping", edited)
+            told = self._record(review)["told"]
+            for line in (updated, "/orders", "2. Add shipping.", "## Shipping"):
+                self.assertIn(line, told)
             pull["head"] = {"sha": LANDED}
-            self.assertNotIn(updated, self._page(path).text_content())
+            self.assertFalse(self._record(review)["told"])
             pull["head"] = {"sha": HEAD}
+            pull["body"] = f"## Client test notes\n{review.title}\n\nOpen an order."
+            named = self._record(review)
+            self.assertEqual((named["headline"], named["told"]), (review.title, "Open an order."), "The title was said twice.")
             pull["body"] = None
-            missing = self._page(path)
-            self.assertTrue(missing.findtext(".//section/p"))
+            missing = self._record(review)
             read.side_effect = GitHostError("Host unavailable")
-            unavailable = self._page(path)
-            self.assertNotEqual(missing.findtext(".//section/p"), unavailable.findtext(".//section/p"))
-            for fallback in (missing, unavailable):
-                actions = [form.action for form in fallback.forms]
-                self.assertIn(f"{path}/approve", actions)
-                self.assertIn(f"{path}/decline", actions)
+            for fallback in (missing, self._record(review)):
+                self.assertEqual((fallback["headline"], fallback["told"] or ""), (review.title, ""))
+                self.assertTrue(fallback["can_agree"] and fallback["can_refuse"])
 
     def test_the_client_can_withdraw_a_decline_without_approving_the_change(self) -> None:
         login = "preview-undo"
@@ -1250,6 +1212,8 @@ class TestPreviewReview(HttpCase):
             declined = self.url_open(f"{path}/decline", data=form)  # pyright: ignore[reportUnknownMemberType]
             self.assertEqual(declined.status_code, HTTPStatus.OK)
             undo = {"csrf_token": self.csrf_token()}
+            host.merge_base.return_value = BASE
+            host.same_change.side_effect = lambda _base, head, _now, current, strict: head == current  # pyright: ignore[reportUnknownLambdaType]
             for unavailable in (replace(CHANGE, state="closed"), replace(CHANGE, head=LANDED)):
                 host.change.return_value = unavailable
                 refused = self.url_open(f"{path}/undo-decline", data=undo)  # pyright: ignore[reportUnknownMemberType]
@@ -1269,11 +1233,9 @@ class TestPreviewReview(HttpCase):
         review_client(self.env, login)
         self.authenticate(login, login)  # pyright: ignore[reportUnknownMemberType]
         path = "/change-reviews/999999"
-        browser = self.url_open(path, headers={"Accept": "text/html"})  # pyright: ignore[reportUnknownMemberType]
+        browser = self.url_open(path, headers={"Accept": "text/html"}, allow_redirects=False)  # pyright: ignore[reportUnknownMemberType]
         script = self.url_open(path, headers={"Accept": "application/json"})  # pyright: ignore[reportUnknownMemberType]
-        self.assertEqual(browser.status_code, 404)
-        self.assertTrue(browser.headers["Content-Type"].startswith("text/html"))
-        self.assertIn("/change-reviews", [link.get("href") for link in html.fromstring(browser.content).iter("a")])
+        self.assertEqual(browser.headers["Location"], "/odoo/launchplane-products")
         self.assertEqual(script.status_code, 404)
         self.assertIn("error", script.json())
 
