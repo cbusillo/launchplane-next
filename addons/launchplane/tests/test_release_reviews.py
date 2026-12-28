@@ -1044,14 +1044,23 @@ class TestReleaseReviews(HttpCase):
         with cast(TestCase, self).assertRaises(ValidationError):
             self.product.with_user(director).write({"production_use": PRELAUNCH})
 
-    def test_no_stage_turns_an_unanswered_review_into_a_release(self) -> None:
+    def test_a_review_opened_on_another_stage_cannot_be_accepted(self) -> None:
         director = self._director()
+        self._sign_in(self.client)
         review = records(self.env, ReleaseReview).browse(self.number)
-        for stage in (FIRST_LIVE_RELEASE, PRELAUNCH, LIVE):
-            self.product.with_user(director).write({"production_use": stage})
-            release_reviews.reconcile_opening(self.store)
-            self.assertFalse(review.decision)
-            self.assertFalse(records(self.env, MoveRequest).search([("release_review_id.product_id", "=", self.product.id)]))
+        releases = fields.Domain([("product_id", "=", self.product.id), ("lane", "=", "production")])
+        before = records(self.env, MoveRequest).search(releases)
+        with (
+            patch.object(release_reviews, "call_operation", self._socket),
+            patch.object(release_reviews, "observe", return_value=self.reading),
+        ):
+            for stage in (FIRST_LIVE_RELEASE, PRELAUNCH):
+                self.product.with_user(director).write({"production_use": stage})
+                self.assertIn(self._post("accept").status_code, (404, 409))
+                self.assertFalse(review.decision)
+                self.assertEqual(records(self.env, MoveRequest).search(releases), before)
+            self.product.with_user(director).write({"production_use": LIVE})
+            self.assertEqual(self._post("accept").status_code, 202)
 
     def test_a_prelaunch_release_never_starts_on_a_site_set_live(self) -> None:
         director = self._director()

@@ -332,7 +332,7 @@ When the product is ready for real use, the Director sets **Stage** to **Going l
 
 Recovery from a failed First live switch can reopen the earlier Prelaunch site. The product stays in Going live until a production switch succeeds, unless the Director picks another stage.
 
-The Director can put a wrong **Stage** right from the same place. A new stage moves nothing by itself, and a release starts only when its acceptance fits the stage:
+The Director can put a wrong **Stage** right from the same place. Picking a stage releases nothing by itself. A release starts only when its acceptance fits the stage:
 
 | Accepted while the site was | Can start while it is |
 | --- | --- |
@@ -340,9 +340,9 @@ The Director can put a wrong **Stage** right from the same place. A new stage mo
 | Going live | Going live or Live |
 | Live | Live |
 
-A waiting release doesn't start while the stage doesn't fit. If its turn comes first, it ends before the site changes, and another request for the same build reuses the acceptance once the stage fits again. A takeover and a hotfix need Live. A rollback follows the same table for the release it returns to.
+A waiting release goes ahead as accepted if the stage is put back before its turn. If its turn comes first, it ends without changing the site, and the build has to be requested again. A takeover and a hotfix need Live. A rollback follows the table for the release it returns to. If a release that already switched stops because of the stage, put the stage back and choose **Try again**.
 
-A site moved straight from Prelaunch to Live stays hidden from search engines and without its Live connections until its next release. To open it properly, set **Going live** and release the build that is already there.
+Setting **Live** straight from Prelaunch doesn't open the site to search engines or its Live connections. To do that, set **Going live** and release the build that is already there.
 
 To roll back to an earlier Prelaunch release before going live, finish canceling any pending Client release and have the Director set **Stage** back to **Prelaunch**. A committed Client release keeps the Client acceptance requirement.
 

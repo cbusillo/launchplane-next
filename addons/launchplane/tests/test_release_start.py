@@ -905,6 +905,9 @@ class TestReleaseStart(HttpCase):
             with patch.object(ReleaseReview, "_release_at", autospec=True, side_effect=closes):
                 again = self._open(self.site)
             self.assertEqual((again["asks_client"], again["planned_for"]), (False, False))
+            review["production_use"] = "first_live_release"
+            self.assertTrue(self._open(self.site)["asks_client"])
+            review["production_use"] = "live"
             accepted["release_switch_sent"] = True
             self.assertTrue(self._open(self.site)["asks_client"])
 
