@@ -1,3 +1,4 @@
+import json
 from contextlib import closing, suppress
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
@@ -32,7 +33,7 @@ from .home import (
 )
 from .merges import note_title
 from .models import data_health
-from .moves import Moves
+from .moves import Moves, cancel_request
 from .operations import OperationsUnavailable, Reply, call_operation
 from .people import is_director
 from .production_secrets import worker_settings
@@ -443,6 +444,18 @@ class SiteUpdate(models.Model):
         self.ensure_one()
         self.check_access("read")
         return {"type": "ir.actions.act_url", "url": self["product_id"]["testing_address"], "target": "new"}
+
+    # A request's page hides the text of an error, so a refusal is a notice.
+    def action_cancel(self) -> dict[str, Any] | None:
+        self.ensure_one()
+        if self["lane"] != "testing":
+            message = "Only work on Testing is cancelled here."
+            raise UserError(message)
+        reply = cancel_request(self.env, self.ids[0], forward=True, unless_started=True)
+        if reply.status_code < HTTPStatus.BAD_REQUEST:  # pyright: ignore[reportUnknownMemberType]
+            return None
+        refused = json.loads(reply.get_data())["error"]  # pyright: ignore[reportUnknownMemberType]
+        return {"type": "ir.actions.client", "tag": "display_notification", "params": {"type": "warning", "message": refused}}
 
     def action_review(self) -> dict[str, Any]:
         self.ensure_one()

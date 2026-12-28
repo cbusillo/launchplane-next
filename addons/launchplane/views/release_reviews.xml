@@ -5,7 +5,7 @@
         <field name="target">self</field>
     </record>
     <menuitem id="menu_release_reviews" parent="menu_launchplane" action="action_release_reviews"
-              groups="group_client,group_director,base.group_system" sequence="3"/>
+              groups="group_client,-group_director,-base.group_system" sequence="3"/>
 
     <template id="release_answer" name="Answer a release">
         <t t-set="moving" t-value="row.id in adoption_pauses"/>
