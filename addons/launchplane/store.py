@@ -105,9 +105,11 @@ from .requests import (
     applied_settings_request,
     applied_to_lane,
     as_request,
+    crashes_in_a_row,
     is_disposable_copy_operation,
     is_routine_lane,
     is_unopened_release,
+    keeps_crashing,
     readable_links,
     records,
     release_bound,
@@ -336,6 +338,8 @@ def next_on_lane(lane: MoveRequest) -> MoveRequest:
 EVENT_ACTOR = "Git host"
 Published = git_host.Publication | git_host.Update
 PREVIEW_LIMIT = 5
+FIRST_CRASH_PAUSE = timedelta(minutes=1)
+LONGEST_CRASH_PAUSE = timedelta(hours=1)
 
 
 class EventUnchanged(Exception):
@@ -462,6 +466,15 @@ def version_to_check(product: ProductRecord, description: Product) -> tuple[str,
         return None
     switches = [row.ended_at for row in (tested, released) if isinstance(row.ended_at, datetime)]
     return (str(tested.build), max(switches)) if switches else None
+
+
+def last_began(row: MoveRequest) -> datetime:
+    # noinspection PyUnnecessaryCast
+    return cast(datetime, row["attempt_ids"][-1:]["create_date"])
+
+
+def pause_after_crashes(row: MoveRequest) -> timedelta:
+    return min(FIRST_CRASH_PAUSE * 2 ** min(crashes_in_a_row(row) - 2, 10), LONGEST_CRASH_PAUSE)
 
 
 def began(row: MoveRequest) -> datetime:
@@ -1970,6 +1983,18 @@ class RequestStore:
             return bool(row.cancel_asked_at and not row.retry_at and row.waiting_for != "Director")
         return not row.retry_at or row.retry_at <= now
 
+    # A crash stops everything the worker was doing, so requests that keep crashing it are tried one at a time, after pauses
+    # long enough for the checks, the alerts and the other requests.
+    @staticmethod
+    def held_back_after_crashes(env: api.Environment, now: datetime) -> MoveRequest:
+        working = records(env, MoveRequest).search(fields.Domain("stands", "=", Stands.WORKING) & LANE_WORK)
+        crashing = working.filtered(keeps_crashing).sorted(last_began)
+        if not crashing:
+            return crashing
+        last_try = last_began(crashing[-1])
+        due = crashing.filtered(lambda row: now >= last_try + pause_after_crashes(row))
+        return crashing - due[:1]
+
     def next_up(self) -> list[Request]:
         from .release_reviews import reconcile_opening
 
@@ -1984,7 +2009,8 @@ class RequestStore:
             heads = [next_on_lane(lane) for lane in rows.grouped(lambda r: (r.product, r.lane)).values()]
             ready = [row for row in heads if not is_host_control_request(row) and self.ready_for_turn(row, now)]
             ready.sort(key=lambda row: (row.retry_at or row["create_date"], row.id))
-            return [as_request(row) for row in ready]
+            held_back = self.held_back_after_crashes(env, now)
+            return [as_request(row) for row in ready if row not in held_back]
 
     def turn(self, product: str, lane: str) -> AbstractContextManager[Held | None]:
         # noinspection PyUnnecessaryCast
@@ -2029,7 +2055,8 @@ class RequestStore:
                     waiting_for = routine_move_wait(env, product, current=row)
             lock_requests(row)
             now = datetime.now(UTC).replace(tzinfo=None)
-            if row.stands not in (Stands.WORKING, Stands.WAITING) or not self.ready_for_turn(row, now):
+            unready = row.stands not in (Stands.WORKING, Stands.WAITING) or not self.ready_for_turn(row, now)
+            if unready or row in self.held_back_after_crashes(env, now):
                 return None
             again = row.stands == "working"
             if not again:
@@ -2564,7 +2591,7 @@ class RequestStore:
             if not row.cancel_refused:
                 row.write({"cancel_refused": self.gate.clean(why)})
 
-    def give_up(self, request: int, last: int, *, interrupted: bool = False) -> Request | None:
+    def give_up(self, request: int, last: int) -> Request | None:
         with self.transaction() as env:
             row = records(env, MoveRequest).browse(request)
             lock_requests(row)
@@ -2572,7 +2599,7 @@ class RequestStore:
             if row.stands != "working" or row.cancel_asked_at or attempts[-1:].id != last:
                 return None
             unfinished = attempts.filtered(lambda attempt: not attempt.ended)
-            if unfinished and (not interrupted or unfinished != attempts[-1:]):
+            if unfinished - attempts[-1:]:
                 return None
             now = datetime.now(UTC).replace(tzinfo=None)
             unfinished.write({"ended": "interrupted", "ended_at": now})

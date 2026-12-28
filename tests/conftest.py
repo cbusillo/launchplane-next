@@ -1,5 +1,5 @@
 import os
-from collections.abc import Generator, Iterator
+from collections.abc import Generator
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -7,7 +7,7 @@ import pytest
 from _pytest.skipping import evaluate_condition
 
 from tests.backup_fixture import MANAGED_BED
-from tests.bed import odoo_exec, reset_worker_restart_budget, resolve_bed_clients
+from tests.bed import odoo_exec, resolve_bed_clients
 from tests.nightly_results import case_start_file
 from tests.website_builds import prepare_websites
 
@@ -84,12 +84,6 @@ def pytest_runtest_makereport(
 @pytest.fixture(autouse=True)
 def taken_up_again_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("launchplane.worker.SECONDS_BEFORE_TAKING_UP_AGAIN", 0)
-
-
-@pytest.fixture(autouse=True)
-def fresh_executor_restart_budget() -> Iterator[None]:
-    yield
-    reset_worker_restart_budget()
 
 
 @pytest.fixture(scope="module")

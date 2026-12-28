@@ -43,7 +43,6 @@ from .backups import ReleaseInvitation
 from .boundary import history_for_request, process_secrets, read_admission_gate
 from .controllers import bearer_get, bearer_post, current, has_browser_session, json_response
 from .description import product_description
-from .executor import executor_running, executor_stop
 from .hosts import Host, default_host, host_connection, lane_host
 from .operations import forward_operation
 from .people import can_hold_testing, can_operate, can_work_on, is_director
@@ -137,10 +136,6 @@ def give_up_request(store: RequestStore, lanes: Lanes, number: int, kept: Kept |
         if not held or not kept.attempts:
             return error_response("The executor is still working on this request.", HTTPStatus.SERVICE_UNAVAILABLE)
         last = kept.attempts[-1]
-        stopped = None if last.ended or executor_running() else executor_stop()
-        crashed = stopped is not None and stopped.request() == number
-        if not last.ended and not crashed:
-            return error_response("The executor is still working on this request.", HTTPStatus.SERVICE_UNAVAILABLE)
         reason = "The proxy is stopped. Giving up cannot start it."
         verdict = lanes.fence(*lane, kept.generation, last.id, observing_only(reason, kept)).verdict
         if verdict != Verdict.NONE:
@@ -149,7 +144,7 @@ def give_up_request(store: RequestStore, lanes: Lanes, number: int, kept: Kept |
             return error_response(
                 "The lane is part way through the request or its state could not be confirmed.", HTTPStatus.SERVICE_UNAVAILABLE
             )
-        if held() and (result := store.give_up(number, last.id, interrupted=crashed)):
+        if held() and (result := store.give_up(number, last.id)):
             return answer(result, HTTPStatus.OK)
     return error_response("The request changed while its lane was being read.", HTTPStatus.SERVICE_UNAVAILABLE)
 

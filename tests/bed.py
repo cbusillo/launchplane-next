@@ -374,9 +374,6 @@ def odoo_pid(service: Literal["odoo", "worker", "reader"]) -> int:
     return int(pid)
 
 
-worker_was_crashed: bool = False
-
-
 def executor_container(*, timeout: float | None = None) -> str:
     return os.getenv("LAUNCHPLANE_WORKER_CONTAINER") or on_control(f"{odoo_compose()} ps -aq worker", timeout=timeout).strip()
 
@@ -391,36 +388,14 @@ def stopped_executor(*, grace: int = 10) -> Generator[str]:
         on_control(f"docker start {name}")
 
 
-def clear_executor_restarts() -> None:
-    with stopped_executor() as worker:
-        template = '{{range .Mounts}}{{if eq .Destination "/volumes/data"}}{{.Source}}{{end}}{{end}}'
-        directory = on_control(f"docker inspect -f {shlex.quote(template)} {worker}").strip()
-        assert directory.startswith("/")
-        witness = shlex.quote(f"{directory}/launchplane-executor-compose.json")
-        on_control(f"unlink {witness} 2>/dev/null || test ! -e {witness}")
-    wait_for(lambda: odoo_pid("worker") > 1, seconds=30)
-
-
-# noinspection PyUnreachableCode
-def reset_worker_restart_budget() -> None:
-    global worker_was_crashed
-    if not worker_was_crashed:
-        return
-    worker_was_crashed = False
-    clear_executor_restarts()
-
-
 def crash_odoo_service(service: Literal["odoo", "worker"]) -> None:
-    global worker_was_crashed
     peer = "worker" if service == "odoo" else "odoo"
     before, survivor = odoo_pid(service), odoo_pid(peer)
     assert min(before, survivor) > 1
     on_control(f"kill -KILL {before:d}")
     wait_for(lambda: odoo_pid(service) not in (0, before), seconds=30)
     assert odoo_pid(peer) == survivor
-    if service == "worker":
-        worker_was_crashed = True
-    else:
+    if service == "odoo":
         wait_for(launchplane_answers, seconds=60)
 
 

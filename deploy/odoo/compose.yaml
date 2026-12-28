@@ -60,8 +60,6 @@ services:
       - "${ODOO_LISTEN_ADDRESS:-127.0.0.1}:8701:8069"
   worker:
     <<: *odoo
-    # noinspection ComposeUnknownValues
-    restart: ${LAUNCHPLANE_WORKER_RESTART:-on-failure}
     environment:
       <<: *odoo-environment
       LAUNCHPLANE_EXECUTOR_CREDENTIALS: "1"
