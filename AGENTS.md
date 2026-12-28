@@ -14,7 +14,7 @@ Follow [DIRECTION.md](DIRECTION.md) and the order it gives. [README.md](README.m
 
 - **Test bed.** Work only on the test bed. You hold no key to a Live site and you do not ask for one. Run a command on the control container with `lp-control` and on the scratch container with `lp-scratch`. Plain `ssh` is blocked.
 - **Access and spending.** Spend no money, grant no access, and send nothing to anyone but Chris. If a step needs one of these, stop and ask.
-- **Write scope.** Write only to this repository, its issues and pull requests, and the test bed. You may read any of Chris's repositories for a fact.
+- **Write scope.** Write only to this repository, its issues and pull requests, and the test bed. The seat may also open and comment on issues in Chris's other repositories. Changes to files there belong to that repository's seat. You may read any of them for a fact.
 - **Product evidence.** Use other repositories as evidence about how their products work.
 - **Old Launchplane.** Do not copy code from the old Launchplane. Treat what you read there as wrong until you have checked it against the running system.
 
