@@ -9,7 +9,7 @@ from odoo.tools import SQL
 from launchplane.record import Stands
 from launchplane.secret_boundary import JsonValue
 
-from .client_bar import can_look_on_testing
+from .client_bar import accepted_stage, can_look_on_testing
 from .controllers import question_path
 from .merges import (
     REPLACED,
@@ -61,17 +61,20 @@ ASKING = {"change": "New change", "release": "New version ready", "urgent": "Urg
 STATES = {
     Stage.SCHEDULED: "Scheduled",
     Stage.GOING: "Going live",
-    Stage.LIVE: "Live",
+    Stage.LIVE: "Released",
     Stage.WENT_BACK: "Went back",
     Stage.UNDONE: "Went back",
     Stage.FAILED: "Failed",
     Stage.CANCELLED: "Cancelled",
     Stage.REPLACED: "Replaced",
-    Stage.ENDED: "Replaced",
+    Stage.ENDED: "Released",
+    Stage.JOBS_OFF: "Jobs off",
 }
 
 
 def release_label(review: ReleaseReview, move: MoveRequest) -> str:
+    if review["reopened_review_id"]:
+        return "Taken back"
     if not review.decision:
         return "Expired" if review_expired(review) and not review.temporary_hotfix else "Replaced"
     if review.decision == "accept" and review.temporary_hotfix:
@@ -79,6 +82,9 @@ def release_label(review: ReleaseReview, move: MoveRequest) -> str:
     if review.decision == "reject" and not move["rollback_to_id"]:
         return "Rejected"
     state = release_state(review, move) if move else ReleaseState(Stage.WAITING)
+    # As on the bar: live only while a fresh check sees this version answering.
+    if state.stage == Stage.LIVE and (seen := accepted_stage(review)[0]) in ("live", "going"):
+        return "Live" if seen == "live" else "Going live"
     return "Going back" if state.stage == Stage.GOING and state.going_back else STATES.get(state.stage, "Waiting")
 
 
@@ -154,7 +160,7 @@ class ClientQuestion(models.Model):
                 change = cast(MergeReceipt, asked["change_id"])
                 question.changes = change.title or "No description"
                 asks = not change.finished and not change["approved_by_id"]
-                question.state = "Asked" if asks else change_label(change) or "Changed"
+                question.state = "Asked" if asks else change_label(change) or ("Taken back" if change.withdrawn else "Changed")
                 question.can_undo = can_undo_decline(change, self.env.uid)
             question.headline = (ASKING if asks else dict(KINDS))[str(question.kind)]
 
@@ -200,7 +206,7 @@ class ClientQuestion(models.Model):
             "said": release.reason,
             "details": release_details(release),
             "source_link": release.source_link,
-            "can_agree": still.accept,
+            "can_agree": still.accept and is_waiting(release),
             "can_refuse": still.reject,
             "can_release_now": bool(still.sooner_at),
             "can_retry": can_retry_rejection(release, self.env.uid),

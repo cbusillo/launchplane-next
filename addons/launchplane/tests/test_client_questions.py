@@ -7,6 +7,7 @@ from urllib.parse import urlsplit
 from odoo import models
 
 from launchplane.git_host import MergeHost
+from launchplane.public_check import Outcome
 from launchplane.record import Stands
 
 from .. import client_questions, merges
@@ -163,6 +164,29 @@ class TestClientQuestions(ClientBarCase):
         self.assertEqual(shown["site_waiting"], [])
         self.assertEqual(len(shown["site_answers"]), 2)
         self.assertCountEqual([state for _title, state in shown["site_answers"]], ["Approved", "Going live"])
+
+    def test_live_needs_a_fresh_check_and_a_taken_back_answer_says_so(self) -> None:
+        def label(question: int) -> str:
+            return self._call("launchplane.client.question", "read", [question], ["state"])["result"][0]["state"]
+
+        self._accept(Stands.DONE, release_verdict="committed", ended_at=self._ago(minutes=30))
+        self.authenticate(self.client["login"], self.client["login"])  # pyright: ignore[reportUnknownMemberType]
+        release = 2 * self.review.ids[0] + 1
+        self.assertEqual(label(release), "Released")
+        self._see(Outcome.HEALTHY, self._ago(seconds=5))
+        self.assertEqual(label(release), "Live")
+        self._see(Outcome.DOWN, self._ago(seconds=5))
+        self.assertEqual(label(release), "Released")
+        self.review.write({"decision": "reject", "reopened_review_id": self.review.copy({"decision": False}).ids[0]})
+        self.assertEqual(label(release), "Taken back")
+        self.change.write({"declined_by_id": self.client.id, "finished": True, "withdrawn": True})
+        self.assertEqual(label(2 * self.change.ids[0]), "Taken back")
+
+    def test_a_version_testing_has_left_offers_no_accept_on_its_own_link(self) -> None:
+        self._request("testing", BASELINE, release_verdict="committed", ended_at=self._ago(minutes=1))
+        self.authenticate(self.client["login"], self.client["login"])  # pyright: ignore[reportUnknownMemberType]
+        shown = self._call("launchplane.client.question", "read", [2 * self.review.ids[0] + 1], ["state", "can_agree"])["result"][0]
+        self.assertEqual((shown["state"], shown["can_agree"]), ("Replaced", False))
 
     def test_a_released_version_says_what_it_changed(self) -> None:
         released = self._accept(Stands.DONE, release_verdict="committed", ended_at=self._ago(minutes=1))

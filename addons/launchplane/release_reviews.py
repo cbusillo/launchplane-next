@@ -1881,8 +1881,10 @@ def open_answers(review: ReleaseReview) -> OpenAnswers:
     env = review.env(su=False)
     if review.decision:
         now = datetime.now(UTC).replace(tzinfo=None)
-        takes_back = takes_back_acceptance(review, env.uid, "reject") and not decision_refusal(review, env.uid, "reject")
-        return OpenAnswers(False, takes_back, releases_to_bring_forward(review, env.uid, now).get(review.ids[0]), "")
+        takes_back = takes_back_acceptance(review, env.uid, "reject")
+        refusal = decision_refusal(review, env.uid, "reject") if takes_back else None
+        sooner_at = releases_to_bring_forward(review, env.uid, now).get(review.ids[0])
+        return OpenAnswers(False, takes_back and not refusal, sooner_at, client_release_message(refusal, None))
     # The answer itself reads the servers before it counts.
     waits = review_wait(review, env) or {}
     refusal = client_release_message(waits.get("error"), waits.get("next_actor"))
@@ -1897,7 +1899,7 @@ def offline_note(review: ReleaseReview) -> str:
         seconds = round(Adoption.model_validate(adoption).pause_seconds, 1)
         return f" The site is offline for longer than {seconds} seconds, and the old system can't come back."
     if pause := review._last_release_pause():  # pyright: ignore[reportPrivateUsage]
-        return f" The {site_or_bot(review['product_id'])} is offline for about {pause} {'second' if pause == 1 else 'seconds'}."
+        return f" Last time the {site_or_bot(review['product_id'])} was offline for {pause} {'second' if pause == 1 else 'seconds'}."
     offline = offline_line(review)
     return f" {offline}" if offline else ""
 
@@ -1930,7 +1932,7 @@ def rejecting_means(review: ReleaseReview) -> str:
         return ""
     if hotfix_without_fallback(review):
         return "There's no earlier version, so this fix stays live."
-    return "The earlier version comes back right away."
+    return "Starts going back to the earlier version."
 
 
 def release_details(review: ReleaseReview) -> str:
@@ -1941,7 +1943,7 @@ def release_details(review: ReleaseReview) -> str:
 
     refreshes = review["baseline_id"] and not review.temporary_hotfix and RequestStore.description(product.sudo()).odoo
     lines = [
-        ("Now", release_outcome(review, decision_request(review)) if review.decision else open_answers(review).alert),
+        ("Now", f"{release_outcome(review, decision_request(review))} {open_answers(review).alert}".strip()),
         ("Answered by", str(review["decided_by_id"]["name"] or "")),
         ("Asked for by", human_name(review["asked_by_id"])),
         ("Sent by", human_name(review["relayed_by_id"])),

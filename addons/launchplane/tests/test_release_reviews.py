@@ -951,6 +951,7 @@ class TestReleaseReviews(HttpCase):
             self.assertTrue(outcome)
             record = self._record(review.ids[0])
             self.assertIn(outcome, record["details"])
+            self.assertEqual(said in record["details"], row.stands != Stands.WAITING)
             # A start that is refused with the answer is rolled back, so the release still waits.
             self.assertEqual(record["can_refuse"], row.stands == Stands.WAITING)
             self.assertEqual((review.decision, row["release_review_id"]), ("accept", review))
