@@ -1005,9 +1005,7 @@ class TestOwnerRace(TransactionCase):
     @staticmethod
     def _forget(product: Product) -> None:
         records(product.env, merges.MergeReceipt).search([("repository", "=", str(FIXTURE.repository_id))]).unlink()
-        team = product["team_id"]
         product.unlink()
-        team.unlink()
         product.env.cr.commit()  # pyright: ignore[reportUnknownMemberType]
 
     def test_a_product_saved_just_before_the_lock_stops_the_reservation(self) -> None:
@@ -1060,7 +1058,7 @@ class TestPreviewReview(HttpCase):
         )
 
     def _record(self, review: merges.MergeReceipt) -> dict[str, Any]:
-        shown = ["told", "details", "look", "can_agree", "can_refuse"]
+        shown = ["headline", "told", "details", "look", "can_agree", "can_refuse"]
         call: dict[str, Any] = {
             "model": "launchplane.client.question",
             "method": "read",
@@ -1102,13 +1100,17 @@ class TestPreviewReview(HttpCase):
             for line in (updated, "/orders", "2. Add shipping.", "## Shipping"):
                 self.assertIn(line, told)
             pull["head"] = {"sha": LANDED}
-            self.assertEqual(self._record(review)["told"], review.title)
+            self.assertFalse(self._record(review)["told"])
             pull["head"] = {"sha": HEAD}
+            pull["body"] = f"## Client test notes\n{review.title}\n\nOpen an order."
+            named = self._record(review)
+            self.assertEqual((named["headline"], named["told"]), (review.title, "Open an order."), "The title was said twice.")
             pull["body"] = None
             missing = self._record(review)
             read.side_effect = GitHostError("Host unavailable")
             for fallback in (missing, self._record(review)):
-                self.assertEqual((fallback["told"], fallback["can_agree"], fallback["can_refuse"]), (review.title, True, True))
+                self.assertEqual((fallback["headline"], fallback["told"] or ""), (review.title, ""))
+                self.assertTrue(fallback["can_agree"] and fallback["can_refuse"])
 
     def test_the_client_can_withdraw_a_decline_without_approving_the_change(self) -> None:
         login = "preview-undo"

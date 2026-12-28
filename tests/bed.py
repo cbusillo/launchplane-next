@@ -342,6 +342,19 @@ env.cr.commit()
     odoo_shell(code)
 
 
+# Requests outlive the site here, as they did when deleting a site let go of them.
+def forget_site(product: str) -> None:
+    odoo_shell(f"""
+products = env["launchplane.product"].search([("name", "=", {product!r})])
+owned = [("product_id", "in", products.ids)]
+env["launchplane.request"].search(owned).write({{"product_id": False}})
+env["launchplane.lane.registration"].search(owned).unlink()
+env["launchplane.public.check"].search(owned).unlink()
+products.unlink()
+env.cr.commit()
+""")
+
+
 def register_bed_website(product: str) -> None:
     describe_bed_product(product, {})
 

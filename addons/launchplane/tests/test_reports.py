@@ -6,14 +6,14 @@ from uuid import uuid4
 
 from lxml.html import document_fromstring
 from odoo import fields, models
-from odoo.exceptions import ValidationError
+from odoo.exceptions import UserError, ValidationError
 from odoo.tests import Form, HttpCase
 from odoo.tests.common import new_test_user  # pyright: ignore[reportUnknownVariableType]
-from psycopg2 import errorcodes, errors
 from requests import Response
 
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.down_alert import CONTROL_PRODUCT_PAGE
+from launchplane.public_check import Outcome
 
 
 class TestReports(HttpCase):
@@ -477,6 +477,34 @@ class TestReports(HttpCase):
         for url in urls:
             self.assertEqual(self._open(url).content, b"staff fixture")
 
+    def test_a_site_goes_with_its_team_only_while_nothing_belongs_to_it(self) -> None:
+        director = self._make_user("reports.deleting-director", "base.group_system,launchplane.group_director")
+        client = self.accounts[0][0]["partner_id"]
+        now = fields.Datetime.now()  # pyright: ignore[reportUnknownMemberType]
+        history: dict[str, dict[str, Any]] = {
+            "launchplane.request": {"product": "x", "lane": "testing", "work": "moving", "asked_by": "x", "stands": "done"},
+            "launchplane.lane.registration": {"name": "testing"},
+            "launchplane.public.check": {
+                "address": "https://x.example.com",
+                "health_path": "/",
+                "outcome": Outcome.HEALTHY.value,
+                "observed": now,
+            },
+        }
+        for model, values in history.items():
+            with self.subTest(model=model):
+                site = self.env["launchplane.product"].create(
+                    [{"name": "Mistake", "client_id": client.id, "responsible_id": director.id}]
+                )
+                team = site["team_id"]
+                record = self.env[model].create([values | {"product_id": site.id}])
+                with TestCase.assertRaises(self, UserError):
+                    site.with_user(director).unlink()
+                self.assertEqual(record["product_id"], site)
+                record.unlink()
+                site.with_user(director).unlink()
+                self.assertFalse(site.exists() or team.exists())
+
     def test_product_removal_cannot_turn_a_private_ticket_into_an_ordinary_ticket(self) -> None:
         (client, product), _ = self.accounts
         self._sign_in(client)
@@ -484,7 +512,7 @@ class TestReports(HttpCase):
         self.assertEqual(ticket["launchplane_product_id"], product)
         with TestCase.assertRaises(self, ValidationError):
             ticket.write({"team_id": False})
-        with TestCase.assertRaises(self, errors.lookup(errorcodes.FOREIGN_KEY_VIOLATION)), self.env.cr.savepoint():
+        with TestCase.assertRaises(self, UserError):
             product.unlink()
         self.assertTrue(product.exists())
         self.assertEqual(ticket["launchplane_product_id"], product)

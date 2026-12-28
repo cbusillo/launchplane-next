@@ -639,7 +639,7 @@ class TestReleaseReviews(HttpCase):
                 "release_original": "old-web",
             }
         )
-        kept, live = "old version is still running", "Live since"
+        kept, live = "old version is still running", "Released"
         with patch.object(requests, "executor_running", return_value=True):
             outcome = partial(release_reviews.release_outcome, review, move)
             self.assertIn("Going live now", outcome())
@@ -668,7 +668,7 @@ class TestReleaseReviews(HttpCase):
             self.assertIn(kept, outcome())
             move.write({"stands": Stands.FAILED, "release_verdict": Verdict.COMMITTED})
             move.write({"answer": {"outcome": Outcome.BACKGROUND_SERVICE_FAILED}})
-            self.assertIn("Live, but", outcome())
+            self.assertIn("Released, but", outcome())
             move.write({"stands": Stands.DONE, "answer": False})
             self.assertIn(live, outcome())
             move.copy({"stands": Stands.WORKING, "generation": "a-later-change", "release_review_id": False})

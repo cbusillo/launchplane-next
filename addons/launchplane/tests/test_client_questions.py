@@ -13,6 +13,7 @@ from launchplane.record import Stands
 from .. import client_questions, merges
 from ..merges import MergeReceipt
 from ..preview_idle import PreviewReading
+from ..recovery import version_date
 from ..reports import PRELAUNCH, Product
 from ..requests import records
 from ..signin import STARTS
@@ -53,10 +54,10 @@ class TestClientQuestions(ClientBarCase):
     def _site(self, person: models.BaseModel, product: Product | None = None) -> dict[str, list[tuple[str, str]]]:
         self.authenticate(person["login"], person["login"])  # pyright: ignore[reportUnknownMemberType]
         lists = ("site_waiting", "site_answers")
-        words: dict[str, dict[str, str]] = {"changes": {}, "state": {}}
+        words: dict[str, dict[str, str]] = {"headline": {}, "state": {}}
         asked = {name: {"fields": words} for name in lists}
         (shown,) = self._call("launchplane.product", "web_read", (product or self.product).ids, specification=asked)["result"]
-        return {name: [(row["changes"].splitlines()[0], row["state"]) for row in shown[name]] for name in lists}
+        return {name: [(row["headline"], row["state"]) for row in shown[name]] for name in lists}
 
     def test_a_client_starts_on_their_only_site_and_on_the_list_when_they_have_more(self) -> None:
         def landed(path: str) -> str:
@@ -75,12 +76,14 @@ class TestClientQuestions(ClientBarCase):
             [{"name": "bar-theirs", "client_id": self.other["partner_id"].id, "responsible_id": self.env.uid}]
         )
         self._ask_change(7, product_id=theirs.id, client_id=self.other["partner_id"].id, title="Someone else's change")
-        release = "• Each part shows which bikes it fits."
+        release = f"{self.product.display_name}, {version_date(self.review['testing_id'])}"
         self.assertEqual(self._site(self.client), {"site_waiting": [(release, "Asked"), (TITLE, "Asked")], "site_answers": []})
-        mine = self._call("launchplane.client.question", "search_read", [], ["changes"])["result"]
-        self.assertNotIn("Someone else's change", [row["changes"] for row in mine])
+        mine = self._call("launchplane.client.question", "search_read", [], ["headline"])["result"]
+        self.assertNotIn("Someone else's change", [row["headline"] for row in mine])
         self.assertIn("error", self._call("launchplane.merge.receipt", "search_read", [], ["head"]))
         self.assertEqual(self._site(self.other, theirs)["site_waiting"], [("Someone else's change", "Asked")])
+        (listed,) = self._call("launchplane.product", "read", theirs.ids, ["site_waits"])["result"]
+        self.assertEqual(listed["site_waits"], "Someone else's change")
         self.assertIn("error", self._call("launchplane.product", "web_read", self.product.ids, specification={"site_waiting": {}}))
 
     def test_a_question_that_no_longer_counts_does_not_wait(self) -> None:
@@ -107,7 +110,7 @@ class TestClientQuestions(ClientBarCase):
         self.review.write({"production_use": PRELAUNCH, "decision": "accept"})
         self.assertEqual(self._site(self.client)["site_answers"], [])
         read = self._call("launchplane.client.question", "search_read", [], ["headline"])["result"]
-        self.assertEqual([row["headline"] for row in read], ["New change"])
+        self.assertEqual([row["headline"] for row in read], [TITLE])
         self.product.sudo().production_use = PRELAUNCH
         self.assertEqual(self._call("launchplane.client.question", "search_count", [])["result"], 0)
 
@@ -173,6 +176,8 @@ class TestClientQuestions(ClientBarCase):
         self.authenticate(self.client["login"], self.client["login"])  # pyright: ignore[reportUnknownMemberType]
         release = 2 * self.review.ids[0] + 1
         self.assertEqual(label(release), "Released")
+        (shown,) = self._call("launchplane.client.question", "read", [release], ["details"])["result"]
+        self.assertNotIn("Live", shown["details"], "Details claimed what no check had seen.")
         self._see(Outcome.HEALTHY, self._ago(seconds=5))
         self.assertEqual(label(release), "Live")
         self._see(Outcome.DOWN, self._ago(seconds=5))
@@ -181,6 +186,31 @@ class TestClientQuestions(ClientBarCase):
         self.assertEqual(label(release), "Taken back")
         self.change.write({"declined_by_id": self.client.id, "finished": True, "withdrawn": True})
         self.assertEqual(label(2 * self.change.ids[0]), "Taken back")
+
+    def test_the_form_keeps_reading_until_a_check_has_seen_the_release(self) -> None:
+        self._accept(Stands.DONE, release_verdict="committed", ended_at=self._ago(seconds=10))
+        self.authenticate(self.client["login"], self.client["login"])  # pyright: ignore[reportUnknownMemberType]
+
+        def shown() -> tuple[str, bool]:
+            asked = ["state", "release_unsettled"]
+            (row,) = self._call("launchplane.client.question", "read", [2 * self.review.ids[0] + 1], asked)["result"]
+            return row["state"], row["release_unsettled"]
+
+        self.assertEqual(shown(), ("Going live", True))
+        self._see(Outcome.HEALTHY, self._ago(seconds=1))
+        self.assertEqual(shown(), ("Live", False))
+
+    def test_a_rejected_urgent_fix_keeps_its_own_name_after_going_back(self) -> None:
+        earlier = self._request("production", BASELINE, release_verdict="committed", ended_at=self._ago(days=9))
+        fix = self._accept(Stands.DONE, release_verdict="committed", ended_at=self._ago(days=3))
+        question = self.env["launchplane.client.question"].browse(2 * self.review.ids[0] + 1)
+        self.review.temporary_hotfix = True
+        name = question["headline"]
+        self.review.decision = "reject"
+        back = {"rollback_of_id": fix.id, "rollback_to_id": earlier.id}
+        self._request("production", BASELINE, release_verdict="committed", ended_at=self._ago(minutes=5), **back)
+        question.invalidate_recordset()
+        self.assertEqual(question["headline"], name)
 
     def test_a_version_testing_has_left_offers_no_accept_on_its_own_link(self) -> None:
         self._request("testing", BASELINE, release_verdict="committed", ended_at=self._ago(minutes=1))

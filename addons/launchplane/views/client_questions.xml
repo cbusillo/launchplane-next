@@ -5,14 +5,16 @@
         <field name="arch" type="xml">
             <form create="0" edit="0" duplicate="0" delete="0" js_class="launchplane_work" disable_autofocus="1">
                 <sheet>
-                    <field name="kind" invisible="1"/>
                     <field name="can_agree" invisible="1"/>
                     <field name="can_refuse" invisible="1"/>
                     <field name="can_release_now" invisible="1"/>
                     <field name="can_retry" invisible="1"/>
                     <field name="can_undo" invisible="1"/>
                     <field name="release_unsettled" invisible="1"/>
-                    <field name="product_id" class="text-muted" options="{'no_open': True}"/>
+                    <!-- A release is named after its site. -->
+                    <div class="text-muted">
+                        <field name="kind" class="w-auto"/><span invisible="kind != 'change'"> · <field name="product_id" class="w-auto" options="{'no_open': True}"/></span>
+                    </div>
                     <div class="d-flex flex-wrap align-items-center gap-2">
                         <h1 class="mb-0"><field name="headline"/></h1>
                         <field name="state" widget="badge" decoration-success="state in ('Approved', 'Live', 'Kept')" decoration-info="state in ('Scheduled', 'Going live', 'Going back')" decoration-warning="state in ('Declined', 'Rejected', 'Waiting')" decoration-danger="state == 'Failed'" invisible="state == 'Asked'"/>
@@ -32,7 +34,7 @@
                     <p invisible="not look or kind != 'change'"><field name="look" widget="url" text="Open preview"/></p>
                     <p invisible="not look or kind == 'change'"><field name="look" widget="url" text="Open testing"/></p>
                     <notebook>
-                        <page string="Changes" name="changes"><div class="lp_changes text-break"><field name="told"/></div></page>
+                        <page string="Changes" name="changes" invisible="not told"><div class="lp_changes text-break"><field name="told"/></div></page>
                         <page string="Details" name="details">
                             <div class="lp_changes text-break"><field name="details"/></div>
                             <p invisible="not source_link"><field name="source_link" widget="url" text="Original request"/></p>
@@ -83,6 +85,7 @@
                 <field name="site_waiting" mode="kanban" class="lp_waiting mb-3" groups="launchplane.group_client" invisible="not site_waiting">
                     <kanban create="0" edit="0" delete="0" can_open="0">
                         <templates><t t-name="card">
+                            <small class="text-muted"><field name="kind"/></small>
                             <strong><field name="headline"/></strong>
                             <div class="lp_changes text-break mb-2"><field name="changes"/></div>
                             <div><button name="action_open" type="object" string="Review" class="btn-primary"/></div>
@@ -95,7 +98,7 @@
                     <field name="site_answers" mode="list,kanban">
                         <list create="0" edit="0" delete="0" no_open="1" limit="20">
                             <field name="asked_at" string="Asked" width="140px"/>
-                            <field name="changes" string="Changes"/>
+                            <field name="headline" string="Title"/>
                             <field name="state" string="Status" widget="badge" decoration-success="state in ('Approved', 'Live', 'Kept')" decoration-info="state in ('Scheduled', 'Going live', 'Going back')" decoration-warning="state in ('Declined', 'Rejected', 'Waiting')" decoration-danger="state == 'Failed'"/>
                             <field name="can_undo" column_invisible="1"/>
                             <button name="action_undo" type="object" string="Undo" class="btn-secondary" invisible="not can_undo"/>
@@ -104,7 +107,7 @@
                         <kanban create="0" edit="0" delete="0" can_open="0" limit="20">
                             <templates><t t-name="card">
                                 <field name="can_undo" invisible="1"/>
-                                <div class="lp_changes"><field name="changes" class="fw-bold"/></div>
+                                <field name="headline" class="fw-bold"/>
                                 <div><field name="state" widget="badge" decoration-success="state in ('Approved', 'Live', 'Kept')" decoration-info="state in ('Scheduled', 'Going live', 'Going back')" decoration-warning="state in ('Declined', 'Rejected', 'Waiting')" decoration-danger="state == 'Failed'"/></div>
                                 <div class="text-muted">Asked <field name="asked_at"/></div>
                                 <div class="d-flex gap-2 mt-2">
