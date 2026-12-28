@@ -19,7 +19,7 @@ import launchplane.git_host as git_host
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.docker_answers import ContainerHostError
 from launchplane.event_hint import BODY_LIMIT, EVENT_PATH, WakeHint, signed_body, wake_hint
-from launchplane.git_host import EventSource, GitHostError, PreviewActivity, PreviewChange, PreviewChanges, Publication
+from launchplane.git_host import EventSource, GitHostError, OpenPreviews, PreviewChange, PreviewChanges, Publication
 from launchplane.instance import LaneReading, Reading
 from launchplane.judge import Work
 from launchplane.product import ProductError
@@ -320,7 +320,26 @@ def follow_main(registry: Registry, number: int) -> None:
         admit_event(registry, name, number, source, "testing", newest)
 
 
-def wake_changed_previews(registry: Registry, number: int, seen: dict[int, PreviewActivity]) -> None:
+type Missed = frozenset[tuple[int, int | None]]
+
+
+# What the git host shows and no request here has answered: a pull request's newest build, or a preview whose change closed.
+def missed_previews(env: api.Environment, product: int, found: OpenPreviews) -> Missed:
+    registered = {int(number[1]) for lane in reserved_previews(env, product) if (number := PREVIEW.fullmatch(lane))}
+    lanes = [f"preview-{number}" for number in found.newest_runs]
+    history = (
+        records(env, MoveRequest).search([("product_id", "=", product), ("lane", "in", lanes)], order="id desc").grouped("lane")
+    )
+    missed: set[tuple[int, int | None]] = {(number, None) for number in registered - found.numbers}
+    for number, run in found.newest_runs.items():
+        last = history.get(f"preview-{number}", records(env, MoveRequest))[:1]
+        if last.work != Work.MOVE or last.run != str(run):
+            missed.add((number, run))
+    return frozenset(missed)
+
+
+# A build that turns out to be no preview is asked about once, not every look.
+def wake_missed_previews(registry: Registry, number: int, asked: dict[int, Missed]) -> None:
     with registry.cursor() as cr:
         product = records(api.Environment(cr, SUPERUSER_ID, {}), Product).browse(number).exists()
         if not product or RequestStore.is_bot(product):
@@ -328,12 +347,19 @@ def wake_changed_previews(registry: Registry, number: int, seen: dict[int, Previ
         source = RequestStore.description(product).publishing_source
     if source is None or not git_host.has_reader():
         return
-    activity = git_host.preview_activity(source)
-    if seen.get(number) == activity:
-        return
+    found = git_host.open_previews(source)
     with registry.cursor() as cr:
-        keep_wake(api.Environment(cr, SUPERUSER_ID, {}), WakeHint(source.repository, activity.repository_id, None))
-    seen[number] = activity
+        missed = missed_previews(api.Environment(cr, SUPERUSER_ID, {}), number, found)
+    if not missed or asked.get(number) == missed:
+        asked[number] = missed
+        return
+    hint = WakeHint(source.repository, git_host.read_repository_id(source), None)
+    with registry.cursor() as cr:
+        env = api.Environment(cr, SUPERUSER_ID, {})
+        waiting = records(env, SourceWake).search_count([("repository", "=", source.repository)], limit=1)
+        if waiting or not keep_wake(env, hint):
+            return
+    asked[number] = missed
 
 
 def check_newest(registry: Registry, number: int) -> None:
@@ -358,7 +384,7 @@ def keep_refusal(registry: Registry, number: int, reason: str) -> None:
                 _logger.warning("Product %s did not get its newest build on Testing. %s", number, reason)
 
 
-def keep_testing_newest(registry: Registry, stopped: Event, seen: dict[int, PreviewActivity]) -> None:
+def keep_testing_newest(registry: Registry, stopped: Event, asked: dict[int, Missed]) -> None:
     with registry.cursor() as cr:
         products = records(api.Environment(cr, SUPERUSER_ID, {}), Product).search([("name", "!=", CONTROL_PRODUCT)]).ids
     for number in products:
@@ -379,16 +405,16 @@ def keep_testing_newest(registry: Registry, stopped: Event, seen: dict[int, Prev
         except (ContainerHostError, ProductError, RecordError, Refused) as error:
             _logger.warning("Could not ask for a check of the version on Testing of product %s. %s", number, error)
         try:
-            wake_changed_previews(registry, number, seen)
-        except (GitHostError, ProductError) as error:
-            _logger.warning("Could not look for changed previews of product %s. %s", number, error)
+            wake_missed_previews(registry, number, asked)
+        except (GitHostError, IntegrityError, ProductError) as error:
+            _logger.warning("Could not look for missed previews of product %s. %s", number, error)
 
 
 def run_testing_updates(registry: Registry, stopped: Event) -> None:
-    seen: dict[int, PreviewActivity] = {}
+    asked: dict[int, Missed] = {}
     while not stopped.is_set():
         try:
-            keep_testing_newest(registry, stopped, seen)
+            keep_testing_newest(registry, stopped, asked)
         except OperationalError:
             _logger.warning("Could not read the products to keep Testing on main. The lane worker will retry.")
         stopped.wait(TESTING_INTERVAL)
