@@ -25,7 +25,7 @@ from launchplane.instance import LaneReading, Reading
 from launchplane.judge import Work
 from launchplane.product import ProductError
 from launchplane.proxy import ProxyError, TraefikProxy
-from launchplane.record import Asked, CarriesASecret, Gate, RecordError, Refused
+from launchplane.record import Asked, CarriesASecret, Gate, RecordError, Refused, Stands
 from launchplane.workflow import Publisher
 
 from .boundary import process_secrets
@@ -40,6 +40,7 @@ from .store import (
     Published,
     RequestStore,
     build_due_for_check,
+    last_lane_request,
     reopen_preview,
     reserved_previews,
 )
@@ -325,6 +326,15 @@ def follow_main(registry: Registry, number: int) -> None:
         admit_event(registry, name, number, source, "testing", newest)
 
 
+# A newer version gave way when its preview went to sleep without room for both. Once the preview is open, it is due again.
+def owes_newer_version(env: api.Environment, product: int) -> bool:
+    gave_way = records(env, MoveRequest).search(
+        [("product_id", "=", product), ("work", "=", Work.MOVE), ("replaced_by_id.preview_idle_before", "!=", False)]
+    )
+    latest = [last_lane_request(env, product, lane) for lane in set(gave_way.mapped("lane"))]
+    return any(row.work == Work.END_MAINTENANCE and row.stands == Stands.DONE for row in latest)
+
+
 # An event sent while Launchplane was closed never arrives, so previews are also looked at without one.
 def wake_previews(registry: Registry, number: int) -> None:
     with registry.cursor() as cr:
@@ -383,7 +393,9 @@ def keep_testing_newest(registry: Registry, stopped: Event, *, previews: bool = 
         except (ContainerHostError, ProductError, RecordError, Refused) as error:
             _logger.warning("Could not ask for a check of the version on Testing of product %s. %s", number, error)
         try:
-            if previews:
+            with registry.cursor() as cr:
+                owed = owes_newer_version(api.Environment(cr, SUPERUSER_ID, {}), number)
+            if previews or owed:
                 wake_previews(registry, number)
         except (GitHostError, IntegrityError, ProductError) as error:
             _logger.warning("Could not look at the previews of product %s. %s", number, error)

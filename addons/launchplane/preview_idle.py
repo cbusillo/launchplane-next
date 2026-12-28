@@ -142,7 +142,7 @@ def active_preview_work(env: api.Environment, product: str, lane: str) -> MoveRe
     return records(env, MoveRequest).search(active_lane_request_domain(product, lane), order="id")
 
 
-# A newer version that waits for room does not keep the version that runs awake. A wake asks for it again.
+# A newer version that waits for room does not keep the version that runs awake.
 def gives_way(row: MoveRequest) -> bool:
     return bool(row.stands == Stands.WAITING and row.waiting_for == SERVER_ROOM and automatic_request(row))
 

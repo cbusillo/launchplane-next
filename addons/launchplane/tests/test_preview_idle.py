@@ -36,7 +36,7 @@ from launchplane.sizing import MIB, Limit
 from launchplane.telling import Witness
 from launchplane.workflow import Publisher
 
-from .. import preview_idle
+from .. import event_intake, preview_idle
 from ..hosts import Host
 from ..reports import Product
 from ..requests import AttemptRecord, LaneRegistration, MoveRequest, records
@@ -193,6 +193,12 @@ class TestPreviewIdle(TransactionCase):
         self.assertEqual((move.stands, move.error, move.overdue), (Stands.WAITING, "No room yet.", False))
         pause = self._request_pause()
         self.assertEqual((move.stands, move["replaced_by_id"]), (Stands.REPLACED, pause))
+        self.assertFalse(event_intake.owes_newer_version(self.env, self.product.ids[0]))
+        pause.stands = Stands.DONE
+        pause.flush_recordset(["stands"])
+        wake = records(self.env, MoveRequest).create(values | {"work": Work.END_MAINTENANCE, "stands": Stands.DONE})
+        self.assertTrue(event_intake.owes_newer_version(self.env, self.product.ids[0]))
+        wake.unlink()
 
         pause.stands = Stands.CANCELLED
         pause.flush_recordset(["stands"])
