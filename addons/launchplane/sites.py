@@ -445,11 +445,14 @@ class SiteUpdate(models.Model):
         self.check_access("read")
         return {"type": "ir.actions.act_url", "url": self["product_id"]["testing_address"], "target": "new"}
 
-    def action_cancel(self) -> None:
+    # Raising would undo a cancel saved for the control host, and a request's page hides the text of an error.
+    def action_cancel(self) -> dict[str, Any] | None:
         self.ensure_one()
         reply = cancel_request(self.env, self.ids[0], forward=True)
-        if reply.status_code >= HTTPStatus.BAD_REQUEST:  # pyright: ignore[reportUnknownMemberType]
-            raise UserError(json.loads(reply.get_data())["error"])  # pyright: ignore[reportUnknownMemberType]
+        if reply.status_code < HTTPStatus.BAD_REQUEST:  # pyright: ignore[reportUnknownMemberType]
+            return None
+        refused = json.loads(reply.get_data())["error"]  # pyright: ignore[reportUnknownMemberType]
+        return {"type": "ir.actions.client", "tag": "display_notification", "params": {"type": "warning", "message": refused}}
 
     def action_review(self) -> dict[str, Any]:
         self.ensure_one()

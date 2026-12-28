@@ -2,6 +2,7 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from http import HTTPStatus
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest import TestCase
@@ -864,17 +865,27 @@ class TestReleaseStart(HttpCase):
             refused = self._cancel(release)
         self.assertEqual(refused["error"]["data"]["message"], moves.ALREADY_STARTED)
 
+    def _cancel_testing(self, row: MoveRequest) -> str:
+        reply = self._call("launchplane.request", "action_cancel", row.ids[0])
+        self.env.invalidate_all()
+        return str(reply["result"]["params"]["message"]) if reply["result"] else ""
+
+    def test_a_refused_cancel_on_testing_says_why(self) -> None:
+        refresh = self._request(self.site, "testing", work=Work.REFRESH, stands="waiting", build=False)
+        reason = "Too late to stop this one."
+        with patch.object(moves, "forward_operation", return_value=moves.error_response(reason, HTTPStatus.CONFLICT)):
+            self.assertEqual(self._cancel_testing(refresh), reason)
+
     def test_waiting_testing_work_is_cancelled_from_its_page_only_by_someone_who_already_may(self) -> None:
         waiting = {"stands": "waiting", "waiting_for": "Storage operator", "build": False}
         refresh = self._request(self.site, "testing", work=Work.REFRESH, **waiting)
         with patch.object(moves, "forward_operation", side_effect=self._cancel_on_server):
             for role in ("client", "staff"):
                 self._sign_in(role)
-                self.assertIn("error", self._call("launchplane.request", "action_cancel", refresh.ids[0]))
-                self.env.invalidate_all()
+                self.assertTrue(self._cancel_testing(refresh))
                 self.assertEqual(refresh.stands, Stands.WAITING)
             self._sign_in("admin")
-            self.assertNotIn("error", self._call("launchplane.request", "action_cancel", refresh.ids[0]))
+            self.assertFalse(self._cancel_testing(refresh))
         self.env.invalidate_all()
         self.assertEqual(refresh.stands, Stands.CANCELLED)
         self.assertEqual(refresh["cancel_asked_by_id"], self.people["admin"])
