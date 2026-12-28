@@ -9,6 +9,7 @@
                     <field name="can_refuse" invisible="1"/>
                     <field name="can_release_now" invisible="1"/>
                     <field name="can_retry" invisible="1"/>
+                    <field name="can_report" invisible="1"/>
                     <field name="can_undo" invisible="1"/>
                     <field name="release_unsettled" invisible="1"/>
                     <!-- A release is named after its site. -->
@@ -21,7 +22,7 @@
                     </div>
                     <div class="lp_changes text-break my-2" invisible="not said"><field name="said"/></div>
                     <!-- Not in the header: a phone shows only the first header button. -->
-                    <div class="d-flex flex-wrap gap-2 my-3" invisible="not (can_agree or can_refuse or can_release_now or can_retry or can_undo)">
+                    <div class="d-flex flex-wrap gap-2 my-3" invisible="not (can_agree or can_refuse or can_release_now or can_retry or can_undo or can_report)">
                         <button name="action_agree" type="object" string="Looks right" class="btn-primary" invisible="not can_agree or kind != 'change'"/>
                         <button name="action_agree" type="object" string="Accept" class="btn-primary" invisible="not can_agree or kind != 'release'"/>
                         <button name="action_agree" type="object" string="Keep" class="btn-primary" invisible="not can_agree or kind != 'urgent'"/>
@@ -30,6 +31,7 @@
                         <button name="action_refuse" type="object" string="Reject" class="btn-secondary" invisible="not can_refuse or kind == 'change'"/>
                         <button name="action_retry" type="object" string="Try again" class="btn-primary" invisible="not can_retry"/>
                         <button name="action_undo" type="object" string="Undo" class="btn-secondary" invisible="not can_undo"/>
+                        <button name="action_report" type="object" string="Report a problem" class="btn-secondary" invisible="not can_report"/>
                     </div>
                     <p invisible="not look or kind != 'change'"><field name="look" widget="url" text="Open preview"/></p>
                     <p invisible="not look or kind == 'change'"><field name="look" widget="url" text="Open testing"/></p>
