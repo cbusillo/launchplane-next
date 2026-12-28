@@ -12,7 +12,8 @@ from odoo.tests.common import new_test_user  # pyright: ignore[reportUnknownVari
 from requests import Response
 
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
-from launchplane.down_alert import CONTROL_PRODUCT_PAGE, Outcome
+from launchplane.down_alert import CONTROL_PRODUCT_PAGE
+from launchplane.public_check import Outcome
 
 
 class TestReports(HttpCase):
