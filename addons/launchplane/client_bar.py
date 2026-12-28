@@ -32,7 +32,7 @@ from .release_reviews import (
 from .release_start import is_unchanged
 from .requests import MoveRequest, records
 from .reviews import ReleaseReview, current_review
-from .store import RequestStore, waits_for_release_window
+from .store import RequestStore, waits_for_release_window, was_review_testing_replaced
 
 BAR_SCOPE: Final = "launchplane-client-bar"
 # A release can wait up to 15 days for a time outside business hours. The review itself ends the pass sooner.
@@ -48,6 +48,7 @@ SAYS: Final = {
     "going": "Going live now",
     "live": "Live since",
     "failed": "Failed. The old version is still running.",
+    "rejected": "Thanks, we got your answer.",
 }
 
 
@@ -100,8 +101,11 @@ def accepted_stage(review: ReleaseReview) -> tuple[str, datetime | None]:
 
 
 def release_stage(review: ReleaseReview) -> tuple[str, datetime | None]:
-    if review["reopened_review_id"] or review["client_id"] != review["product_id"]["client_id"] or review.decision == "reject":
+    if review["reopened_review_id"] or review["client_id"] != review["product_id"]["client_id"]:
         return ENDED
+    if review.decision == "reject":
+        # Thanks belongs to the version they rejected, not to the next one on Testing.
+        return ENDED if review.temporary_hotfix or was_review_testing_replaced(review) else ("rejected", None)
     if review.decision:
         return ENDED if review.temporary_hotfix else accepted_stage(review)
     # An urgent fix is already live, so "New version ready" would be wrong. Its review stays on Launchplane.
@@ -133,9 +137,17 @@ def describe_release(review: ReleaseReview, own: str) -> dict[str, Any]:
         "at": at.replace(tzinfo=UTC).isoformat() if at else None,
         # Testing can move on once the release is accepted, so the changes are listed only while they can be tried there.
         "changes": list_changes(review) if stage == "ready" else [],
-        "accept": f"{page}/accept" if stage == "ready" else None,
-        "reject": f"{page}/reject" if stage == "ready" else None,
+        # A bar that sees "to" here fills it in and keeps its tab. An older one opens a window, which closes itself.
+        "accept": f"{page}/accept?to=" if stage == "ready" else None,
+        "reject": f"{page}/reject?to=" if stage == "ready" else None,
     }
+
+
+# The bar hands over only where on its own site the Client was. The address itself always comes from the review.
+def way_back(review: ReleaseReview, path: str) -> str:
+    origin = reader_origin(review)
+    on_site = path.startswith("/") and not path.startswith(("//", "/\\")) and path.isprintable()
+    return f"{origin}{path if on_site else '/'}" if origin and path else ""
 
 
 def can_answer_on_testing(review: ReleaseReview) -> bool:
@@ -172,10 +184,10 @@ class ClientBar(http.Controller):
         auth="user",
         methods=["GET"],
     )
-    def window(self, number: int, answer: str = "") -> http.Response:
+    def window(self, number: int, answer: str = "", to: str = "") -> http.Response:
         browser_session()
         try:
-            return render_review(number=number, answer=answer)
+            return render_review(number=number, answer=answer, to=to)
         except NotFound:
             return unavailable_release()
 
@@ -193,7 +205,7 @@ class ClientBar(http.Controller):
         origin, release = reader_origin(review), describe_release(review, own_origin(review.env))
         is_odoo = bool(RequestStore.description(review["product_id"].sudo()).odoo)
         # An Odoo site can move on once the release is answered, and its bar already follows in the open tab.
-        if not origin or release["stage"] == "ended" or (is_odoo and release["stage"] != "ready"):
+        if not origin or release["stage"] in ("ended", "rejected") or (is_odoo and release["stage"] != "ready"):
             return http.Response(status=HTTPStatus.SEE_OTHER, headers={"Location": f"/release-reviews/{number}"})
         landing = next((change["path"] for change in release["changes"] if change["path"]), "")
         if not is_odoo:
