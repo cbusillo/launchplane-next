@@ -456,6 +456,25 @@ class TestHome(TransactionCase):
             (prepared / "current").symlink_to("fixture")
             return self.env["launchplane.host"].create({"name": name})
 
+    def test_a_sites_page_asks_only_its_own_servers_and_none_its_reader_may_not_see(self) -> None:
+        live, testing, elsewhere = (self._external_host(name) for name in ("own-live", "own-testing", "elsewhere"))
+        site, other, unplaced = (self._product(name) for name in ("own-site", "other-site", "unplaced-site"))
+        records(self.env, LaneRegistration).create(
+            [
+                {"product_id": site.id, "name": "production", "host_id": live.id},
+                {"product_id": site.id, "name": "testing", "host_id": testing.id},
+                {"product_id": other.id, "name": "production", "host_id": elsewhere.id},
+            ]
+        )
+
+        def asked(page: models.BaseModel, products: set[int] | None) -> set[str]:
+            return {str(host.name) for host in inventory.inventory_hosts(self.env(context={"site_reading": page.id}), products)}
+
+        everything = {str(host.name) for host in inventory.inventory_hosts(self.env, None)}
+        self.assertEqual(asked(site, None), {"own-live", "own-testing"})
+        self.assertEqual(asked(other, {site.ids[0]}), {"own-live", "own-testing"})
+        self.assertEqual(asked(unplaced, None), everything)
+
     def test_failed_first_move_suppresses_warnings_only_on_a_confirmed_empty_host(self) -> None:
         product = self._product("failed-start")
         product.write({"production_use": reports.PRELAUNCH, "description": {"database": {"image": "postgres:16"}}})

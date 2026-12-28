@@ -33,7 +33,7 @@ from . import inventory
 from .boundary import process_secrets
 from .controllers import browser_problem, client_home, current, json_response, prefers_html
 from .hosts import Host, lane_host
-from .people import Configuration
+from .people import Configuration, visible_products
 from .reports import Product
 from .requests import PREVIEW, LaneRegistration, MoveRequest, records
 from .store import PreviewPaused, RequestStore, lock_lane, reserved_previews
@@ -329,6 +329,13 @@ def describe_preview(env: api.Environment, product: Product, lane: str, snapshot
     return PreviewReading("", paused_preview(env, reading, product.ids[0], key))
 
 
+def read_own_server(env: api.Environment, product: Product, lane: str) -> PreviewReading:
+    target = lane_host(env, str(product.name), lane)
+    if target is None:
+        return PreviewReading("")
+    return describe_preview(env, product, lane, inventory.read_from_host(env, visible_products(env), target))
+
+
 def serving_address(reading: inventory.LaneInventory, web_address: str) -> str:
     named = (each.public_host for each in reading.web_addresses if each.web_address == web_address)
     return next(named, None) or web_address
@@ -378,8 +385,8 @@ class PreviewEntry(http.Controller):
         if not (row := preview_product(current.env, product, lane)):
             return preview_problem(HTTPStatus.NOT_FOUND, {"error": "Preview unavailable."})
         try:
-            preview = describe_preview(current.env, row, lane, inventory.read_snapshot(current.env))
-        except inventory.InventoryUnavailable:
+            preview = read_own_server(current.env, row, lane)
+        except ContainerHostError, inventory.InventoryUnavailable:
             preview = PreviewReading(None)
         if preview.build:
             return http.request.redirect(public_lane_url(preview.address), local=False)  # pyright: ignore[reportUnknownMemberType]
@@ -406,7 +413,7 @@ class PreviewEntry(http.Controller):
         if not (row := preview_product(current.env, product, lane)):
             return preview_problem(HTTPStatus.NOT_FOUND, {"error": "Preview unavailable."})
         try:
-            if describe_preview(current.env, row, lane, inventory.read_snapshot(current.env)).paused:
+            if read_own_server(current.env, row, lane).paused:
                 queue_wake(current.env, row, lane)
         except (Refused, ContainerHostError, inventory.InventoryUnavailable) as error:
             return preview_problem(

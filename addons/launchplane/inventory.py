@@ -1,4 +1,5 @@
 import json
+from collections.abc import Mapping
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -325,21 +326,30 @@ def read_hosts(env: api.Environment, products: set[int] | None) -> Snapshot:
 
 
 def inventory_hosts(env: api.Environment, products: set[int] | None) -> list[HostRecord]:
-    hosts = attached_hosts(env, products)
-    if products:
-        legacy = records(env(su=True), MoveRequest).search_count(
-            [
-                ("product_id", "in", sorted(products)),
-                ("host_id", "=", False),
-                "|",
-                ("lane_id", "=", False),
-                ("lane_id.host_id", "=", False),
-            ],
-            limit=1,
-        )
-        if legacy and (default := default_host_record(env)) and default not in hosts:
-            hosts.append(default)
-    return hosts
+    hosts = with_unrecorded_host(env, attached_hosts(env, products), products)
+    site = cast(Mapping[str, object], env.context).get("site_reading")  # pyright: ignore[reportUnknownMemberType]
+    if not isinstance(site, int):
+        return hosts
+    placed = records(env(su=True), Product).browse(site).exists()["host_id"]
+    own = with_unrecorded_host(env, [*attached_hosts(env, {site}), *placed], {site})
+    return [host for host in hosts if host in own] or hosts
+
+
+def with_unrecorded_host(env: api.Environment, hosts: list[HostRecord], products: set[int] | None) -> list[HostRecord]:
+    if not products:
+        return hosts
+    legacy = records(env(su=True), MoveRequest).search_count(
+        [
+            ("product_id", "in", sorted(products)),
+            ("host_id", "=", False),
+            "|",
+            ("lane_id", "=", False),
+            ("lane_id.host_id", "=", False),
+        ],
+        limit=1,
+    )
+    default = default_host_record(env) if legacy else None
+    return [*hosts, default] if default and default not in hosts else hosts
 
 
 def visible_generations(store: RequestStore, parts: OnHost, products: set[int]) -> set[str]:
