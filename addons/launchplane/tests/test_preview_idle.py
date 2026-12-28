@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 
 from odoo.tests import TransactionCase
 
-from launchplane.act import Lanes, Stopped
+from launchplane.act import Lanes, Scope, Stopped
 from launchplane.container_host import PreviewRoom
 from launchplane.docker_answers import ContainerHostError
 from launchplane.git_host import Publication
@@ -39,7 +39,7 @@ from launchplane.steps import StartInstance
 from launchplane.telling import Witness
 from launchplane.workflow import Publisher
 
-from .. import event_intake, preview_idle
+from .. import event_intake, preview_idle, self_move
 from ..hosts import Host
 from ..reports import Product
 from ..requests import LaneRegistration, MoveRequest, records
@@ -160,38 +160,41 @@ class TestPreviewIdle(TransactionCase):
         host.read_log_since.return_value = ""
         self.assertTrue(preview_idle.has_room(self.store, host, proxy, update.ids[0]))
         self.assertFalse(self._asleep(), "Nothing else has to sleep for it.")
-        lanes, witness = BedLanes(host, proxy, self.store), Witness(generation=str(update.generation))
-        start = StartInstance(LaneBuild(product=str(self.product.name), lane=self.lane, build="b"), "new", None)
-        with patch.object(Lanes, "take") as take:
-            lanes.take(start, witness)
-            take.assert_called_once()
-            host.stop_web.assert_called_once_with(str(self.product.name), self.lane, witness)
-            host.stop_web.reset_mock()
-            host.room_for_previews.return_value = host.room_for_previews.return_value._replace(free=500 * MIB)
-            lanes.take(start, witness)
-            host.stop_web.assert_not_called()
+        generation = str(update.generation)
+        self.assertTrue(preview_idle.takes_its_place(self.store, host, generation))
+        host.room_for_previews.return_value = host.room_for_previews.return_value._replace(free=500 * MIB)
+        self.assertFalse(preview_idle.takes_its_place(self.store, host, generation))
 
-    def test_the_old_copy_starts_again_only_when_nothing_else_of_the_preview_runs(self) -> None:
-        host = Mock()
-        lanes = BedLanes(host, Mock(), self.store)
-        target = LaneBuild(product=str(self.product.name), lane=self.lane, build="b")
-        address = web_address_of(target.product, target.lane)
-        for old, new, starts in (("stopped", None, True), ("running", None, False), ("stopped", "running", False)):
-            parts = [("old", old)] + ([("new", new)] if new else [])
-            instances = [
-                RunningInstance(
-                    product=target.product, lane=target.lane, build="b", container=name, state=InstanceState(state), networks=()
-                )
-                for name, state in parts
-            ]
-            routes = ProxySeen(True, True, written={address: WrittenRoute("old", self.cutoff)})
-            with (
-                self.subTest(parts=parts),
-                patch.object(lanes, "read", return_value=Reading(self.cutoff, routes, OnHost(instances, [], []))),
-            ):
-                host.start_part.reset_mock()
-                lanes.start_old_copy(target, Witness())
-                self.assertEqual(host.start_part.called, starts)
+    def test_the_old_copy_stops_just_before_the_new_one_and_starts_again_when_that_one_failed(self) -> None:
+        host, name = Mock(), str(self.product.name)
+        lanes, witness = BedLanes(host, Mock(), self.store), Witness(generation="generation")
+        old = RunningInstance(product=name, lane=self.lane, build="a", container="old", state=InstanceState.RUNNING, networks=())
+        routes = ProxySeen(True, True, written={web_address_of(name, self.lane): WrittenRoute("old", self.cutoff)})
+        start = StartInstance(LaneBuild(product=name, lane=self.lane, build="b"), "new", None)
+
+        def read(_scope: Scope) -> Reading:
+            return Reading(self.cutoff, routes, OnHost([old], [], []))
+
+        def check_order(*_: object, **_options: object) -> None:
+            host.stop_part.assert_called_once_with("old", witness)
+
+        with (
+            patch.object(lanes, "read", side_effect=read),
+            patch.object(lanes, "discard_preview_restores", return_value=(set(), [])),
+            patch.object(Lanes, "clean_up", return_value=[]),
+            patch.object(Lanes, "take") as take,
+            patch.object(self_move, "takes_its_place", return_value=False) as crowded,
+        ):
+            lanes.take(start, witness)
+            host.stop_part.assert_not_called()
+            crowded.return_value = True
+            take.side_effect = check_order
+            lanes.take(start, witness)
+            lanes.clean_up(name, self.lane, "generation", 1, witness, logins=True)
+            host.start_part.assert_not_called()
+            old = old.model_copy(update={"state": InstanceState.STOPPED})
+            lanes.clean_up(name, self.lane, "generation", 1, witness, logins=True)
+        host.start_part.assert_called_once_with("old", witness)
 
     def test_a_queued_move_needs_the_size_it_was_asked_with(self) -> None:
         host, proxy = self._server(600)

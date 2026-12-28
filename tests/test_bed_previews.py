@@ -130,9 +130,13 @@ def test_more_previews_than_fit_share_a_server_with_testing_by_room_and_last_use
     updated = time.monotonic()
     assert move_lane(product, "preview-2", second)[0] == 200
     record_property("seconds to update where one copy fits", round(time.monotonic() - updated))
-    # A version that fails its check leaves the one before it in place.
+    # The one before it comes back after a version that fails its check, and after one that Docker cannot start.
     status, failed = move_lane(product, "preview-2", website_without_listener())
     assert (status, failed["outcome"]) == (422, "check failed"), failed
+    assert awake(product) == {"testing", "preview-2"}
+    unstartable = f"{WEBSITE_A}-unstartable"
+    on_scratch(f"docker build -q --network none -t {unstartable} -", given=f'FROM {WEBSITE_A}\nENTRYPOINT ["/missing"]\n')
+    assert move_lane(product, "preview-2", unstartable)[0] >= 400
     assert server_answering(web_address_of(product, "preview-2")) == server_answering(web_address_of(product, "testing"))
     assert awake(product) == {"testing", "preview-2"}
     record_property("room at the end", room(product))

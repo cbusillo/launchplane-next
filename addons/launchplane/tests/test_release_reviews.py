@@ -217,6 +217,9 @@ class TestReleaseReviews(HttpCase):
         transaction_patch = patch.object(RequestStore, "transaction", transaction)
         transaction_patch.start()
         cast(type[TestCase], cls).addClassCleanup(transaction_patch.stop)
+        restart_patch = patch.object(BedLanes, "start_old_copy", return_value=[])
+        restart_patch.start()
+        cast(type[TestCase], cls).addClassCleanup(restart_patch.stop)
         cls.client = cls._user("release-client")
         cls.other = cls._user("release-other")
         cls.product = records(cls.env, Product).create(

@@ -240,14 +240,12 @@ def is_looked_at(host: ContainerHost, proxy: Proxy, lane: tuple[str, str]) -> bo
     return lane in lane_visits(log, routes.lanes_by_public_host()) or has_open_page(host, web_address_of(*lane), routes)
 
 
-# A new version takes the place of the old one where both do not fit.
-def stop_old_copy(store: RequestStore, host: ContainerHost, witness: Witness) -> None:
+# Whether a new version takes the place of the old one, because both do not fit.
+def takes_its_place(store: RequestStore, host: ContainerHost, generation: str) -> bool:
     room = host.room_for_previews()
     with store.transaction() as env:
-        row = records(env, MoveRequest).search([("generation", "=", witness.generation)], limit=1)
-        lane, need = (str(row.product), str(row.lane)), memory_needed(store, row, room)
-    if lane in room.awake and need > room.free:
-        host.stop_web(*lane, witness)
+        row = records(env, MoveRequest).search([("generation", "=", generation)], limit=1)
+        return memory_needed(store, row, room) > room.free
 
 
 # A site may have grown since the previews beside it started. While one of them is being changed, its two versions count for both.

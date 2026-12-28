@@ -1995,14 +1995,6 @@ class ContainerHost:
     def stop_part(self, container: str, by: Witness = NOBODY) -> None:
         self.stop(container, RETIRE_GRACE_SECONDS, by)
 
-    def stop_web(self, product: str, lane: str, by: Witness = NOBODY) -> None:
-        with attempting(f"Stopping the site of {product}/{lane}", self.address):
-            marks = [f"{PRODUCT_LABEL}={product}", f"{LANE_LABEL}={lane}"]
-            running: list[Container] = self.client.containers.list(ignore_removed=True, filters={"label": marks})
-        for container in running:
-            if is_web(container):
-                self.stop_part(str(container.name), by)
-
     def stop_database(self, container: str) -> None:
         self.stop(container, DATABASE_STOP_GRACE_SECONDS)
 
