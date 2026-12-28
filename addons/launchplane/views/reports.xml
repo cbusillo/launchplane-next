@@ -12,11 +12,11 @@
                     <field name="site_review" invisible="1"/>
                     <field name="site_decide" invisible="1"/>
                     <field name="site_release" groups="base.group_system" invisible="1"/>
-                    <field name="site_release_busy" groups="base.group_system" invisible="1"/>
+                    <field name="site_release_busy" invisible="1"/>
                     <field name="site_release_kept" groups="base.group_system" invisible="1"/>
                     <field name="site_release_cancel" groups="base.group_system" invisible="1"/>
                     <field name="site_release_state" groups="base.group_system" invisible="1"/>
-                    <field name="site_release_request" groups="base.group_system" invisible="1"/>
+                    <field name="site_release_request" invisible="1"/>
                     <div class="d-flex flex-wrap align-items-center gap-2 mb-2">
                         <h1 class="mb-0"><field name="display_name" class="mb-0"/></h1>
                         <field name="site_now" groups="base.group_system" widget="badge" invisible="not site_now"

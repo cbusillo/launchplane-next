@@ -284,7 +284,7 @@ To ask to release a product, include `"release_changes":"What changed since prod
 
 Under the Director's standing acceptance the answer is the release itself: one request on production, from the ask until the build is live. It waits there until Launchplane has read both servers and recorded the acceptance, and nothing on production changes before that. Until then it holds up no other work. It is refused while other work waits or runs on production. If anything else changes production while it waits, it ends and says so. When the Client must decide, the answer is a request on testing that holds the question, because a Client has up to 24 hours and production must stay free for other work. The release starts with its own request when they accept.
 
-Under **Release hours** on the Client’s contact card, an administrator can set a business-hours calendar and time zone or choose **Any time**. Clear one choice to select the other. The setting applies to all of the Client’s products.
+Under **Release hours** on the Client’s contact card, an administrator can set a business-hours calendar and time zone or choose **Any time**. Clear one choice to select the other. Without a time zone, Eastern applies. The setting applies to all of the Client’s products.
 
 The review reads the contact card when it opens. The same rules apply to websites and Odoo products.
 

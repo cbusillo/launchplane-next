@@ -8,7 +8,7 @@ from launchplane.record import RELEASE_HELD, Refused, Stands, Verdict
 
 from .people import has_group, is_director_client
 from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, PRODUCTION_USES
-from .requests import MoveRequest, records
+from .requests import MoveRequest, client_zone, records
 
 
 class ReleaseReview(models.Model):
@@ -128,7 +128,7 @@ class ReleaseReview(models.Model):
         calendar = client["launchplane_release_calendar_id"]
         if self.production_use == PRELAUNCH or self.temporary_hotfix or self.release_now or not calendar:
             return now
-        local = now.astimezone(ZoneInfo(client["tz"] or "UTC"))
+        local = now.astimezone(ZoneInfo(client_zone(client)))
         horizon = local + timedelta(days=15)
         opening = now
         # noinspection PyProtectedMember
