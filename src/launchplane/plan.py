@@ -1061,9 +1061,16 @@ def retire_data(lane: LaneReading, data: DataSet, *, prelaunch: bool) -> Action 
     return SetAside(data.data_set, data.generation if isinstance(data.generation, str) else None)
 
 
+def running_database_set_aside(lane: LaneReading) -> str | None:
+    databases = (database for found in lane.data_sets if found.set_aside for database in found.databases)
+    return next((database.container for database in databases if database.state != InstanceState.STOPPED), None)
+
+
 def remaining_data_step(judged: Judgement, *, prelaunch: bool, delete_all: bool) -> Action | Stop | None:
     if delete_all and (left := deletable_data(judged)) is not None:
         return DeleteDataSet(left, automatic=True)
+    if delete_all and (database := running_database_set_aside(judged.lane)) is not None:
+        return StopDatabase(database)
     steps = (retire_data(judged.lane, kept, prelaunch=prelaunch) for kept in judged.lane.data_sets)
     return next(filter(None, steps), None)
 

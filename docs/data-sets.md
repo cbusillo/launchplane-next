@@ -123,7 +123,7 @@ If a testing refresh cannot safely retire displaced data, the failed request nam
 
 ## Retiring a lane with data
 
-When a pull request closes, retiring its preview also deletes the preview's data. If the pull request reopens, its preview starts from a new copy. Data that was set aside, or that has a part twice, stays and is listed in `kept_data_sets`.
+When a pull request closes, retiring its preview also deletes the preview's data. If the pull request reopens after that, its preview starts from a new copy. Data that was set aside stays with its database stopped. Data that has a part twice, or that Launchplane can't tie to this product's registration, stays as it is. What stays is listed in `kept_data_sets`.
 
 A retire someone asks for removes the route, then the background services, then the instances, then the logins no container holds. It keeps the lane's data sets and lists them in `kept_data_sets`. To delete one, name it:
 

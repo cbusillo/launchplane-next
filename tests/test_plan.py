@@ -56,6 +56,7 @@ from launchplane.steps import (
     StartProxy,
     StartStopped,
     Stop,
+    StopDatabase,
     Switch,
     Switched,
     TooLate,
@@ -785,6 +786,9 @@ def test_a_closed_preview_loses_all_its_data_except_what_was_set_aside_or_has_a_
 
     assert step(D1, copy) == DeleteDataSet(copy, automatic=True)
     assert step(D1) == DeleteDataSet(D1, automatic=True)
+    assert step() == StopDatabase("database-d3")
+    stopped = kept[0].databases[0].model_copy(update={"state": InstanceState.STOPPED})
+    kept = (kept[0].model_copy(update={"databases": (stopped,)}), kept[1])
     finished = step()
     assert isinstance(finished, Done) and finished.answer.kept_data_sets == ["d3", "d4"]
 

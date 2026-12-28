@@ -186,7 +186,8 @@ class BedLanes(Lanes):
         delete_all_data: bool = False,
     ) -> RetireResult:
         if lane != "production":
-            delete_all_data = delete_all_data or self.store.is_closed_preview(witness.generation)
+            if self.store.is_closed_preview(witness.generation):
+                delete_all_data = self.store.owns_lane(witness.generation, self.read(Scope(lane=(product, lane))))
             return super().retire(product, lane, delete_data_set, witness, delete_all_data=delete_all_data)
         if delete_data_set is not None:
             raise Stopped("Production retirement always keeps the data.")
