@@ -6,11 +6,13 @@ from launchplane.act import Status
 from launchplane.instance import (
     DataSet,
     HostNetwork,
+    InstanceState,
     Reading,
     RunningBackgroundService,
     RunningInstance,
 )
 from launchplane.judge import Condition, Finding, Judgement, Kind, Shown, Standing, WebAddressJudged, Work
+from launchplane.plan import left_for_a_move
 from launchplane.record import Kept
 from launchplane.record import Request as KeptRequest
 
@@ -31,6 +33,7 @@ class LaneAnswer(BaseModel):
     problems: list[str]
     release_under_way: list[str]
     left_unfinished: list[str]
+    unfit: list[str] = []
     parts: dict[str, Standing]
 
 
@@ -47,6 +50,18 @@ class RunningAnswer(HostInventory):
     lanes: list[LaneAnswer]
     requests: list[Kept]
     cancels: list[KeptRequest]
+
+
+def unfit_to_serve(judged: Judgement) -> list[str]:
+    serving = judged.lane.active
+    if serving is None:
+        return []
+    set_aside = {instance.container for instance in judged.lane.instances if instance.state is InstanceState.STOPPED}
+    return [
+        finding.sentence
+        for finding in left_for_a_move(judged, serving)
+        if finding.kind is not Kind.PAGE_NOT_CHECKED and finding.subject not in set_aside - {serving.container}
+    ]
 
 
 def lane_answer(judged: Judgement) -> LaneAnswer:
@@ -66,6 +81,7 @@ def lane_answer(judged: Judgement) -> LaneAnswer:
         ],
         release_under_way=judged.shown_as(Shown.UNDER_WAY),
         left_unfinished=judged.shown_as(Shown.LEFT_UNFINISHED),
+        unfit=unfit_to_serve(judged),
         parts=dict(judged.parts),
     )
 

@@ -503,20 +503,20 @@ class TestDecisions(TransactionCase):
     def test_a_message_that_looks_like_a_secret_is_refused_with_the_reason(self) -> None:
         leaked = f"Authorization: Bearer {invented_token(42)}"
         for user in (self.director, self.agent):
-            with self.subTest(user=user["name"]), TestCase.assertRaisesRegex(self, UserError, "looks like it contains a secret"):
+            with self.subTest(user=user["name"]), TestCase.assertRaisesRegex(self, UserError, "looks like it has a secret"):
                 self._write(self.question, leaked, user)
-        with TestCase.assertRaisesRegex(self, UserError, "looks like it contains a secret"):
+        with TestCase.assertRaisesRegex(self, UserError, "looks like it has a secret"):
             self.decisions.create({"question_id": self.question.id, "reading": leaked, "turn_id": self._capture("Fine.")[0].id})
-        with TestCase.assertRaisesRegex(self, UserError, "looks like it contains a secret"):
+        with TestCase.assertRaisesRegex(self, UserError, "looks like it has a secret"):
             self.questions.create(self._question_values(why=leaked))
         quoted = f'Set it in the config:\napi_key = "{invented_generic_key()}"'
         choices = [CHOICES[0], {"label": "Keep both", "outcome": quoted}]
-        with TestCase.assertRaisesRegex(self, UserError, "looks like it contains a secret"):
+        with TestCase.assertRaisesRegex(self, UserError, "looks like it has a secret"):
             self.questions.create(self._question_values(choices=choices))
         hidden_link = Markup('<p>See <a href="https://relay.westline-logistics.net/webhooks/%s">the hook</a></p>') % invented_token(
             36
         )
-        with TestCase.assertRaisesRegex(self, UserError, "looks like it contains a secret"):
+        with TestCase.assertRaisesRegex(self, UserError, "looks like it has a secret"):
             self._write(self.question, hidden_link)  # pyright: ignore[reportArgumentType]
         self.assertFalse(self.question.sudo()["message_ids"].filtered_domain([("message_type", "=", "comment")]))
         self.assertFalse(records(self.env, decisions.Turn).sudo().search([("question_id", "=", self.question.id)]))
@@ -638,7 +638,7 @@ class TestDecisions(TransactionCase):
         for reason in ("  ", None):
             with self.subTest(reason=reason), TestCase.assertRaises(self, UserError):
                 self.question.withdraw(reason)
-        with TestCase.assertRaisesRegex(self, UserError, "looks like it contains a secret"):
+        with TestCase.assertRaisesRegex(self, UserError, "looks like it has a secret"):
             self.question.withdraw(f"Authorization: Bearer {invented_token(42)}")
         self.assertEqual(self._waiting_on(self.question), "you")
         self._press(self.question, "action_choose", 0)
@@ -649,7 +649,7 @@ class TestDecisions(TransactionCase):
 
     def test_a_page_opened_before_the_withdrawal_cannot_record_an_answer(self) -> None:
         self.question.withdraw("Settled in chat.")
-        with TestCase.assertRaisesRegex(self, UserError, "withdrew this question"):
+        with TestCase.assertRaisesRegex(self, UserError, "Withdrawn"):
             self._press(self.question, "action_choose", 0)
         self.assertEqual(self._waiting_on(self.question), "withdrawn")
         self.assertFalse(self.question["current_id"])

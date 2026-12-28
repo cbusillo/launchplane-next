@@ -1,30 +1,38 @@
 import base64
 import hashlib
 import json
+from functools import partial
 from pathlib import Path
+from typing import Any
+from uuid import uuid4
 
 import httpx2
 import pytest
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
 from githubkit import GitHub
 
 from launchplane.git_host import (
     Change,
-    MergeFixture,
+    GitHostError,
     MergeHost,
     MergeReadiness,
     MergeRefused,
-    merge_fixture,
+    NoMergeKey,
+    RepositoryIdentity,
+    merge_client,
+    merge_host,
+    repository_numbers,
+    review_host,
 )
 
-FIXTURE = MergeFixture.model_validate(
-    {
-        "product": "bed-site",
-        "repository": "fixture/site",
-        "repository_id": 42,
-    }
-)
+FIXTURE = RepositoryIdentity(repository="fixture/site", repository_id=42)
 REPOSITORY = f"/repos/{FIXTURE.repository}"
 BASE = "a" * 40
+
+
+def merge_setting(allowed: bool) -> httpx2.Response:
+    return httpx2.Response(200, json={"data": {"repository": {"mergeCommitAllowed": allowed}}})
 
 
 @pytest.mark.parametrize(
@@ -57,55 +65,154 @@ def test_write_rechecks_the_change_target_and_base_before_sending(target: str, d
         )
 
     with GitHub(transport=httpx2.MockTransport(respond)) as client, pytest.raises(MergeRefused, match=reason):
-        MergeHost(client, FIXTURE).merge(change)
+        MergeHost(client, FIXTURE).confirm_change(change)
     assert calls == ["GET"]
 
 
-def test_a_bed_reads_its_configured_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    (tmp_path / "fixture.json").write_text(FIXTURE.model_dump_json())
-    monkeypatch.setenv("LAUNCHPLANE_MERGE_FIXTURE_DIRECTORY", str(tmp_path))
-    monkeypatch.delenv("PLATFORM_INSTANCE", raising=False)
-    assert merge_fixture() == FIXTURE
-
-
 @pytest.mark.parametrize(
-    ("name", "identity", "allowed"),
+    ("name", "identity", "merge_commits", "allowed"),
     (
-        (FIXTURE.repository.upper(), FIXTURE.repository_id, True),
-        (FIXTURE.repository, FIXTURE.repository_id + 1, False),
-        ("other/site", FIXTURE.repository_id, False),
+        (FIXTURE.repository.upper(), FIXTURE.repository_id, True, True),
+        (FIXTURE.repository, FIXTURE.repository_id + 1, True, False),
+        ("other/site", FIXTURE.repository_id, True, False),
+        (FIXTURE.repository, FIXTURE.repository_id, False, False),
     ),
 )
-def test_fixture_scope_checks_repository_name_and_id(name: str, identity: int, allowed: bool) -> None:
+def test_fixture_scope_checks_repository_name_id_and_merge_commits(
+    name: str, identity: int, merge_commits: bool, allowed: bool
+) -> None:
     fixture = {
         "id": FIXTURE.repository_id,
         "full_name": FIXTURE.repository,
         "node_id": "fixture",
         "default_branch": "main",
         "fork": False,
-        "allow_merge_commit": True,
     }
     scope = {"total_count": 1, "repositories": [{"id": identity, "full_name": name}]}
 
     def respond(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path == "/graphql":
+            return merge_setting(merge_commits)
         answer = scope if request.url.path == "/installation/repositories" else fixture
         return httpx2.Response(200, json=answer)
 
     with GitHub(transport=httpx2.MockTransport(respond)) as client:
         host = MergeHost(client, FIXTURE)
         if allowed:
-            host.require_fixture_scope()
+            host.require_own_repository()
         else:
             with pytest.raises(MergeRefused):
-                host.require_fixture_scope()
+                host.require_own_repository()
 
 
-def test_production_refuses_a_configured_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    (tmp_path / "fixture.json").write_text(FIXTURE.model_dump_json())
-    monkeypatch.setenv("LAUNCHPLANE_MERGE_FIXTURE_DIRECTORY", str(tmp_path))
+@pytest.fixture
+def merge_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    (tmp_path / "private-key.pem").write_bytes(key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()))
+    (tmp_path / "app-id").write_text(str(uuid4().int % 10**9))
+    (tmp_path / "installation-id").write_text("12")
+    monkeypatch.setattr("launchplane.git_host.MERGE_CREDENTIAL", tmp_path)
+    monkeypatch.setenv("LAUNCHPLANE_READER_DIRECTORY", str(tmp_path))
     monkeypatch.setenv("PLATFORM_INSTANCE", "prod")
-    with pytest.raises(MergeRefused, match="only on the bed"):
-        merge_fixture()
+    return tmp_path
+
+
+@pytest.mark.usefixtures("merge_app")
+@pytest.mark.parametrize("installed", [True, False])
+def test_a_merge_asks_for_one_repository_and_never_for_workflow_access(installed: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    grants: list[dict[str, Any]] = []
+    refusal = {"message": "The repository is not accessible to the installation.", "documentation_url": "https://docs.github.com"}
+    repository = {
+        "id": FIXTURE.repository_id,
+        "full_name": FIXTURE.repository,
+        "node_id": "fixture",
+        "default_branch": "main",
+        "fork": False,
+    }
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path.endswith("/access_tokens"):
+            grants.append(json.loads(request.content))
+            granted = {"token": "short-lived", "expires_at": "2099-01-01T00:00:00Z"}
+            return httpx2.Response(201, json=granted) if installed else httpx2.Response(422, json=refusal)
+        if request.url.path == "/graphql":
+            return merge_setting(True)
+        scope = {"total_count": 1, "repositories": [repository]}
+        return httpx2.Response(200, json=scope if request.url.path == "/installation/repositories" else repository)
+
+    monkeypatch.setattr("launchplane.git_host.GitHub", partial(GitHub, transport=httpx2.MockTransport(respond)))
+    if installed:
+        with merge_host(FIXTURE.repository) as host:
+            assert (host.identity, host.target) == (FIXTURE, "main")
+    else:
+        with pytest.raises(MergeRefused, match=f"can't reach {FIXTURE.repository}"):
+            merge_host(FIXTURE.repository).__enter__()
+    if installed:
+        with merge_host(FIXTURE.repository, "inspect"):
+            assert "write" not in grants.pop()["permissions"].values()
+    [grant] = grants
+    assert grant["repositories"] == ["site"]
+    assert {name for name, level in grant["permissions"].items() if level == "write"} == {"contents", "pull_requests"}
+    assert "workflows" not in grant["permissions"]
+
+
+@pytest.mark.parametrize(("instance", "own"), [("prod", "private-key.pem"), ("", "installation-token")])
+def test_each_install_ignores_the_other_kinds_merge_credential(
+    instance: str, own: str, merge_app: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PLATFORM_INSTANCE", instance)
+    (merge_app / "installation-token").write_text("short-lived")
+    assert merge_client(FIXTURE.repository, "merge")
+    (merge_app / own).unlink()
+    with pytest.raises(NoMergeKey):
+        merge_client(FIXTURE.repository, "merge")
+
+
+@pytest.mark.usefixtures("merge_app")
+def test_a_renamed_repository_keeps_its_number_and_a_missing_one_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    grants: list[dict[str, Any]] = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        path = request.url.path
+        if path.endswith("/access_tokens"):
+            grants.append(json.loads(request.content))
+            return httpx2.Response(201, json={"token": "short-lived", "expires_at": "2099-01-01T00:00:00Z"})
+        if path == "/repos/fixture/old-site":
+            return httpx2.Response(301, headers={"Location": "https://api.github.com/repositories/42"})
+        assert request.headers["Authorization"] == "token short-lived"
+        found = path in ("/repositories/42", REPOSITORY)
+        return httpx2.Response(200, json={"id": 42}) if found else httpx2.Response(404, json={"message": "Not Found"})
+
+    monkeypatch.setattr("launchplane.git_host.GitHub", partial(GitHub, transport=httpx2.MockTransport(respond)))
+    assert repository_numbers([FIXTURE.repository, "fixture/old-site"]) == {FIXTURE.repository: 42, "fixture/old-site": 42}
+    with pytest.raises(MergeRefused, match="fixture/gone"):
+        repository_numbers([FIXTURE.repository, "fixture/gone"])
+    assert all(grant == {"permissions": {"metadata": "read"}} for grant in grants)
+
+
+def test_a_review_reads_its_repository_with_the_read_only_app_and_keeps_its_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    repository = {"full_name": FIXTURE.repository, "id": FIXTURE.repository_id}
+    asked: list[tuple[str, bool]] = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        assert request.method == "GET"
+        if request.url.path == REPOSITORY:
+            return httpx2.Response(200, json=repository)
+        return httpx2.Response(200, json={"number": 1, "base": {"repo": {"id": 43}}, "head": {"sha": BASE}, "body": "Note"})
+
+    def read_only(name: str, *, events: bool = False) -> GitHub[Any]:
+        asked.append((name, events))
+        return GitHub(transport=httpx2.MockTransport(respond), http_cache=False)
+
+    monkeypatch.setattr("launchplane.git_host.reader", read_only)
+    with review_host(FIXTURE.repository) as host:
+        assert host.identity.repository_id == FIXTURE.repository_id
+    with pytest.raises(GitHostError, match="different change"), review_host(FIXTURE.repository, FIXTURE.repository_id) as host:
+        host.review_body(1, BASE)
+    assert set(asked) == {(FIXTURE.repository, True)}
+    repository["full_name"] = "fixture/renamed"
+    with pytest.raises(MergeRefused, match="fixture/renamed"), review_host(FIXTURE.repository):
+        pytest.fail("A renamed repository opened a review.")
 
 
 @pytest.mark.parametrize(
@@ -186,6 +293,130 @@ def test_classic_protection_requires_strict_checks_and_no_pull_request_bypass(
                 host.rules(BASE)
 
 
+ACTIONS = 15368
+
+
+def check(name: str, conclusion: str | None = "SUCCESS", app: int | None = ACTIONS) -> dict[str, object]:
+    return {"name": name, "conclusion": conclusion, "checkSuite": {"app": {"databaseId": app} if app else None}}
+
+
+@pytest.mark.parametrize(
+    ("reported", "summary", "passed"),
+    (
+        ([check("build"), check("security"), check("optional", "SKIPPED")], "SUCCESS", True),
+        ([check("build"), {"name": "security", "state": "SUCCESS"}], "SUCCESS", False),
+        ([check("build")], "SUCCESS", False),
+        ([check("security")], "SUCCESS", False),
+        ([], "SUCCESS", False),
+        ([check("build"), check("security", None)], "SUCCESS", False),
+        ([check("build"), check("security", "FAILURE")], "SUCCESS", False),
+        ([check("build"), check("security", "SKIPPED")], "SUCCESS", False),
+        ([check("build"), check("security", "NEUTRAL")], "SUCCESS", False),
+        ([check("build"), check("build", "SKIPPED"), check("security")], "SUCCESS", False),
+        ([check("build"), check("security", app=7)], "SUCCESS", False),
+        ([check("build"), check("security", app=None)], "SUCCESS", False),
+        ([check("build"), check("security"), check("optional", "FAILURE")], "FAILURE", False),
+        ([check("build"), check("security"), check("optional", None)], "PENDING", False),
+        (None, "", False),
+    ),
+)
+def test_a_green_summary_passes_only_when_every_required_check_ran_and_succeeded(
+    reported: list[dict[str, object]] | None, summary: str, passed: bool
+) -> None:
+    with GitHub(transport=httpx2.MockTransport(partial(answer_checks, reported, summary))) as client:
+        assert MergeHost(client, FIXTURE).checks_passed(BLOCKED) is passed
+
+
+@pytest.mark.parametrize("last", ["SUCCESS", "SKIPPED"])
+def test_a_required_check_on_a_later_page_is_read(last: str) -> None:
+    respond = partial(answer_checks, [check("build")], "SUCCESS", later=[check("security", last)])
+    with GitHub(transport=httpx2.MockTransport(respond)) as client:
+        assert MergeHost(client, FIXTURE).checks_passed(BLOCKED) is (last == "SUCCESS")
+
+
+@pytest.mark.parametrize("app", [None, -1])
+def test_a_required_check_from_any_source_can_be_a_commit_status(app: int | None) -> None:
+    respond = partial(answer_checks, [check("build"), {"name": "security", "state": "SUCCESS"}], "SUCCESS", app=app)
+    with GitHub(transport=httpx2.MockTransport(respond)) as client:
+        assert MergeHost(client, FIXTURE).checks_passed(BLOCKED)
+
+
+BLOCKED = Change(42, "Fixture", "main", BASE, "b" * 40, "open", MergeReadiness.REQUIREMENTS, "c" * 40, False, "main")
+
+
+# Classic protection requires "build" and a ruleset requires "security".
+def answer_checks(
+    reported: list[dict[str, object]] | None,
+    summary: str,
+    request: httpx2.Request,
+    *,
+    later: list[dict[str, object]] | None = None,
+    app: int | None = ACTIONS,
+) -> httpx2.Response:
+    if request.url.path == "/graphql":
+        asked = json.loads(request.content)["variables"]
+        assert asked["head"] == BLOCKED.head
+        first = "cursor" not in asked
+        page = {"hasNextPage": bool(first and later), "endCursor": "next"}
+        contexts = {"pageInfo": page, "nodes": reported if first else later}
+        rollup = None if reported is None else {"state": summary, "contexts": contexts}
+        return httpx2.Response(200, json={"data": {"repository": {"object": {"statusCheckRollup": rollup}}}})
+    answers: dict[str, object] = {
+        "/branches/main": {"protection": {"required_status_checks": {"checks": [{"context": "build", "app_id": ACTIONS}]}}},
+        "/rules/branches/main": [
+            {"type": "update"},
+            {
+                "type": "required_status_checks",
+                "parameters": {"required_status_checks": [{"context": "security", "integration_id": app}]},
+            },
+        ],
+    }
+    return httpx2.Response(200, json=answers[request.url.path.removeprefix(REPOSITORY)])
+
+
+@pytest.mark.parametrize(
+    ("decision", "pending", "events", "approved_by", "waits"),
+    (
+        (None, 0, [], [], False),
+        ("APPROVED", 0, [], ["owner"], False),
+        ("REVIEW_REQUIRED", 0, [], [], True),
+        ("CHANGES_REQUESTED", 0, [], [], True),
+        (None, 1, [], [], True),
+        (None, 0, ["Requested"], ["owner"], False),
+        (None, 0, ["Requested"], [], True),
+        (None, 0, ["Requested"], ["someone-else"], True),
+        (None, 0, ["Requested", "RequestRemoved"], [], False),
+        (None, 0, ["Requested", "RequestRemoved", "Requested"], [], True),
+    ),
+)
+def test_a_change_waits_until_everyone_asked_to_review_it_approves(
+    decision: str | None, pending: int, events: list[str], approved_by: list[str], waits: bool
+) -> None:
+    pull = {
+        "headRefOid": BLOCKED.head,
+        "reviewDecision": decision,
+        "reviewRequests": {"totalCount": pending},
+        "latestOpinionatedReviews": {"nodes": [{"state": "APPROVED", "author": {"login": person}} for person in approved_by]},
+        "timelineItems": {
+            "nodes": [{"__typename": f"Review{event}Event", "requestedReviewer": {"login": "owner"}} for event in events]
+        },
+    }
+
+    def respond(_request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, json={"data": {"repository": {"pullRequest": pull}}})
+
+    with GitHub(transport=httpx2.MockTransport(respond)) as client:
+        assert MergeHost(client, FIXTURE).waiting_for_review(BLOCKED) is waits
+
+
+def test_a_review_read_for_another_head_is_no_answer() -> None:
+    def respond(_request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, json={"data": {"repository": {"pullRequest": {"headRefOid": "d" * 40}}}})
+
+    with GitHub(transport=httpx2.MockTransport(respond)) as client, pytest.raises(GitHostError):
+        MergeHost(client, FIXTURE).waiting_for_review(BLOCKED)
+
+
 def test_fixture_scope_rejects_an_installation_token_for_multiple_repositories() -> None:
     fixture = {"id": FIXTURE.repository_id, "full_name": FIXTURE.repository, "default_branch": "main"}
     other = {"id": 43, "full_name": "other/site"}
@@ -198,9 +429,9 @@ def test_fixture_scope_rejects_an_installation_token_for_multiple_repositories()
 
     with (
         GitHub(transport=httpx2.MockTransport(respond)) as client,
-        pytest.raises(MergeRefused, match="scoped to this fixture repository alone"),
+        pytest.raises(MergeRefused, match="repository alone"),
     ):
-        MergeHost(client, FIXTURE).require_fixture_scope()
+        MergeHost(client, FIXTURE).require_own_repository()
 
 
 @pytest.mark.parametrize(
@@ -230,9 +461,11 @@ def test_cleanup_only_removes_the_landed_tip_in_its_own_repository(source: int, 
         if request.url.path == "/installation/repositories":
             return httpx2.Response(200, json={"total_count": 1, "repositories": [repository]})
         if request.url.path == REPOSITORY:
-            return httpx2.Response(200, json=repository | {"fork": False, "allow_merge_commit": True})
+            return httpx2.Response(200, json=repository | {"fork": False})
         if request.method == "GET":
             return httpx2.Response(200, json={"object": {"sha": tip}})
+        if "input" not in json.loads(request.content)["variables"]:
+            return merge_setting(True)
         mutation = json.loads(request.content)["variables"]["input"]
         assert mutation["repositoryId"] == repository["node_id"]
         (update,) = mutation["refUpdates"]
@@ -280,6 +513,9 @@ def test_only_the_prs_own_file_changes_survive_a_base_update() -> None:
     with GitHub(transport=httpx2.MockTransport(respond)) as client:
         host = MergeHost(client, FIXTURE)
         assert host.same_change(BASE, head, newer, rebased)
+        assert not host.changes_workflows(BASE, head)
+        files[rebased] = [after, unrelated, blob(".github/workflows/build.yml", b"on: push")]
+        assert host.changes_workflows(newer, rebased)
         for changed in (
             blob("file", b"new \n"),
             blob("file", b"new\0"),

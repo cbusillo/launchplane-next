@@ -94,8 +94,17 @@ class TestPreviewIdle(TransactionCase):
                 self.store, host, proxy, str(self.product.name), self.lane, Witness(generation=str(pause.generation))
             )
 
+    def test_a_preview_move_routes_the_address_people_can_open(self) -> None:
+        self.product.preview_address = "https://idle-preview.example"
+        lanes = BedLanes(Mock(), Mock(), self.store)
+        target = LaneBuild(product=str(self.product.name), lane=self.lane, build="fixture-build")
+        with patch.object(lanes, "preview_lane"), patch.object(lanes, "new_preview") as opened:
+            lanes.move(target, "generation", 1)
+        self.assertEqual(opened.call_args.args[0].public_host, "pr-7.idle-preview.example")
+
     def test_one_unavailable_pause_admission_leaves_other_previews_working(self) -> None:
-        host = Mock()
+        host, proxy = Mock(), Mock()
+        proxy.read.return_value = ProxySeen(True, True)
         product = str(self.product.name)
         visit = (self.cutoff - timedelta(minutes=1)).isoformat()
         lanes = {self.lane, "preview-8"}
@@ -103,7 +112,7 @@ class TestPreviewIdle(TransactionCase):
             json.dumps({"RequestHost": web_address_of(product, lane), "StartUTC": visit}) for lane in sorted(lanes)
         )
         with patch.object(preview_idle, "queue_idle_pause", side_effect=[RecordError("Database interruption"), None]) as queue:
-            preview_idle.queue_host_pauses(Event(), host, self.store, {(product, lane) for lane in lanes}, self.cutoff)
+            preview_idle.queue_host_pauses(Event(), host, proxy, self.store, {(product, lane) for lane in lanes}, self.cutoff)
         self.assertEqual({call.args[2] for call in queue.call_args_list}, lanes)
 
     def test_waking_an_idle_preview_uses_maintenance_without_replacing_the_lane(self) -> None:
@@ -200,7 +209,6 @@ class TestPreviewIdle(TransactionCase):
         route = LaneRoute(LoadedRoute(part.container, RouteStatus.ENABLED), None)
         reading = LaneReading(product, self.lane, route, (part,))
         awake = preview_idle.preview_comment(self.env, self.product.ids[0], source, link, reading)
-        self.assertFalse(awake.paused)
         self.assertEqual(awake.build, part.build)
 
         pause.stands = Stands.DONE
@@ -208,8 +216,7 @@ class TestPreviewIdle(TransactionCase):
         stopped = part.model_copy(update={"state": InstanceState.STOPPED})
         reading = LaneReading(product, self.lane, route, (stopped,))
         paused = preview_idle.preview_comment(self.env, self.product.ids[0], source, link, reading)
-        self.assertTrue(paused.paused)
-        self.assertEqual(paused.build, awake.build)
+        self.assertEqual(paused, awake)
         asked = Asked(product=product, lane=self.lane, work=Work.MOVE, run=1)
         with cast(TestCase, self).assertRaises(PreviewPaused) as current:
             check_event(self.env, self.product, asked, Publication(1, 1, build), reading, move.browse())

@@ -210,6 +210,7 @@ class Website:
             received = self.received()
         lost = told_sent - received.keys()
         assert not lost, f"{len(lost)} visitors were told their form was sent, and it never arrived."
+        assert not self.forms.unanswered, f"{len(self.forms.unanswered)} visitors got no answer to their form."
         assert latest in told_sent
         assert received[latest] == key
         report = {
@@ -314,6 +315,8 @@ def exercise_settings(base: str) -> None:
 ADDRESS = "form.example.invalid"
 OLD, FRONT, INGRESS = "old-web", "old-front", "old-ingress"
 REGISTRY_IMAGE = "registry:2"
+TAKEOVER_BASE = "python:3.14-alpine"
+TAKEOVER_IMAGES = (TAKEOVER_BASE, REGISTRY_IMAGE, TRAEFIK_IMAGE, BACK_SOON_PAGE.image)
 OLD_ROUTES = f"""
 tls: {{stores: {{default: {{defaultCertificate: {{certFile: /old/cert.pem, keyFile: /old/key.pem}}}}}}}}
 http:
@@ -462,9 +465,10 @@ def public_page_is_wrong() -> Any:  # noqa: ANN401 the type of a patch is privat
 
 def exercise_takeover(base: str) -> None:
     client = docker.DockerClient(base_url="unix:///var/run/docker.sock")
-    for image in (base, REGISTRY_IMAGE, TRAEFIK_IMAGE, BACK_SOON_PAGE.image):
-        client.images.pull(image)
     host = ContainerHost(client, "/var/run/docker.sock")
+    for image in TAKEOVER_IMAGES:
+        if not host.images.has_image(image):
+            client.images.pull(image)
     proxy = TraefikProxy(host, direct_origin="https://127.0.0.1")
     gateway = str(client.networks.get("bridge").attrs["IPAM"]["Config"][0]["Gateway"])
     with (
@@ -533,7 +537,7 @@ def exercise_takeover(base: str) -> None:
                 assert moved.outcome is Outcome.SWITCHED, moved
                 site.check_forms(build, "operator")
         site.check_forms("one", "operator")
-        assert not site.forms.told_failed + site.forms.unanswered
+        assert not site.forms.told_failed
         print(json.dumps({"served by": site.forms.served_by}), flush=True)  # noqa: T201
 
 

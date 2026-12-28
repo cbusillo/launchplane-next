@@ -4,10 +4,14 @@
         <field name="model">launchplane.release.start</field>
         <field name="arch" type="xml">
             <form>
-                <p invisible="blocked"><field name="next_step"/></p>
+                <p invisible="blocked or not next_step"><field name="next_step"/></p>
                 <p role="status" invisible="not blocked"><field name="blocked"/></p>
+                <p invisible="blocked or not lacks_hours">No release hours are set, so it goes live right away.
+                    <button name="action_hours" type="object" string="Set hours" class="btn-link p-0"/></p>
+                <field name="asks_client" invisible="1"/>
                 <footer>
-                    <button name="action_start" type="object" string="Release" class="btn-primary" invisible="blocked"/>
+                    <button name="action_start" type="object" string="Release" class="btn-primary" invisible="blocked or asks_client"/>
+                    <button name="action_start" type="object" string="Ask" class="btn-primary" invisible="blocked or not asks_client"/>
                     <button special="cancel" string="Cancel" class="btn-secondary" invisible="blocked"/>
                     <button special="cancel" string="Close" class="btn-secondary" invisible="not blocked"/>
                 </footer>
@@ -22,7 +26,7 @@
             <xpath expr="//header" position="inside">
                 <field name="release_next_id" groups="base.group_system" invisible="1"/>
                 <field name="release_unsettled" groups="base.group_system" invisible="1"/>
-                <button name="action_follow_release" type="object" string="Follow the update" class="btn-primary"
+                <button name="action_follow_release" type="object" string="Next step" class="btn-primary"
                         groups="base.group_system" invisible="not release_next_id"/>
             </xpath>
         </field>

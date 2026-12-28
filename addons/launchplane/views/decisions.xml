@@ -74,7 +74,7 @@
         <field name="domain">[('waiting_on', '=', 'you')]</field>
         <field name="path">launchplane-needs-you</field>
         <field name="context">{"launchplane_key_reminders": True}</field>
-        <field name="help" type="html"><p class="o_view_nocontent_smiling_face">No questions need a reply</p></field>
+        <field name="help" type="html"><p class="o_view_nocontent_smiling_face">Nothing needs you</p></field>
     </record>
     <record id="action_with_a_seat" model="ir.actions.act_window">
         <field name="name">With a seat</field>

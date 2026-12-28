@@ -37,17 +37,11 @@ function recoveryAction(env, { params }) {
     const actions = useService("action");
     const key = crypto.randomUUID();
     const cancel = _t("Cancel");
-    const live = params.live
-        ? _t("The %s is live now.", params.live)
-        : _t("Launchplane can't tell which version is live.");
-    const maintenance = _t("Site offline. Visitors see the maintenance page.");
-    const current = params.maintenance ? maintenance : live;
 
     function showError(message, code) {
         const title = code === "cancel_too_late"
-            ? _t("Too late to stop")
-            : params.decision === "stop" ? _t("Could not stop going back")
-                : params.decision === "retry" ? _t("Could not start retry") : _t("Could not start production request");
+            ? _t("Too late")
+            : params.decision === "stop" ? _t("Couldn't stop") : _t("Couldn't start");
         dialogs.add(AlertDialog, {
             title,
             body: message,
@@ -76,88 +70,88 @@ function recoveryAction(env, { params }) {
             });
             result = await reply.json();
         } catch {
-            showError(_t("Launchplane could not confirm the answer. Try again to check this same request."));
+            showError(_t("No answer. Try again."));
             return false;
         }
         if (!reply.ok) {
             showError(
-                result.error || _t("Launchplane refused the request. Reload this page."),
+                result.error || _t("Refused. Reload the page."),
                 result.code,
             );
             return result.code === "cancel_too_late";
         }
-        const reload = () => { void actions.doAction("soft_reload"); };
-        if (params.decision === "retry") {
-            dialogs.add(AlertDialog, {
-                title: _t("Trying %s again", params.target),
-                body: result.message,
-                confirmLabel: _t("Close"),
-                confirm: reload,
-                dismiss: reload,
-            });
-        } else {
-            reload();
-        }
+        void actions.doAction("soft_reload");
         return true;
     }
 
     if (params.decision === "hotfix") {
-        const propose = _t("This puts the %s live before the client approves it.", params.target);
-        const check = _t("Launchplane tests this version on a copy of today's data before opening it.");
+        const live = params.live ? _t("Replaces the %s.", params.live) : params.maintenance ? "" : _t("Live version unknown.");
         dialogs.add(HotfixDialog, {
             title: _t("Start hotfix?"),
-            body: params.maintenance ? `${current} ${propose}\n\n${check}` : `${current} ${propose}`,
+            body: [_t("Puts the %s live before the Client approves it.", params.target), live, params.offline].filter(Boolean).join(" "),
             held: Boolean(params["hold_revision"]),
             submit,
         });
     } else if (params.decision === "rollback") {
-        const check = params.copy_data
-            ? _t("Launchplane tests the %s on a copy of today's data first. Your current data is kept.", params.target)
-            : _t("Launchplane tests the %s first.", params.target);
-        const visitors = params.bot
-            ? _t("The bot will be offline during the switch.")
-            : _t("Visitors will see “Back soon” during the switch.");
+        const data = params.copy_data ? _t("Today's data stays.") : "";
         dialogs.add(ConfirmationDialog, {
             title: _t("Go back to the %s?", params.target),
-            body: _t("Replace the %s with the %s? %s %s", params.live, params.target, check, visitors),
+            body: [_t("Replaces the %s.", params.live), data, params.offline].filter(Boolean).join(" "),
             confirm: submit,
-            confirmLabel: _t("Go back to the %s", params.target),
+            confirmLabel: _t("Go back"),
             cancel: () => {},
             cancelLabel: cancel,
         });
     } else if (params.decision === "retry") {
         dialogs.add(ConfirmationDialog, {
             title: _t("Try %s again?", params.target),
-            body: _t("Launchplane will check %s again and keep the current data.", params.target),
+            body: _t("Checks %s again. Today's data stays.", params.target),
             confirm: submit,
-            confirmLabel: _t("Try %s again", params.target),
+            confirmLabel: _t("Try again"),
             cancel: () => {},
             cancelLabel: cancel,
         });
     } else {
         dialogs.add(ConfirmationDialog, {
-            title: _t("Stop going back"),
-            body: `${current}\n${_t("Going back to the %s.", params.target)}\n\n${_t(
-                "If you stop in time, the current version and today’s data stay in place."
-            )}`,
+            title: _t("Stop going back to the %s?", params.target),
+            body: _t("If it isn't too late, the current version stays."),
             confirm: submit,
-            confirmLabel: _t("Stop going back"),
+            confirmLabel: _t("Stop"),
             cancel: () => {},
-            cancelLabel: cancel,
+            cancelLabel: _t("Keep going"),
         });
     }
 }
 
 const REFRESH_EVERY = 30_000;
 const LOOK_AGAIN_AFTER = 30 * 60_000;
+const RELEASE_FIELDS = ["site_release", "site_release_line", "site_release_kept", "site_release_changes", "site_release_request", "site_release_cancel", "site_release_state", "site_release_busy"];
+
+function siteState({ site_running, site_review, site_work }) {
+    return [site_running, site_review, site_work].join();
+}
 
 class WorkForm extends FormController {
+    async onRootLoaded() {
+        await super.onRootLoaded();
+        this.keepUpdate?.();
+    }
+
     async onPagerUpdate(params) {
+        this.buttonWorking = false;
         await super.onPagerUpdate(params);
         this.reloadSite();
     }
 
+    // Odoo turns the buttons back on after its own reload. A refresh in between would replace that reload and leave them off.
+    async beforeExecuteActionButton(clickParams) {
+        const proceed = await super.beforeExecuteActionButton(clickParams);
+        this.buttonWorking = proceed !== false;
+        return proceed;
+    }
+
     async afterExecuteActionButton(clickParams) {
+        this.buttonWorking = false;
         await super.afterExecuteActionButton(clickParams);
         this.reloadSite();
     }
@@ -182,16 +176,71 @@ class WorkForm extends FormController {
             update = asked;
             let values;
             try {
-                [values] = await orm.silent.read("launchplane.product", [id], ["site_update", "site_update_seen", "site_update_request"], {
+                [values] = await orm.silent.read("launchplane.product", [id], ["site_update", "site_update_seen", "site_update_again", "site_update_left", "site_update_request", "site_update_check"], {
                     context: { site_update_reading: id },
                 });
             } catch {
-                values = { site_update: _t("Launchplane can't tell if a new version is ready. Reload this page."), site_update_seen: false, site_update_request: 0 };
+                values = { site_update: _t("Can't check for a new version."), site_update_seen: false, site_update_again: false, site_update_left: false, site_update_request: 0, site_update_check: false };
             }
             if (update === asked) {
                 delete values.id;
                 asked.values = values;
                 show(id, values);
+            }
+        };
+        let releaseReads = 0;
+        let closing;
+        // While a window is open the box and the list hold still. Both are read again as soon as it closes.
+        const waitForWindow = () => {
+            if (!document.querySelector(".o_dialog")) {
+                return false;
+            }
+            clearTimeout(closing);
+            closing = setTimeout(() => waitForWindow() || refresh(), 250);
+            return true;
+        };
+        // The list keeps to the box's reading. After a new step only the servers can say which version is running.
+        const showStep = (id, release) => {
+            const { site_now, site_release_line, site_release_request, site_running, site_updates } = this.model.root.data;
+            const rows = site_updates?.records || [];
+            const showState = (number, site_state) => rows.find((row) => row.resId === number)?._applyValues({ site_state });
+            if (release.site_release_request === site_release_request && release.site_release_line !== site_release_line) {
+                showState(site_running, false);
+                show(id, { site_running: 0, site_live: "" });
+            }
+            if (!release.site_release_busy && site_now === "Updating") {
+                show(id, { site_now: false });
+            }
+            showState(release.site_release_request, release.site_release_state);
+        };
+        // The records answer first. The rest of the page waits for the servers.
+        const showRelease = async (id) => {
+            if (!RELEASE_FIELDS.every((name) => name in this.model.root.data)) {
+                return;
+            }
+            const reading = ++releaseReads;
+            const [release] = await orm.silent.read("launchplane.product", [id], RELEASE_FIELDS);
+            if (reading !== releaseReads || waitForWindow()) {
+                return;
+            }
+            delete release.id;
+            // Only a fresh reading of the server can say which version still runs.
+            release.site_release_kept = false;
+            const { site_release_request, site_release_busy } = this.model.root.data;
+            showStep(id, release);
+            // The other lines still tell the last step. The servers answer for them next.
+            if (release.site_release_request !== site_release_request || release.site_release_busy !== site_release_busy) {
+                update = {};
+                show(id, { site_update: "", site_update_seen: false, site_update_again: false, site_update_left: false, site_update_request: 0, site_update_check: false });
+                show(id, { site_progress: "" });
+            }
+            show(id, release);
+        };
+        // Closing a window makes Odoo read the form again, without the answer about a new version.
+        this.keepUpdate = () => {
+            const { data, resId } = this.model.root;
+            if (update.id === resId && (update.state === null || update.state === siteState(data))) {
+                show(resId, update.values);
             }
         };
         const refreshSite = async (id) => {
@@ -201,23 +250,26 @@ class WorkForm extends FormController {
                     const [{ site_check }] = await orm.silent.read("launchplane.product", [id], ["site_check"]);
                     show(id, { site_check, site_unread: false });
                 }
-                if (this.model.root !== asked) {
+                if (this.model.root !== asked || this.buttonWorking) {
                     return;
                 }
-                if (document.querySelector(".o_dialog")) {
+                if (waitForWindow()) {
                     show(id, { site_now: false });
                     return;
                 }
+                const reading = ++releaseReads;
                 await this.model.load({ context: { ...asked.context, site_reading: id } });
+                if (reading !== releaseReads) {
+                    void showRelease(id).catch(() => {});
+                }
             } catch {
-                show(id, { site_unread: _t("This page could not refresh. It keeps trying.") });
+                show(id, { site_unread: _t("Couldn't refresh. Retrying.") });
                 return;
             }
             if (!("site_update" in this.model.root.data)) {
                 return;
             }
-            const { site_running, site_review, site_work } = this.model.root.data;
-            const state = [site_running, site_review, site_work].join();
+            const state = siteState(this.model.root.data);
             update.state ??= state;
             if (update.id !== id || update.state !== state) {
                 void lookForUpdate(id, state);
@@ -228,7 +280,7 @@ class WorkForm extends FormController {
         };
         const refresh = useDebounced(async () => {
             const record = this.model.root;
-            if (document.hidden) {
+            if (document.hidden || this.buttonWorking) {
                 return;
             }
             if (record.resModel === "launchplane.product") {
@@ -250,7 +302,13 @@ class WorkForm extends FormController {
             }
             unsubscribe = bus.subscribe("launchplane.progress", (ids) => {
                 const record = this.model.root;
-                const current = record.resModel === "launchplane.request" ? [record.resId] : record.data["site_updates"]?.resIds || [];
+                const { data, resId } = record;
+                const site = record.resModel === "launchplane.product";
+                // An answer from a Client starts a request this page has not seen.
+                if (site && !document.hidden && (data["site_release_busy"] || ids.includes(data["site_release_request"]))) {
+                    void showRelease(resId).catch(() => {});
+                }
+                const current = site ? [...(data["site_updates"]?.resIds || []), data["site_release_request"]] : [resId];
                 if (current.some((id) => ids.includes(id))) {
                     refresh();
                 }
@@ -260,6 +318,7 @@ class WorkForm extends FormController {
         });
         onWillDestroy(() => {
             unsubscribe?.();
+            clearTimeout(closing);
             clearInterval(timer);
         });
     }

@@ -227,14 +227,3 @@ def serves_data_of(baseline: MoveRequest, pair: DataSet | None) -> bool:
     if RequestStore.production_switch(baseline, Stands.REPLACED):
         return took_writes_of(baseline, pair)
     return pair is not None and RequestStore.checked_data(baseline) == pair.data_set
-
-
-def clear_unpublished_copy(host: ContainerHost, lane: LaneReading, original: str, generation: str) -> None:
-    serving = lane.active
-    if not is_loaded_as_written(lane.route) or serving is None or serving.container != original or not serving.data_set:
-        raise NeedsOperator("Confirm the original production instance is serving before clearing the unused release copy.")
-    copies = [pair for pair in lane.data_sets if pair.generation == generation]
-    if any(not pair.release_copy or pair.copy_of != serving.data_set or pair.data_set == serving.data_set for pair in copies):
-        raise NeedsOperator("Could not identify the unused release copy on production.")
-    for pair in copies:
-        host.delete_data_set(pair, automatic=True)

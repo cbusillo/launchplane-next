@@ -213,7 +213,7 @@ class Lane(models.Model):
         for lane in self:
             data = facts.get(lane["product_id"].id, DataHealth(held=False, status="", backup_age=""))
             testing = lane["lane"] == "testing"
-            lane.staff_testing = "Staff testing" if data.held and testing else False
+            lane.staff_testing = "On hold" if data.held and testing else False
             lane.backup_status = (data.status or False) if testing else False
             lane.last_backup = (data.backup_age or False) if testing else False
 

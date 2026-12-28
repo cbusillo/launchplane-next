@@ -25,7 +25,7 @@ class InvitationBackup:
     registration: int
     product: str
     build: str
-    data_set: str
+    testing_settings: str
     snapshot: Snapshot | None
     invited_at: datetime
 
@@ -122,7 +122,6 @@ class VerifiedBackup:
     snapshot: Snapshot
     receipt_id: int
     received_at: datetime | None
-    testing: tuple[str, str] | None
 
 
 class Backup(models.Model):
@@ -137,8 +136,6 @@ class Backup(models.Model):
     captured_at = fields.Datetime(required=True)
     received_at = fields.Datetime(required=True)
     checked_at = fields.Datetime()
-    testing_build = fields.Char()
-    testing_data_set = fields.Char()
     replica_problem = fields.Char()
     restore_failed = fields.Boolean()
     _replica = models.Constraint("unique(product_id, snapshot, guid)", "This replica is already recorded.")
@@ -156,17 +153,17 @@ def verified_backups(rows: Backup, found: list[Snapshot]) -> list[VerifiedBackup
             and copy.created.replace(tzinfo=None) == row.captured_at
             and BackupFacts.model_validate(row["facts"]) == copy.facts
         ):
-            testing = (str(row.testing_build), str(row.testing_data_set)) if row.testing_build and row.testing_data_set else None
             received = row.received_at
-            verified.append(VerifiedBackup(copy, row["id"], received if isinstance(received, datetime) else None, testing))
+            verified.append(VerifiedBackup(copy, row["id"], received if isinstance(received, datetime) else None))
     return verified
 
 
-def tested_backup(verified: list[VerifiedBackup], build: str, data_set: str, at: datetime) -> Snapshot | None:
-    return next(
-        (backup.snapshot for backup in verified if backup.testing == (build, data_set) and not backup.snapshot.needs_refresh_at(at)),
-        None,
-    )
+def recorded_snapshot(row: Backup) -> Snapshot | None:
+    captured = row.captured_at
+    if not isinstance(captured, datetime) or not row.snapshot or not row.guid:
+        return None
+    facts = BackupFacts.model_validate(row["facts"])
+    return Snapshot(str(row.snapshot), str(row.guid), captured.replace(tzinfo=UTC), facts, received=True)
 
 
 def receipt(product: int, snapshot: Snapshot) -> dict[str, object]:

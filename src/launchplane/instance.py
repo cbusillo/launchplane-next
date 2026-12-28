@@ -23,6 +23,7 @@ DEFAULT_HTTP_PORT: Final = 80
 DEFAULT_EVENTS_PORT: Final = 8072
 PREVIEW: Final = re.compile(r"preview-([1-9][0-9]*)")
 SITE_LANE_VARIABLE: Final = "PLATFORM_INSTANCE"
+LAUNCHPLANE_ORIGIN_VARIABLE: Final = "LAUNCHPLANE_ORIGIN"
 
 
 def site_lane(lane: str) -> str:
@@ -393,6 +394,10 @@ class ProxySeen:
 
     def sends_visitors_to(self) -> dict[str, str]:
         return {name: route.container for name, route in self.enabled_routes()}
+
+    def lanes_by_public_host(self) -> dict[str, tuple[str, str]]:
+        named = ((self.route_of(address).public_host, lane_at_address(address)) for address in self.written)
+        return {host: lane for host, lane in named if host and lane}
 
 
 def web_address_of(product: str, lane: str) -> str:

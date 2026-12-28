@@ -149,6 +149,7 @@ One judgement is made of a lane from one reading of it, what the product's descr
 | `in_maintenance` | The web address serves the back-soon page and the old site's writers have stopped. See [maintenance](maintenance.md). |
 | `in_maintenance_since` | When the route was written. This is `null` until maintenance is confirmed. |
 | `problems`, `release_under_way`, `left_unfinished` | The sentences of the findings shown as `conflicting`, `wrong` or `could not be read`, as `under way`, and as `left unfinished`. |
+| `unfit` | What is wrong with the instance receiving visitors, its data set, its background service or its route. A version is ready to release only when Testing has none. |
 
 A finding is `shown` one of five ways:
 

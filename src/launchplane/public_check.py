@@ -12,7 +12,7 @@ from aiohttp import ClientError, ClientResponse, ClientSession, ClientTimeout, D
 from aiohttp.abc import ResolveResult
 
 from launchplane.down_alert import Outcome as Outcome
-from launchplane.instance import DNS_NAME, LANE_DOMAIN
+from launchplane.instance import DNS_NAME, LANE_DOMAIN, PREVIEW
 from launchplane.proxy import (
     BACK_SOON_BODY,
     access_refused,
@@ -25,7 +25,7 @@ from launchplane.proxy import (
 )
 
 REFERENCE: Final = "https://www.google.com/generate_204"
-SITE_UNREACHABLE: Final = "Site unreachable"
+SITE_UNREACHABLE: Final = "No answer"
 CHECK_SECONDS: Final = 5
 SWEEP_SECONDS: Final = 20
 PARALLEL_CHECKS: Final = 8
@@ -73,6 +73,11 @@ def lane_public_host(address: str | None) -> str | None:
         return None
     host = public_url(address).hostname
     return host if host and not host.endswith(f".{LANE_DOMAIN}") else None
+
+
+def public_preview_host(address: str | None, lane: str) -> str | None:
+    parent, number = lane_public_host(address), PREVIEW.fullmatch(lane)
+    return f"pr-{number[1]}.{parent}" if parent and number else None
 
 
 def globally_routed(host: str) -> bool:

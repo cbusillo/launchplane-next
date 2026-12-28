@@ -16,12 +16,12 @@ class Contact(models.Model):
     external_ids_count = fields.Integer(groups=CONTACT_ID_GROUPS)
     launchplane_private_notes = fields.Text(string="Private notes", groups="launchplane.group_director", copy=False)
     launchplane_release_calendar_id = fields.Many2one(
-        "resource.calendar", string="Business hours for releases", groups="base.group_system", ondelete="restrict", copy=False
+        "resource.calendar", string="Business hours", groups="base.group_system", ondelete="restrict", copy=False
     )
-    launchplane_release_any_time = fields.Boolean(string="Release any time", groups="base.group_system", copy=False)
+    launchplane_release_any_time = fields.Boolean(string="Any time", groups="base.group_system", copy=False)
     _release_hours = models.Constraint(
         "CHECK (NOT launchplane_release_any_time OR launchplane_release_calendar_id IS NULL)",
-        "Choose either business hours or Release any time. Clear the other setting first.",
+        "Choose business hours or Any time, not both.",
     )
 
     @api.model

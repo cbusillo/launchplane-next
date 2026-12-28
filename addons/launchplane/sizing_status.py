@@ -32,7 +32,7 @@ _lt = LazyTranslate(__name__)
 def request_restart(product: Product, workers: int | None, memory_mib: int | None) -> int:
     env, name = product.env, str(product.name)
     if not is_director(env):
-        raise AccessError(_lt("Only the Director can restart the production website."))
+        raise AccessError(_lt("Only the Director can do this."))
     if (workers is None) != (memory_mib is None):
         raise UserError(_lt("Choose both the HTTP worker count and web memory in MiB, or leave both unchanged."))
     try:
@@ -49,7 +49,7 @@ def request_restart(product: Product, workers: int | None, memory_mib: int | Non
         active.write({"needs_operator": False, "waiting_for": False, "retry_at": False})
         return active.ids[0]
     if active or not try_lane_turn(env, name, "production"):
-        raise UserError(_lt("The site is busy with another change. Try again when it finishes."))
+        raise UserError(_lt("Another change is running. Try again after it."))
     row = requests.create(
         {
             "product": name,

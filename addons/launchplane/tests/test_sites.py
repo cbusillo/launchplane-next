@@ -82,7 +82,13 @@ class TestSites(TransactionCase):
         self.assertEqual(site.site_updates.ids, job.ids)
         self.assertTrue({"site_check", "site_keys", "public_address", "testing_address"}.isdisjoint(site.fields_get()))
         self.assertFalse(site.site_return or site.site_retry or site.site_refresh or site.site_backup)
-        for action in (site.action_pause, site.action_resume, site.action_refresh, job.with_user(self.client).action_back):
+        for action in (
+            site.action_pause,
+            site.action_resume,
+            site.action_end_testing_hold,
+            site.action_refresh,
+            job.with_user(self.client).action_back,
+        ):
             with cast(TestCase, self).assertRaises(AccessError):
                 action()
 
@@ -212,6 +218,27 @@ class TestSites(TransactionCase):
             response.get_json.return_value = {"error": "held"}
             with cast(TestCase, self).assertRaises(UserError):
                 self.site.action_refresh()
+
+    def test_the_site_page_shows_each_hold_and_the_director_ends_it_there(self) -> None:
+        set_testing_hold = import_module("odoo.addons.launchplane.store").set_testing_hold
+        site = self.site.with_user(self.admin)
+
+        def shown() -> tuple[str, str]:
+            site.invalidate_recordset(["site_hold", "site_testing_hold"])
+            row = site.read(["site_hold", "site_testing_hold"])[0]
+            return row["site_hold"] or "", row["site_testing_hold"] or ""
+
+        with patch.multiple(self.recovery, request=True, signed_in_director=lambda: True):
+            self.assertEqual(shown(), ("", ""))
+            site.action_pause()
+            self.assertIn(self.admin["name"], shown()[0])
+            self.assertFalse(shown()[1])
+            set_testing_hold(self.env(user=self.admin.ids[0]), site, True)
+            site.action_resume()
+            self.assertFalse(shown()[0])
+            self.assertIn(self.admin["name"], shown()[1])
+            site.action_end_testing_hold()
+            self.assertEqual(shown(), ("", ""))
 
     def test_home_does_not_attribute_another_servers_missing_report_to_the_guest(self) -> None:
         home = import_module("odoo.addons.launchplane.home")
@@ -365,11 +392,14 @@ class TestSites(TransactionCase):
         self.assertNotIn(self.recovery.SITE_OFFLINE, self.sites.recovery_values(reading)["site_progress"])
         job.release_pause_observed_at = self.now - timedelta(minutes=5)
         self.assertNotEqual(self.recovery.restart_stage(job), closed)
-        stopped = MagicMock(wait_reason="The lane worker is stopped.", overdue=False, next_actor="Control administrator")
+        stopped = MagicMock(
+            wait_reason="The lane worker is stopped.", error=False, overdue=False, next_actor="Control administrator"
+        )
         for paused in (False, self.now):
             stopped.release_pause_observed_at = paused
-            self.assertIn(stopped.wait_reason, self.recovery.restart_stage(stopped))
-            self.assertEqual(self.recovery.restart_stage(stopped) == stopped.wait_reason, not paused)
+            stage = self.recovery.restart_stage(stopped)
+            self.assertIn(stopped.wait_reason, stage)
+            self.assertEqual("Back soon" in stage, bool(paused))
 
     def test_restarts_are_listed_for_the_director_and_a_check_from_before_one_is_not_current(self) -> None:
         site: Any = self._live_odoo_site()
@@ -494,7 +524,7 @@ class TestSites(TransactionCase):
             return {name.removeprefix("default_"): text for name, text in context.items()}
 
         shown = opened(reading.model_dump(mode="json"))
-        self.assertIn(self.recovery.eastern(started, show_date=True), shown["hour"])
+        self.assertIn(self.recovery.eastern(started), shown["hour"])
         self.assertNotIn("day", shown)
         self.assertTrue(shown["worst"] and shown["before"])
         whole = opened(reading.model_copy(update={"since": now - timedelta(days=2)}).model_dump(mode="json"))
@@ -519,10 +549,11 @@ class TestSites(TransactionCase):
 
         full = answer(requests=80, slow=80, elapsed=290_000, slow_elapsed=290_000)
         heavy = answer(requests=80, slow=1, elapsed=9_000, slow_elapsed=5_000)
-        self.assertIn("More power can help", full)
-        self.assertNotIn("More power can help", heavy)
+        self.assertNotEqual(full, heavy)
+        self.assertIn("Resize can help", full)
+        self.assertNotIn("Resize can help", heavy)
         calm = answer(requests=80)
-        self.assertIn("fine", calm)
-        self.assertNotIn("fine", answer(requests=80, server_errors=80))
-        self.assertIn("Restart", answer())
-        self.assertNotIn("Restart", answer(unreadable=80))
+        self.assertIn("Fine", calm)
+        self.assertNotIn("Fine", answer(requests=80, server_errors=80))
+        self.assertIn("restart", answer())
+        self.assertNotIn("restart", answer(unreadable=80))

@@ -81,6 +81,7 @@ COMMAND_HISTORY_PREFIX: Final = " Of its commands for the lane's parts, "
 ATTEMPTED: Final = {
     Work.MOVE: "The move of {lane} of {product} to {build}",
     Work.REFRESH: "Refreshing testing data for {product}",
+    Work.CHECK: "Checking {build} of {product} on fresh data",
     Work.RETIRE: "Retiring {lane} of {product}",
     Work.BEGIN_MAINTENANCE: "Putting into maintenance {lane} of {product}",
     Work.END_MAINTENANCE: "Taking out of maintenance {lane} of {product}",

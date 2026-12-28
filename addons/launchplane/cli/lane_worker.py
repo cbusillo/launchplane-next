@@ -97,8 +97,9 @@ class LaneWorker(Command):
     @staticmethod
     def serve(database: str, cancelled: Event | None = None) -> bool:
         if TYPE_CHECKING:
+            from ..assistant_waits import run_assistant_looks
             from ..boundary import process_secrets
-            from ..event_intake import run_housekeeping, run_wakes
+            from ..event_intake import run_housekeeping, run_testing_updates, run_wakes
             from ..executor import running_executor
             from ..home import run_public_checks
             from ..hosts import discover_hosts
@@ -106,8 +107,9 @@ class LaneWorker(Command):
             from ..self_move import BedLanes
             from ..store import RequestStore
         else:
+            from odoo.addons.launchplane.assistant_waits import run_assistant_looks
             from odoo.addons.launchplane.boundary import process_secrets
-            from odoo.addons.launchplane.event_intake import run_housekeeping, run_wakes
+            from odoo.addons.launchplane.event_intake import run_housekeeping, run_testing_updates, run_wakes
             from odoo.addons.launchplane.executor import running_executor
             from odoo.addons.launchplane.home import run_public_checks
             from odoo.addons.launchplane.hosts import discover_hosts
@@ -125,17 +127,20 @@ class LaneWorker(Command):
         cancelled = cancelled or stopping_requested()
         with running_executor(), ExitStack() as shutdown, ExitStack() as stop_workers:
             stopped = Event()
-            processors = (
+            processors: tuple[Thread, ...] = (
                 Thread(target=run_wakes, args=(registry, stopped), name="source-events", daemon=True),
                 Thread(target=run_housekeeping, args=(registry, stopped), name="housekeeping", daemon=True),
             )
-            background: tuple[Thread, ...] = processors
+            background = processors
             if os.getenv("LAUNCHPLANE_PRIVATE_WORKER_CHECK") != "1":
                 public_checks = Thread(target=run_public_checks, args=(registry, stopped), name="public-checks", daemon=True)
                 private_settings = Thread(
                     target=serve_private_settings, args=(registry, stopped), name="private-settings", daemon=True
                 )
-                background = (*processors, public_checks, private_settings)
+                testing_updates = Thread(target=run_testing_updates, args=(registry, stopped), name="testing-updates", daemon=True)
+                assistant_looks = Thread(target=run_assistant_looks, args=(registry, stopped), name="assistant-looks", daemon=True)
+                processors = (*processors, testing_updates)
+                background = (*processors, public_checks, private_settings, assistant_looks)
             start_processors(background, stopped, shutdown)
             workers: dict[int | None, list[Thread]] = {}
             credentials: dict[tuple[int | None, Path], tuple[int, int, int, int] | None] = {}

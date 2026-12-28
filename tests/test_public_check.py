@@ -11,7 +11,16 @@ from aiohttp import ClientConnectorCertificateError, ClientResponse, ClientSessi
 from aiohttp.abc import ResolveResult
 
 from launchplane.proxy import BACK_SOON_BODY
-from launchplane.public_check import REFERENCE, Outcome, PublicAddressError, PublicResolver, Target, check_products
+from launchplane.public_check import (
+    REFERENCE,
+    SITE_UNREACHABLE,
+    Outcome,
+    PublicAddressError,
+    PublicResolver,
+    Target,
+    check_products,
+    public_preview_host,
+)
 
 SITE = "https://example.com"
 OTHER_SITE = "https://example.org"
@@ -60,7 +69,7 @@ def run_checks(
 @pytest.mark.parametrize("failure", [TimeoutError(), socket.gaierror(socket.EAI_NONAME, "no address")])
 def test_transport_failure_uses_an_independent_reference_even_for_one_product(failure: Exception) -> None:
     targets = {1: Target(SITE, "/")}
-    assert run_checks({SITE: failure, REFERENCE: Page(204)}, targets) == {1: (Outcome.DOWN, "Site unreachable")}
+    assert run_checks({SITE: failure, REFERENCE: Page(204)}, targets) == {1: (Outcome.DOWN, SITE_UNREACHABLE)}
     assert run_checks({SITE: failure, REFERENCE: TimeoutError()}, targets) == {1: (Outcome.STUCK, "Internet check unavailable")}
 
 
@@ -90,8 +99,8 @@ def test_shared_product_outage_stays_red_and_http_failure_does_not_need_a_refere
     targets = {1: Target(SITE, "/"), 2: Target(OTHER_SITE, "/")}
     pages = {SITE: TimeoutError(), OTHER_SITE: TimeoutError(), REFERENCE: Page(204)}
     assert run_checks(pages, targets, later_reference=Page(204)) == {
-        1: (Outcome.DOWN, "Site unreachable"),
-        2: (Outcome.DOWN, "Site unreachable"),
+        1: (Outcome.DOWN, SITE_UNREACHABLE),
+        2: (Outcome.DOWN, SITE_UNREACHABLE),
     }
     assert run_checks({SITE: Page(503), REFERENCE: TimeoutError()}, {1: targets[1]}) == {1: (Outcome.DOWN, "Site returned HTTP 503")}
 
@@ -176,3 +185,15 @@ def test_mixed_dns_answer_refuses_the_entire_destination(private: str) -> None:
             await PublicResolver().resolve("example.com", 443)
 
     asyncio.run(resolve())
+
+
+@pytest.mark.parametrize(
+    ("address", "lane", "expected"),
+    [
+        ("https://shop-preview.example.com", "preview-7", "pr-7.shop-preview.example.com"),
+        ("https://shop-preview.example.com", "testing", None),
+        (None, "preview-7", None),
+    ],
+)
+def test_a_preview_answers_under_its_products_own_address(address: str | None, lane: str, expected: str | None) -> None:
+    assert public_preview_host(address, lane) == expected

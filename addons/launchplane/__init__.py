@@ -1,6 +1,10 @@
 from . import (
+    assistant_answers,
+    assistant_waits,
     backups,
     client,
+    client_bar,
+    client_email,
     contacts,
     controllers,
     decisions,
@@ -14,6 +18,7 @@ from . import (
     preview_idle,
     production_secrets,
     recovery,
+    release_box,
     release_reviews,
     release_start,
     report_links,
@@ -28,8 +33,12 @@ from . import (
 from .boundary import install
 
 __all__ = [
+    "assistant_answers",
+    "assistant_waits",
     "backups",
     "client",
+    "client_bar",
+    "client_email",
     "contacts",
     "controllers",
     "decisions",
@@ -44,6 +53,7 @@ __all__ = [
     "preview_idle",
     "production_secrets",
     "recovery",
+    "release_box",
     "release_reviews",
     "release_start",
     "report_links",

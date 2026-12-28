@@ -42,15 +42,13 @@ def ticket(reply: dict[str, Any], field: str) -> dict[str, Any]:
     return cast(dict[str, Any], value)
 
 
-def form(session: requests.Session, path: str, action: str, *, build: str = "") -> dict[str, str]:
+def form(session: requests.Session, path: str, action: str) -> dict[str, str]:
     reply = session.get(f"{LAUNCHPLANE_URL}{path}", timeout=30)
     reply.raise_for_status()
     page = html.document_fromstring(reply.content)
     matches = [node for node in page.forms if node.get("action") == action]
     if not matches:
         raise RuntimeError(f"Launchplane did not show the form for {action}.")
-    if build and not any(build in row.text_content() for row in matches[0].iterancestors("article", "div")):
-        raise RuntimeError("The release review did not show the expected build.")
     values = {str(name): str(value) for name, value in matches[0].form_values()}
     if not values.get("csrf_token"):
         raise RuntimeError("The review form did not identify this browser session.")
@@ -100,7 +98,7 @@ class JourneyAPI:
             self.images.add(build)
         return oid(answer.get("id"))
 
-    def wait(self, step: str, number: int, *, storage: Callable[[], None] | None = None, timeout: float = 600) -> dict[str, Any]:
+    def wait(self, step: str, number: int, *, timeout: float = 600) -> dict[str, Any]:
         started = monotonic()
         prior = None
         while monotonic() < started + timeout:
@@ -118,15 +116,41 @@ class JourneyAPI:
             if phase[0] in {"failed", "cancelled", "replaced"}:
                 self.receipt.record(step, body, started=started)
                 raise RuntimeError(f"{step} ended as {phase[0]}. See the receipt.")
-            if storage:
-                storage()
             sleep(2)
         raise TimeoutError(f"Launchplane did not finish {step} in {timeout:g} seconds.")
+
+    def await_testing(self, product: str, run: int) -> dict[str, Any]:
+        deadline = monotonic() + 300
+        while monotonic() < deadline:
+            self.guard()
+            reply = self.reader.get(f"{LAUNCHPLANE_URL}/requests", timeout=30)
+            reply.raise_for_status()
+            rows = [row for group in reply.json().values() for row in group]
+            found = [
+                oid(row["id"]) for row in rows if (row["product"], row["lane"], str(row["run"])) == (product, "testing", str(run))
+            ]
+            if found:
+                return self.wait("Testing follows main", max(found))
+            sleep(5)
+        reason = "Testing did not take the merged build by itself."
+        raise TimeoutError(reason)
 
     def request_release(self, product: str, run: int, description: str, source: str) -> int:
         return self.admit(
             "request release", product, "testing", "move", {"run": run, "release_changes": description, "release_source": source}
         )
+
+    # The request on Testing can finish while the version is still being checked on fresh data.
+    def await_review(self, number: int) -> int:
+        deadline = monotonic() + 900
+        while monotonic() < deadline:
+            opened = ticket(self.wait("tested release review", number), "release_review")
+            if review := opened.get("review"):
+                return oid(review)
+            if check := opened.get("check"):
+                self.wait("check on fresh data", oid(check), timeout=900)
+            sleep(5)
+        raise TimeoutError("The version did not pass on fresh data in time for its review.")
 
     def prepare_change(self, product: str, number: int) -> int:
         page = f"/products/{product}/changes/{number}"
@@ -178,7 +202,11 @@ class JourneyAPI:
 
     def accept(self, review: int, build: str) -> int:
         action = f"/release-reviews/{review}/decision"
-        values = form(self.client, "/release-reviews", action, build=build)
+        shown = self.client.get(f"{LAUNCHPLANE_URL}/release-reviews/{review}", timeout=30)
+        shown.raise_for_status()
+        if build not in shown.text:
+            raise RuntimeError("The release review did not show the expected build.")
+        values = form(self.client, f"/release-reviews/{review}/accept", action)
         status, reply = self.post(action, {"csrf_token": values["csrf_token"], "decision": "accept"}, client=True)
         if status != 202 or reply.get("decision") != "accept":
             raise RuntimeError("The Client decision did not queue the release. See the receipt.")

@@ -27,7 +27,7 @@ from tests.bed import (
     resolve_bed_clients,
 )
 from tests.bed_odoo import retire_with_its_data
-from tests.journey_api import JourneyAPI, Receipt, oid, ticket
+from tests.journey_api import JourneyAPI, Receipt, oid
 from tests.journey_git import FixtureGit, wait_for
 from tests.journey_host import BedHost
 from tests.journey_records import clear, clear_merge, hold_fixture, merge_is_clear, register, stage_merge
@@ -97,9 +97,9 @@ def move(api: JourneyAPI, name: str, lane: str, run: int) -> dict[str, Any]:
     return api.wait(f"{lane} move", number)
 
 
-def refresh(api: JourneyAPI, name: str, bed: BedHost) -> dict[str, Any]:
+def refresh(api: JourneyAPI, name: str) -> dict[str, Any]:
     number = api.admit("testing restore", name, "testing", "refresh", {})
-    return api.wait("testing restored from production", number, storage=bed.verify_archives)
+    return api.wait("testing restored from production", number)
 
 
 def witness(
@@ -139,7 +139,7 @@ def witness(
 
 
 def production(api: JourneyAPI, bed: BedHost, number: int) -> dict[str, Any]:
-    moved = api.wait("production switch", number, storage=bed.verify_archives)
+    moved = api.wait("production switch", number)
     if moved.get("outcome") != "switched":
         raise RuntimeError("Launchplane did not confirm a full production switch.")
 
@@ -181,8 +181,7 @@ def release_tested(
     api: JourneyAPI, bed: BedHost, name: str, run: int, *, build: str, changes: str, source: str
 ) -> tuple[int, dict[str, Any]]:
     release = api.request_release(name, run, changes, source)
-    review = ticket(api.wait("tested release review", release, storage=bed.verify_archives), "release_review")
-    accepted = api.accept(oid(review.get("review")), build)
+    accepted = api.accept(api.await_review(release), build)
     active = production(api, bed, accepted)
     if active["build"] != build:
         raise RuntimeError("The site did not switch to the Client-accepted digest.")
@@ -192,20 +191,17 @@ def release_tested(
 def exercise(
     api: JourneyAPI, git: FixtureGit, bed: BedHost, name: str, description: dict[str, Any], source: str, *, odoo: bool
 ) -> None:
-    start, wanted = f"{name}-before", f"{name}-after"
+    start, wanted, entered = f"{name}-before", f"{name}-after", f"{name}-entered-on-testing"
     outside = f"https://{bed.name}.{bed.settings['guest_domain']}"
     path = str(description["health_path"])
     _, _, baseline = published_change(git, "baseline", start, odoo=odoo)
-    requested = api.request_release(name, baseline, "Start the empty Prelaunch fixture.", source)
-    ready = api.wait("Prelaunch testing", requested)["release_review"]
-    if not ready.get("standing_acceptance"):
-        raise RuntimeError(f"Prelaunch did not queue on standing acceptance: {ready.get('waiting', '')}")
-    first = oid(ready["request"])
+    move(api, name, "testing", baseline)
+    first = api.request_release(name, baseline, "Start the empty Prelaunch fixture.", source)
     prelaunch = production(api, bed, first)
     page(api.receipt, name, "production", outside, path, start)
     if odoo:
         witness(api.receipt, name, prelaunch, bed, "production", write=start)
-        testing = refresh(api, name, bed)
+        testing = refresh(api, name)
         witness(api.receipt, name, testing, bed, "testing", expect=(start,))
 
     api.first_live(name)
@@ -229,20 +225,21 @@ def exercise(
     git.confirmed_merge(change, revision)
     clear_merge(name)
     tested = git.publication(landed, "push")
-    verified = move(api, name, "testing", tested)
+    verified = api.await_testing(name, tested)
     page(api.receipt, name, "testing", str(bed.settings["scratch_origin"]), path, wanted)
     if odoo:
-        refresh(api, name, bed)
+        witness(api.receipt, name, verified, bed, "testing", write=entered)
     accepted, active = release_tested(
         api, bed, name, tested, build=str(verified["build"]), changes="Release the tested website change.", source=source
     )
     page(api.receipt, name, "production", outside, path, wanted, live=True)
     if odoo:
         witness(api.receipt, name, active, bed, "production", write=wanted, expect=(start,))
+        witness(api.receipt, name, verified, bed, "testing", expect=(entered,))
 
     move(api, name, "testing", baseline)
     if odoo:
-        refresh(api, name, bed)
+        refresh(api, name)
     restored = production(api, bed, api.rollback(name, accepted, earlier=baseline_release))
     page(api.receipt, name, "production", outside, path, start, live=True)
     if restored["build"] != original["build"] or (odoo and restored["data_set"] != active["data_set"]):

@@ -50,23 +50,20 @@ class PreviewComment:
     source: Publisher
     build: str = ""
     run: int = 0
-    paused: bool = False
 
     def body(self) -> str:
         link = f"[Open the preview](<{self.link}>)"
         if not self.build:
             return f"{link} · Preview unavailable"
-        status = "It was asleep when we last checked." if self.paused else "It was awake when we last checked."
-        if self.paused:
-            status += " Open it to wake it up."
         digest = self.build.partition("@")[2]
-        return f"{link}\n\n{status}\n\n<details><summary>Technical details</summary>\n\nBuild `{digest}`\n\n</details>"
+        return f"{link}\n\n<details><summary>Details</summary>\n\nBuild `{digest}`\n\n</details>"
 
 
 @dataclass(frozen=True)
 class PreviewReading:
     build: str | None
     paused: bool = False
+    address: str = ""
 
 
 def pending_idle_pause(env: api.Environment, product: int, lane: str) -> bool:
@@ -167,10 +164,10 @@ def idle_previews(registry: Registry, stopped: Event, published: CommentReceipts
             host = target.connect(process_secrets)
             with closing(host.client):
                 store = RequestStore(registry, Gate(host), host_id=target.id, default=target.is_default)
-                queue_host_pauses(stopped, host, store, registered, cutoff)
+                proxy = TraefikProxy(host, attached_address=None if target.is_default else target.address)
+                queue_host_pauses(stopped, host, proxy, store, registered, cutoff)
                 with registry.cursor() as cursor:
                     env = api.Environment(cursor, SUPERUSER_ID, {})
-                    proxy = TraefikProxy(host, attached_address=None if target.is_default else target.address)
                     comments.update(preview_comments(env, host, proxy, registered))
         except ContainerHostError, OperationalError, ProductError, ProxyError, RecordError, ValidationError:
             _logger.info("Could not read preview builds for pull request comments.")
@@ -178,11 +175,11 @@ def idle_previews(registry: Registry, stopped: Event, published: CommentReceipts
 
 
 def queue_host_pauses(
-    stopped: Event, host: ContainerHost, store: RequestStore, registered: set[tuple[str, str]], cutoff: datetime
+    stopped: Event, host: ContainerHost, proxy: Proxy, store: RequestStore, registered: set[tuple[str, str]], cutoff: datetime
 ) -> None:
     try:
-        visits = lane_visits(host.read_log_tail(PROXY_NAME, lines=VISIT_LOG_LINES))
-    except ContainerHostError:
+        visits = lane_visits(host.read_log_tail(PROXY_NAME, lines=VISIT_LOG_LINES), proxy.read().lanes_by_public_host())
+    except ContainerHostError, ProxyError:
         _logger.info("A preview host could not confirm its visits.")
         return
     for (product, lane), visited in visits.items():
@@ -232,11 +229,12 @@ def confirm_idle_pause(store: RequestStore, host: ContainerHost, proxy: Proxy, p
         cutoff = request.preview_idle_before
         if not isinstance(cutoff, datetime):
             return
-    address = web_address_of(product, lane)
-    route = proxy.read().route_of(address)
+    routes = proxy.read()
+    route = routes.route_of(web_address_of(product, lane))
     if route.written == BACK_SOON and route.installed_by.partition(" ")[0] == witness.generation:
         return
-    last = lane_visits(host.read_log_tail(PROXY_NAME, lines=VISIT_LOG_LINES)).get((product, lane))
+    visits = lane_visits(host.read_log_tail(PROXY_NAME, lines=VISIT_LOG_LINES), routes.lanes_by_public_host())
+    last = visits.get((product, lane))
     if last is None or last >= cutoff.replace(tzinfo=UTC):
         raise Stopped("The preview's idle interval could not be confirmed. The pause did not start.")
 
@@ -282,7 +280,7 @@ def preview_comments(
 
 
 def preview_comment(env: api.Environment, product: int, source: Publisher, link: str, lane: LaneReading) -> PreviewComment:
-    active, paused = preview_part(env, product, lane)
+    active = preview_part(env, product, lane)
     if active is not None and (build := active.build) and not active.other_image and isinstance(active.generation, str):
         digest = build.removeprefix(f"{source.image}@")
         if re.fullmatch(r"sha256:[0-9a-f]{64}", digest) and build == f"{source.image}@{digest}":
@@ -296,18 +294,18 @@ def preview_comment(env: api.Environment, product: int, source: Publisher, link:
                 limit=1,
             )
             if move.run and str(move.run).isdigit():
-                return PreviewComment(link, source, build, int(move.run), paused)
+                return PreviewComment(link, source, build, int(move.run))
     return PreviewComment(link, source)
 
 
-def preview_part(env: api.Environment, product: int, lane: LaneReading) -> tuple[RunningInstance | None, bool]:
+def preview_part(env: api.Environment, product: int, lane: LaneReading) -> RunningInstance | None:
     if (active := lane.active) and active.state == InstanceState.RUNNING and not active.is_update:
-        return active, False
+        return active
     if lane.in_maintenance and is_paused_preview(env, product, lane.lane):
         instances = [part for part in lane.instances if not part.is_update]
         if len(instances) == 1:
-            return instances[0], True
-    return None, False
+            return instances[0]
+    return None
 
 
 def preview_product(env: api.Environment, product: str, lane: str) -> Product:
@@ -320,20 +318,19 @@ def preview_product(env: api.Environment, product: str, lane: str) -> Product:
     return row
 
 
-def preview_state(env: api.Environment, product: Product, lane: str) -> tuple[bool, bool]:
-    observed = describe_preview(env, product, lane, inventory.read_snapshot(env))
-    return bool(observed.build), observed.paused
-
-
 def describe_preview(env: api.Environment, product: Product, lane: str, snapshot: inventory.Snapshot) -> PreviewReading:
     key = str(product.name), lane
     if snapshot.lanes.get(key) != product.id:
         return PreviewReading("")
-    build = snapshot.serving_builds.get(key, "")
-    if build:
-        return PreviewReading(build)
     reading = inventory.LaneInventory.model_validate_json(snapshot.body)
+    if build := snapshot.serving_builds.get(key, ""):
+        return PreviewReading(build, address=serving_address(reading, web_address_of(*key)))
     return PreviewReading("", paused_preview(env, reading, product.ids[0], key))
+
+
+def serving_address(reading: inventory.LaneInventory, web_address: str) -> str:
+    named = (each.public_host for each in reading.web_addresses if each.web_address == web_address)
+    return next(named, None) or web_address
 
 
 def paused_preview(env: api.Environment, reading: inventory.LaneInventory, product_id: int, key: tuple[str, str]) -> bool:
@@ -365,13 +362,11 @@ def preview_problem(status: HTTPStatus, body: dict[str, str], *, link: str = "")
     if not prefers_html():
         return json_response(body, status)
     return browser_problem(
-        "Preview unavailable",
-        "We couldn't find that preview."
-        if status == HTTPStatus.NOT_FOUND
-        else "The preview isn't available right now. Try again in a few minutes. If it's still unavailable, tell us in Helpdesk.",
+        "Preview not found" if status == HTTPStatus.NOT_FOUND else "Preview not available",
+        "" if status == HTTPStatus.NOT_FOUND else "Try again in a few minutes, or tell us in Helpdesk.",
         status,
         link=link or "/change-reviews",
-        label="Try the preview again" if link else "Changes to look at",
+        label="Try again" if link else "Changes",
     )
 
 
@@ -382,11 +377,11 @@ class PreviewEntry(http.Controller):
         if not (row := preview_product(current.env, product, lane)):
             return preview_problem(HTTPStatus.NOT_FOUND, {"error": "Preview unavailable."})
         try:
-            serving, paused = preview_state(current.env, row, lane)
+            preview = describe_preview(current.env, row, lane, inventory.read_snapshot(current.env))
         except inventory.InventoryUnavailable:
-            serving = paused = False
-        if serving:
-            return http.request.redirect(public_lane_url(web_address_of(product, lane)), local=False)  # pyright: ignore[reportUnknownMemberType]
+            preview = PreviewReading(None)
+        if preview.build:
+            return http.request.redirect(public_lane_url(preview.address), local=False)  # pyright: ignore[reportUnknownMemberType]
         from .merges import client_review, note_title, review_note
 
         review = client_review(current.env, preview=(row.ids[0], number))[:1]
@@ -398,7 +393,7 @@ class PreviewEntry(http.Controller):
                 "title": note_title(review_note(review)) if review else "",
                 "preview": number,
                 "link": preview_link(product, number),
-                "paused": paused and not working,
+                "paused": preview.paused and not working,
                 "wake_on_visit": not waking,
                 "working": working,
             },
@@ -410,8 +405,7 @@ class PreviewEntry(http.Controller):
         if not (row := preview_product(current.env, product, lane)):
             return preview_problem(HTTPStatus.NOT_FOUND, {"error": "Preview unavailable."})
         try:
-            _, paused = preview_state(current.env, row, lane)
-            if paused:
+            if describe_preview(current.env, row, lane, inventory.read_snapshot(current.env)).paused:
                 queue_wake(current.env, row, lane)
         except (Refused, ContainerHostError, inventory.InventoryUnavailable) as error:
             return preview_problem(
