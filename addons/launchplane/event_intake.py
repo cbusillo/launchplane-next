@@ -19,7 +19,7 @@ import launchplane.git_host as git_host
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.docker_answers import ContainerHostError
 from launchplane.event_hint import BODY_LIMIT, EVENT_PATH, WakeHint, signed_body, wake_hint
-from launchplane.git_host import EventSource, GitHostError, PreviewChange, PreviewChanges, Publication
+from launchplane.git_host import EventSource, GitHostError, PreviewActivity, PreviewChange, PreviewChanges, Publication
 from launchplane.instance import LaneReading, Reading
 from launchplane.judge import Work
 from launchplane.product import ProductError
@@ -320,6 +320,22 @@ def follow_main(registry: Registry, number: int) -> None:
         admit_event(registry, name, number, source, "testing", newest)
 
 
+def wake_changed_previews(registry: Registry, number: int, seen: dict[int, PreviewActivity]) -> None:
+    with registry.cursor() as cr:
+        product = records(api.Environment(cr, SUPERUSER_ID, {}), Product).browse(number).exists()
+        if not product or RequestStore.is_bot(product):
+            return
+        source = RequestStore.description(product).publishing_source
+    if source is None or not git_host.has_reader():
+        return
+    activity = git_host.preview_activity(source)
+    if seen.get(number) == activity:
+        return
+    with registry.cursor() as cr:
+        keep_wake(api.Environment(cr, SUPERUSER_ID, {}), WakeHint(source.repository, activity.repository_id, None))
+    seen[number] = activity
+
+
 def check_newest(registry: Registry, number: int) -> None:
     with registry.cursor() as cr:
         env = api.Environment(cr, SUPERUSER_ID, {})
@@ -342,7 +358,7 @@ def keep_refusal(registry: Registry, number: int, reason: str) -> None:
                 _logger.warning("Product %s did not get its newest build on Testing. %s", number, reason)
 
 
-def keep_testing_newest(registry: Registry, stopped: Event) -> None:
+def keep_testing_newest(registry: Registry, stopped: Event, seen: dict[int, PreviewActivity]) -> None:
     with registry.cursor() as cr:
         products = records(api.Environment(cr, SUPERUSER_ID, {}), Product).search([("name", "!=", CONTROL_PRODUCT)]).ids
     for number in products:
@@ -362,12 +378,17 @@ def keep_testing_newest(registry: Registry, stopped: Event) -> None:
             check_newest(registry, number)
         except (ContainerHostError, ProductError, RecordError, Refused) as error:
             _logger.warning("Could not ask for a check of the version on Testing of product %s. %s", number, error)
+        try:
+            wake_changed_previews(registry, number, seen)
+        except (GitHostError, ProductError) as error:
+            _logger.warning("Could not look for changed previews of product %s. %s", number, error)
 
 
 def run_testing_updates(registry: Registry, stopped: Event) -> None:
+    seen: dict[int, PreviewActivity] = {}
     while not stopped.is_set():
         try:
-            keep_testing_newest(registry, stopped)
+            keep_testing_newest(registry, stopped, seen)
         except OperationalError:
             _logger.warning("Could not read the products to keep Testing on main. The lane worker will retry.")
         stopped.wait(TESTING_INTERVAL)

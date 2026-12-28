@@ -1,4 +1,5 @@
 from contextlib import nullcontext
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import cast
 from unittest import TestCase
@@ -791,12 +792,42 @@ class TestPublishing(TransactionCase):
             patch.object(self.env.registry, "cursor", return_value=nullcontext(self.env.cr)),
             patch.object(event_intake, "follow_main", side_effect=look),
         ):
-            event_intake.keep_testing_newest(self.env.registry, Event())
+            event_intake.keep_testing_newest(self.env.registry, Event(), {})
             self.assertLessEqual({self.site.id, other.id}, set(looked))
             refused = self.products.browse(looked[0])
             self.assertEqual(refused.testing_refused, "GitHub did not answer.")
-            event_intake.keep_testing_newest(self.env.registry, Event())
+            event_intake.keep_testing_newest(self.env.registry, Event(), {})
         self.assertFalse(refused.testing_refused)
+
+    def test_the_look_wakes_previews_whose_event_never_arrived_and_only_when_something_changed(self) -> None:
+        from threading import Event
+
+        from .. import event_intake
+
+        quiet = git_host.PreviewActivity(12, frozenset({(7, "a" * 40)}), frozenset({(1, 1)}))
+        opened = replace(quiet, changes=quiet.changes | {(8, "b" * 40)})
+        built = replace(opened, builds=opened.builds | {(2, 1)})
+        closed = replace(built, changes=frozenset({(8, "b" * 40)}))
+        wakes = records(self.env, event_intake.SourceWake)
+        seen: dict[int, git_host.PreviewActivity] = {}
+
+        def look(activity: git_host.PreviewActivity | GitHostError) -> bool:
+            wakes.search([]).unlink()
+            with (
+                patch.object(self.env.registry, "cursor", return_value=nullcontext(self.env.cr)),
+                patch.object(git_host, "has_reader", return_value=True),
+                patch.object(git_host, "newest_update", return_value=None),
+                patch.object(git_host, "preview_activity", side_effect=[activity]),
+            ):
+                event_intake.keep_testing_newest(self.env.registry, Event(), seen)
+            return bool(wakes.search_count([("repository", "=", "owner/site")]))
+
+        self.assertTrue(look(quiet), "The first look after a restart covers what happened before it.")
+        self.assertFalse(look(quiet))
+        for change in (opened, built, closed):
+            self.assertFalse(look(GitHostError("GitHub did not answer.")))
+            self.assertTrue(look(change))
+            self.assertFalse(look(change))
 
     def test_a_product_deleted_during_the_look_does_not_stop_the_worker(self) -> None:
         from .. import event_intake

@@ -471,6 +471,31 @@ class PreviewChanges:
     unconfirmed: set[int]
 
 
+@dataclass(frozen=True)
+class PreviewActivity:
+    repository_id: int
+    changes: frozenset[tuple[int, str]]
+    builds: frozenset[tuple[int, int]]
+
+
+def preview_activity(source: Publisher) -> PreviewActivity:
+    owner, name = source.repository.split("/")
+    try:
+        with reader(source.repository, events=True) as client:
+            repository = client.rest.repos.get(owner, name).parsed_data
+            changes = client.rest.pulls.list(owner, name, state="open", per_page=100).parsed_data
+            runs = client.rest.actions.list_workflow_runs(
+                owner, name, source.workflow.rsplit("/", 1)[-1], event="pull_request", status="success", per_page=20
+            ).parsed_data.workflow_runs
+    except GitHubException, InvalidKeyError, ValidationError:
+        raise GitHostError(f"GitHub did not say what changed in {source.repository}.") from None
+    return PreviewActivity(
+        repository.id,
+        frozenset((change.number, change.head.sha) for change in changes),
+        frozenset((run.id, run.run_attempt or 0) for run in runs),
+    )
+
+
 class EventSource:
     def __init__(self, client: GitHub[Any], source: Publisher, repository_id: int) -> None:
         self.client = client
