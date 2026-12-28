@@ -395,6 +395,10 @@ class ProxySeen:
     def sends_visitors_to(self) -> dict[str, str]:
         return {name: route.container for name, route in self.enabled_routes()}
 
+    def lanes_by_public_host(self) -> dict[str, tuple[str, str]]:
+        named = ((self.route_of(address).public_host, lane_at_address(address)) for address in self.written)
+        return {host: lane for host, lane in named if host and lane}
+
 
 def web_address_of(product: str, lane: str) -> str:
     return f"{lane}.{product}.{LANE_DOMAIN}"

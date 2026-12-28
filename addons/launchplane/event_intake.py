@@ -38,6 +38,7 @@ from .store import (
     PreviewPaused,
     Published,
     RequestStore,
+    build_due_for_check,
     reopen_preview,
     reserved_previews,
 )
@@ -319,6 +320,19 @@ def follow_main(registry: Registry, number: int) -> None:
         admit_event(registry, name, number, source, "testing", newest)
 
 
+def check_newest(registry: Registry, number: int) -> None:
+    with registry.cursor() as cr:
+        env = api.Environment(cr, SUPERUSER_ID, {})
+        product = records(env, Product).browse(number).exists()
+        if not product or not build_due_for_check(product, RequestStore.description(product)):
+            return
+        name = str(product.name)
+        target = lane_host(env, name, "testing")
+    if target is not None:
+        store = RequestStore(registry, Gate(process_secrets), host_id=target.id, default=target.is_default)
+        store.check_newest(name, number)
+
+
 def keep_refusal(registry: Registry, number: int, reason: str) -> None:
     with registry.cursor() as cr:
         product = records(api.Environment(cr, SUPERUSER_ID, {}), Product).browse(number).exists()
@@ -344,6 +358,10 @@ def keep_testing_newest(registry: Registry, stopped: Event) -> None:
         except (ValueError, ValidationError, IntegrityError) as error:
             reason = f"The newest build could not be checked ({type(error).__name__})."
         keep_refusal(registry, number, reason)
+        try:
+            check_newest(registry, number)
+        except (ContainerHostError, ProductError, RecordError, Refused) as error:
+            _logger.warning("Could not ask for a check of the version on Testing of product %s. %s", number, error)
 
 
 def run_testing_updates(registry: Registry, stopped: Event) -> None:

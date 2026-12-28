@@ -125,7 +125,7 @@ def follow_release(product: Product) -> ReleaseBox | None:
     if not row:
         return None
     review: ReleaseReview = row["release_review_id"].sudo()
-    question = row.lane == "testing" and (row.stands == Stands.DONE or (row.work == Work.REFRESH and row.stands in ACTIVE))
+    question = row.lane == "testing" and (row.stands == Stands.DONE or (row.work == Work.CHECK and row.stands in ACTIVE))
     state = question_state(row) if question else followed_state(product, review, row)
     recent = state.at and datetime.now(UTC).replace(tzinfo=None) - state.at < RESULT_KEPT
     if state.stage == Stage.ENDED or not (state.stage in UNDER_WAY or state.stage in UNSOLVED or recent):

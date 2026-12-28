@@ -29,8 +29,8 @@ from launchplane.git_host import (
     Publication,
     RepositoryIdentity,
 )
-from launchplane.instance import DataSetUse, LaneBuild
-from launchplane.judge import Condition, Work
+from launchplane.instance import DataSetUse, LaneBuild, web_address_of
+from launchplane.judge import Condition, Standing, WebAddressJudged, Work
 from launchplane.record import Stands
 from launchplane.running import LaneAnswer, RunningAnswer
 from launchplane.secret_boundary import JsonValue
@@ -1097,6 +1097,35 @@ class TestPreviewReview(HttpCase):
         self.assertEqual(script.status_code, 404)
         self.assertIn("error", script.json())
 
+    def test_opening_a_preview_follows_the_address_its_route_answers(self) -> None:
+        login = "preview-open"
+        client = review_client(self.env, login)
+        product = records(self.env, Product).create(
+            {"name": PRODUCT, "client_id": client["partner_id"].id, "responsible_id": self.env.uid}
+        )
+        lane = f"preview-{CHANGE.number}"
+        records(self.env, LaneRegistration).create({"product_id": product.id, "name": lane})
+        key, internal = (PRODUCT, lane), web_address_of(PRODUCT, lane)
+        self.authenticate(login, login)  # pyright: ignore[reportUnknownMemberType]
+        for public_host in (f"pr-{CHANGE.number}.site-preview.example", None):
+            address = WebAddressJudged(
+                web_address=internal,
+                product=PRODUCT,
+                lane=lane,
+                sends_to_container="preview",
+                answers=True,
+                shows_back_soon_page=False,
+                error=None,
+                says="answering",
+                standing=Standing.GOOD,
+                public_host=public_host,
+            )
+            body = inventory.LaneInventory(read_at=datetime.now(UTC), lanes=[], instances=[], web_addresses=[address])
+            snapshot = inventory.Snapshot(body.model_dump_json().encode(), {}, {key: product.ids[0]}, {key: BUILD}, {}, {})
+            with patch.object(inventory, "read_snapshot", return_value=snapshot):
+                opened = self.url_open(preview_link(PRODUCT, CHANGE.number), allow_redirects=False)  # pyright: ignore[reportUnknownMemberType]
+            self.assertEqual(opened.headers["Location"], f"https://{public_host or internal}/")
+
     def test_preview_wake_failure_gives_browsers_a_retry_link_and_keeps_json_for_scripts(self) -> None:
         login = "preview-wake"
         client = review_client(self.env, login)
@@ -1107,7 +1136,7 @@ class TestPreviewReview(HttpCase):
         self.authenticate(login, login)  # pyright: ignore[reportUnknownMemberType]
         path = preview_link(PRODUCT, CHANGE.number)
         form = {"csrf_token": self.csrf_token()}
-        with patch.object(preview_idle, "preview_state", side_effect=inventory.InventoryUnavailable("Fixture read failed")):
+        with patch.object(inventory, "read_snapshot", side_effect=inventory.InventoryUnavailable("Fixture read failed")):
             browser = self.url_open(f"{path}/wake", data=form, headers={"Accept": "text/html"})  # pyright: ignore[reportUnknownMemberType]
             script = self.url_open(f"{path}/wake", data=form)  # pyright: ignore[reportUnknownMemberType]
         self.assertEqual(browser.status_code, 503)

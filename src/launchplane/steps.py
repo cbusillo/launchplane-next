@@ -16,6 +16,7 @@ PUBLIC_ADDRESS_REQUIRED: Final = "Set the product's Website before releasing its
 
 class Outcome(StrEnum):
     SWITCHED = "switched"
+    CHECKED = "checked"
     PUBLIC_CHECK_FAILED = "public check failed"
     UNCHANGED = "unchanged"
     REPAIRED = "repaired"

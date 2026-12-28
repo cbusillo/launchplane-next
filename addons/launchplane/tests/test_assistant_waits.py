@@ -79,13 +79,28 @@ class TestAssistantRings(AssistantCase):
         self.assertFalse(self._rung())
         self._ring(TESTING)
         self._ring(TESTING)
-        self._ring("https://preview-12.bikes.test")
+        self._ring("https://pr-12.unrelated.example")
+        self._ring("https://pr-12.bikes-preview.example")
+        self.assertEqual(self._rung(), {"bikes/testing"})
+        self.bikes.sudo().preview_address = "https://bikes-preview.example"
+        self._ring("https://pr-12.bikes-preview.example")
         self.assertEqual(self._rung(), {"bikes/testing", "bikes/preview-12"})
+        wait = records(self.env, AssistantRing).search([("lane_id", "=", self.preview.id)])
+        wait._keep([waiting(4, 40)], LOOKED)  # pyright: ignore[reportPrivateUsage]
+        heard = {each["place"]: each["url"] for each in self._listen(self.seat)}
+        self.assertEqual(heard, {"PR #12": "https://pr-12.bikes-preview.example/"})
 
     def test_a_person_is_told_someone_listens_only_while_the_products_own_seat_does(self) -> None:
         self._listen(self.boats_seat)
         self.assertFalse(self._ring(TESTING)["listening"])
-        self._listen(self.seat)
+        with patch.object(type(self.env["bus.bus"]), "_sendone") as told:
+            self._listen(self.seat)
+            told.assert_called_once_with(self.env.ref("base.group_system"), "launchplane.progress", [])
+            for minutes, refreshes in ((1, 1), (3, 2)):
+                seen = fields.Datetime.now() - timedelta(minutes=minutes)  # pyright: ignore[reportUnknownMemberType]
+                self.seat.sudo().write({"launchplane_listened_at": seen})
+                self._listen(self.seat)
+                self.assertEqual(told.call_count, refreshes, f"The seat last listened {minutes} minutes ago.")
         self.assertTrue(self._ring(TESTING)["listening"])
         self.running.return_value = False
         self.assertFalse(self._ring(TESTING)["listening"])

@@ -140,6 +140,18 @@ class JourneyAPI:
             "request release", product, "testing", "move", {"run": run, "release_changes": description, "release_source": source}
         )
 
+    # The request on Testing can finish while the version is still being checked on fresh data.
+    def await_review(self, number: int) -> int:
+        deadline = monotonic() + 900
+        while monotonic() < deadline:
+            opened = ticket(self.wait("tested release review", number), "release_review")
+            if review := opened.get("review"):
+                return oid(review)
+            if check := opened.get("check"):
+                self.wait("check on fresh data", oid(check), timeout=900)
+            sleep(5)
+        raise TimeoutError("The version did not pass on fresh data in time for its review.")
+
     def prepare_change(self, product: str, number: int) -> int:
         page = f"/products/{product}/changes/{number}"
         action = f"{page}/review"
