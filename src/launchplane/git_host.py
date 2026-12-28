@@ -593,6 +593,8 @@ class Change:
     merged: bool
     default_branch: str
     branch: str = ""
+    body: str = ""
+    author: str = ""
 
 
 @dataclass(frozen=True)
@@ -899,6 +901,8 @@ class MergeHost:
             value["merged"],
             base["repo"]["default_branch"],
             head.get("ref", "") if state != "foreign" else "",
+            value["body"] or "",
+            value["user"]["login"] if value["user"] else "",
         )
 
     def delete_branch(self, change: Change, landed_head: str) -> None:
@@ -1045,9 +1049,10 @@ class MergeHost:
         except GitHubException, AttributeError, KeyError, TypeError, ValueError:
             raise GitHostError("Could not verify the merge with the git host.") from None
 
-    def confirm_change(self, change: Change) -> None:
+    def confirm_change(self, change: Change) -> Change:
         latest = self.change(change.number, target=change.target)
         self.check_change(change, latest)
+        return latest
 
     @staticmethod
     def check_change(change: Change, latest: Change) -> None:

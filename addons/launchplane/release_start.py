@@ -20,7 +20,7 @@ from launchplane.running import InstanceAnswer
 from .home import LaneCheck, observe
 from .hosts import lane_host
 from .inventory import InventoryUnavailable, read_from_host
-from .merges import client_note, first_line
+from .merges import NOTHING_TO_TEST, client_note, first_line
 from .moves import admit_request
 from .people import visible_products
 from .provenance import testing_description
@@ -49,7 +49,6 @@ from .store import (
 )
 
 RELEASE_LANES = ("testing", "production")
-NOTHING_TO_TEST = "nothing for the client to test"
 FIRST_LIVE = "The version running now."
 UNSURE = "Can't check for a new version."
 BEING_TESTED = "The new version is being tested."

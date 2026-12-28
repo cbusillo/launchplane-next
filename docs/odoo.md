@@ -115,9 +115,9 @@ Open the site and its **Changes** tab, and choose **Ask Client** beside the chan
 
 ### Merge a change
 
-Open the site and its **Changes** tab, and choose **Merge** beside the change. The window asks the worker, which alone holds the merge credential. A signed-in administrator can also send a CSRF-protected form POST to `/products/<product>/changes/<number>/merge` with `head` and `reason`. For an internal change, include the reason it is internal. For a Client change, supply only the current head. The reply reports the outcome, reason and next actor. After a dropped connection, an open change first shows **Merge outcome unknown**. Press **Merge** again after 30 seconds. If the change has left the list, it was merged or closed. Launchplane verifies a landing at the repository's next merge. An unchanged open change can be retried, and a verified landing reports **Already merged**.
+Open the site and its **Changes** tab, and choose **Merge** beside the change. The window asks the worker, which alone holds the merge credential. A signed-in administrator can also send a CSRF-protected form POST to `/products/<product>/changes/<number>/merge` with `head` and `reason`. For an internal change, include the reason it is internal. For any other change, supply only the current head. The reply reports the outcome, reason and next actor. After a dropped connection, an open change first shows **Merge outcome unknown**. Press **Merge** again after 30 seconds. If the change has left the list, it was merged or closed. Launchplane verifies a landing at the repository's next merge. An unchanged open change can be retried, and a verified landing reports **Already merged**.
 
-Launchplane reviews or merges a change only when one registered product owns the repository. Before it records a review or reserves a merge, it asks GitHub for the numeric ID behind every product's publisher. GitHub follows a renamed repository's old name, so two names for one repository count as one. Launchplane then locks the product list and checks that nothing changed since it asked. If GitHub can't find a product's repository, reviews and merges wait for every product, and the window names the repository to correct. The control product never qualifies. Merges without a Client, with a written reason, need [Prelaunch](../README.md#words) or a product whose Client is the Director.
+Launchplane reviews or merges a change only when one registered product owns the repository. Before it records a review or reserves a merge, it asks GitHub for the numeric ID behind every product's publisher. GitHub follows a renamed repository's old name, so two names for one repository count as one. Launchplane then locks the product list and checks that nothing changed since it asked. If GitHub can't find a product's repository, reviews and merges wait for every product, and the window names the repository to correct. The control product never qualifies. Merges without a Client, with a written reason, need [Prelaunch](../README.md#words) or a product whose Client is the Director. On any other product, a change merges without the Client only when [its notes say there is nothing to test](#changes-a-client-would-not-see).
 
 **On production,** the merge App is **Launchplane Merge**. Put its numeric App ID in `deploy/odoo/private/merge-app/app-id`, its numeric installation ID in `installation-id` and its signing key in `private-key.pem`. Give the worker user read access and keep them private. Only production's worker mounts that folder, in place of a test bed's. For each request the worker asks GitHub for a short-lived token limited to that one repository. The **Changes** list and opening the **Merge** window ask for read access only. A merge, and removing the merged branch, ask to write contents, pull requests and workflow files. Without the key, the list still shows and says what Launchplane can't do. Production ignores a test bed's token.
 
@@ -137,6 +137,18 @@ GitHub calls a change blocked when a rule lets only named accounts update the de
 If the numbered preview records a failed module update for that build, the merge waits. Open the preview request for the error, fix the update, and rerun the preview before merging.
 
 Merge reads the default branch's classic branch protection when enabled and its rulesets otherwise. Either must require pull requests and strict up-to-date checks. Classic protection must include administrators. Rulesets read this way must have an empty bypass list.
+
+#### Changes a Client would not see
+
+An administrator can merge a change without asking its Client when the whole section under `## Client test notes` is one line: `Nothing for the Client to test:` and the reason. Bare links may follow it. **Changes** says that the Client isn't asked and why. The merge still needs every other check, and Launchplane reads the notes again just before it sends the merge.
+
+The Client is asked about everything else:
+
+- The notes are missing, say anything more, or are worded differently, or the description mentions a "Client change" or the "Client test notes" anywhere else.
+- Renovate opened the change. It writes the same words on every update before anyone has read it.
+- The Client was already asked about the change. From then on only their answer counts, whatever the notes say.
+
+#### Ask, then merge
 
 For a product with a separate Client, wait for the change’s CI to pass and weigh the independent review. Then select **Ask Client**. The numbered preview serves the pull request’s own verified build. Other changes can merge throughout review.
 

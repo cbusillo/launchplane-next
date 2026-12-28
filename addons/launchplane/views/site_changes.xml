@@ -12,6 +12,7 @@
                     <field name="host_id" options="{'no_create': True, 'no_open': True}"/>
                 </group>
                 <p invisible="blocked">Puts this change in the site’s next version. The live site stays as it is.</p>
+                <p invisible="blocked or asks_reason"><field name="status"/></p>
                 <group invisible="blocked or not asks_reason">
                     <field name="reason" string="Internal reason" placeholder="Why no Client needs to see it"
                            required="asks_reason and not blocked"/>

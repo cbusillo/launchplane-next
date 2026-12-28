@@ -28,6 +28,7 @@ from .merges import (
     CHECKS_WAIT,
     MERGEABILITY_RECHECK_DELAY,
     NO_SERVER,
+    NOTHING_TO_TEST,
     REASON_LIMIT,
     MergeReceipt,
     Result,
@@ -43,6 +44,7 @@ from .merges import (
     merges_without_client,
     note_title,
     prepare_client_review,
+    says_nothing_to_test,
     unread_checks,
     waiting,
 )
@@ -50,7 +52,6 @@ from .operations import OperationsUnavailable, Reply, call_operation
 from .people import AUTOMATIC
 from .preview_idle import latest_preview_move, preview_link
 from .recovery import open_form
-from .release_start import NOTHING_TO_TEST
 from .reports import Product
 from .requests import records
 from .store import RequestStore
@@ -71,6 +72,7 @@ class ListedChange:
     head: str
     wait: str = ""
     next_actor: str = ""
+    unasked: bool = False
 
 
 @dataclass(frozen=True)
@@ -117,16 +119,19 @@ def list_change(opened: OpenChange, wait: Result | None) -> ListedChange:
 
 def list_changes(product: Product, host: MergeHost, no_merge: MergeRefused | None = None) -> Listing:
     opened = host.open_changes()
+    internal = merges_without_client(product)
     try:
-        change_source(product.env, str(product.name), internal=merges_without_client(product))
+        change_source(product.env, str(product.name), internal=internal)
     except MergeRefused as error:
         refusal = waiting(str(error))
         return Listing(tuple(list_change(each, refusal) for each in opened))
     listed: list[ListedChange] = []
     for each, change in zip(opened, read_changes(host, [each.number for each in opened]), strict=True):
         review = current_review(product.env, product, each.number)
-        merging = merges_without_client(product) or (review.head == each.head and is_approved(product, review))
-        listed.append(list_change(each, read_wait(host, change, merging=merging, no_merge=no_merge)))
+        unasked = not internal and not review and says_nothing_to_test(change)
+        merging = internal or unasked or (review.head == each.head and is_approved(product, review))
+        shown = list_change(each, read_wait(host, change, merging=merging, no_merge=no_merge))
+        listed.append(replace(shown, unasked=unasked))
     return Listing(tuple(listed))
 
 
@@ -172,6 +177,7 @@ class SiteChange(models.TransientModel):
     head = fields.Char(readonly=True)
     wait = fields.Char(readonly=True)
     next_actor = fields.Char(readonly=True)
+    unasked = fields.Boolean(readonly=True)
     merged = fields.Boolean(readonly=True)
     status = fields.Text(compute="_compute_status")
     who = fields.Char(compute="_compute_status")
@@ -192,23 +198,26 @@ class SiteChange(models.TransientModel):
             product, number = cast(Product, row["product_id"]), int(row.number)
             internal = merges_without_client(product)
             review = current_review(self.env, product, number)
-            answered = is_answered(product, review, str(row.head))
+            answered, unasked = is_answered(product, review, str(row.head)), row.unasked and not review
             review = review.filtered(lambda each, client=product["client_id"]: each["client_id"] == client)
             approved = not internal and is_approved(product, review)
             ask = find_ask(self.env, product, number)
-            row.status, row.who = row._describe(review, ask, internal=internal, approved=approved)
-            row.can_merge = not row.wait and (internal or approved)
             asking = ask.head == row.head and not ask.stopped
+            unasked = unasked and not asking
+            row.status, row.who = row._describe(review, ask, internal=internal, approved=approved, unasked=unasked)
+            row.can_merge = not row.wait and (internal or approved or unasked)
             can_ask = not (row.wait or internal or asking or answered)
             row.can_ask, row.can_ask_again = can_ask and not review, can_ask and bool(review)
 
-    def _describe(self, review: MergeReceipt, ask: ClientAsk, *, internal: bool, approved: bool) -> tuple[str, str]:
+    def _describe(self, review: MergeReceipt, ask: ClientAsk, *, internal: bool, approved: bool, unasked: bool) -> tuple[str, str]:
         client = str(self["product_id"]["client_id"].display_name)
         same = review.head == self.head
         if same and is_current_decline(review):
             return f"{client} said it isn't right.", "An agent"
         if internal:
             answer, who = "Ready to merge.", "You"
+        elif unasked:
+            answer, who = f"{client} isn't asked. The notes say there's nothing to test.", "You"
         elif approved and (same or not ask):
             answer, who = f"{client} said {'it' if same else 'an earlier version'} looks right.", "You"
         elif ask:
@@ -220,7 +229,7 @@ class SiteChange(models.TransientModel):
         if not self.wait:
             return answer, who
         # What stands in the way never hides what the Client was asked or said.
-        waits = f"{answer} {self.wait}" if (review or ask) and not internal else str(self.wait)
+        waits = f"{answer} {self.wait}" if (review or ask or unasked) and not internal else str(self.wait)
         return waits, NEXT.get(str(self.next_actor), str(self.next_actor))
 
     def _describe_ask(self, ask: ClientAsk, client: str) -> tuple[str, str]:
@@ -249,7 +258,7 @@ class SiteChange(models.TransientModel):
             {
                 "blocked": False if ready else f"{result.reason} Next: {who}." if who not in ("", "You") else result.reason,
                 "ready_head": result.head if ready else False,
-                "asks_reason": ready and not result.review,
+                "asks_reason": ready and merges_without_client(cast(Product, self["product_id"])),
                 "reason": False,
                 "needs_server": result.outcome == NO_SERVER,
             }
@@ -344,6 +353,7 @@ class ChangedSite(models.Model):
                 "head": change.head,
                 "wait": change.wait,
                 "next_actor": change.next_actor,
+                "unasked": change.unasked,
             }
             if row := kept.pop(change.number, None):
                 row.write(values)

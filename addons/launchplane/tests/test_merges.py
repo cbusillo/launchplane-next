@@ -56,6 +56,8 @@ BUILD = f"{SOURCE.image}@sha256:{'a' * 64}"
 PRODUCT = "merge-site"
 FIXTURE = RepositoryIdentity(repository=SOURCE.repository, repository_id=42)
 CHANGE = Change(42, "Internal fix", "main", BASE, HEAD, "open", MergeReadiness.READY, CANDIDATE, False, "main")
+NOTHING = "## Client test notes\n\nNothing for the Client to test: this only corrects developer documentation."
+UNSEEN = replace(CHANGE, body=NOTHING, author="shiny-code-app[bot]")
 
 
 def review_client(env: api.Environment, login: str) -> models.BaseModel:
@@ -552,10 +554,13 @@ class TestMerges(MergeFixture):
         self.host.change.side_effect = None
         self.product.production_use = FIRST_LIVE_RELEASE
         self.assertEqual(merges.run(admin, PRODUCT, CHANGE.number, HEAD, "Before launch").status, HTTPStatus.CONFLICT)
-        self._open_review()
+        later = replace(CHANGE, number=CHANGE.number + 1)
+        self.host.change.return_value = later
+        with patch.object(merges, "read_preview", return_value=PreviewReading(BUILD)):
+            self.assertTrue(merges.prepare_client_review(admin, PRODUCT, later.number).review)
         self.product.production_use = PRELAUNCH
         self.assertFalse(merges.in_flight(self.receipts, FIXTURE))
-        self.assertEqual(merges.run(admin, PRODUCT, CHANGE.number).outcome, "ready")
+        self.assertEqual(merges.run(admin, PRODUCT, later.number).outcome, "ready")
 
     def test_other_changes_can_merge_while_a_review_waits(self) -> None:
         client = self._assign_client()
@@ -705,7 +710,7 @@ class TestMerges(MergeFixture):
             | {"addons_path": ["/odoo/addons"], "modules": ["base"], "attachment": "Fixture", "sha256": "a" * 64},
         }
         bot = {"publisher": asdict(SOURCE), "single_instance": True, "health_path": "/health", "port": 8787}
-        for description in (odoo, bot):
+        for description in (bot, odoo):
             self.product["description"] = description
             self.assertEqual(merges.run(admin, PRODUCT, 42).outcome, "ready")
             self.assertEqual(merges.run(admin, PRODUCT, 42, HEAD).status, HTTPStatus.CONFLICT)
@@ -714,9 +719,126 @@ class TestMerges(MergeFixture):
         self.host.landed.return_value = Commit(LANDED, TREE, (BASE, HEAD))
         self.assertEqual(merges.run(admin, PRODUCT, 42, HEAD, "Internal").landed, LANDED)
         self.host.change.reset_mock(side_effect=True)
+        self.host.submit_merge.reset_mock()
         self._assign_client()
-        self.assertEqual(merges.run(admin, PRODUCT, 42, HEAD, "Internal").status, HTTPStatus.CONFLICT)
-        self.host.change.assert_not_called()
+        self.assertEqual(merges.run(admin, PRODUCT, 42, HEAD, "Internal").reason, merges.ASK_FIRST)
+        self.host.submit_merge.assert_not_called()
+
+    def test_a_change_whose_notes_say_nothing_to_test_merges_without_asking_and_says_so(self) -> None:
+        self._assign_client()
+        self.host.confirm_change.return_value = UNSEEN
+        self.host.landed.return_value = Commit(LANDED, TREE, (BASE, HEAD))
+        links = replace(UNSEEN, body=f"Why.\r\n\r\n{NOTHING}\r\n\r\nhttps://example.com/session\r\n\r\n## Checked\r\n\r\nTests.")
+        self.host.change.side_effect = [links, UNSEEN, replace(UNSEEN, merged=True, candidate=LANDED)]
+        self.assertEqual(self._merge("").outcome, "ready")
+        self.assertEqual(self._merge().landed, LANDED)
+        receipt = self.receipts.search([("landed", "=", LANDED)])
+        self.assertEqual((receipt.reason, receipt["review_id"].ids), (merges.NOT_ASKED, []))
+
+    def test_missing_unclear_or_generated_notes_still_ask_the_client(self) -> None:
+        self._assign_client()
+        section = "## Client test notes\n\n"
+        statement = NOTHING.removeprefix(section)
+        for body in (
+            "",
+            statement,
+            section,
+            f"## Notes\n\n{statement}",
+            f"{section}Nothing to test.",
+            f"{section}Nothing for the Client to test.",
+            f"{section}Nothing for the Client to test:\n\n- except the prices",
+            f"{section}Nothing for the Client to test in the shop: prices change.",
+            f"{section}Order totals include shipping. {statement}",
+            f"{section}Client change: {statement}",
+            f"{NOTHING}\n\nClient change: order totals include shipping.",
+            f"{NOTHING}\n\nOrder totals now include shipping.",
+            f"{NOTHING}\nExcept the new prices.",
+            f"{NOTHING}\n\n### Prices\n\nPrices went up.",
+            f"{NOTHING}\n\n## Client test notes\n\nPrices went up.",
+            f"{NOTHING}\n\n<div>Check the new invoice total.</div>",
+            f"{NOTHING}\n\n![Check the new invoice total](https://example.com/invoice.png)",
+            f"{NOTHING}\n\n## Client test notes <!-- revised -->\n\nPrices went up.",
+            f"{NOTHING}\n\n## Why\n\n**Client change:** prices went up.",
+            f"```\n{NOTHING}\n```",
+            f"{NOTHING}\n\n## **Client  test notes**\n\nCheck the new invoice totals.",
+            f"{NOTHING}\n\n## Why\n\n1. Client change: prices went up.",
+            f"{section}Nothing for the Client to test: ?",
+        ):
+            self.host.change.return_value = self.host.confirm_change.return_value = replace(UNSEEN, body=body)
+            self.assertEqual(self._merge().reason, merges.ASK_FIRST, body)
+        self.host.change.return_value = self.host.confirm_change.return_value = replace(UNSEEN, author=merges.RENOVATE)
+        self.assertEqual(self._merge().reason, merges.ASK_FIRST)
+        self.host.submit_merge.assert_not_called()
+
+    def test_notes_never_stand_in_for_the_answer_of_a_client_who_was_asked(self) -> None:
+        client = self._assign_client()
+        self.host.change.return_value = self.host.confirm_change.return_value = UNSEEN
+        review = self._open_review()
+        newer = replace(UNSEEN, head=LANDED)
+        for change in (UNSEEN, newer):
+            self.host.change.return_value = self.host.confirm_change.return_value = change
+            self.assertEqual(self._merge(change.head).next_actor, "Client")
+        self.assertEqual(self._decide(client, review, approve=False).outcome, "declined")
+        for change in (UNSEEN, newer):
+            self.host.change.return_value = self.host.confirm_change.return_value = change
+            self.assertEqual(self._merge(change.head).reason, merges.ASK_FIRST)
+        self.host.change.return_value = UNSEEN
+        self.request.session.uid = client
+        self.assertEqual(merges.undo_decline(self.env(user=client, su=False), review.ids[0]).outcome, "review_reopened")
+        self.assertEqual(self._merge().next_actor, "Client")
+        other = review_client(self.env, "later-client")
+        self.product.write({"client_id": other["partner_id"].id})
+        self.assertEqual(self._merge().reason, merges.ASK_FIRST)
+        self.host.submit_merge.assert_not_called()
+
+    def test_notes_corrected_or_a_client_asked_during_the_checks_stop_an_unasked_merge(self) -> None:
+        client = self._assign_client()
+        self.host.change.return_value = UNSEEN
+        self.host.confirm_change.return_value = replace(UNSEEN, body="## Client test notes\n\nOrder totals include shipping.")
+        self.assertEqual(self._merge().reason, merges.ASK_FIRST)
+
+        def decline_meanwhile(_change: Change) -> Change:
+            self._decide(client, self._open_review(), approve=False)
+            return UNSEEN
+
+        self.host.confirm_change.side_effect = decline_meanwhile
+        self.assertEqual(self._merge().status, HTTPStatus.CONFLICT)
+        self.host.submit_merge.assert_not_called()
+
+    def test_a_client_is_not_asked_about_a_change_already_on_its_way_to_merge(self) -> None:
+        self._assign_client()
+        self.host.change.return_value = self.host.confirm_change.return_value = UNSEEN
+        asked: list[merges.Result] = []
+
+        def ask_meanwhile(_change: Change) -> None:
+            admin = self.env(user=self.admin.ids[0], su=False)
+            with patch.object(merges, "read_preview", return_value=PreviewReading(BUILD)):
+                asked.append(merges.prepare_client_review(admin, PRODUCT, CHANGE.number))
+            raise OperationalError("Connection lost after the merge was sent.")
+
+        self.host.submit_merge.side_effect = ask_meanwhile
+        self.assertEqual(self._merge().status, HTTPStatus.SERVICE_UNAVAILABLE)
+        self.assertEqual([(each.review, each.next_actor) for each in asked], [(None, "Launchplane")])
+        self.assertTrue(merges.in_flight(self.receipts, FIXTURE))
+        self.env.cr.execute(  # pyright: ignore[reportUnknownMemberType]
+            "UPDATE launchplane_merge_receipt SET create_date = create_date - %s", [merges.MERGE_SETTLE_WAIT]
+        )
+        self.host.change.return_value = CHANGE
+        self.assertTrue(self._open_review())
+
+    def test_an_ask_prepared_before_the_change_landed_reaches_no_client(self) -> None:
+        self._assign_client()
+
+        def land_meanwhile(*_reading: object) -> PreviewReading:
+            self.host.change.side_effect = [UNSEEN, replace(UNSEEN, merged=True, candidate=LANDED)]
+            self.assertEqual(self._merge().landed, LANDED)
+            return PreviewReading(BUILD)
+
+        self.host.change.return_value = self.host.confirm_change.return_value = UNSEEN
+        self.host.landed.return_value = Commit(LANDED, TREE, (BASE, HEAD))
+        with patch.object(merges, "read_preview", side_effect=land_meanwhile):
+            asked = merges.prepare_client_review(self.env(user=self.admin.ids[0], su=False), PRODUCT, CHANGE.number)
+        self.assertIsNone(asked.review)
 
     def test_bearer_sudo_and_non_admin_sessions_cannot_merge(self) -> None:
         ordinary = self.env.ref("base.public_user")
