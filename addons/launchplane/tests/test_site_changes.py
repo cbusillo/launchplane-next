@@ -73,6 +73,9 @@ class TestSiteChanges(MergeFixture):
             self.assertEqual(self._shown(), (f"{name} said an earlier version looks right.", "You", True, True))
             self.host.open_changes.return_value = [OPENED]
         self.assertEqual(self._shown(), (f"{name} said it looks right.", "You", False, True))
+        self.host.change.return_value = replace(CHANGE, readiness=MergeReadiness.BEHIND)
+        waits = f"{name} said it looks right. The change is behind the default branch."
+        self.assertEqual(self._shown(), (waits, "An agent", False, False))
 
     def test_a_refused_ask_keeps_its_wake_up_and_shows_the_same_reason_as_the_check(self) -> None:
         self._assign_client()

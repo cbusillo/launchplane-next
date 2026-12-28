@@ -120,7 +120,8 @@ def list_changes(product: Product, host: MergeHost, no_merge: MergeRefused | Non
         return Listing(tuple(list_change(each, refusal) for each in opened))
     listed: list[ListedChange] = []
     for each, change in zip(opened, read_changes(host, [each.number for each in opened]), strict=True):
-        merging = merges_without_client(product) or is_approved(product, current_review(product.env, product, each.number))
+        review = current_review(product.env, product, each.number)
+        merging = merges_without_client(product) or (review.head == each.head and is_approved(product, review))
         listed.append(list_change(each, read_wait(host, change, merging=merging, no_merge=no_merge)))
     return Listing(tuple(listed))
 
@@ -205,15 +206,19 @@ class SiteChange(models.TransientModel):
             return f"{client} said it isn't right.", "An agent"
         if self.asking:
             return f"{self.wait} Keep this page open, then {client} is asked.", NEXT.get(str(self.next_actor), "Launchplane")
-        if self.wait:
-            return str(self.wait), NEXT.get(str(self.next_actor), str(self.next_actor))
         if internal:
-            return "Ready to merge.", "You"
-        if approved:
-            return f"{client} said {'it' if same else 'an earlier version'} looks right.", "You"
-        if not review or (review.finished and not review["declined_by_id"]):
-            return "Not asked yet.", "You"
-        return (f"Waiting for {client}.", client) if same else ("Changed since you asked.", "You")
+            answer, who = "Ready to merge.", "You"
+        elif approved:
+            answer, who = f"{client} said {'it' if same else 'an earlier version'} looks right.", "You"
+        elif not review or (review.finished and not review["declined_by_id"]):
+            answer, who = "Not asked yet.", "You"
+        else:
+            answer, who = (f"Waiting for {client}.", client) if same else ("Changed since you asked.", "You")
+        if not self.wait:
+            return answer, who
+        # What stands in the way never hides what the Client was asked or said.
+        waits = f"{answer} {self.wait}" if review and not internal else str(self.wait)
+        return waits, NEXT.get(str(self.next_actor), str(self.next_actor))
 
     def _compute_preview(self) -> None:
         for row in self:
@@ -249,15 +254,17 @@ class SiteChange(models.TransientModel):
         result = prepare_client_review(self.env, str(self["product_id"].name), int(self.number), head)
         self.asking = not result.review and result.next_actor in AUTOMATIC
         # A press that stops says why in its window. The list says why a later attempt stopped.
-        if self.asking or head:
+        if self.asking or head or result.review:
             self.write({"wait": not result.review and result.reason, "next_actor": not result.review and result.next_actor})
         return result
 
     def _keep_asking(self) -> None:
         for row in self.filtered("asking"):
-            # The next ask calls GitHub, so it must not hold what the last one locked.
+            # The next ask calls GitHub, so it must not hold what the last one locked. Another tab may have changed the row since.
             self.env.cr.commit()  # pyright: ignore[reportUnknownMemberType]
-            row._ask(str(row.head))
+            row.invalidate_recordset()
+            if row.exists() and row.asking and not row._is_answered():
+                row._ask(str(row.head))
 
     # The next reading of the list asks, because this transaction can't see the new server yet.
     def action_assign_server(self) -> None:
