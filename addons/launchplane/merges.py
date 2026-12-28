@@ -541,6 +541,7 @@ def client_review(env: api.Environment, number: int | None = None, *, preview: t
         ("tree", "=", False),
         ("client_id", "=", partner),
         ("product_id.client_id", "=", partner),
+        ("product_id.active", "=", True),
         ("product_id.production_use", "!=", PRELAUNCH),
     ]
     if number is not None:
@@ -1045,15 +1046,23 @@ def is_current_decline(review: MergeReceipt) -> bool:
     )
 
 
-def can_undo_decline(review: MergeReceipt, actor: int) -> bool:
-    return review["declined_by_id"].id == actor and is_current_decline(review)
+# "Looks right" can be taken back until its merge is sent, and "Not right" until the change closes.
+def can_undo_answer(review: MergeReceipt, actor: int) -> bool:
+    if client_says(review) != Said.APPROVED:
+        return review["declined_by_id"].id == actor and is_current_decline(review)
+    newest = current_review(review.env, review["product_id"], review.change, str(review.repository))
+    still_open = review.ids == newest.ids and not review.finished and not is_merge_sent(review)
+    return bool(review["approved_by_id"].id == actor and still_open)
 
 
-def reopen_declined_review(env: api.Environment, number: int, repository: int, change: Change, base: str) -> Result:
+def reopen_review(env: api.Environment, number: int, repository: int, change: Change, base: str, undone: Said) -> Result:
     review = client_review(env, number)
-    if not review or not review.try_lock_for_update(allow_referencing=True) or not can_undo_decline(review, env.uid):
+    if not review or not review.try_lock_for_update(allow_referencing=True) or not can_undo_answer(review, env.uid):
+        return waiting(ALREADY_MERGING if review and is_merge_sent(review) else REVIEW_ENDED, "Client")
+    # Another tab may have answered since. Only the answer they saw is taken back.
+    if client_says(review) != undone:
         return waiting(REVIEW_ENDED, "Client")
-    review.write({"withdrawn": True})
+    review.write({"withdrawn": True, "finished": True})
     if change.head != review.head:
         from .client_asks import ask_again
 
@@ -1068,7 +1077,7 @@ def reopen_declined_review(env: api.Environment, number: int, repository: int, c
         base,
         str(review.preview_build),
         str(review.title or ""),
-        "The Client withdrew their decline.",
+        "The Client took their answer back.",
     )
     return Result(
         "review_reopened", "The change is waiting for your answer.", "Client", status=HTTPStatus.OK, review=reopened.ids[0]
@@ -1082,25 +1091,27 @@ def reviewed_host(review: MergeReceipt) -> AbstractContextManager[MergeHost]:
     return review_host(source.repository, int(str(review.repository)))
 
 
-def undo_decline(env: api.Environment, number: int) -> Result:
+def undo_answer(env: api.Environment, number: int) -> Result:
     review = client_review(env, number)
     if not review:
         return Result("refused", "Review unavailable.", status=HTTPStatus.NOT_FOUND)
-    if not can_undo_decline(review, env.uid):
+    if not can_undo_answer(review, env.uid):
         return waiting(REVIEW_ENDED, "Client")
+    undone = client_says(review)
     try:
         with reviewed_host(review) as host:
             repository = host.identity.repository_id
             change = host.change(review.change)
             base = host.merge_base(change) if change.state == "open" else ""
             same = bool(base) and matches_review(host, review, change, base, strict=True)
+        if change.merged and undone == Said.APPROVED:
+            return waiting(ALREADY_MERGING, "Launchplane")
         if not same or change.merged:
             return waiting(DECLINE_ENDED, "Client")
         with env.registry.cursor() as guard:
-            if not lock_repository(env(cr=guard), repository):
-                return waiting(REVIEW_CHANGED, "Client")
+            lock_answers(env(cr=guard), str(review.repository))
             with env.registry.cursor() as cursor:
-                return reopen_declined_review(env(cr=cursor), number, repository, change, base)
+                return reopen_review(env(cr=cursor), number, repository, change, base, undone)
     except GitHostError, ProductError, OperationalError:
         return unknown("Could not confirm that the change is still waiting.")
 
@@ -1216,6 +1227,8 @@ def note_title(note: str | None) -> str:
 
 def change_label(review: MergeReceipt) -> str:
     said = client_says(review)
+    if said == Said.APPROVED and (review.landed or is_merge_sent(review)):
+        return "Added" if review.landed else "Adding"
     return "" if said == Said.ASKED else str(said)
 
 
@@ -1266,7 +1279,7 @@ class Changes(http.Controller):
 
     @http.route("/change-reviews/<int:number>/undo-decline", type="http", auth="user", methods=["POST"], csrf=True)
     def undo(self, number: int, **_other: str) -> http.Response:
-        result = undo_decline(current.env, number)
+        result = undo_answer(current.env, number)
         return json_response(asdict(result), result.status)
 
     @http.route("/products/<product>/changes/<int:change>/merge", type="http", auth="user", methods=["POST"], csrf=True)

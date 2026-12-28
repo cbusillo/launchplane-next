@@ -92,7 +92,7 @@ if watch:
         })
 elif production:
     products = env["launchplane.product"]
-    product = products.search([("name", "=", PRODUCT)])
+    product = products.search([("name", "=", PRODUCT), ("active", "in", [True, False])])
     label = "Launchplane"
     if not product:
         products.create({

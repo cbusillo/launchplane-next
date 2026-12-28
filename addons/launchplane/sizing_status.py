@@ -12,7 +12,7 @@ from launchplane.docker_answers import ContainerHostError
 from launchplane.instance import InstanceState, LaneReading, Unread
 from launchplane.judge import Work
 from launchplane.proxy import ProxyError, TraefikProxy
-from launchplane.record import Gate
+from launchplane.record import SITE_ARCHIVED, Gate
 from launchplane.restart import Restart
 from launchplane.sizing import SIZE_SETTING, Limit, OdooSize, Size, WebSize
 
@@ -41,6 +41,8 @@ def request_restart(product: Product, workers: int | None, memory_mib: int | Non
         raise UserError(_lt("Choose whole numbers for workers and memory above the Odoo master reserve.")) from error
     lock_lane(env, name, "production")
     lane = records(env, LaneRegistration).search([("product_id", "=", product.id), ("name", "=", "production")], limit=1)
+    if not product.active:
+        raise UserError(_lt(SITE_ARCHIVED))
     if product.production_use != LIVE or not lane or not RequestStore.description(product).odoo:
         raise UserError(_lt("Restart needs a Live Odoo website."))
     requests = records(env, MoveRequest).sudo()

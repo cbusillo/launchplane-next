@@ -17,7 +17,7 @@ from .merges import (
     REPLACED,
     MergeReceipt,
     Said,
-    can_undo_decline,
+    can_undo_answer,
     change_label,
     client_answer,
     client_review,
@@ -25,7 +25,7 @@ from .merges import (
     decide_review,
     note_title,
     review_note,
-    undo_decline,
+    undo_answer,
 )
 from .people import has_group
 from .preview_idle import preview_link
@@ -102,7 +102,7 @@ class ClientQuestion(models.Model):
     _order = "asked_at desc, id desc"
     _depends: ClassVar = {  # pyright: ignore[reportIncompatibleVariableOverride]
         "launchplane.merge.receipt": ["client_id", "product_id", "tree"],
-        "launchplane.product": ["client_id", "production_use"],
+        "launchplane.product": ["active", "client_id", "production_use"],
         "launchplane.release.review": [
             "client_id",
             "decision",
@@ -113,6 +113,7 @@ class ClientQuestion(models.Model):
         ],
     }
     # Only what the site's own Client was asked. Before a site is live, nobody asks them.
+    # An archived one asks only about an urgent fix, which is live already.
     _table_sql = SQL(  # pyright: ignore[reportAssignmentType, reportIncompatibleMethodOverride]
         """(
         SELECT asked.* FROM (
@@ -125,7 +126,7 @@ class ClientQuestion(models.Model):
               FROM launchplane_release_review
              WHERE production_use <> 'prelaunch' AND (reopened_review_id IS NULL OR decision = 'reject')
         ) asked JOIN launchplane_product site ON (site.id, site.client_id) = (asked.product_id, asked.client_id)
-         WHERE site.production_use <> 'prelaunch'
+         WHERE site.production_use <> 'prelaunch' AND (site.active OR asked.kind = 'urgent')
         )"""
     )
 
@@ -173,7 +174,7 @@ class ClientQuestion(models.Model):
                 question.changes = False
                 asks = client_says(change) == Said.ASKED
                 question.state = "Asked" if asks else change_label(change) or ("Taken back" if change.withdrawn else "Changed")
-                question.can_undo = can_undo_decline(change, self.env.uid)
+                question.can_undo = can_undo_answer(change, self.env.uid)
 
     def action_undo(self) -> dict[str, Any]:
         self.ensure_one()
@@ -209,7 +210,8 @@ class ClientQuestion(models.Model):
             "can_release_now": False,
             "can_retry": False,
             "can_report": False,
-            "release_unsettled": False,
+            # An approved change goes in by itself, and Undo goes with it.
+            "release_unsettled": client_says(change) == Said.APPROVED and not change.finished,
         }
 
     def _describe_release(self) -> dict[str, Any]:
@@ -265,7 +267,7 @@ class ClientQuestion(models.Model):
         release = cast(ReleaseReview, self.sudo()["release_id"])
         if self.kind not in TITLES[decision]:
             raise UserError(REPLACED)
-        means, possible, waits, scheduled = "You can't take this back." if decision == "accept" else "", True, False, 0
+        means, possible, waits, scheduled = "", True, False, 0
         if release and decision == "accept":
             consequence = accepting_means(release)
             means, possible, waits = consequence.says, consequence.possible, consequence.waits
@@ -298,7 +300,7 @@ class ClientQuestion(models.Model):
     def _answer_change(self, change: MergeReceipt, decision: str, reason: str) -> int:
         number = change.ids[0]
         if decision == "undo":
-            result = undo_decline(self.env, number)
+            result = undo_answer(self.env, number)
         elif self.kind not in TITLES[decision]:
             raise UserError(REPLACED)
         else:

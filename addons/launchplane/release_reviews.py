@@ -32,6 +32,7 @@ from launchplane.proxy import ProxyError, TraefikProxy
 from launchplane.record import (
     RELEASE_HELD,
     REQUEST_CONTAINS_PRIVATE_VALUE,
+    SITE_ARCHIVED,
     Asked,
     CarriesASecret,
     Gate,
@@ -533,6 +534,8 @@ def has_current_client(intent: MoveRequest) -> bool:
 
 
 def opening_refusal(intent: MoveRequest, product: Product) -> str | None:
+    if not product.active:
+        return SITE_ARCHIVED
     if not has_current_client(intent):
         return CLIENT_CHANGED
     if intent.release_production_use != product.production_use:

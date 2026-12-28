@@ -71,6 +71,21 @@ class TestClientQuestions(ClientBarCase):
         records(self.env, Product).create([second])
         self.assertEqual({landed(path) for path in paths}, {"/odoo/launchplane-products"})
 
+    def test_an_archived_site_leads_to_the_list_and_asks_only_about_a_live_urgent_fix(self) -> None:
+        self.authenticate(self.client["login"], self.client["login"])  # pyright: ignore[reportUnknownMemberType]
+
+        def landed(path: str) -> str:
+            reply = self.url_open(path, headers={"Accept": "text/html"}, allow_redirects=False)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+            return urlsplit(reply.headers["Location"]).path
+
+        release = f"/release-reviews/{self.review.ids[0]}"
+        self.product.active = False
+        paths = (*STARTS, "/release-reviews", "/change-reviews", release, f"/change-reviews/{self.change.ids[0]}")
+        self.assertEqual({landed(path) for path in paths}, {"/odoo/launchplane-products"})
+        self.assertEqual(self._call("launchplane.client.question", "search_count", [])["result"], 0)
+        self.review.temporary_hotfix = True
+        self.assertEqual(landed(release).rpartition("/")[2], str(2 * self.review.ids[0] + 1))
+
     def test_one_site_page_shows_every_question_and_nobody_elses(self) -> None:
         theirs = records(self.env, Product).create(
             [{"name": "bar-theirs", "client_id": self.other["partner_id"].id, "responsible_id": self.env.uid}]
@@ -127,6 +142,43 @@ class TestClientQuestions(ClientBarCase):
         self.env.invalidate_all()
         return reply
 
+    def test_looks_right_can_be_undone_until_the_merge_is_sent_and_the_label_says_where_the_change_is(self) -> None:
+        question = 2 * self.change.ids[0]
+        self.authenticate(self.client["login"], self.client["login"])  # pyright: ignore[reportUnknownMemberType]
+        opened = self._call("launchplane.client.question", "action_agree", [question])["result"]
+        (window,) = self._call("launchplane.client.answer", "read", [opened["res_id"]], ["means"])["result"]
+        self.assertFalse(window["means"])
+
+        def shown() -> tuple[str, bool, bool]:
+            self.env.invalidate_all()
+            fields = ["state", "can_undo", "release_unsettled"]
+            (row,) = self._call("launchplane.client.question", "read", [question], fields)["result"]
+            return row["state"], row["can_undo"], row["release_unsettled"]
+
+        host = Mock(spec=MergeHost, identity=FIXTURE)
+        host.change.return_value, host.merge_base.return_value, host.review_body.return_value = CHANGE, BASE, ""
+        with (
+            patch.object(merges, "read_preview", return_value=PreviewReading(BUILD)),
+            patch.object(merges, "review_host", return_value=nullcontext(host)),
+        ):
+            self._answer(question, "action_agree")
+            self.assertEqual(shown(), ("Approved", True, True))
+            self.assertEqual(self._site(self.client)["site_answers"], [(TITLE, "Approved")])
+            merge = records(self.env, MergeReceipt).create(
+                self.change.copy_data({"review_id": self.change.id, "tree": BASE, "approved_by_id": False})
+            )
+            self.assertEqual(shown(), ("Adding", False, True))
+            self.assertIn("error", self._call("launchplane.client.question", "action_undo", [question]))
+            merge.unlink()
+            undone = self._call("launchplane.client.question", "action_undo", [question])
+            self.assertNotIn("error", undone)
+            again = merges.current_review(self.env, self.product, CHANGE.number)
+            self.assertIn(str(2 * again.ids[0]), undone["result"]["url"])
+            self.assertEqual(self._site(self.client)["site_waiting"][-1], (TITLE, "Asked"))
+            self.assertEqual(self._site(self.client)["site_answers"], [])
+        self.change.write({"withdrawn": False, "landed": LANDED})
+        self.assertEqual(shown(), ("Added", False, False))
+
     def test_not_right_needs_the_clients_words_and_can_be_taken_back_on_the_site_page(self) -> None:
         question = 2 * self.change.ids[0]
         self.assertIn("error", self._answer(question, "action_refuse", "  "))
@@ -155,7 +207,7 @@ class TestClientQuestions(ClientBarCase):
         # The new question is saved by another transaction, so this one can't read it.
         unseen = merges.Result("review_reopened", "", status=HTTPStatus.OK, review=999_999)
         self.authenticate(self.client["login"], self.client["login"])  # pyright: ignore[reportUnknownMemberType]
-        with patch.object(client_questions, "undo_decline", return_value=unseen):
+        with patch.object(client_questions, "undo_answer", return_value=unseen):
             undone = self._call("launchplane.client.question", "action_undo", [2 * self.change.ids[0]])
         self.assertTrue(undone["result"]["url"].endswith(f"/{2 * 999_999}"), undone)
 
