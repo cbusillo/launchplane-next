@@ -101,7 +101,8 @@ def accepted_stage(review: ReleaseReview) -> tuple[str, datetime | None]:
 
 
 def release_stage(review: ReleaseReview) -> tuple[str, datetime | None]:
-    if review["reopened_review_id"] or review["client_id"] != review["product_id"]["client_id"]:
+    product = review["product_id"]
+    if review["reopened_review_id"] or review["client_id"] != product["client_id"] or not product["active"]:
         return ENDED
     if review.decision == "reject":
         # Thanks belongs to the version they rejected, not to the next one on Testing.

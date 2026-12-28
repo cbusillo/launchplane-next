@@ -538,7 +538,7 @@ class TestReports(HttpCase):
         }
         requests = self.env["launchplane.request"]
         self.assertIn(site.id, home.production_targets(self.env))
-        self.assertTrue(cast(Any, site).with_user(director).archive_notice())
+        self.assertIn(site.display_name, cast(Any, site).with_user(director).archive_notice())
 
         site.with_user(director).action_archive()
         self.assertNotIn(site.id, home.production_targets(self.env))

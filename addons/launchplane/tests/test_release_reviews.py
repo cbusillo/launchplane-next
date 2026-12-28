@@ -851,7 +851,21 @@ class TestReleaseReviews(HttpCase):
         self.assertEqual((row.stands, row["replaced_by_id"].stands), (Stands.FAILED, Stands.WAITING))
 
     def test_a_client_can_still_reject_a_live_hotfix_after_its_site_is_archived(self) -> None:
-        fixture, _followup, _proof = self._hotfix_with_followup()
+        fixture, followup, _proof = self._hotfix_with_followup()
+        self.env["launchplane.request"].create(
+            [
+                {
+                    "product": self.product.name,
+                    "product_id": self.product.id,
+                    "lane": "production",
+                    "work": Work.MOVE.value,
+                    "build": followup.build,
+                    "asked_by": "fixture",
+                    "stands": Stands.WAITING.value,
+                    "release_review_id": followup.id,
+                }
+            ]
+        )
         self.product.active = False
         row = self._reject_hotfix(fixture.original["release_review_id"], fixture.active)
         self.assertEqual(row["rollback_to_id"], fixture.target)

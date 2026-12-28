@@ -230,7 +230,7 @@ class Product(models.Model):
             live = "%s is live. It keeps running, but Launchplane stops checking it and won't tell you if it goes down."
             notices.append(say(live, self.display_name))
         if self._may_be_on_a_server():
-            notices.append(say("Anything it has on our server stays there and keeps running."))
+            notices.append(say("Anything running on our server keeps running there."))
         return " ".join(notices)
 
     def _may_be_on_a_server(self) -> bool:

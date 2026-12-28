@@ -11,6 +11,7 @@ from launchplane.docker_answers import LANE_LABEL, PRODUCT_LABEL, ContainerHostE
 from launchplane.instance import web_address_of
 from launchplane.product import ProductError
 from launchplane.proxy import ProxyError, TraefikProxy
+from launchplane.record import SITE_ARCHIVED
 from launchplane.secret_boundary import JsonValue
 
 from .boundary import process_secrets
@@ -50,6 +51,8 @@ def placement(env: api.Environment, arguments: dict[str, JsonValue]) -> Reply:
     product = product_named(env, subject) if isinstance(subject, str) else records(env, Product).browse(subject).exists()
     if not product or not can_work_on(env, product.ids[0]):
         return Reply(status=403, body={"error": "This account cannot assign a host for that product."})
+    if not product.active:
+        return Reply(status=409, body={"error": SITE_ARCHIVED})
     name = str(product.name)
     if is_control(name, lane):
         return Reply(status=422, body={"error": "Launchplane's own lanes use its release path."})
