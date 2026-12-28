@@ -45,7 +45,6 @@ from .requests import records
 from .reviews import ReleaseReview, client_reviews
 from .rollback import can_retry_rejection
 from .sites import actionable
-from .store import waits_for_release_window
 
 TITLES = {
     "accept": {"change": "Looks right?", "release": "Accept this version?", "urgent": "Keep this version?"},
@@ -53,7 +52,9 @@ TITLES = {
     "release_now": {"release": "Release it now?"},
 }
 STILL_GOING = "We can't reach your site and we've been alerted. Your answer was not saved, so this release still goes ahead."
-KINDS = [("change", "New change"), ("release", "New version ready"), ("urgent", "Urgent fix, already live")]
+KINDS = [("change", "Change"), ("release", "Release"), ("urgent", "Urgent fix")]
+ASKING = {"change": "New change", "release": "New version ready", "urgent": "Urgent fix, already live"}
+CHANGED = "This changed. Reload the page."
 
 
 # A change on its preview and a release on Testing are the same thing to a Client: something that asks for their answer.
@@ -66,7 +67,14 @@ class ClientQuestion(models.Model):
     _depends: ClassVar = {  # pyright: ignore[reportIncompatibleVariableOverride]
         "launchplane.merge.receipt": ["client_id", "product_id", "tree"],
         "launchplane.product": ["client_id", "production_use"],
-        "launchplane.release.review": ["client_id", "product_id", "production_use", "temporary_hotfix"],
+        "launchplane.release.review": [
+            "client_id",
+            "decision",
+            "product_id",
+            "production_use",
+            "reopened_review_id",
+            "temporary_hotfix",
+        ],
     }
     # Only what the site's own Client was asked. Before a site is live, nobody asks them.
     _table_sql = SQL(  # pyright: ignore[reportAssignmentType, reportIncompatibleMethodOverride]
@@ -78,7 +86,8 @@ class ClientQuestion(models.Model):
             UNION ALL
             SELECT 2 * id + 1, CASE WHEN temporary_hotfix THEN 'urgent' ELSE 'release' END, NULL::integer, id, product_id, client_id,
                    create_date
-              FROM launchplane_release_review WHERE production_use <> 'prelaunch'
+              FROM launchplane_release_review
+             WHERE production_use <> 'prelaunch' AND (reopened_review_id IS NULL OR decision = 'reject')
         ) asked JOIN launchplane_product site ON (site.id, site.client_id) = (asked.product_id, asked.client_id)
          WHERE site.production_use <> 'prelaunch'
         )"""
@@ -111,16 +120,18 @@ class ClientQuestion(models.Model):
     def _compute_words(self) -> None:
         for question in self:
             asked = question.sudo()
-            question.headline = dict(KINDS)[str(question.kind)]
             if release := cast(ReleaseReview, asked["release_id"]):
                 question.changes = "\n".join(f"• {change.text}" for change in listed_changes(release))
                 question.answer = release_answer(release, decision_request(release))
                 question.can_undo = can_undo_rejection(release, self.env.uid)
+                asks = is_waiting(release)
             else:
                 change = cast(MergeReceipt, asked["change_id"])
                 question.changes = change.title or "No description"
                 question.answer = change_answer(change)
                 question.can_undo = can_undo_decline(change, self.env.uid)
+                asks = not change.finished and not change["approved_by_id"]
+            question.headline = (ASKING if asks else dict(KINDS))[str(question.kind)]
 
     def action_undo(self) -> dict[str, Any]:
         self.ensure_one()
@@ -157,7 +168,6 @@ class ClientQuestion(models.Model):
     def _describe_release(self) -> dict[str, Any]:
         release = cast(ReleaseReview, self.sudo()["release_id"])
         note, still, move = release_note(release), open_answers(release), decision_request(release)
-        under_way = move.stands in (Stands.WAITING, Stands.WORKING) and not waits_for_release_window(move)
         return {
             "told": bullets(f"{note.title}\n{note.summary}"),
             "look": f"/release-reviews/{release.id}/testing?look=1" if can_look_on_testing(release) else False,
@@ -169,7 +179,7 @@ class ClientQuestion(models.Model):
             "can_refuse": still.reject,
             "can_release_now": bool(still.sooner_at),
             "can_retry": can_retry_rejection(release, self.env.uid),
-            "release_unsettled": bool(release.decision and under_way),
+            "release_unsettled": bool(release.decision and move.stands in (Stands.WAITING, Stands.WORKING)),
         }
 
     def action_agree(self) -> dict[str, Any]:
@@ -184,12 +194,17 @@ class ClientQuestion(models.Model):
     def action_retry(self) -> dict[str, Any]:
         self.ensure_one()
         self.check_access("read")
-        return self._answer("reject", str(self.sudo()["release_id"].reason))
+        release = cast(ReleaseReview, self.sudo()["release_id"])
+        if not release or not can_retry_rejection(release, self.env.uid):
+            raise UserError(CHANGED)
+        return self._answer("reject", str(release.reason))
 
     def _ask(self, decision: str) -> dict[str, Any]:
         self.ensure_one()
         self.check_access("read")
         release = cast(ReleaseReview, self.sudo()["release_id"])
+        if self.kind not in TITLES[decision]:
+            raise UserError(CHANGED)
         means, possible, waits, scheduled = "It doesn't go live yet." if decision == "accept" else "", True, False, 0
         if release and decision == "accept":
             consequence = accepting_means(release)
@@ -224,6 +239,8 @@ class ClientQuestion(models.Model):
         number = change.ids[0]
         if decision == "undo":
             result = undo_decline(self.env, number)
+        elif self.kind not in TITLES[decision]:
+            raise UserError(CHANGED)
         else:
             shown = (str(change.head), str(change.preview_build))
             result = decide_review(self.env, number, *shown, reason, approve=decision == "accept")
@@ -250,8 +267,12 @@ def leave_for(url: str) -> dict[str, Any]:
     return {"type": "ir.actions.act_url", "url": url, "target": "self"}
 
 
+def is_waiting(release: ReleaseReview) -> bool:
+    return actionable(release) and release._is_current()  # pyright: ignore[reportPrivateUsage]
+
+
 def sort_releases(releases: ReleaseReview) -> tuple[list[int], list[int]]:
-    waiting = releases.filtered(lambda row: actionable(row) and row._is_current())  # pyright: ignore[reportPrivateUsage]
+    waiting = releases.filtered(is_waiting)
     decided = releases.filtered(lambda row: bool(row.decision) and not row["reopened_review_id"])
     return [2 * number + 1 for number in waiting.ids], [2 * number + 1 for number in decided.ids]
 

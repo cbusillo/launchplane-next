@@ -31,7 +31,7 @@
                     <p invisible="not look or kind == 'change'"><field name="look" widget="url" text="Open testing"/></p>
                     <notebook>
                         <page string="Changes" name="changes"><div class="lp_changes text-break"><field name="told"/></div></page>
-                        <page string="Your words" name="said" invisible="not said"><div class="lp_changes text-break"><field name="said"/></div></page>
+                        <page string="Reason" name="said" invisible="not said"><div class="lp_changes text-break"><field name="said"/></div></page>
                         <page string="Details" name="details">
                             <div class="lp_changes text-break"><field name="details"/></div>
                             <p invisible="not source_link"><field name="source_link" widget="url" text="Original request"/></p>
@@ -57,12 +57,12 @@
                     <field name="reason"/>
                 </div>
                 <footer>
-                    <button name="action_send" type="object" string="Looks right" class="btn-primary" invisible="decision != 'accept' or kind != 'change'"/>
-                    <button name="action_send" type="object" string="Accept" class="btn-primary" invisible="decision != 'accept' or kind != 'release' or not possible"/>
-                    <button name="action_send" type="object" string="Keep" class="btn-primary" invisible="decision != 'accept' or kind != 'urgent'"/>
-                    <button name="action_send" type="object" string="Not right" class="btn-primary" invisible="decision != 'reject' or kind != 'change'"/>
-                    <button name="action_send" type="object" string="Reject" class="btn-primary" invisible="decision != 'reject' or kind == 'change'"/>
-                    <button name="action_send" type="object" string="Release now" class="btn-primary" invisible="decision != 'release_now'"/>
+                    <button name="action_send" type="object" context="{'reason': reason}" string="Looks right" class="btn-primary" invisible="decision != 'accept' or kind != 'change'"/>
+                    <button name="action_send" type="object" context="{'reason': reason}" string="Accept" class="btn-primary" invisible="decision != 'accept' or kind != 'release' or not possible"/>
+                    <button name="action_send" type="object" context="{'reason': reason}" string="Keep" class="btn-primary" invisible="decision != 'accept' or kind != 'urgent'"/>
+                    <button name="action_send" type="object" context="{'reason': reason}" string="Not right" class="btn-primary" invisible="decision != 'reject' or kind != 'change'"/>
+                    <button name="action_send" type="object" context="{'reason': reason}" string="Reject" class="btn-primary" invisible="decision != 'reject' or kind == 'change'"/>
+                    <button name="action_send" type="object" context="{'reason': reason}" string="Release now" class="btn-primary" invisible="decision != 'release_now'"/>
                     <button special="cancel" string="Cancel" class="btn-secondary"/>
                     <button name="action_release_now" type="object" string="Release now" class="btn-secondary" invisible="decision != 'accept' or not can_release_now"/>
                 </footer>

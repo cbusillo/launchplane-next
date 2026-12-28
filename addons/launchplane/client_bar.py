@@ -138,7 +138,7 @@ def describe_release(review: ReleaseReview, own: str) -> dict[str, Any]:
         "at": at.replace(tzinfo=UTC).isoformat() if at else None,
         # Testing can move on once the release is accepted, so the changes are listed only while they can be tried there.
         "changes": list_changes(review) if stage == "ready" else [],
-        # A bar that sees "to" here fills it in and keeps its tab. An older one opens a window, which closes itself.
+        # A bar that sees "to" here keeps its tab. Launchplane doesn't read it, so no address in it leads anywhere.
         "accept": f"{page}/accept?to=" if stage == "ready" else None,
         "reject": f"{page}/reject?to=" if stage == "ready" else None,
     }
@@ -209,7 +209,10 @@ class ClientBar(http.Controller):
         latest = current_review(review, review["product_id"], review["client_id"])
         # A refresh of Testing asks again about the same build, and the email still leads here.
         if latest != review and latest.build == review.build:
-            return http.Response(status=HTTPStatus.SEE_OTHER, headers={"Location": f"/release-reviews/{latest.ids[0]}/testing"})
+            asked = "?look=1" if look else ""
+            return http.Response(
+                status=HTTPStatus.SEE_OTHER, headers={"Location": f"/release-reviews/{latest.ids[0]}/testing{asked}"}
+            )
         origin, release = reader_origin(review), describe_release(review, own_origin(review.env))
         is_odoo = is_odoo_site(review)
         # An Odoo site can move on once the release is answered, and its bar already follows in the open tab.

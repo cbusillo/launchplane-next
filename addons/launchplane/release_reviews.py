@@ -808,9 +808,10 @@ def open_release(store: RequestStore, row: MoveRequest, opening: Opening) -> Non
 
 def notify_client(review: ReleaseReview, intent: MoveRequest) -> int | None:
     partner: models.BaseModel = review["client_id"]
-    body = Markup('<p>%s: %s <a href="/release-reviews">Open</a></p>') % (
+    body = Markup('<p>%s: %s <a href="/release-reviews/%s">Open</a></p>') % (
         review["product_id"].display_name,
         "Urgent fix is live. Keep or reject it." if review.temporary_hotfix else "New release to review.",
+        review.ids[0],
     )
     return notify_release_account(intent, partner, partner["user_ids"], body)
 
@@ -1802,7 +1803,8 @@ def waits_for_us(move: MoveRequest) -> bool:
 
 def under_way_line(review: ReleaseReview, move: MoveRequest) -> str:
     if waits_for_release_window(move) and isinstance(move.retry_at, datetime):
-        return f"Goes live {client_time(review['client_id'], move.retry_at)}."
+        on_time = move.retry_at.replace(tzinfo=UTC) > datetime.now(UTC) and not review["product_id"].sudo()["releases_held"]
+        return f"Goes live {client_time(review['client_id'], move.retry_at)}." if on_time else "Waiting for us."
     if move["blocked_by_id"]:
         return "Waiting its turn."
     now = "Waiting for us." if waits_for_us(move) else "Going back now." if review.decision == "reject" else "Going live now."
@@ -1836,9 +1838,16 @@ def release_outcome(review: ReleaseReview, move: MoveRequest) -> str:
     return "Replaced by a newer one." if move.stands == Stands.REPLACED else ended_line(review, move)
 
 
+# Two people can share one Client, so an answer names who gave it.
+def answerer(user: models.BaseModel) -> str:
+    return "You" if user.id == user.env.uid else str(user["name"])
+
+
 def release_answer(review: ReleaseReview, move: MoveRequest) -> str:
-    said = {"accept": "You accepted it.", "reject": "You rejected it."}.get(str(review.decision), "")
-    return f"{said} {release_outcome(review, move)}".strip() if said else ""
+    if not review.decision:
+        return ""
+    said = "accepted" if review.decision == "accept" else "rejected"
+    return f"{answerer(review['decided_by_id'])} {said} it. {release_outcome(review, move)}".strip()
 
 
 def human_name(user: models.BaseModel) -> str:
@@ -1916,15 +1925,16 @@ def accepting_means(review: ReleaseReview) -> Consequence:
     if review.temporary_hotfix:
         return Consequence("It stays live.")
     client, now = review["client_id"], datetime.now(UTC)
+    exact = f"Your live {site_or_bot(review['product_id'])} gets exactly this version."
     at, has_hours = release_schedule(review, now), bool(client["launchplane_release_calendar_id"])
     if at is None:
         no_time = "No time outside business hours in the next 15 days. Ask us to check your hours."
         return Consequence(no_time, possible=False, waits=has_hours)
     if at > now:
-        return Consequence(f"Goes live {client_time(client, at)}. {offline_note(review)}".strip(), waits=True)
+        return Consequence(f"{exact} Goes live {client_time(client, at)}. {offline_note(review)}".strip(), waits=True)
     if has_hours or client["launchplane_release_any_time"]:
-        return Consequence(f"Goes live as soon as you accept. {offline_note(review)}".strip())
-    now_line = f"Goes live as soon as you accept, even during your workday. {offline_note(review)}".strip()
+        return Consequence(f"{exact} Goes live as soon as you accept. {offline_note(review)}".strip())
+    now_line = f"{exact} Goes live as soon as you accept, even during your workday. {offline_note(review)}".strip()
     return Consequence(f"{now_line}\n\nTo wait until you close, ask us to set your business hours.")
 
 

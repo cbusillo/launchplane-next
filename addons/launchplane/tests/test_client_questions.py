@@ -119,8 +119,7 @@ class TestClientQuestions(ClientBarCase):
     def _answer(self, question: int, button: str, reason: str = "") -> dict[str, Any]:
         self.authenticate(self.client["login"], self.client["login"])  # pyright: ignore[reportUnknownMemberType]
         opened = self._call("launchplane.client.question", button, [question])["result"]
-        self._call("launchplane.client.answer", "write", [opened["res_id"]], {"reason": reason})
-        reply = self._call("launchplane.client.answer", "action_send", [opened["res_id"]])
+        reply = self._call("launchplane.client.answer", "action_send", [opened["res_id"]], context={"reason": reason})
         self.env.invalidate_all()
         return reply
 
@@ -181,6 +180,41 @@ class TestClientQuestions(ClientBarCase):
         self.assertIn("error", self._call("launchplane.client.answer", "action_send", window))
         self.env.invalidate_all()
         self.assertFalse(self.change["approved_by_id"] or self.change.finished)
+
+    def test_a_raw_call_cannot_answer_in_a_way_the_form_never_offers(self) -> None:
+        change, release = 2 * self.change.ids[0], 2 * self.review.ids[0] + 1
+        self.authenticate(self.client["login"], self.client["login"])  # pyright: ignore[reportUnknownMemberType]
+        with patch.object(client_questions, "send_decision") as sent:
+            for question, button in ((change, "action_retry"), (release, "action_retry"), (change, "action_release_now")):
+                self.assertIn("error", self._call("launchplane.client.question", button, [question]), button)
+            forged: dict[str, Any] = {"question": change, "kind": "release", "decision": "release_now"}
+            window = self._call("launchplane.client.answer", "create", [forged])["result"]
+            self.assertIn("error", self._call("launchplane.client.answer", "action_send", window, context={"reason": "Now"}))
+            sent.assert_not_called()
+        self.env.invalidate_all()
+        self.assertFalse(self.change.finished or self.review.decision)
+
+    def test_a_scheduled_release_names_its_time_only_while_it_will_keep_it(self) -> None:
+        release = self._accept(Stands.WAITING, waiting_for="Release window", retry_at=self._ago(hours=-3))
+        self.authenticate(self.client["login"], self.client["login"])  # pyright: ignore[reportUnknownMemberType]
+
+        def said() -> str:
+            question = [2 * self.review.ids[0] + 1]
+            return self._call("launchplane.client.question", "read", question, ["answer"])["result"][0]["answer"]
+
+        scheduled = said()
+        self.product.releases_held = True
+        held = said()
+        self.product.releases_held = False
+        self.assertEqual(said(), scheduled)
+        release.retry_at = self._ago(minutes=1)
+        self.assertNotEqual(scheduled, held)
+        self.assertEqual(said(), held)
+
+    def test_an_answer_names_the_person_when_someone_else_gave_it(self) -> None:
+        self.change.write({"approved_by_id": self.other.ids[0]})
+        ((_title, answer),) = self._site(self.client)["site_answers"]
+        self.assertIn(self.other["name"], answer)
 
     def test_an_accepted_release_can_be_rejected_on_its_form_until_it_starts(self) -> None:
         release = self._accept(Stands.WAITING)

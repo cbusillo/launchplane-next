@@ -56,7 +56,7 @@ MERGE_SETTLE_WAIT = timedelta(seconds=30)
 MERGEABILITY_RECHECK_DELAY = 1.0
 REASON_LIMIT = 2000
 NO_SERVER = "no_server"
-NEEDS_REASON = f"Say what's wrong, in up to {REASON_LIMIT:,} characters."
+NEEDS_REASON = f"Give a reason of up to {REASON_LIMIT:,} characters."
 
 
 class MergeReceipt(models.Model):
@@ -1027,9 +1027,11 @@ def note_title(note: str | None) -> str:
 
 
 def change_answer(review: MergeReceipt) -> str:
-    said = "You said it looks right." if review["approved_by_id"] else "You said it isn't right." if review["declined_by_id"] else ""
-    if not said or review.withdrawn:
+    answerer = review["approved_by_id"] or review["declined_by_id"]
+    if not answerer or review.withdrawn:
         return ""
+    who = "You" if answerer.id == review.env.uid else str(answerer["name"])
+    said = f"{who} said it looks right." if review["approved_by_id"] else f"{who} said it isn't right."
     if review.landed:
         return f"{said} This change is in."
     latest = current_review(review.env, review["product_id"], review.change, str(review.repository))

@@ -329,8 +329,8 @@ class TestReleaseReviews(HttpCase):
         }
         return records(self.env, MoveRequest).create(values)
 
-    def _call(self, model: str, method: str, *args: object) -> dict[str, Any]:
-        call: dict[str, Any] = {"model": model, "method": method, "args": args, "kwargs": {}}
+    def _call(self, model: str, method: str, *args: object, **named: object) -> dict[str, Any]:
+        call: dict[str, Any] = {"model": model, "method": method, "args": args, "kwargs": named}
         sent: dict[str, Any] = {"jsonrpc": "2.0", "method": "call", "params": call}
         return self.url_open("/web/dataset/call_kw", json=sent).json()  # pyright: ignore[reportUnknownMemberType]
 
@@ -351,8 +351,10 @@ class TestReleaseReviews(HttpCase):
         ][0]
 
     def _send(self, window: dict[str, Any], reason: str = "") -> dict[str, Any]:
+        # As Odoo's form does: it saves the window first, then presses the button with what was typed.
         self._call("launchplane.client.answer", "write", [window["id"]], {"reason": reason})
-        return self._call("launchplane.client.answer", "action_send", [window["id"]])
+        self.assertFalse(self._call("launchplane.client.answer", "read", [window["id"]], ["reason"])["result"][0]["reason"])
+        return self._call("launchplane.client.answer", "action_send", [window["id"]], context={"reason": reason})
 
     def test_an_answer_on_the_record_is_saved_and_ends_the_question(self) -> None:
         def answer_as_the_worker(env: api.Environment, operation: Operation, values: dict[str, Any], *, seconds: float) -> Reply:
