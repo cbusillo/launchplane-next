@@ -179,13 +179,19 @@ class ReleasedProduct(models.Model):
 
     def action_release_details(self) -> dict[str, Any]:
         cast(SiteActions, self)._check_director()  # pyright: ignore[reportPrivateUsage]
-        return open_form("launchplane.request", self.site_release_request, "Update")
+        return open_form("launchplane.request", self._shown_release().ids[0], "Update")
+
+    # The page names the release it shows. By the press, another one may have taken its place.
+    def _shown_release(self) -> MoveRequest:
+        row = records(self.env, MoveRequest).browse(self.env.context.get("release") or []).exists()  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType, reportAttributeAccessIssue]
+        if not row or row["product_id"] != self:
+            raise UserError(self.env._("This changed. Reload the page."))  # pyright: ignore[reportUnknownMemberType]
+        return row
 
     def action_cancel_release(self) -> None:
         cast(SiteActions, self)._check_director()  # pyright: ignore[reportPrivateUsage]
-        # The page names the release it shows. A newer one is never cancelled in its place.
-        row = records(self.env, MoveRequest).browse(self.env.context.get("release") or []).exists()  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType, reportAttributeAccessIssue]
-        if row["product_id"] != self or not can_cancel_release(row):
+        row = self._shown_release()
+        if not can_cancel_release(row):
             raise UserError(self.env._("This changed. Reload the page."))  # pyright: ignore[reportUnknownMemberType]
         reply = cancel_request(self.env, row.ids[0], forward=True, unless_started=True)
         answer = json.loads(reply.get_data())  # pyright: ignore[reportUnknownMemberType]
