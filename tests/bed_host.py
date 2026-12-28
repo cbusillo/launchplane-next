@@ -28,6 +28,8 @@ from tests.bed_dns import write_guest_wrapper
 
 TEST_GUESTS = range(410, 500)
 PAIR_NUMBERS = TEST_GUESTS[::2]
+# The test network hands out host numbers 50 to 199 itself.
+HOST_NUMBERS = dict(zip(TEST_GUESTS, (*range(10, 50), *range(200, 250)), strict=True))
 BED_TAG = "lp-throwaway"
 OWNER = "Launchplane bed "
 ACTIVE_PAIRS = 8
@@ -140,9 +142,8 @@ class Pool:
             [*self.shell(guest), command], input=given, stdout=subprocess.DEVNULL, text=True, check=True, timeout=GUEST_SECONDS
         )
 
-    # The test network hands out host numbers 50 to 199 itself, so the test servers use 10 to 49 and 200 to 249.
     def address(self, guest: int) -> str:
-        return str(self.settings.gateway.network[guest - 400 if guest < 450 else guest - 250])
+        return str(self.settings.gateway.network[HOST_NUMBERS[guest]])
 
     # Proxmox gives a guest without a name server the host's own, which the test network cannot reach.
     def network(self, guest: int) -> dict[str, str]:
@@ -225,9 +226,6 @@ class Pair:
             for guest, size in zip(self.guests, (CONTROL_SIZE, SCRATCH_SIZE), strict=True)
         ]
         pool.finish(*jobs)
-        # Proxmox allows the tag only once the guest is a pool member.
-        for guest in self.guests:
-            pool.ask("PUT", f"{pool.node}/lxc/{guest}/config", tags=BED_TAG)
         self.start(pool)
         guests = [
             pool.ready_guest(guest, self.hostname(guest), created_key(pool.address(guest), pool.log(job)))
@@ -257,8 +255,9 @@ class Pair:
         return self.configure(pool, *ready)
 
     def start(self, pool: Pool) -> None:
+        # Proxmox allows the tag only once the guest is a pool member.
         for guest in self.guests:
-            pool.ask("PUT", f"{pool.node}/lxc/{guest}/config", **pool.network(guest))
+            pool.ask("PUT", f"{pool.node}/lxc/{guest}/config", tags=BED_TAG, **pool.network(guest))
         pool.finish(*(pool.ask("POST", f"{pool.node}/lxc/{guest}/status/start") for guest in self.guests))
 
     def configure(self, pool: Pool, control: Guest, scratch: Guest) -> dict[str, object]:

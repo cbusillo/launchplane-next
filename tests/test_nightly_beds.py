@@ -102,6 +102,7 @@ class PretendPool(bed_host.Pool):
         self.guests: dict[int, dict[str, object]] = {}
         self.deleted: list[int] = []
         self.stopped: set[int] = set()
+        self.started_cards: set[str] = set()
         self.memory, self.load = 1024**4, 1.0
         self.host = Mock(active_tasks=Mock(return_value=[]))
 
@@ -124,6 +125,8 @@ class PretendPool(bed_host.Pool):
                 return {"status": "running"}
             case "PUT", ["lxc", guest, "config"]:
                 self.guests[int(guest)] |= fields
+            case "POST", ["lxc", guest, "status", "start"]:
+                self.started_cards.add(str(self.guests[int(guest)]["net0"]))
             case "POST", ["lxc", guest, "status", "stop"]:
                 self.stopped.add(int(guest))
             case "DELETE", ["lxc", guest]:
@@ -163,15 +166,15 @@ def test_host_retires_a_failed_allocation_and_preserves_the_booking_for_another_
     assert pool.deleted == [412, 413, 412, 413]
 
 
-def test_every_test_server_starts_with_its_own_address_and_card_clear_of_the_ones_the_network_uses() -> None:
+def test_every_test_server_number_always_starts_with_its_own_address_and_card_clear_of_the_ones_the_network_uses() -> None:
     pool = PretendPool()
-    for control in bed_host.PAIR_NUMBERS:
+    for control in (*bed_host.PAIR_NUMBERS, *bed_host.PAIR_NUMBERS):
         pair = bed_host.Pair(control)
         pool.hold(pair)
         pair.start(pool)
-    cards = [dict(part.split("=") for part in str(config["net0"]).split(",")) for config in pool.guests.values()]
+    cards = [dict(part.split("=") for part in card.split(",")) for card in pool.started_cards]
     hosts = {int(IPv4Interface(card["ip"]).ip) - int(pool.settings.gateway.network.network_address) for card in cards}
-    assert len(hosts) == len({card["hwaddr"] for card in cards}) == len(bed_host.TEST_GUESTS)
+    assert len(cards) == len(hosts) == len({card["hwaddr"] for card in cards}) == len(bed_host.TEST_GUESTS)
     assert hosts.isdisjoint({0, 1, 4, 255, *range(50, 200)})
 
 
