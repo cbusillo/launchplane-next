@@ -701,13 +701,13 @@ def same_text_edits(old: list[bytes], reviewed: list[bytes], new: list[bytes], c
 
 # GitHub counts a skipped required check as passed. Here it has to have run.
 def has_passed(reported: list[dict[str, Any]], name: str, app: int | None) -> bool:
-    results = [
-        check.get("conclusion") or check.get("state")
-        for check in reported
-        if check["name"] == name
-        and (app in (None, -1) or app == ((check.get("checkSuite") or {}).get("app") or {}).get("databaseId"))
-    ]
-    return bool(results) and set(results) == {"SUCCESS"}
+    results: set[str | None] = set()
+    for check in reported:
+        suite: dict[str, Any] = check.get("checkSuite") or {}
+        source: dict[str, Any] = suite.get("app") or {}
+        if check["name"] == name and app in (None, -1, source.get("databaseId")):
+            results.add(check.get("conclusion") or check.get("state"))
+    return results == {"SUCCESS"}
 
 
 class MergeHost:
