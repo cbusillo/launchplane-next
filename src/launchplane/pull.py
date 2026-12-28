@@ -15,8 +15,8 @@ FINAL_ANSWERS: Final = (HTTPStatus.BAD_REQUEST, HTTPStatus.FORBIDDEN, HTTPStatus
 
 
 # Docker answers 404 for an image its registry does not have. Its containerd store reports a registry's denial as 500.
-def is_registry_refusal(failure: APIError) -> bool:
-    return failure.status_code in FINAL_ANSWERS or "error from registry: denied" in str(failure)
+def is_registry_refusal(answer: APIError) -> bool:
+    return answer.status_code in FINAL_ANSWERS or "error from registry: denied" in str(answer)
 
 
 def pull() -> None:
