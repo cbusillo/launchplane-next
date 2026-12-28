@@ -16,7 +16,7 @@ from typing import Any, Final, Literal, cast
 from urllib.parse import quote
 
 from githubkit import AppInstallationAuthStrategy, GitHub
-from githubkit.exception import GitHubException, RequestFailed
+from githubkit.exception import GitHubException, GraphQLMissingPageInfo, RequestFailed
 from githubkit.utils import UNSET
 
 # noinspection PyPackageRequirements
@@ -799,14 +799,27 @@ class MergeHost:
         value = self.client.graphql(
             """query ($owner: String!, $name: String!, $number: Int!) {
                 repository(owner: $owner, name: $name) {
-                    pullRequest(number: $number) { headRefOid reviewDecision }
+                    pullRequest(number: $number) {
+                        headRefOid
+                        reviewDecision
+                        reviewRequests(first: 100) { nodes { asCodeOwner } }
+                        latestOpinionatedReviews(first: 100, writersOnly: true) { nodes { state } }
+                        reviews(first: 1, states: DISMISSED) { totalCount }
+                    }
                 }
             }""",
             {"owner": owner, "name": name, "number": change.number},
         )["repository"]["pullRequest"]
         if value["headRefOid"] != change.head:
             raise GitHostError("The change moved while its review was read. Check it again.")
-        return value["reviewDecision"] in ("REVIEW_REQUIRED", "CHANGES_REQUESTED")
+        # GitHub gives no decision when only a code owner has to approve. A new push can dismiss that approval without a new request.
+        opinions = {review["state"] for review in value["latestOpinionatedReviews"]["nodes"]}
+        return (
+            value["reviewDecision"] in ("REVIEW_REQUIRED", "CHANGES_REQUESTED")
+            or any(request["asCodeOwner"] for request in value["reviewRequests"]["nodes"])
+            or "CHANGES_REQUESTED" in opinions
+            or (value["reviews"]["totalCount"] > 0 and "APPROVED" not in opinions)
+        )
 
     def _pull_request(self, number: int) -> dict[str, Any]:
         value = self.read(f"{self.path}/pulls/{number}")
@@ -885,11 +898,11 @@ class MergeHost:
 
     def checks_passed(self, change: Change) -> bool:
         owner, name = self.identity.repository.split("/", 1)
-        commit = self.client.graphql(
-            """query ($owner: String!, $name: String!, $head: GitObjectID!) {
+        pages = self.client.graphql.paginate(
+            """query ($owner: String!, $name: String!, $head: GitObjectID!, $cursor: String) {
                 repository(owner: $owner, name: $name) {
-                    object(oid: $head) { ... on Commit { statusCheckRollup { state contexts(first: 100) {
-                        pageInfo { hasNextPage }
+                    object(oid: $head) { ... on Commit { statusCheckRollup { state contexts(first: 100, after: $cursor) {
+                        pageInfo { hasNextPage endCursor }
                         nodes {
                             ... on CheckRun { name conclusion checkSuite { app { databaseId } } }
                             ... on StatusContext { name: context state }
@@ -898,13 +911,14 @@ class MergeHost:
                 }
             }""",
             {"owner": owner, "name": name, "head": change.head},
-        )["repository"]["object"]
-        checks: dict[str, Any] | None = commit["statusCheckRollup"] if commit else None
-        if checks is None or checks["state"] != "SUCCESS":
+        )
+        try:
+            checks = [page["repository"]["object"]["statusCheckRollup"] for page in pages]
+        except GraphQLMissingPageInfo:
+            return False  # Nothing has reported on this head yet.
+        if any(page["state"] != "SUCCESS" for page in checks):
             return False
-        if checks["contexts"]["pageInfo"]["hasNextPage"]:
-            raise GitHostError("The git host returned incomplete merge evidence.")
-        reported = checks["contexts"]["nodes"]
+        reported = [check for page in checks for check in page["contexts"]["nodes"]]
         return all(has_passed(reported, name, app) for name, app in self.required_checks(change.target))
 
     # The summary of all checks leaves out a required check that never reported.

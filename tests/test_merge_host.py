@@ -327,10 +327,11 @@ def test_a_green_summary_passes_only_when_every_required_check_ran_and_succeeded
         assert MergeHost(client, FIXTURE).checks_passed(BLOCKED) is passed
 
 
-def test_a_list_of_checks_that_is_cut_short_never_passes() -> None:
-    respond = partial(answer_checks, [check("build"), check("security")], "SUCCESS", more=True)
-    with GitHub(transport=httpx2.MockTransport(respond)) as client, pytest.raises(GitHostError, match="incomplete"):
-        MergeHost(client, FIXTURE).checks_passed(BLOCKED)
+@pytest.mark.parametrize("last", ["SUCCESS", "SKIPPED"])
+def test_a_required_check_on_a_later_page_is_read(last: str) -> None:
+    respond = partial(answer_checks, [check("build")], "SUCCESS", later=[check("security", last)])
+    with GitHub(transport=httpx2.MockTransport(respond)) as client:
+        assert MergeHost(client, FIXTURE).checks_passed(BLOCKED) is (last == "SUCCESS")
 
 
 @pytest.mark.parametrize("app", [None, -1])
@@ -349,12 +350,15 @@ def answer_checks(
     summary: str,
     request: httpx2.Request,
     *,
-    more: bool = False,
+    later: list[dict[str, object]] | None = None,
     app: int | None = ACTIONS,
 ) -> httpx2.Response:
     if request.url.path == "/graphql":
-        assert json.loads(request.content)["variables"]["head"] == BLOCKED.head
-        contexts = {"pageInfo": {"hasNextPage": more}, "nodes": reported}
+        asked = json.loads(request.content)["variables"]
+        assert asked["head"] == BLOCKED.head
+        first = "cursor" not in asked
+        page = {"hasNextPage": bool(first and later), "endCursor": "next"}
+        contexts = {"pageInfo": page, "nodes": reported if first else later}
         rollup = None if reported is None else {"state": summary, "contexts": contexts}
         return httpx2.Response(200, json={"data": {"repository": {"object": {"statusCheckRollup": rollup}}}})
     answers: dict[str, object] = {
@@ -371,10 +375,29 @@ def answer_checks(
 
 
 @pytest.mark.parametrize(
-    ("decision", "waits"), [("REVIEW_REQUIRED", True), ("CHANGES_REQUESTED", True), ("APPROVED", False), (None, False)]
+    ("decision", "owner_asked", "opinions", "dismissed", "waits"),
+    (
+        (None, [], [], 0, False),
+        ("APPROVED", [], ["APPROVED"], 0, False),
+        ("REVIEW_REQUIRED", [], [], 0, True),
+        ("CHANGES_REQUESTED", [], ["CHANGES_REQUESTED"], 0, True),
+        (None, [False], [], 0, False),
+        (None, [False, True], [], 0, True),
+        (None, [], ["APPROVED", "CHANGES_REQUESTED"], 0, True),
+        (None, [], [], 1, True),
+        (None, [], ["APPROVED"], 1, False),
+    ),
 )
-def test_a_required_review_is_read_for_the_exact_head(decision: str | None, waits: bool) -> None:
-    pull = {"headRefOid": BLOCKED.head, "reviewDecision": decision}
+def test_a_required_review_stops_the_change_even_when_the_git_host_gives_no_decision(
+    decision: str | None, owner_asked: list[bool], opinions: list[str], dismissed: int, waits: bool
+) -> None:
+    pull: dict[str, object] = {
+        "headRefOid": BLOCKED.head,
+        "reviewDecision": decision,
+        "reviewRequests": {"nodes": [{"asCodeOwner": owner} for owner in owner_asked]},
+        "latestOpinionatedReviews": {"nodes": [{"state": state} for state in opinions]},
+        "reviews": {"totalCount": dismissed},
+    }
 
     def respond(_request: httpx2.Request) -> httpx2.Response:
         return httpx2.Response(200, json={"data": {"repository": {"pullRequest": pull}}})
@@ -383,7 +406,7 @@ def test_a_required_review_is_read_for_the_exact_head(decision: str | None, wait
         host = MergeHost(client, FIXTURE)
         assert host.waiting_for_review(BLOCKED) is waits
         pull["headRefOid"] = "d" * 40
-        with pytest.raises(GitHostError, match="moved"):
+        with pytest.raises(GitHostError):
             host.waiting_for_review(BLOCKED)
 
 

@@ -166,6 +166,7 @@ class TestMerges(TransactionCase):
 
     def test_a_blocked_change_is_asked_about_and_merged_only_when_its_checks_and_review_pass(self) -> None:
         self.host.change.return_value = blocked = replace(CHANGE, readiness=MergeReadiness.REQUIREMENTS)
+        self._use_a_reader_that_cannot_read_checks()
         self._approved()
         admin = self.env(user=self.admin.ids[0], su=False)
         for passed, review_needed, actor in ((False, False, "CI or change author"), (True, True, "Required reviewer")):
@@ -184,6 +185,31 @@ class TestMerges(TransactionCase):
         self.host.change.side_effect = [blocked, replace(blocked, merged=True, candidate=LANDED)]
         self.host.landed.return_value = Commit(LANDED, TREE, (BASE, HEAD))
         self.assertEqual(self._merge().landed, LANDED)
+
+    def _use_a_reader_that_cannot_read_checks(self) -> Mock:
+        reader = Mock(spec=MergeHost, identity=FIXTURE)
+        for answer in ("change", "preview", "merge_base", "same_change", "changes_workflows", "waiting_for_review"):
+            setattr(reader, answer, getattr(self.host, answer))
+        reader.checks_passed.side_effect = GitHostError("The reader cannot read checks.")
+        TestCase.enterContext(self, patch.object(merges, "review_host", return_value=nullcontext(reader)))
+        return reader
+
+    def test_a_blocked_change_that_moves_while_its_checks_are_read_is_not_asked_about(self) -> None:
+        self._assign_client()
+        blocked = replace(CHANGE, readiness=MergeReadiness.REQUIREMENTS)
+        self._use_a_reader_that_cannot_read_checks().change = Mock(return_value=blocked)
+        admin = self.env(user=self.admin.ids[0], su=False)
+        for moved in (
+            replace(blocked, target="release"),
+            replace(blocked, state="draft"),
+            replace(blocked, readiness=MergeReadiness.CONFLICT),
+            replace(blocked, head=LANDED),
+        ):
+            self.host.change.return_value = moved
+            result = merges.prepare_client_review(admin, PRODUCT, CHANGE.number)
+            self.assertEqual((result.status, result.review), (HTTPStatus.CONFLICT, None), result.reason)
+        self.host.change.return_value = blocked
+        self.assertTrue(self._open_review())
 
     def test_a_blocked_change_behind_the_default_branch_is_not_merged(self) -> None:
         self._approved()
