@@ -1,5 +1,6 @@
 import time
 from collections.abc import Callable, Generator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
 from dataclasses import astuple, dataclass, field, replace
 from datetime import UTC, datetime
@@ -752,7 +753,6 @@ class Lanes:
         self.read_cancels = read_cancels
         self.read_working = read_working
 
-    # The containers are read before the proxy, so what is secret on the host is known before anything can be said of it.
     @observing()
     def read(
         self,
@@ -767,11 +767,14 @@ class Lanes:
         if deadline is None:
             deadline = monotonic() + INVENTORY_SECONDS
         read_at = datetime.now(UTC)
-        if scope.lane and not scope.storage:
-            on_host = self.host.read_for_move(scope.lane)
-        else:
-            on_host = self.host.read(scope.lane) if scope.parts else None
-        reading = Reading(read_at, self.proxy.read(), on_host)
+        with ThreadPoolExecutor(max_workers=1) as beside:
+            # Leaving the block waits for the containers, so what is secret is known before a proxy error is told.
+            routes = beside.submit(self.proxy.read) if scope.parts and scope.lane is None else None
+            if scope.lane and not scope.storage:
+                on_host = self.host.read_for_move(scope.lane)
+            else:
+                on_host = self.host.read(scope.lane) if scope.parts else None
+        reading = Reading(read_at, routes.result() if routes else self.proxy.read(), on_host)
         if select is not None:
             reading = select(reading)
         if not scope.web_addresses:
