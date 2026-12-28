@@ -52,7 +52,7 @@ class PublicAddressError(ValueError):
     pass
 
 
-NOT_PUBLIC = "Enter a public HTTPS address without sign-in details, a query, or a fragment."
+NOT_PUBLIC: Final = "Enter a public HTTPS address without sign-in details, a query, or a fragment."
 
 
 def public_url(address: str, *, allow_query: bool = False) -> SplitResult:
