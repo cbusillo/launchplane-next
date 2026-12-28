@@ -199,7 +199,11 @@ def list_changes(product: Product, host: MergeHost, no_merge: MergeRefused | Non
     listed: list[ListedChange] = []
     for each, change in zip(opened, read_changes(host, [each.number for each in opened]), strict=True):
         review = current_review(product.env, product, each.number)
-        unasked = not internal and says_nothing_to_test(change) and not was_ever_asked(product.env, product, each.number)
+        unasked = (
+            not internal
+            and says_nothing_to_test(change)
+            and not was_ever_asked(product.env, host.identity.repository_id, each.number)
+        )
         covered = is_covered(host, review, change)
         merging = internal or unasked or (covered and is_approved(product, review))
         shown = list_change(each, read_wait(host, change, merging=merging, no_merge=no_merge))

@@ -729,6 +729,7 @@ class TestMerges(MergeFixture):
             f"{NOTHING}\n\n## **Client  test notes**\n\nCheck the new invoice totals.",
             f"{NOTHING}\n\n## Why\n\n1. Client change: prices went up.",
             f"{section}Nothing for the Client to test: ?",
+            f"Totals include shipping.\n\n<!--\n{NOTHING} -->",
         ):
             self.host.change.return_value = self.host.confirm_change.return_value = replace(UNSEEN, body=body)
             self.assertEqual(self._merge().reason, merges.ASK_FIRST, body)
@@ -754,6 +755,9 @@ class TestMerges(MergeFixture):
         self.assertEqual(self._merge().next_actor, "Client")
         other = review_client(self.env, "later-client")
         self.product.write({"client_id": other["partner_id"].id})
+        self.assertEqual(self._merge().reason, merges.ASK_FIRST)
+        # The repository moved to another product, and its changes with it.
+        self.receipts.search([("change", "=", CHANGE.number)]).write({"product_id": self._register_live("fixture/shop").id})
         self.assertEqual(self._merge().reason, merges.ASK_FIRST)
         self.host.submit_merge.assert_not_called()
 

@@ -270,8 +270,8 @@ def is_being_merged(env: api.Environment, repository: int, number: int) -> bool:
 
 
 # Any Client, so one who follows another still gets a change that was once asked about.
-def was_ever_asked(env: api.Environment, product: Product, number: int) -> bool:
-    scope = [("product_id", "=", product.id), ("change", "=", number), ("tree", "=", False)]
+def was_ever_asked(env: api.Environment, repository: int, number: int) -> bool:
+    scope = fields.Domain([("repository", "=", str(repository)), ("change", "=", number), ("tree", "=", False)])
     return bool(merge_receipts(env).search_count(scope, limit=1))
 
 
@@ -753,7 +753,7 @@ def reserve_merge(
             standing = current_review(journal, product, change.number, identity.repository_id)
             if review and (standing != review or standing.finished or check_approval(product, standing)):
                 return waiting("The preview review changed. Check the change again.")
-            if not (review or internal) and was_ever_asked(journal, product, change.number):
+            if not (review or internal) and was_ever_asked(journal, identity.repository_id, change.number):
                 return waiting("The preview review changed. Check the change again.")
             if review and (product.id, product["client_id"].id) != (review["product_id"].id, review["client_id"].id):
                 return waiting("The Client changed. Prepare the current preview again.")
@@ -775,10 +775,10 @@ def reserve_merge(
             return receipt.ids[0]
 
 
-def check_unasked(product: Product, change: Change, review: MergeReceipt) -> Result | None:
+def check_unasked(host: MergeHost, product: Product, change: Change, review: MergeReceipt) -> Result | None:
     if review or merges_without_client(product):
         return None
-    unasked = says_nothing_to_test(change) and not was_ever_asked(product.env, product, change.number)
+    unasked = says_nothing_to_test(change) and not was_ever_asked(product.env, host.identity.repository_id, change.number)
     return None if unasked else waiting(ASK_FIRST)
 
 
@@ -795,7 +795,7 @@ def check_change(
         )
     if review and not matches_review(host, review, change, change.base):
         return changed_since_approval()
-    return check_unasked(product, change, review) or checked
+    return check_unasked(host, product, change, review) or checked
 
 
 def evaluate_attempt(
@@ -819,7 +819,7 @@ def evaluate_attempt(
     if not head:
         return Result("ready", "Ready to merge", "Administrator", status=HTTPStatus.OK, review=review.ids[0] if review else None)
     owners = read_owners(env)
-    if wait := check_unasked(product, host.confirm_change(change), review):
+    if wait := check_unasked(host, product, host.confirm_change(change), review):
         return wait
     reserved = reserve_merge(env, host.identity, owners, product, change, checked.commit.tree, reason, review, source)
     if isinstance(reserved, Result):
@@ -1154,6 +1154,7 @@ NOTHING_TO_TEST = "nothing for the client to test"
 NOTHING_TO_TEST_SECTION = re.compile(
     rf"(?im)^## client test notes[ \t]*\n\s*{NOTHING_TO_TEST}:.*\w.*(?:\s+https://\S+)*\s*(?=^##? |\Z)"
 )
+HIDDEN = re.compile(r"(?s)<!--.*?(?:-->|\Z)")
 RENOVATE = "renovate[bot]"
 
 
@@ -1163,7 +1164,8 @@ def says_nothing_to_test(change: Change) -> bool:
     words = " ".join(body.casefold().split())
     if change.author == RENOVATE or "client change" in words or words.count("client test notes") != 1:
         return False
-    return bool(NOTHING_TO_TEST_SECTION.search(body))
+    # Notes inside a comment are not shown, so they count for nothing.
+    return all(NOTHING_TO_TEST_SECTION.search(text) for text in (body, HIDDEN.sub("", body)))
 
 
 def without_form_words(text: str) -> str:
