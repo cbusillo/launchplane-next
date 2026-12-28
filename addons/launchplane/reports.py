@@ -100,7 +100,7 @@ class Product(models.Model):
         hosts = [host for host in (production, testing, previews, alias) if isinstance(host, str)]
         unusable = (self.testing_address and not testing) or (self.preview_address and not previews) or (alias and not production)
         if unusable or len(set(hosts)) < len(hosts):
-            raise ValueError
+            raise ValueError("Each address needs its own name. A second address needs a website address.")
         return set(hosts)
 
     @api.constrains("public_address", "testing_address", "preview_address", "description")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
@@ -111,11 +111,8 @@ class Product(models.Model):
     def _reserve_lane_hosts(self) -> None:
         try:
             hosts = self.sudo()._lane_hosts()
-        except ValueError:
-            # noinspection PyProtectedMember
-            raise ValidationError(
-                self.env._("Each address needs its own name. A second address needs a website address.")  # pyright: ignore[reportUnknownMemberType]
-            ) from None
+        except ValueError as error:
+            raise ValidationError(str(error)) from None
         if hosts:
             other_products = self.sudo().search([("id", "!=", self.id)])
             if any(hosts & product._lane_hosts() for product in other_products):

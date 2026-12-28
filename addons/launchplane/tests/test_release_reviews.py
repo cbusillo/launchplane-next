@@ -769,10 +769,15 @@ class TestReleaseReviews(HttpCase):
                 "attendance_ids": [fields.Command.create({"dayofweek": "0", "hour_from": 9, "hour_to": 17})],
             }
         )
-        self.client["partner_id"].write({"launchplane_release_calendar_id": calendar.id, "tz": "America/New_York"})
+        contact = self.client["partner_id"]
+        contact.write({"launchplane_release_calendar_id": calendar.id, "tz": False})
         review = records(self.env, ReleaseReview).browse(self.number)
         during = datetime(2026, 12, 7, 17, tzinfo=UTC)
         after = datetime(2026, 12, 7, 22, tzinfo=UTC)
+        self.assertEqual(review._release_at(during), after)  # pyright: ignore[reportPrivateUsage]
+        contact["tz"] = "America/Los_Angeles"
+        self.assertEqual(review._release_at(during), after + timedelta(hours=3))  # pyright: ignore[reportPrivateUsage]
+        contact["tz"] = "America/New_York"
         self.assertEqual(review._release_at(during), after)  # pyright: ignore[reportPrivateUsage]
         self.assertEqual(review._release_at(after), after)  # pyright: ignore[reportPrivateUsage]
         row = records(self.env, MoveRequest).create(
@@ -6196,7 +6201,7 @@ class TestReleaseReviews(HttpCase):
         ):
             page = document_fromstring(self.url_open("/release-reviews").content)  # pyright: ignore[reportUnknownMemberType]
         local_time = page.findtext(".//section//time", default="")
-        self.assertEqual(" ".join(local_time.split()), "Dec 15, 2026, 6:33 AM UTC")
+        self.assertEqual(" ".join(local_time.split()), "Dec 15, 2026, 1:33 AM EST")
 
     def test_a_new_build_replaces_the_only_open_invitation(self) -> None:
         newer = f"fixture@sha256:{'c' * 64}"

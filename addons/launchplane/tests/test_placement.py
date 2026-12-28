@@ -1,7 +1,7 @@
 import json
 import os
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import cast
@@ -16,17 +16,20 @@ from requests import Response
 
 from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import ContainerHostError
+from launchplane.git_host import Publication
 from launchplane.instance import DataSet, InstanceState, OnHost, ProxySeen, RunningInstance, Unread, web_address_of
 from launchplane.judge import Work
 from launchplane.proxy import TraefikProxy
-from launchplane.record import Asked, Gate
+from launchplane.record import Asked, Gate, Refused
 from launchplane.secret_boundary import JsonValue
 from launchplane.sizing import SIZE_SETTING, Size
+from launchplane.workflow import Publisher
 
 from .. import moves, operations, placement
 from ..backup_work import production_backup_host
 from ..boundary import process_secrets
-from ..hosts import Host, HostRecord
+from ..event_intake import admit_event
+from ..hosts import Host, HostRecord, lane_host
 from ..operations import Call, Operation, Reply, authentication, perform_for_actor
 from ..reports import LIVE, Product
 from ..requests import LaneRegistration, MoveRequest, records
@@ -334,6 +337,54 @@ class TestPlacement(HttpCase):
             self.env, asked, self.product, store.description(self.product), self.agent_id, "fixture", event=False, agent_move=True
         )
         self.assertEqual(reserved_previews(self.env, self.product.ids[0], slots=True), {str(settings_only.name), asked.lane})
+
+    def _preview_server(self) -> str | None:
+        host = lane_host(self.env, str(self.product.name), "preview-6")
+        return host.name if host else None
+
+    def test_a_preview_opens_on_testings_server_without_a_placement(self) -> None:
+        self.assertEqual(self._preview_server(), "source")
+        self.assertEqual(self.assign().status_code, 200)
+        self.assertEqual(self._preview_server(), "target")
+
+        store = RequestStore(self.env.registry, Gate(process_secrets), host_id=self.target.ids[0])
+        asked = Asked(product=str(self.product.name), lane="preview-6", work=Work.MOVE, build="fixture")
+        request = store.new_request(
+            self.env, asked, self.product, store.description(self.product), self.agent_id, "fixture", event=True, agent_move=False
+        )
+        self.assertEqual((request["host_id"], request["lane_id"]["host_id"]), (self.target, self.target))
+
+        self.assertEqual(self.assign("preview-7", "source").status_code, 200)
+        elsewhere = lane_host(self.env, str(self.product.name), "preview-7")
+        self.assertEqual(elsewhere.name if elsewhere else None, "source")
+
+    def test_a_preview_uses_the_products_host_when_testing_has_no_server(self) -> None:
+        self.registrations.create({"product_id": self.product.id, "name": "testing"})
+        settings_only = self.registrations.create({"product_id": self.product.id, "name": "preview-6"})
+        self.assertEqual(self._preview_server(), "source")
+        self._testing().write({"host_id": self.target.id})
+        self.assertEqual(self._preview_server(), "target")
+        settings_only.write({"host_id": self.source.id})
+        self.assertEqual(self._preview_server(), "source")
+
+    def test_a_lane_registered_without_a_server_is_still_on_the_default_one(self) -> None:
+        self.registrations.create({"product_id": self.product.id, "name": "testing"})
+        with patch.dict(os.environ, LAUNCHPLANE_DEFAULT_HOST="target"):
+            self.assertEqual(self._preview_server(), "target")
+            self.registrations.create({"product_id": self.product.id, "name": "preview-6"})
+            self._testing().write({"host_id": self.source.id})
+            self.assertEqual(self._preview_server(), "target")
+
+    def test_a_preview_event_waits_and_names_the_preview_when_no_server_is_chosen(self) -> None:
+        self.product.write({"host_id": False})
+        publication = Publication(7, 1, "registry.example/shop@sha256:" + "a" * 64)
+        source = Publisher("example/shop", ".github/workflows/publish.yml", "registry.example/shop")
+        with (
+            patch.object(self.env.registry, "cursor", return_value=nullcontext(self.env.cr)),
+            patch.dict(os.environ, LAUNCHPLANE_DEFAULT_HOST=""),
+            cast(TestCase, self).assertRaisesRegex(Refused, "preview-6"),
+        ):
+            admit_event(self.env.registry, str(self.product.name), self.product.ids[0], source, "preview-6", publication)
 
     def test_refuses_retained_lane_data_without_a_running_instance(self) -> None:
         pair = DataSet(product=str(self.product.name), lane="testing", data_set="retained", networks=(), databases=(), volumes=())

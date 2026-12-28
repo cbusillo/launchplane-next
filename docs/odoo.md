@@ -88,6 +88,11 @@ Odoo keeps its existing declaration under `odoo`. Declare the source once. A web
 
 ### Place an empty testing or preview lane
 
+A preview needs no placement. It opens on the server its product's Testing uses, or on the product's **Host** when
+Testing has none. If neither is set and there is no default server, as on production, no server is chosen and the preview
+waits until an administrator sets one.
+Assign a preview only to put it somewhere else.
+
 On a saved Product form, use **Placement**. Enter `testing` or a numbered lane
 such as `preview-17`, select an attached host, and choose **Assign**. This assigns that lane only.
 
@@ -127,7 +132,7 @@ This fits a default branch with classic protection. A repository with rulesets o
 
 The proof is the change's newest verified build, chosen the same way as for its preview. A product's pull request build must check out the pull request's own head commit, the one its manifest names as `source_commit`, and not GitHub's test merge. Launchplane requires the change to contain the current tip of the default branch and GitHub's test merge to have exactly the change's files. Launchplane checks the target and base again just before sending the expected-head merge, then reads back the target and resulting commit. GitHub compares only the head during the write. If a retarget races with the write and lands elsewhere, Launchplane names the branch and asks the Owner to act.
 
-GitHub calls a change blocked when a rule lets only named accounts update the default branch, even after everything passed. Launchplane then reads the change itself. It goes on when everyone asked to review it has approved, no required review is waiting, GitHub's summary of all checks is green, and every check the default branch requires ran and succeeded on that exact head. A required check that was skipped or never reported counts as not passed. GitHub can still refuse the merge.
+GitHub calls a change blocked when a rule lets only named accounts update the default branch, even after everything passed. Launchplane then reads the change itself. It goes on when everyone asked to review it has approved, no required review is waiting, no check is failing or pending, and every check the default branch requires ran and succeeded on that exact head. Only the newest run of each workflow counts, so one cancelled when a description is edited doesn't stop the change once the next run passes. A required check that was skipped or never reported counts as not passed. GitHub can still refuse the merge.
 
 If the numbered preview records a failed module update for that build, the merge waits. Open the preview request for the error, fix the update, and rerun the preview before merging.
 
@@ -149,7 +154,7 @@ An administrator refreshes the change and selects **Merge**. If the branch is be
 
 During onboarding, set the calendar and time zone under **Release hours** on the product's Client card. Take the hours from the product's Odoo company calendar and cross-check them with staff hours in People. The test bed uses its own fixture calendars.
 
-For private images, provide the executor with `deploy/odoo/private/registry.env` containing `LAUNCHPLANE_REGISTRY` (registry hostname), `LAUNCHPLANE_REGISTRY_USER` and `LAUNCHPLANE_REGISTRY_PASSWORD` (read-only package credential). Recreate the worker after changing that file. The worker sends this login only for a verified publishing run on the matching registry. A cache hit makes no registry request. Before maintenance the worker fetches the image, checks it by digest and logs elapsed pull time. A refused or timed-out pull ends the request while the previous site continues to serve. The cold pull has a 180-second wall-clock deadline.
+For private images, provide the executor with `deploy/odoo/private/registry.env` containing `LAUNCHPLANE_REGISTRY` (registry hostname), `LAUNCHPLANE_REGISTRY_USER` and `LAUNCHPLANE_REGISTRY_PASSWORD` (read-only package credential). Recreate the worker after changing that file. The worker sends this login only for a verified publishing run on the matching registry. A cache hit makes no registry request. Before maintenance the worker fetches the image, checks it by digest and logs elapsed pull time. If the registry can't be reached or the pull passes its 180-second deadline, the request waits, says why and tries again while the previous site continues to serve. If the registry doesn't have the image or denies it, the request ends.
 
 On the addon, admission and same-key replay answer 202 with a Location. Read that location for the verified run, digest and eventual outcome. The description's optional integer `port` (1–65535, default 80) names the product listener next to `health_path`. The published website in the watch specifies port 3000.
 
