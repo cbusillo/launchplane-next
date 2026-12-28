@@ -20,18 +20,13 @@ jobs:
         run: |
           command=$(jq -er '.qualityGate.test.ci | strings | select(test("\\S"))' .github/github.json)
           bash -euo pipefail -c "$command"
-      - name: Check the installed Odoo and collect type information
+      - name: Check the installed Odoo
         working-directory: deploy/odoo
         run: |
           docker compose up -d odoo
           curl --retry 15 --retry-all-errors --retry-delay 1 -fsS http://localhost:8701/web/health >/dev/null
           test "$(curl --retry 15 --retry-all-errors --retry-delay 1 -sS -o /dev/null -w '%{http_code}' http://localhost:8701/requests)" = 401
-          mkdir -p ../../.venv/odoo-src
-          docker compose exec -T odoo tar -C /odoo --exclude=odoo/addons -cf - odoo | tar -C ../../.venv/odoo-src -xf -
-          mkdir -p ../../.venv/odoo-src/odoo/addons
-          docker compose exec -T odoo tar -cf - -C /opt/launchplane/addons helpdesk_mgmt/controllers -C /odoo/addons portal/controllers -C /opt/extra_addons authentik_sso/controllers authentik_sso/tests/fixtures | tar -C ../../.venv/odoo-src/odoo/addons -xf -
-          ln -s "$GITHUB_WORKSPACE/addons/helpdesk_mgmt_team_portal_scope" ../../.venv/odoo-src/odoo/addons/
-      - run: uv run pyright
+      - run: ./scripts/check-types
       - run: uv run pytest --ignore=tests/test_bed_dns.py
       - name: Test the bed DNS wrapper
         run: uv run pytest tests/test_bed_dns.py --report-log "$RUNNER_TEMP/reports.jsonl"
