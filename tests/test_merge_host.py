@@ -305,12 +305,9 @@ def check(
     workflow: int = 1,
     event: str = "pull_request",
 ) -> dict[str, object]:
-    source = {"event": event, "workflow": {"databaseId": workflow}}
-    return {
-        "name": name,
-        "conclusion": conclusion,
-        "checkSuite": {"databaseId": run, "app": {"databaseId": app} if app else None, "workflowRun": source},
-    }
+    source = {"runNumber": run, "event": event, "workflow": {"databaseId": workflow}}
+    suite = {"app": {"databaseId": app} if app else None, "workflowRun": source if app == ACTIONS else None}
+    return {"name": name, "conclusion": conclusion, "checkSuite": suite}
 
 
 @pytest.mark.parametrize(
@@ -346,14 +343,16 @@ def test_checks_pass_only_when_every_required_check_ran_and_succeeded_and_none_f
         ([check("build", "FAILURE"), check("build", run=2)], True),
         ([check("build", run=2), check("build", "CANCELLED")], True),
         ([check("build", "FAILURE"), check("build", "CANCELLED", run=2), check("build", run=3)], True),
-        ([check("build"), check("optional", "CANCELLED"), check("optional", run=2)], True),
+        ([check("build"), check("optional", "CANCELLED", workflow=2), check("optional", run=2, workflow=2)], True),
         ([check("build"), check("build", "FAILURE", run=2)], False),
         ([check("build"), check("build", None, run=2)], False),
         ([check("build"), check("build", "SKIPPED", run=2)], False),
-        ([check("build"), check("optional"), check("optional", None, run=2)], False),
+        ([check("build"), check("optional", workflow=2), check("optional", None, run=2, workflow=2)], False),
         ([check("build", "FAILURE", run=2), check("build", run=2)], False),
         ([check("build", "FAILURE"), check("build", run=2, workflow=2)], False),
         ([check("build", "FAILURE", event="push"), check("build", run=2)], False),
+        ([check("build"), check("optional", run=2)], False),
+        ([check("build"), check("optional", "FAILURE", app=7), check("optional", app=7)], False),
     ),
     ids=(
         "failed run replaced",
@@ -367,10 +366,12 @@ def test_checks_pass_only_when_every_required_check_ran_and_succeeded_and_none_f
         "same name twice in the newest run",
         "another workflow passed later",
         "another event passed later",
+        "newest run has not reported it",
+        "outside a workflow nothing is replaced",
     ),
 )
 def test_a_check_counts_by_its_newest_run(reported: list[dict[str, object]], passed: bool) -> None:
-    with GitHub(transport=httpx2.MockTransport(partial(answer_checks, [*reported, check("security")]))) as client:
+    with GitHub(transport=httpx2.MockTransport(partial(answer_checks, [*reported, check("security", workflow=9)]))) as client:
         assert MergeHost(client, FIXTURE).checks_passed(BLOCKED) is passed
 
 

@@ -699,25 +699,22 @@ def same_text_edits(old: list[bytes], reviewed: list[bytes], new: list[bytes], c
     return True
 
 
-def suite_of(check: dict[str, Any]) -> dict[str, Any]:
-    return check.get("checkSuite") or {}
-
-
-def check_source(check: dict[str, Any]) -> tuple[str, int | None, int | None, str | None]:
-    suite = suite_of(check)
-    run: dict[str, Any] = suite.get("workflowRun") or {}
-    app: dict[str, Any] = suite.get("app") or {}
-    workflow: dict[str, Any] = run.get("workflow") or {}
-    return check["name"], app.get("databaseId"), workflow.get("databaseId"), run.get("event")
+def workflow_run(check: dict[str, Any]) -> dict[str, Any]:
+    suite: dict[str, Any] = check.get("checkSuite") or {}
+    return suite.get("workflowRun") or {}
 
 
 # GitHub keeps listing a run that a newer one replaced, such as one cancelled when the description was edited.
 def newest_runs(reported: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    newest: dict[tuple[str, int | None, int | None, str | None], int] = {}
-    for check in reported:
-        source = check_source(check)
-        newest[source] = max(newest.get(source, 0), suite_of(check).get("databaseId", 0))
-    return [check for check in reported if suite_of(check).get("databaseId", 0) == newest[check_source(check)]]
+    newest: dict[tuple[int, str], int] = {}
+    for run in filter(None, map(workflow_run, reported)):
+        source = run["workflow"]["databaseId"], run["event"]
+        newest[source] = max(newest.get(source, 0), run["runNumber"])
+    return [
+        check
+        for check in reported
+        if not (run := workflow_run(check)) or run["runNumber"] == newest[run["workflow"]["databaseId"], run["event"]]
+    ]
 
 
 def is_failing_or_pending(check: dict[str, Any]) -> bool:
@@ -728,8 +725,9 @@ def is_failing_or_pending(check: dict[str, Any]) -> bool:
 def has_passed(reported: list[dict[str, Any]], name: str, app: int | None) -> bool:
     results: set[str | None] = set()
     for check in reported:
-        reported_name, reported_app, *_ = check_source(check)
-        if reported_name == name and app in (None, -1, reported_app):
+        suite: dict[str, Any] = check.get("checkSuite") or {}
+        source: dict[str, Any] = suite.get("app") or {}
+        if check["name"] == name and app in (None, -1, source.get("databaseId")):
             results.add(check.get("conclusion") or check.get("state"))
     return results == {"SUCCESS"}
 
@@ -938,7 +936,7 @@ class MergeHost:
                         pageInfo { hasNextPage endCursor }
                         nodes {
                             ... on CheckRun { name conclusion checkSuite {
-                                databaseId app { databaseId } workflowRun { event workflow { databaseId } }
+                                app { databaseId } workflowRun { runNumber event workflow { databaseId } }
                             } }
                             ... on StatusContext { name: context state }
                         }
