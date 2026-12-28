@@ -1357,14 +1357,11 @@ class TestHome(TransactionCase):
         product = self._product("external")
         with cast(TestCase, self).assertRaises(PublicAddressError) as wrong:
             public_url("testing.example.com")
-        for typed in ("testing.example.com", "http://testing.example.com"):
+        for typed in ("testing.example.com", "http://testing.example.com", "https://[testing.example.com"):
             for field in ("public_address", "testing_address", "preview_address"):
                 with cast(TestCase, self).assertRaises(ValidationError) as refused, self.env.cr.savepoint():
                     product.write({field: typed})
                 self.assertIn(str(wrong.exception), str(refused.exception))
-        with cast(TestCase, self).assertRaises(ValidationError) as shared, self.env.cr.savepoint():
-            product.write({"public_address": "https://example.com", "testing_address": "https://example.com"})
-        self.assertNotIn(str(wrong.exception), str(shared.exception))
 
     def test_lane_hostnames_are_unique_across_products_and_lanes(self) -> None:
         first, second = self._product("first-site"), self._product("second-site")

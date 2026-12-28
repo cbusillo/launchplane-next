@@ -52,8 +52,14 @@ class PublicAddressError(ValueError):
     pass
 
 
+NOT_PUBLIC = "Enter a public HTTPS address without sign-in details, a query, or a fragment."
+
+
 def public_url(address: str, *, allow_query: bool = False) -> SplitResult:
-    url = urlsplit(address)
+    try:
+        url = urlsplit(address)
+    except ValueError:
+        raise PublicAddressError(NOT_PUBLIC) from None
     host = https_host(url)
     if (
         not host
@@ -62,7 +68,7 @@ def public_url(address: str, *, allow_query: bool = False) -> SplitResult:
         or url.fragment
         or any(ord(char) <= 32 or char == "\\" for char in address)
     ):
-        raise PublicAddressError("Enter a public HTTPS address without sign-in details, a query, or a fragment.")
+        raise PublicAddressError(NOT_PUBLIC)
     if re.fullmatch(r"[0-9.]+", host):
         raise PublicAddressError("Enter the site's DNS name.")
     return url
