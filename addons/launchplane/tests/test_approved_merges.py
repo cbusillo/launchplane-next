@@ -119,6 +119,8 @@ class TestApprovedMerges(MergeFixture):
         self.host.landed.return_value = None
         self.assertTrue(self._work())
         self.assertFalse(review.landed)
+        late = self._decide(review["approved_by_id"].id, review, approve=False)
+        self.assertEqual(late.reason, merges.ALREADY_MERGING)
         self.host.landed.return_value = landed
         self._work()
         self.assertEqual(review.landed, LANDED)
@@ -319,6 +321,9 @@ class TestApprovedMerges(MergeFixture):
         self.assertEqual(self._decide(client, old, approve=False).reason, merges.REVIEW_ENDED)
         fresh = self._open_review()
         self.assertEqual(self.receipts.search([("finished", "=", False)]), fresh)
+        # A question left open by an earlier version of Launchplane.
+        old.finished = False
+        self.assertEqual(self._decide(client, old, approve=False).reason, merges.REVIEW_ENDED)
 
     def test_a_client_in_between_never_wipes_out_the_first_clients_decline(self) -> None:
         client = self._assign_client()

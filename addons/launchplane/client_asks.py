@@ -164,7 +164,7 @@ def describe_question(product: Product, change: int) -> dict[str, JsonValue]:
     review, ask = current_review(product.env, product, change), find_ask(product.env, product, change)
     if review.landed:
         did, waits, who = "Merged", None, None
-    elif ask and not (ask.stopped and is_answered(product, review, str(ask.head))):
+    elif ask and not (ask.stopped and client_says(review) in (Said.APPROVED, Said.DECLINED)):
         who = str(ask.next_actor or "")
         did, waits = "Not asked" if ask.stopped else "Not asked yet", reason_for_seat(str(ask.reason), who)
     elif is_current_decline(review):

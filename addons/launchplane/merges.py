@@ -915,7 +915,8 @@ def record_decision(env: api.Environment, number: int, reason: str, *, approve: 
     review = client_review(env, number)
     if not review or not review.try_lock_for_update(allow_referencing=True):
         return waiting(REVIEW_CHANGED, "Client")
-    if review.finished:
+    newest = current_review(review.env, review["product_id"], review.change, str(review.repository))
+    if review.finished or review != newest:
         return waiting(REVIEW_ENDED, "Client")
     if approve:
         if client_says(review) != Said.APPROVED:
@@ -944,6 +945,15 @@ def approval_wait(env: api.Environment, review: MergeReceipt) -> Result | None:
     return waiting(CHANGED_PREVIEW) if observed.build != review.preview_build else None
 
 
+# Looks at GitHub, because a landing Launchplane could not verify leaves no record. If GitHub can't be read, the Client's word counts.
+def has_landed(review: MergeReceipt) -> bool:
+    try:
+        with reviewed_host(review) as host:
+            return host.change(review.change).merged
+    except GitHostError, ProductError:
+        return False
+
+
 def decide_review(env: api.Environment, number: int, head: str, build: str, reason: str = "", *, approve: bool) -> Result:
     review = client_review(env, number)
     if not review:
@@ -957,6 +967,8 @@ def decide_review(env: api.Environment, number: int, head: str, build: str, reas
             return waiting(REVIEW_ENDED, "Client")
         if approve and (wait := approval_wait(env, review)):
             return wait
+        if not approve and client_says(review) == Said.APPROVED and has_landed(review):
+            return waiting(ALREADY_MERGING, "Launchplane")
         Gate(process_secrets).refuse(reason)
         # A merge reserves under the same lock, so an answer is either in time or too late.
         with env.registry.cursor() as guard:
