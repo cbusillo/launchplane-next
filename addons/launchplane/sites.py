@@ -76,10 +76,10 @@ def site_backups(env: api.Environment, number: JsonValue) -> Reply:
 
 
 # The site's page and Home both say this. None means the site has no server of its own to ask.
-def read_guest_backup(site: Product) -> dict[str, str] | None:
+def read_guest_backup(site: Product, *, seconds: float = 15) -> dict[str, str] | None:
     unknown = {"backup_status": "Backup unread", "backup_reason": "Backup unknown"}
     try:
-        answer = call_operation(site.env, "site_backups", {"product": site.ids[0]}, seconds=15)
+        answer = call_operation(site.env, "site_backups", {"product": site.ids[0]}, seconds=seconds)
     except OperationsUnavailable:
         return unknown
     if answer.status != HTTPStatus.OK:

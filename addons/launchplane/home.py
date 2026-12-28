@@ -79,6 +79,8 @@ RELEASE_IDENTIFIER = re.compile(
 WATCH_ORIGIN = "https://launchplane-testing.shinycomputers.com"
 WATCH_DAY = Path("/volumes/data/.launchplane-home-day")
 ALERT_WEBHOOK_FILE = Path("/run/secrets/launchplane-alerts/discord-webhook")
+# Home waits for this before it shows anything else about the server.
+HOME_BACKUP_SECONDS = 5
 _logger = logging.getLogger(__name__)
 
 
@@ -1033,7 +1035,7 @@ def add_guest_backups(rows: list[dict[str, Any]], products: Product, host: HostR
         return
     live = {row.ids[0]: row for row in products if row.production_use == LIVE and production_backup_host(row) == host}
     for row in rows:
-        if "production" in row and row["id"] in live and (backup := read_guest_backup(live[row["id"]])):
+        if "production" in row and row["id"] in live and (backup := read_guest_backup(live[row["id"]], seconds=HOME_BACKUP_SECONDS)):
             row["production"] |= backup | {"backup_reason": f"{backup['backup_reason']}."}
 
 
