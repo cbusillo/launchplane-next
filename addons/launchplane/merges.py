@@ -121,7 +121,6 @@ class Pending:
 
 RESULT = TypeAdapter(Result)
 CHECKS_WAIT = "A required check hasn't passed, or another check is pending or failing."
-WORKFLOW_FILES = "This change edits GitHub workflow files, and Launchplane isn't allowed to merge those. Move them out of it."
 
 
 ASK_REFUSED = Result("refused", "Only a signed-in administrator can ask for final preview review.", status=HTTPStatus.FORBIDDEN)
@@ -459,8 +458,6 @@ def check_before_asking(
         return waiting("The change got a newer version.")
     if wait := check_readiness(host, change, preview=True):
         return wait
-    if host.changes_workflows(host.merge_base(change), change.head):
-        return waiting(WORKFLOW_FILES, "Change author")
     if change.readiness == MergeReadiness.READY:
         return None
     if http.request:
@@ -496,8 +493,6 @@ def ready_change(host: MergeHost, source: Publisher, change: Change) -> CheckedC
         return wait
     if host.merge_base(change) != change.base:
         return waiting("The change is behind the default branch.", "Change author")
-    if host.changes_workflows(change.base, change.head):
-        return waiting(WORKFLOW_FILES, "Change author")
     host.rules(change.base)
     candidate = host.commit(change.candidate)
     if candidate.parents != (change.base, change.head):
