@@ -101,6 +101,7 @@ class Result:
 
 
 RESULT = TypeAdapter(Result)
+CHECKS_WAIT = "A required check hasn't succeeded on this head, or another check is pending or failing."
 WORKFLOW_FILES = "This change edits GitHub workflow files, and Launchplane isn't allowed to merge those. Move them out of it."
 
 
@@ -374,7 +375,7 @@ def check_before_asking(env: api.Environment, host: MergeHost, product: str, cha
         return wait
     if host.changes_workflows(host.merge_base(change), change.head):
         return waiting(WORKFLOW_FILES, "Change author")
-    if change.readiness != MergeReadiness.BEHIND:
+    if change.readiness == MergeReadiness.READY:
         return None
     checks = ask_worker(env, product, change.number, change.head, checks=True)
     return None if checks.outcome == "passed" else checks
@@ -391,11 +392,12 @@ def check_readiness(host: MergeHost, change: Change, *, preview: bool) -> Result
         return None if preview else waiting("The change is behind the default branch.", "Change author")
     if change.readiness == MergeReadiness.REQUIREMENTS:
         if host.waiting_for_review(change):
-            return waiting("Waiting for required host review.", "Required reviewer")
-        return waiting("Required checks have not passed.", "CI or change author")
+            return waiting("Waiting for a requested or required review on the git host.", "Reviewer")
+        if not preview and not host.checks_passed(change):
+            return waiting(CHECKS_WAIT, "CI or change author")
     if change.readiness == MergeReadiness.CHECKS:
         return waiting("Checks are pending or failing on this head.", "CI or change author")
-    if change.readiness != MergeReadiness.READY or (not preview and not change.candidate):
+    if change.readiness not in (MergeReadiness.READY, MergeReadiness.REQUIREMENTS) or (not preview and not change.candidate):
         return waiting("The git host is still checking mergeability.", "Git host")
     return None
 
@@ -680,11 +682,17 @@ def read_checks(env: api.Environment, product: str, number: int, head: str) -> R
         _, source = change_source(env, product, internal=False)
         with merge_host(source.repository, "inspect") as host:
             change = host.change(number)
-            if change.head == head and host.checks_passed(change):
-                return Result("passed", "", status=HTTPStatus.OK)
-        return waiting("Waiting for checks on this head.", "CI or change author")
+            if change.head != head:
+                return waiting("Changed head. Ask again about the current change.", "Administrator")
+            if wait := check_readiness(host, change, preview=True):
+                return wait
+            if not host.checks_passed(change):
+                return waiting(CHECKS_WAIT, "CI or change author")
+        return Result("passed", "", status=HTTPStatus.OK)
     except NoMergeKey:
-        return waiting("The change is behind the default branch. Update it before asking the Client.", "Change author")
+        return waiting(
+            "Launchplane has no merge key here, so it can't read this change's checks. If it is only behind, update it instead."
+        )
     except (MergeRefused, ProductError) as error:
         return waiting(str(error))
     except GitHostError as error:

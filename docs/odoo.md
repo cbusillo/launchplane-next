@@ -106,7 +106,7 @@ For artifact lookups, previews and event intake, mount the existing GitHub App i
 
 ### Ask a Client about a change
 
-Open `/products/changes`, enter the product and change number, and choose **Ask Client**. This works on production for every registered product with a publisher and a separate Client. Launchplane reads the change with its read-only GitHub App and takes the repository from the product's description. That App can't read the tests of a change that is behind the default branch, so the worker reads them with the merge App below. Without that App, update the change before asking. A change that edits files in `.github/workflows` is refused before the Client is asked, because Launchplane isn't allowed to merge it. If the repository was renamed, correct the publisher first.
+Open `/products/changes`, enter the product and change number, and choose **Ask Client**. This works on production for every registered product with a publisher and a separate Client. Launchplane reads the change with its read-only GitHub App and takes the repository from the product's description. That App can't read a change's checks, so the worker reads them with the merge App below when the change is behind the default branch or GitHub calls it blocked. Without that App, updating the change helps only if it is just behind. A change that edits files in `.github/workflows` is refused before the Client is asked, because Launchplane isn't allowed to merge it. If the repository was renamed, correct the publisher first.
 
 ### Merge a change
 
@@ -126,6 +126,8 @@ This fits a default branch with classic protection. A repository with rulesets o
 **On a test bed,** `deploy/odoo/private/merge-fixture/installation-token` holds a short-lived installation token restricted to the product's disposable repository. A bed never gets the App's key, and ignores one. The bed watch controls edits to the fixture's default branch and change targets.
 
 The proof is the change's newest verified build, chosen the same way as for its preview. A product's pull request build must check out the pull request's own head commit, the one its manifest names as `source_commit`, and not GitHub's test merge. Launchplane requires the change to contain the current tip of the default branch and GitHub's test merge to have exactly the change's files. Launchplane checks the target and base again just before sending the expected-head merge, then reads back the target and resulting commit. GitHub compares only the head during the write. If a retarget races with the write and lands elsewhere, Launchplane names the branch and asks the Owner to act.
+
+GitHub calls a change blocked when a rule lets only named accounts update the default branch, even after everything passed. Launchplane then reads the change itself. It goes on when everyone asked to review it has approved, no required review is waiting, GitHub's summary of all checks is green, and every check the default branch requires ran and succeeded on that exact head. A required check that was skipped or never reported counts as not passed. GitHub can still refuse the merge.
 
 If the numbered preview records a failed module update for that build, the merge waits. Open the preview request for the error, fix the update, and rerun the preview before merging.
 
