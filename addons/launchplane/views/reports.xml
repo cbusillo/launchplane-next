@@ -172,7 +172,7 @@
         <field name="priority">40</field>
         <field name="arch" type="xml">
             <form delete="0"><sheet><group><field name="name" readonly="id"/>
-                <div colspan="2" class="text-muted" invisible="id">The name can't be changed later. People see Shown as.</div>
+                <div colspan="2" class="text-muted" invisible="id">Can't be changed later.</div>
                 <field name="label"/>
                 <field name="client_id"/><field name="responsible_id"/>
                 <field name="production_use"/>
