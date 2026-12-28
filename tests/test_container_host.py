@@ -1112,10 +1112,10 @@ def test_one_container_docker_will_not_describe_leaves_the_others_secrets_known(
     holding_a_login(docker, WEB)
     host = ContainerHost(docker.as_client(), "test")
 
-    def describe(container: str) -> object:
-        if container == "gone":
+    def describe(name: str) -> object:
+        if name == "gone":
             raise APIError("No such container")
-        return docker.api.inspect_container(container)
+        return docker.api.inspect_container(name)
 
     with patch.object(host, "describe", side_effect=describe), pytest.raises(ContainerHostError, match="refused to describe"):
         host.read()
