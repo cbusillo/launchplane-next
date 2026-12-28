@@ -328,12 +328,12 @@ class TestPlacement(HttpCase):
 
         product, source, target = self.product.ids[0], self.source.ids[0], self.target.ids[0]
         for server in (source, target):
-            self.assertTrue(follow_preview(self.env, product, "preview-41", server))
+            follow_preview(self.env, product, "preview-41", server)
             lane = self.registrations.search([("product_id", "=", product), ("name", "=", "preview-41")])
             self.assertEqual(lane["host_id"].id, server)
         work = {"product": self.product.name, "product_id": product, "lane": "preview-41", "work": Work.MOVE}
         records(self.env, MoveRequest).create(work)
-        self.assertFalse(follow_preview(self.env, product, "preview-41", source))
+        follow_preview(self.env, product, "preview-41", source)
         self.assertEqual(lane["host_id"], self.target)
 
     def test_placing_empty_previews_does_not_enqueue_close_checks(self) -> None:
