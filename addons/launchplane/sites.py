@@ -445,10 +445,13 @@ class SiteUpdate(models.Model):
         self.check_access("read")
         return {"type": "ir.actions.act_url", "url": self["product_id"]["testing_address"], "target": "new"}
 
-    # Raising would undo a cancel saved for the control host, and a request's page hides the text of an error.
+    # A request's page hides the text of an error, so a refusal is a notice.
     def action_cancel(self) -> dict[str, Any] | None:
         self.ensure_one()
-        reply = cancel_request(self.env, self.ids[0], forward=True)
+        if self["lane"] != "testing":
+            message = "Only work on Testing is cancelled here."
+            raise UserError(message)
+        reply = cancel_request(self.env, self.ids[0], forward=True, unless_started=True)
         if reply.status_code < HTTPStatus.BAD_REQUEST:  # pyright: ignore[reportUnknownMemberType]
             return None
         refused = json.loads(reply.get_data())["error"]  # pyright: ignore[reportUnknownMemberType]

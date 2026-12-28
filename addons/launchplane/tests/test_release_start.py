@@ -2,7 +2,6 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from http import HTTPStatus
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest import TestCase
@@ -870,11 +869,19 @@ class TestReleaseStart(HttpCase):
         self.env.invalidate_all()
         return str(reply["result"]["params"]["message"]) if reply["result"] else ""
 
-    def test_a_refused_cancel_on_testing_says_why(self) -> None:
-        refresh = self._request(self.site, "testing", work=Work.REFRESH, stands="waiting", build=False)
-        reason = "Too late to stop this one."
-        with patch.object(moves, "forward_operation", return_value=moves.error_response(reason, HTTPStatus.CONFLICT)):
-            self.assertEqual(self._cancel_testing(refresh), reason)
+    def test_testing_work_that_started_after_the_page_opened_goes_on_and_says_so(self) -> None:
+        refresh = self._request(self.site, "testing", work=Work.REFRESH, stands="working", build=False)
+        with patch.object(moves, "forward_operation", side_effect=self._cancel_on_server):
+            self.assertEqual(self._cancel_testing(refresh), moves.ALREADY_STARTED)
+        self.assertFalse(refresh.cancel_asked_at)
+
+    def test_the_testing_cancel_never_reaches_production(self) -> None:
+        release = self._request(self.bot, "production", build=BUILD, stands="waiting", saved_release_changes="Next")
+        with patch.object(moves, "forward_operation", side_effect=self._cancel_on_server) as forward:
+            self.assertIn("error", self._call("launchplane.request", "action_cancel", release.ids[0]))
+            forward.assert_not_called()
+        self.env.invalidate_all()
+        self.assertEqual(release.stands, Stands.WAITING)
 
     def test_waiting_testing_work_is_cancelled_from_its_page_only_by_someone_who_already_may(self) -> None:
         waiting = {"stands": "waiting", "waiting_for": "Storage operator", "build": False}
