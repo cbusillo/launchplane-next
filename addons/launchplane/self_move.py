@@ -11,7 +11,6 @@ from pydantic import AwareDatetime, TypeAdapter
 
 from launchplane.act import (
     ROUTES_ONLY,
-    SERVER_ROOM,
     Cancelled,
     CouldNotPutBack,
     Lanes,
@@ -88,7 +87,6 @@ from launchplane.refreshing import Decision
 from launchplane.refreshing import decide as decide_refresh
 from launchplane.restart import Restart, WebRestart
 from launchplane.running import unfit_to_serve
-from launchplane.sizing import Limit
 from launchplane.steps import (
     PUBLIC_ADDRESS_REQUIRED,
     Action,
@@ -164,7 +162,6 @@ class BedLanes(Lanes):
         super().__init__(host, proxy, store.product, read_move_product=store.product_for_move)
         self.store = store
         self.scratch = host
-        self.ingress = proxy
 
     def retirement_permission(self, name: str, generation: str) -> None:
         try:
@@ -220,7 +217,7 @@ class BedLanes(Lanes):
     def begin_maintenance(self, product: str, lane: str, witness: Witness = NOBODY) -> MaintenanceResult:
         from .preview_idle import confirm_idle_pause
 
-        confirm_idle_pause(self.store, self.scratch, self.ingress, product, lane, witness)
+        confirm_idle_pause(self.store, self.scratch, self.proxy, product, lane, witness)
         return super().begin_maintenance(product, lane, witness)
 
     def restart(self, request: Request, witness: Witness) -> MaintenanceResult:
@@ -1381,33 +1378,6 @@ class BedLanes(Lanes):
                 error.put_back.data_sets_kept = [name for name in error.put_back.data_sets_kept if name not in removed]
             raise
 
-    # A preview waits for its room before its request starts.
-    @override
-    def check_deployment_room(
-        self,
-        product: str,
-        lane: str,
-        description: Product,
-        by: Witness,
-        *,
-        build: str | None = None,
-        protected: bool = False,
-        public_host: str | None = None,
-    ) -> None:
-        if not PREVIEW.fullmatch(lane):
-            super().check_deployment_room(product, lane, description, by, build=build, protected=protected, public_host=public_host)
-
-    @override
-    def take_room(self, demand: Limit, by: Witness, *, first: bool) -> None:
-        from .preview_idle import make_way
-
-        try:
-            super().take_room(demand, by, first=first)
-        except ContainerHostRefused:
-            if not make_way(self.store, self.scratch, self.ingress, demand):
-                raise
-            raise RefreshWaiting("Making room on the server first. An unused preview goes to sleep.", SERVER_ROOM) from None
-
     def discard_preview_restores(
         self, product: str, lane: str, generation: str, by: Witness, *, putting_back: bool = False
     ) -> tuple[set[str], list[str]]:
@@ -1456,6 +1426,7 @@ class BedLanes(Lanes):
         product = self.operation_product(target.product, generation)
         if product.odoo is None or (source := self.preview_source(target.product, witness)) is None:
             return None
+        self.check_deployment_room(target.product, target.lane, product, witness)
         self.scratch.discard_restores(target.product, target.lane, generation)
         prepared = target.model_copy(update={"run": product.run, "settings_revision": product.settings_revision_for(target.lane)})
 

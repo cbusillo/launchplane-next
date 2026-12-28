@@ -23,7 +23,7 @@ from odoo.orm.utils import SUPERUSER_ID
 from psycopg2 import ProgrammingError
 from psycopg2.errors import QueryCanceled
 
-from launchplane.act import HOST_OPERATOR, SERVER_OPERATOR, SERVER_ROOM
+from launchplane.act import HOST_OPERATOR
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.docker_answers import ContainerHostError
 from launchplane.down_alert import confirm_outcome, post_notice, production_notice
@@ -718,14 +718,14 @@ def request_problem(
 
 def move_surface(move: MoveRequest) -> Surface | None:
     from .release_start import waits_until
-    from .store import waits_for_release_window
+    from .store import waits_for_release_window, waits_for_room
 
     if not move:
         return None
     if move.waiting_for == HOST_OPERATOR and executor_running():
         return Surface("Waiting", move.error or "", move.ids[0], HOST_OPERATOR, internal=True)
-    if move.waiting_for == SERVER_ROOM and executor_running():
-        return Surface("Waiting", move.error or "", move.ids[0], SERVER_ROOM)
+    if waits_for_room(move) and executor_running():
+        return Surface("Waiting", move.error or "", move.ids[0])
     if move.error == RELEASE_HELD:
         return Surface("Waiting", "Updates are paused.", move.ids[0], "Director")
     if move.overdue or move.needs_operator:
@@ -757,7 +757,7 @@ def address_down(check: LaneCheck | None) -> bool:
 
 
 def lane_surface(check: LaneCheck | None, unread: bool, move: MoveRequest, data: DataHealth, failed: MoveRequest | None) -> Surface:
-    if check and check.paused and not failed and move.waiting_for not in (SERVER_ROOM, SERVER_OPERATOR):
+    if check and check.paused and not failed:
         return Surface("Paused")
     if address_down(check):
         return Surface("Down", SITE_UNREACHABLE)

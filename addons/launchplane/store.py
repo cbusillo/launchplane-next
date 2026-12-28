@@ -4,7 +4,7 @@ from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from math import ceil
-from typing import Any, Literal, NamedTuple, cast
+from typing import Any, Literal, cast
 
 from odoo import api, fields, models
 from odoo.orm.registry import Registry
@@ -17,15 +17,7 @@ from psycopg2.extensions import make_dsn  # pyright: ignore[reportMissingModuleS
 from pydantic import ValidationError as InvalidRequest
 
 import launchplane.git_host as git_host
-from launchplane.act import (
-    DATA_UPDATE_EXIT,
-    SERVER_OPERATOR,
-    SERVER_ROOM,
-    NeedsOperator,
-    ReleaseRecoveryWaiting,
-    ReleaseWriteCheck,
-    Stopped,
-)
+from launchplane.act import DATA_UPDATE_EXIT, NeedsOperator, Proxy, ReleaseRecoveryWaiting, ReleaseWriteCheck, Stopped
 from launchplane.adoption import Adoption
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.container_host import ContainerHost, position_at_switch
@@ -50,7 +42,6 @@ from launchplane.instance import (
 )
 from launchplane.judge import Work
 from launchplane.product import MissingProductRegistration, Product, ProductError
-from launchplane.proxy import TraefikProxy
 from launchplane.public_check import lane_public_host, public_preview_host
 from launchplane.record import (
     ENDED,
@@ -351,12 +342,18 @@ def next_on_lane(lane: MoveRequest) -> MoveRequest:
 _logger = logging.getLogger(__name__)
 EVENT_ACTOR = "Git host"
 Published = git_host.Publication | git_host.Update
+ROOM_WAIT = "Waiting for room on the server."
 CRASH_PAUSE = timedelta(minutes=1)
 MOST_CRASH_DOUBLINGS = 4
 
 
 class EventUnchanged(Exception):
     pass
+
+
+class PreviewPaused(EventUnchanged):
+    def __init__(self, newer_build: bool) -> None:
+        self.newer_build = newer_build
 
 
 class PreviewMoveNeedsWake(Refused):
@@ -580,14 +577,8 @@ def is_host_control_request(row: MoveRequest) -> bool:
     return (row.product, row.lane, row.work, row.asked_by) == (CONTROL_PRODUCT, "production", Work.MOVE, CONTROL_ACTOR)
 
 
-class RoomWait(NamedTuple):
-    reason: str
-    actor: str = SERVER_ROOM
-    retry: timedelta = timedelta(seconds=SECONDS_BEFORE_TAKING_UP_AGAIN)
-
-
 def waits_for_room(row: MoveRequest) -> bool:
-    return row.stands == Stands.WAITING and row.waiting_for in (SERVER_ROOM, SERVER_OPERATOR)
+    return row.stands == Stands.WAITING and row.error == ROOM_WAIT
 
 
 # Nothing waits for room any longer once its change has closed, whoever asked.
@@ -631,7 +622,7 @@ def check_event(
     testing = asked.lane == "testing"
     if testing:
         check_testing_update(env, product.ids[0], publication.build, observed)
-    check_paused_preview(env, product.ids[0], observed)
+    check_paused_preview(env, product.ids[0], observed, publication.build)
     serving = observed.active
     if (
         not active.filtered(lambda row: row.work != Work.CHECK)
@@ -692,8 +683,8 @@ class RequestStore:
         self.inventory_deadline = inventory_deadline
         self.host_id = host_id
         self.default = default
-        # The lane worker names the server whose previews have to find room before they start.
-        self.server: tuple[ContainerHost, TraefikProxy] | None = None
+        # The lane worker names the server its previews need room on.
+        self.server: tuple[ContainerHost, Proxy] | None = None
 
     def on_host(self) -> fields.Domain:
         unassigned = fields.Domain("host_id", "=", False)
@@ -2070,38 +2061,23 @@ class RequestStore:
             if not all(self.matches_host(host) for host in writer_hosts(product)):
                 raise ProductError("Keep all of a bot's lanes on one host so its identity guard sees every copy.")
 
-    # One start is considered at a time, and the next one sees this one at work. The server is read before any record is locked.
-    @contextmanager
-    def room_to_start(self, request: int) -> Generator[bool]:
-        from .preview_idle import preview_start, wait_for_room
+    def take_up(self, request: int) -> Taken | None:
+        from .preview_idle import has_room, preview_start
 
         with self.transaction() as env:
-            row = records(env, MoveRequest).browse(request)
-            # Work that is taken up again has its room.
-            starting = preview_start(row) if row.stands == Stands.WAITING else None
-        if self.server is None or starting is None:
-            yield True
-            return
+            starts = preview_start(records(env, MoveRequest).browse(request))
+        if self.server is None or not starts:
+            return self.start_attempt(request)
+        # One start is weighed at a time. The next one finds this one at work.
         with self.turn("preview room", self.server[0].address) as held:
-            wait = wait_for_room(self, *self.server, starting) if held else None
-            if held is None or wait:
-                self.put_off(request, wait)
-            yield held is not None and wait is None
-
-    def put_off(self, request: int, wait: RoomWait | None) -> None:
+            if held and has_room(self, *self.server, request):
+                return self.start_attempt(request)
         with self.transaction() as env:
             row = records(env, MoveRequest).browse(request)
             lock_requests(row)
-            now = datetime.now(UTC).replace(tzinfo=None)
-            if row.stands == Stands.WAITING and wait:
-                self.wait_on_routine_move(row, now, wait.reason, wait.actor)
-                row.retry_at = now + wait.retry
-            elif row.stands == Stands.WAITING:
-                row.retry_at = now + timedelta(seconds=SECONDS_BEFORE_TAKING_UP_AGAIN)
-
-    def take_up(self, request: int) -> Taken | None:
-        with self.room_to_start(request) as ready:
-            return self.start_attempt(request) if ready else None
+            if row.stands == Stands.WAITING:
+                self.wait_on_routine_move(row, datetime.now(UTC).replace(tzinfo=None), ROOM_WAIT, "Launchplane")
+        return None
 
     def start_attempt(self, request: int) -> Taken | None:
         with self.transaction() as env:
@@ -2549,8 +2525,7 @@ class RequestStore:
                     lane["settings"] = (lane["settings"] or {}) | selected
                 tell_hotfix_client(request)
                 self.mark_first_live_release(request)
-            stayed_awake = request.preview_idle_before and stands != Stands.DONE
-            if stayed_awake or (stands == Stands.DONE and request.work == Work.END_MAINTENANCE):
+            if stands == Stands.DONE and request.work == Work.END_MAINTENANCE:
                 revisit_preview_source(request)
             if stands == Stands.FAILED and decided == Verdict.NONE and answer:
                 self.retry_interrupted_release(request, answer)

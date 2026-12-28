@@ -13,8 +13,7 @@
                     <script t-if="wake_on_visit" defer="defer" src="/launchplane/static/src/preview_entry.js"></script>
                 </t>
                 <t t-else="">
-                    <p t-if="needs_room">Waiting for room on the server. It opens by itself once there is.</p>
-                    <p t-elif="too_large">There is no room for this preview on its server. Tell us in <a href="/my/tickets">Helpdesk</a>.</p>
+                    <p t-if="needs_room">Waiting for room on the server. It opens by itself.</p>
                     <p t-elif="working">Starting. About a minute.</p>
                     <p t-else="">Not available. Try again in a few minutes, or tell us in <a href="/my/tickets">Helpdesk</a>.</p>
                     <a t-att-href="link">Check again</a>

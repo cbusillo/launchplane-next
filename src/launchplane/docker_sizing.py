@@ -1,5 +1,3 @@
-from typing import cast
-
 from docker.models.containers import Container
 from pydantic import BaseModel, Field
 
@@ -46,13 +44,6 @@ class UsageSample(BaseModel):
     precpu_stats: CpuSample = CpuSample()
     memory_stats: dict[str, object] = {}
 
-    @property
-    def memory_kept(self) -> int:
-        usage, details = self.memory_stats.get("usage"), self.memory_stats.get("stats")
-        # noinspection PyUnnecessaryCast
-        idle = cast(dict[str, object], details).get("inactive_file") if isinstance(details, dict) else 0
-        return max(0, usage - (idle if isinstance(idle, int) else 0)) if isinstance(usage, int) else 0
-
     def with_headroom(self, cpu_count: int) -> Limit:
         now, before = self.cpu_stats, self.precpu_stats
         elapsed = now.system_cpu_usage - before.system_cpu_usage
@@ -72,14 +63,6 @@ def charged_for(host: HostCapacity, container: Container) -> tuple[Limit, bool]:
         return Limit(caps.cpu, memory), False
     sample = UsageSample.model_validate(container.stats(stream=False)).with_headroom(host.cpu_count)
     return Limit(caps.cpu or sample.cpu_millis, memory or sample.memory), True
-
-
-# The server takes back a container's idle file cache when it runs short, so an uncapped one is not charged for it.
-def held_by_container(host: HostCapacity, container: Container, sample: UsageSample) -> Limit:
-    caps = configured_limit(container)
-    if host.memory_limit and caps.memory > 0:
-        return Limit(caps.cpu, caps.memory)
-    return Limit(caps.cpu, legacy_use(0, sample.memory_kept).memory)
 
 
 def observed_limit(caps: ConfiguredLimit, answer: str) -> Limit | None:

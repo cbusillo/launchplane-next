@@ -1,7 +1,7 @@
 import logging
 from contextlib import closing, suppress
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
 from itertools import count
 from pathlib import Path
@@ -31,12 +31,12 @@ from launchplane.workflow import Publisher
 from .boundary import process_secrets
 from .controllers import current, json_response
 from .hosts import lane_host
-from .preview_idle import WAKE_RETRY
 from .reports import Product
 from .requests import PREVIEW, MoveRequest, records
 from .store import (
     EventAdmission,
     EventUnchanged,
+    PreviewPaused,
     Published,
     RequestStore,
     build_due_for_check,
@@ -46,6 +46,7 @@ from .store import (
 
 SECRET = Path("/run/secrets/launchplane-events/webhook")
 WAKE_INTERVAL = 30
+WAKE_RETRY = timedelta(minutes=5)
 TESTING_INTERVAL = 120
 LOOKS_PER_PREVIEW_WAKE = 30
 SLEEPING_PREVIEW = "Waiting for a preview to open."
@@ -78,21 +79,13 @@ def keep_wake(env: api.Environment, hint: WakeHint) -> bool:
         return False
     lock_wake(env, hint.repository)
     model = records(env, SourceWake)
-    row = without_seen(model.search([("repository", "=", hint.repository)], limit=1))
+    row = model.search([("repository", "=", hint.repository)], limit=1)
     values = {"repository_number": str(hint.repository_id), "version": uuid4().hex, "reason": False}
     if row:
         row.write(values)
     else:
         model.create(values | {"repository": hint.repository})
     return True
-
-
-# A row that only stays for previews to open says nothing about how long the next event has waited.
-def without_seen(row: SourceWake) -> SourceWake:
-    seen = row.filtered(lambda each: each.reason == SLEEPING_PREVIEW)
-    rest = row - seen
-    seen.unlink()
-    return rest
 
 
 def lock_wake(env: api.Environment, repository: str) -> None:
@@ -185,11 +178,7 @@ def revisit_preview_source(request: MoveRequest) -> None:
     lock_wake(request.env, source.repository)
     wake = records(request.env, SourceWake).search([("repository", "=", source.repository)], limit=1)
     if wake:
-        values = {"repository_number": str(wake.repository_number), "version": uuid4().hex, "reason": False}
-        if kept := without_seen(wake):
-            kept.write(values)
-        else:
-            wake.create([values | {"repository": source.repository}])
+        wake.write({"version": uuid4().hex, "reason": False})
 
 
 def admit_event(
@@ -273,12 +262,16 @@ def reconcile_publications(
     waiting: list[str] = []
     changes = listed_previews(git, registered, waiting) if previews else PreviewChanges([], set(), set())
     waiting.extend(f"Waiting to confirm whether preview-{number} closed." for number in sorted(changes.unconfirmed))
+    sleeping = False
 
     def deliver(lane: str, publication: Publication | None) -> None:
+        nonlocal sleeping
         if stopped.is_set():
             raise Refused("Waiting for the lane worker to restart.")
         try:
             admit_event(registry, product, product_id, git.source, lane, publication)
+        except PreviewPaused as paused:
+            sleeping |= paused.newer_build
         except EventUnchanged:
             return
         except (ContainerHostError, DockerException, ProxyError, OSError, Refused) as error:
@@ -289,8 +282,7 @@ def reconcile_publications(
     for change in (row for row in changes.opened if row.same_repository):
         if build := open_preview_publication(registry, product, product_id, git, change, waiting):
             deliver(f"preview-{change.number}", build)
-    # A newer version can give way to its preview's sleep at any time, so opening a preview always looks here again.
-    return next(iter(waiting), SLEEPING_PREVIEW if changes.opened else "")
+    return next(iter(waiting), SLEEPING_PREVIEW if sleeping else "")
 
 
 def run_wakes(registry: Registry, stopped: Event) -> None:
@@ -370,6 +362,17 @@ def keep_refusal(registry: Registry, number: int, reason: str) -> None:
                 _logger.warning("Product %s did not get its newest build on Testing. %s", number, reason)
 
 
+# A newer version can give way when its preview goes to sleep, so a preview that woke or stayed awake is looked at again.
+def has_changed_sleep(env: api.Environment, product: int) -> bool:
+    since = datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=2 * TESTING_INTERVAL)
+    changed = [
+        ("lane", "=like", "preview-%"),
+        ("work", "in", [Work.BEGIN_MAINTENANCE, Work.END_MAINTENANCE]),
+        ("ended_at", ">", since),
+    ]
+    return bool(records(env, MoveRequest).search_count([("product_id", "=", product), *changed], limit=1))
+
+
 def keep_testing_newest(registry: Registry, stopped: Event, *, previews: bool = False) -> None:
     with registry.cursor() as cr:
         products = records(api.Environment(cr, SUPERUSER_ID, {}), Product).search([("name", "!=", CONTROL_PRODUCT)]).ids
@@ -391,7 +394,9 @@ def keep_testing_newest(registry: Registry, stopped: Event, *, previews: bool = 
         except (ContainerHostError, ProductError, RecordError, Refused) as error:
             _logger.warning("Could not ask for a check of the version on Testing of product %s. %s", number, error)
         try:
-            if previews:
+            with registry.cursor() as cr:
+                due = previews or has_changed_sleep(api.Environment(cr, SUPERUSER_ID, {}), number)
+            if due:
                 wake_previews(registry, number)
         except (GitHostError, IntegrityError, ProductError) as error:
             _logger.warning("Could not look at the previews of product %s. %s", number, error)

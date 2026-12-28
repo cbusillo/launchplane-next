@@ -11,7 +11,6 @@ from odoo.addons.helpdesk_mgmt_team_portal_scope.models.mail import document_lin
 from odoo.exceptions import AccessError, UserError
 from odoo.tools.misc import format_datetime
 
-from launchplane.act import SERVER_ROOM
 from launchplane.down_alert import EASTERN
 from launchplane.instance import PREVIEW as PREVIEW
 from launchplane.instance import Verdict, new_generation
@@ -390,7 +389,7 @@ class MoveRequest(models.Model):
                     deadline = max(since, ahead) + window if ahead else since + window
                     if actor == "Release window" and isinstance(row.retry_at, datetime):
                         deadline = row.retry_at
-                    elif actor == SERVER_ROOM or (actor in ("Director", "Launchplane") and not row.retry_at):
+                    elif actor in ("Director", "Launchplane") and not row.retry_at:
                         deadline = None
             row.wait_reason = reason or False
             row.wait_since = since or False

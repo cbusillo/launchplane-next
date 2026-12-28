@@ -103,8 +103,6 @@ from launchplane.telling import (
 from launchplane.test_settings import TestEndpoint
 
 HOST_OPERATOR: Final = "Host operator"
-SERVER_ROOM: Final = "Server room"
-SERVER_OPERATOR: Final = "Server operator"
 MOST_STEPS: Final = 50
 PUBLIC_REREADS: Final = 4
 LOG_TAIL_LINES: Final = 20
@@ -1690,11 +1688,8 @@ class Lanes:
             and active.size_mark == size.mark
         ):
             demand = database or Limit(0, 0)
-        self.take_room(demand, by, first=found.route.file is None and found.route.loaded is None)
+        self.host.deployment_room(demand, by, first=found.route.file is None and found.route.loaded is None)
         by.tell(checked, None)
-
-    def take_room(self, demand: Limit, by: Witness, *, first: bool) -> None:
-        self.host.deployment_room(demand, by, first=first)
 
     def take_release(
         self,

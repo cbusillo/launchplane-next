@@ -1,8 +1,12 @@
 import json
 from datetime import UTC, datetime
+from unittest.mock import Mock
 
-from launchplane.instance import ProxySeen, WrittenRoute, web_address_of
-from launchplane.proxy import PROBE_HEADER, lane_visits, route_body, written_route_from_file
+import pytest
+
+from launchplane.docker_answers import CommandResult
+from launchplane.instance import LoadedRoute, ProxySeen, RouteStatus, WrittenRoute, web_address_of
+from launchplane.proxy import PROBE_HEADER, has_open_page, lane_visits, route_body, written_route_from_file
 
 
 def test_preview_idle_time_comes_from_visitors_and_ignores_internal_checks() -> None:
@@ -43,3 +47,14 @@ def test_a_prelaunch_route_with_visit_logging_remains_readable_for_retirement() 
     route = route_body(production, "site", production, 80, True, noindex=True, visit_log=True)
     found = written_route_from_file(route, production, datetime.now(UTC))
     assert isinstance(found, WrittenRoute) and found.container == "site"
+
+
+@pytest.mark.parametrize(("line", "is_open"), [("0200000A:1F88 0300000A:D431 01", True), ("0200000A:1F85 0300000A:D432 01", False)])
+def test_an_open_odoo_page_is_a_live_connection_to_the_events_port(line: str, is_open: bool) -> None:
+    preview = web_address_of("fixture", "preview-3")
+    listening = "0: 00000000:1F88 00000000:0000 0A 0"
+    host = Mock()
+    host.run_in.return_value = CommandResult(0, f"sl local rem st\n{listening}\n1: {line} 0")
+    route = WrittenRoute("web", datetime.now(UTC), events=True)
+    loaded = LoadedRoute("web", RouteStatus.ENABLED)
+    assert has_open_page(host, preview, ProxySeen(True, True, {preview: route}, {preview: loaded})) is is_open

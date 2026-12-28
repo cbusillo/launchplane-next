@@ -140,13 +140,13 @@ Merge reads the default branch's classic branch protection when enabled and its 
 
 For a product with a separate Client, wait for the change’s CI to pass and weigh the independent review. Then select **Ask Client**. The numbered preview serves the pull request’s own verified build. Other changes can merge throughout review.
 
-Preparing review wakes a sleeping preview. After **Ask Client** on the **Changes** tab, the worker asks the Client once the preview serves the verified build. A caller of the API retries preparation then. A press or a call also starts a preview again whose start was cancelled. A verified move to a sleeping preview also wakes it. When the move reports that it is waking, retry with the same idempotency key after it opens. A new pull request build waits for a wake while the preview sleeps.
+Preparing review wakes an idle preview. After **Ask Client** on the **Changes** tab, the worker asks the Client once the preview serves the verified build. A caller of the API retries preparation then. A press or a call also starts a preview again whose start was cancelled. A verified move to an idle preview also wakes it. When the move reports that it is waking, retry with the same idempotency key after it opens. A new pull request build waits for a wake while the preview is idle.
 
 Put the change's name in everyday words on the first line under `## Client test notes` in the pull request. That is the first line the Client sees. For example, write "Order totals now include shipping." Then say where it came from ("Justin asked for this" or "Our idea") and what to try. Launchplane reads the section live, up to the next level-one or level-two heading. The Client's site page shows the first line as it was when they were asked. A missing or unavailable note leaves both decisions available. A `claude.ai` link on a line of its own is left out.
 
 When a release request names a pull request in its `release_source`, link directly to the pull request in the product's publishing repository. The release screen reads the same first line live. If the linked note is missing or unavailable, it uses the release note's first line. A line appears only once.
 
-The Client opens the change from [their site's page](ui.md#sites) or from a link to it. When the preview has a web page, **Open preview** also wakes it when it sleeps.
+The Client opens the change from [their site's page](ui.md#sites) or from a link to it. When the preview has a web page, **Open preview** also wakes it after an idle pause.
 
 Approving records the change number, reviewed head and serving build. A stale tab cannot approve a different build. Approval has no deadline. Declining the reviewed change needs no running preview. On the form the Client has to say what is wrong. A call to `/change-reviews/<number>/decline` may send that as `reason`, in up to 2,000 characters. Approval still requires the reviewed build to serve. An administrator can prepare the current preview again.
 

@@ -49,7 +49,7 @@ from .people import has_group, is_director_client, visible_products
 from .preview_idle import PreviewReading, describe_preview, is_idle_pause, pending_idle_pause, queue_wake
 from .reports import PRELAUNCH, Product
 from .requests import MoveRequest, records
-from .store import RequestStore, last_lane_request, preview_update_failed, waits_for_room
+from .store import ROOM_WAIT, RequestStore, last_lane_request, preview_update_failed, waits_for_room
 
 _logger = logging.getLogger(__name__)
 MERGE_SETTLE_WAIT = timedelta(seconds=30)
@@ -348,8 +348,8 @@ def request_preview(
     if pending_idle_pause(env, row.ids[0], lane):
         return waiting("The preview is finishing its pause.", "Preview worker")
     last = last_lane_request(env, row.ids[0], lane)
-    fell_asleep = paused and is_idle_pause(last)
-    if pending and pending.started and not fell_asleep:
+    # A preview that fell asleep while the Client waited to be asked has to be woken again.
+    if pending and pending.started and not (paused and is_idle_pause(last)):
         return follow_start(env, source, publication, pending, last, lane)
     if paused:
         queue_wake(env, row, lane)
@@ -373,9 +373,7 @@ def follow_start(
     if ours and last.ids[0] != pending.ended:
         if last.stands in (Stands.CANCELLED, Stands.FAILED):
             return waiting(PREVIEW_CANCELLED if last.stands == Stands.CANCELLED else PREVIEW_FAILED)
-        if waits_for_room(last):
-            return waiting(str(last.error), str(last.waiting_for))
-        return waiting(PREVIEW_STARTING, "Preview worker")
+        return waiting(ROOM_WAIT if waits_for_room(last) else PREVIEW_STARTING, "Preview worker")
     held = wake_reason(env, source.repository)
     if held == f"Waiting for a readable host for {lane}.":
         return waiting("The preview's server isn't answering.", "Preview worker")

@@ -7,7 +7,6 @@ from uuid import uuid4
 
 import pytest
 
-from launchplane.act import SERVER_ROOM
 from launchplane.instance import web_address_of
 from tests.bed import (
     ask,
@@ -25,6 +24,7 @@ from tests.bed import (
 from tests.website_builds import WEBSITE_A, WEBSITE_B
 
 pytestmark = [needs_test_bed, pytest.mark.usefixtures("website_builds")]
+ROOM_WAIT = "Waiting for room on the server."
 # Each site really holds this much, so the proxy and the back soon page cannot tip the balance.
 SITE_MEMORY = "256m"
 HOLD_MEMORY = f"{{ head -c {SITE_MEMORY} /dev/zero; sleep infinity; }} | tail -c {SITE_MEMORY} > /dev/null &"
@@ -33,11 +33,8 @@ import json
 from odoo.addons.launchplane.boundary import process_secrets
 from odoo.addons.launchplane.hosts import lane_host
 host = lane_host(env, {product!r}, "testing").connect(process_secrets)
-server = host.server_use()
-disk, copies = host.disk_use(server)
-size = server.size_of_preview({product!r}).memory
-free, copies = server.free_for_previews().memory, sum(each.refresh for each in copies.values())
-print(json.dumps({{"free": free, "preview": size, "disk": disk, "copies": copies}}))
+room = host.room_for_previews()
+print(json.dumps({{"free": room.free, "preview": room.sites[{product!r}, "testing"], "full": host.lane_storage().is_nearly_full()}}))
 """
 
 
@@ -72,14 +69,14 @@ def ask_lane(product: str, lane: str, what: str, body: dict[str, Any]) -> int:
     return admitted["id"]
 
 
-def reason_to_wait(request: int, words: str) -> str:
+def waits_for_room(request: int) -> None:
     deadline = time.monotonic() + 60
     row: dict[str, Any] = {}
     while time.monotonic() < deadline:
         _, row = ask(f"/requests/{request}")
         assert row["stands"] in ("waiting", "working"), row
-        if row["next_actor"] == SERVER_ROOM and words in str(row["wait_reason"]):
-            return row["wait_reason"]
+        if row["error"] == ROOM_WAIT:
+            return
         time.sleep(0.5)
     raise AssertionError(row)
 
@@ -105,7 +102,7 @@ def test_more_previews_than_fit_share_a_server_with_testing_by_room_and_last_use
 
     # No memory: both were just started, so neither is put to sleep, and Testing still gets its next version.
     third = ask_lane(product, "preview-3", "move", {"build": first})
-    record_property("memory", reason_to_wait(third, "preview 1 and preview 2"))
+    waits_for_room(third)
     assert move_lane(product, "testing", second)[0] == 200
     assert awake(product) == {"testing", "preview-1", "preview-2"}
 
@@ -116,7 +113,7 @@ def test_more_previews_than_fit_share_a_server_with_testing_by_room_and_last_use
         record_property("seconds until the unused preview made room", round(time.monotonic() - asked))
         assert awake(product) == {"testing", "preview-1", "preview-3"}
         woken = ask_lane(product, "preview-2", "maintenance/end", {})
-        record_property("wake", reason_to_wait(woken, "preview 1 and preview 3"))
+        waits_for_room(woken)
         assert retire(product, "preview-3")[0] == 200
         closed = time.monotonic()
         assert request_ended(woken)["stands"] == "done"

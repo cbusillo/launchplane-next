@@ -93,14 +93,7 @@ from launchplane.docker_answers import (
     sent,
     tar_of,
 )
-from launchplane.docker_sizing import (
-    HostCapacity,
-    UsageSample,
-    charged_for,
-    configured_limit,
-    held_by_container,
-    observed_limit,
-)
+from launchplane.docker_sizing import HostCapacity, charged_for, configured_limit, observed_limit
 from launchplane.guest_backup import GuestBackup, GuestBackupError, GuestBackupUnavailable
 from launchplane.host_images import HostImages, ImageUnreachable
 from launchplane.host_logins import AccessRulesMismatch, HostLogins
@@ -150,7 +143,6 @@ from launchplane.job_egress import (
 from launchplane.legacy_import import LEGACY_SOURCE
 from launchplane.odoo import SERVER
 from launchplane.overlay_copy import FolderRead
-from launchplane.preview_room import ServerUse, SiteUse, added, is_preview, largest
 from launchplane.secret_scan import CONFIG as SCANNER_CONFIG
 from launchplane.secret_scan import COPY_CONFIG, COPY_MODULE, COPY_SCANNER, GITLEAKS
 from launchplane.sizing import MIB, MILLICPU, SIZE_LABEL, Limit, room_after_reserve, unclaimed
@@ -410,38 +402,20 @@ def odoo_bundle_root() -> Path:
     return Path(os.getenv("LAUNCHPLANE_ODOO_SETTINGS_DIR", "/run/launchplane/odoo-private-settings")).resolve()
 
 
-LANE_PARTS: Final = ("web", "database", "background-service")
+class PreviewRoom(NamedTuple):
+    free: int
+    sites: dict[tuple[str, str], int]
+    # What each running preview holds, and since when it runs.
+    awake: dict[tuple[str, str], tuple[int, datetime]]
 
 
-# Testing keeps a second, saved copy that new previews start from. A refresh makes both, and a preview takes one.
-class DiskCopies(NamedTuple):
-    refresh: int
-    preview: int
-
-
-def lane_of(container: Container) -> Lane | None:
+def lane_of(container: Container) -> tuple[str, str] | None:
     product, lane = (container.labels.get(label) for label in (PRODUCT_LABEL, LANE_LABEL))
     return (product, lane) if product and lane else None
 
 
-def site_use(found: list[tuple[Container, Limit]]) -> SiteUse:
-    parts: dict[str, list[Limit]] = {}
-    for container, limit in found:
-        parts.setdefault(container.labels.get(PART_LABEL, "web"), []).append(limit)
-    webs = [container for container, _ in found if container.labels.get(PART_LABEL, "web") == "web"]
-    newest = max(webs, key=started_at, default=None)
-    return SiteUse(
-        total=added(limit for _, limit in found),
-        parts={part: largest(limits) for part, limits in parts.items() if part in LANE_PARTS},
-        web=str(newest.name) if newest else "",
-        started=max(started_at(container) for container, _ in found),
-        capped=all(configured_limit(container).memory for container, _ in found),
-        releases=frozenset(container.labels.get(GENERATION_LABEL, "") for container in webs),
-    )
-
-
-def started_at(container: Container) -> datetime:
-    return datetime.fromisoformat(container.attrs["State"]["StartedAt"])
+def is_web(container: Container) -> bool:
+    return container.labels.get(PART_LABEL, "web") == "web"
 
 
 def visible_log_tail(container: Container, *, lines: int = LOG_TAIL_LINES) -> str:
@@ -581,80 +555,39 @@ class ContainerHost:
     def room_left(self, replacing: str) -> Limit:
         return unclaimed(*self.deployment_capacity(replacing))
 
+    # Another site's next version starts beside the one that serves, so what each of them holds is kept free once more.
+    def room_for_previews(self) -> PreviewRoom:
+        with attempting("Reading the room on the server", self.address):
+            room, used = self.container_use()
+            marked: list[Container] = self.client.containers.list(all=True, ignore_removed=True, filters={"label": PRODUCT_LABEL})
+        sites: dict[Lane, int] = {}
+        awake: dict[Lane, tuple[int, datetime]] = {}
+        for container, (limit, _) in used:
+            lane = lane_of(container)
+            if lane and PREVIEW.fullmatch(lane[1]):
+                started = datetime.fromisoformat(container.attrs["State"]["StartedAt"])
+                held, earlier = awake.get(lane, (0, started))
+                awake[lane] = held + limit.memory, max(earlier, started)
+            elif lane:
+                sites[lane] = sites.get(lane, 0) + limit.memory
+        webs = [each for each in marked if (lane := lane_of(each)) and not PREVIEW.fullmatch(lane[1]) and is_web(each)]
+        if {lane_of(each) for each in webs} - {lane_of(each) for each, _ in used if is_web(each)}:
+            raise ContainerHostError("A site on this server is stopped, so the room it needs is not known.")
+        free = unclaimed(room, [limit for _, limit in used]).memory - sum(sites.values())
+        return PreviewRoom(free, sites, awake)
+
     def deployment_capacity(self, replacing: str | None = None) -> tuple[Limit, list[tuple[Limit, bool]]]:
+        room, used = self.container_use(replacing)
+        return room, [limit for _, limit in used]
+
+    def container_use(self, replacing: str | None = None) -> tuple[Limit, list[tuple[Container, tuple[Limit, bool]]]]:
         with attempting("Reading deployment capacity", self.address):
             host = HostCapacity.model_validate(self.system_information())
-            containers = self.client.containers.list(ignore_removed=True)
+            listed: list[Container] = self.client.containers.list(ignore_removed=True)
+            containers = [item for item in listed if item.id != replacing]
             with ThreadPoolExecutor(max_workers=DATABASE_CHECKS_AT_ONCE) as readers:
-                use = partial(charged_for, host)
-                observed = list(readers.map(use, (item for item in containers if item.id != replacing)))
-        return room_after_reserve(host.cpu_count * MILLICPU, host.memory), observed
-
-    # What each lane holds on this server now, and what is left once every container has its share.
-    def server_use(self) -> ServerUse:
-        def held(container: Container) -> Limit:
-            stats = self.client.api.stats(str(container.id), stream=False, one_shot=True)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
-            return held_by_container(host, container, UsageSample.model_validate(stats))
-
-        with attempting("Reading what each site uses", self.address):
-            host = HostCapacity.model_validate(self.system_information())
-            found: list[Container] = self.client.containers.list(all=True, ignore_removed=True)
-            containers = [each for each in found if each.attrs["State"]["Running"]]
-            with ThreadPoolExecutor(max_workers=DATABASE_CHECKS_AT_ONCE) as readers:
-                limits = list(readers.map(held, containers))
-        by_lane: dict[Lane, list[tuple[Container, Limit]]] = {}
-        for container, limit in zip(containers, limits, strict=True):
-            if lane := lane_of(container):
-                by_lane.setdefault(lane, []).append((container, limit))
-        room = room_after_reserve(host.cpu_count * MILLICPU, host.memory)
-        sites = {lane: site_use(found) for lane, found in by_lane.items()}
-        webs = {lane for each in found if (lane := lane_of(each)) and each.labels.get(PART_LABEL, "web") == "web"}
-        stopped = frozenset(lane for lane in webs if not is_preview(lane) and not (lane in sites and sites[lane].web))
-        return ServerUse(unclaimed(room, [(limit, False) for limit in limits]), sites, stopped)
-
-    # A sleeping preview starts the containers it has, with the limits they have. Without a limit nothing is known.
-    def limits_of(self, lane: Lane) -> Limit | None:
-        marks = [f"{PRODUCT_LABEL}={lane[0]}", f"{LANE_LABEL}={lane[1]}"]
-        with attempting("Reading a preview's limits", self.address):
-            found: list[Container] = self.client.containers.list(all=True, filters={"label": marks})
-        caps = [configured_limit(each) for each in found if each.labels.get(PART_LABEL, "web") in LANE_PARTS]
-        return added(Limit(each.cpu, each.memory) for each in caps) if caps and all(each.memory for each in caps) else None
-
-    # A new proxy starts a new log, which says nothing about visits before it.
-    def log_began(self, container: str) -> datetime:
-        with attempting(f"Reading when {container} was made", self.address):
-            return datetime.fromisoformat(self.client.containers.get(container).attrs["Created"])
-
-    # The previews with anything on this server, asleep or awake.
-    def previews_kept(self) -> set[Lane]:
-        with attempting("Reading the previews on this server", self.address):
-            containers = container_summaries(self.list_marked("containers", None))
-            volumes = checked(DOCKER_VOLUME_LIST, self.list_marked("volumes", None), "volume list").volumes or []
-        lanes = {(str(each.labels.get(PRODUCT_LABEL)), str(each.labels.get(LANE_LABEL))) for each in (*containers, *volumes)}
-        return {lane for lane in lanes if is_preview(lane)}
-
-    # The free bytes of the disk, and for each lane that is no preview what a refresh of it and a preview of it each add.
-    def disk_use(self, server: ServerUse) -> tuple[int, dict[Lane, DiskCopies]]:
-        with attempting("Reading what each site keeps on disk", self.address):
-            volumes = checked(DOCKER_VOLUME_LIST, self.list_marked("volumes", None), "volume list").volumes or []
-            images = {
-                lane: int(self.client.images.get(self.client.containers.get(use.web).attrs["Image"]).attrs["Size"])
-                for lane, use in server.sites.items()
-                if not is_preview(lane) and use.web
-            }
-        owners = {
-            str(volume.labels[DATA_SET_LABEL]): (str(volume.labels.get(PRODUCT_LABEL)), str(volume.labels.get(LANE_LABEL)))
-            for volume in volumes
-            if DATA_SET_LABEL in volume.labels
-        }
-        kept = [data_set for data_set, lane in owners.items() if not is_preview(lane)]
-        free, sizes = self.lane_storage().room(kept)
-        copies = {lane: DiskCopies(image, image) for lane, image in images.items()}
-        for data_set, (whole, plain) in sizes.items():
-            lane, image = owners[data_set], images.get(owners[data_set], 0)
-            before = copies.get(lane, DiskCopies(0, 0))
-            copies[lane] = DiskCopies(max(before.refresh, image + whole), max(before.preview, image + plain))
-        return free, copies
+                observed = list(readers.map(partial(charged_for, host), containers))
+        return room_after_reserve(host.cpu_count * MILLICPU, host.memory), list(zip(containers, observed, strict=True))
 
     def observed_sizing(self, names: Collection[str]) -> dict[str, Limit | None]:
         with attempting("Checking container sizing", self.address):

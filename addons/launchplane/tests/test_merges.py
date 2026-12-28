@@ -17,7 +17,7 @@ from odoo.tests import HttpCase, TransactionCase
 from odoo.tests.common import new_test_user  # pyright: ignore[reportUnknownVariableType]
 from psycopg2 import OperationalError
 
-from launchplane.act import SERVER_ROOM, run_update
+from launchplane.act import run_update
 from launchplane.docker_answers import CommandResult
 from launchplane.git_host import (
     Change,
@@ -40,7 +40,7 @@ from launchplane.telling import Witness, told
 from launchplane.updating import MODULE_UPDATE_SUFFIX
 from launchplane.workflow import Publisher
 
-from .. import hosts, inventory, merges, operations, preview_idle
+from .. import hosts, inventory, merges, operations, preview_idle, store
 from ..event_intake import pending_wakes
 from ..operations import Reply
 from ..preview_idle import PreviewReading, preview_link
@@ -374,27 +374,6 @@ class TestMerges(MergeFixture):
         [wake] = pending_wakes(self.env.registry)
         self.assertEqual((wake.repository, wake.repository_id), (SOURCE.repository, FIXTURE.repository_id))
 
-    def test_a_review_says_what_its_preview_waits_for_while_the_server_has_no_room(self) -> None:
-        self._assign_client()
-        lane = f"preview-{CHANGE.number}"
-        registration = records(self.env, LaneRegistration).create({"product_id": self.product.id, "name": lane})
-        why = "There is no room for this preview on the server yet."
-        records(self.env, MoveRequest).create(
-            {
-                "product": self.product.name,
-                "product_id": self.product.id,
-                "lane": lane,
-                "lane_id": registration.id,
-                "work": Work.END_MAINTENANCE,
-                "waiting_for": SERVER_ROOM,
-                "error": why,
-            }
-        )
-        pending = merges.Pending(CHANGE.head, 0, started=True)
-        with patch.object(merges, "read_preview", return_value=PreviewReading("", paused=True)):
-            result = merges.prepare_review(self.env(user=self.admin.ids[0], su=False), PRODUCT, CHANGE.number, pending)
-        self.assertEqual((result.reason, result.next_actor), (why, SERVER_ROOM))
-
     def _sleeping_preview(self, lane: str) -> LaneRegistration:
         registration = records(self.env, LaneRegistration).create({"product_id": self.product.id, "name": lane})
         records(self.env, MoveRequest).create(
@@ -425,18 +404,23 @@ class TestMerges(MergeFixture):
         self.assertEqual(len(pending_wakes(self.env.registry)), 1)
         self.assertFalse(merges.in_flight(self.receipts, FIXTURE))
 
-    def test_a_pending_ask_wakes_a_preview_that_went_to_sleep_meanwhile(self) -> None:
+    def test_a_pending_ask_wakes_a_preview_that_fell_asleep_and_says_when_it_waits_for_room(self) -> None:
         self._assign_client()
         registration = self._sleeping_preview(f"preview-{CHANGE.number}")
         host = hosts.Host(None, "fixture", "tcp://fixture.example:2376", Path("/fixture"))
         pending = merges.Pending(CHANGE.head, 0, started=True)
+        admin = self.env(user=self.admin.ids[0], su=False)
         with (
             patch.object(merges, "read_preview", return_value=PreviewReading("", paused=True)),
             patch.object(preview_idle, "lane_host", return_value=host),
         ):
-            merges.prepare_review(self.env(user=self.admin.ids[0], su=False), PRODUCT, CHANGE.number, pending)
-        wakes = records(self.env, MoveRequest).search([("lane_id", "=", registration.ids[0]), ("work", "=", Work.END_MAINTENANCE)])
-        self.assertEqual(len(wakes), 1)
+            merges.prepare_review(admin, PRODUCT, CHANGE.number, pending)
+            wake = records(self.env, MoveRequest).search(
+                [("lane_id", "=", registration.ids[0]), ("work", "=", Work.END_MAINTENANCE)]
+            )
+            self.assertEqual(len(wake), 1)
+            wake.error = store.ROOM_WAIT
+            self.assertEqual(merges.prepare_review(admin, PRODUCT, CHANGE.number, pending).reason, store.ROOM_WAIT)
 
     def test_only_approval_needs_to_wake_a_sleeping_preview(self) -> None:
         client = self._assign_client()
