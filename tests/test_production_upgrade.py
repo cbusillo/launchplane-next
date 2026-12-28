@@ -74,6 +74,8 @@ case "$1:$*" in
             printf 'PBS task %s\n' "$PBS_TASK"
         fi
         exit "${BACKUP_EXIT:-75}" ;;
+    compose:*"ps -aq odoo worker reader") echo roles ;;
+    compose:*"exec -T door test"*) [[ -n ${DOOR_SHOWS_CLOSED:-} ]] ;;
     update:*) ;;
     stop:*) exit 91 ;;
     *) exit 92 ;;
@@ -155,10 +157,18 @@ def test_manual_production_upgrade_cannot_select_another_image(installed_control
     assert (installed_control / "calls").read_text().splitlines() == ["compose ps -aq odoo"]
 
 
-def test_same_image_production_recovery_closes_the_door_before_stopping_roles(installed_control: Path) -> None:
+@pytest.mark.parametrize("shows_closed", [True, False])
+def test_the_door_stays_up_during_an_update_only_if_it_shows_it_is_closed(
+    *, shows_closed: bool, installed_control: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if shows_closed:
+        monkeypatch.setenv("DOOR_SHOWS_CLOSED", "1")
     result = upgrade(os.environ["SERVING"])
     assert result.returncode == 91
-    assert (installed_control / "calls").read_text().splitlines()[-2:] == ["update --restart no door", "stop door"]
+    assert (installed_control / "private/release-status/closed").exists()
+    calls = (installed_control / "calls").read_text().splitlines()
+    assert ("stop door" in calls) != shows_closed
+    assert calls[-1].startswith("stop ")
     assert (installed_control / "offline-backups/pending").exists()
 
 

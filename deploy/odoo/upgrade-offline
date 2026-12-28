@@ -405,8 +405,12 @@ remove_one_off() {
     return 1
 }
 
+# People see the door's own page meanwhile. A door that can't show it is closed is stopped, so nobody writes to the old data.
 close_production_door() {
     local door
+    install -d -m 0755 "$release_status"
+    touch "$release_status/closed"
+    if docker compose exec -T door test -f /run/launchplane-release/closed </dev/null 2>/dev/null; then return; fi
     door=$(docker compose ps -aq door)
     if [[ -n $door ]]; then
         docker update --restart no "$door" >/dev/null
