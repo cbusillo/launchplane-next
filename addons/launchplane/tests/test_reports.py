@@ -1,19 +1,27 @@
+import json
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest import TestCase
+from unittest.mock import patch
 from urllib.parse import urlsplit
 from uuid import uuid4
 
 from lxml.html import document_fromstring
 from odoo import fields, models
-from odoo.exceptions import ValidationError
+from odoo.exceptions import UserError, ValidationError
 from odoo.tests import Form, HttpCase
 from odoo.tests.common import new_test_user  # pyright: ignore[reportUnknownVariableType]
-from psycopg2 import errorcodes, errors
 from requests import Response
 
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.down_alert import CONTROL_PRODUCT_PAGE
+from launchplane.judge import Work
+from launchplane.public_check import Outcome
+from launchplane.record import Refused
+
+from .. import home, inventory
+from ..reports import product_named
 
 
 class TestReports(HttpCase):
@@ -56,12 +64,12 @@ class TestReports(HttpCase):
     def test_bed_session_keeps_the_environment_banner(self) -> None:
         self._sign_in(self.staff)
         session = self._json("/web/session/get_session_info", {})
-        self.assertIs(session["result"]["show_environment_banner"], True)
+        self.assertTrue(session["result"]["show_environment_banner"])
 
     def test_control_notice_link_finds_the_form_under_the_viewers_product_access(self) -> None:
         products = self.env["launchplane.product"]
         product = products.search([("name", "=", CONTROL_PRODUCT)], limit=1) or products.create(
-            {"name": CONTROL_PRODUCT, "client_id": self.staff["partner_id"].id, "responsible_id": self.staff.id}
+            [{"name": CONTROL_PRODUCT, "client_id": self.staff["partner_id"].id, "responsible_id": self.staff.id}]
         )
         self._sign_in(self.accounts[0][0])
         self.assertEqual(self._open(CONTROL_PRODUCT_PAGE).status_code, 404)
@@ -96,7 +104,7 @@ class TestReports(HttpCase):
         client, product = self.accounts[0]
         teams = self.env["helpdesk.ticket.team"]
         other = teams.create({"name": "Unregistered support", "portal_partner_id": client["partner_id"].id})
-        ticket = self.env["helpdesk.ticket"].create({"name": "Unregistered ticket", "description": "Fixture", "team_id": other.id})
+        ticket = self.env["helpdesk.ticket"].create([{"name": "Unregistered ticket", "description": "Fixture", "team_id": other.id}])
         self.assertFalse(ticket.with_user(client).has_access("read"))
         self.assertEqual(teams.with_user(client).search([]), product["team_id"])
 
@@ -165,6 +173,46 @@ class TestReports(HttpCase):
         self.assertEqual(self._rpc("launchplane.backup", "search", [[]])["result"], backups[:1].ids)
         refused = self._rpc("launchplane.backup", "read", [backups[1:].ids, ["snapshot", "facts"]])
         self.assertIn("error", refused)
+
+    def test_only_staff_can_read_or_search_contact_notes_and_to_do_titles(self) -> None:
+        client, product = self.accounts[0]
+        cards = client["partner_id"] | self.staff["partner_id"]
+        cards.write({"comment": "Staff note"})
+        ticket = self.env["helpdesk.ticket"].create([{"name": "Report", "description": "Shared", "team_id": product["team_id"].id}])
+        move = self.env["launchplane.request"].create(
+            {"product": product["name"], "product_id": product.id, "lane": "testing", "work": Work.MOVE.value, "asked_by": "Staff"}
+        )
+        with_to_dos: tuple[Any, ...] = (ticket, move, cards)
+        for records in with_to_dos:
+            records.activity_schedule(
+                "mail.mail_activity_data_todo", summary="Staff title", note="Staff detail", user_id=self.staff.id
+            )
+        administrator = self._make_user("reports.administrator", "base.group_system")
+        for reader, is_staff in ((client, False), (self.staff, True), (administrator, True)):
+            self._sign_in(reader)
+            for model, people in (("res.partner", cards), ("res.users", client | self.staff)):
+                with self.subTest(reader=reader["login"], model=model):
+                    for answer in (
+                        self._rpc(model, "read", [people.ids, ["comment"]]),
+                        self._rpc(model, "search_read", [[["comment", "ilike", "Staff note"]], ["comment"]]),
+                    ):
+                        if is_staff:
+                            self.assertEqual([row["comment"] for row in answer["result"]], ["<p>Staff note</p>"] * 2)
+                        else:
+                            self.assertEqual(answer["error"]["data"]["name"], "odoo.exceptions.AccessError")
+            for records in with_to_dos:
+                with self.subTest(reader=reader["login"], model=records._name):
+                    shown = ["activity_summary", "activity_type_id", "activity_type_icon", "activity_state"]
+                    for to_do in self._rpc(records._name, "read", [records.ids, shown])["result"]:
+                        self.assertEqual(to_do["activity_summary"], is_staff and "Staff title")
+                        self.assertEqual([bool(to_do[name]) for name in shown], [is_staff] * len(shown))
+                    for field, text in (
+                        ("activity_summary", "Staff title"),
+                        ("activity_ids.summary", "Staff title"),
+                        ("activity_ids.note", "Staff detail"),
+                    ):
+                        found = self._rpc(records._name, "search", [[[field, "ilike", text]]])["result"]
+                        self.assertCountEqual(found, records.ids if is_staff else [])
 
     def test_client_cannot_replace_its_products_backup_binding(self) -> None:
         client, product = self.accounts[0]
@@ -252,9 +300,7 @@ class TestReports(HttpCase):
             before, [{"id": row.id, "asked_by": operator["login"], "cancel_asked_by": operator["login"], "stands": "cancelled"}]
         )
         self._sign_in(operator)
-        director_fields: dict[str, dict[str, object]] = {
-            name: {"fields": {"display_name": {}}} for name in ("asked_by_id", "cancel_asked_by_id")
-        }
+        director_fields: dict[str, Any] = {name: {"fields": {"display_name": {}}} for name in ("asked_by_id", "cancel_asked_by_id")}
         internal = self._rpc("launchplane.request", "web_read", [row.ids, director_fields])["result"][0]
         self.assertEqual(internal["asked_by_id"]["display_name"], operator["name"])
         self.assertEqual(internal["cancel_asked_by_id"]["display_name"], operator["name"])
@@ -266,15 +312,17 @@ class TestReports(HttpCase):
     def test_authentik_client_claim_opens_the_restricted_backend(self) -> None:
         caller = self._make_user("company.watch", "base.group_user")
         provider = self.env["auth.oauth.provider"].create(
-            {
-                "name": "Authentik",
-                "auth_endpoint": "https://id.example.test/authorize",
-                "body": "Test sign-in",
-                "validation_endpoint": "https://id.example.test/userinfo",
-            }
+            [
+                {
+                    "name": "Authentik",
+                    "auth_endpoint": "https://id.example.test/authorize",
+                    "body": "Test sign-in",
+                    "validation_endpoint": "https://id.example.test/userinfo",
+                }
+            ]
         )
         product = self.env["launchplane.product"].create(
-            {"name": "Existing assignment", "client_id": caller["partner_id"].id, "responsible_id": self.staff.id}
+            [{"name": "Existing assignment", "client_id": caller["partner_id"].id, "responsible_id": self.staff.id}]
         )
         caller.write({"oauth_provider_id": provider.id, "oauth_uid": caller["login"]})
         users: Any = self.env["res.users"]
@@ -294,13 +342,6 @@ class TestReports(HttpCase):
             self._sign_in(user)
             choices = document_fromstring(self._open("/new/ticket").text).xpath("//select[@name='team']/option[@value!='']")
             self.assertEqual([choice.text_content().strip() for choice in choices], [product["display_name"]])
-
-    def test_the_directors_menu_leaves_releases_to_the_site_page(self) -> None:
-        self._sign_in(self._make_user("reports.director", "base.group_system,launchplane.group_director"))
-        menus = self._rpc("ir.ui.menu", "load_menus", [False])["result"]
-        shown = menus[str(self.env.ref("launchplane.menu_launchplane").id)]["children"]
-        self.assertIn(self.env.ref("launchplane.menu_products").id, shown)
-        self.assertNotIn(self.env.ref("launchplane.menu_release_reviews").id, shown)
 
     def test_clients_only_see_and_file_against_their_named_products(self) -> None:
         for user, product in self.accounts:
@@ -336,10 +377,7 @@ class TestReports(HttpCase):
             self.assertCountEqual(
                 menus["root"]["children"], (launchplane | self.env.ref("helpdesk_mgmt.helpdesk_ticket_main_menu")).ids
             )
-            reviews = self.env.ref("launchplane.menu_change_reviews")
-            allowed = self.env.ref("launchplane.menu_release_reviews") | reviews | self.env.ref("launchplane.menu_products")
-            self.assertCountEqual(menus[str(launchplane.id)]["children"], allowed.ids)
-            self.assertEqual(self._open("/change-reviews").status_code, 200)
+            self.assertEqual(menus[str(launchplane.id)]["children"], self.env.ref("launchplane.menu_products").ids)
         observer = self._make_user("reports.unassigned", "base.group_user")
         self._sign_in(observer)
         team_ids = [product["team_id"].id for _, product in self.accounts]
@@ -487,6 +525,91 @@ class TestReports(HttpCase):
         for url in urls:
             self.assertEqual(self._open(url).content, b"staff fixture")
 
+    def test_a_site_goes_with_its_team_only_while_nothing_belongs_to_it(self) -> None:
+        director = self._make_user("reports.deleting-director", "base.group_system,launchplane.group_director")
+        client = self.accounts[0][0]["partner_id"]
+        now = fields.Datetime.now()  # pyright: ignore[reportUnknownMemberType]
+        history: dict[str, dict[str, Any]] = {
+            "launchplane.request": {"product": "x", "lane": "testing", "work": "moving", "asked_by": "x", "stands": "done"},
+            "launchplane.lane.registration": {"name": "testing"},
+            "launchplane.public.check": {
+                "address": "https://x.example.com",
+                "health_path": "/",
+                "outcome": Outcome.HEALTHY.value,
+                "observed": now,
+            },
+        }
+        for model, values in history.items():
+            with self.subTest(model=model):
+                site = self.env["launchplane.product"].create(
+                    [{"name": "Mistake", "client_id": client.id, "responsible_id": director.id}]
+                )
+                team = site["team_id"]
+                record = self.env[model].create([values | {"product_id": site.id}])
+                with TestCase.assertRaises(self, UserError):
+                    site.with_user(director).unlink()
+                self.assertEqual(record["product_id"], site)
+                record.unlink()
+                site.with_user(director).unlink()
+                self.assertFalse(site.exists() or team.exists())
+
+    def test_an_archived_site_takes_no_work_and_comes_back_as_it_was(self) -> None:
+        director = self._make_user("reports.archiving-director", "base.group_system,launchplane.group_director")
+        client, site = self.accounts[0]
+        host = self.env["launchplane.host"].search([], limit=1)
+        site.write({"public_address": "https://archived.example.com"})
+        self.env["launchplane.lane.registration"].create([{"product_id": site.id, "name": "production", "host_id": host.id}])
+        work = {
+            "product_id": site.id,
+            "product": site["name"],
+            "lane": "testing",
+            "work": "moving",
+            "asked_by": "x",
+            "stands": "done",
+        }
+        requests = self.env["launchplane.request"]
+        self.assertIn(site.id, home.production_targets(self.env))
+        self.assertIn(site.display_name, cast(Any, site).with_user(director).archive_notice())
+
+        site.with_user(director).action_archive()
+        self.assertNotIn(site.id, home.production_targets(self.env))
+        with TestCase.assertRaises(self, Refused):
+            requests.create([work])
+        self.assertEqual(product_named(self.env, site["name"]), site)
+        self._sign_in(client)
+        self.assertEqual(self._rpc("launchplane.product", "search", [[]])["result"], [])
+        self.assertEqual(self._file_report(site)["launchplane_product_id"], site)
+        self.assertEqual(self._open(f"/new/ticket?product={site.id}").status_code, 200)
+        address = {"public_address": "https://archived.example.com"}
+        other = self.env["launchplane.product"].create(
+            [{"name": "Takes the address", "client_id": client["partner_id"].id, "responsible_id": self.staff.id} | address]
+        )
+        with TestCase.assertRaises(self, ValidationError), self.env.cr.savepoint():
+            site.with_user(director).action_unarchive()
+
+        other.write({"public_address": False})
+        site.with_user(director).action_unarchive()
+        self.assertIn(site.id, home.production_targets(self.env))
+        self.assertTrue(requests.create([work]))
+
+    def test_archiving_asks_plainly_unless_the_site_may_be_on_a_server(self) -> None:
+        site = cast(Any, self.accounts[0][1])
+        body: dict[str, object] = {"lanes": [], "instances": [], "web_addresses": [], "read_at": datetime.now(UTC).isoformat()}
+
+        def notice(*, seen: bool = False, unread: bool = False) -> str:
+            errors = {"host_errors": {"server": "No answer"}} if unread else {}
+            lanes = {(str(site.name), "testing"): site.id} if seen else {}
+            snapshot = inventory.Snapshot(json.dumps(body | errors).encode(), {}, lanes, {}, {}, {})
+            with patch.object(inventory, "read_snapshot", return_value=snapshot):
+                return site.archive_notice()
+
+        self.assertEqual(notice(), "")
+        self.assertEqual(notice(unread=True), "")
+        self.assertTrue(notice(seen=True))
+        self.env["launchplane.lane.registration"].create([{"product_id": site.id, "name": "testing"}])
+        self.assertEqual(notice(), "")
+        self.assertTrue(notice(unread=True))
+
     def test_product_removal_cannot_turn_a_private_ticket_into_an_ordinary_ticket(self) -> None:
         (client, product), _ = self.accounts
         self._sign_in(client)
@@ -494,7 +617,7 @@ class TestReports(HttpCase):
         self.assertEqual(ticket["launchplane_product_id"], product)
         with TestCase.assertRaises(self, ValidationError):
             ticket.write({"team_id": False})
-        with TestCase.assertRaises(self, errors.lookup(errorcodes.FOREIGN_KEY_VIOLATION)), self.env.cr.savepoint():
+        with TestCase.assertRaises(self, UserError):
             product.unlink()
         self.assertTrue(product.exists())
         self.assertEqual(ticket["launchplane_product_id"], product)
@@ -517,7 +640,7 @@ class TestReports(HttpCase):
             self.assertEqual(self._rpc(model, "read", [record.ids, ["id"]])["result"], [{"id": record.id}])
             actor.write({"group_ids": [fields.Command.link(client_group.ids[0])]})
             self.env["launchplane.product"].create(
-                {"name": f"Product for {actor.id}", "client_id": actor["partner_id"].id, "responsible_id": actor.id}
+                [{"name": f"Product for {actor.id}", "client_id": actor["partner_id"].id, "responsible_id": actor.id}]
             )
             self._sign_in(actor)
             self.assertEqual(self._rpc(model, "read", [record.ids, ["id"]])["result"], [{"id": record.id}])

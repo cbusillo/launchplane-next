@@ -26,6 +26,7 @@
             "launchplane/static/src/key_reminders/*",
             "launchplane/static/src/lane_placement/*",
             "launchplane/static/src/recovery/*",
+            "launchplane/static/src/registration/*",
         ],
         "web.assets_frontend": [
             "launchplane/static/src/preview_entry.scss",
@@ -53,6 +54,7 @@
         "views/decisions.xml",
         "views/release_reviews.xml",
         "views/site_changes.xml",
+        "views/client_questions.xml",
         "views/site_power.xml",
         "views/site_slow.xml",
         "views/release_start.xml",

@@ -55,7 +55,6 @@ class ControlHandoff(BaseModel, extra="forbid", frozen=True):
     @field_serializer("original")
     def preserve_instance_settings(self, original: RunningInstance) -> Mapping[str, object]:
         return original.model_dump(mode="json") | {
-            "settings_revision": original.settings_revision,
             "size_mark": original.size_mark,
             "events": original.events,
         }

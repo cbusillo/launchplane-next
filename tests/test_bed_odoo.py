@@ -543,9 +543,14 @@ def test_first_start_from_descriptions(odoo: str, request: pytest.FixtureRequest
         [],
     )
     print(f"Both repeat asks kept {container} on {moved['data_set']}.", flush=True)  # noqa: T201
-    hold(f"first-start-refuse?only={failing}")
-    status, refused = ask_and_wait(f"/lanes/{failing}/testing/move", {"run": RUN}, UPDATE_DEADLINE_SECONDS)
-    assert status == 503 and "The bed refused the final transaction." in refused["error"], refused
+    broken: set[str] = set()
+    for _ in range(2):
+        hold(f"first-start-refuse?only={failing}")
+        status, refused = ask_and_wait(f"/lanes/{failing}/testing/move", {"run": RUN}, UPDATE_DEADLINE_SECONDS)
+        assert status == 503 and "The bed refused the final transaction." in refused["error"], refused
+        [pair] = first_start_pairs(failing)
+        broken.add(pair["data_set"])
+    assert len(broken) == 2, "The second try did not start on data of its own."
     status, _headers, _page = bed.read_page(f"testing.{failing}.test")
     assert status == 404
     assert all(part["product"] != failing for part in ask("/running")[1]["instances"])
@@ -620,26 +625,10 @@ def test_first_start_recovers_from_the_committed_row(odoo: str, when: str, inter
     [active] = [each for each in pairs if each["data_set"] == moved["data_set"]]
     assert not active["set_aside"]
     assert query_pair(odoo, active["data_set"], completion) == active["data_set"]
-    if when == "before":
-        [kept] = [each for each in pairs if each["set_aside"]]
-        assert kept["data_set"] == pair != active["data_set"]
-        assert (kept["volumes"], kept["files"]) == (old["volumes"], old["files"])
-        assert query_pair(odoo, pair, "select count(*) from ir_module_module where state = 'installed'") == modules
-    else:
-        assert [active["data_set"]] == [each["data_set"] for each in pairs] == [pair]
-    point = "fail.logins.read_logins"
-    if when == "before":
-        [old_server] = old["databases"]
-        hold(f"{point}?only={old_server['container']}")
-    try:
-        running = ask("/running")[1]
-        if when == "before":
-            [old_pair] = [each for each in running["data_sets"] if each["data_set"] == pair]
-            assert "why" in old_pair["databases"][0]["unheld_logins"]
-        [lane] = [each for each in running["lanes"] if (each["product"], each["lane"]) == (odoo, "testing")]
-        assert lane["condition"] == "good"
-    finally:
-        let_go(point)
+    assert [active["data_set"]] == [each["data_set"] for each in pairs]
+    assert (active["data_set"] == pair) == (when == "after")
+    [lane] = [each for each in ask("/running")[1]["lanes"] if (each["product"], each["lane"]) == (odoo, "testing")]
+    assert lane["condition"] == "good"
     print(f"{interruption} {when} commit. Started on {pair}, serving from {active['data_set']}.", flush=True)  # noqa: T201
 
 
@@ -721,6 +710,16 @@ def test_first_start_replaces_a_cluster_restarted_during_postgres_setup(odoo: st
     [kept] = [pair for pair in first_start_pairs(odoo) if pair["set_aside"]]
     assert kept["data_set"] == original["data_set"] != ended["answer"]["data_set"]
     assert kept["volumes"] == original["volumes"] and kept["files"] == original["files"]
+    point = "fail.logins.read_logins"
+    hold(f"{point}?only={server['container']}")
+    try:
+        running = ask("/running")[1]
+        [old_pair] = [pair for pair in running["data_sets"] if pair["data_set"] == kept["data_set"]]
+        assert "why" in old_pair["databases"][0]["unheld_logins"]
+        [lane] = [each for each in running["lanes"] if (each["product"], each["lane"]) == (odoo, "testing")]
+        assert lane["condition"] == "good"
+    finally:
+        let_go(point)
     assert on_scratch(read_app).strip() == ("app" if checkpoint == "rules" else "")
 
 

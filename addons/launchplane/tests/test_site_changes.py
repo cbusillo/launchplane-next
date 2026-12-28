@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 from odoo.exceptions import AccessError
 from odoo.tests.common import new_test_user  # pyright: ignore[reportUnknownVariableType]
 
-from launchplane.git_host import Commit, MergeHost, MergeReadiness, NoMergeKey, OpenChange
+from launchplane.git_host import Commit, GitHostError, MergeHost, MergeReadiness, NoMergeKey, OpenChange
 from launchplane.judge import Work
 from launchplane.record import Stands
 from launchplane.secret_boundary import JsonValue
@@ -32,6 +32,7 @@ class TestSiteChanges(MergeFixture):
         self.reader = Mock(spec=MergeHost)
         self.reader.open_changes.return_value = [OPENED]
         self.reader.change.return_value = CHANGE
+        self.reader.review_body.return_value = OPENED.body
         for target, value in (
             ("merge_host", Mock(return_value=nullcontext(self.host))),
             ("review_host", Mock(return_value=nullcontext(self.reader))),
@@ -53,6 +54,10 @@ class TestSiteChanges(MergeFixture):
         self.assertEqual(len(row), 1)
         return row
 
+    def _show_version(self, head: str) -> None:
+        self.host.open_changes.return_value = [replace(OPENED, head=head)]
+        self.host.change.return_value = replace(CHANGE, head=head)
+
     def _shown(self) -> tuple[str, str, bool, bool]:
         row = self._row()
         return row.status, row.who, row.can_ask or row.can_ask_again, row.can_merge
@@ -70,18 +75,31 @@ class TestSiteChanges(MergeFixture):
             self.assertEqual(self._shown(), (f"Waiting for {name}.", name, True, False))
             self._decide(client, review, approve=False)
             self.assertEqual(self._shown(), (f"{name} said it isn't right.", "An agent", False, False))
-            self.host.open_changes.return_value = [replace(OPENED, head=LANDED)]
+            self._show_version(LANDED)
+            self.assertEqual(self._shown(), (f"{name} said it isn't right.", "An agent", False, False))
+            self.host.same_change.return_value = False
             self.assertEqual(self._shown(), ("Changed since you asked.", "You", True, False))
-            self.host.open_changes.return_value = [OPENED]
+            fresh = self._open_review()
+            self._decide(client, fresh, approve=False)
             self.assertEqual(self._row().action_ask()["params"]["message"], f"{name} said it isn't right.")
+            self._show_version(HEAD)
             self._decide(client, self._open_review())
-            self.host.open_changes.return_value = [replace(OPENED, head=LANDED)]
+            self._show_version(LANDED)
             self.assertEqual(self._shown(), (f"{name} said an earlier version looks right.", "You", True, True))
-            self.host.open_changes.return_value = [OPENED]
+            self.host.same_change.return_value = True
+            self.assertEqual(self._shown(), (f"{name} said it looks right.", "You", False, True))
+            self._show_version(HEAD)
         self.assertEqual(self._shown(), (f"{name} said it looks right.", "You", False, True))
         self.host.change.return_value = replace(CHANGE, readiness=MergeReadiness.BEHIND)
         waits = f"{name} said it looks right. The change is behind the default branch."
         self.assertEqual(self._shown(), (waits, "An agent", False, False))
+
+    def test_a_note_that_cannot_be_read_does_not_stop_the_question(self) -> None:
+        self._assign_client()
+        self.reader.review_body.side_effect = GitHostError("Host unavailable")
+        with patch.object(merges, "read_preview", return_value=PreviewReading(BUILD)):
+            self._row().action_ask()
+        self.assertFalse(self._open_review().title)
 
     def test_a_refused_ask_keeps_its_wake_up_and_shows_the_same_reason_as_the_check(self) -> None:
         self._assign_client()

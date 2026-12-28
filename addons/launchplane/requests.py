@@ -15,7 +15,7 @@ from launchplane.down_alert import EASTERN
 from launchplane.instance import PREVIEW as PREVIEW
 from launchplane.instance import Verdict, new_generation
 from launchplane.judge import Work
-from launchplane.record import Kept, Request, Stands
+from launchplane.record import SITE_ARCHIVED, Kept, Refused, Request, Stands
 from launchplane.secret_boundary import SECRET_REMOVED, JsonValue
 
 from .client import is_client
@@ -80,7 +80,7 @@ class LaneRegistration(models.Model):
     _name = "launchplane.lane.registration"
     _description = "Registered lane"
 
-    product_id = fields.Many2one("launchplane.product", required=True, ondelete="cascade", index=True)
+    product_id = fields.Many2one("launchplane.product", required=True, ondelete="restrict", index=True)
     host_id = fields.Many2one("launchplane.host", readonly=True, ondelete="restrict", index=True)
     name = fields.Char(required=True)
     purpose = fields.Char(compute="_compute_purpose")
@@ -186,7 +186,7 @@ class MoveRequest(models.Model):
     )
 
     product = fields.Char(string="Product name", required=True)
-    product_id = fields.Many2one("launchplane.product", readonly=True, index=True)
+    product_id = fields.Many2one("launchplane.product", readonly=True, ondelete="restrict", index=True)
     lane = fields.Char(string="Lane name", required=True)
     build = fields.Char()
     delete_data_set = fields.Char()
@@ -282,6 +282,16 @@ class MoveRequest(models.Model):
         "(product, lane) WHERE stands = 'waiting' AND (hotfix_hold_revision IS NOT NULL OR rollback_of_id IS NOT NULL)"
     )
     _refresh_place = models.UniqueIndex("(product, lane, work) WHERE stands = 'waiting' AND work IN ('refreshing', 'checking')")
+
+    @api.model_create_multi
+    def create(self, vals_list: list[dict[str, Any]]) -> Self:
+        # A retry or a rollback finishes work the site already has.
+        new = [vals for vals in vals_list if not (vals.get("release_retry") or vals.get("rollback_of_id"))]
+        numbers = [vals["product_id"] for vals in new if vals.get("product_id")]
+        if self.env["launchplane.product"].sudo().search_count([("id", "in", numbers), ("active", "=", False)], limit=1):
+            raise Refused(SITE_ARCHIVED)
+        # noinspection PyTypeChecker
+        return super().create(vals_list)
 
     @api.private
     def record_end(self, stands: Stands, vals: dict[str, Any] | None = None, *, at: datetime | None = None) -> None:

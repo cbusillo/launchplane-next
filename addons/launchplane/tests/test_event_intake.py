@@ -73,6 +73,7 @@ class TestSourceEvents(HttpCase):
             patch.object(event_intake, "WAKE_INTERVAL", 0),
             patch.object(event_intake, "pending_wakes", side_effect=pending_wakes),
             patch.object(event_intake, "reconcile", side_effect=reconcile),
+            patch.object(event_intake, "waits_to_merge", return_value=False),
             patch.object(event_intake, "finish_wake"),
             patch.object(preview_idle, "refresh_idle_previews", side_effect=wait_for_housekeeping),
             patch.object(snapshot_retention, "prune_snapshots"),

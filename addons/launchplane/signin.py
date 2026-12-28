@@ -13,11 +13,13 @@ from odoo.tools import email_normalize, single_email_re  # pyright: ignore[repor
 
 from .client import first_visitor, is_client
 from .contact_references import remove_unused_contact
-from .controllers import IncomingHTTP, current
+from .controllers import IncomingHTTP, client_home, current
 from .people import Configuration, is_seat, production_id
+from .reports import ARCHIVED_TOO
 
 HOME = "/odoo/launchplane-home"
-CLIENT_HOME = "/release-reviews"
+# Where Odoo opens when nobody asked for a page.
+STARTS = (HOME, "/odoo", "/web")
 
 
 class SignInRequest(Protocol):
@@ -48,9 +50,11 @@ class ProductionLogin(AuthentikOAuthLogin):
 
     @http.route()
     def web_client(self, s_action: str | None = None, **kwargs: object) -> http.Response:
-        # Home is the Director's. A Client's own page is their releases.
-        if current.httprequest.path.rstrip("/") == HOME and current.session.uid and is_client(current.env(user=current.session.uid)):
-            return http.Response(status=303, headers={"Location": CLIENT_HOME})
+        # Home is the Director's. A Client starts on their own site.
+        if current.httprequest.path.rstrip("/") in STARTS and current.session.uid:
+            client = current.env(user=current.session.uid)
+            if is_client(client):
+                return http.Response(status=303, headers={"Location": client_home(client)})
         return cast(WebRoot, super()).web_client(s_action=s_action, **kwargs)
 
     @http.route()
@@ -218,7 +222,7 @@ class Users(models.Model):
         return oauth_user["partner_id"] != previous_contact
 
     def _link_client(self, user: models.BaseModel, validation: dict[str, Any]) -> None:
-        if self.env["launchplane.product"].sudo().search_count([("client_id", "=", user["partner_id"].id)], limit=1):
+        if self.env["launchplane.product"].sudo().search_count([("client_id", "=", user["partner_id"].id), ARCHIVED_TOO], limit=1):
             return
         contact = self._matched_client(validation)
         contact.write({"user_ids": [fields.Command.link(user.ids[0])]})

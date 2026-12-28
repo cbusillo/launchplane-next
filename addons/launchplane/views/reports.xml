@@ -54,7 +54,8 @@
                         <field name="site_update_request" invisible="1"/>
                         <field name="site_update_check" invisible="1"/>
                         <div class="d-flex gap-2 flex-wrap">
-                            <button name="action_update_progress" type="object" string="Progress" invisible="not site_update_request"/>
+                            <button name="action_release_details" type="object" string="Progress"
+                                    context="{'release': site_update_request}" invisible="not site_update_request"/>
                             <button name="action_check_again" type="object" string="Check again" invisible="not site_update_check"/>
                         </div>
                     </div>
@@ -63,7 +64,8 @@
                             <div invisible="not site_release or (site_release == 'live' and site_update_seen)">
                                 <strong><field name="site_release_line" class="w-auto"/><span invisible="not site_release_kept or not site_live"> The <field name="site_live" class="w-auto"/> version is still running.</span></strong>
                                 <field name="site_release_changes" class="mb-2" invisible="not site_release_changes or (site_update_seen and not site_release_busy)"/>
-                                <div class="mb-2" invisible="not site_release_request"><button name="action_release_details" type="object" string="Details" class="btn-link p-0"/>
+                                <div class="mb-2" invisible="not site_release_request"><button name="action_release_details" type="object" string="Details" class="btn-link p-0"
+                                            context="{'release': site_release_request}"/>
                                     <button name="action_cancel_release" type="object" string="Cancel" class="btn-secondary ms-3"
                                             context="{'release': site_release_request}" invisible="not site_release_cancel"/></div>
                             </div>
@@ -110,7 +112,7 @@
                                     <button name="action_back" type="object" string="Go back" class="btn-primary" invisible="id != parent.site_return"/>
                                     <button name="action_see_copy" type="object" string="Open testing" groups="base.group_system"
                                             invisible="id != parent.site_review or not parent.testing_address"/>
-                                    <button name="action_review" type="object" string="Review" class="btn-primary"
+                                    <button name="action_review" type="object" string="Review" class="btn-primary" groups="!launchplane.group_client"
                                             invisible="id != parent.site_review or not parent.site_decide"/>
                                 </list>
                                 <kanban create="0" edit="0" delete="0">
@@ -124,7 +126,7 @@
                                             <button name="action_back" type="object" string="Go back" class="btn-primary" invisible="id != parent.site_return"/>
                                             <button name="action_see_copy" type="object" string="Open testing" groups="base.group_system"
                                                     invisible="id != parent.site_review or not parent.testing_address"/>
-                                            <button name="action_review" type="object" string="Review" class="btn-primary"
+                                            <button name="action_review" type="object" string="Review" class="btn-primary" groups="!launchplane.group_client"
                                                     invisible="id != parent.site_review or not parent.site_decide"/>
                                         </div>
                                     </t></templates>
@@ -171,7 +173,10 @@
         <field name="model">launchplane.product</field>
         <field name="priority">40</field>
         <field name="arch" type="xml">
-            <form delete="0"><sheet><group><field name="name" readonly="id"/>
+            <form js_class="launchplane_registration"><sheet>
+                <widget name="web_ribbon" title="Archived" bg_color="text-bg-danger" invisible="active"/>
+                <field name="active" invisible="1"/>
+                <group><field name="name" readonly="id"/>
                 <div colspan="2" class="text-muted" invisible="id">Can't be changed later.</div>
                 <field name="label"/>
                 <field name="client_id"/><field name="responsible_id"/>
@@ -200,6 +205,7 @@
         <field name="res_model">launchplane.product</field>
         <field name="view_mode">list,form</field>
         <field name="path">launchplane-products</field>
+        <field name="help" type="html"><p class="o_view_nocontent_empty_folder">No active sites</p></field>
     </record>
     <menuitem id="menu_products" parent="menu_launchplane" action="action_products" groups="group_client,group_staff,base.group_system" sequence="4"/>
     <record id="registration_list" model="ir.ui.view">
@@ -207,7 +213,17 @@
         <field name="model">launchplane.product</field>
         <field name="priority">40</field>
         <field name="arch" type="xml">
-            <list delete="0"><field name="display_name"/><field name="client_id"/><field name="responsible_id"/></list>
+            <list><field name="display_name"/><field name="client_id"/><field name="responsible_id"/></list>
+        </field>
+    </record>
+    <record id="product_search" model="ir.ui.view">
+        <field name="name">launchplane.product.search</field>
+        <field name="model">launchplane.product</field>
+        <field name="arch" type="xml">
+            <search>
+                <field name="name" string="Site" filter_domain="['|', ('name', 'ilike', self), ('label', 'ilike', self)]"/>
+                <filter name="archived" string="Archived" domain="[('active', '=', False)]" groups="base.group_system"/>
+            </search>
         </field>
     </record>
     <record id="action_registration" model="ir.actions.act_window">
