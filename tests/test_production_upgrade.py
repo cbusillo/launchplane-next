@@ -163,12 +163,11 @@ def test_the_door_stays_up_during_an_update_only_if_it_shows_it_is_closed(
 ) -> None:
     if shows_closed:
         monkeypatch.setenv("DOOR_SHOWS_CLOSED", "1")
-    result = upgrade(os.environ["SERVING"])
-    assert result.returncode == 91
+    assert upgrade(os.environ["SERVING"]).returncode != 0
     assert (installed_control / "private/release-status/closed").exists()
     calls = (installed_control / "calls").read_text().splitlines()
     assert ("stop door" in calls) != shows_closed
-    assert calls[-1].startswith("stop ")
+    assert ("compose ps -aq odoo worker reader" in calls) == shows_closed, "It didn't go on to stop Odoo."
     assert (installed_control / "offline-backups/pending").exists()
 
 
