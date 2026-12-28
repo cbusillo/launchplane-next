@@ -11,6 +11,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from functools import partial
 from http import HTTPStatus
+from math import ceil
 from pathlib import Path, PurePosixPath
 from threading import Lock
 from typing import Any, Final, Literal
@@ -2045,7 +2046,7 @@ class ContainerHost:
 
         remaining = inventory_time_left(deadline, "checking web addresses")
         # A check runs in a thread nothing can stop, so Docker's client drops one that is still unanswered at the deadline.
-        self.client.api.timeout = min(ANSWER_TIMEOUT_SECONDS, remaining)
+        self.client.api.timeout = ceil(remaining)
 
         async def run(command: list[str]) -> CommandResult:
             return await run_check(self, container, command, deadline)

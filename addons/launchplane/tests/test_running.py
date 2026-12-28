@@ -134,11 +134,14 @@ class TestRunning(TransactionCase):
                 raise inventory.InventoryUnavailable("No answer.")
             return replace(empty, lanes={(target.name, caller.get()): 1})
 
+        def connection(row: SimpleNamespace) -> SimpleNamespace:
+            return row
+
         caller.set("signed in")
         rows = [SimpleNamespace(name=name) for name in ("first", "dead", "last")]
         with (
             patch.object(inventory, "inventory_hosts", return_value=rows),
-            patch.object(inventory, "host_connection", side_effect=lambda row: row),
+            patch.object(inventory, "host_connection", side_effect=connection),
             patch.object(inventory, "read_from_host", side_effect=read),
         ):
             snapshot = inventory.read_hosts(self.env, None)
