@@ -100,6 +100,8 @@ def failure_report(why: str, log_tail: str) -> str:
     return f"{why}\nIts last log lines:\n{log_tail}"
 
 
+MOST_INTERRUPTED_INSTALLS: Final = 3
+
 CHANGES: Final[dict[type, Callable[[Any], str | None]]] = {
     StartProxy: lambda _step: "started the proxy",
     CreateDataSetNetwork: lambda step: f"made the network of the data set {step.data_set}",
@@ -755,11 +757,13 @@ def prepare_instance(move: Move) -> Action | Stop:
     found = lane.data_set(data_set)
     if interrupted := interrupted_first_start(move, found, odoo):
         return interrupted
+    if found is None and sum(isinstance(event, Initialize) for event in move.done) >= MOST_INTERRUPTED_INSTALLS:
+        return Stop(f"The first install was interrupted {MOST_INTERRUPTED_INSTALLS} times. Ask again once the server is steady.")
     use = prepared(move.judged, data_set, fresh, move.product, move.done, move.generation)
     if not (use is None or isinstance(use, DataSetUse)):
         return use
     return (
-        resolve_first_start(found, move.target, selected=True, odoo=odoo)
+        first_install_step(move, found, odoo)
         or (private_destination_step(move, use) if use is not None else None)
         or StartInstance(move.target, move.fresh.container, use, move.generation)
     )
@@ -807,6 +811,16 @@ def interrupted_first_start(move: Move, found: DataSet | None, odoo: Odoo | None
     ):
         return None
     return Initialize(move.target, found, odoo.initialize(found.data_set), unopened=True)
+
+
+# The new pair exists by now, so its name can't be taken again and the lane keeps at most one broken pair.
+def first_install_step(move: Move, found: DataSet | None, odoo: Odoo | None) -> Action | Stop | Wait | None:
+    step = resolve_first_start(found, move.target, selected=True, odoo=odoo)
+    if not isinstance(step, Initialize) or not step.command:
+        return step
+    if broken := next((each for each in move.lane.data_sets if each.set_aside and each.unfinished), None):
+        return DeleteDataSet(broken, automatic=True)
+    return step
 
 
 def resolve_first_start(

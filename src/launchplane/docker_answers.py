@@ -43,6 +43,8 @@ INSTANCE_LABEL: Final = "launchplane.instance"
 GENERATION_LABEL: Final = "launchplane.generation"
 COPY_OF_LABEL: Final = "launchplane.copy-of"
 RELEASE_COPY_LABEL: Final = "launchplane.release-copy"
+# On the marker of a set-aside pair whose first install never finished, so it never held a site.
+UNFINISHED_LABEL: Final = "launchplane.unfinished"
 GATEWAY_MODE_OPTION: Final = "com.docker.network.bridge.gateway_mode_ipv4"
 QUIET_GATEWAY_MODE: Final = "isolated"
 MOST_READS: Final = 3
@@ -433,6 +435,7 @@ def data_sets_from(
         or volume.labels.get(GENERATION_LABEL) != made_by.get(key)
     }
     aside = {key: volume.name for key, volume in keyed if volume.labels.get(PART_LABEL) == "set-aside"}
+    unfinished = {key for key, volume in keyed if volume.labels.get(UNFINISHED_LABEL)}
     parts = [(key, part.labels or {}) for key, part in (*marked, *keyed) if key[2].startswith("first-")]
     first = {key: labels[GENERATION_LABEL] for key, labels in parts if GENERATION_LABEL in labels}
     for key, labels in parts:
@@ -456,6 +459,7 @@ def data_sets_from(
             first_start_generation=first.get(key),
             initializer=initializers.get(key),
             set_aside=aside.get(key),
+            unfinished=key in unfinished,
             files=tuple(sorted(by_files.get(key, []))),
             copy_of=copy_of.get(key),
             release_copy=key in copy_of and key not in unmarked,

@@ -67,6 +67,7 @@ from launchplane.docker_answers import (
     QUIET_GATEWAY_MODE,
     RELEASE_COPY_LABEL,
     SETTINGS_LABEL,
+    UNFINISHED_LABEL,
     CommandResult,
     ContainerHostError,
     ContainerHostRefused,
@@ -141,7 +142,7 @@ from launchplane.job_egress import (
     routes_for,
 )
 from launchplane.legacy_import import LEGACY_SOURCE
-from launchplane.odoo import SERVER
+from launchplane.odoo import FILES_FOUND, SERVER
 from launchplane.overlay_copy import FolderRead
 from launchplane.secret_scan import CONFIG as SCANNER_CONFIG
 from launchplane.secret_scan import COPY_CONFIG, COPY_MODULE, COPY_SCANNER, GITLEAKS
@@ -413,6 +414,11 @@ def with_private_variables(options: RunOptions, private: dict[str, str]) -> RunO
         return options
     labels = options.labels | {SECRET_VARIABLES_LABEL: ",".join(sorted(private))}
     return replace(options, environment=options.environment | private, labels=labels)
+
+
+# 128 and up is a signal from outside, except 255: Odoo ends with it when it can't load a module.
+def was_killed(code: int, out_of_memory: object) -> bool:
+    return 128 <= code < 255 and not out_of_memory
 
 
 class ContainerHost:
@@ -1319,7 +1325,7 @@ class ContainerHost:
             if not committed:
                 if committed is False and login in self.logins.read_logins(database):
                     self.logins.remove(database, [login], by)
-                self.set_aside(step)
+                self.set_aside(step, unfinished=self.install_ran(name))
             self.retire_container(name, by)
         if refusal is not None and not committed and not by.cancel_asked():
             raise ContainerHostRefused(f"The first start of {pair} failed. The pair was set aside. {refusal}")
@@ -1342,14 +1348,21 @@ class ContainerHost:
             raise ContainerHostError(f"Reading the first-start commit in {database} failed: {result.output}")
         return result.output.strip() == "t"
 
-    def set_aside(self, step: Initialize) -> None:
-        self.mark_set_aside(step.target.product, step.target.lane, step.found.data_set, step.found.first_start_generation)
+    # A pair refused for what it already held was never installed into, so it is not Launchplane's to delete.
+    def install_ran(self, name: str) -> bool:
+        writer = self.find_container(name)
+        return writer is not None and writer.attrs["State"]["ExitCode"] != FILES_FOUND
 
-    def mark_set_aside(self, product: str, lane: str, pair: str, generation: str | None) -> None:
+    def set_aside(self, step: Initialize, *, unfinished: bool = False) -> None:
+        found, target = step.found, step.target
+        self.mark_set_aside(target.product, target.lane, found.data_set, found.first_start_generation, unfinished=unfinished)
+
+    def mark_set_aside(self, product: str, lane: str, pair: str, generation: str | None, *, unfinished: bool = False) -> None:
         labels = data_set_labels(product, lane, pair) | stamp_of(generation)
         labels[PART_LABEL] = "set-aside"
+        unfinished_label = {UNFINISHED_LABEL: "true"} if unfinished else {}
         with attempting(f"Setting aside the data set {pair}", self.address):
-            marker = self.client.volumes.create(f"launchplane-data-{pair}-set-aside", labels=labels)
+            marker = self.client.volumes.create(f"launchplane-data-{pair}-set-aside", labels=labels | unfinished_label)
         if not labels.items() <= (marker.attrs.get("Labels") or {}).items():
             raise ContainerHostError(f"The set-aside marker of {pair} has conflicting labels. Its data was left alone.")
 
@@ -1363,6 +1376,7 @@ class ContainerHost:
         use = DataSetUse(found.data_set, found.networks[0].name, database, found.files[0])
         options = self.instance_options(step.target, name, use, found.first_start_generation, "initializer")
         once = replace(options, networks={use.network: []}, command=list(step.command), restart=RUNS_ONCE)
+        started = self.started_at(database)
         try:
             writer = self.run_part(once, use, lambda on: self.logins.make(name, on, by), by)
         except AccessRulesMismatch:
@@ -1371,14 +1385,19 @@ class ContainerHost:
             writer.reload()
             if writer.status in STOPPED:
                 code = writer.wait()["StatusCode"]
-                if 0 < code < 128:
-                    return writer.logs(tail=LOG_TAIL_LINES).decode(errors="replace") or f"Initializer exited {code}."
-                return None
+                if was_killed(code, writer.attrs["State"].get("OOMKilled")) or self.started_at(database) != started:
+                    return None
+                if writer.attrs["State"].get("OOMKilled"):
+                    return "The install ran out of memory."
+                return writer.logs(tail=LOG_TAIL_LINES).decode(errors="replace") or f"Initializer exited {code}."
             by.hold()
             if by.cancel_asked():
                 writer.stop(timeout=RETIRE_GRACE_SECONDS)
                 return None
             self.sleep(POLL_SECONDS)
+
+    def started_at(self, container: str) -> str:
+        return self.client.containers.get(container).attrs["State"]["StartedAt"]
 
     def start_background_service(
         self,
@@ -1973,7 +1992,7 @@ class ContainerHost:
                 self.require_idle_storage(found.data_set, (*found.volumes, *found.files), stopped_too=True)
                 self.storage.remove(found)
             # Last, since a copy is known as one by its volumes: one Docker refuses to delete whole is still read as a copy.
-            for volume in (*found.volumes, *found.files):
+            for volume in (*found.volumes, *found.files, *([found.set_aside] if found.unfinished and found.set_aside else [])):
                 with suppress(NotFound):
                     self.client.volumes.get(volume).remove()
 

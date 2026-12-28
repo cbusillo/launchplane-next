@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, call
 
@@ -10,6 +11,7 @@ from launchplane.data_set import FIRST_SET_UP_SCRIPT, SET_UP_COMPLETE, SET_UP_PA
 from launchplane.docker_answers import GENERATION_LABEL, PART_LABEL, CommandResult, ContainerHostError, ContainerHostRefused
 from launchplane.instance import SITE_LANE_VARIABLE, InstanceState, LaneBuild, new_generation, web_address_of
 from launchplane.judge import Work
+from launchplane.odoo import FILES_FOUND
 from launchplane.product import Product
 from launchplane.record import Event, Kept, Request, Stands
 from launchplane.steps import Initialize, Outcome
@@ -45,6 +47,7 @@ def test_the_first_install_gets_the_lane_before_it_creates_site_content(monkeypa
     docker = RecordingDocker()
     host = ContainerHost(docker.as_client(), "bed")
     monkeypatch.setattr(host, "run_in", Mock(return_value=CommandResult(0, "")))
+    monkeypatch.setattr(host, "started_at", Mock())
     host.logins.make = Mock(return_value={})
     step = Initialize(BUILD_A, D1_WITH_FILES, ("install",))
     host.run_initializer(step, "install", "database", Witness(cancel_asked=lambda: True))
@@ -94,7 +97,7 @@ def test_an_interrupted_writer_never_rejoins_and_only_its_commit_keeps_the_pair(
     step = Initialize(BUILD_A, D1, () if cancel else ("install",))
     host.initialize(step, Witness(cancel_asked=lambda: cancel))
     start.assert_not_called()
-    assert aside.call_args_list == ([] if committed else [call(step)])
+    assert aside.call_args_list == ([] if committed else [call(step, unfinished=True)])
     assert writer.removed
 
 
@@ -117,8 +120,72 @@ def test_a_known_initializer_error_is_reported_only_when_its_transaction_did_not
     else:
         with pytest.raises(ContainerHostRefused, match="initialization refused"):
             host.initialize(step, NOBODY)
-        aside.assert_called_once_with(step)
+        aside.assert_called_once_with(step, unfinished=False)
     install.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("code", "out_of_memory", "restarted", "said"),
+    [
+        (255, False, False, "no.such.model"),
+        (137, True, False, "ran out of memory"),
+        (137, False, False, None),
+        (255, False, True, None),
+    ],
+    ids=["broken module", "out of memory", "killed from outside", "database restarted"],
+)
+def test_only_an_install_that_ended_by_itself_counts_as_failed(
+    *, code: int, out_of_memory: bool, restarted: bool, said: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = ContainerHost(RecordingDocker().as_client(), "bed")
+    writer = Mock(status="exited", attrs={"State": {"OOMKilled": out_of_memory}})
+    writer.wait.return_value = {"StatusCode": code}
+    writer.logs.return_value = b"KeyError: 'no.such.model'"
+    monkeypatch.setattr(host, "run_in", Mock(return_value=CommandResult(0, "")))
+    monkeypatch.setattr(host, "run_part", Mock(return_value=writer))
+    monkeypatch.setattr(host, "started_at", Mock(side_effect=["before", "after" if restarted else "before"]))
+    refusal = host.run_initializer(Initialize(BUILD_A, D1_WITH_FILES, ("install",)), "install", "database", NOBODY)
+    assert (refusal is None) if said is None else (said in (refusal or ""))
+
+
+@pytest.mark.parametrize("code", [None, FILES_FOUND, 255, 137], ids=["database not empty", "files not empty", "failed", "killed"])
+def test_only_a_pair_the_install_ran_in_may_be_deleted_later(code: int | None, monkeypatch: pytest.MonkeyPatch) -> None:
+    host = ContainerHost(RecordingDocker().as_client(), "bed")
+    writer = None if code is None else Mock(attrs={"State": {"ExitCode": code}})
+    monkeypatch.setattr(host, "find_container", Mock(side_effect=[None, writer, writer]))
+    monkeypatch.setattr(host, "retire_container", Mock())
+    monkeypatch.setattr(host, "await_database", Mock())
+    monkeypatch.setattr(host, "first_start_committed", Mock(return_value=False))
+    monkeypatch.setattr(host, "run_initializer", Mock(return_value=None))
+    host.logins.read_logins = Mock(return_value=[])
+    aside = Mock()
+    monkeypatch.setattr(host, "mark_set_aside", aside)
+    host.initialize(Initialize(BUILD_A, D1, ("install",)), NOBODY)
+    assert aside.call_args.kwargs == {"unfinished": code in (255, 137)}
+
+
+@pytest.mark.parametrize("refused", [True, False], ids=["failed", "interrupted"])
+def test_a_first_install_that_never_finishes_stops_and_keeps_one_broken_pair(
+    *, refused: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proxy = Given().proxy()
+    lanes = lanes_on(proxy, first_start_product())
+    initialize = proxy.host.initialize
+
+    def fail(step: Initialize, by: Witness) -> None:
+        initialize(replace(step, command=()), by)
+        if refused:
+            raise ContainerHostRefused("module installation refused")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(proxy.host, "initialize", fail)
+        for generation in (EARLIER, GENERATION):
+            ended = work_first_start(lanes, generation)
+            assert ended.stands is Stands.FAILED
+            assert ("installation refused" if refused else "interrupted 3 times") in (ended.error or "")
+            assert len([found for found in proxy.host.data_sets.values() if found.set_aside]) == 1
+    assert work_first_start(lanes, "3" * 32).stands is Stands.DONE
+    assert not [found for found in proxy.host.data_sets.values() if found.set_aside]
 
 
 def test_an_unreadable_completion_row_neither_starts_a_writer_nor_sets_the_pair_aside(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -230,7 +297,7 @@ def test_a_listening_postgres_that_confirms_app_is_missing_sets_the_pair_aside(m
     monkeypatch.setattr(host, "set_aside", aside)
     step = Initialize(BUILD_A, D1, ("install",))
     host.initialize(step, NOBODY)
-    aside.assert_called_once_with(step)
+    aside.assert_called_once_with(step, unfinished=False)
     install.assert_not_called()
 
 
@@ -510,10 +577,11 @@ def test_existing_app_without_its_access_rules_sets_aside_the_uncommitted_pair(m
     monkeypatch.setattr(host, "await_database", Mock())
     monkeypatch.setattr(host, "first_start_committed", Mock(return_value=False))
     monkeypatch.setattr(host, "run_in", Mock(return_value=CommandResult(0, "")))
+    monkeypatch.setattr(host, "started_at", Mock())
     host.logins.read = Mock(return_value=[])
     host.logins.read_logins = Mock(return_value=[])
     aside = Mock()
     monkeypatch.setattr(host, "set_aside", aside)
     step = Initialize(BUILD_A, D1_WITH_FILES, ("install",))
     host.initialize(step, NOBODY)
-    aside.assert_called_once_with(step)
+    aside.assert_called_once_with(step, unfinished=False)

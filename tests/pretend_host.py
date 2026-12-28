@@ -355,6 +355,7 @@ class PretendHost:
             commit_seen=committed,
             initializer=None,
             set_aside=None if committed else f"{found.data_set}-set-aside",
+            unfinished=bool(found.databases) and not committed,
         )
         action = "initialize" if step.command and not found.initializer else "resolve first start of"
         self.record(f"{action} {found.data_set}")
@@ -442,7 +443,7 @@ class PretendHost:
         return self.guest_backup
 
     def delete_data_set(self, found: DataSet, *, automatic: bool = False) -> None:
-        assert not automatic or found.release_copy or found.generation in self.unopened_generations
+        assert not automatic or found.release_copy or found.unfinished or found.generation in self.unopened_generations
         del self.data_sets[found.data_set]
         self.record(f"delete {found.data_set}")
 

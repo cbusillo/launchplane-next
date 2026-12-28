@@ -20,6 +20,7 @@ from launchplane.test_settings import (
 from launchplane.workflow import Publisher
 
 # What every build of the kind is, as its shared base makes it: the server, who runs it and where it keeps its files.
+FILES_FOUND: Final = 43
 SERVER, USER, FILES_PATH = "/odoo/odoo-bin", "ubuntu", "/volumes/data"
 JOBS_COMMAND: Final = (SERVER, "--no-http", "--max-cron-threads=1")
 SCRUB_FILES: Final = """\
@@ -936,7 +937,7 @@ class Odoo(BaseModel, Publisher, extra="forbid", frozen=True):
         script = f"""\
 set -eu
 entry=$(find {FILES_PATH} -mindepth 1 -printf x -quit)
-if [ -n "$entry" ]; then echo 'The files volume contains an entry. First start left it alone.'; exit 1; fi
+if [ -n "$entry" ]; then echo 'The files volume contains an entry. First start left it alone.'; exit {FILES_FOUND}; fi
 {install}
 exec {self.shell} <<'ODOO'
 import secrets
