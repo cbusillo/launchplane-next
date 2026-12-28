@@ -142,7 +142,7 @@ from launchplane.job_egress import (
     routes_for,
 )
 from launchplane.legacy_import import LEGACY_SOURCE
-from launchplane.odoo import FILES_FOUND, SERVER
+from launchplane.odoo import FOUND_EMPTY, SERVER
 from launchplane.overlay_copy import FolderRead
 from launchplane.secret_scan import CONFIG as SCANNER_CONFIG
 from launchplane.secret_scan import COPY_CONFIG, COPY_MODULE, COPY_SCANNER, GITLEAKS
@@ -203,6 +203,7 @@ type RestartPolicy = Literal["always", "unless-stopped", "on-failure", "no"]
 # Docker starts a container with this policy again when it crashes, and not one that was stopped through Docker.
 STAYS_STOPPED_WHEN_STOPPED: Final[RestartPolicy] = "unless-stopped"
 STOPPED: Final = ("created", "exited", "dead")
+DATABASE_LOST: Final = ("OperationalError", "InterfaceError")
 ALWAYS_RUNS: Final[RestartPolicy] = "always"
 # Docker never starts a container with this policy again, whatever becomes of it or of the host.
 RUNS_ONCE: Final[RestartPolicy] = "no"
@@ -416,9 +417,9 @@ def with_private_variables(options: RunOptions, private: dict[str, str]) -> RunO
     return replace(options, environment=options.environment | private, labels=labels)
 
 
-# 128 and up is a signal from outside, except 255: Odoo ends with it when it can't load a module.
-def was_killed(code: int, out_of_memory: object) -> bool:
-    return 128 <= code < 255 and not out_of_memory
+# 128 and up is a signal from outside. Odoo itself ends with 255, also when it only lost its database.
+def was_interrupted(code: int, log: str) -> bool:
+    return code == 0 or 128 <= code < 255 or (code == 255 and any(error in log for error in DATABASE_LOST))
 
 
 class ContainerHost:
@@ -1325,7 +1326,7 @@ class ContainerHost:
             if not committed:
                 if committed is False and login in self.logins.read_logins(database):
                     self.logins.remove(database, [login], by)
-                self.set_aside(step, unfinished=self.install_ran(name))
+                self.set_aside(step, unfinished=self.install_began(name))
             self.retire_container(name, by)
         if refusal is not None and not committed and not by.cancel_asked():
             raise ContainerHostRefused(f"The first start of {pair} failed. The pair was set aside. {refusal}")
@@ -1348,10 +1349,10 @@ class ContainerHost:
             raise ContainerHostError(f"Reading the first-start commit in {database} failed: {result.output}")
         return result.output.strip() == "t"
 
-    # A pair refused for what it already held was never installed into, so it is not Launchplane's to delete.
-    def install_ran(self, name: str) -> bool:
+    # The install says so itself once it found nothing in the pair. Without that line the pair may hold somebody's data.
+    def install_began(self, name: str) -> bool:
         writer = self.find_container(name)
-        return writer is not None and writer.attrs["State"]["ExitCode"] != FILES_FOUND
+        return writer is not None and FOUND_EMPTY in writer.logs().decode(errors="replace").splitlines()
 
     def set_aside(self, step: Initialize, *, unfinished: bool = False) -> None:
         found, target = step.found, step.target
@@ -1376,7 +1377,6 @@ class ContainerHost:
         use = DataSetUse(found.data_set, found.networks[0].name, database, found.files[0])
         options = self.instance_options(step.target, name, use, found.first_start_generation, "initializer")
         once = replace(options, networks={use.network: []}, command=list(step.command), restart=RUNS_ONCE)
-        started = self.started_at(database)
         try:
             writer = self.run_part(once, use, lambda on: self.logins.make(name, on, by), by)
         except AccessRulesMismatch:
@@ -1385,19 +1385,13 @@ class ContainerHost:
             writer.reload()
             if writer.status in STOPPED:
                 code = writer.wait()["StatusCode"]
-                if was_killed(code, writer.attrs["State"].get("OOMKilled")) or self.started_at(database) != started:
-                    return None
-                if writer.attrs["State"].get("OOMKilled"):
-                    return "The install ran out of memory."
-                return writer.logs(tail=LOG_TAIL_LINES).decode(errors="replace") or f"Initializer exited {code}."
+                log = writer.logs(tail=LOG_TAIL_LINES).decode(errors="replace")
+                return None if was_interrupted(code, log) else log or f"Initializer exited {code}."
             by.hold()
             if by.cancel_asked():
                 writer.stop(timeout=RETIRE_GRACE_SECONDS)
                 return None
             self.sleep(POLL_SECONDS)
-
-    def started_at(self, container: str) -> str:
-        return self.client.containers.get(container).attrs["State"]["StartedAt"]
 
     def start_background_service(
         self,

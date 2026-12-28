@@ -435,7 +435,7 @@ def data_sets_from(
         or volume.labels.get(GENERATION_LABEL) != made_by.get(key)
     }
     aside = {key: volume.name for key, volume in keyed if volume.labels.get(PART_LABEL) == "set-aside"}
-    unfinished = {key for key, volume in keyed if volume.labels.get(UNFINISHED_LABEL)}
+    unfinished = {key for key, volume in keyed if volume.name == aside.get(key) and volume.labels.get(UNFINISHED_LABEL) == "true"}
     parts = [(key, part.labels or {}) for key, part in (*marked, *keyed) if key[2].startswith("first-")]
     first = {key: labels[GENERATION_LABEL] for key, labels in parts if GENERATION_LABEL in labels}
     for key, labels in parts:

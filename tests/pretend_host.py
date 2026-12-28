@@ -355,7 +355,7 @@ class PretendHost:
             commit_seen=committed,
             initializer=None,
             set_aside=None if committed else f"{found.data_set}-set-aside",
-            unfinished=bool(found.databases) and not committed,
+            unfinished=not committed and bool(step.command),
         )
         action = "initialize" if step.command and not found.initializer else "resolve first start of"
         self.record(f"{action} {found.data_set}")
