@@ -906,18 +906,28 @@ class TestReleaseReviews(HttpCase):
         self.assertNotEqual(second.json()["request"], first.id)
         self.assertEqual(first.stands, Stands.CANCELLED)
 
-    def test_rejecting_an_accepted_release_leaves_a_hotfix_of_the_same_build_alone(self) -> None:
+    def test_changing_an_answer_leaves_a_hotfix_of_the_same_build_alone(self) -> None:
         row = self._accept_release()
         review: ReleaseReview = row["release_review_id"]
         urgent = review.copy({"decision": False, "decided_by_id": False, "decided_at": False, "temporary_hotfix": True})
-        done = {"stands": Stands.DONE, "release_verdict": Verdict.COMMITTED, "hotfix_hold_revision": "held"}
-        hotfix = row.copy({"release_review_id": urgent.id, "generation": instance.new_generation()} | done)
+        hotfix = row.copy(
+            {
+                "release_review_id": urgent.id,
+                "release_client_id": row["release_client_id"].id,
+                "generation": instance.new_generation(),
+                "hotfix_hold_revision": "held",
+                "stands": Stands.DONE,
+                "release_verdict": Verdict.COMMITTED,
+            }
+        )
         with patch.object(release_reviews, "call_operation", self._socket):
             self.assertEqual(self._post("reject", reason="Not this week.").json()["error"], RELEASE_SWITCHING)
             self.assertEqual((review.decision, row.stands), ("accept", Stands.WAITING))
             hotfix.write({"stands": Stands.WAITING, "release_verdict": False})
             self.assertEqual(self._post("reject", reason="Not this week.").status_code, 200)
-        self.assertEqual((row.stands, hotfix.stands), (Stands.CANCELLED, Stands.WAITING))
+            self.assertEqual((row.stands, hotfix.stands), (Stands.CANCELLED, Stands.WAITING))
+            self.assertEqual(self._post("undo_rejection").status_code, 200)
+        self.assertEqual(hotfix.stands, Stands.WAITING)
 
     def test_a_release_rejected_after_acceptance_needs_a_new_answer(self) -> None:
         row = self._accept_release()
@@ -951,8 +961,10 @@ class TestReleaseReviews(HttpCase):
             page = self._post("reject", reason="Too late.", accept="text/html")
             self.assertEqual(page.status_code, 409)
             text = " ".join(document_fromstring(page.content).text_content().split())
+            outcome = release_reviews.release_outcome(review, row)
+            self.assertTrue(said and outcome)
             self.assertIn(said, text)
-            self.assertIn(release_reviews.release_outcome(review, row), text)
+            self.assertIn(outcome, text)
             self.assertEqual((review.decision, row["release_review_id"]), ("accept", review))
 
         def start_before_the_lock(rows: models.BaseModel) -> None:

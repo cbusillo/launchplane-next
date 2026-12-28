@@ -1229,6 +1229,7 @@ def cancel_earlier_acceptance(store: RequestStore, review: ReleaseReview, actor:
                 ("release_client_id", "=", review["client_id"].id),
                 ("lane", "=", "production"),
                 ("build", "=", review.build),
+                ("release_review_id.temporary_hotfix", "!=", True),
                 "|",
                 ("release_review_id", "!=", False),
                 ("rollback_to_id", "!=", False),
