@@ -1,7 +1,8 @@
 from http import HTTPStatus
 from typing import Any, ClassVar, cast
 
-from odoo import fields, models
+from lxml.etree import _Element as Element  # pyright: ignore[reportPrivateUsage]
+from odoo import api, fields, models
 from odoo.exceptions import RedirectWarning, UserError
 from odoo.http import request
 from odoo.tools import SQL
@@ -9,15 +10,18 @@ from odoo.tools import SQL
 from launchplane.record import Stands, Verdict
 from launchplane.secret_boundary import JsonValue
 
+from .client import is_client
 from .client_bar import accepted_stage, can_look_on_testing
 from .controllers import question_path
 from .merges import (
     REPLACED,
     MergeReceipt,
+    Said,
     can_undo_decline,
     change_label,
     client_answer,
     client_review,
+    client_says,
     decide_review,
     note_title,
     review_note,
@@ -146,6 +150,7 @@ class ClientQuestion(models.Model):
     can_refuse = fields.Boolean(compute="_compute_form")
     can_release_now = fields.Boolean(compute="_compute_form")
     can_retry = fields.Boolean(compute="_compute_form")
+    can_report = fields.Boolean(compute="_compute_form")
     # The site page's form reads itself again while this is set.
     release_unsettled = fields.Boolean(compute="_compute_form")
 
@@ -167,7 +172,7 @@ class ClientQuestion(models.Model):
                 change = cast(MergeReceipt, asked["change_id"])
                 question.headline = change.title or f"Change {change.change}"
                 question.changes = False
-                asks = not change.finished and not change["approved_by_id"]
+                asks = client_says(change) == Said.ASKED
                 question.state = "Asked" if asks else change_label(change) or ("Taken back" if change.withdrawn else "Changed")
                 question.can_undo = can_undo_decline(change, self.env.uid)
 
@@ -188,8 +193,8 @@ class ClientQuestion(models.Model):
             question.update(question._describe_change(change) if change else question._describe_release())
 
     def _describe_change(self, change: MergeReceipt) -> dict[str, Any]:
-        active = not change.finished and not change["approved_by_id"]
-        answerer = change["approved_by_id"] or change["declined_by_id"]
+        active = client_says(change) == Said.ASKED
+        answerer = change["declined_by_id"] or change["approved_by_id"]
         facts = (("Answered by", answerer["name"]), ("Change", change.change), ("Exact version", change.preview_build))
         title, _, rest = (review_note(change) or "").partition("\n")
         # The form is already named after the note's first line.
@@ -204,6 +209,7 @@ class ClientQuestion(models.Model):
             "can_refuse": active,
             "can_release_now": False,
             "can_retry": False,
+            "can_report": False,
             "release_unsettled": False,
         }
 
@@ -220,6 +226,7 @@ class ClientQuestion(models.Model):
             "can_refuse": still.reject,
             "can_release_now": bool(still.sooner_at),
             "can_retry": can_retry_rejection(release, self.env.uid),
+            "can_report": bool(release._request()),  # pyright: ignore[reportPrivateUsage]
             # A finished release still says Going live until the public check has seen it.
             "release_unsettled": bool(
                 release.decision and (move.stands in (Stands.WAITING, Stands.WORKING) or self.state == "Going live")
@@ -242,6 +249,16 @@ class ClientQuestion(models.Model):
         if not release or not can_retry_rejection(release, self.env.uid):
             raise UserError(REPLACED)
         return self._answer("reject", str(release.reason))
+
+    # The ticket names the exact update, which New ticket can't.
+    def action_report(self) -> dict[str, str]:
+        self.ensure_one()
+        self.check_access("read")
+        release = cast(ReleaseReview, self.sudo()["release_id"])
+        sent = release._request() if release else None  # pyright: ignore[reportPrivateUsage]
+        if not sent:
+            raise UserError(REPLACED)
+        return sent.sudo(flag=False).action_file_issue()
 
     def _ask(self, decision: str) -> dict[str, Any]:
         self.ensure_one()
@@ -322,7 +339,7 @@ def sort_releases(releases: ReleaseReview) -> tuple[list[int], list[int]]:
 
 
 def sort_changes(changes: MergeReceipt) -> tuple[list[int], list[int]]:
-    waiting = changes.filtered(lambda row: not row.finished and not row["approved_by_id"])
+    waiting = changes.filtered(lambda row: client_says(row) == Said.ASKED)
     answered = changes.filtered(lambda row: bool(change_label(row)))
     return [2 * number for number in waiting.ids], [2 * number for number in answered.ids]
 
@@ -352,6 +369,26 @@ class AskedSite(models.Model):
             # The list already names the site, and so does a release's title.
             alone = one.headline if one.kind == "change" else dict(KINDS).get(str(one.kind))
             site.site_waits = alone if len(waiting) == 1 else several
+
+    # A row under Activity opens the request behind it, which is nothing a Client can use.
+    @api.model
+    def _get_view(self, view_id: int | None = None, view_type: str = "form", **options: object) -> tuple[Element, models.Model]:
+        # noinspection PyUnresolvedReferences
+        architecture, view = cast(
+            tuple[Element, models.Model],
+            super()._get_view(view_id, view_type, **options),  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+        )
+        if is_client(self.env):
+            for rows in architecture.iterfind(".//field[@name='site_updates']/*"):
+                rows.set(*(("no_open", "1") if rows.tag == "list" else ("can_open", "0")))
+        return architecture, view
+
+    # Odoo keeps one copy of a form for everybody with the same key.
+    @api.model
+    def _get_view_cache_key(self, view_id: int | None = None, view_type: str = "form", **options: object) -> tuple[object, ...]:
+        # noinspection PyUnresolvedReferences
+        key = super()._get_view_cache_key(view_id, view_type, **options)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
+        return *cast(tuple[object, ...], key), is_client(self.env)
 
     def action_new_ticket(self) -> dict[str, Any]:
         self.ensure_one()

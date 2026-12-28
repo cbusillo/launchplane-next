@@ -577,6 +577,7 @@ MERGE_READINESS: Final = {
     "blocked": MergeReadiness.REQUIREMENTS,
     "unstable": MergeReadiness.CHECKS,
 }
+UPDATES_FOLLOWED: Final = 30
 STRICT_PROTECTION: Final = "A protected default branch with strict up-to-date rules is required."
 
 
@@ -724,6 +725,11 @@ def newest_runs(reported: list[dict[str, Any]]) -> list[dict[str, Any]]:
         for check in reported
         if not (run := workflow_run(check)) or run["runNumber"] == newest[run["workflow"]["databaseId"], run["event"]]
     ]
+
+
+# GitHub ends every run in time. A commit status can stay pending for good, so it does not count.
+def is_running(check: dict[str, Any]) -> bool:
+    return "conclusion" in check and check["conclusion"] is None
 
 
 def is_failing_or_pending(check: dict[str, Any]) -> bool:
@@ -940,7 +946,7 @@ class MergeHost:
     def preview(self, source: Publisher, change: Change) -> Publication | None:
         return EventSource(self.client, source, self.identity.repository_id).publication(change.head, change.number)
 
-    def checks_passed(self, change: Change) -> bool:
+    def reported_checks(self, change: Change) -> list[dict[str, Any]]:
         owner, name = self.identity.repository.split("/", 1)
         pages = self.client.graphql.paginate(
             """query ($owner: String!, $name: String!, $head: GitObjectID!, $cursor: String) {
@@ -961,9 +967,15 @@ class MergeHost:
         try:
             checks = [page["repository"]["object"]["statusCheckRollup"] for page in pages]
         except GraphQLMissingPageInfo:
-            return False  # Nothing has reported on this head yet.
-        reported = newest_runs([check for page in checks for check in page["contexts"]["nodes"]])
-        if any(is_failing_or_pending(check) for check in reported):
+            return []  # Nothing has reported on this head yet.
+        return newest_runs([check for page in checks for check in page["contexts"]["nodes"]])
+
+    def checks_running(self, change: Change) -> bool:
+        return any(is_running(check) for check in self.reported_checks(change))
+
+    def checks_passed(self, change: Change) -> bool:
+        reported = self.reported_checks(change)
+        if not reported or any(is_failing_or_pending(check) for check in reported):
             return False
         return all(has_passed(reported, name, app) for name, app in self.required_checks(change.target))
 
@@ -1025,7 +1037,7 @@ class MergeHost:
             return False
         return same_text_edits(self.lines(old[1]), self.lines(reviewed[1]), self.lines(new[1]), self.lines(current[1]))
 
-    def same_change(self, base: str, head: str, current_base: str, current_head: str) -> bool:
+    def same_change(self, base: str, head: str, current_base: str, current_head: str, *, strict: bool = False) -> bool:
         if (base, head) == (current_base, current_head):
             return True
         try:
@@ -1033,15 +1045,20 @@ class MergeHost:
             updated = self.contribution(current_base, current_head)
             return original.keys() == updated.keys() and all(self.same_edit(edit, updated[name]) for name, edit in original.items())
         except GitHostError, GitHubException, AttributeError, KeyError, TypeError, ValueError:
+            if strict:
+                raise GitHostError("Could not compare the two versions of this change.") from None
             return False
+
+    def is_on(self, branch: str, revision: str) -> bool:
+        path = f"{self.path}/compare/{revision}...{quote(branch, safe='')}"
+        return self.read(path, per_page=1)["status"] in ("ahead", "identical")
 
     def landed(self, change: Change) -> Commit | None:
         if not change.merged or change.target != change.default_branch or not change.candidate:
             return None
         try:
             landed = self.commit(change.candidate)
-            path = f"{self.path}/compare/{landed.revision}...{quote(change.target, safe='')}"
-            return landed if self.read(path, per_page=1)["status"] in ("ahead", "identical") else None
+            return landed if self.is_on(change.target, landed.revision) else None
         except GitHubException, AttributeError, KeyError, TypeError, ValueError:
             raise GitHostError("Could not verify the merge with the git host.") from None
 
@@ -1063,6 +1080,28 @@ class MergeHost:
             raise ChangedCandidate("The reviewed change is no longer open.")
         if latest.readiness != change.readiness:
             raise MergeRefused("The change's readiness changed. Read the current change before merging.")
+
+    # GitHub merges the default branch into the change a moment later, and only if nobody has pushed to it.
+    def update_branch(self, change: Change) -> None:
+        try:
+            self.client.request(  # pyright: ignore[reportUnknownMemberType]
+                "PUT", f"{self.path}/pulls/{change.number}/update-branch", json={"expected_head_sha": change.head}
+            )
+        except RequestFailed as error:
+            if error.response.status_code in (403, 404, 422):
+                raise MergeRefused("The git host couldn't bring this change up to date with the default branch.") from None
+            raise
+
+    # Whether every commit since `reviewed` only merged the default branch in.
+    def was_only_updated(self, reviewed: str, head: str, target: str) -> bool:
+        for _ in range(UPDATES_FOLLOWED):
+            if head == reviewed:
+                return True
+            parents = self.commit(head).parents
+            if len(parents) != 2 or not self.is_on(target, parents[1]):
+                return False
+            head = parents[0]
+        return False
 
     def submit_merge(self, change: Change) -> None:
         try:
