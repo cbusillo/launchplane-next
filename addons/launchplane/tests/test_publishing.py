@@ -1,6 +1,5 @@
 from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
-from threading import Event
 from typing import cast
 from unittest import TestCase
 from unittest.mock import create_autospec, patch
@@ -17,7 +16,7 @@ from launchplane.record import Asked, Gate, Refused, Stands
 from launchplane.secret_boundary import Secrets
 from launchplane.workflow import Publisher
 
-from .. import event_intake, store
+from .. import store
 from ..reports import Product as ProductRecord
 from ..requests import applied_to_lane, records
 from .test_release_reviews import ODOO_DESCRIPTION
@@ -397,10 +396,12 @@ class TestPublishing(TransactionCase):
         self.assertEqual(self.event_move(first.lane).id, current.id)
 
     def test_reopening_an_unpublished_change_cancels_queued_retirement_before_admission(self) -> None:
+        from threading import Event
         from unittest.mock import MagicMock
 
         from launchplane.git_host import PreviewChange, PreviewChanges, Publication
 
+        from .. import event_intake
         from ..requests import MoveRequest
 
         first = self.event_move("preview-7")
@@ -454,7 +455,10 @@ class TestPublishing(TransactionCase):
         self.assertEqual(self.event_move(first.lane, run=8).run, 8)
 
     def test_a_source_wake_admits_a_new_preview_before_retrying_unswitched_first_starts(self) -> None:
+        from threading import Event
         from unittest.mock import MagicMock
+
+        from .. import event_intake
 
         numbers = range(1, store.PREVIEW_LIMIT + 1)
         for number in numbers:
@@ -511,9 +515,12 @@ class TestPublishing(TransactionCase):
         self.assertEqual(self.event_move("preview-100").lane, "preview-100")
 
     def test_repository_wake_reconciles_all_open_or_registered_previews(self) -> None:
+        from threading import Event
         from unittest.mock import MagicMock
 
         from launchplane.git_host import PreviewChange, PreviewChanges, Publication
+
+        from .. import event_intake
 
         self.event_move("preview-5")
         client = MagicMock()
@@ -553,6 +560,8 @@ class TestPublishing(TransactionCase):
         self.assertEqual([call.args[-2] for call in admit.call_args_list], ["preview-5", "preview-6"])
 
     def _follow(self, newest: git_host.Update | None, observed: LaneReading | None = None) -> None:
+        from .. import event_intake
+
         def deliver(_registry: object, _name: str, _number: int, _source: Publisher, lane: str, build: git_host.Update) -> None:
             self.event_move(lane, run=build.run, build=build.build, observed=observed)
 
@@ -766,6 +775,10 @@ class TestPublishing(TransactionCase):
         self.assertEqual(check.stands, Stands.REPLACED)
 
     def test_one_unreadable_repository_does_not_keep_the_next_product_off_testing(self) -> None:
+        from threading import Event
+
+        from .. import event_intake
+
         other = self.site.copy({"name": "other"})
         looked: list[int] = []
 
@@ -786,6 +799,10 @@ class TestPublishing(TransactionCase):
         self.assertFalse(refused.testing_refused)
 
     def test_a_preview_event_that_never_arrived_is_made_up_for_after_a_restart_and_again_later(self) -> None:
+        from threading import Event
+
+        from .. import event_intake
+
         wakes = records(self.env, event_intake.SourceWake)
         stopped, woken = Event(), list[bool]()
 
@@ -807,6 +824,8 @@ class TestPublishing(TransactionCase):
         self.assertEqual([look for look, found in enumerate(woken) if found], [1, event_intake.LOOKS_PER_PREVIEW_WAKE + 1])
 
     def test_a_product_deleted_during_the_look_does_not_stop_the_worker(self) -> None:
+        from .. import event_intake
+
         with patch.object(self.env.registry, "cursor", return_value=nullcontext(self.env.cr)):
             gone = self.site.copy({"name": "gone"})
             number = gone.ids[0]
