@@ -124,6 +124,8 @@ class TestReports(HttpCase):
     def test_the_director_adds_and_changes_sites_and_finishes_a_clients_ticket(self) -> None:
         director = self._make_user("reports.site-director", "base.group_system,launchplane.group_director")
         (client, product), (other, _) = self.accounts
+        self._sign_in(client)
+        ticket = self._file_report(product)
         sites = self.env["launchplane.product"].with_user(director)
         added = sites.create([{"name": "Added site", "client_id": client["partner_id"].id, "responsible_id": director.id}])
         self.assertEqual(added["team_id"]["portal_partner_id"], client["partner_id"])
@@ -132,7 +134,6 @@ class TestReports(HttpCase):
         )
         team = product["team_id"]
         self.assertEqual((team["name"], team["portal_partner_id"], team["user_id"]), ("Renamed site", other["partner_id"], director))
-        ticket = self.env["helpdesk.ticket"].create([{"name": "Client report", "description": "Fixture", "team_id": team.id}])
         ticket.with_user(director).write({"stage_id": self.env.ref("helpdesk_mgmt.helpdesk_ticket_stage_done").id})
         self.assertTrue(ticket["closed"])
 
