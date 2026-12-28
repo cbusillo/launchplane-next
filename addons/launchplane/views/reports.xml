@@ -171,7 +171,7 @@
         <field name="model">launchplane.product</field>
         <field name="priority">40</field>
         <field name="arch" type="xml">
-            <form delete="0"><sheet><group><field name="name"/><field name="label"/>
+            <form delete="0"><sheet><group><field name="in_use" invisible="1"/><field name="name" readonly="in_use"/><field name="label"/>
                 <field name="client_id"/><field name="responsible_id"/>
                 <field name="production_use"/>
                 <field name="public_address" groups="base.group_system" placeholder="https://example.com"/>

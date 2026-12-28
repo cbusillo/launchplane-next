@@ -41,6 +41,7 @@ class Product(models.Model):
 
     team_id = fields.Many2one("helpdesk.ticket.team", required=True, ondelete="restrict", copy=False)
     name = fields.Char(compute="_compute_name", inverse="_inverse_name", store=True, required=True, copy=True)
+    in_use = fields.Boolean(compute="_compute_in_use")
     label = fields.Char(string="Shown as")
     description = Description()
     sizing_lines = fields.Text(compute="_compute_sizing_lines", groups="base.group_system")
@@ -140,6 +141,13 @@ class Product(models.Model):
     def _inverse_name(self) -> None:
         for product in self:
             product["team_id"].with_context(lang="en_US").name = product["name"]
+
+    def _compute_in_use(self) -> None:
+        for product in self:
+            product.in_use = any(
+                self.env[model].search_count([("product_id", "in", product.ids)], limit=1)
+                for model in ("launchplane.lane.registration", "launchplane.request")
+            )
 
     @api.depends("name", "label")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
     def _compute_display_name(self) -> None:
