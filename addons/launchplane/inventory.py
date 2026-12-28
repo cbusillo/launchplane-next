@@ -1,6 +1,8 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+
+# noinspection PyPackageRequirements
 from contextvars import copy_context
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -301,7 +303,9 @@ def read_hosts(env: api.Environment, products: set[int] | None) -> Snapshot:
             failures[str(row.name)] = str(failure)
     with ThreadPoolExecutor(max_workers=len(rows) or 1) as readers:
         # Each reader thread needs the caller's request, which carries their sign-in to the control host reader.
-        reads = {name: readers.submit(copy_context().run, read_from_host, env, products, host) for name, host in targets.items()}
+        reads = {
+            name: readers.submit(copy_context().run, partial(read_from_host, env, products, host)) for name, host in targets.items()
+        }
     for name, read in reads.items():
         try:
             answers.append(read.result())
