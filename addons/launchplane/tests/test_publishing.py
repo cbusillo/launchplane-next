@@ -777,44 +777,34 @@ class TestPublishing(TransactionCase):
         with (
             patch.object(self.env.registry, "cursor", return_value=nullcontext(self.env.cr)),
             patch.object(event_intake, "follow_main", side_effect=look),
-            patch.object(event_intake, "wake_missed_previews"),
         ):
-            event_intake.keep_testing_newest(self.env.registry, Event(), {})
+            event_intake.keep_testing_newest(self.env.registry, Event())
             self.assertLessEqual({self.site.id, other.id}, set(looked))
             refused = self.products.browse(looked[0])
             self.assertEqual(refused.testing_refused, "GitHub did not answer.")
-            event_intake.keep_testing_newest(self.env.registry, Event(), {})
+            event_intake.keep_testing_newest(self.env.registry, Event())
         self.assertFalse(refused.testing_refused)
 
-    def _missed(self, open_builds: dict[int, int], asked: dict[int, event_intake.Missed]) -> bool:
+    def test_a_preview_event_that_never_arrived_is_made_up_for_after_a_restart_and_again_later(self) -> None:
         wakes = records(self.env, event_intake.SourceWake)
-        wakes.search([]).unlink()
-        found = git_host.OpenPreviews(frozenset(open_builds), open_builds)
+        stopped, woken = Event(), list[bool]()
+
+        def next_look(_seconds: float) -> None:
+            woken.append(bool(wakes.search([("repository", "=", self.source["repository"])])))
+            wakes.search([]).unlink()
+            if len(woken) == event_intake.LOOKS_PER_PREVIEW_WAKE + 3:
+                stopped.set()
+
         with (
             patch.object(self.env.registry, "cursor", return_value=nullcontext(self.env.cr)),
             patch.object(git_host, "has_reader", return_value=True),
             patch.object(git_host, "newest_update", return_value=None),
-            patch.object(git_host, "open_previews", return_value=found),
-            patch.object(git_host, "read_repository_id", return_value=12),
+            patch.object(git_host, "reader"),
+            patch.object(git_host, "repository_id", return_value=12),
+            patch.object(stopped, "wait", side_effect=next_look),
         ):
-            event_intake.keep_testing_newest(self.env.registry, Event(), asked)
-        return bool(wakes.search_count([("repository", "=", self.source["repository"])]))
-
-    def test_the_look_finds_a_preview_whose_opening_new_build_or_closing_was_never_announced(self) -> None:
-        asked: dict[int, event_intake.Missed] = {}
-        self.assertFalse(self._missed({}, asked))
-        self.assertTrue(self._missed({7: 8}, asked), "An opened change")
-        self.assertFalse(self._missed({7: 8}, asked), "A build that makes no preview is asked about once.")
-        self.event_move("preview-7", run=8)
-        self.assertFalse(self._missed({7: 8}, asked))
-        self.assertTrue(self._missed({7: 9}, asked), "A new build")
-        self.event_move("preview-7", run=9)
-        self.assertFalse(self._missed({7: 9}, asked))
-        self.assertTrue(self._missed({}, asked), "A closed change")
-        retired = self.event_move("preview-7", work=Work.RETIRE)
-        records(self.env, store.MoveRequest).browse(retired.id).record_end(Stands.DONE)
-        self.assertFalse(self._missed({}, asked))
-        self.assertTrue(self._missed({7: 9}, asked), "A change reopened on the same build")
+            event_intake.run_testing_updates(self.env.registry, stopped)
+        self.assertEqual([look for look, found in enumerate(woken) if found], [1, event_intake.LOOKS_PER_PREVIEW_WAKE + 1])
 
     def test_a_product_deleted_during_the_look_does_not_stop_the_worker(self) -> None:
         with patch.object(self.env.registry, "cursor", return_value=nullcontext(self.env.cr)):

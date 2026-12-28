@@ -471,41 +471,6 @@ class PreviewChanges:
     unconfirmed: set[int]
 
 
-@dataclass(frozen=True)
-class OpenPreviews:
-    numbers: frozenset[int]
-    newest_runs: dict[int, int]
-
-
-def open_previews(source: Publisher) -> OpenPreviews:
-    owner, name = source.repository.split("/")
-    try:
-        with reader(source.repository, events=True) as client:
-            # noinspection PyTypeChecker
-            changes = list(client.rest.paginate(client.rest.pulls.list, None, owner, name, state="open", per_page=100))
-            heads = {row.number: row.head.sha for row in changes if row.head.repo and row.head.repo.id == row.base.repo.id}
-            runs = (
-                client.rest.actions.list_workflow_runs(
-                    owner, name, source.workflow.rsplit("/", 1)[-1], event="pull_request", status="success", per_page=100
-                ).parsed_data.workflow_runs
-                if heads
-                else []
-            )
-    except GitHubException, InvalidKeyError, ValidationError:
-        raise GitHostError(f"GitHub did not say which changes are open in {source.repository}.") from None
-    newest = {run.head_sha: run.id for run in sorted(runs, key=lambda run: run.id)}
-    newest_runs = {number: newest[head] for number, head in heads.items() if head in newest}
-    return OpenPreviews(frozenset(change.number for change in changes), newest_runs)
-
-
-def read_repository_id(source: Publisher) -> int:
-    try:
-        with reader(source.repository, events=True) as client:
-            return repository_id(client, source.repository)
-    except GitHubException, InvalidKeyError, KeyError:
-        raise GitHostError(f"GitHub did not identify {source.repository}.") from None
-
-
 class EventSource:
     def __init__(self, client: GitHub[Any], source: Publisher, repository_id: int) -> None:
         self.client = client
