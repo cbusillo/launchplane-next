@@ -168,6 +168,12 @@ def was_emailed(review: ReleaseReview) -> bool:
     return bool(review.search_count(same & fields.Domain([("build", "=", review.build), ("emailed_at", "!=", False)]), limit=1))
 
 
+# Someone's first sign-in has no inbox notice waiting, but it opens their release or the page that lists it.
+def was_told(review: ReleaseReview) -> bool:
+    signed_in = any(user["login_date"] and user["login_date"] >= review["create_date"] for user in review["client_id"]["user_ids"])
+    return bool(review["notice_id"]) or signed_in or was_emailed(review)
+
+
 def open_rejection_incidents(env: api.Environment, products: list[int] | None = None) -> list[ReleaseReview]:
     leaves: list[tuple[str, str, bool | list[int]]] = [("rejection_host_failed_at", "!=", False), ("decision", "=", False)]
     if products is not None:

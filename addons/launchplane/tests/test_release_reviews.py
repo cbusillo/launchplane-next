@@ -3578,7 +3578,7 @@ class TestReleaseReviews(HttpCase):
         rollback_values = rollback.rollback_values(self.store, self.product, original)
         self.assertEqual(ProductDescription.model_validate(rollback_values["accepted_description"]).bot_settings, "next")
 
-    def test_a_release_for_a_client_without_an_account_waits_for_the_email_and_then_for_them(self) -> None:
+    def test_a_client_without_an_account_is_waited_for_only_once_they_were_told(self) -> None:
         newcomer = self.env["res.partner"].create({"name": "New Client", "email": "new-client@example.test"})
         self.product["client_id"] = newcomer
         row = self._testing_request(BUILD)
@@ -3591,13 +3591,21 @@ class TestReleaseReviews(HttpCase):
             body = cast(dict[str, JsonValue], reply.body)
             return reply.status, body.get("error") or body["next_actor"]
 
-        self.assertEqual(status(), (409, release_reviews.NOT_EMAILED))
-        self.assertTrue(release_start.can_still_answer(review))
+        self.assertEqual(status(), (409, release_reviews.NOT_TOLD))
+        self.assertFalse(release_start.can_still_answer(review), "It said a Client nobody told is reviewing it.")
         review["emailed_at"] = datetime.now(UTC).replace(tzinfo=None)
+        self.assertTrue(release_start.can_still_answer(review))
         self.assertEqual(status(), (200, "New Client"))
         review["emailed_at"] = False
         self.client["partner_id"] = newcomer
-        self.assertEqual(status(), (200, "New Client"), "Signing in left it stuck.")
+        self.assertEqual(status(), (409, release_reviews.NOT_TOLD))
+        self._sign_in(self.client)
+        self.env.flush_all()
+        for ago, told in (("-1 minute", (409, release_reviews.NOT_TOLD)), ("1 minute", (200, "New Client"))):
+            asked = "UPDATE launchplane_release_review SET create_date = %s::timestamp - %s::interval WHERE id = %s"
+            self.env.cr.execute(asked, (self.client["login_date"], ago, review.id))  # pyright: ignore[reportUnknownMemberType]
+            self.env.invalidate_all()
+            self.assertEqual(status(), told, f"Asked {ago} before the Client signed in.")
 
     def test_reassigning_the_client_while_testing_requires_a_new_release_request(self) -> None:
         row = self._testing_request(BUILD)
@@ -4179,7 +4187,7 @@ class TestReleaseReviews(HttpCase):
         review.decision = "reject"
         asked = Asked(product=str(self.product.name), lane="testing", work=Work.MOVE, build=BASELINE)
         queued = records(self.env, MoveRequest).browse(self.store.admit(asked, self.env.uid, "newer", agent=True).id)
-        review.decision = False
+        review.write({"decision": False, "emailed_at": datetime.now(UTC).replace(tzinfo=None)})
         self.assertIsNone(self.store.take_up(queued.ids[0]))
         self.assertEqual(queued.waiting_for, "Client")
         self._sign_in(self.client)
@@ -4219,7 +4227,7 @@ class TestReleaseReviews(HttpCase):
             admitted = self._run_move(headers)
             self.assertEqual(admitted.status_code, 202, admitted.text)
             routine = records(self.env, MoveRequest).browse(admitted.json()["id"])
-            review.decision = False
+            review.write({"decision": False, "emailed_at": datetime.now(UTC).replace(tzinfo=None)})
             self.assertIsNone(self.store.take_up(routine.ids[0]))
             self.assertEqual(routine.stands, Stands.WAITING)
             self.assertEqual(routine.waiting_for, "Client")

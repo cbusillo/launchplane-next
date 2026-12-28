@@ -399,7 +399,6 @@ class TestClientBar(HttpCase):
         newcomer = partners.create({"name": "New Client", "email": "New@Bikes.example"})
         self.env.company["email"] = "shop@launchplane.example"
         self.product["client_id"] = self.review["client_id"] = newcomer
-        self.review["notice_id"] = self.env["mail.message"].create({"body": "Release"})
         twin = partners.create({"name": "Same address", "email": "new@bikes.example"})
         other = self.product.copy({"name": "bar-second", "client_id": twin.id})
         removed = self._user("bar-removed")

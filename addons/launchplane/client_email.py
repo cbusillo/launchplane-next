@@ -12,7 +12,7 @@ from odoo.orm.utils import SUPERUSER_ID
 
 from .client import client_address
 from .release_reviews import listed_changes, own_origin
-from .release_start import can_still_answer
+from .release_start import is_unchanged
 from .requests import records
 from .reviews import ReleaseReview, uses_standing_acceptance, was_emailed
 
@@ -33,7 +33,7 @@ def read_mail_key() -> str:
 
 
 def is_due(review: ReleaseReview) -> bool:
-    asked = not review.temporary_hotfix and not uses_standing_acceptance(review) and can_still_answer(review)
+    asked = not review.temporary_hotfix and not uses_standing_acceptance(review) and is_unchanged(review)
     return asked and review["client_id"] == review["product_id"]["client_id"] and not was_emailed(review)
 
 
@@ -56,7 +56,7 @@ def send_waiting_emails(registry: Registry, stopped: Event) -> None:
         return
     with registry.cursor() as cursor:
         env = api.Environment(cursor, SUPERUSER_ID, {})
-        asked = [("notice_id", "!=", False), ("decision", "=", False), ("emailed_at", "=", False)]
+        asked = [("decision", "=", False), ("emailed_at", "=", False)]
         waiting = [review.ids[0] for review in records(env, ReleaseReview).search(fields.Domain(asked))]
     for number in waiting:
         if stopped.is_set():

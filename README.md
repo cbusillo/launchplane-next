@@ -195,10 +195,10 @@ A product's recorded Client gets the email even before their first sign-in, so r
 from odoo.addons.launchplane.client import client_address
 
 for product in env["launchplane.product"].search([]):
-    print(product.name, "|", product.client_id.name if client_address(product.client_id) else "nobody")
+    print(product.name, "|", product.client_id.name, "|", client_address(product.client_id) or "no email")
 ```
 
-Add the key only when the Director has named every Client on that list.
+Add the key only when the Director has named every Client on that list and each address is right.
 
 ### Send Down and recovery alerts
 
@@ -305,7 +305,7 @@ The review reads the contact card when it opens. The same rules apply to website
 
 The Accept window shows how long the last successful release paused the site. It records who decided, their choice and any reason. The same release checks apply in every case.
 
-A normal testing move has no release intent. When the Client must decide, a passing requested build opens the release review once it has passed on fresh data. The request answer's `release_review` gives the review number, wait and next actor. The Client receives one Odoo inbox notice, regardless of email preference. Once Launchplane has [its mail key](#send-the-release-email), a Client also gets one short email for each version, with what's new and a link to [their Testing site](docs/odoo.md#show-a-release-on-the-clients-testing-site). A Client who has never signed in gets it too, and their first sign-in opens that release. Until it is sent, the request says the Client has not been emailed. If the assigned Client changes, request the release again for the new Client. Each Client can see only their own release-related requests. The worker releases an accepted build through the production gate. Refreshing Testing continues a release request that is still waiting or under review. It never starts a new one, so after a release or an expired review, request the release again.
+A normal testing move has no release intent. When the Client must decide, a passing requested build opens the release review once it has passed on fresh data. The request answer's `release_review` gives the review number, wait and next actor. A Client who has signed in before receives one Odoo inbox notice, regardless of email preference. Once Launchplane has [its mail key](#send-the-release-email), a Client also gets one short email for each version, with what's new and a link to [their Testing site](docs/odoo.md#show-a-release-on-the-clients-testing-site). A Client who has never signed in gets it too, and their first sign-in opens that release. Until the Client has the notice, the email or a sign-in since, the request says they have not been told. If the assigned Client changes, request the release again for the new Client. Each Client can see only their own release-related requests. The worker releases an accepted build through the production gate. Refreshing Testing continues a release request that is still waiting or under review. It never starts a new one, so after a release or an expired review, request the release again.
 
 If a Client-accepted release fails or is cancelled before sending the switch, request the same build again from testing. Launchplane keeps the Client's decision and runs the production checks again. If production changed or Launchplane cannot confirm where the earlier attempt stopped, the Client gets a new review once Launchplane verifies what is serving production.
 
