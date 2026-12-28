@@ -22,6 +22,7 @@ from launchplane.backup import BackupFacts, Snapshot
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, attempting, command_by_name, tar_of
 from launchplane.instance import DataSet, data_volume_name, is_generation
 from launchplane.overlay_copy import MOUNT_OPTIONS, FolderRead, Overlay
+from launchplane.sizing import HEADROOM_PERCENT
 from launchplane.steps import CloneDataSet
 
 OVERLAY_IMAGE: Final = "python@sha256:899ff50f6b1ef40ab90e5e2007005f73a36ffc4d40bfcfc47f650a211447dc5c"
@@ -41,6 +42,7 @@ READS: Final = frozenset(
         "inventory",
         "adoption-profile",
         "adoption-receipt",
+        "room",
     }
 )
 INVENTORY_FOLDERS_PER_READ: Final = 64
@@ -214,6 +216,10 @@ class Storage:
 
     def filesystem(self) -> str:
         return self.overlay("filesystem", "source", "record").strip()
+
+    def is_nearly_full(self) -> bool:
+        free, total = map(int, self.overlay("room", "source", "record").split())
+        return free * 100 < total * HEADROOM_PERCENT
 
     def owner(self, data_set: str) -> str:
         return self.overlay("owner", data_set, "record").strip()

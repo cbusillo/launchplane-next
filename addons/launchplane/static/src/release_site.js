@@ -1,7 +1,6 @@
-// The bar over a website's Testing site. Its windows are the ones a back office opens, shown inside this page.
+// The bar over a website's Testing site. Its buttons open the release's own form.
 const page = document.querySelector(".lp_site_page");
 const changes = page.querySelector("details");
-const dialog = page.querySelector("dialog");
 const CHECK_AGAIN = 3000;
 let timer;
 
@@ -29,39 +28,6 @@ async function follow() {
         timer = setTimeout(follow, CHECK_AGAIN);
     }
 }
-
-async function show(address, options) {
-    const reply = await fetch(address, options);
-    const shown = new DOMParser().parseFromString(await reply.text(), "text/html").querySelector(".lp_window");
-    if (!shown || reply.redirected) {
-        location.reload();
-    } else if ("answered" in shown.dataset) {
-        dialog.close();
-        page.querySelectorAll("[data-ready]").forEach((element) => element.remove());
-        page.dataset.stage = "going";
-        await follow();
-    } else {
-        dialog.replaceChildren(shown);
-    }
-}
-
-page.addEventListener("click", async (event) => {
-    const link = event.target.closest("a");
-    if (link?.dataset.lpDialog === "close") {
-        event.preventDefault();
-        dialog.close();
-    } else if (link && (link.dataset.answer || dialog.contains(link)) && link.pathname.startsWith("/release-reviews/")) {
-        event.preventDefault();
-        await show(link.href).then(() => dialog.open || dialog.showModal(), () => location.assign(link.href));
-    }
-});
-dialog.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const body = new URLSearchParams(new FormData(event.target, event.submitter));
-    event.submitter.disabled = true;
-    // With no reply nobody knows whether the answer counted, and a fresh page does.
-    await show(event.target.action, { method: "POST", body }).catch(() => location.reload());
-});
 
 const seen = `launchplane.release.${page.dataset.review}`;
 if (changes) {

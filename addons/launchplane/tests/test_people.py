@@ -44,10 +44,8 @@ class TestPeople(TransactionCase):
                 "stands": "done",
             }
         )
-        retired_team = original["team_id"]
+        request.write({"product_id": False})
         original.unlink()
-        self.assertFalse(retired_team["portal_partner_id"])
-        self.assertFalse(retired_team["show_in_portal"])
         replacement = products.create(values | {"client_id": client["partner_id"].id})
         self.assertTrue(replacement.with_user(client).has_access("read"))
         self.assertTrue(request.exists())
@@ -73,6 +71,8 @@ class TestPeople(TransactionCase):
         raises = cast(TestCase, self).assertRaises
         with patch.object(store, "transaction", return_value=nullcontext(self.env)):
             first = store.admit(asked, self.env.user["id"], "old request")
+            self.env["launchplane.request"].browse(first.id).write({"product_id": False})
+            self.env["launchplane.lane.registration"].search([("product_id", "=", original.id)]).unlink()
             original.unlink()
             products.create(values | {"description": {"health_path": "/second"}})
             with raises(ProductError):

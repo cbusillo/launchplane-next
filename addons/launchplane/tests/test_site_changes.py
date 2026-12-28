@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 from odoo.exceptions import AccessError
 from odoo.tests.common import new_test_user  # pyright: ignore[reportUnknownVariableType]
 
-from launchplane.git_host import Commit, MergeHost, MergeReadiness, NoMergeKey, OpenChange
+from launchplane.git_host import Commit, GitHostError, MergeHost, MergeReadiness, NoMergeKey, OpenChange
 from launchplane.judge import Work
 from launchplane.record import Stands
 from launchplane.secret_boundary import JsonValue
@@ -32,6 +32,7 @@ class TestSiteChanges(MergeFixture):
         self.reader = Mock(spec=MergeHost)
         self.reader.open_changes.return_value = [OPENED]
         self.reader.change.return_value = CHANGE
+        self.reader.review_body.return_value = OPENED.body
         for target, value in (
             ("merge_host", Mock(return_value=nullcontext(self.host))),
             ("review_host", Mock(return_value=nullcontext(self.reader))),
@@ -84,6 +85,13 @@ class TestSiteChanges(MergeFixture):
         self.host.change.return_value = replace(CHANGE, readiness=MergeReadiness.BEHIND)
         self.assertEqual(self._shown(), ("behind", "An agent", False, False))
         self.assertIn(f"{name} said it looks right.", self._row().detail)
+
+    def test_a_note_that_cannot_be_read_does_not_stop_the_question(self) -> None:
+        self._assign_client()
+        self.reader.review_body.side_effect = GitHostError("Host unavailable")
+        with patch.object(merges, "read_preview", return_value=PreviewReading(BUILD)):
+            self._row().action_ask()
+        self.assertFalse(self._open_review().title)
 
     def test_a_refused_ask_keeps_its_wake_up_and_shows_the_same_reason_as_the_check(self) -> None:
         self._assign_client()

@@ -85,8 +85,8 @@
                 </h1>
                 <p groups="launchplane.group_client"><field name="client_progress"/></p>
                 <field name="waiting_for" invisible="1"/>
-                <a href="/release-reviews" groups="launchplane.group_client"
-                   invisible="next_actor != 'Client' and (next_actor or waiting_for != 'Client')">Releases</a>
+                <button name="action_review" type="object" string="Review" class="btn-primary" groups="launchplane.group_client"
+                        invisible="next_actor != 'Client' and (next_actor or waiting_for != 'Client')"/>
                 <p role="status" groups="base.group_system">
                     <!--suppress XmlUnresolvedReference -->
                     <field name="work_progress"/>

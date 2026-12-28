@@ -53,7 +53,7 @@ class TestProductionRoot(HttpCase):
         self.assertEqual(opened, ["door-client"])
         self.authenticate("door-client", "door-client-password")  # pyright: ignore[reportUnknownMemberType]
         home = self.url_open("/odoo/launchplane-home", allow_redirects=False)  # pyright: ignore[reportUnknownMemberType]
-        self.assertEqual((home.status_code, home.headers.get("Location")), (HTTPStatus.SEE_OTHER, "/release-reviews"))
+        self.assertEqual((home.status_code, home.headers.get("Location")), (HTTPStatus.SEE_OTHER, "/odoo/launchplane-products"))
         signed_in = self.env["res.users"].search([("login", "=", "door-client")])["log_ids"]
         signed_in.flush_recordset()
         self.env.cr.execute("UPDATE res_users_log SET create_date = create_date - interval '25 hours'")  # pyright: ignore[reportUnknownMemberType]

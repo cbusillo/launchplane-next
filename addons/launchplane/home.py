@@ -86,7 +86,7 @@ class PublicCheck(models.Model):
     _name = "launchplane.public.check"
     _description = "Public production check"
 
-    product_id = fields.Many2one("launchplane.product", required=True, ondelete="cascade", index=True)
+    product_id = fields.Many2one("launchplane.product", required=True, ondelete="restrict", index=True)
     address = fields.Char(required=True)
     health_path = fields.Char(required=True)
     outcome = fields.Selection([(value.value, value.value) for value in Outcome], required=True)  # pyright: ignore[reportArgumentType]
@@ -718,12 +718,14 @@ def request_problem(
 
 def move_surface(move: MoveRequest) -> Surface | None:
     from .release_start import waits_until
-    from .store import waits_for_release_window
+    from .store import waits_for_release_window, waits_for_room
 
     if not move:
         return None
     if move.waiting_for == HOST_OPERATOR and executor_running():
         return Surface("Waiting", move.error or "", move.ids[0], HOST_OPERATOR, internal=True)
+    if waits_for_room(move) and executor_running():
+        return Surface("Waiting", move.error or "", move.ids[0])
     if move.error == RELEASE_HELD:
         return Surface("Waiting", "Updates are paused.", move.ids[0], "Director")
     if move.overdue or move.needs_operator:
