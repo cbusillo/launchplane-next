@@ -37,6 +37,7 @@ from .merges import (
     NEEDS_SERVER,
     NEWER_HEAD,
     NEWER_VERSION,
+    NO_KEY,
     NO_SERVER,
     NOT_OPEN,
     PREVIEW_CANCELLED,
@@ -104,7 +105,7 @@ REASONS = {
 # An ask that stopped for one of these goes on with another press.
 ASK_AGAIN = (NEEDS_SERVER, PREVIEW_CANCELLED, NEWER_VERSION, NEW_CLIENT, PRODUCT_CHANGED, QUESTION_CHANGED, ASK_REFUSED.reason)
 # The list reads these afresh, so an ask that stopped for one says nothing more.
-READ_AGAIN = (CHECKS_WAIT, CHECKS_PENDING, CONFLICTS, REVIEW_WAIT, NOT_OPEN, str(ChangedTarget()))
+READ_AGAIN = (CHECKS_WAIT, CHECKS_PENDING, CONFLICTS, REVIEW_WAIT, NOT_OPEN, NO_KEY, str(ChangedTarget()))
 UNREAD = "Couldn't read the changes. Trying again."
 
 

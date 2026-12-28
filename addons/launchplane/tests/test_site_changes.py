@@ -102,6 +102,8 @@ class TestSiteChanges(MergeFixture):
         action = row.action_ask()
         self.assertEqual((action or {})["target"], "new")
         self.assertIn(row.who, str(row.blocked))
+        for shown in (row.detail, row.blocked):
+            self.assertIn(site_changes.REASONS[merges.CHECKS_WAIT], shown)
         self.assertFalse(self.receipts.search_count([("change", "=", CHANGE.number)]))
 
     def test_an_internal_merge_needs_its_reason_and_lands_only_the_change_the_window_showed(self) -> None:

@@ -137,6 +137,7 @@ NEWER_VERSION = "The change got a newer version."
 PRODUCT_CHANGED = "The product or its Client changed. Prepare the preview again."
 QUESTION_CHANGED = "The review changed. Refresh the change before asking again."
 NOT_OPEN = "The change must be open, ready and sourced from this repository."
+NO_KEY = "Launchplane has no merge key here, so it can't read this change's checks. If it is only behind, update it instead."
 NEWER_HEAD = "Changed head. Open the current change before merging."
 
 
@@ -782,9 +783,7 @@ def run(env: api.Environment, product: str, number: int, head: str = "", reason:
 
 def unread_checks(refusal: MergeRefused) -> Result:
     if isinstance(refusal, NoMergeKey):
-        return waiting(
-            "Launchplane has no merge key here, so it can't read this change's checks. If it is only behind, update it instead."
-        )
+        return waiting(NO_KEY)
     return waiting(str(refusal))
 
 
