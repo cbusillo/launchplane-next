@@ -6,6 +6,7 @@ from http import HTTPStatus
 from pathlib import Path
 from runpy import run_path
 from types import SimpleNamespace
+from typing import Any
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
@@ -1058,10 +1059,21 @@ class TestPreviewReview(HttpCase):
             }
         )
 
+    def _record(self, review: merges.MergeReceipt) -> dict[str, Any]:
+        shown = ["told", "details", "look", "can_agree", "can_refuse"]
+        call: dict[str, Any] = {
+            "model": "launchplane.client.question",
+            "method": "read",
+            "args": [[2 * review.ids[0]], shown],
+            "kwargs": {},
+        }
+        sent: dict[str, Any] = {"jsonrpc": "2.0", "method": "call", "params": call}
+        return self.url_open("/web/dataset/call_kw", json=sent).json()["result"][0]  # pyright: ignore[reportUnknownMemberType]
+
     def test_review_shows_only_the_current_client_note_and_works_without_it(self) -> None:
         login = "preview-client"
         review = self._review_fixture(login)
-        path = f"/change-reviews/{review.id}"
+        review.title = "The name it was asked under"
         self.authenticate(login, login)  # pyright: ignore[reportUnknownMemberType]
         host = MergeHost(Mock(), FIXTURE)
         pull: dict[str, object] = {"number": CHANGE.number, "base": {"repo": {"id": FIXTURE.repository_id}}, "head": {"sha": HEAD}}
@@ -1074,40 +1086,27 @@ class TestPreviewReview(HttpCase):
                 f"Internal summary\n## Client test notes\n`{note}`\n[Orders][link]\n"
                 "## Engineering\nInternal checks\n\n[link]: /internal-only"
             )
-            page = self._page(path)
-            self.assertEqual(page.findtext(".//section//strong"), note)
-            number_label = f"Change {CHANGE.number}"
-            details = page.find(".//details")
-            if details is None:
-                raise AssertionError("The preview lost its technical details.")
-            self.assertIsNone(details.get("open"))
-            self.assertIn(number_label, details.text_content())
-            details.drop_tree()
-            self.assertNotIn(number_label, page.text_content())
-            self.assertNotIn("Internal summary", page.text_content())
-            self.assertNotIn("Internal checks", page.text_content())
-            self.assertNotIn("/internal-only", page.text_content())
-            self.assertIn(preview_link(PRODUCT, CHANGE.number), [link.get("href") for link in page.iter("a")])
+            record = self._record(review)
+            self.assertEqual(record["told"].splitlines()[0], note)
+            for private in ("Internal summary", "Internal checks", "/internal-only", str(CHANGE.number)):
+                self.assertNotIn(private, record["told"])
+            self.assertIn(str(CHANGE.number), record["details"])
+            self.assertEqual(record["look"], preview_link(PRODUCT, CHANGE.number))
             updated = "Check the new total."
             pull["body"] = (
                 f"## Client test notes\n{updated}\n\n1. Open [Orders](/orders).\n2. Add shipping.\n\n```\n## Shipping\n```"
             )
-            edited_page = self._page(path)
-            self.assertEqual(edited_page.findtext(".//section//strong"), updated)
-            edited = edited_page.text_content()
-            self.assertIn("/orders", edited)
-            self.assertIn("2. Add shipping.", edited)
-            self.assertIn("## Shipping", edited)
+            told = self._record(review)["told"]
+            for line in (updated, "/orders", "2. Add shipping.", "## Shipping"):
+                self.assertIn(line, told)
             pull["head"] = {"sha": LANDED}
-            self.assertNotIn(updated, self._page(path).text_content())
+            self.assertEqual(self._record(review)["told"], review.title)
             pull["head"] = {"sha": HEAD}
             pull["body"] = None
-            missing = self._page(path)
+            missing = self._record(review)
             read.side_effect = GitHostError("Host unavailable")
-            for fallback in (missing, self._page(path)):
-                offered = [link.get("href") for link in fallback.iter("a")]
-                self.assertIn(f"{path}/approve", offered)
-                self.assertIn(f"{path}/decline", offered)
+            for fallback in (missing, self._record(review)):
+                self.assertEqual((fallback["told"], fallback["can_agree"], fallback["can_refuse"]), (review.title, True, True))
 
     def test_the_client_can_withdraw_a_decline_without_approving_the_change(self) -> None:
         login = "preview-undo"
@@ -1142,11 +1141,9 @@ class TestPreviewReview(HttpCase):
         review_client(self.env, login)
         self.authenticate(login, login)  # pyright: ignore[reportUnknownMemberType]
         path = "/change-reviews/999999"
-        browser = self.url_open(path, headers={"Accept": "text/html"})  # pyright: ignore[reportUnknownMemberType]
+        browser = self.url_open(path, headers={"Accept": "text/html"}, allow_redirects=False)  # pyright: ignore[reportUnknownMemberType]
         script = self.url_open(path, headers={"Accept": "application/json"})  # pyright: ignore[reportUnknownMemberType]
-        self.assertEqual(browser.status_code, 404)
-        self.assertTrue(browser.headers["Content-Type"].startswith("text/html"))
-        self.assertIn("/odoo/launchplane-products", [link.get("href") for link in html.fromstring(browser.content).iter("a")])
+        self.assertEqual(browser.headers["Location"], "/odoo/launchplane-products")
         self.assertEqual(script.status_code, 404)
         self.assertIn("error", script.json())
 

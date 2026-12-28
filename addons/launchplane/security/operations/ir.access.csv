@@ -43,3 +43,6 @@ access_watch_backups,Watch reads backup evidence,launchplane.backup,launchplane.
 access_watch_hosts,Watch reads hosts,launchplane.host,launchplane.group_watch_viewer,r,
 access_agent_assistant_waits,Seat reads who is waiting,launchplane.assistant.wait,launchplane.group_agent,r,"[('product_id', 'access', 'read')]"
 access_client_questions,Client reads what they are asked,launchplane.client.question,launchplane.group_client,r,"[('client_id', '=', user.partner_id.id), ('product_id', 'access', 'read')]"
+access_admin_urgent_questions,Administrator reads an urgent fix they are asked about,launchplane.client.question,base.group_system,r,"[('client_id', '=', user.partner_id.id), ('kind', '=', 'urgent')]"
+access_client_answers,Client answers a question,launchplane.client.answer,launchplane.group_client,cru,"[('create_uid', '=', user.id)]"
+access_admin_answers,Administrator answers an urgent fix,launchplane.client.answer,base.group_system,cru,"[('create_uid', '=', user.id)]"

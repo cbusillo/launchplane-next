@@ -2,17 +2,58 @@ from http import HTTPStatus
 from typing import Any, ClassVar, cast
 
 from odoo import fields, models
-from odoo.exceptions import UserError
+from odoo.exceptions import RedirectWarning, UserError
 from odoo.http import request
 from odoo.tools import SQL
 
-from .merges import MergeReceipt, can_undo_decline, change_answer, client_answer, client_review, undo_decline
+from launchplane.record import Stands
+from launchplane.secret_boundary import JsonValue
+
+from .client_bar import can_look_on_testing
+from .controllers import question_path
+from .merges import (
+    REPLACED,
+    MergeReceipt,
+    can_undo_decline,
+    change_answer,
+    client_answer,
+    client_review,
+    decide_review,
+    review_note,
+    undo_decline,
+)
 from .people import has_group
-from .release_reviews import decision_request, listed_changes, release_answer
+from .preview_idle import preview_link
+from .release_reviews import (
+    REJECTION_OUTAGE_MESSAGE,
+    accepting_means,
+    bullets,
+    can_undo_rejection,
+    client_release_message,
+    decision_request,
+    listed_changes,
+    offline_note,
+    open_answers,
+    rejecting_means,
+    release_answer,
+    release_details,
+    release_note,
+    send_decision,
+)
 from .report_links import product_report_link
 from .requests import records
 from .reviews import ReleaseReview, client_reviews
+from .rollback import can_retry_rejection
 from .sites import actionable
+from .store import waits_for_release_window
+
+TITLES = {
+    "accept": {"change": "Looks right?", "release": "Accept this version?", "urgent": "Keep this version?"},
+    "reject": {"change": "Not right?", "release": "Reject this version?", "urgent": "Reject this version?"},
+    "release_now": {"release": "Release it now?"},
+}
+STILL_GOING = "We can't reach your site and we've been alerted. Your answer was not saved, so this release still goes ahead."
+KINDS = [("change", "New change"), ("release", "New version ready"), ("urgent", "Urgent fix, already live")]
 
 
 # A change on its preview and a release on Testing are the same thing to a Client: something that asks for their answer.
@@ -25,22 +66,25 @@ class ClientQuestion(models.Model):
     _depends: ClassVar = {  # pyright: ignore[reportIncompatibleVariableOverride]
         "launchplane.merge.receipt": ["client_id", "product_id", "tree"],
         "launchplane.product": ["client_id", "production_use"],
-        "launchplane.release.review": ["client_id", "product_id", "production_use"],
+        "launchplane.release.review": ["client_id", "product_id", "production_use", "temporary_hotfix"],
     }
     # Only what the site's own Client was asked. Before a site is live, nobody asks them.
     _table_sql = SQL(  # pyright: ignore[reportAssignmentType, reportIncompatibleMethodOverride]
         """(
         SELECT asked.* FROM (
-            SELECT 2 * id AS id, id AS change_id, NULL::integer AS release_id, product_id, client_id, create_date AS asked_at
+            SELECT 2 * id AS id, 'change' AS kind, id AS change_id, NULL::integer AS release_id, product_id, client_id,
+                   create_date AS asked_at
               FROM launchplane_merge_receipt WHERE tree IS NULL
             UNION ALL
-            SELECT 2 * id + 1, NULL::integer, id, product_id, client_id, create_date
+            SELECT 2 * id + 1, CASE WHEN temporary_hotfix THEN 'urgent' ELSE 'release' END, NULL::integer, id, product_id, client_id,
+                   create_date
               FROM launchplane_release_review WHERE production_use <> 'prelaunch'
         ) asked JOIN launchplane_product site ON (site.id, site.client_id) = (asked.product_id, asked.client_id)
          WHERE site.production_use <> 'prelaunch'
         )"""
     )
 
+    kind = fields.Selection(KINDS, readonly=True)  # pyright: ignore[reportArgumentType]
     change_id = fields.Many2one("launchplane.merge.receipt", readonly=True, groups=fields.NO_ACCESS)
     release_id = fields.Many2one("launchplane.release.review", readonly=True, groups=fields.NO_ACCESS)
     product_id = fields.Many2one("launchplane.product", readonly=True)
@@ -50,37 +94,160 @@ class ClientQuestion(models.Model):
     changes = fields.Text(compute="_compute_words")
     answer = fields.Char(compute="_compute_words")
     can_undo = fields.Boolean(compute="_compute_words")
+    # Read only on the question's own form.
+    told = fields.Text(compute="_compute_form")
+    look = fields.Char(compute="_compute_form")
+    alert = fields.Text(compute="_compute_form")
+    said = fields.Text(compute="_compute_form")
+    details = fields.Text(compute="_compute_form")
+    source_link = fields.Char(compute="_compute_form")
+    can_agree = fields.Boolean(compute="_compute_form")
+    can_refuse = fields.Boolean(compute="_compute_form")
+    can_release_now = fields.Boolean(compute="_compute_form")
+    can_retry = fields.Boolean(compute="_compute_form")
+    # The site page's form reads itself again while this is set.
+    release_unsettled = fields.Boolean(compute="_compute_form")
 
     def _compute_words(self) -> None:
         for question in self:
             asked = question.sudo()
+            question.headline = dict(KINDS)[str(question.kind)]
             if release := cast(ReleaseReview, asked["release_id"]):
-                question.headline = "Urgent fix, already live" if release.temporary_hotfix else "New version ready"
                 question.changes = "\n".join(f"• {change.text}" for change in listed_changes(release))
                 question.answer = release_answer(release, decision_request(release))
-                question.can_undo = False
+                question.can_undo = can_undo_rejection(release, self.env.uid)
             else:
                 change = cast(MergeReceipt, asked["change_id"])
-                question.headline = "New change"
                 question.changes = change.title or "No description"
                 question.answer = change_answer(change)
                 question.can_undo = can_undo_decline(change, self.env.uid)
 
-    def action_undo(self) -> None:
+    def action_undo(self) -> dict[str, Any]:
         self.ensure_one()
         self.check_access("read")
-        result = undo_decline(self.env, self.sudo()["change_id"].id)
-        if result.status != HTTPStatus.OK:
-            raise UserError(client_answer(result))
+        return self._answer("undo")
 
-    # On Testing the bar takes the answer. Everything else is answered on its own page.
     def action_open(self) -> dict[str, Any]:
         self.ensure_one()
         self.check_access("read")
-        asked = self.sudo()
-        change, release = asked["change_id"], asked["release_id"]
-        url = f"/change-reviews/{change.id}" if change else f"/release-reviews/{release.id}"
-        return {"type": "ir.actions.act_url", "url": url if change or release.decision else f"{url}/testing", "target": "self"}
+        action: dict[str, Any] = self.env.ref("launchplane.action_client_questions").sudo().read(["type", "res_model", "path"])[0]
+        return action | {"name": self.headline, "res_id": self.ids[0], "views": [(False, "form")]}
+
+    def _compute_form(self) -> None:
+        for question in self:
+            change = cast(MergeReceipt, question.sudo()["change_id"])
+            question.update(question._describe_change(change) if change else question._describe_release())
+
+    def _describe_change(self, change: MergeReceipt) -> dict[str, Any]:
+        active = not change.finished and not change["approved_by_id"]
+        return {
+            "told": review_note(change) or change.title or "No description",
+            "look": preview_link(str(change["product_id"].name), change.change) if active else False,
+            "alert": False if active or change_answer(change) else REPLACED,
+            "said": change.declined_because,
+            "details": f"Change: {change.change}\nExact version: {change.preview_build}",
+            "source_link": False,
+            "can_agree": active,
+            "can_refuse": active,
+            "can_release_now": False,
+            "can_retry": False,
+            "release_unsettled": False,
+        }
+
+    def _describe_release(self) -> dict[str, Any]:
+        release = cast(ReleaseReview, self.sudo()["release_id"])
+        note, still, move = release_note(release), open_answers(release), decision_request(release)
+        under_way = move.stands in (Stands.WAITING, Stands.WORKING) and not waits_for_release_window(move)
+        return {
+            "told": bullets(f"{note.title}\n{note.summary}"),
+            "look": f"/release-reviews/{release.id}/testing?look=1" if can_look_on_testing(release) else False,
+            "alert": still.alert,
+            "said": release.reason,
+            "details": release_details(release),
+            "source_link": release.source_link,
+            "can_agree": still.accept,
+            "can_refuse": still.reject,
+            "can_release_now": bool(still.sooner_at),
+            "can_retry": can_retry_rejection(release, self.env.uid),
+            "release_unsettled": bool(release.decision and under_way),
+        }
+
+    def action_agree(self) -> dict[str, Any]:
+        return self._ask("accept")
+
+    def action_refuse(self) -> dict[str, Any]:
+        return self._ask("reject")
+
+    def action_release_now(self) -> dict[str, Any]:
+        return self._ask("release_now")
+
+    def action_retry(self) -> dict[str, Any]:
+        self.ensure_one()
+        self.check_access("read")
+        return self._answer("reject", str(self.sudo()["release_id"].reason))
+
+    def _ask(self, decision: str) -> dict[str, Any]:
+        self.ensure_one()
+        self.check_access("read")
+        release = cast(ReleaseReview, self.sudo()["release_id"])
+        means, possible, waits, scheduled = "It doesn't go live yet." if decision == "accept" else "", True, False, 0
+        if release and decision == "accept":
+            consequence = accepting_means(release)
+            means, possible, waits = consequence.says, consequence.possible, consequence.waits
+        elif release and decision == "reject":
+            means = rejecting_means(release)
+        elif release:
+            scheduled = decision_request(release).id if release.decision else 0
+            means = f"{'Starts' if release.decision else 'Accepts it and starts'} right away. {offline_note(release)}".strip()
+        asked = {"question": self.ids[0], "kind": self.kind, "decision": decision, "means": means}
+        window = self.env["launchplane.client.answer"].create(
+            [asked | {"possible": possible, "can_release_now": waits, "scheduled": scheduled}]
+        )
+        return {
+            "type": "ir.actions.act_window",
+            "name": TITLES[decision][str(self.kind)],
+            "res_model": "launchplane.client.answer",
+            "res_id": window.ids[0],
+            "views": [(False, "form")],
+            "target": "new",
+        }
+
+    def _answer(self, decision: str, reason: str = "", scheduled: str = "") -> dict[str, Any]:
+        change = cast(MergeReceipt, self.sudo()["change_id"])
+        answered = self._answer_change(change, decision, reason) if change else self._answer_release(decision, reason, scheduled)
+        # A question they took an answer back on is asked again, as a new one that this transaction can't read yet.
+        if answered and answered not in self.ids:
+            return leave_for(question_path(self["product_id"], answered))
+        return {"type": "ir.actions.act_window_close"}
+
+    def _answer_change(self, change: MergeReceipt, decision: str, reason: str) -> int:
+        number = change.ids[0]
+        if decision == "undo":
+            result = undo_decline(self.env, number)
+        else:
+            shown = (str(change.head), str(change.preview_build))
+            result = decide_review(self.env, number, *shown, reason, approve=decision == "accept")
+        if result.status != HTTPStatus.OK:
+            raise UserError(client_answer(result))
+        return 2 * (result.review or number)
+
+    def _answer_release(self, decision: str, reason: str, scheduled: str) -> int:
+        release = cast(ReleaseReview, self.sudo()["release_id"])
+        values: dict[str, JsonValue] = {"number": release.ids[0], "decision": "undo_rejection" if decision == "undo" else decision}
+        said: dict[str, JsonValue] = {"reason": reason, "scheduled": scheduled}
+        reply = send_decision(self.env, values | {name: value for name, value in said.items() if value})
+        body = reply.body if isinstance(reply.body, dict) else {}
+        if reply.status < HTTPStatus.BAD_REQUEST:
+            answered = body.get("review")
+            return 2 * (answered if isinstance(answered, int) else release.ids[0]) + 1
+        if body.get("incident_reported") is True:
+            message = STILL_GOING if release.decision == "accept" else REJECTION_OUTAGE_MESSAGE
+            raise RedirectWarning(message, leave_for(product_report_link(self["product_id"])), "Contact us")
+        raise UserError(client_release_message(body.get("error"), body.get("next_actor"), decision_status=reply.status))
+
+
+def leave_for(url: str) -> dict[str, Any]:
+    return {"type": "ir.actions.act_url", "url": url, "target": "self"}
 
 
 def sort_releases(releases: ReleaseReview) -> tuple[list[int], list[int]]:

@@ -471,4 +471,4 @@ class SiteUpdate(models.Model):
         if not actionable(review):
             message = "No longer waiting for a decision."
             raise UserError(message)
-        return {"type": "ir.actions.act_url", "url": f"/release-reviews/{review.id}/testing", "target": "self"}
+        return self.env["launchplane.client.question"].browse(2 * review.ids[0] + 1).action_open()  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue, reportUnknownVariableType]

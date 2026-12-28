@@ -17,15 +17,13 @@ from launchplane.public_check import Outcome, lane_public_host
 from launchplane.record import Stands
 
 from .backup_work import never_switched
-from .controllers import allow_reader, current, json_response, unavailable_question
+from .controllers import allow_reader, current, json_response, open_question
 from .home import fresh_observation, latest_public_checks, production_targets, same_target
 from .release_reviews import (
-    ANSWERS,
     browser_session,
     is_serving_release,
     listed_changes,
     own_origin,
-    render_review,
     review_for,
     waits_for_us,
 )
@@ -146,15 +144,8 @@ def describe_release(review: ReleaseReview, own: str) -> dict[str, Any]:
     }
 
 
-# The bar hands over only where on its own site the Client was. The address itself always comes from the review.
-def way_back(review: ReleaseReview, path: str) -> str:
-    origin = reader_origin(review)
-    on_site = path.startswith("/") and not path.startswith(("//", "/\\")) and path.isprintable()
-    return f"{origin}{path if on_site else '/'}" if origin and path else ""
-
-
-def can_answer_on_testing(review: ReleaseReview) -> bool:
-    return bool(reader_origin(review)) and release_stage(review)[0] == "ready"
+def can_look_on_testing(review: ReleaseReview) -> bool:
+    return bool(reader_origin(review)) and not review.temporary_hotfix and not was_review_testing_replaced(review)
 
 
 def is_odoo_site(review: ReleaseReview) -> bool:
@@ -199,25 +190,22 @@ class ClientBar(http.Controller):
         return allow_reader(json_response(describe_release(review, own_origin(review.env))), origin)
 
     @http.route(
-        ["/release-reviews/<int:number>", f"/release-reviews/<int:number>/<any({', '.join(ANSWERS)}):answer>"],
+        ["/release-reviews/<int:number>", "/release-reviews/<int:number>/<any(accept, reject, release_now):_answer>"],
         type="http",
         auth="user",
         methods=["GET"],
     )
-    def window(self, number: int, answer: str = "", to: str | None = None) -> http.Response:
-        browser_session()
-        try:
-            return render_review(number, answer=answer, to=to)
-        except NotFound:
-            return unavailable_question()
+    def record(self, number: int, _answer: str = "", **_other: str) -> http.Response:
+        return open_question(2 * number + 1)
 
+    # With `look` the Client comes from the release's own form, so a site that can't take the answer still opens.
     @http.route("/release-reviews/<int:number>/testing", type="http", auth="user", methods=["GET"])
-    def open_testing(self, number: int) -> http.Response:
+    def open_testing(self, number: int, look: str = "") -> http.Response:
         browser_session()
         try:
             review = review_for(current.env, number)
         except NotFound:
-            return unavailable_question()
+            return open_question(2 * number + 1)
         latest = current_review(review, review["product_id"], review["client_id"])
         # A refresh of Testing asks again about the same build, and the email still leads here.
         if latest != review and latest.build == review.build:
@@ -227,7 +215,9 @@ class ClientBar(http.Controller):
         # An Odoo site can move on once the release is answered, and its bar already follows in the open tab.
         answered = release["stage"] in ("ended", "rejected") or (is_odoo and release["stage"] != "ready")
         if not origin or answered or (is_odoo and not has_bar(review)):
-            return http.Response(status=HTTPStatus.SEE_OTHER, headers={"Location": f"/release-reviews/{number}"})
+            if origin and look:
+                return http.Response(status=HTTPStatus.SEE_OTHER, headers={"Location": f"{origin}{front_page(review)}"})
+            return open_question(2 * number + 1)
         landing = next((change["path"] for change in release["changes"] if change["path"]), "") or front_page(review)
         if not is_odoo:
             return render_site(review, release, origin, landing)

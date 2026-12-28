@@ -42,11 +42,11 @@ from launchplane.workflow import Publisher
 
 from . import hosts, inventory
 from .boundary import process_secrets
-from .controllers import current, json_response, prefers_html, render_answer, unavailable_question
+from .controllers import current, json_response, open_question
 from .event_intake import keep_wake, wake_reason
 from .operations import OperationsUnavailable, Reply, call_operation
 from .people import has_group, is_director_client, visible_products
-from .preview_idle import PreviewReading, describe_preview, pending_idle_pause, preview_link, queue_wake
+from .preview_idle import PreviewReading, describe_preview, pending_idle_pause, queue_wake
 from .reports import PRELAUNCH, Product
 from .requests import MoveRequest, records
 from .store import RequestStore, check_preview_limit, last_lane_request, preview_update_failed
@@ -859,6 +859,8 @@ def decide_review(env: api.Environment, number: int, head: str, build: str, reas
         return Result("refused", "Review unavailable.", status=HTTPStatus.NOT_FOUND)
     if (head, build) != (review.head, review.preview_build):
         return waiting(STALE_PREVIEW_TAB, "Client")
+    if len(reason) > REASON_LIMIT:
+        return Result("refused", NEEDS_REASON, "Client", status=HTTPStatus.UNPROCESSABLE_ENTITY)
     try:
         if review.finished:
             return waiting(REVIEW_ENDED, "Client")
@@ -1034,27 +1036,6 @@ def change_answer(review: MergeReceipt) -> str:
     return said if latest == review else f"{said} We asked again since."
 
 
-def show_review(review: MergeReceipt, answer: str = "", result: Result | None = None) -> http.Response:
-    note = review_note(review) if not answer else None
-    answered = change_answer(review)
-    active = not review.finished and not review["approved_by_id"]
-    values = {
-        "review": review,
-        "site": review["product_id"],
-        "path": f"/change-reviews/{review.ids[0]}",
-        "answer": answer,
-        "answered": answered,
-        "active": active,
-        "title": note_title(note) or review.title,
-        "description": note.partition("\n")[2].strip() if note else "",
-        "undo": can_undo_decline(review, current.env.uid),
-        "link": preview_link(str(review["product_id"].name), review.change),
-        "error": client_answer(result) if result else "" if active or answered else REPLACED,
-        "limit": REASON_LIMIT,
-    }
-    return render_answer("change_card" if answer else "change_page", values, result.status if result else HTTPStatus.OK)
-
-
 REPLACED = "This changed. If it needs you again, it's on your site's page."
 
 
@@ -1073,16 +1054,6 @@ def client_answer(result: Result) -> str:
     }.get(result.reason, "Something went wrong. Try again, or tell us in Helpdesk.")
 
 
-def review_response(number: int, screen: str, answer: str, result: Result) -> http.Response:
-    if not screen:
-        return json_response(asdict(result), result.status)
-    if result.status == HTTPStatus.OK:
-        return http.request.redirect(f"/change-reviews/{result.review or number}", code=303)  # pyright: ignore[reportUnknownMemberType]
-    if review := client_review(current.env, number):
-        return show_review(review, answer, result)
-    return unavailable_question()
-
-
 class Changes(http.Controller):
     @http.route("/products/<product>/changes/<int:change>/review", type="http", auth="user", methods=["POST"], csrf=True)
     def ask_client(self, product: str, change: int, **_other: str) -> http.Response:
@@ -1092,38 +1063,28 @@ class Changes(http.Controller):
         return json_response(asdict(result), result.status)
 
     @http.route(
-        ["/change-reviews/<int:number>", "/change-reviews/<int:number>/<any(approve, decline):answer>"],
+        ["/change-reviews/<int:number>", "/change-reviews/<int:number>/<any(approve, decline):_answer>"],
         type="http",
         auth="user",
         methods=["GET"],
     )
-    def review(self, number: int, answer: str = "") -> http.Response:
-        review = client_review(current.env, number)
-        if review:
-            return show_review(review, answer if answer in ("approve", "decline") else "")
-        if not prefers_html():
-            return json_response({"error": "Review unavailable."}, HTTPStatus.NOT_FOUND)
-        return unavailable_question()
+    def review(self, number: int, _answer: str = "") -> http.Response:
+        return open_question(2 * number)
 
     @http.route("/change-reviews/<int:number>/approve", type="http", auth="user", methods=["POST"], csrf=True)
-    def approve(self, number: int, head: str = "", build: str = "", screen: str = "", **_other: str) -> http.Response:
+    def approve(self, number: int, head: str = "", build: str = "", **_other: str) -> http.Response:
         result = decide_review(current.env, number, head, build, approve=True)
-        return review_response(number, screen, "approve", result)
+        return json_response(asdict(result), result.status)
 
     @http.route("/change-reviews/<int:number>/decline", type="http", auth="user", methods=["POST"], csrf=True)
-    def decline(
-        self, number: int, head: str = "", build: str = "", reason: str = "", screen: str = "", **_other: str
-    ) -> http.Response:
-        reason = reason.strip()
-        if len(reason) > REASON_LIMIT or (screen and not reason):
-            result = Result("refused", NEEDS_REASON, "Client", status=HTTPStatus.UNPROCESSABLE_ENTITY)
-        else:
-            result = decide_review(current.env, number, head, build, reason, approve=False)
-        return review_response(number, screen, "decline", result)
+    def decline(self, number: int, head: str = "", build: str = "", reason: str = "", **_other: str) -> http.Response:
+        result = decide_review(current.env, number, head, build, reason.strip(), approve=False)
+        return json_response(asdict(result), result.status)
 
     @http.route("/change-reviews/<int:number>/undo-decline", type="http", auth="user", methods=["POST"], csrf=True)
-    def undo(self, number: int, screen: str = "", **_other: str) -> http.Response:
-        return review_response(number, screen, "", undo_decline(current.env, number))
+    def undo(self, number: int, **_other: str) -> http.Response:
+        result = undo_decline(current.env, number)
+        return json_response(asdict(result), result.status)
 
     @http.route("/products/<product>/changes/<int:change>/merge", type="http", auth="user", methods=["POST"], csrf=True)
     def merge(self, product: str, change: int, head: str = "", reason: str = "", **_other: str) -> http.Response:

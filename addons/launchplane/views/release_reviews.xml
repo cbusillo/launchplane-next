@@ -1,156 +1,4 @@
 <odoo>
-    <template id="answer_shell" name="A question for a Client">
-        <t t-set="title" t-value="site.display_name"/>
-        <t t-call="web.frontend_layout" no_header="True" no_footer="True">
-            <main t-attf-class="lp_release_review lp_window #{'lp_card' if again else ''}" t-att-data-again="again" t-att-data-answered="recorded" t-att-data-under-way="under_way">
-                <script defer="defer" src="/launchplane/static/src/release_review.js"/>
-                <p class="px-3 pt-3 mb-0"><a t-if="again" t-att-href="home" t-out="site.display_name"/><span t-else="" class="text-body-secondary" t-out="site.display_name"/></p>
-                <t t-out="0"/>
-            </main>
-        </t>
-    </template>
-
-    <template id="answer_problem" name="Why an answer did not count">
-        <div t-if="problem" class="modal-body" role="status">
-            <p t-out="problem"/>
-            <a t-if="contact" class="btn btn-secondary" t-att-href="contact">Contact us</a>
-            <a class="btn btn-secondary" role="button" data-lp-dialog="close" t-att-href="back or '#'">Close</a>
-        </div>
-    </template>
-
-    <template id="answer_reason" name="What a Client says is wrong">
-        <label class="form-label" for="reason" t-out="label or 'What’s wrong?'"/>
-        <textarea class="form-control" name="reason" id="reason" rows="3" t-att-maxlength="limit" required="required"/>
-    </template>
-
-    <template id="release_answer" name="Answer a release">
-        <t t-set="offline">
-            <t t-if="moving is not None">Your site moves to our new system. It is offline for longer than <t t-out="moving"/> seconds.
-                Once the new site opens, we can’t go back to the old one.</t>
-            <t t-elif="pause"><t t-out="'The bot' if is_bot else 'The site'"/> is offline briefly,
-                <time t-att-datetime="'PT%sS' % pause"><t t-out="pause"/> <t t-out="'second' if pause == 1 else 'seconds'"/></time> last time.</t>
-            <t t-else="" t-out="offline_line"/>
-        </t>
-        <t t-set="any_time" t-value="row.client_id.launchplane_release_any_time"/>
-        <t t-set="no_window" t-value="has_hours and schedule is None"/>
-        <t t-set="hotfix" t-value="row.temporary_hotfix"/>
-        <form method="post" t-attf-action="#{path}/decision">
-            <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
-            <input type="hidden" name="window" t-att-value="answer"/>
-            <input t-if="to is not None" type="hidden" name="to" t-att-value="to"/>
-            <input t-if="answer == 'release_now' and row.decision" type="hidden" name="scheduled" t-att-value="scheduled"/>
-            <div class="modal-header">
-                <h1 class="modal-title h5">
-                    <t t-if="answer == 'release_now'">Release it now?</t>
-                    <t t-else=""><t t-out="'Reject' if answer == 'reject' else 'Keep' if hotfix else 'Accept'"/> this version?</t>
-                </h1>
-            </div>
-            <div class="modal-body">
-                <t t-if="answer == 'accept'">
-                    <p t-if="hotfix">It stays live.</p>
-                    <t t-else="">
-                        <p t-if="no_window">No time outside business hours in the next 15 days. Ask us to check your hours.</p>
-                        <p t-else="">
-                            <t t-if="release_time">Goes live
-                                <time t-att-datetime="schedule.isoformat(timespec='seconds')" t-out="release_time"/>.</t>
-                            <t t-elif="has_hours or any_time">Goes live as soon as you accept.</t>
-                            <t t-else="">Goes live as soon as you accept, even during your workday.</t>
-                            <t t-out="offline"/>
-                        </p>
-                        <p t-if="not (has_hours or any_time)">To wait until you close, ask us to set your business hours.
-                            <a t-if="request.env.is_system()" t-attf-href="/odoo/res.partner/#{row.client_id.id}">Set hours</a></p>
-                    </t>
-                </t>
-                <p t-elif="answer == 'release_now'"><t t-out="'Starts' if row.decision else 'Accepts it and starts'"/> right away. <t t-out="offline"/></p>
-                <p t-elif="no_fallback" role="note" t-out="no_fallback"/>
-                <p t-elif="hotfix">Goes back right away to the version you accepted before. <t t-if="with_data">Your data stays.</t> <t t-out="offline_line"/></p>
-                <t t-if="answer != 'accept'" t-call="launchplane.answer_reason" label="'Reason' if answer == 'release_now' else ''"/>
-            </div>
-            <div class="modal-footer justify-content-start gap-2">
-                <button class="btn btn-primary" name="decision" t-att-value="answer" t-att-disabled="answer == 'accept' and no_window and not hotfix"
-                        t-out="{'accept': 'Keep' if hotfix else 'Accept', 'reject': 'Reject', 'release_now': 'Release now'}[answer]"/>
-                <a class="btn btn-secondary" role="button" data-lp-dialog="close" t-att-href="back or '#'">Cancel</a>
-                <a t-if="answer == 'accept' and early" class="btn btn-secondary ms-auto" t-attf-href="#{path}/release_now#{kept}">Release now</a>
-            </div>
-        </form>
-    </template>
-
-    <template id="release_card" name="Answer a release on a card">
-        <t t-set="refused" t-value="reject_refusal if answer == 'reject' else refusal"/>
-        <t t-set="sooner" t-value="answer == 'release_now' and sooner_at"/>
-        <t t-set="settled" t-value="bool(row.decision) and not sooner"/>
-        <t t-call="launchplane.answer_shell" again="back and '%s/%s%s' % (path, answer, kept)">
-            <t t-call="launchplane.answer_problem" problem="error or refused or (settled and answered)"/>
-            <t t-if="not settled and not refused and not contact" t-call="launchplane.release_answer"/>
-        </t>
-    </template>
-
-    <template id="release_page" name="One release and its answer">
-        <t t-call="launchplane.answer_shell" again="path">
-            <section class="modal-body">
-                <h1 class="h4" t-if="row.decision"><t t-out="'Accepted' if row.decision == 'accept' else 'Rejected'"/> by <span t-field="row.decided_by_id.name"/></h1>
-                <h1 class="h4" t-else="" t-out="'Urgent fix, already live' if row.temporary_hotfix else 'New version ready'"/>
-                <div t-if="error" role="alert">
-                    <p t-out="error"/>
-                    <p t-if="contact"><a t-att-href="contact">Contact us</a></p>
-                </div>
-                <div class="text-break mb-3" style="white-space: pre-line" t-out="changes"/>
-                <t t-if="row.decision">
-                    <p t-if="outcome" role="status" t-out="outcome"/>
-                    <p t-if="row.reason" t-field="row.reason"/>
-                    <p t-if="sooner_at">Goes live <time t-att-datetime="sooner_at.isoformat(timespec='seconds') + 'Z'"
-                                                        t-out="client_time(row.client_id, sooner_at)"/>.</p>
-                    <div class="d-flex flex-wrap gap-2">
-                        <a t-if="sooner_at" class="btn btn-secondary" t-attf-href="#{path}/release_now">Release now</a>
-                        <form t-if="can_undo" method="post" t-attf-action="#{path}/decision">
-                            <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
-                            <button class="btn btn-secondary" name="decision" value="undo_rejection">Undo</button>
-                        </form>
-                        <form t-if="can_retry" method="post" t-attf-action="#{path}/decision">
-                            <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
-                            <input type="hidden" name="reason" t-att-value="row.reason"/>
-                            <button class="btn btn-primary" name="decision" value="reject">Try again</button>
-                        </form>
-                    </div>
-                </t>
-                <t t-else="">
-                    <p t-if="refusal" role="alert" t-out="refusal"/>
-                    <p t-if="reject_refusal and reject_refusal != refusal" role="alert" t-out="reject_refusal"/>
-                    <p t-if="testing"><a class="btn btn-secondary" target="_blank" t-att-href="testing">Open testing</a></p>
-                    <div class="d-flex flex-wrap gap-2">
-                        <a t-if="not contact and not refusal" class="btn btn-primary" t-attf-href="#{path}/accept"
-                           t-out="'Keep' if row.temporary_hotfix else 'Accept'"/>
-                        <a t-if="not reject_refusal" class="btn btn-secondary" t-attf-href="#{path}/reject">Reject</a>
-                    </div>
-                </t>
-            </section>
-            <details class="px-3 pb-3">
-                <summary>Details</summary>
-                <p t-if="requester">Asked for by <t t-out="requester"/></p>
-                <p>Sent <t t-if="sender">by <t t-out="sender"/></t>
-                    <time t-att-datetime="row.create_date.isoformat(timespec='seconds') + 'Z'"
-                          t-out="client_time(row.client_id, row.create_date, compact=True)"/></p>
-                <p t-if="row.decided_at">Answered
-                    <time t-att-datetime="row.decided_at.isoformat(timespec='seconds') + 'Z'"
-                          t-out="client_time(row.client_id, row.decided_at, compact=True)"/></p>
-                <p t-if="row.source_link"><a t-att-href="row.source_link">Original request</a></p>
-                <p t-if="tested_at">Tested on a copy of your data
-                    <time t-att-datetime="tested_at.isoformat(timespec='seconds') + 'Z'"
-                          t-out="client_time(row.client_id, tested_at, compact=True)"/></p>
-                <t t-if="moving is not None and row.decision != 'reject'">
-                    <p>In the rehearsal, loading and checking the copy took <t t-out="moving"/> seconds.
-                        We also stop the old site, back up its data, start the new site and check its address.</p>
-                    <p>If a check fails before the new site opens, we bring the old site back. After that we keep your new data
-                        and fix the new site. Visitors may see Back soon while we do.</p>
-                    <p>Going back works from your next release on.</p>
-                </t>
-                <p t-if="not row.decision">Your answer is for this version only.</p>
-                <p class="text-break">Release <t t-out="row.id"/><br/>Exact version <code t-out="row.build"/><br/>
-                    Source <t t-out="row.source or row.build.partition('@')[0]"/></p>
-            </details>
-        </t>
-    </template>
-
     <template id="release_email" name="Email about a release">
         <p><strong>New version ready</strong></p>
         <ul><li t-foreach="changes" t-as="change" t-out="change.text"/></ul>
@@ -187,15 +35,14 @@
                                 </details>
                                 <a t-attf-class="small text-nowrap #{'d-none d-md-inline' if changes else ''}" target="_blank" rel="noopener" t-att-href="site">New tab</a>
                                 <t t-if="release['stage'] == 'ready'">
-                                    <a data-ready="1" data-answer="accept" target="_blank" class="btn btn-sm btn-primary px-2 px-md-3" t-att-href="release['accept']">Accept</a>
-                                    <a data-ready="1" data-answer="reject" target="_blank" class="btn btn-sm btn-secondary px-2 px-md-3" t-att-href="release['reject']">Reject</a>
+                                    <a data-ready="1" class="btn btn-sm btn-primary px-2 px-md-3" t-att-href="release['accept']">Accept</a>
+                                    <a data-ready="1" class="btn btn-sm btn-secondary px-2 px-md-3" t-att-href="release['reject']">Reject</a>
                                 </t>
                             </div>
                         </div>
                     </div>
                     <iframe name="site" title="Testing" t-att-src="start"
                             sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads allow-modals"/>
-                    <dialog aria-label="Your answer"/>
                     <script type="module" src="/launchplane/static/src/release_site.js"/>
                 </div>
             </body>

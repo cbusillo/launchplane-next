@@ -7,7 +7,6 @@ from functools import partial
 from http import HTTPStatus
 from threading import Event
 from typing import Literal
-from urllib.parse import urlencode
 
 from docker.errors import DockerException
 from markupsafe import Markup
@@ -65,14 +64,13 @@ from .backups import (
 )
 from .boundary import process_secrets
 from .client import is_client
-from .controllers import current, has_browser_session, json_response, render_answer, unavailable_question
+from .controllers import current, has_browser_session, json_response
 from .description import goes_offline, product_description, site_or_bot
 from .hosts import default_host_record, lane_host
 from .merges import ReleaseChange, client_note, note_title, read_changes, without_form_words
 from .moves import SLUG, admit_accepted, release_blocker, review_work
 from .operations import OperationsUnavailable, Reply, call_operation
 from .people import has_group, is_director, is_director_client, is_seat, production_id, who_acts
-from .report_links import product_report_link
 from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
 from .requests import (
     AttemptRecord,
@@ -115,7 +113,6 @@ from .store import (
 )
 
 REVIEW_LIMIT = 4000
-ANSWERS = ("accept", "reject", "release_now")
 CHECKING_REVIEW = "Checking the release review."
 CHECKING_ON_FRESH_DATA = "Checking it on fresh data first."
 REVIEW_WINDOW = timedelta(hours=24)
@@ -1873,97 +1870,118 @@ def hotfix_without_fallback(review: ReleaseReview) -> bool:
         return False
 
 
-# `to` is where on their own site a bar sent the Client from. Without one they came from this release's page and go back to it.
-def render_review(number: int, *, reply: Reply | None = None, answer: str = "", to: str | None = None) -> http.Response:
-    browser_session()
-    from .client_bar import can_answer_on_testing, front_page, reader_origin, way_back
-    from .rollback import can_retry_rejection
+# What the signed-in Client can still say about one release, and why not.
+@dataclass(frozen=True)
+class OpenAnswers:
+    accept: bool
+    reject: bool
+    sooner_at: datetime | None
+    alert: str
 
-    env, now = current.env, datetime.now(UTC)
-    row, answer = review_for(env, number), answer if answer in ANSWERS else ""
-    body = reply.body if reply and isinstance(reply.body, dict) else {}
-    pending, product, client = not row.decision, row["product_id"], row["client_id"]
-    page = f"/release-reviews/{number}"
-    contact = product_report_link(product) if pending and body.get("incident_reported") is True else ""
-    sooner_at = releases_to_bring_forward(row, env.uid, now.replace(tzinfo=None)).get(number)
-    schedule = release_schedule(row, now) if pending else None
+
+def open_answers(review: ReleaseReview) -> OpenAnswers:
+    env = review.env(su=False)
+    if review.decision:
+        now = datetime.now(UTC).replace(tzinfo=None)
+        takes_back = takes_back_acceptance(review, env.uid, "reject") and not decision_refusal(review, env.uid, "reject")
+        return OpenAnswers(False, takes_back, releases_to_bring_forward(review, env.uid, now).get(review.ids[0]), "")
     # The answer itself reads the servers before it counts.
-    readiness = (review_wait(row, env) or {}) if pending and not contact else {}
-    refusal = client_release_message(readiness.get("error"), readiness.get("next_actor"))
-    reject_refusal = client_release_message(row._refusal(accepting=False), None) if pending else ""  # pyright: ignore[reportPrivateUsage]
-    release_time = client_time(client, schedule) if schedule and schedule > now else ""
-    has_hours = bool(client["launchplane_release_calendar_id"])
-    early = pending and not row.temporary_hotfix and bool(release_time or (has_hours and schedule is None))
-    if answer == "release_now" and not (early or sooner_at):
-        answer = "accept"
-    move = decision_request(row) if row.decision else records(env, MoveRequest).browse()
-    note, adoption = release_note(row), row.sudo()["adoption"]
-    moving = Adoption.model_validate(adoption).pause_seconds if adoption and "pause_seconds" in adoption else None
-    can_refresh = row["baseline_id"] and not row.temporary_hotfix and RequestStore.description(product.sudo()).odoo
-    values = {
-        "row": row,
-        "site": product,
-        "path": page,
-        "answer": answer,
-        "to": to,
-        "kept": "" if to is None else f"?{urlencode({'to': to})}",
-        "back": page if to is None else way_back(row, to),
-        "recorded": reply is not None and reply.status < HTTPStatus.BAD_REQUEST,
-        "testing": f"{reader_origin(row)}{front_page(row)}" if pending and can_answer_on_testing(row) else "",
-        "early": early,
-        "changes": bullets(f"{note.title}\n{note.summary}"),
-        "moving": round(moving, 1) if moving is not None else None,
-        "requester": human_name(row["asked_by_id"]),
-        "sender": human_name(row["relayed_by_id"]),
-        "client_time": client_time,
-        "error": REJECTION_OUTAGE_MESSAGE
-        if contact
-        else client_release_message(body.get("error"), body.get("next_actor"), decision_status=reply.status if reply else None),
-        "contact": contact,
-        "scheduled": move.id,
-        "can_retry": can_retry_rejection(row, env.uid),
-        "can_undo": can_undo_rejection(row, env.uid),
-        "no_fallback": HOTFIX_WITHOUT_FALLBACK if pending and row.temporary_hotfix and hotfix_without_fallback(row) else "",
-        "refusal": refusal,
-        "reject_refusal": reject_refusal,
-        "has_hours": has_hours,
-        "schedule": schedule,
-        "release_time": release_time,
-        "sooner_at": sooner_at,
-        "tested_at": checked_at(row) if can_refresh else None,
-        "pause": row._last_release_pause(),  # pyright: ignore[reportPrivateUsage]
-        "answered": release_answer(row, move),
-        "outcome": release_outcome(row, move) if row.decision and not sooner_at else "",
-        "under_way": move.stands in (Stands.WAITING, Stands.WORKING) and not waits_for_release_window(move),
-        "offline_line": offline_line(row),
-        "is_bot": site_or_bot(product) == "bot",
-        "with_data": bool(product_description(product.sudo()["description"]).database),
-        "limit": REVIEW_LIMIT,
-    }
-    return render_answer("release_card" if answer else "release_page", values, reply.status if reply else HTTPStatus.OK)
+    waits = review_wait(review, env) or {}
+    refusal = client_release_message(waits.get("error"), waits.get("next_actor"))
+    reject_refusal = client_release_message(review._refusal(accepting=False), None)  # pyright: ignore[reportPrivateUsage]
+    alert = "\n".join(dict.fromkeys(each for each in (refusal, reject_refusal) if each))
+    return OpenAnswers(not refusal, not reject_refusal, None, alert)
+
+
+def offline_note(review: ReleaseReview) -> str:
+    adoption = review.sudo()["adoption"]
+    if adoption and "pause_seconds" in adoption:
+        seconds = round(Adoption.model_validate(adoption).pause_seconds, 1)
+        moves = f"Your site moves to our new system. It is offline for longer than {seconds} seconds."
+        return f"{moves} Once the new site opens, we can't go back to the old one."
+    if pause := review._last_release_pause():  # pyright: ignore[reportPrivateUsage]
+        seconds = f"{pause} {'second' if pause == 1 else 'seconds'}"
+        return f"The {site_or_bot(review['product_id'])} is offline briefly, {seconds} last time."
+    return offline_line(review)
+
+
+@dataclass(frozen=True)
+class Consequence:
+    says: str
+    possible: bool = True
+    waits: bool = False
+
+
+def accepting_means(review: ReleaseReview) -> Consequence:
+    if review.temporary_hotfix:
+        return Consequence("It stays live.")
+    client, now = review["client_id"], datetime.now(UTC)
+    at, has_hours = release_schedule(review, now), bool(client["launchplane_release_calendar_id"])
+    if at is None:
+        no_time = "No time outside business hours in the next 15 days. Ask us to check your hours."
+        return Consequence(no_time, possible=False, waits=has_hours)
+    if at > now:
+        return Consequence(f"Goes live {client_time(client, at)}. {offline_note(review)}".strip(), waits=True)
+    if has_hours or client["launchplane_release_any_time"]:
+        return Consequence(f"Goes live as soon as you accept. {offline_note(review)}".strip())
+    now_line = f"Goes live as soon as you accept, even during your workday. {offline_note(review)}".strip()
+    return Consequence(f"{now_line}\n\nTo wait until you close, ask us to set your business hours.")
+
+
+def rejecting_means(review: ReleaseReview) -> str:
+    if review.decision == "accept":
+        return "Stops this release."
+    if not review.temporary_hotfix:
+        return ""
+    if hotfix_without_fallback(review):
+        return HOTFIX_WITHOUT_FALLBACK
+    stays = "Your data stays. " if product_description(review["product_id"].sudo()["description"]).database else ""
+    return f"Goes back right away to the version you accepted before. {stays}{offline_line(review)}".strip()
+
+
+def release_details(review: ReleaseReview) -> str:
+    client, product = review["client_id"], review["product_id"]
+
+    def at(moment: object) -> str:
+        return client_time(client, moment, compact=True) if isinstance(moment, datetime) else ""
+
+    refreshes = review["baseline_id"] and not review.temporary_hotfix and RequestStore.description(product.sudo()).odoo
+    lines = [
+        ("Asked for by", human_name(review["asked_by_id"])),
+        ("Sent by", human_name(review["relayed_by_id"])),
+        ("Sent", at(review["create_date"])),
+        ("Answered", at(review["decided_at"])),
+        ("Tested on a copy of your data", at(checked_at(review)) if refreshes else ""),
+        ("Release", str(review.ids[0])),
+        ("Exact version", str(review.build)),
+        ("Source", str(review.source or str(review.build).partition("@")[0])),
+    ]
+    told = "\n".join(f"{label}: {value}" for label, value in lines if value)
+    adoption = review.sudo()["adoption"]
+    if review.decision == "reject" or not adoption or "pause_seconds" not in adoption:
+        return told
+    seconds = round(Adoption.model_validate(adoption).pause_seconds, 1)
+    return f"{told}\n\n{ADOPTION_DETAILS % seconds}"
+
+
+ADOPTION_DETAILS = """In the rehearsal, loading and checking the copy took %s seconds. We also stop the old site, back up its data, start the new site and check its address.
+If a check fails before the new site opens, we bring the old site back. After that we keep your new data and fix the new site. Visitors may see Back soon while we do.
+Going back works from your next release on."""  # noqa: E501
+
+
+def send_decision(env: api.Environment, values: dict[str, JsonValue]) -> Reply:
+    try:
+        return call_operation(env, "release_decision", values, seconds=45)
+    except OperationsUnavailable:
+        return Reply(status=HTTPStatus.SERVICE_UNAVAILABLE, body={"error": DECISION_UNAVAILABLE})
 
 
 class ReleaseReviews(http.Controller):
     @http.route("/release-reviews/<int:number>/decision", type="http", auth="user", methods=["POST"], csrf=True)
-    def decision(self, number: int, window: str = "", to: str | None = None, **values: JsonValue) -> http.Response:
+    def decision(self, number: int, **values: JsonValue) -> http.Response:
         browser_session()
-        try:
-            reply = call_operation(current.env, "release_decision", values | {"number": number}, seconds=45)
-        except OperationsUnavailable:
-            reply = Reply(status=503, body={"error": DECISION_UNAVAILABLE})
+        reply = send_decision(current.env, values | {"number": number})
         body = reply.body if isinstance(reply.body, dict) else {}
-        if "application/json" not in current.httprequest.headers.get("Accept", ""):
-            current.env.cr.rollback()
-            from .client_bar import way_back
-
-            try:
-                review = review_for(current.env, number)
-                back = way_back(review, to) if to is not None else f"/release-reviews/{body.get('review', number)}"
-                if reply.status < HTTPStatus.BAD_REQUEST and back:
-                    return http.Response(status=HTTPStatus.SEE_OTHER, headers={"Location": back, "Cache-Control": "no-store"})
-                return render_review(number, reply=reply, answer=window, to=to)
-            except NotFound:
-                return unavailable_question()
         response = json_response(body, HTTPStatus(reply.status))
         if reply.location:
             response.headers["Location"] = reply.location

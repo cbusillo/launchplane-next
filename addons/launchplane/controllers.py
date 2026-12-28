@@ -113,18 +113,19 @@ def client_home(env: api.Environment) -> str:
     return f"/odoo/{env.ref('launchplane.action_products').sudo()['path']}"
 
 
-def render_answer(template: str, values: dict[str, Any], status: int = HTTPStatus.OK) -> http.Response:
-    home = product_form_path(current.env, values["site"].id)
-    response = request.render(f"launchplane.{template}", values | {"home": home}, status=status)  # pyright: ignore[reportUnknownMemberType]
-    response.headers["Cache-Control"] = "no-store"
-    # A Testing site or a preview shares the Client's browser, so it must not be able to lay its own page over these buttons.
-    response.headers["X-Frame-Options"] = "DENY"
-    return response
+# Under its site, so Odoo's own way back leads there.
+def question_path(product: models.BaseModel, number: int) -> str:
+    action = product.env.ref("launchplane.action_client_questions").sudo()
+    return f"{product_form_path(product.env, product.ids[0])}/{action['path']}/{number}"
 
 
-def unavailable_question() -> http.Response:
-    home = client_home(current.env)
-    return browser_problem("Nothing to answer here", "", HTTPStatus.NOT_FOUND, link=home, label="Your site")
+def open_question(number: int) -> http.Response:
+    env = current.env
+    question = env["launchplane.client.question"].search([("id", "=", number)])
+    if not question and not prefers_html():
+        return json_response({"error": "Review unavailable."}, HTTPStatus.NOT_FOUND)
+    path = question_path(question["product_id"], number) if question else client_home(env)
+    return http.Response(status=HTTPStatus.SEE_OTHER, headers={"Location": path})
 
 
 class Launchplane(http.Controller):

@@ -4,14 +4,12 @@ from typing import Any
 from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 
-from lxml.html import document_fromstring
 from odoo import models
 
 from launchplane.git_host import MergeHost
 from launchplane.record import Stands
 
-from .. import merges
-from ..client_questions import ClientQuestion
+from .. import client_questions, merges
 from ..merges import MergeReceipt
 from ..preview_idle import PreviewReading
 from ..reports import PRELAUNCH, Product
@@ -47,8 +45,8 @@ class TestClientQuestions(ClientBarCase):
         return records(self.env, MergeReceipt).create(asked | values)
 
     def _call(self, model: str, method: str, *args: object, **named: object) -> Any:  # noqa: ANN401 each method answers its own way
-        call = {"model": model, "method": method, "args": args, "kwargs": named}
-        sent = {"jsonrpc": "2.0", "method": "call", "params": call}
+        call: dict[str, Any] = {"model": model, "method": method, "args": args, "kwargs": named}
+        sent: dict[str, Any] = {"jsonrpc": "2.0", "method": "call", "params": call}
         return self.url_open("/web/dataset/call_kw", json=sent).json()  # pyright: ignore[reportUnknownMemberType]
 
     def _site(self, person: models.BaseModel, product: Product | None = None) -> dict[str, list[tuple[str, str]]]:
@@ -116,31 +114,32 @@ class TestClientQuestions(ClientBarCase):
         behind = self._request("testing", BASELINE, stands="waiting", waiting_for="Client")
         self.authenticate(self.client["login"], self.client["login"])  # pyright: ignore[reportUnknownMemberType]
         action = self._call("launchplane.request", "action_review", behind.ids)["result"]
-        self.assertEqual(action["url"], f"/release-reviews/{self.review.id}/testing")
+        self.assertEqual((action["res_model"], action["res_id"]), ("launchplane.client.question", 2 * self.review.ids[0] + 1))
 
-    def _send(self, answer: str, **values: str) -> int:
-        path = f"/change-reviews/{self.change.id}/{answer}"
-        form = document_fromstring(self._open(self.client, path).content).find(".//form")
-        if form is None:
-            raise AssertionError("The card asks nothing.")
-        sent = {str(field.get("name")): field.get("value") for field in form.findall(".//input")}
-        reply = self.url_open(form.get("action"), data=sent | values, allow_redirects=False)  # pyright: ignore[reportUnknownMemberType]
+    def _answer(self, question: int, button: str, reason: str = "") -> dict[str, Any]:
+        self.authenticate(self.client["login"], self.client["login"])  # pyright: ignore[reportUnknownMemberType]
+        opened = self._call("launchplane.client.question", button, [question])["result"]
+        self._call("launchplane.client.answer", "write", [opened["res_id"]], {"reason": reason})
+        reply = self._call("launchplane.client.answer", "action_send", [opened["res_id"]])
         self.env.invalidate_all()
-        return reply.status_code
+        return reply
 
     def test_not_right_needs_the_clients_words_and_can_be_taken_back_on_the_site_page(self) -> None:
-        self.assertEqual(self._send("decline", reason="  "), HTTPStatus.UNPROCESSABLE_ENTITY)
+        question = 2 * self.change.ids[0]
+        self.assertIn("error", self._answer(question, "action_refuse", "  "))
         self.assertFalse(self.change.finished)
-        self.assertEqual(self._send("decline", reason="The total is wrong"), HTTPStatus.SEE_OTHER)
+        self.assertNotIn("error", self._answer(question, "action_refuse", "The total is wrong"))
         self.assertEqual(self.change.declined_because, "The total is wrong")
         shown = self._site(self.client)
         self.assertNotIn((TITLE, ""), shown["site_waiting"])
         self.assertEqual([title for title, _answer in shown["site_answers"]], [TITLE])
         host = Mock(spec=MergeHost, identity=FIXTURE)
         host.change.return_value = CHANGE
-        question = records(self.env, ClientQuestion).search([("change_id", "=", self.change.id)])
         with patch.object(merges, "review_host", return_value=nullcontext(host)):
-            self.assertNotIn("error", self._call("launchplane.client.question", "action_undo", question.ids))
+            undone = self._call("launchplane.client.question", "action_undo", [question])["result"]
+        # Asked again as a new question, which opens in its place.
+        self.assertNotEqual(undone["url"].rpartition("/")[2], str(question))
+        self.assertTrue(undone["url"].startswith(f"/odoo/launchplane-products/{self.product.id}/"))
         self.env.invalidate_all()
         shown = self._site(self.client)
         self.assertIn((TITLE, ""), shown["site_waiting"])
@@ -148,9 +147,18 @@ class TestClientQuestions(ClientBarCase):
         self._ask_change(CHANGE.number, head=LANDED)
         self.assertEqual(self._site(self.client)["site_answers"], [], "An answer they took back returned.")
 
+    def test_a_question_asked_again_elsewhere_still_opens(self) -> None:
+        self.change.write({"declined_by_id": self.client.id, "finished": True})
+        # The new question is saved by another transaction, so this one can't read it.
+        unseen = merges.Result("review_reopened", "", status=HTTPStatus.OK, review=999_999)
+        self.authenticate(self.client["login"], self.client["login"])  # pyright: ignore[reportUnknownMemberType]
+        with patch.object(client_questions, "undo_decline", return_value=unseen):
+            undone = self._call("launchplane.client.question", "action_undo", [2 * self.change.ids[0]])
+        self.assertTrue(undone["result"]["url"].endswith(f"/{2 * 999_999}"), undone)
+
     def test_looks_right_and_accept_stay_on_the_site_page_as_answers(self) -> None:
         with patch.object(merges, "read_preview", return_value=PreviewReading(BUILD)):
-            self.assertEqual(self._send("approve"), HTTPStatus.SEE_OTHER)
+            self.assertNotIn("error", self._answer(2 * self.change.ids[0], "action_agree"))
         self._accept(Stands.WAITING)
         shown = self._site(self.client)
         self.assertEqual(shown["site_waiting"], [])
@@ -163,14 +171,25 @@ class TestClientQuestions(ClientBarCase):
         (row,) = self._call("launchplane.request", "read", released.ids, ["site_note"])["result"]
         self.assertEqual(row["site_note"], "Each part shows which bikes it fits.")
 
-    def test_the_site_name_on_an_answer_leads_to_that_site(self) -> None:
-        second = {"name": "bar-second", "client_id": self.client["partner_id"].id, "responsible_id": self.env.uid}
-        records(self.env, Product).create([second])
-        for path in (f"/change-reviews/{self.change.id}", f"/release-reviews/{self.review.id}"):
-            links = [link.get("href") for link in document_fromstring(self._open(self.client, path).content).iter("a")]
-            self.assertIn(f"/odoo/launchplane-products/{self.product.id}", links)
+    def test_another_client_cannot_answer_or_open_the_pop_up_for_someone_elses_question(self) -> None:
+        self.authenticate(self.other["login"], self.other["login"])  # pyright: ignore[reportUnknownMemberType]
+        question = 2 * self.change.ids[0]
+        for button in ("action_agree", "action_refuse", "action_undo", "action_open"):
+            self.assertIn("error", self._call("launchplane.client.question", button, [question]), button)
+        forged: dict[str, Any] = {"question": question, "kind": "change", "decision": "accept"}
+        window = self._call("launchplane.client.answer", "create", [forged])["result"]
+        self.assertIn("error", self._call("launchplane.client.answer", "action_send", window))
+        self.env.invalidate_all()
+        self.assertFalse(self.change["approved_by_id"] or self.change.finished)
 
-    def test_no_other_site_can_lay_its_page_over_an_answer(self) -> None:
-        for path in (f"/change-reviews/{self.change.id}", f"/change-reviews/{self.change.id}/approve"):
-            self.assertEqual(self._open(self.client, path).headers["X-Frame-Options"], "DENY")
-            self.assertEqual(self._open(self.other, path).status_code, HTTPStatus.NOT_FOUND)
+    def test_an_accepted_release_can_be_rejected_on_its_form_until_it_starts(self) -> None:
+        release = self._accept(Stands.WAITING)
+        question = [2 * self.review.ids[0] + 1]
+        self.authenticate(self.client["login"], self.client["login"])  # pyright: ignore[reportUnknownMemberType]
+
+        def offered() -> bool:
+            return self._call("launchplane.client.question", "read", question, ["can_refuse"])["result"][0]["can_refuse"]
+
+        self.assertTrue(offered())
+        release.stands = Stands.WORKING
+        self.assertFalse(offered())
