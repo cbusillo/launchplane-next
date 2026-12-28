@@ -1957,7 +1957,15 @@ class Lanes:
         answer = self.gate().abandon(web_address, generation)
         return plan.too_late_to_cancel(web_address) if answer.verdict is Verdict.COMMITTED else None
 
-    def retire(self, product: str, lane: str, delete_data_set: str | None = None, witness: Witness = NOBODY) -> RetireResult:
+    def retire(
+        self,
+        product: str,
+        lane: str,
+        delete_data_set: str | None = None,
+        witness: Witness = NOBODY,
+        *,
+        delete_all_data: bool = False,
+    ) -> RetireResult:
         def take(action: Action, by: Witness) -> Event:
             if isinstance(action, steps.DeleteDataSet):
                 by.tell(observed_for_deletion(action.found.data_set), None)
@@ -1966,7 +1974,7 @@ class Lanes:
 
         return settle(
             *self.judging(product, lane, self.description_of(product, witness.generation), Work.RETIRE),
-            lambda judged, done, cancel: plan.decide_retire(judged, delete_data_set, done, cancel),
+            lambda judged, done, cancel: plan.decide_retire(judged, delete_data_set, done, cancel, delete_all_data=delete_all_data),
             take,
             witness,
         )

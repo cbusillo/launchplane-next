@@ -772,6 +772,23 @@ def test_a_retire_stops_background_services_first_and_deletes_the_named_data_set
     assert kept.answer.kept_data_sets == ["d1", "d2"]
 
 
+def test_a_closed_preview_loses_all_its_data_except_what_was_set_aside_or_has_a_part_twice() -> None:
+    copy = data_set_named("d2").model_copy(update={"copy_of": "d1"})
+    kept = (
+        data_set_named("d3").model_copy(update={"set_aside": "kept"}),
+        data_set_named("d4", databases=("database-a", "database-b")),
+    )
+
+    def step(*data_sets: DataSet) -> Action | Done[RetireResult] | Stop:
+        judged = Given((), data_sets=(*data_sets, *kept)).judged(Work.RETIRE)
+        return cast("Action | Done[RetireResult] | Stop", decide_retire(judged, None, (), delete_all_data=True))
+
+    assert step(D1, copy) == DeleteDataSet(copy, automatic=True)
+    assert step(D1) == DeleteDataSet(D1, automatic=True)
+    finished = step()
+    assert isinstance(finished, Done) and finished.answer.kept_data_sets == ["d3", "d4"]
+
+
 def test_a_routes_file_launchplane_did_not_write_is_that_lanes_fault_and_stops_its_move() -> None:
     proxy = Given((OLD,), ("old", None)).proxy()
     proxy.unread[WEB_ADDRESS] = NOT_LAUNCHPLANES_ROUTE

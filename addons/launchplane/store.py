@@ -726,6 +726,11 @@ class RequestStore:
             row = records(env, MoveRequest).search([("generation", "=", generation)], limit=1)
             return bool(row.saved_release_changes)
 
+    def is_closed_preview(self, generation: str) -> bool:
+        with self.transaction() as env:
+            row = records(env, MoveRequest).search([("generation", "=", generation), ("work", "=", Work.RETIRE)], limit=1)
+            return bool(row and PREVIEW.fullmatch(str(row.lane)) and automatic_request(row))
+
     def passed_on_testing(self, name: str, generation: str) -> bool:
         from .release_reviews import completed
 
