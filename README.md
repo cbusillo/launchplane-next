@@ -457,7 +457,7 @@ Launchplane uses Gitleaks to check every question, every message on a question, 
 - **Lane:** one place a product runs. There are three kinds.
   - **Production:** the lane where the Client runs the business once the product is Live.
   - **Testing:** always up, except while a bot hands testing to its next build ([decision 12](#decisions-for-the-rebuild)). It is built from production's data, with private details removed and keys for outside services removed or replaced with testing keys.
-  - **Preview:** a short-lived lane serving one pull request's own build. Include a plain note about what changed so the Client knows what to check. The preview clones data from testing, shares unchanged data and pauses when idle.
+  - **Preview:** a short-lived lane serving one pull request's own build. Include a plain note about what changed so the Client knows what to check. The preview clones data from testing, shares unchanged data and [sleeps when its server needs the room](docs/maintenance.md#sleeping-previews).
 - **Web address:** what a person types to reach a lane, such as `testing.cellmechanic.com`. A lane has one. The proxy sends visits for it to one lane instance.
 - **Data set:** a lane's database server, its data and its files. Each product keeps its database in its own LXC.
 - **Lane instance:** a build running against one data set. A lane normally has one. During a release it briefly has two, except for [single-instance products](#decisions-for-the-rebuild).

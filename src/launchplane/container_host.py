@@ -14,7 +14,7 @@ from functools import partial
 from http import HTTPStatus
 from pathlib import Path, PurePosixPath
 from threading import Lock
-from typing import Any, Final, Literal
+from typing import Any, Final, Literal, NamedTuple
 from uuid import NAMESPACE_OID, uuid5
 
 import docker
@@ -404,6 +404,22 @@ def odoo_bundle_root() -> Path:
     return Path(os.getenv("LAUNCHPLANE_ODOO_SETTINGS_DIR", "/run/launchplane/odoo-private-settings")).resolve()
 
 
+class PreviewRoom(NamedTuple):
+    free: int
+    sites: dict[tuple[str, str], int]
+    # What each running preview holds, and since when it runs.
+    awake: dict[tuple[str, str], tuple[int, datetime]]
+
+
+def lane_of(container: Container) -> tuple[str, str] | None:
+    product, lane = (container.labels.get(label) for label in (PRODUCT_LABEL, LANE_LABEL))
+    return (product, lane) if product and lane else None
+
+
+def is_web(container: Container) -> bool:
+    return container.labels.get(PART_LABEL, "web") == "web"
+
+
 def visible_log_tail(container: Container, *, lines: int = LOG_TAIL_LINES) -> str:
     if container.labels.get(ODOO_PRIVATE_VOLUME):
         return ""
@@ -546,14 +562,39 @@ class ContainerHost:
     def room_left(self, replacing: str) -> Limit:
         return unclaimed(*self.deployment_capacity(replacing))
 
+    # Another site's next version starts beside the one that serves, so what each of them holds is kept free once more.
+    def room_for_previews(self) -> PreviewRoom:
+        with attempting("Reading the room on the server", self.address):
+            room, used = self.container_use()
+            marked: list[Container] = self.client.containers.list(all=True, ignore_removed=True, filters={"label": PRODUCT_LABEL})
+        sites: dict[Lane, int] = {}
+        awake: dict[Lane, tuple[int, datetime]] = {}
+        for container, (limit, _) in used:
+            lane = lane_of(container)
+            if lane and PREVIEW.fullmatch(lane[1]):
+                started = datetime.fromisoformat(container.attrs["State"]["StartedAt"])
+                held, earlier = awake.get(lane, (0, started))
+                awake[lane] = held + limit.memory, max(earlier, started)
+            elif lane:
+                sites[lane] = sites.get(lane, 0) + limit.memory
+        webs = [each for each in marked if (lane := lane_of(each)) and not PREVIEW.fullmatch(lane[1]) and is_web(each)]
+        if {lane_of(each) for each in webs} - {lane_of(each) for each, _ in used if is_web(each)}:
+            raise ContainerHostError("A site on this server is stopped, so the room it needs is not known.")
+        free = unclaimed(room, [limit for _, limit in used]).memory - sum(sites.values())
+        return PreviewRoom(free, sites, awake)
+
     def deployment_capacity(self, replacing: str | None = None) -> tuple[Limit, list[tuple[Limit, bool]]]:
+        room, used = self.container_use(replacing)
+        return room, [limit for _, limit in used]
+
+    def container_use(self, replacing: str | None = None) -> tuple[Limit, list[tuple[Container, tuple[Limit, bool]]]]:
         with attempting("Reading deployment capacity", self.address):
             host = HostCapacity.model_validate(self.system_information())
-            containers = self.client.containers.list(ignore_removed=True)
+            listed: list[Container] = self.client.containers.list(ignore_removed=True)
+            containers = [item for item in listed if item.id != replacing]
             with ThreadPoolExecutor(max_workers=DATABASE_CHECKS_AT_ONCE) as readers:
-                use = partial(charged_for, host)
-                observed = list(readers.map(use, (item for item in containers if item.id != replacing)))
-        return room_after_reserve(host.cpu_count * MILLICPU, host.memory), observed
+                observed = list(readers.map(partial(charged_for, host), containers))
+        return room_after_reserve(host.cpu_count * MILLICPU, host.memory), list(zip(containers, observed, strict=True))
 
     def observed_sizing(self, names: Collection[str]) -> dict[str, Limit | None]:
         with attempting("Checking container sizing", self.address):
@@ -2045,6 +2086,11 @@ class ContainerHost:
         with attempting(f"Reading which lane {container} says it is on", self.address):
             details = checked(DOCKER_CONTAINER_DETAILS, self.describe(container), f"description of {container}")
         return variable_value(details.config.environment or [], SITE_LANE_VARIABLE)
+
+    def read_log_since(self, container: str, since: datetime) -> str:
+        with attempting(f"Reading the log of {container}", self.address):
+            found = self.find_container(container)
+            return found.logs(since=since).decode(errors="replace") if found is not None else ""
 
     def read_log_tail(self, container: str, *, lines: int = LOG_TAIL_LINES) -> str:
         with attempting(f"Reading the log of {container}", self.address):
