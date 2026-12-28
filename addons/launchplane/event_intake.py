@@ -389,8 +389,8 @@ def has_changed_sleep(env: api.Environment, product: int) -> bool:
 
 # Launchplane does not follow an archived site, so one that was just edited may have come back.
 def was_just_edited(product: Product) -> bool:
-    edited = cast(datetime, product["write_date"])
-    return edited > datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=2 * TESTING_INTERVAL)
+    since = datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=2 * TESTING_INTERVAL)
+    return bool(product.exists()) and cast(datetime, product["write_date"]) > since
 
 
 def keep_testing_newest(registry: Registry, stopped: Event, *, previews: bool = False) -> None:

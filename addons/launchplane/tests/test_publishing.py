@@ -848,7 +848,7 @@ class TestPublishing(TransactionCase):
 
     def _edited_long_ago(self) -> None:
         self.env.flush_all()
-        self.env.cr.execute("UPDATE launchplane_product SET write_date = write_date - interval '1 hour'")
+        self.env.cr.execute("UPDATE launchplane_product SET write_date = write_date - interval '1 hour'")  # pyright: ignore[reportUnknownMemberType]
         self.env.invalidate_all()
 
     def test_a_site_that_comes_back_from_the_archive_is_looked_at_without_waiting_for_an_event(self) -> None:
@@ -906,3 +906,4 @@ class TestPublishing(TransactionCase):
             gone.unlink()
             event_intake.follow_main(self.env.registry, number)
             event_intake.keep_refusal(self.env.registry, number, "GitHub did not answer.")
+            self.assertFalse(event_intake.was_just_edited(self.products.browse(number)))
