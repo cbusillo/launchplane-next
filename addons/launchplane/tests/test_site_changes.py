@@ -62,28 +62,28 @@ class TestSiteChanges(MergeFixture):
         client = self._assign_client()
         name = self.product["client_id"].display_name
         row = self._row()
-        self.assertEqual((row.title, row.status), ("Order totals include shipping.", "not_asked"))
+        self.assertEqual((row.title, row.status), ("Order totals include shipping.", "ready_to_show"))
         self.assertEqual((row.who, row.can_ask, row.can_ask_again, row.can_merge), ("You", True, False, False))
         with patch.object(merges, "read_preview", return_value=PreviewReading(BUILD)):
             self.assertEqual(row.action_ask()["params"]["message"], f"{name} is asked.")
             self.assertEqual(row.action_ask()["params"]["message"], f"{name} is already asked.")
             review = self.receipts.search([("change", "=", CHANGE.number)], order="id desc", limit=1)
-            self.assertEqual(self._shown(), ("asked", name, True, False))
+            self.assertEqual(self._shown(), ("with_client", name, True, False))
             self._decide(client, review, approve=False)
             self.assertEqual(self._shown(), ("declined", "An agent", False, False))
             self.host.open_changes.return_value = [replace(OPENED, head=LANDED)]
-            self.assertEqual(self._shown(), ("changed", "You", True, False))
+            self.assertEqual(self._shown(), ("ready_to_show", "You", True, False))
             self.assertIn("declined", self._row().detail)
             self.host.open_changes.return_value = [OPENED]
             self.assertEqual(self._row().action_ask()["params"]["message"], f"{name} said it isn't right.")
             self._decide(client, self._open_review())
             self.host.open_changes.return_value = [replace(OPENED, head=LANDED)]
-            self.assertEqual(self._shown(), ("changed", "You", True, True))
+            self.assertEqual(self._shown(), ("ready_to_show", "You", True, True))
             self.assertIn("an earlier version", self._row().detail)
             self.host.open_changes.return_value = [OPENED]
         self.assertEqual(self._shown(), ("approved", "You", False, True))
         self.host.change.return_value = replace(CHANGE, readiness=MergeReadiness.BEHIND)
-        self.assertEqual(self._shown(), ("behind", "An agent", False, False))
+        self.assertEqual(self._shown(), ("in_progress", "An agent", False, False))
         self.assertIn(f"{name} said it looks right.", self._row().detail)
 
     def test_a_note_that_cannot_be_read_does_not_stop_the_question(self) -> None:
@@ -98,7 +98,7 @@ class TestSiteChanges(MergeFixture):
         self.host.change.return_value = replace(CHANGE, readiness=MergeReadiness.REQUIREMENTS)
         self.host.checks_passed.return_value = False
         row = self._row()
-        self.assertEqual((row.status, row.who, row.can_ask), ("checks", "CI or an agent", False))
+        self.assertEqual((row.status, row.who, row.can_ask), ("in_progress", "CI or an agent", False))
         action = row.action_ask()
         self.assertEqual((action or {})["target"], "new")
         self.assertIn(row.who, str(row.blocked))
@@ -109,7 +109,7 @@ class TestSiteChanges(MergeFixture):
         self.host.open_changes.return_value = [replace(OPENED, body="## Client test notes\n\nNothing for the Client to test.")]
         row = self._row()
         self.assertEqual(row.title, OPENED.title)
-        self.assertEqual((row.status, row.can_ask, row.can_merge), ("ready", False, True))
+        self.assertEqual((row.status, row.can_ask, row.can_merge), ("ready_to_merge", False, True))
         row.action_merge()
         self.assertEqual((row.blocked, row.asks_reason, row.ready_head), (False, True, HEAD))
         window = row.with_context(head=row.ready_head)
@@ -152,7 +152,7 @@ class TestSiteChanges(MergeFixture):
         self._assign_client()
         name = self.product["client_id"].display_name
         self._press_while_the_preview_starts()
-        self.assertEqual(self._shown(), ("starting", "Launchplane", False, False))
+        self.assertEqual(self._shown(), ("preparing", "Launchplane", False, False))
         self.assertIn(name, self._row().detail)
         with patch.object(merges, "read_preview", return_value=PreviewReading("")):
             self._work()
@@ -161,7 +161,7 @@ class TestSiteChanges(MergeFixture):
         with patch.object(merges, "read_preview", return_value=PreviewReading(BUILD)):
             self._work()
         self.host.checks_passed.assert_called()
-        self.assertEqual(self._shown(), ("asked", name, True, False))
+        self.assertEqual(self._shown(), ("with_client", name, True, False))
         self.assertFalse(records(self.env, client_asks.ClientAsk).search_count([]))
 
     def test_a_waiting_ask_ends_for_a_newer_version_a_new_client_or_a_person_who_may_no_longer_ask(self) -> None:
@@ -172,14 +172,14 @@ class TestSiteChanges(MergeFixture):
         self.host.change.return_value = replace(CHANGE, head=LANDED)
         with ready:
             self._work()
-        self.assertEqual(self._shown()[:3], ("changed", "You", True))
+        self.assertEqual(self._shown()[:3], ("ready_to_show", "You", True))
         self.host.change.return_value = CHANGE
         self._press_while_the_preview_starts()
         other = review_client(self.env, "second-client")
         self.product.write({"client_id": other["partner_id"].id})
         with ready:
             self._work()
-        self.assertEqual(self._shown()[:3], ("not_asked", "You", True))
+        self.assertEqual(self._shown()[:3], ("ready_to_show", "You", True))
         self.assertIn(client_asks.NEW_CLIENT, self._row().detail)
         self._press_while_the_preview_starts()
         asks.search([]).write({"actor_id": other.ids[0]})
@@ -198,15 +198,15 @@ class TestSiteChanges(MergeFixture):
 
     def test_a_cancelled_or_failed_start_says_so_and_the_next_press_starts_it_again(self) -> None:
         self._assign_client()
-        for stands, status, reason in (
-            (Stands.FAILED, "preview_failed", merges.PREVIEW_FAILED),
-            (Stands.CANCELLED, "not_asked", merges.PREVIEW_CANCELLED),
+        for stands, status, who, reason in (
+            (Stands.FAILED, "in_progress", "An agent", merges.PREVIEW_FAILED),
+            (Stands.CANCELLED, "ready_to_show", "You", merges.PREVIEW_CANCELLED),
         ):
             self._press_while_the_preview_starts()
             ended = self._end_preview_start(stands)
             with patch.object(merges, "read_preview", return_value=PreviewReading("")):
                 self._work()
-            self.assertEqual(self._shown()[:3], (status, "You", True))
+            self.assertEqual(self._shown()[:3], (status, who, True))
             self.assertIn(reason, self._row().detail)
             self._press_while_the_preview_starts() if stands == Stands.FAILED else None
         accepted = SimpleNamespace(status_code=HTTPStatus.ACCEPTED)
@@ -216,7 +216,7 @@ class TestSiteChanges(MergeFixture):
         self.assertEqual((asked.lane, asked.run, key), (ended.lane, 1, f"restart-preview:{ended.id}"))
         with patch.object(merges, "read_preview", return_value=PreviewReading("")):
             self._work()
-        self.assertEqual(self._shown()[0], "starting")
+        self.assertEqual(self._shown()[0], "preparing")
 
     def test_a_start_already_under_way_at_the_press_still_ends_the_ask_when_it_is_cancelled(self) -> None:
         self._assign_client()
@@ -225,7 +225,7 @@ class TestSiteChanges(MergeFixture):
         start.write({"stands": Stands.CANCELLED})
         with patch.object(merges, "read_preview", return_value=PreviewReading("")):
             self._work()
-        self.assertEqual(self._shown()[0], "not_asked")
+        self.assertEqual(self._shown()[0], "ready_to_show")
         self.assertIn(merges.PREVIEW_CANCELLED, self._row().detail)
 
     def test_an_ask_kept_before_the_preview_could_start_requests_the_start_later_and_only_once(self) -> None:
@@ -233,7 +233,7 @@ class TestSiteChanges(MergeFixture):
         row = self._row()
         with patch.object(merges, "read_preview", return_value=PreviewReading(None)):
             self.assertIsNone(row.action_ask())
-        self.assertEqual(self._shown()[0], "waiting")
+        self.assertEqual(self._shown()[0], "preparing")
         with (
             patch.object(merges, "read_preview", return_value=PreviewReading("")),
             patch.object(merges, "keep_wake", return_value=True) as wake,
@@ -250,9 +250,9 @@ class TestSiteChanges(MergeFixture):
             ),
         ):
             self._work()
-            self.assertEqual(self._shown()[0], "waiting")
+            self.assertEqual(self._shown()[0], "preparing")
             self._work()
-        self.assertEqual(self._shown()[0], "starting")
+        self.assertEqual(self._shown()[0], "preparing")
 
     def test_a_decline_given_while_the_ask_is_prepared_stands(self) -> None:
         client = self._assign_client()
@@ -272,7 +272,8 @@ class TestSiteChanges(MergeFixture):
         self._assign_client()
         with patch.object(site_changes, "lane_host", return_value=None):
             row = self._row()
-            self.assertEqual((row.status, row.can_ask), ("no_server", True))
+            self.assertEqual((row.status, row.can_ask), ("ready_to_show", True))
+            self.assertIn("Choose a server", row.detail)
             self.assertEqual((row.action_ask() or {})["target"], "new")
         self.assertTrue(row.blocked and row.needs_server)
         row.host_id = self.env["launchplane.host"].new({"name": "spare"})
@@ -282,14 +283,44 @@ class TestSiteChanges(MergeFixture):
         ):
             self.assertIsNone(row.action_assign_server())
         assign.assert_called_once()
-        self.assertEqual(self._shown()[0], "starting")
+        self.assertEqual(self._shown()[0], "preparing")
+
+    def test_a_reason_nobody_has_seen_before_follows_who_acts_next(self) -> None:
+        self._assign_client()
+        for actor, shown in (
+            ("Administrator", ("stuck", "You")),
+            ("Change author", ("in_progress", "An agent")),
+            ("CI", ("in_progress", "CI")),
+            ("Reviewer", ("in_progress", "Reviewer")),
+            ("Git host", ("in_progress", "GitHub")),
+        ):
+            with patch.object(site_changes, "check_readiness", return_value=merges.waiting("Something new.", actor)):
+                self.assertEqual(self._shown()[:2], shown)
+                self.assertIn("Something new.", self._row().detail)
+
+    def test_a_kept_ask_waits_for_you_only_when_the_worker_has_stopped_and_you_can_act(self) -> None:
+        self._assign_client()
+        self._press_while_the_preview_starts()
+        ask = records(self.env, client_asks.ClientAsk).search([])
+        for reason, actor, stopped, shown in (
+            ("Something new.", "Administrator", False, ("preparing", "Launchplane")),
+            (merges.HOST_CHECKING, "Git host", False, ("in_progress", "GitHub")),
+            ("Something new.", "Administrator", True, ("stuck", "You")),
+            ("Something new.", "Change author", True, ("in_progress", "An agent")),
+            (merges.BUILD_WAIT, "CI", True, ("in_progress", "CI")),
+            (merges.CHECKS_WAIT, "CI or change author", True, ("ready_to_show", "You")),
+            (merges.QUESTION_CHANGED, "Administrator", True, ("ready_to_show", "You")),
+            (merges.NEEDS_SERVER, "Administrator", True, ("ready_to_show", "You")),
+        ):
+            ask.write({"reason": reason, "next_actor": actor, "stopped": stopped})
+            self.assertEqual(self._shown()[:2], shown, (reason, actor, stopped))
 
     def test_a_site_without_the_merge_app_still_lists_its_changes(self) -> None:
         self._assign_client()
         with patch.object(site_changes, "merge_host", side_effect=NoMergeKey):
-            self.assertEqual(self._shown(), ("not_asked", "You", True, False))
+            self.assertEqual(self._shown(), ("ready_to_show", "You", True, False))
             self.reader.change.return_value = replace(CHANGE, readiness=MergeReadiness.BEHIND)
-            self.assertEqual(self._shown()[0], "blocked")
+            self.assertEqual(self._shown()[0], "stuck")
             self.assertIn("can't read this change's checks", self._row().detail)
         self.reader.checks_passed.assert_not_called()
 
@@ -301,7 +332,7 @@ class TestSiteChanges(MergeFixture):
             "port": 8787,
         }
         status, who, can_ask, can_merge = self._shown()
-        self.assertEqual(status, "blocked")
+        self.assertEqual(status, "stuck")
         self.assertIn("no preview for a Client to review", self._row().detail)
         self.assertEqual((who, can_ask, can_merge), ("You", False, False))
 

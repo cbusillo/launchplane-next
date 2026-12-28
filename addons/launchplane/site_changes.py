@@ -25,6 +25,7 @@ from launchplane.secret_boundary import JsonValue
 from .client_asks import NEW_CLIENT, ClientAsk, ended_start, find_ask, is_answered, keep_ask
 from .hosts import lane_host
 from .merges import (
+    ASK_REFUSED,
     BEHIND,
     BUILD_WAIT,
     CHECKS_PENDING,
@@ -37,8 +38,8 @@ from .merges import (
     NEWER_VERSION,
     NO_SERVER,
     PREVIEW_CANCELLED,
-    PREVIEW_FAILED,
-    PREVIEW_STARTING,
+    PRODUCT_CHANGED,
+    QUESTION_CHANGED,
     REASON_LIMIT,
     REVIEW_WAIT,
     MergeReceipt,
@@ -73,44 +74,35 @@ NEXT = {
     "Change author": "An agent",
     "CI or change author": "CI or an agent",
     "Git host": "GitHub",
+    "Preview worker": "Launchplane",
 }
 STATES = [
-    ("not_asked", "Not asked"),
-    ("asked", "Asked"),
+    ("in_progress", "In progress"),
+    ("stuck", "Stuck"),
+    ("ready_to_show", "Ready to show"),
+    ("preparing", "Preparing"),
+    ("with_client", "With Client"),
     ("approved", "Approved"),
     ("declined", "Declined"),
-    ("changed", "Changed"),
-    ("starting", "Starting"),
-    ("waiting", "Waiting"),
-    ("no_server", "No server"),
-    ("preview_failed", "Preview failed"),
-    ("checks", "Checks"),
-    ("review", "Review"),
-    ("conflict", "Conflict"),
-    ("behind", "Behind"),
-    ("draft", "Draft"),
-    ("ready", "Ready"),
-    ("blocked", "Blocked"),
+    ("ready_to_merge", "Ready to merge"),
 ]
 DRAFT = "Still a draft."
-# The label and the plain words for a reason. One that isn't here is Blocked and shows as the API gives it.
 REASONS = {
-    DRAFT: ("draft", "It isn't finished."),
-    CHECKS_WAIT: ("checks", "The checks haven't all passed."),
-    CHECKS_PENDING: ("checks", "The checks haven't all passed."),
-    HOST_CHECKING: ("checks", "GitHub is still checking it."),
-    REVIEW_WAIT: ("review", "It needs a review on GitHub."),
-    CONFLICTS: ("conflict", "It clashes with another change."),
-    BEHIND: ("behind", "It has to be updated first."),
-    BUILD_WAIT: ("blocked", "It has no verified build yet."),
-    NEWER_HEAD: ("changed", "It changed, so press Merge again."),
-    NEEDS_SERVER: ("no_server", "Choose a server for the preview."),
-    PREVIEW_STARTING: ("starting", PREVIEW_STARTING),
-    PREVIEW_CANCELLED: ("not_asked", PREVIEW_CANCELLED),
-    PREVIEW_FAILED: ("preview_failed", PREVIEW_FAILED),
-    NEWER_VERSION: ("changed", NEWER_VERSION),
-    NEW_CLIENT: ("not_asked", NEW_CLIENT),
+    DRAFT: "It isn't finished.",
+    CHECKS_WAIT: "The checks haven't all passed.",
+    CHECKS_PENDING: "The checks haven't all passed.",
+    HOST_CHECKING: "GitHub is still checking it.",
+    REVIEW_WAIT: "It needs a review on GitHub.",
+    CONFLICTS: "It clashes with another change.",
+    BEHIND: "It has to be updated first.",
+    BUILD_WAIT: "It has no verified build yet.",
+    NEWER_HEAD: "It changed, so press Merge again.",
+    NEEDS_SERVER: "Choose a server for the preview.",
 }
+# An ask that stopped for one of these goes on with another press.
+ASK_AGAIN = (NEEDS_SERVER, PREVIEW_CANCELLED, NEWER_VERSION, NEW_CLIENT, PRODUCT_CHANGED, QUESTION_CHANGED, ASK_REFUSED.reason)
+# The list reads these for itself, so an ask that stopped for one can go on once the list finds nothing in the way.
+READ_AGAIN = (CHECKS_WAIT, CHECKS_PENDING, CONFLICTS, REVIEW_WAIT)
 UNREAD = "Couldn't read the changes. Trying again."
 
 
@@ -205,8 +197,13 @@ def read_open_changes(env: api.Environment, arguments: dict[str, JsonValue]) -> 
     return Reply(status=HTTPStatus.OK, body=LISTING.dump_python(listing, mode="json"))
 
 
+# Only what waits for the person reading is Stuck, whatever the reason.
+def waiting_state(who: str) -> str:
+    return {"You": "stuck", "Launchplane": "preparing"}.get(who, "in_progress")
+
+
 def explain(result: Result) -> str:
-    _, words = REASONS.get(result.reason, ("", result.reason))
+    words = REASONS.get(result.reason, result.reason)
     who = NEXT.get(result.next_actor, result.next_actor)
     return words if who in ("", "You") or result.reason == NEWER_HEAD else f"{words} Next: {who}."
 
@@ -265,34 +262,40 @@ class SiteChange(models.TransientModel):
         if same and is_current_decline(review):
             return "declined", "An agent", f"{client} said it isn't right."
         if internal:
-            state, who, answer = "ready", "You", ""
+            state, who, answer = "ready_to_merge", "You", ""
         elif approved and (same or not ask):
-            state, who = "approved" if same else "changed", "You"
+            state, who = "approved" if same else "ready_to_show", "You"
             answer = f"{client} said {'it' if same else 'an earlier version'} looks right."
         elif ask:
             state, who, answer = self._describe_ask(ask, client)
         elif not review or (review.finished and not review["declined_by_id"]):
-            state, who, answer = "not_asked" if self._has_server() else "no_server", "You", ""
+            state, who = "ready_to_show", "You"
+            answer = "Not asked yet." if self.wait or self._has_server() else f"Not asked yet. {REASONS[NEEDS_SERVER]}"
         elif same:
-            state, who, answer = "asked", client, ""
+            state, who, answer = "with_client", client, ""
         else:
-            state, who = "changed", "You"
+            state, who = "ready_to_show", "You"
             answer = f"{client} {'declined' if review['declined_by_id'] else 'was asked about'} an earlier version."
         if not self.wait:
             return state, who, answer
         # What stands in the way never hides what the Client was asked or said.
-        said = f"{client} was asked." if state == "asked" else answer
-        state, words = REASONS.get(str(self.wait), ("blocked", str(self.wait)))
-        return state, NEXT.get(str(self.next_actor), str(self.next_actor)), words if internal else f"{said} {words}".strip()
+        said = f"{client} was asked." if state == "with_client" else answer
+        words, who = REASONS.get(str(self.wait), str(self.wait)), NEXT.get(str(self.next_actor), str(self.next_actor))
+        return waiting_state(who), who, words if internal else f"{said} {words}".strip()
 
     def _describe_ask(self, ask: ClientAsk, client: str) -> tuple[str, str, str]:
-        if ask.head != self.head:
-            return "changed", "You", NEWER_VERSION
-        if ask.stopped:
-            state, words = REASONS.get(str(ask.reason), ("not_asked", str(ask.reason)))
-            return state, "You", words
-        state, words = REASONS.get(str(ask.reason), ("waiting", str(ask.reason)))
-        return state, NEXT.get(str(ask.next_actor), "Launchplane"), f"{words} {client} is asked when it's ready."
+        reason = str(ask.reason) if ask.head == self.head else NEWER_VERSION
+        actor = str(ask.next_actor or "Administrator")
+        words, who = REASONS.get(reason, reason), NEXT.get(actor, actor)
+        if reason in ASK_AGAIN:
+            return "ready_to_show", "You", words
+        if not ask.stopped:
+            # The worker tries again by itself, whoever the reason names.
+            who = "GitHub" if who == "GitHub" else "Launchplane"
+            return waiting_state(who), who, f"{words} {client} is asked when it's ready."
+        if reason in READ_AGAIN:
+            return "ready_to_show", "You", "Not asked yet."
+        return waiting_state(who), who, words
 
     def _has_server(self) -> bool:
         try:

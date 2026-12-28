@@ -134,6 +134,8 @@ HOST_CHECKING = "The git host is still checking mergeability."
 BUILD_WAIT = "Waiting for a verified build of this change."
 NEEDS_SERVER = "This change's preview has no server."
 NEWER_VERSION = "The change got a newer version."
+PRODUCT_CHANGED = "The product or its Client changed. Prepare the preview again."
+QUESTION_CHANGED = "The review changed. Refresh the change before asking again."
 NEWER_HEAD = "Changed head. Open the current change before merging."
 
 
@@ -296,10 +298,10 @@ def record_client_review(
         return wait
     row, current_source = change_source(env, str(product.name), internal=False)
     if (row.id, row["client_id"].id, current_source) != (product.id, product["client_id"].id, source):
-        return waiting("The product or its Client changed. Prepare the preview again.")
+        return waiting(PRODUCT_CHANGED)
     review = current_review(env, row, change.number, repository)
     if review != existing or (review.finished and was_open):
-        return waiting("The review changed. Refresh the change before asking again.")
+        return waiting(QUESTION_CHANGED)
     if review and not review.finished:
         if (review["product_id"], review["client_id"]) == (row, row["client_id"]) and unchanged:
             if review["approved_by_id"]:
@@ -381,7 +383,7 @@ def follow_start(
     ours = last.work == Work.END_MAINTENANCE or starts_build(last, publication)
     if ours and last.ids[0] != pending.ended:
         if last.stands in (Stands.CANCELLED, Stands.FAILED):
-            return waiting(PREVIEW_CANCELLED if last.stands == Stands.CANCELLED else PREVIEW_FAILED)
+            return waiting(PREVIEW_CANCELLED) if last.stands == Stands.CANCELLED else waiting(PREVIEW_FAILED, "Change author")
         return waiting(ROOM_WAIT if waits_for_room(last) else PREVIEW_STARTING, "Preview worker")
     held = wake_reason(env, source.repository)
     if held == f"Waiting for a readable host for {lane}.":
