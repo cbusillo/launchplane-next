@@ -3,6 +3,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Final, Literal
 from urllib.parse import urlsplit
 
+from launchplane.control_roles import BACKGROUND_ROLES, control_background_name
 from launchplane.gate import Answer as GateAnswer
 from launchplane.instance import (
     DEFAULT_HTTP_PORT,
@@ -549,6 +550,8 @@ def in_service(move: Move) -> Action | Stop | None:
 # The background service of the instance that serves: started where the product has one, watched while it comes up,
 # and replaced when it is anything else that is wrong.
 def background_service_step(judged: Judgement, start: StartBackgroundService, done: tuple[Event, ...]) -> Action | Stop | None:
+    if judged.control_roles is not None:
+        return control_background_step(judged, start, done)
     own = next((part for part in judged.lane.background_services if part.instance == start.instance), None)
     name = background_service_container_of(start.instance)
     for event in done:
@@ -561,16 +564,35 @@ def background_service_step(judged: Judgement, start: StartBackgroundService, do
         return Stop(f"Production scheduled jobs could not start. {event.report}")
     if own is None:
         return start if start.command else None
-    kinds = {finding.kind for finding in judged.about({own.container})}
+    return check_background_service(judged, own, started=start in done)
+
+
+def control_background_step(judged: Judgement, start: StartBackgroundService, done: tuple[Event, ...]) -> Action | Stop | None:
+    names = [control_background_name(start.instance, role) for role in BACKGROUND_ROLES]
+    for event in done:
+        if isinstance(event, BackgroundServiceRefused) and event.container in names:
+            return Stop(event.report)
+    by_name = {part.container: part for part in judged.lane.background_services if part.instance == start.instance}
+    for name in names:
+        part = by_name.get(name)
+        if part is None:
+            return start
+        if step := check_background_service(judged, part, started=start in done):
+            return step
+    return None
+
+
+def check_background_service(judged: Judgement, part: RunningBackgroundService, *, started: bool) -> Action | None:
+    kinds = {finding.kind for finding in judged.about({part.container})}
     if not kinds:
         return None
-    watched = kinds == {Kind.UNSTEADY} or (kinds <= WATCHED and start in done)
-    return AwaitBackgroundService(own.container) if watched else Retire(own.container)
+    watched = kinds == {Kind.UNSTEADY} or (kinds <= WATCHED and started)
+    return AwaitBackgroundService(part.container) if watched else Retire(part.container)
 
 
 def jobs_require_service(move: Move, serving: RunningInstance) -> bool:
     # Adoption can only reopen the same site. Its jobs stop with it even after an interrupted start.
-    if (move.first_production and move.placed_data) or not move.product.has_production_jobs(move.lane.lane):
+    if (move.first_production and move.placed_data) or not move.judged.requires_production_services(move.product):
         return False
     name = background_service_container_of(serving.container)
     return (
@@ -635,7 +657,7 @@ def finish(move: Move, serving: RunningInstance) -> Step[MoveResult] | CannotPut
     )
     step = background_service_step(judged, start, done)
     if isinstance(step, Stop):
-        if move.gate.verdict is Verdict.COMMITTED and not move.product.has_production_jobs(move.lane.lane):
+        if move.gate.verdict is Verdict.COMMITTED and not judged.requires_production_services(move.product):
             return Stop(f"The background service did not stay up: {step.reason}")
         return old_part_step(move, serving.container) or Done(
             move.answer(outcome=Outcome.BACKGROUND_SERVICE_FAILED, error=step.reason)
@@ -962,7 +984,13 @@ def decide_move(move: Move, cancel: Cancel | None = None) -> Step[MoveResult] | 
 
 # Once a cancel was asked, a data set named for deleting is kept, also where the rest is too late to put back.
 def decide_retire(
-    judged: Judgement, delete_data_set: str | None, done: tuple[Event, ...], cancel: Cancel | None = None, *, prelaunch: bool = False
+    judged: Judgement,
+    delete_data_set: str | None,
+    done: tuple[Event, ...],
+    cancel: Cancel | None = None,
+    *,
+    prelaunch: bool = False,
+    delete_all_data: bool = False,
 ) -> Step[RetireResult] | StepBack:
     if (unread := unread_route(judged.lane, "retired", done)) is not None:
         return unread
@@ -971,7 +999,25 @@ def decide_retire(
     named = judged.lane.data_set(delete_data_set)
     if named and judged.lane.keeps_data(named):
         return Stop(f"The data set {named.data_set} is set aside and kept. This request leaves the lane in place.")
-    return retire_step(judged, None if cancel else delete_data_set, done, prelaunch=prelaunch)
+    if cancel:
+        delete_data_set, delete_all_data = None, False
+    return retire_step(judged, delete_data_set, done, prelaunch=prelaunch, delete_all_data=delete_all_data)
+
+
+# A copy goes before what it was copied from. Data set aside, or with a part twice, stays for a person.
+def deletable_data(judged: Judgement) -> DataSet | None:
+    data_sets = judged.lane.data_sets
+    copied = {found.copy_of for found in data_sets if found.copy_of != found.data_set}
+    return next(
+        (
+            found
+            for found in data_sets
+            if found.data_set not in copied
+            and not judged.lane.keeps_data(found)
+            and not any(finding.kind == Kind.DOUBLED for finding in judged.about(subjects_of(found)))
+        ),
+        None,
+    )
 
 
 # The first thing a retire changes is the route, and nothing it removes after that can be put back.
@@ -1015,7 +1061,23 @@ def retire_data(lane: LaneReading, data: DataSet, *, prelaunch: bool) -> Action 
     return SetAside(data.data_set, data.generation if isinstance(data.generation, str) else None)
 
 
-def retire_step(judged: Judgement, delete_data_set: str | None, done: tuple[Event, ...], *, prelaunch: bool) -> Step[RetireResult]:
+def running_database_set_aside(lane: LaneReading) -> str | None:
+    databases = (database for found in lane.data_sets if found.set_aside for database in found.databases)
+    return next((database.container for database in databases if database.state != InstanceState.STOPPED), None)
+
+
+def remaining_data_step(judged: Judgement, *, prelaunch: bool, delete_all: bool) -> Action | Stop | None:
+    if delete_all and (left := deletable_data(judged)) is not None:
+        return DeleteDataSet(left, automatic=True)
+    if delete_all and (database := running_database_set_aside(judged.lane)) is not None:
+        return StopDatabase(database)
+    steps = (retire_data(judged.lane, kept, prelaunch=prelaunch) for kept in judged.lane.data_sets)
+    return next(filter(None, steps), None)
+
+
+def retire_step(
+    judged: Judgement, delete_data_set: str | None, done: tuple[Event, ...], *, prelaunch: bool, delete_all_data: bool
+) -> Step[RetireResult]:
     lane = judged.lane
     route, web_address = lane.route, lane.web_address
     step = loading_step(judged)
@@ -1041,9 +1103,8 @@ def retire_step(judged: Judgement, delete_data_set: str | None, done: tuple[Even
         )
     if named is not None:
         return DeleteDataSet(named)
-    for kept in lane.data_sets:
-        if resolution := retire_data(lane, kept, prelaunch=prelaunch):
-            return resolution
+    if resolution := remaining_data_step(judged, prelaunch=prelaunch, delete_all=delete_all_data):
+        return resolution
     route_removed_to = next((event.was for event in done if isinstance(event, EditRoute)), None)
     deleted = next((event.found.data_set for event in done if isinstance(event, DeleteDataSet)), None)
     changed = any(isinstance(event, EditRoute) for event in done)

@@ -91,6 +91,7 @@ from .backups import (
     verified_backups,
 )
 from .description import product_description
+from .hosts import assigned_host
 from .people import can_work_on, is_director, is_seat
 from .provenance import resolve, testing_description
 from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, has_client_release, release_hold_revision
@@ -751,6 +752,18 @@ class RequestStore:
         with self.transaction() as env:
             row = records(env, MoveRequest).search([("generation", "=", generation)], limit=1)
             return bool(row.saved_release_changes)
+
+    def is_closed_preview(self, generation: str) -> bool:
+        with self.transaction() as env:
+            row = records(env, MoveRequest).search([("generation", "=", generation), ("work", "=", Work.RETIRE)], limit=1)
+            return bool(row and PREVIEW.fullmatch(str(row.lane)) and automatic_request(row))
+
+    def owns_lane(self, generation: str, reading: Reading) -> bool:
+        with self.transaction() as env:
+            row = records(env, MoveRequest).search([("generation", "=", generation)], limit=1)
+            resolved = resolve(env, reading, None)
+            owners = lane_owners(resolved.reading, resolved.owners)
+            return bool(row["product_id"] and owners.get((str(row.product), str(row.lane))) == row["product_id"].id)
 
     def passed_on_testing(self, name: str, generation: str) -> bool:
         from .release_reviews import completed
@@ -1899,9 +1912,9 @@ class RequestStore:
     ) -> MoveRequest:
         lanes = records(env, LaneRegistration)
         registration = lanes.search([("product_id", "=", product.id), ("name", "=", asked.lane)], limit=1)
+        if not self.matches_host(assigned_host(product, asked.lane)["id"]):
+            raise Refused("The lane's host changed during admission. Retry the request.")
         if not registration:
-            if not self.matches_host(product["host_id"].id):
-                raise Refused("The product's host changed during admission. Retry the request.")
             registration = lanes.create(
                 {
                     "product_id": product.id,
@@ -1910,8 +1923,6 @@ class RequestStore:
                     "settings": description.lane_settings() if asked.work == Work.MOVE and asked.lane != "production" else {},
                 }
             )
-        elif not self.matches_host(registration["host_id"].id):
-            raise Refused("The lane's host changed during admission. Retry the request.")
         elif not registration["host_id"] and self.host_id:
             registration.write({"host_id": self.host_id})
         if registration.placement_only:
@@ -2298,8 +2309,7 @@ class RequestStore:
             lock_lane(env, name, lane_name)
             lanes = records(env, LaneRegistration)
             lane = lanes.search([("product_id", "=", product.id), ("name", "=", lane_name)], limit=1)
-            assigned = lane["host_id"] if lane else product["host_id"]
-            if not self.matches_host(assigned.id):
+            if not self.matches_host(assigned_host(product, lane_name)["id"]):
                 raise Refused("The lane's host changed while checking its settings. Retry the change.")
             settings: dict[str, object] = lane["settings"] or {}
             actual = {key: value for key, value in (settings | changes).items() if value is not None}

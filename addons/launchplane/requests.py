@@ -11,6 +11,7 @@ from odoo.addons.helpdesk_mgmt_team_portal_scope.models.mail import document_lin
 from odoo.exceptions import AccessError, UserError
 from odoo.tools.misc import format_datetime
 
+from launchplane.down_alert import EASTERN
 from launchplane.instance import PREVIEW as PREVIEW
 from launchplane.instance import Verdict, new_generation
 from launchplane.judge import Work
@@ -21,10 +22,13 @@ from .client import is_client
 from .executor import executor_running
 
 
+def client_zone(client: models.BaseModel) -> str:
+    return client.sudo()["tz"] or EASTERN
+
+
 def client_time(client: models.BaseModel, value: datetime, *, compact: bool = False) -> str:
     utc = value.astimezone(UTC).replace(tzinfo=None) if value.tzinfo else value
-    timezone = client.sudo()["tz"]
-    zone = timezone or "UTC"
+    zone = client_zone(client)
     pattern = "EEEE, MMM d 'at' h:mm a z"
     if compact:
         local = client.with_env(client.env(context={"tz": zone}))
@@ -32,7 +36,7 @@ def client_time(client: models.BaseModel, value: datetime, *, compact: bool = Fa
         current_year = fields.Datetime.context_timestamp(local, now).year
         year = fields.Datetime.context_timestamp(local, utc).year
         pattern = "MMM d, h:mm a" if year == current_year else "MMM d, y, h:mm a"
-        if not timezone:
+        if not client.sudo()["tz"]:
             pattern += " z"
     return format_datetime(client.env, utc, tz=zone, dt_format=pattern)
 

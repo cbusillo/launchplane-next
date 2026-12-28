@@ -1,6 +1,7 @@
 from typing import Any, cast
 from unittest.mock import patch
 
+from lxml import etree
 from odoo import fields, models
 from odoo.tests import TransactionCase
 
@@ -28,3 +29,16 @@ class TestObservationViews(TransactionCase):
                     read.assert_not_called()
                     model.search_count([])
                     read.assert_called_once()
+
+    def test_a_site_page_opens_for_people_who_are_not_administrators(self) -> None:
+        for group in ("launchplane.group_client", "launchplane.group_staff"):
+            user = self.env["res.users"].create(
+                {"name": group, "login": group, "group_ids": [fields.Command.set(self.env.ref(group).ids)]}
+            )
+            products = cast(Any, self.env["launchplane.product"].with_user(user))
+            sent = products.get_views([(self.env.ref("launchplane.product_form").id, "form")])
+            page = etree.fromstring(sent["views"]["form"]["arch"])
+            shown = {field.get("name") for field in page.xpath("//field[not(ancestor::field)]")}
+            with self.subTest(group=group):
+                self.assertTrue(shown)
+                self.assertFalse(shown - sent["models"]["launchplane.product"]["fields"].keys())
