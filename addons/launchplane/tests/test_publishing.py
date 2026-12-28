@@ -846,6 +846,31 @@ class TestPublishing(TransactionCase):
             event_intake.keep_testing_newest(self.env.registry, Event())
         self.assertFalse(refused.testing_refused)
 
+    def _edited_long_ago(self) -> None:
+        self.env.flush_all()
+        self.env.cr.execute("UPDATE launchplane_product SET write_date = write_date - interval '1 hour'")
+        self.env.invalidate_all()
+
+    def test_a_site_that_comes_back_from_the_archive_is_looked_at_without_waiting_for_an_event(self) -> None:
+        from threading import Event
+
+        from .. import event_intake
+
+        wakes = records(self.env, event_intake.SourceWake)
+        with (
+            patch.object(self.env.registry, "cursor", return_value=nullcontext(self.env.cr)),
+            patch.object(git_host, "has_reader", return_value=True),
+            patch.object(git_host, "newest_update", return_value=None),
+            patch.object(git_host, "reader"),
+            patch.object(git_host, "repository_id", return_value=12),
+        ):
+            for active, woken in ((True, False), (False, False), (True, True)):
+                self.site["active"] = active
+                if not woken:
+                    self._edited_long_ago()
+                event_intake.keep_testing_newest(self.env.registry, Event())
+                self.assertEqual(bool(wakes.search_count([("repository", "=", self.source["repository"])])), woken)
+
     def test_a_preview_event_that_never_arrived_is_made_up_for_after_a_restart_and_again_later(self) -> None:
         from threading import Event
 
@@ -853,6 +878,7 @@ class TestPublishing(TransactionCase):
 
         wakes = records(self.env, event_intake.SourceWake)
         stopped, woken = Event(), list[bool]()
+        self._edited_long_ago()
 
         def next_look(_seconds: float) -> None:
             woken.append(bool(wakes.search([("repository", "=", self.source["repository"])])))

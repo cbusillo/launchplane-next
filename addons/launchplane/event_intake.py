@@ -6,6 +6,7 @@ from http import HTTPStatus
 from itertools import count
 from pathlib import Path
 from threading import Event
+from typing import cast
 from uuid import uuid4
 
 from docker.errors import DockerException
@@ -386,6 +387,12 @@ def has_changed_sleep(env: api.Environment, product: int) -> bool:
     return bool(records(env, MoveRequest).search_count([("product_id", "=", product), *changed], limit=1))
 
 
+# Launchplane does not follow an archived site, so one that was just edited may have come back.
+def was_just_edited(product: Product) -> bool:
+    edited = cast(datetime, product["write_date"])
+    return edited > datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=2 * TESTING_INTERVAL)
+
+
 def keep_testing_newest(registry: Registry, stopped: Event, *, previews: bool = False) -> None:
     with registry.cursor() as cr:
         products = records(api.Environment(cr, SUPERUSER_ID, {}), Product).search([("name", "!=", CONTROL_PRODUCT)]).ids
@@ -408,7 +415,8 @@ def keep_testing_newest(registry: Registry, stopped: Event, *, previews: bool = 
             _logger.warning("Could not ask for a check of the version on Testing of product %s. %s", number, error)
         try:
             with registry.cursor() as cr:
-                due = previews or has_changed_sleep(api.Environment(cr, SUPERUSER_ID, {}), number)
+                env = api.Environment(cr, SUPERUSER_ID, {})
+                due = previews or has_changed_sleep(env, number) or was_just_edited(records(env, Product).browse(number))
             if due:
                 wake_previews(registry, number)
         except (GitHostError, IntegrityError, ProductError) as error:

@@ -101,7 +101,7 @@ def continue_merge(
     with registry.cursor() as cursor:
         review = merge_receipts(api.Environment(cursor, SUPERUSER_ID, {})).browse(number)
         product = cast(Product, review["product_id"])
-        if review.finished or merges_without_client(product) or check_approval(product, review):
+        if review.finished or not product["active"] or merges_without_client(product) or check_approval(product, review):
             return None
         result = step(review, source)
     _logger.info("Approved change in %s: %s", source.repository, result.reason)
