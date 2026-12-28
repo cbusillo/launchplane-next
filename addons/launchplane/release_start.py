@@ -12,6 +12,7 @@ from launchplane.docker_answers import ContainerHostError
 from launchplane.git_host import GitHostError, MergedChange, Update, newest_update
 from launchplane.instance import Verdict
 from launchplane.judge import Work
+from launchplane.product import Product as Description
 from launchplane.product import ProductError
 from launchplane.record import Asked, Refused, Stands
 from launchplane.running import InstanceAnswer
@@ -22,6 +23,7 @@ from .inventory import InventoryUnavailable, read_from_host
 from .merges import client_note, first_line
 from .moves import admit_request
 from .people import visible_products
+from .provenance import testing_description
 from .recovery import (
     ACTIVE,
     eastern,
@@ -35,7 +37,16 @@ from .release_reviews import can_retry_before_switch, decision_request, last_swi
 from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
 from .requests import MoveRequest, is_unopened_release, records
 from .reviews import RELEASE_REJECTED, ReleaseReview, current_review, has_standing_acceptance
-from .store import RequestStore, automatic_request, is_testing_held, last_testing_move, was_review_testing_replaced
+from .store import (
+    RequestStore,
+    automatic_request,
+    build_due_for_check,
+    checks_of,
+    is_testing_held,
+    last_testing_move,
+    passed_check,
+    was_review_testing_replaced,
+)
 
 RELEASE_LANES = ("testing", "production")
 NOTHING_TO_TEST = "nothing for the client to test"
@@ -50,6 +61,7 @@ class LiveVersion:
     run: int | None = None
     known: bool = True
     left: str = ""
+    instance: InstanceAnswer | None = None
 
 
 def read_lane(product: Product, lane: str) -> LaneCheck | None:
@@ -83,7 +95,12 @@ def read_live(product: Product) -> LiveVersion:
         order="id desc",
         limit=1,
     )
-    return LiveVersion(str(live.build), int(published.run) if published.run else None, left=build_left(live))
+    return LiveVersion(
+        str(live.build),
+        int(published.run) if published.run else None,
+        left=build_left(live),
+        instance=check.active if check else None,
+    )
 
 
 def summarize(changes: tuple[MergedChange, ...]) -> str:
@@ -214,8 +231,7 @@ def moving_line(row: MoveRequest) -> str:
     return BEING_TESTED if moving else str(row["work_progress"])
 
 
-def untested(product: Product, build: str) -> dict[str, object]:
-    check = read_lane(product, "testing")
+def untested(product: Product, build: str, check: LaneCheck | None) -> dict[str, object]:
     if passed_on_testing(product, build, check):
         return {}
     move = last_testing_move(product.env(su=True), product.ids[0], build)
@@ -224,6 +240,30 @@ def untested(product: Product, build: str) -> dict[str, object]:
     if move.stands == Stands.CANCELLED or not (check and check.active):
         return {"blocked": "There's a new version, but it isn't running on Testing. Ask an agent."}
     return held_off_testing(product) or on_its_way(product, build, check.active)
+
+
+# A version is offered only once it passed on fresh live data. `check` names the build that can be checked again.
+def unchecked(product: Product, build: str, live: LiveVersion, check: LaneCheck | None) -> dict[str, object]:
+    env = product.env(su=True)
+    description = RequestStore.description(product)
+    requests = records(env, MoveRequest)
+    nothing_live = live.known and not live.build
+    if description.odoo is None or nothing_live or requests.browse(last_switch(product) or ()).work != Work.MOVE:
+        return {}
+    serving = observed_move(requests, product, "testing", check)
+    testing = testing_description(description, serving)
+    if live.instance is None or not isinstance(testing, Description):
+        return {"blocked": f"{UNSURE} Running version unknown."}
+    if passed := passed_check(product.with_env(env), build, testing, live.instance):
+        if not passed[1].needs_refresh_at(datetime.now(UTC)):
+            return {}
+        return {"blocked": "The new version passed on data that is now over a day old.", "check": build}
+    if build_due_for_check(product.with_env(env), description) == build:
+        return {"blocked": BEING_TESTED}
+    last = checks_of(product.with_env(env), build)[:1]
+    if last.stands == Stands.FAILED:
+        return {"blocked": "The new version failed on fresh data.", "request_id": last.id, "check": build}
+    return {"blocked": "The new version hasn't passed on fresh data.", "check": build}
 
 
 def held_off_testing(product: Product) -> dict[str, object]:
@@ -280,7 +320,8 @@ def newest_release(product: Product, live: LiveVersion) -> dict[str, object]:
         return {"blocked": RELEASE_REJECTED}
     if answered := client_answer(product, update.build):
         return answered
-    if waiting := untested(product, update.build):
+    check = read_lane(product, "testing")
+    if waiting := untested(product, update.build, check) or unchecked(product, update.build, live, check):
         return waiting
     if not update.changes and update.build != live.build and not has_standing_acceptance(product):
         client = product["client_id"].display_name
@@ -342,10 +383,11 @@ class ReleaseStart(models.TransientModel):
         if any(self[name] != value for name, value in press_terms(product, str(self.build)).items()):
             raise UserError(self.env._("This changed while the window was open. Press Release again."))  # pyright: ignore[reportUnknownMemberType]
         try:
-            check = read_lane(product, "testing")
+            check, live = read_lane(product, "testing"), read_live(product)
+            ready = passed_on_testing(product, str(self.build), check) and not unchecked(product, str(self.build), live, check)
         except (ContainerHostError, InventoryUnavailable) as error:
             raise UserError(str(error)) from error
-        if not passed_on_testing(product, str(self.build), check):
+        if not ready:
             raise UserError(self.env._("Testing changed. Reload the page."))  # pyright: ignore[reportUnknownMemberType]
         asked = Asked(
             product=self["product_id"].name, lane="testing", work=Work.MOVE, run=int(self.run), release_changes=self.changes or ""

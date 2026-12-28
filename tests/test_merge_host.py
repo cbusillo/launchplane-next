@@ -31,6 +31,10 @@ REPOSITORY = f"/repos/{FIXTURE.repository}"
 BASE = "a" * 40
 
 
+def merge_setting(allowed: bool) -> httpx2.Response:
+    return httpx2.Response(200, json={"data": {"repository": {"mergeCommitAllowed": allowed}}})
+
+
 @pytest.mark.parametrize(
     ("target", "default", "base", "reason"),
     (
@@ -66,25 +70,29 @@ def test_write_rechecks_the_change_target_and_base_before_sending(target: str, d
 
 
 @pytest.mark.parametrize(
-    ("name", "identity", "allowed"),
+    ("name", "identity", "merge_commits", "allowed"),
     (
-        (FIXTURE.repository.upper(), FIXTURE.repository_id, True),
-        (FIXTURE.repository, FIXTURE.repository_id + 1, False),
-        ("other/site", FIXTURE.repository_id, False),
+        (FIXTURE.repository.upper(), FIXTURE.repository_id, True, True),
+        (FIXTURE.repository, FIXTURE.repository_id + 1, True, False),
+        ("other/site", FIXTURE.repository_id, True, False),
+        (FIXTURE.repository, FIXTURE.repository_id, False, False),
     ),
 )
-def test_fixture_scope_checks_repository_name_and_id(name: str, identity: int, allowed: bool) -> None:
+def test_fixture_scope_checks_repository_name_id_and_merge_commits(
+    name: str, identity: int, merge_commits: bool, allowed: bool
+) -> None:
     fixture = {
         "id": FIXTURE.repository_id,
         "full_name": FIXTURE.repository,
         "node_id": "fixture",
         "default_branch": "main",
         "fork": False,
-        "allow_merge_commit": True,
     }
     scope = {"total_count": 1, "repositories": [{"id": identity, "full_name": name}]}
 
     def respond(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path == "/graphql":
+            return merge_setting(merge_commits)
         answer = scope if request.url.path == "/installation/repositories" else fixture
         return httpx2.Response(200, json=answer)
 
@@ -120,7 +128,6 @@ def test_a_merge_asks_for_one_repository_and_never_for_workflow_access(installed
         "node_id": "fixture",
         "default_branch": "main",
         "fork": False,
-        "allow_merge_commit": True,
     }
 
     def respond(request: httpx2.Request) -> httpx2.Response:
@@ -128,6 +135,8 @@ def test_a_merge_asks_for_one_repository_and_never_for_workflow_access(installed
             grants.append(json.loads(request.content))
             granted = {"token": "short-lived", "expires_at": "2099-01-01T00:00:00Z"}
             return httpx2.Response(201, json=granted) if installed else httpx2.Response(422, json=refusal)
+        if request.url.path == "/graphql":
+            return merge_setting(True)
         scope = {"total_count": 1, "repositories": [repository]}
         return httpx2.Response(200, json=scope if request.url.path == "/installation/repositories" else repository)
 
@@ -284,6 +293,130 @@ def test_classic_protection_requires_strict_checks_and_no_pull_request_bypass(
                 host.rules(BASE)
 
 
+ACTIONS = 15368
+
+
+def check(name: str, conclusion: str | None = "SUCCESS", app: int | None = ACTIONS) -> dict[str, object]:
+    return {"name": name, "conclusion": conclusion, "checkSuite": {"app": {"databaseId": app} if app else None}}
+
+
+@pytest.mark.parametrize(
+    ("reported", "summary", "passed"),
+    (
+        ([check("build"), check("security"), check("optional", "SKIPPED")], "SUCCESS", True),
+        ([check("build"), {"name": "security", "state": "SUCCESS"}], "SUCCESS", False),
+        ([check("build")], "SUCCESS", False),
+        ([check("security")], "SUCCESS", False),
+        ([], "SUCCESS", False),
+        ([check("build"), check("security", None)], "SUCCESS", False),
+        ([check("build"), check("security", "FAILURE")], "SUCCESS", False),
+        ([check("build"), check("security", "SKIPPED")], "SUCCESS", False),
+        ([check("build"), check("security", "NEUTRAL")], "SUCCESS", False),
+        ([check("build"), check("build", "SKIPPED"), check("security")], "SUCCESS", False),
+        ([check("build"), check("security", app=7)], "SUCCESS", False),
+        ([check("build"), check("security", app=None)], "SUCCESS", False),
+        ([check("build"), check("security"), check("optional", "FAILURE")], "FAILURE", False),
+        ([check("build"), check("security"), check("optional", None)], "PENDING", False),
+        (None, "", False),
+    ),
+)
+def test_a_green_summary_passes_only_when_every_required_check_ran_and_succeeded(
+    reported: list[dict[str, object]] | None, summary: str, passed: bool
+) -> None:
+    with GitHub(transport=httpx2.MockTransport(partial(answer_checks, reported, summary))) as client:
+        assert MergeHost(client, FIXTURE).checks_passed(BLOCKED) is passed
+
+
+@pytest.mark.parametrize("last", ["SUCCESS", "SKIPPED"])
+def test_a_required_check_on_a_later_page_is_read(last: str) -> None:
+    respond = partial(answer_checks, [check("build")], "SUCCESS", later=[check("security", last)])
+    with GitHub(transport=httpx2.MockTransport(respond)) as client:
+        assert MergeHost(client, FIXTURE).checks_passed(BLOCKED) is (last == "SUCCESS")
+
+
+@pytest.mark.parametrize("app", [None, -1])
+def test_a_required_check_from_any_source_can_be_a_commit_status(app: int | None) -> None:
+    respond = partial(answer_checks, [check("build"), {"name": "security", "state": "SUCCESS"}], "SUCCESS", app=app)
+    with GitHub(transport=httpx2.MockTransport(respond)) as client:
+        assert MergeHost(client, FIXTURE).checks_passed(BLOCKED)
+
+
+BLOCKED = Change(42, "Fixture", "main", BASE, "b" * 40, "open", MergeReadiness.REQUIREMENTS, "c" * 40, False, "main")
+
+
+# Classic protection requires "build" and a ruleset requires "security".
+def answer_checks(
+    reported: list[dict[str, object]] | None,
+    summary: str,
+    request: httpx2.Request,
+    *,
+    later: list[dict[str, object]] | None = None,
+    app: int | None = ACTIONS,
+) -> httpx2.Response:
+    if request.url.path == "/graphql":
+        asked = json.loads(request.content)["variables"]
+        assert asked["head"] == BLOCKED.head
+        first = "cursor" not in asked
+        page = {"hasNextPage": bool(first and later), "endCursor": "next"}
+        contexts = {"pageInfo": page, "nodes": reported if first else later}
+        rollup = None if reported is None else {"state": summary, "contexts": contexts}
+        return httpx2.Response(200, json={"data": {"repository": {"object": {"statusCheckRollup": rollup}}}})
+    answers: dict[str, object] = {
+        "/branches/main": {"protection": {"required_status_checks": {"checks": [{"context": "build", "app_id": ACTIONS}]}}},
+        "/rules/branches/main": [
+            {"type": "update"},
+            {
+                "type": "required_status_checks",
+                "parameters": {"required_status_checks": [{"context": "security", "integration_id": app}]},
+            },
+        ],
+    }
+    return httpx2.Response(200, json=answers[request.url.path.removeprefix(REPOSITORY)])
+
+
+@pytest.mark.parametrize(
+    ("decision", "pending", "events", "approved_by", "waits"),
+    (
+        (None, 0, [], [], False),
+        ("APPROVED", 0, [], ["owner"], False),
+        ("REVIEW_REQUIRED", 0, [], [], True),
+        ("CHANGES_REQUESTED", 0, [], [], True),
+        (None, 1, [], [], True),
+        (None, 0, ["Requested"], ["owner"], False),
+        (None, 0, ["Requested"], [], True),
+        (None, 0, ["Requested"], ["someone-else"], True),
+        (None, 0, ["Requested", "RequestRemoved"], [], False),
+        (None, 0, ["Requested", "RequestRemoved", "Requested"], [], True),
+    ),
+)
+def test_a_change_waits_until_everyone_asked_to_review_it_approves(
+    decision: str | None, pending: int, events: list[str], approved_by: list[str], waits: bool
+) -> None:
+    pull = {
+        "headRefOid": BLOCKED.head,
+        "reviewDecision": decision,
+        "reviewRequests": {"totalCount": pending},
+        "latestOpinionatedReviews": {"nodes": [{"state": "APPROVED", "author": {"login": person}} for person in approved_by]},
+        "timelineItems": {
+            "nodes": [{"__typename": f"Review{event}Event", "requestedReviewer": {"login": "owner"}} for event in events]
+        },
+    }
+
+    def respond(_request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, json={"data": {"repository": {"pullRequest": pull}}})
+
+    with GitHub(transport=httpx2.MockTransport(respond)) as client:
+        assert MergeHost(client, FIXTURE).waiting_for_review(BLOCKED) is waits
+
+
+def test_a_review_read_for_another_head_is_no_answer() -> None:
+    def respond(_request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, json={"data": {"repository": {"pullRequest": {"headRefOid": "d" * 40}}}})
+
+    with GitHub(transport=httpx2.MockTransport(respond)) as client, pytest.raises(GitHostError):
+        MergeHost(client, FIXTURE).waiting_for_review(BLOCKED)
+
+
 def test_fixture_scope_rejects_an_installation_token_for_multiple_repositories() -> None:
     fixture = {"id": FIXTURE.repository_id, "full_name": FIXTURE.repository, "default_branch": "main"}
     other = {"id": 43, "full_name": "other/site"}
@@ -328,9 +461,11 @@ def test_cleanup_only_removes_the_landed_tip_in_its_own_repository(source: int, 
         if request.url.path == "/installation/repositories":
             return httpx2.Response(200, json={"total_count": 1, "repositories": [repository]})
         if request.url.path == REPOSITORY:
-            return httpx2.Response(200, json=repository | {"fork": False, "allow_merge_commit": True})
+            return httpx2.Response(200, json=repository | {"fork": False})
         if request.method == "GET":
             return httpx2.Response(200, json={"object": {"sha": tip}})
+        if "input" not in json.loads(request.content)["variables"]:
+            return merge_setting(True)
         mutation = json.loads(request.content)["variables"]["input"]
         assert mutation["repositoryId"] == repository["node_id"]
         (update,) = mutation["refUpdates"]

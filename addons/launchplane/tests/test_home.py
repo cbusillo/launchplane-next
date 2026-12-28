@@ -1357,8 +1357,9 @@ class TestHome(TransactionCase):
         first, second = self._product("first-site"), self._product("second-site")
         first.public_address = "https://Shop.example.com:443/home"
         for record in (first, second):
-            with cast(TestCase, self).assertRaises(ValidationError), self.env.cr.savepoint():
-                record.testing_address = "https://shop.example.com/"
+            for field in ("testing_address", "preview_address"):
+                with cast(TestCase, self).assertRaises(ValidationError), self.env.cr.savepoint():
+                    record.write({field: "https://shop.example.com/"})
         first.public_address = False
         second.testing_address = "https://shop.example.com/"
         with cast(TestCase, self).assertRaises(ValidationError), self.env.cr.savepoint():

@@ -17,9 +17,9 @@ class BookingLost(RuntimeError):
 
 
 @contextmanager
-def book_beds(ssh: str, host: str, action: list[str] | None = None) -> Generator[subprocess.Popen[str]]:
-    command = shlex.join(["flock", "-n", LOCK, *(action or ["sh", "-c", "printf 'booked\\n'; cat >/dev/null"])])
-    with subprocess.Popen(  # noqa: S603
+def book_beds(ssh: str, host: str) -> Generator[subprocess.Popen[str]]:
+    command = shlex.join(["flock", "-n", LOCK, "sh", "-c", "printf 'booked\\n'; cat >/dev/null"])
+    with hold_beds(
         [
             ssh,
             "-o",
@@ -34,6 +34,16 @@ def book_beds(ssh: str, host: str, action: list[str] | None = None) -> Generator
             host,
             command,
         ],
+        f"Could not book the throwaway beds on {host}. Check the host connection and active booking.",
+        release=15,
+    ) as lock:
+        yield lock
+
+
+@contextmanager
+def hold_beds(command: list[str], problem: str, *, release: float) -> Generator[subprocess.Popen[str]]:
+    with subprocess.Popen(  # noqa: S603
+        command,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         text=True,
@@ -42,16 +52,14 @@ def book_beds(ssh: str, host: str, action: list[str] | None = None) -> Generator
         assert lock.stdin is not None and lock.stdout is not None
         try:
             if lock.stdout.readline().strip() != "booked":
-                raise RuntimeError(f"Could not book the throwaway beds on {host}. Check the host connection and active booking.")
+                raise RuntimeError(problem)
             yield lock
         finally:
             lock.stdin.close()
             try:
-                lock.wait(timeout=180 if action else 15)
+                lock.wait(timeout=release)
             except subprocess.TimeoutExpired:
                 lock.kill()
-    if action and lock.returncode != 0:
-        raise RuntimeError("The throwaway bed booking did not finish cleanly.")
 
 
 def run_while_booked(
