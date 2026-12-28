@@ -4,6 +4,7 @@ from subprocess import CalledProcessError
 import pytest
 
 from tests.bed import needs_test_bed, odoo_compose, odoo_exec, on_control
+from tests.bed_website import TAKEOVER_BASE
 from tests.recorded_git_host import RUN, build_of
 
 pytestmark = needs_test_bed
@@ -26,7 +27,7 @@ def test_a_websites_form_keeps_arriving_while_its_old_container_is_taken_over_gi
     tools = "-v /var/run/docker.sock:/var/run/docker.sock -v /usr/bin/docker:/usr/local/bin/docker:ro"
     run = f"docker run --rm -i --user 0 --network host --add-host form.example.invalid:127.0.0.1 {tools}"
     try:
-        proof = on_control(f"{run} --entrypoint /venv/bin/python {image} - takeover python:3.14-alpine", given=PROBE)
+        proof = on_control(f"{run} --entrypoint /venv/bin/python {image} - takeover {TAKEOVER_BASE}", given=PROBE)
     except CalledProcessError as error:
         pytest.fail("\n".join(part for part in (error.stdout, error.stderr) if part), pytrace=False)
     print(proof, end="")  # noqa: T201

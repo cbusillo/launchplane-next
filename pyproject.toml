@@ -63,7 +63,7 @@ max-complexity = 10
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]
-markers = ["isolated_bed: run this scenario on its own throwaway bed pair"]
+markers = ["isolated_bed: run this scenario on its own throwaway bed pair, or on one that cases with the same shared_as name share"]
 
 [tool.pyright]
 typeCheckingMode = "strict"

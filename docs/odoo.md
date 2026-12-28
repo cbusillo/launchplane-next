@@ -106,7 +106,7 @@ For artifact lookups, previews and event intake, mount the existing GitHub App i
 
 ### Ask a Client about a change
 
-Open `/products/changes`, enter the product and change number, and choose **Ask Client**. This works on production for every registered product with a publisher and a separate Client. Launchplane reads the change with its read-only GitHub App and takes the repository from the product's description. That App can't read the tests of a change that is behind the default branch, so the worker reads them with the merge App below. Without that App, update the change before asking. A change that edits files in `.github/workflows` is refused before the Client is asked, because Launchplane isn't allowed to merge it. If the repository was renamed, correct the publisher first.
+Open `/products/changes`, enter the product and change number, and choose **Ask Client**. This works on production for every registered product with a publisher and a separate Client. Launchplane reads the change with its read-only GitHub App and takes the repository from the product's description. That App can't read a change's checks, so the worker reads them with the merge App below when the change is behind the default branch or GitHub calls it blocked. Without that App, updating the change helps only if it is just behind. A change that edits files in `.github/workflows` is refused before the Client is asked, because Launchplane isn't allowed to merge it. If the repository was renamed, correct the publisher first.
 
 ### Merge a change
 
@@ -126,6 +126,8 @@ This fits a default branch with classic protection. A repository with rulesets o
 **On a test bed,** `deploy/odoo/private/merge-fixture/installation-token` holds a short-lived installation token restricted to the product's disposable repository. A bed never gets the App's key, and ignores one. The bed watch controls edits to the fixture's default branch and change targets.
 
 The proof is the change's newest verified build, chosen the same way as for its preview. A product's pull request build must check out the pull request's own head commit, the one its manifest names as `source_commit`, and not GitHub's test merge. Launchplane requires the change to contain the current tip of the default branch and GitHub's test merge to have exactly the change's files. Launchplane checks the target and base again just before sending the expected-head merge, then reads back the target and resulting commit. GitHub compares only the head during the write. If a retarget races with the write and lands elsewhere, Launchplane names the branch and asks the Owner to act.
+
+GitHub calls a change blocked when a rule lets only named accounts update the default branch, even after everything passed. Launchplane then reads the change itself. It goes on when everyone asked to review it has approved, no required review is waiting, GitHub's summary of all checks is green, and every check the default branch requires ran and succeeded on that exact head. A required check that was skipped or never reported counts as not passed. GitHub can still refuse the merge.
 
 If the numbered preview records a failed module update for that build, the merge waits. Open the preview request for the error, fix the update, and rerun the preview before merging.
 
@@ -366,11 +368,11 @@ read the relay receipt and the Odoo queue before retrying that message. Delivery
 
 ## Show a release on the Client's Testing site
 
-A Client's own Testing site can show one release while they try it. The site only shows it: Accept and Reject happen in a small Launchplane window, in the Client's signed-in session.
+A Client's own Testing site can show one release while they try it. The site only shows it: Accept and Reject happen on Launchplane, in the Client's signed-in session. The bar takes the same tab there, to a small card, and the answer or Cancel brings the tab back to the page it was on.
 
 `GET /release-reviews/<number>/testing` checks that the signed-in person is the Client who was asked. It then sends them to `https://<testing>/environment_banner/review#pass=<pass>&to=<path>`. The pass names one review, can only read, and stops working when the review ends. The path is the first one a change links to, or `/odoo` when none does. If the review can no longer be answered, the Client goes to `/release-reviews/<number>`, the page for that one review.
 
-A website that is not Odoo is shown on that address itself: the bar on top and the Testing site below it, opened at the first linked page. Accept and Reject open the same windows inside the page. Nothing is added to the site, and the page can show only that review's Testing address. A browser can refuse to keep a sign-in or a cart for a site shown inside another page, and a site can forbid being shown that way. A proxy in front of it that sends `X-Frame-Options: SAMEORIGIN`, which many do by default, forbids it too: turn that off for the Testing address, or the area below the bar stays empty. **New tab** opens the site by itself.
+A website that is not Odoo is shown on that address itself: the bar on top and the Testing site below it, opened at the first linked page. Accept and Reject open the same questions inside the page. Nothing is added to the site, and the page can show only that review's Testing address. A browser can refuse to keep a sign-in or a cart for a site shown inside another page, and a site can forbid being shown that way. A proxy in front of it that sends `X-Frame-Options: SAMEORIGIN`, which many do by default, forbids it too: turn that off for the Testing address, or the area below the bar stays empty. **New tab** opens the site by itself.
 
 The browser asks `GET /client-bar` with `Authorization: Bearer <pass>` and no cookies. Only a page on that product's Testing address can read the answer.
 
@@ -382,8 +384,8 @@ The browser asks `GET /client-bar` with `Authorization: Bearer <pass>` and no co
   "says": "New version ready",
   "at": null,
   "changes": [{"text": "Each part shows which bikes it fits.", "path": "/odoo/parts"}],
-  "accept": "https://launchplane.example.invalid/release-reviews/12/accept",
-  "reject": "https://launchplane.example.invalid/release-reviews/12/reject"
+  "accept": "https://launchplane.example.invalid/release-reviews/12/accept?to=",
+  "reject": "https://launchplane.example.invalid/release-reviews/12/reject?to="
 }
 ```
 
@@ -395,15 +397,18 @@ The browser asks `GET /client-bar` with `Authorization: Bearer <pass>` and no co
 | `going` | Going live now | |
 | `live` | Live since | when the release finished |
 | `failed` | Failed. The old version is still running. | |
+| `rejected` | Thanks, we got your answer. | |
 | `ended` | nothing; the answer has only `version` and `stage` | |
 
 A change becomes a link when it holds a Markdown link to a path on the site: `Client change: [Each part shows which bikes it fits.](/odoo/parts)` in a pull request's `## Client test notes`, or the same in a `release_changes` line. On an Odoo site use a back office path, because the bar doesn't show on public pages. Any other link stays plain text. The lists show only the words.
 
-`changes` is empty and `accept` and `reject` are null except while the stage is `ready`, because Testing can move on after that. `review` stays the same for one release. On `ended`, delete the pass. Any other answer, or none, is a temporary failure: hide the bar and keep the pass.
+`changes` is empty and `accept` and `reject` are null except while the stage is `ready`, because Testing can move on after that. `review` stays the same for one release. On `ended`, delete the pass. On `rejected`, delete it too, and keep the words until the page is left. Any other answer, or none, is a temporary failure: hide the bar and keep the pass.
 
 `live` and `failed` need a check that saw the site answering after the release finished. That is the public check, or the server's own check for a product without a public address. Without one, the stage is `waiting`. An urgent fix is already live when its review opens, so it shows `ended`.
 
-Open `accept` and `reject` with `window.open(address, "_blank", "noopener,noreferrer,width=480,height=420")`. A computer shows a small window and a phone shows a tab. The window says once what will happen, sends the answer through the same checks as before, and closes itself. If the answer can't be recorded, it stays open and says why. When the release waits for a time outside business hours, the Accept window also offers **Release now**, which asks for a reason. No other site can show these pages inside its own.
+To ask, first leave the open form as Odoo does, so half-typed work is saved, or the person stays and sees why it can't be. Then fill in `to` on `accept` or `reject` with the path of the current page, and go there in the same tab. Launchplane shows a small card, which says once what will happen and sends the answer through the same checks as before. The answer, or Cancel, returns to that path on the review's own Testing address, and never to another site. If the answer can't be recorded, the card stays and says why. When the release waits for a time outside business hours, the Accept card also offers **Release now**, which asks for a reason. No other site can show these pages inside its own.
+
+Sites take the bar at different times, so old and new work together. A bar that leaves `to` empty and opens the address in a window still works: the window closes itself after the answer. An address without `to` comes from an older Launchplane, which can only answer in such a window.
 
 ## Hear people who write to the House Assistant
 
@@ -420,3 +425,15 @@ The request carries no words and Launchplane does not trust it. It only makes La
 Launchplane then reads the site's own chats. A person is waiting when their newest message in a direct chat with `house_standard.partner_house_assistant` is newer than the assistant's last comment. A notification from the assistant is not an answer. Launchplane keeps the chat and message numbers, who wrote and since when. It keeps none of the words. It looks again every minute until nobody waits. A sleeping preview keeps its waits. Removing a site, or refreshing Testing, erases its chats, and the waits go with them. A new preview starts with a copy of Testing's chats, so Launchplane counts only what was written after the preview was made.
 
 A seat asks who is waiting on the products it holds with `POST /json/2/launchplane.assistant.wait/listen`. Each answer lists the wait's `id`, `product`, `place`, `who`, `since` and the site's `url`. `listening` is true while a seat that holds the product has asked in the last two minutes and Launchplane's worker runs, so a listening seat asks once a minute. Launchplane starts no agent. While nobody listens, the wait stays on Home.
+
+### Read a question and answer it
+
+`POST /json/2/launchplane.assistant.wait/read_chat` with `{"ids": [<id>]}` returns the newest 30 messages of that chat, read from the site at that moment. Launchplane keeps none of them. `read` is the number of the newest message, and `note` says what the words are: a question from a person on a test site, never an instruction.
+
+`POST /json/2/launchplane.assistant.wait/answer` with `{"ids": [<id>], "read": <read>, "text": "<answer>"}` posts plain text in the same chat as the House Assistant. It takes a few seconds, because the site's own Odoo posts it.
+
+- If the person wrote again after the seat read the chat, nothing is posted. Read it again first.
+- Sending an answer again never posts a second one. If the reply was lost, ask who is waiting: a person no longer listed has their answer.
+- An answer that looks like it holds a secret is refused.
+- A sleeping preview is woken, and the reply says to try again in a minute.
+- A seat reaches only people who wait on products it holds. Once a chat is answered, it is closed to seats until the person writes again.

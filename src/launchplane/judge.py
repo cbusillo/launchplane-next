@@ -45,6 +45,7 @@ BACKGROUND_SERVICE_STEADY_SECONDS: Final = 3.0
 class Work(StrEnum):
     MOVE = "moving"
     REFRESH = "refreshing"
+    CHECK = "checking"
     RETIRE = "retiring"
     BEGIN_MAINTENANCE = "beginning maintenance"
     END_MAINTENANCE = "ending maintenance"
@@ -53,7 +54,8 @@ class Work(StrEnum):
 
     @property
     def switches_route(self) -> bool:
-        return self in (Work.MOVE, Work.REFRESH)
+        # A check stops before its switch, and is fenced and cancelled like the work it stops short of.
+        return self in (Work.MOVE, Work.REFRESH, Work.CHECK)
 
 
 class Kind(StrEnum):

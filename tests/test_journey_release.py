@@ -13,10 +13,7 @@ def test_journey_rolls_back_to_a_baseline_the_client_accepted(monkeypatch: pytes
     product, baseline, changed = "journey-fixture", "fixture@baseline", "fixture@change"
     api = Mock(spec=JourneyAPI, receipt=Mock())
     api.request_release.side_effect = [11, 2, 3]
-    api.wait.side_effect = [
-        {"release_review": {"review": 21}},
-        {"release_review": {"review": 22}},
-    ]
+    api.await_review.side_effect = [21, 22]
     api.prepare_change.return_value = 31
     api.merge_change.return_value = "landed"
     api.await_testing.return_value = {"build": changed}

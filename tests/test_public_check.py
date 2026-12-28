@@ -19,6 +19,7 @@ from launchplane.public_check import (
     PublicResolver,
     Target,
     check_products,
+    public_preview_host,
 )
 
 SITE = "https://example.com"
@@ -184,3 +185,15 @@ def test_mixed_dns_answer_refuses_the_entire_destination(private: str) -> None:
             await PublicResolver().resolve("example.com", 443)
 
     asyncio.run(resolve())
+
+
+@pytest.mark.parametrize(
+    ("address", "lane", "expected"),
+    [
+        ("https://shop-preview.example.com", "preview-7", "pr-7.shop-preview.example.com"),
+        ("https://shop-preview.example.com", "testing", None),
+        (None, "preview-7", None),
+    ],
+)
+def test_a_preview_answers_under_its_products_own_address(address: str | None, lane: str, expected: str | None) -> None:
+    assert public_preview_host(address, lane) == expected

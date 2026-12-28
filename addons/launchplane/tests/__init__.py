@@ -1,4 +1,5 @@
 from . import (
+    test_assistant_answers,
     test_assistant_waits,
     test_boundary,
     test_client_bar,
@@ -25,6 +26,7 @@ from . import (
 )
 
 __all__ = [
+    "test_assistant_answers",
     "test_assistant_waits",
     "test_boundary",
     "test_client_bar",
