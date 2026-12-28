@@ -1389,7 +1389,7 @@ def review_wait(review: ReleaseReview, env: api.Environment, *, include_lane_wor
 
 
 def telling_wait(review: ReleaseReview) -> dict[str, JsonValue] | None:
-    if was_told(review) or review.search_count([("reopened_review_id", "=", review.id)], limit=1):
+    if was_told(review):
         return None
     wait: dict[str, JsonValue] = {"error": NOT_TOLD, "next_actor": "Control administrator"}
     return wait

@@ -33,7 +33,7 @@ def read_mail_key() -> str:
 
 
 def is_due(review: ReleaseReview) -> bool:
-    asked = not review.temporary_hotfix and not uses_standing_acceptance(review) and is_unchanged(review)
+    asked = not review.temporary_hotfix and not uses_standing_acceptance(review) and is_unchanged(review) and review._is_current()  # pyright: ignore[reportPrivateUsage]
     return asked and review["client_id"] == review["product_id"]["client_id"] and not was_emailed(review)
 
 

@@ -189,7 +189,7 @@ For the adoption rehearsal, run `sudo ./production/control-move MAIN_COMMIT` on 
 
 Put a sending-only Resend key in `deploy/odoo/private/mail/resend-key` as plain text. Give the worker user read access to the file and keep it private. Only the worker reads it, and it sends only the email that a release waits for a Client. Launchplane has no other mail server, so Odoo's own mail stays off. The email comes from the company's name and address in Odoo's company settings, so that address needs a domain verified in Resend. A missing file sends nothing. A failed delivery is tried again while the release still waits. Remove the file to stop these emails.
 
-A product's recorded Client gets the email even before their first sign-in, so recording a Client on a live product is enough to email them once the key is there. The email goes only to an address that can sign in: one contact, named on a product, whose account was not archived. Their sign-in still needs the `Launchplane Clients` group, so add them to it first. Before adding the key, list who could be emailed in the Odoo shell:
+A product's recorded Client gets the email even before their first sign-in, so recording a Client on a live product is enough to email them once the key is there. Before a first sign-in, the email goes only to an address that belongs to one such Client, and never to one whose account was archived. Launchplane can't see the `Launchplane Clients` group, so add them to it first, or the link leads to a refused sign-in. Before adding the key, list who could be emailed in the Odoo shell:
 
 ```python
 from odoo.addons.launchplane.client import client_address

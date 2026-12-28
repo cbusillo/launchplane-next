@@ -19,7 +19,7 @@ from launchplane.record import Stands
 
 from .. import client_bar, client_email, release_reviews, release_start, requests
 from ..operations import Reply
-from ..reports import Product
+from ..reports import FIRST_LIVE_RELEASE, Product
 from ..requests import MoveRequest, records
 from ..reviews import ReleaseReview
 from ..sites import describe_update
@@ -413,6 +413,10 @@ class TestClientBar(HttpCase):
             client_email.send_waiting_emails(self.env.registry, Event())
             send.assert_not_called()
             other["client_id"] = self.other["partner_id"]
+            use, self.review.production_use = self.review.production_use, FIRST_LIVE_RELEASE
+            client_email.send_waiting_emails(self.env.registry, Event())
+            send.assert_not_called()
+            self.review.production_use = use
             client_email.send_waiting_emails(self.env.registry, Event())
         send.assert_called_once()
         self.assertEqual(send.call_args.args[0]["To"], "new@bikes.example")

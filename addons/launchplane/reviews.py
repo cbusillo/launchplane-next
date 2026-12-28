@@ -169,9 +169,11 @@ def was_emailed(review: ReleaseReview) -> bool:
 
 
 # Someone's first sign-in has no inbox notice waiting, but it opens their release or the page that lists it.
+# A review reopened after an undo was reopened by the Client.
 def was_told(review: ReleaseReview) -> bool:
     signed_in = any(user["login_date"] and user["login_date"] >= review["create_date"] for user in review["client_id"]["user_ids"])
-    return bool(review["notice_id"]) or signed_in or was_emailed(review)
+    reopened = review.search_count([("reopened_review_id", "=", review.id)], limit=1)
+    return bool(review["notice_id"] or signed_in or reopened) or was_emailed(review)
 
 
 def open_rejection_incidents(env: api.Environment, products: list[int] | None = None) -> list[ReleaseReview]:
