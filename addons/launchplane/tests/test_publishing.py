@@ -885,6 +885,31 @@ class TestPublishing(TransactionCase):
             event_intake.keep_testing_newest(self.env.registry, Event())
         self.assertFalse(refused.testing_refused)
 
+    def test_a_preview_event_that_never_arrived_is_made_up_for_after_a_restart_and_again_later(self) -> None:
+        from threading import Event
+
+        from .. import event_intake
+
+        wakes = records(self.env, event_intake.SourceWake)
+        stopped, woken = Event(), list[bool]()
+
+        def next_look(_seconds: float) -> None:
+            woken.append(bool(wakes.search([("repository", "=", self.source["repository"])])))
+            wakes.search([]).unlink()
+            if len(woken) == event_intake.LOOKS_PER_PREVIEW_WAKE + 3:
+                stopped.set()
+
+        with (
+            patch.object(self.env.registry, "cursor", return_value=nullcontext(self.env.cr)),
+            patch.object(git_host, "has_reader", return_value=True),
+            patch.object(git_host, "newest_update", return_value=None),
+            patch.object(git_host, "reader"),
+            patch.object(git_host, "repository_id", return_value=12),
+            patch.object(stopped, "wait", side_effect=next_look),
+        ):
+            event_intake.run_testing_updates(self.env.registry, stopped)
+        self.assertEqual([look for look, found in enumerate(woken) if found], [1, event_intake.LOOKS_PER_PREVIEW_WAKE + 1])
+
     def test_a_product_deleted_during_the_look_does_not_stop_the_worker(self) -> None:
         from .. import event_intake
 
