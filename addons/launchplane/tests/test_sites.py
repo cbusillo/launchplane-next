@@ -186,10 +186,22 @@ class TestSites(TransactionCase):
                 guest.archives.side_effect = self.sites.GuestBackupError("No answer")
                 unread = self.sites.site_backups(self.env, self.site.id)
                 source.attached.connect.return_value.close.assert_called()
+        home = import_module("odoo.addons.launchplane.home")
+        with patch.object(import_module("odoo.addons.launchplane.hosts").Host, "prepared") as prepared:
+            prepared.return_value.name, prepared.return_value.address = "own-server", "tcp://own-server.example:2376"
+            own = self.env["launchplane.host"].create({"name": "own-server"})
+        self.env["launchplane.lane.registration"].create({"product_id": self.site.id, "name": "production", "host_id": own.id})
+        self.site.sudo().production_use = "live"
         lines: list[str] = []
+        warned: list[str] = []
         for reply in (found, failed, overdue, empty, unread):
             with patch.multiple(self.sites, call_operation=MagicMock(return_value=reply)):
                 lines.append(self.sites.last_backup(self.site, None))
+                rows: list[dict[str, Any]] = [{"id": self.site.id, "production": {"backup_status": ""}}]
+                home.add_guest_backups(rows, self.site, own)
+            self.assertEqual(rows[0]["production"]["backup_reason"], f"{lines[-1]}.", "Home and the site's page disagree.")
+            warned.append(rows[0]["production"]["backup_status"])
+        self.assertEqual([bool(status) for status in warned], [False, True, True, True, True])
         at = datetime.fromtimestamp(newest.ctime, UTC)
         self.assertIn(self.recovery.eastern(at).removesuffix(" ET"), lines[0])
         self.assertEqual(len({line.split(" at ")[0].split(" today")[0] for line in lines}), len(lines))

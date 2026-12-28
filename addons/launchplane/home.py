@@ -1025,6 +1025,18 @@ def host_rows(products: Product, host: HostRecord, snapshot: inventory.Snapshot 
     return rows
 
 
+def add_guest_backups(rows: list[dict[str, Any]], products: Product, host: HostRecord) -> None:
+    from .backup_work import production_backup_host  # noqa: PLC0415, RUF100 - it reaches Home through the request store
+    from .sites import read_guest_backup  # noqa: PLC0415, RUF100 - the site page builds on Home
+
+    if host == default_host_record(products.env):
+        return
+    live = {row.ids[0]: row for row in products if row.production_use == LIVE and production_backup_host(row) == host}
+    for row in rows:
+        if "production" in row and row["id"] in live and (backup := read_guest_backup(live[row["id"]])):
+            row["production"] |= backup | {"backup_reason": f"{backup['backup_reason']}."}
+
+
 def _open_questions(env: api.Environment, products: list[int]) -> dict[str, Any] | None:
     viewer = is_watch_viewer(env)
     if not (is_director_session(env) or viewer):
@@ -1219,11 +1231,15 @@ class HomeProduct(models.Model):
             pass
         except Exception:
             _logger.exception("Could not read host %s for Home.", number)
+        products = records(self.env, Product).search([])
+        rows = host_rows(products, host, snapshot)
+        if is_director_session(self.env):
+            add_guest_backups(rows, products, host)
         return {
             "read": snapshot is not None,
             "name": host.name,
             "warning": inventory.certificate_warning(self.env, host),
-            "rows": host_rows(records(self.env, Product).search([]), host, snapshot),
+            "rows": rows,
         }
 
     @api.model
