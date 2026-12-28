@@ -65,7 +65,7 @@
                     <field name="site_changes" string="Change" mode="list,kanban" write="0" invisible="site_changes_note">
                         <list create="0" edit="0" delete="0">
                             <field name="title" string="Change"/>
-                            <field name="status" width="110px" widget="badge" decoration-success="status in ('approved', 'ready_to_merge')"
+                            <field name="status" width="130px" widget="badge" decoration-success="status in ('approved', 'ready_to_merge')"
                                    decoration-info="status == 'ready_to_show'" decoration-warning="status == 'stuck'"
                                    decoration-danger="status == 'declined'"/>
                             <field name="who" string="Next" width="130px"/>
