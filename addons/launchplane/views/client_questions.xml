@@ -17,7 +17,7 @@
                     </div>
                     <div class="d-flex flex-wrap align-items-center gap-2">
                         <h1 class="mb-0"><field name="headline"/></h1>
-                        <field name="state" widget="badge" decoration-success="state in ('Approved', 'Live', 'Kept')" decoration-info="state in ('Scheduled', 'Going live', 'Going back')" decoration-warning="state in ('Declined', 'Rejected', 'Waiting')" decoration-danger="state == 'Failed'" invisible="state == 'Asked'"/>
+                        <field name="state" widget="badge" decoration-success="state in ('Approved', 'Added', 'Live', 'Kept')" decoration-info="state in ('Adding', 'Scheduled', 'Going live', 'Going back')" decoration-warning="state in ('Declined', 'Rejected', 'Waiting')" decoration-danger="state == 'Failed'" invisible="state == 'Asked'"/>
                     </div>
                     <div class="lp_changes text-break my-2" invisible="not said"><field name="said"/></div>
                     <!-- Not in the header: a phone shows only the first header button. -->
@@ -99,7 +99,7 @@
                         <list create="0" edit="0" delete="0" no_open="1" limit="20">
                             <field name="asked_at" string="Asked" width="140px"/>
                             <field name="headline" string="Title"/>
-                            <field name="state" string="Status" widget="badge" decoration-success="state in ('Approved', 'Live', 'Kept')" decoration-info="state in ('Scheduled', 'Going live', 'Going back')" decoration-warning="state in ('Declined', 'Rejected', 'Waiting')" decoration-danger="state == 'Failed'"/>
+                            <field name="state" string="Status" widget="badge" decoration-success="state in ('Approved', 'Added', 'Live', 'Kept')" decoration-info="state in ('Adding', 'Scheduled', 'Going live', 'Going back')" decoration-warning="state in ('Declined', 'Rejected', 'Waiting')" decoration-danger="state == 'Failed'"/>
                             <field name="can_undo" column_invisible="1"/>
                             <button name="action_undo" type="object" string="Undo" class="btn-secondary" invisible="not can_undo"/>
                             <button name="action_open" type="object" string="Open" class="btn-link"/>
@@ -108,7 +108,7 @@
                             <templates><t t-name="card">
                                 <field name="can_undo" invisible="1"/>
                                 <field name="headline" class="fw-bold"/>
-                                <div><field name="state" widget="badge" decoration-success="state in ('Approved', 'Live', 'Kept')" decoration-info="state in ('Scheduled', 'Going live', 'Going back')" decoration-warning="state in ('Declined', 'Rejected', 'Waiting')" decoration-danger="state == 'Failed'"/></div>
+                                <div><field name="state" widget="badge" decoration-success="state in ('Approved', 'Added', 'Live', 'Kept')" decoration-info="state in ('Adding', 'Scheduled', 'Going live', 'Going back')" decoration-warning="state in ('Declined', 'Rejected', 'Waiting')" decoration-danger="state == 'Failed'"/></div>
                                 <div class="text-muted">Asked <field name="asked_at"/></div>
                                 <div class="d-flex gap-2 mt-2">
                                     <button name="action_undo" type="object" string="Undo" class="btn-secondary" invisible="not can_undo"/>
