@@ -323,6 +323,20 @@ class TestPlacement(HttpCase):
         self.assertEqual(request["applied_settings"], {SIZE_SETTING: size.model_dump()})
         self.assertEqual(description.with_testing_settings(store.move_settings(request)).testing_settings, {})
 
+    def test_the_record_of_a_closed_change_follows_its_preview_to_the_server_that_holds_it(self) -> None:
+        from ..event_intake import follow_preview
+
+        product, source, target = self.product.ids[0], self.source.ids[0], self.target.ids[0]
+        lane = self.registrations.create({"product_id": product, "name": "preview-41", "host_id": source})
+        follow_preview(self.env, product, "preview-41", [target, source])
+        self.assertEqual(lane["host_id"], self.source, "It is retired where the record says before the other copy.")
+        follow_preview(self.env, product, "preview-41", [target])
+        self.assertEqual(lane["host_id"], self.target)
+        moves = records(self.env, MoveRequest)
+        moves.create({"product": self.product.name, "product_id": product, "lane": "preview-41", "work": Work.MOVE})
+        follow_preview(self.env, product, "preview-41", [source])
+        self.assertEqual(lane["host_id"], self.target, "Work that has not ended keeps its server.")
+
     def test_placing_empty_previews_does_not_enqueue_close_checks(self) -> None:
         for number in range(1, 7):
             self.assertEqual(self.assign(f"preview-{number}").status_code, 200)

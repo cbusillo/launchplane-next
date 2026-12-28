@@ -64,7 +64,7 @@ def test_an_open_odoo_page_is_a_live_connection_to_the_events_port(line: str, is
 def test_a_server_names_every_preview_that_left_anything_there() -> None:
     client = Mock()
     labels = {"launchplane.product": "shop", "launchplane.lane": "preview-3"}
-    container = {
+    container: dict[str, object] = {
         "Names": ["/web"],
         "Image": "site",
         "ImageID": "sha256:1",
@@ -77,3 +77,4 @@ def test_a_server_names_every_preview_that_left_anything_there() -> None:
     volume = {"Name": "data", "Labels": labels | {"launchplane.lane": "preview-12"}}
     client.api.volumes.return_value = {"Volumes": [volume]}
     assert ContainerHost(client, "fixture").previews_of("shop") == {3, 12}
+    assert client.api.containers.call_args.kwargs == {"all": True, "filters": {"label": "launchplane.product=shop"}}

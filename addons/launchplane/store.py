@@ -613,6 +613,7 @@ def check_event(
     last = requests.search(domain, order="id desc", limit=1)
     if asked.work == Work.RETIRE:
         vacant = not active and not observed.route.names and not observed.instances and not observed.background_services
+        vacant = vacant and all(observed.keeps_data(found) for found in observed.data_sets)
         if vacant and (not last or (last.work == Work.RETIRE and last.stands == Stands.DONE)):
             raise EventUnchanged()
         return

@@ -17,7 +17,7 @@ env.cr.commit()
 LOOK = """
 from threading import Event
 from unittest.mock import MagicMock, patch
-from launchplane.git_host import GitHostError, PreviewChanges
+from launchplane.git_host import GitHostError, PreviewChange, PreviewChanges
 from odoo.addons.launchplane import event_intake
 
 product = env["launchplane.product"].search([("name", "=", {product!r})])
@@ -26,9 +26,11 @@ git = MagicMock(source=event_intake.RequestStore.description(product).publishing
 def previews(asked):
     if {closed!r} is None:
         raise GitHostError("GitHub does not answer.")
-    return PreviewChanges([], asked & {closed!r}, asked - {closed!r})
+    opened = [PreviewChange(number, "head", True) for number in sorted(asked - {closed!r})]
+    return PreviewChanges(opened, asked & {closed!r}, set())
 
 git.previews.side_effect = previews
+git.publication.return_value = None
 wake = event_intake.Wake(git.source.repository, 1, "wake")
 with patch.object(event_intake.git_host, "reader"), patch.object(event_intake, "EventSource", return_value=git):
     event_intake.reconcile(env.registry, wake, Event())
@@ -73,7 +75,8 @@ def test_a_running_preview_without_a_record_goes_with_its_data_once_its_change_c
     assert running == {f"{kind} of {lane}" for kind in ("container", "volume", "network") for lane in ("preview-41", "preview-42")}
 
     look(product, None)
-    assert parts(product) == running, "GitHub did not answer, so nothing may go."
+    asked = f"print(env['launchplane.request'].sudo().search_count([('product', '=', {product!r})]))"
+    assert odoo_shell(asked).strip().endswith("0"), "GitHub did not answer, so nothing may be asked to go."
     look(product, {41})
     wait_for(lambda: not any(part.endswith("preview-41") for part in parts(product)), seconds=120)
     assert parts(product) == {part for part in running if part.endswith("preview-42")}

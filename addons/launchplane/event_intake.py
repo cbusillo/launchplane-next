@@ -6,6 +6,7 @@ from http import HTTPStatus
 from itertools import count
 from pathlib import Path
 from threading import Event
+from typing import cast
 from uuid import uuid4
 
 from docker.errors import DockerException
@@ -31,6 +32,7 @@ from launchplane.workflow import Publisher
 from .boundary import process_secrets
 from .controllers import current, json_response
 from .hosts import lane_host, waiting_hosts
+from .preview_idle import pending_preview_move
 from .reports import Product
 from .requests import PREVIEW, LaneRegistration, MoveRequest, records
 from .store import (
@@ -226,26 +228,30 @@ def open_preview_publication(
         return None
 
 
-# A preview can outlive its record, so the servers are asked too. One without a record gets one, which says where to remove it.
-def previews_on_servers(registry: Registry, product: str, product_id: int) -> set[int]:
-    found: set[int] = set()
+# A preview can outlive its record, so every server is asked which changes it holds a preview of.
+def previews_on_servers(registry: Registry, product: str) -> dict[int, list[int]]:
+    holders: dict[int, list[int]] = {}
     with registry.cursor() as cr:
         targets = waiting_hosts(api.Environment(cr, SUPERUSER_ID, {}), set(), set())
     for target in targets:
         try:
             host = target.connect(process_secrets, reading=True)
             with closing(host.client):
-                numbers = host.previews_of(product)
+                for number in host.previews_of(product):
+                    holders.setdefault(number, []).append(cast(int, target.id))
         except ContainerHostError as error:
             _logger.warning("Could not look for forgotten previews of %s on %s: %s", product, target.name, error)
-            continue
-        with registry.cursor() as cr:
-            lanes = records(api.Environment(cr, SUPERUSER_ID, {}), LaneRegistration)
-            known = set(lanes.search([("product_id", "=", product_id)]).mapped("name"))
-            forgotten = [f"preview-{number}" for number in sorted(numbers) if f"preview-{number}" not in known]
-            lanes.create([{"product_id": product_id, "name": lane, "host_id": target.id} for lane in forgotten])
-        found |= numbers
-    return found
+    return holders
+
+
+# A lane is retired on the server its record names, so the record of a closed change follows its preview.
+def follow_preview(env: api.Environment, product: int, lane: str, servers: list[int]) -> None:
+    lanes = records(env, LaneRegistration)
+    known = lanes.search([("product_id", "=", product), ("name", "=", lane)])
+    if not known:
+        lanes.create([{"product_id": product, "name": lane, "host_id": servers[0]}])
+    elif known["host_id"].id not in servers and not pending_preview_move(env, product, lane):
+        known.write({"host_id": servers[0]})
 
 
 def reconcile(registry: Registry, wake: Wake, stopped: Event) -> str:
@@ -258,11 +264,10 @@ def reconcile(registry: Registry, wake: Wake, stopped: Event) -> str:
         product, product_id = str(record.name), record.ids[0]
         registered = {int(number[1]) for lane in reserved_previews(env, product_id) if (number := PREVIEW.fullmatch(lane))}
         bot = RequestStore.is_bot(record)
-    if not bot:
-        registered |= previews_on_servers(registry, product, product_id)
+    holders = {} if bot else previews_on_servers(registry, product)
     with git_host.reader(source.repository, events=True) as client:
         git = EventSource(client, source, wake.repository_id)
-        return reconcile_publications(registry, git, product, product_id, registered, stopped, previews=not bot)
+        return reconcile_publications(registry, git, product, product_id, registered, stopped, previews=not bot, holders=holders)
 
 
 def listed_previews(git: EventSource, registered: set[int], waiting: list[str]) -> PreviewChanges:
@@ -282,9 +287,11 @@ def reconcile_publications(
     stopped: Event,
     *,
     previews: bool = True,
+    holders: dict[int, list[int]] | None = None,
 ) -> str:
     waiting: list[str] = []
-    changes = listed_previews(git, registered, waiting) if previews else PreviewChanges([], set(), set())
+    holders = holders or {}
+    changes = listed_previews(git, registered | holders.keys(), waiting) if previews else PreviewChanges([], set(), set())
     waiting.extend(f"Waiting to confirm whether preview-{number} closed." for number in sorted(changes.unconfirmed))
     sleeping = False
 
@@ -302,6 +309,9 @@ def reconcile_publications(
             waiting.append(str(error) if isinstance(error, Refused) else f"Waiting for a readable host for {lane}.")
 
     for number in sorted(changes.closed):
+        if servers := holders.get(number):
+            with registry.cursor() as cr:
+                follow_preview(api.Environment(cr, SUPERUSER_ID, {}), product_id, f"preview-{number}", servers)
         deliver(f"preview-{number}", None)
     for change in (row for row in changes.opened if row.same_repository):
         if build := open_preview_publication(registry, product, product_id, git, change, waiting):
