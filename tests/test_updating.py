@@ -7,7 +7,7 @@ from functools import partial
 from json import loads
 from pathlib import Path
 from typing import NamedTuple, cast
-from unittest.mock import Mock, call, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 import pytest
 from docker.errors import APIError
@@ -3870,6 +3870,25 @@ def assert_failed_switch(lanes: Lanes, target: LaneBuild, by: Witness) -> None:
     assert record.end.call_args.kwargs["decided"] is Verdict.COMMITTED
     assert record.end.call_args.args[1] is Stands.FAILED
     assert record.end.call_args.args[3]
+
+
+def test_a_request_that_fails_outside_its_own_work_does_not_stop_the_worker_or_the_next_request() -> None:
+    bad, good = Mock(id=1, product="bad", lane="testing"), Mock(id=2, product="good", lane="testing")
+    record = MagicMock()
+    record.next_up.return_value = [bad, good]
+    taken: list[int] = []
+
+    def take_up(request: int) -> None:
+        taken.append(request)
+        if request == 1:
+            raise ValueError("A saved value could not be read.")
+
+    record.take_up.side_effect = take_up
+    secrets = Mock()
+    secrets.secrets_seen.return_value = frozenset()
+    bad.attempted.return_value = "The move"
+    assert Worker(record, Mock(), secrets).worked_one()
+    assert taken == [1, 2]
 
 
 def test_a_crashing_service_ends_the_switch_and_allows_another_build() -> None:

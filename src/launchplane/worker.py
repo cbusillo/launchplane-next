@@ -291,7 +291,18 @@ class Worker:
         return False
 
     def work_next(self) -> bool:
-        return any(self.worked(request) for request in self.record.next_up())
+        return any(self.worked_or_passed_over(request) for request in self.record.next_up())
+
+    def worked_or_passed_over(self, request: Request) -> bool:
+        # noinspection PyBroadException
+        try:
+            return self.worked(request)
+        except Interrupted, RecordError:
+            raise
+        except Exception as error:  # noqa: BLE001
+            where = "".join(traceback.format_tb(error.__traceback__))
+            log.error("Request %s was passed over: %s\n%s", request.id, type(error).__name__, where)
+            return False
 
     def claimed(self, lane: Lane) -> bool:
         with self.choosing:

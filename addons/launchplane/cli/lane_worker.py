@@ -10,24 +10,9 @@ from typing import TYPE_CHECKING, cast
 from odoo.cli import Command
 from odoo.orm.registry import Registry
 from odoo.service.server import load_server_wide_modules
-from odoo.sql_db import db_connect
 from odoo.tools import config
-from psycopg2 import OperationalError
-from psycopg2.errors import UndefinedTable
 
 log = logging.getLogger(__name__)
-
-
-def requests_left_working(database: str) -> tuple[int, ...] | None:
-    try:
-        with db_connect(database).cursor() as cr:
-            cr.execute(  # pyright: ignore[reportUnknownMemberType]
-                "SELECT DISTINCT a.request_id FROM launchplane_attempt a JOIN launchplane_request r ON r.id = a.request_id "
-                "WHERE a.saved_ended IS NULL AND r.stands = 'working' ORDER BY a.request_id"
-            )
-            return tuple(row[0] for row in cr.fetchall())
-    except OperationalError, UndefinedTable:
-        return None
 
 
 def stopping_requested() -> Event:
@@ -66,11 +51,6 @@ class LaneWorker(Command):
         host_operations = "--host-operations" in args
         args = [option for option in args if option != "--host-operations"]
         config.parse_config(args, setup_logging=True)
-        if TYPE_CHECKING:
-            from ..executor import restart_window
-        else:
-            from odoo.addons.launchplane.executor import restart_window
-
         # noinspection PyUnnecessaryCast
         [database] = cast(list[str], config["db_name"])
         if host_operations:
@@ -82,17 +62,10 @@ class LaneWorker(Command):
             load_server_wide_modules()
             serve_operations(Registry(database))  # pyright: ignore[reportUnknownArgumentType]
             return
-        with restart_window(lambda: requests_left_working(database)) as window:
-            if window.stopped:
-                candidates = window.candidates()
-                if not candidates:
-                    raise SystemExit("The lane worker reached its crash limit with no recurring request. Restarting.")
-                log.error("The lane worker stopped at its crash limit with recurring requests %s.", sorted(candidates))
-                return
-            load_server_wide_modules()
-            cancelled = stopping_requested()
-            while not cancelled.is_set() and LaneWorker.serve(database, cancelled):
-                log.info("Host connection settings changed. Reopening lane worker connections.")
+        load_server_wide_modules()
+        cancelled = stopping_requested()
+        while not cancelled.is_set() and LaneWorker.serve(database, cancelled):
+            log.info("Host connection settings changed. Reopening lane worker connections.")
 
     @staticmethod
     def serve(database: str, cancelled: Event | None = None) -> bool:

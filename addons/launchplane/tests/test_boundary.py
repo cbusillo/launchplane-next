@@ -35,7 +35,6 @@ from .. import store as store_module
 from ..backup_work import ProductionStorage
 from ..boundary import process_secrets
 from ..cli import lane_worker
-from ..executor import CRASH_LIMIT, CRASH_WINDOW_SECONDS, Crash, CrashWindow
 from ..operations import Call, Operation, perform_for_actor
 from ..requests import EXPECTED_WORK_SETTING
 from ..store import RequestStore
@@ -129,44 +128,7 @@ class TestSavedOutcome(TransactionCase):
             gate.refuse("invented production-only secret")
         gate.refuse("ordinary release notes")
 
-    def test_crashes_outside_the_window_expire_and_only_a_recurring_request_is_named(self) -> None:
-        early = tuple(Crash(float(number), (7, 10 + number)) for number in range(CRASH_LIMIT - 1))
-        expired = CrashWindow(running=True, crashes=early).restarting(CRASH_WINDOW_SECONDS + 100, lambda: (7,))
-        self.assertTrue(expired.running)
-        self.assertEqual(len(expired.crashes), 1)
-        stopped = CrashWindow(running=True, crashes=early).restarting(CRASH_LIMIT + 1, lambda: (7, 111))
-        self.assertTrue(stopped.stopped)
-        self.assertEqual(stopped.request(), 7)
-        unread = CrashWindow(stopped=True, crashes=(*stopped.crashes, Crash(100.0, None)))
-        self.assertEqual(unread.request(), 7)
-        no_request = CrashWindow(stopped=True, crashes=(*stopped.crashes, Crash(100.0, ())))
-        self.assertFalse(no_request.candidates())
-        restarted = stopped.restarting(CRASH_LIMIT + 1, lambda: ())
-        self.assertTrue(restarted.running)
-        self.assertFalse(restarted.crashes)
-
-    def test_unattributed_executor_crashes_leave_a_failure_for_the_restart_policy(self) -> None:
-        with (
-            patch.object(lane_worker.config, "parse_config"),
-            patch.object(executor, "restart_window", return_value=nullcontext(CrashWindow(stopped=True))),
-            patch.object(lane_worker.LaneWorker, "serve") as serve,
-            cast(TestCase, self).assertRaises(SystemExit) as failure,
-        ):
-            lane_worker.LaneWorker.run([])
-        self.assertTrue(failure.exception.code)
-        serve.assert_not_called()
-
-    def test_a_crash_loop_with_multiple_recurring_requests_still_stops(self) -> None:
-        crashes = tuple(Crash(float(number), (1, 2)) for number in range(CRASH_LIMIT))
-        with (
-            patch.object(lane_worker.config, "parse_config"),
-            patch.object(executor, "restart_window", return_value=nullcontext(CrashWindow(stopped=True, crashes=crashes))),
-            patch.object(lane_worker.LaneWorker, "serve") as serve,
-        ):
-            lane_worker.LaneWorker.run([])
-        serve.assert_not_called()
-
-    def test_a_credential_rollover_reopens_without_spending_the_crash_budget(self) -> None:
+    def test_a_credential_rollover_reopens_inside_the_same_worker(self) -> None:
         cancelled = Event()
 
         observed: list[str] = []
@@ -181,12 +143,10 @@ class TestSavedOutcome(TransactionCase):
             patch.object(lane_worker.config, "parse_config"),
             patch.object(lane_worker, "load_server_wide_modules") as load_modules,
             patch.object(lane_worker, "stopping_requested", return_value=cancelled),
-            patch.object(executor, "restart_window", return_value=nullcontext(CrashWindow(running=True))) as restart_window,
             patch.object(lane_worker.LaneWorker, "serve", side_effect=serve_once) as serve,
         ):
             lane_worker.LaneWorker.run([])
         self.assertEqual(serve.call_count, 2)
-        restart_window.assert_called_once()
         load_modules.assert_called_once()
 
     def test_bound_guest_never_falls_back_to_the_control_token_and_sees_rotation(self) -> None:
