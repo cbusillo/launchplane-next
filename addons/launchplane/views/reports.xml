@@ -171,7 +171,9 @@
         <field name="model">launchplane.product</field>
         <field name="priority">40</field>
         <field name="arch" type="xml">
-            <form><sheet><group><field name="name"/><field name="label"/>
+            <form delete="0"><sheet><group><field name="name" readonly="id"/>
+                <div colspan="2" class="text-muted" invisible="id">Can't be changed later.</div>
+                <field name="label"/>
                 <field name="client_id"/><field name="responsible_id"/>
                 <field name="production_use"/>
                 <field name="public_address" groups="base.group_system" placeholder="https://example.com"/>
@@ -205,7 +207,7 @@
         <field name="model">launchplane.product</field>
         <field name="priority">40</field>
         <field name="arch" type="xml">
-            <list><field name="display_name"/><field name="client_id"/><field name="responsible_id"/></list>
+            <list delete="0"><field name="display_name"/><field name="client_id"/><field name="responsible_id"/></list>
         </field>
     </record>
     <record id="action_registration" model="ir.actions.act_window">
@@ -222,6 +224,9 @@
                 <input type="hidden" name="move_request" t-att-value="move_request.id"/>
                 <span t-field="move_request.display_name"/> · <span t-field="move_request.lane"/>
             </div>
+        </xpath>
+        <xpath expr="//select[@name='team']//t[@t-out='team.name']" position="attributes">
+            <attribute name="t-out">team.sudo().launchplane_product_ids.display_name or team.name</attribute>
         </xpath>
     </template>
     <record id="ticket_reported_request_form" model="ir.ui.view">

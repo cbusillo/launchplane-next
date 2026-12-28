@@ -13,7 +13,7 @@ The home screen is a dashboard, not a to-do list.
 - A row opens its site. The issue, failed update and question links stay on Home.
 - A person who waits for an answer from a test site's House Assistant shows under the site's row, with who, where and since when. It appears and goes as soon as Launchplane knows, on every open Home. It adds **No seat is listening** while that is so. That goes as soon as a seat starts, and comes back within three minutes after one stops. Only the Director sees it.
 - On a phone, products needing a look come first, worst first, as cards. Everything else is one line each under Calm.
-- Odoo’s app menu opens Sites, Releases, Helpdesk and Administration. Administration holds registration, people, placement, lanes, instances, data sets and hosts.
+- Odoo’s app menu opens Sites, Helpdesk and Administration. A Client’s has Releases and Changes too. Administration holds registration, people, placement, lanes, instances, data sets and hosts.
 
 ## Sites
 
