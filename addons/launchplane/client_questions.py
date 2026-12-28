@@ -147,6 +147,7 @@ class ClientQuestion(models.Model):
     can_refuse = fields.Boolean(compute="_compute_form")
     can_release_now = fields.Boolean(compute="_compute_form")
     can_retry = fields.Boolean(compute="_compute_form")
+    can_report = fields.Boolean(compute="_compute_form")
     # The site page's form reads itself again while this is set.
     release_unsettled = fields.Boolean(compute="_compute_form")
 
@@ -205,6 +206,7 @@ class ClientQuestion(models.Model):
             "can_refuse": active,
             "can_release_now": False,
             "can_retry": False,
+            "can_report": False,
             "release_unsettled": False,
         }
 
@@ -221,6 +223,7 @@ class ClientQuestion(models.Model):
             "can_refuse": still.reject,
             "can_release_now": bool(still.sooner_at),
             "can_retry": can_retry_rejection(release, self.env.uid),
+            "can_report": bool(release._request()),  # pyright: ignore[reportPrivateUsage]
             # A finished release still says Going live until the public check has seen it.
             "release_unsettled": bool(
                 release.decision and (move.stands in (Stands.WAITING, Stands.WORKING) or self.state == "Going live")
@@ -243,6 +246,16 @@ class ClientQuestion(models.Model):
         if not release or not can_retry_rejection(release, self.env.uid):
             raise UserError(REPLACED)
         return self._answer("reject", str(release.reason))
+
+    # The ticket names the exact update, which New ticket can't.
+    def action_report(self) -> dict[str, str]:
+        self.ensure_one()
+        self.check_access("read")
+        release = cast(ReleaseReview, self.sudo()["release_id"])
+        sent = release._request() if release else None  # pyright: ignore[reportPrivateUsage]
+        if not sent:
+            raise UserError(REPLACED)
+        return sent.sudo(False).action_file_issue()
 
     def _ask(self, decision: str) -> dict[str, Any]:
         self.ensure_one()

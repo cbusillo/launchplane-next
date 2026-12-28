@@ -224,10 +224,27 @@ class TestClientQuestions(ClientBarCase):
         (row,) = self._call("launchplane.request", "read", released.ids, ["site_note"])["result"]
         self.assertEqual(row["site_note"], "Each part shows which bikes it fits.")
 
+    def test_a_client_reports_a_problem_with_the_exact_update(self) -> None:
+        def offered() -> bool:
+            (shown,) = self._call("launchplane.client.question", "read", [question], ["can_report"])["result"]
+            return shown["can_report"]
+
+        question = 2 * self.review.ids[0] + 1
+        self.authenticate(self.client["login"], self.client["login"])  # pyright: ignore[reportUnknownMemberType]
+        self.assertFalse(offered(), "Nothing has gone out yet, and Reject asks what is wrong.")
+        self.assertIn("error", self._call("launchplane.client.question", "action_report", [question]))
+        sent = self._accept(Stands.DONE, release_verdict="committed", ended_at=self._ago(minutes=30))
+        self.assertTrue(offered())
+        opened = self._call("launchplane.client.question", "action_report", [question])["result"]
+        self.assertEqual(opened, sent.action_file_issue())
+        self.assertEqual(self._open(self.client, opened["url"]).status_code, HTTPStatus.OK)
+        self.assertNotEqual(self._open(self.other, opened["url"]).status_code, HTTPStatus.OK)
+        self.assertIn("error", self._call("launchplane.client.question", "action_report", [question]), "Not their release.")
+
     def test_another_client_cannot_answer_or_open_the_pop_up_for_someone_elses_question(self) -> None:
         self.authenticate(self.other["login"], self.other["login"])  # pyright: ignore[reportUnknownMemberType]
         question = 2 * self.change.ids[0]
-        for button in ("action_agree", "action_refuse", "action_undo", "action_open"):
+        for button in ("action_agree", "action_refuse", "action_undo", "action_open", "action_report"):
             self.assertIn("error", self._call("launchplane.client.question", button, [question]), button)
         forged: dict[str, Any] = {"question": question, "kind": "change", "decision": "accept"}
         window = self._call("launchplane.client.answer", "create", [forged])["result"]
