@@ -832,7 +832,7 @@ class TraefikProxy:
             return False
         result = self.host.run_in(web, ["cat", "/proc/net/tcp", "/proc/net/tcp6"])
         if not result.succeeded:
-            raise ProxyError(f"The open pages of {web_address} could not be read: {result.output}")
+            raise ProxyError("The open pages of a preview could not be read.")
         return holds_connection(result.output, events_port_for(route.file.port))
 
     def start(self) -> None:

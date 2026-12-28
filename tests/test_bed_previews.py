@@ -24,18 +24,22 @@ from tests.bed import (
 from tests.website_builds import WEBSITE_A, WEBSITE_B
 
 pytestmark = [needs_test_bed, pytest.mark.usefixtures("website_builds")]
-NEIGHBOR = "preview-room-neighbor"
-FILLER = "/srv/launchplane/data/preview-room-filler"
 READ_ROOM = """
 import json
 from odoo.addons.launchplane.boundary import process_secrets
 from odoo.addons.launchplane.hosts import lane_host
 host = lane_host(env, {product!r}, "testing").connect(process_secrets)
 server = host.server_use()
-free, kept = host.disk_use(server)
-size = server.size_of_preview({product!r}).memory
-print(json.dumps({{"free": server.free_for_previews({{}}).memory, "preview": size, "disk": free, "copy": max(kept.values())}}))
+free, _ = host.lane_storage().room([])
+lane = {product!r}, "preview-9"
+size = server.size_of_preview(lane[0]).memory
+copies = sum(host.copies_on_disk(server).values())
+print(json.dumps({{"free": server.free_for(lane, {{}}).memory, "preview": size, "disk": free, "copies": copies}}))
 """
+
+
+def filler(product: str) -> str:
+    return f"/srv/launchplane/data/{product}-filler"
 
 
 @pytest.fixture
@@ -45,7 +49,7 @@ def product() -> Iterator[str]:
     try:
         yield name
     finally:
-        on_scratch(f"docker rm --force {NEIGHBOR} >/dev/null 2>&1 || true; rm -f {FILLER}")
+        on_scratch(f"docker rm --force {name}-neighbor >/dev/null 2>&1 || true; rm -f {filler(name)}")
         for lane in ("preview-3", "preview-2", "preview-1", "testing"):
             settle_fixture_lane(name, lane)
             retire(name, lane)
@@ -85,16 +89,16 @@ def test_more_previews_than_fit_share_a_server_with_testing_by_room_and_last_use
     before = room(product)
     # A neighbor with a promised size takes the rest, so the server fits this Testing site and two of its previews.
     promised = before["free"] - before["preview"] * 5 // 2
-    on_scratch(f"docker run -d --name {NEIGHBOR} --memory {promised} --memory-swap {promised} {WEBSITE_A}")
+    on_scratch(f"docker run -d --name {product}-neighbor --memory {promised} --memory-swap {promised} {WEBSITE_A}")
     record_property("room", before | {"promised": promised})
     assert move_lane(product, "preview-1", WEBSITE_A)[0] == 200
 
     # No disk: the change waits, names what holds it, and nothing is deleted.
-    on_scratch(f"fallocate -l {before['disk'] - before['copy']} {FILLER}")
+    on_scratch(f"fallocate -l {before['disk'] - before['copies']} {filler(product)}")
     second = ask_lane(product, "preview-2", "move", {"build": WEBSITE_A})
     record_property("disk", reason_to_wait(second, "preview 1"))
     assert awake(product) == {"testing", "preview-1"}
-    on_scratch(f"rm {FILLER}")
+    on_scratch(f"rm {filler(product)}")
     assert request_ended(second)["stands"] == "done"
 
     # No memory: both were just started, so neither is put to sleep, and Testing still gets its next version.

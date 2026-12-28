@@ -26,25 +26,27 @@ def site(web: int, database: int = 0, *, extra: int = 0) -> SiteUse:
     return SiteUse(mib(web + database + extra), parts, "web", NOW)
 
 
-def test_the_room_kept_for_sites_is_one_more_copy_of_the_largest() -> None:
+def test_each_site_keeps_room_for_one_more_copy_of_itself() -> None:
     sites = {("shop", "production"): site(700, 300), TESTING: site(400, 200), OPEN: site(9000)}
-    assert ServerUse(mib(5000), sites).kept_for_sites == mib(1000)
+    assert ServerUse(mib(5000), sites).kept_for_sites == mib(1600)
 
 
 def test_a_site_that_already_runs_its_second_copy_does_not_need_that_room_again() -> None:
     alone = ServerUse(mib(1000), {TESTING: site(400, 200)})
     moving = ServerUse(mib(400), {TESTING: site(400, 200, extra=600)})
-    assert alone.free_for_previews({}) == moving.free_for_previews({}) == mib(400)
+    assert alone.free_for(OPEN, {}) == moving.free_for(OPEN, {}) == mib(400)
 
 
 def test_a_preview_that_has_not_grown_yet_still_counts_as_its_testing_site() -> None:
     server = ServerUse(mib(2000), {TESTING: site(400, 200), OPEN: site(100)})
-    assert server.free_for_previews({}) == mib(2000 - 600 - 500)
+    assert server.free_for(OLDER, {}) == mib(2000 - 600 - 500)
+    assert server.free_for(OPEN, {}) == mib(2000 - 600)
 
 
 def test_two_previews_that_start_together_are_not_given_the_same_room() -> None:
     server = ServerUse(mib(1300), {TESTING: site(400, 200)})
-    assert server.free_for_previews({OPEN: mib(600)}) == mib(100)
+    assert server.free_for(OLDER, {OPEN: mib(600)}) == mib(100)
+    assert server.free_for(OPEN, {OPEN: mib(600)}) == mib(700)
 
 
 def test_a_sized_preview_needs_its_size_and_an_unsized_one_what_testing_uses() -> None:

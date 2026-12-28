@@ -95,16 +95,16 @@ A preview stays awake until its server needs the room. When one has to start or 
 | What Launchplane reads | Where it comes from |
 | --- | --- |
 | Room on the server | Its memory, less the reserve every deployment already leaves, less what each container holds. A container with a limit holds its limit. Any other holds what it uses now without idle file cache, plus the usual headroom. |
-| Room kept free | One more copy of the largest production or Testing site on that server, because a new version starts beside the one that serves. A second copy that already runs counts toward it. |
-| What a preview needs | Its size, if it has one. Otherwise what its product's Testing site uses on that server now. |
-| Last use | The last visit in the proxy's log or the last start, whichever is later. Launchplane's own checks don't count. |
-| In use now | A visit or start within the time the proxy keeps a quiet visitor's connection, 3 minutes unless the proxy says otherwise, or an open Odoo page. |
+| Room kept free | One more copy of every production and Testing site on that server, because a new version starts beside the one that serves. A second copy that already runs counts toward it. |
+| What a preview needs | Its size, if it has one. Otherwise what its product's Testing site uses on that server now. Without Testing there, what another preview of the product uses. |
+| Last use | The last visit in the proxy's log or the last start, whichever is later. Launchplane's own checks don't count. A proxy that was made again has a new log, so its making counts as a use. |
+| In use now | A visit or start within the time the proxy keeps a quiet visitor's connection, 3 minutes unless the proxy says otherwise, or an open Odoo page. Someone who reads a page of another kind of site for longer than that can find it asleep on the next click. |
 
 A preview in use stays awake. If the rest don't free enough, the request waits, says so and names the previews that hold the room. A product's Client can read that reason, so previews of other products are only counted. If a production or Testing site grows into the room kept free, unused previews go to sleep within about half a minute.
 
-A new version of an awake preview starts beside the old one, so it needs room for both. If the preview goes to sleep while that version waits, the version starts within a few minutes after someone opens the preview.
+A new version of an awake preview starts beside the old one, so it needs room for both. A server with room for only one copy keeps the old version, and the request says so. If the preview goes to sleep while that version waits, the version starts within a few minutes after someone opens the preview.
 
-Sleeping frees no disk. Before a preview starts, the disk must have room for one more copy of its product's Testing site, data and image, beside one more copy of the largest production or Testing site. If it doesn't, the request waits and names the previews that keep data there. Nothing is deleted until a change closes.
+Sleeping frees no disk. Before a preview starts, the disk must have room for one more copy of its product's Testing site, data and image, beside one more copy of every production and Testing site. If it doesn't, the request waits and names the previews that keep data there. Nothing is deleted until a change closes.
 
 Open a paused preview from Home or the review while signed in. The page asks Launchplane to start the same lane, check it and serve it again. The **Wake** button also works without JavaScript.
 

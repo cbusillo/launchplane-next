@@ -326,13 +326,14 @@ def follow_main(registry: Registry, number: int) -> None:
         admit_event(registry, name, number, source, "testing", newest)
 
 
-# A newer version gave way when its preview went to sleep without room for both. Once the preview is open, it is due again.
+# A newer version gave way when its preview was to sleep. It is due again once the preview is open, or stayed awake after all.
 def owes_newer_version(env: api.Environment, product: int) -> bool:
     gave_way = records(env, MoveRequest).search(
         [("product_id", "=", product), ("work", "=", Work.MOVE), ("replaced_by_id.preview_idle_before", "!=", False)]
     )
     latest = [last_lane_request(env, product, lane) for lane in {str(row.lane) for row in gave_way}]
-    return any(row.work == Work.END_MAINTENANCE and row.stands == Stands.DONE for row in latest)
+    opened = any(row.work == Work.END_MAINTENANCE and row.stands == Stands.DONE for row in latest)
+    return opened or any(row.preview_idle_before and row.stands == Stands.FAILED for row in latest)
 
 
 # An event sent while Launchplane was closed never arrives, so previews are also looked at without one.

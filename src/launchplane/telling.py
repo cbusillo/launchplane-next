@@ -10,6 +10,7 @@ from launchplane.steps import Action, Command, Event, Sent, Verb
 
 type Tell = Callable[[str, str | None], None]
 CAPACITY_CHECK: Final = "check deployment capacity for "
+ROOM_GIVEN: Final = "make sure the server has room for the preview"
 UPDATE_DATA_LINE: Final = "update the data of "
 BOT_RESTART_REFUSED: Final = "check the restarted bot "
 PREVIOUS_RESTART_FAILED: Final = "The previous version couldn't restart. You can try it again."

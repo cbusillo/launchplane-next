@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 from odoo.tests import TransactionCase
 
 from launchplane.act import SERVER_ROOM, Lanes, RefreshWaiting, Stopped
+from launchplane.docker_answers import ContainerHostError
 from launchplane.git_host import Publication
 from launchplane.host_secrets import HostSecrets
 from launchplane.instance import (
@@ -30,18 +31,17 @@ from launchplane.instance import (
 )
 from launchplane.judge import Work
 from launchplane.preview_room import ServerUse, SiteUse
-from launchplane.product import Product as LaunchplaneProduct
-from launchplane.record import Asked, Gate, RecordError, Stands
-from launchplane.sizing import MIB, Limit
-from launchplane.telling import Witness
+from launchplane.record import Asked, Gate, RecordError, Refused, Stands
+from launchplane.sizing import MIB, Limit, Size
+from launchplane.telling import ROOM_GIVEN, Witness
 from launchplane.workflow import Publisher
 
 from .. import event_intake, preview_idle
 from ..hosts import Host
 from ..reports import Product
-from ..requests import AttemptRecord, LaneRegistration, MoveRequest, records
+from ..requests import AttemptRecord, EventRecord, LaneRegistration, MoveRequest, records
 from ..self_move import BedLanes
-from ..store import EVENT_ACTOR, PreviewPaused, RequestStore, check_event
+from ..store import EVENT_ACTOR, PreviewPaused, RequestStore, check_event, check_event_requests
 
 
 class TestPreviewIdle(TransactionCase):
@@ -95,6 +95,7 @@ class TestPreviewIdle(TransactionCase):
         proxy.read.return_value = ProxySeen(True, True)
         proxy.keeps_visitors_for.return_value = timedelta(minutes=3)
         proxy.has_open_page.return_value = False
+        host.log_began.return_value = now - timedelta(days=30)
         lanes = {str(row.name) for row in records(self.env, LaneRegistration).search([("product_id", "=", self.product.id)])}
         records(self.env, LaneRegistration).create(
             [{"product_id": self.product.id, "name": lane} for lane in sorted(ages.keys() - lanes)]
@@ -105,16 +106,19 @@ class TestPreviewIdle(TransactionCase):
         return json.dumps({"RequestHost": web_address_of(str(self.product.name), lane), "StartUTC": datetime.now(UTC).isoformat()})
 
     # Odoo undoes what an expected error left behind, and the pauses are what these tests look at.
-    def _wait_for_room(self, lanes: BedLanes, lane: str, *, copies: bool = False) -> str:
+    def _wait_for_room(self, lanes: BedLanes, lane: str, *, moves: bool = False, actor: str = SERVER_ROOM) -> str:
         try:
-            lanes.take_preview_room((str(self.product.name), lane), LaunchplaneProduct(), Witness(), copies=copies)
+            self._take_room(lanes, lane, moves=moves)
         except RefreshWaiting as waiting:
-            self.assertEqual(waiting.actor, SERVER_ROOM)
+            self.assertEqual(waiting.actor, actor)
             return str(waiting)
         self.fail(f"{lane} was given room.")
 
-    def _start(self, host: Mock, proxy: Mock) -> str:
-        return self._wait_for_room(BedLanes(host, proxy, self.store), "preview-20")
+    def _take_room(self, lanes: BedLanes, lane: str, *, moves: bool = False) -> None:
+        lanes.take_preview_room((str(self.product.name), lane), None, Witness(), copies=1, database=False, moves=moves)
+
+    def _start(self, host: Mock, proxy: Mock, *, actor: str = SERVER_ROOM) -> str:
+        return self._wait_for_room(BedLanes(host, proxy, self.store), "preview-20", actor=actor)
 
     def _asleep(self) -> list[str]:
         pauses = records(self.env, MoveRequest).search(
@@ -148,33 +152,69 @@ class TestPreviewIdle(TransactionCase):
 
     def test_a_preview_too_large_for_the_server_puts_nothing_to_sleep(self) -> None:
         host, proxy = self._server(100)
-        self.assertIn("does not fit", self._start(host, proxy))
+        self.assertIn("does not fit", self._start(host, proxy, actor="Control administrator"))
         host, proxy = self._server(-200, preview_7=timedelta(days=3))
-        self.assertIn("does not fit", self._start(host, proxy))
+        self.assertIn("does not fit", self._start(host, proxy, actor="Control administrator"))
         self.assertFalse(self._asleep())
 
     def test_a_full_disk_names_the_previews_that_keep_data_and_sleeps_none(self) -> None:
         host, proxy = self._server(500, preview_7=timedelta(days=3))
         name = str(self.product.name)
         host.storage = Mock()
-        host.storage.room.return_value = (150, {})
-        host.disk_use.return_value = (150, {(name, "testing"): 100})
+        host.lane_storage.return_value.room.return_value = (150, {})
+        host.copies_on_disk.return_value = {(name, "testing"): 100}
         host.previews_kept.return_value = {(name, self.lane), (name, "preview-6"), ("other", "preview-1")}
         lanes = BedLanes(host, proxy, self.store)
         for _ in range(2):
-            why = self._wait_for_room(lanes, "preview-20", copies=True)
+            why = self._wait_for_room(lanes, "preview-20", moves=True)
             self.assertIn("preview 6, preview 7 and 1 preview of another site", why)
         self.assertFalse(self._asleep())
-        host.disk_use.assert_called_once()
+        host.copies_on_disk.assert_called_once()
+
+        host, proxy = self._server(5000)
+        host.storage, host.lane_storage, host.previews_kept = Mock(), lanes.scratch.lane_storage, Mock(return_value=set())
+        host.copies_on_disk.return_value = {(name, "testing"): 100}
+        host.lane_storage.return_value.room.return_value = (250, {})
+        lanes = BedLanes(host, proxy, self.store)
+        self._take_room(lanes, "preview-20", moves=True)
+        self.assertIn("disk", self._wait_for_room(lanes, "preview-21", moves=True))
 
     def test_a_preview_keeps_the_room_it_was_given_until_it_has_started(self) -> None:
         host, proxy = self._server(1000)
         lanes, name = BedLanes(host, proxy, self.store), str(self.product.name)
-        lanes.take_preview_room((name, "preview-20"), LaunchplaneProduct(), Witness())
-        self._wait_for_room(lanes, "preview-21")
+        self._take_room(lanes, "preview-20")
+        self.assertIn("preview 20", self._wait_for_room(lanes, "preview-21"))
         with patch.object(lanes, "preview_lane", side_effect=Stopped("Fixture")), cast(TestCase, self).assertRaises(Stopped):
             lanes.move(LaneBuild(product=name, lane="preview-20", build="fixture-build"), "generation", 1)
-        lanes.take_preview_room((name, "preview-21"), LaunchplaneProduct(), Witness())
+        self._take_room(lanes, "preview-21")
+
+    def test_a_wake_needs_the_size_its_own_containers_have(self) -> None:
+        host, proxy = self._server(2000)
+        lanes, name = BedLanes(host, proxy, self.store), str(self.product.name)
+        part = RunningInstance(
+            product=name,
+            lane=self.lane,
+            build="fixture",
+            container="web",
+            state=InstanceState.STOPPED,
+            networks=(),
+            size_mark=Size(cpu_millis=100, memory_mib=1700).mark,
+        )
+        back_soon = LaneRoute(LoadedRoute(BACK_SOON, RouteStatus.ENABLED), WrittenRoute(BACK_SOON, datetime.now(UTC)))
+        asleep = LaneReading(name, self.lane, back_soon, (part,))
+        with patch.object(lanes, "preview_lane", return_value=asleep), patch.object(self.store, "check_writer_host"):
+            try:
+                lanes.end_maintenance(name, self.lane, Witness())
+            except RefreshWaiting as waiting:
+                self.assertIn("needs about 1.66 GB", str(waiting))
+            else:
+                self.fail("A wake must not take more than the server has.")
+
+    def test_an_unreadable_neighbor_is_not_named_to_this_products_client(self) -> None:
+        host, proxy = self._server(500, preview_7=timedelta(days=3))
+        proxy.has_open_page.side_effect = ContainerHostError("Running cat in secret-client-web failed.")
+        self.assertNotIn("secret", self._start(host, proxy))
+        self.assertFalse(self._asleep())
 
     def test_a_site_that_outgrows_its_room_gets_it_back_from_an_unused_preview(self) -> None:
         host, proxy = self._server(500, preview_7=timedelta(days=3), preview_8=timedelta(days=2))
@@ -208,11 +248,44 @@ class TestPreviewIdle(TransactionCase):
         self.store.leave_open(attempt.ids[0], "No room yet.", waiting_for=SERVER_ROOM)
         self.assertEqual((older.stands, older["replaced_by_id"]), (Stands.REPLACED, closed))
 
+    def test_a_request_that_was_given_room_keeps_its_turn_when_it_has_to_wait_again(self) -> None:
+        move = records(self.env, MoveRequest).create(
+            {
+                "product": str(self.product.name),
+                "product_id": self.product.id,
+                "lane": self.lane,
+                "work": Work.END_MAINTENANCE,
+                "stands": Stands.WORKING,
+            }
+        )
+        attempt = records(self.env, AttemptRecord).create({"request_id": move.id})
+        records(self.env, EventRecord).create({"attempt_id": attempt.id, "saved_did": ROOM_GIVEN})
+        self.store.leave_open(attempt.ids[0], "No room yet.", waiting_for=SERVER_ROOM)
+        self.assertEqual(move.stands, Stands.WORKING)
+
+    def test_a_closed_change_ends_a_wake_that_waits_for_room(self) -> None:
+        wake = records(self.env, MoveRequest).create(
+            {
+                "product": str(self.product.name),
+                "product_id": self.product.id,
+                "lane": self.lane,
+                "work": Work.END_MAINTENANCE,
+                "asked_by_id": self.env.uid,
+            }
+        )
+        with cast(TestCase, self).assertRaises(Refused):
+            check_event_requests(wake, Work.RETIRE)
+        wake.waiting_for = SERVER_ROOM
+        check_event_requests(wake, Work.RETIRE)
+        with cast(TestCase, self).assertRaises(Refused):
+            check_event_requests(wake, Work.MOVE)
+
     def test_a_visit_after_admission_prevents_the_pause_from_starting(self) -> None:
         pause = self._request_pause()
         self.assertEqual(pause.work, Work.BEGIN_MAINTENANCE)
         host, proxy = self._server(500, preview_7=timedelta(days=3))
         witness = Witness(generation=str(pause.generation))
+        pause.preview_idle_before = datetime.now(UTC).replace(tzinfo=None) - timedelta(days=3)
         preview_idle.confirm_idle_pause(self.store, host, proxy, str(self.product.name), self.lane, witness)
         host.read_log_since.return_value = self._visit(self.lane)
         with cast(TestCase, self).assertRaises(Stopped):

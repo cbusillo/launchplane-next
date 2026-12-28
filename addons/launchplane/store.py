@@ -17,7 +17,7 @@ from psycopg2.extensions import make_dsn  # pyright: ignore[reportMissingModuleS
 from pydantic import ValidationError as InvalidRequest
 
 import launchplane.git_host as git_host
-from launchplane.act import DATA_UPDATE_EXIT, SERVER_ROOM, NeedsOperator, ReleaseRecoveryWaiting, ReleaseWriteCheck, Stopped
+from launchplane.act import DATA_UPDATE_EXIT, NeedsOperator, ReleaseRecoveryWaiting, ReleaseWriteCheck, Stopped
 from launchplane.adoption import Adoption
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.container_host import position_at_switch
@@ -68,7 +68,7 @@ from launchplane.record import (
 from launchplane.secret_boundary import JsonValue
 from launchplane.sizing import SIZE_SETTING, Size
 from launchplane.steps import Command, Initialize, Outcome, PutBack, Sent, Stop
-from launchplane.telling import PREVIOUS_RESTART_EXHAUSTED, UPDATE_DATA_LINE, named
+from launchplane.telling import PREVIOUS_RESTART_EXHAUSTED, ROOM_GIVEN, UPDATE_DATA_LINE, named
 from launchplane.updating import MODULE_UPDATE_SUFFIX, NOT_FINISHED
 from launchplane.worker import SECONDS_BEFORE_TAKING_UP_AGAIN
 from launchplane.workflow import Publisher
@@ -575,8 +575,14 @@ def is_host_control_request(row: MoveRequest) -> bool:
     return (row.product, row.lane, row.work, row.asked_by) == (CONTROL_PRODUCT, "production", Work.MOVE, CONTROL_ACTOR)
 
 
-def check_event_requests(active: MoveRequest) -> None:
-    if any(not automatic_request(row) for row in active):
+# A preview that waits for room has changed nothing on its server yet.
+def waits_for_room(row: MoveRequest) -> bool:
+    return bool(PREVIEW.fullmatch(row.lane or "") and row.stands == Stands.WAITING and row.waiting_for)
+
+
+# Nothing waits for room any longer once its change has closed, whoever asked.
+def check_event_requests(active: MoveRequest, work: Work) -> None:
+    if any(not automatic_request(row) and not (work == Work.RETIRE and waits_for_room(row)) for row in active):
         raise Refused("Waiting for the existing human or release-bound lane request.")
 
 
@@ -597,7 +603,7 @@ def check_event(
     observed: LaneReading,
     active: MoveRequest,
 ) -> None:
-    check_event_requests(active)
+    check_event_requests(active, asked.work)
     if isinstance(observed.route.file, Unread):
         raise Refused("Waiting for the preview or testing route to be read.")
     requests = records(env, MoveRequest)
@@ -1859,7 +1865,8 @@ class RequestStore:
             product = self.registration(env, asked.product, product_id)
             if asked.lane == "testing":
                 refuse_routine_move(env, product)
-            check_event_requests(records(env, MoveRequest).search(active_lane_request_domain(asked.product, asked.lane)))
+            active = records(env, MoveRequest).search(active_lane_request_domain(asked.product, asked.lane))
+            check_event_requests(active, asked.work)
             attempt = self.event_attempt(product, asked.lane)
         return event.publication, event.read_lane(), attempt
 
@@ -2075,7 +2082,7 @@ class RequestStore:
                 except Refused as error:
                     self.wait_for_administrator(row, str(error))
                     return None
-            if not again and row.agent_move:
+            if not again and (row.agent_move or waits_for_room(row)):
                 if waiting_for:
                     self.wait_on_routine_move(row, now, *waiting_for)
                     return None
@@ -2211,7 +2218,7 @@ class RequestStore:
             error = self.gate.clean(why)
             now = datetime.now(UTC).replace(tzinfo=None)
             since = request.waiting_since if request.error == error and request.waiting_since else now
-            if waiting_for and (works_on_a_copy(str(request.work)) or waiting_for == SERVER_ROOM):
+            if waiting_for and (works_on_a_copy(str(request.work)) or self.has_no_room(request)):
                 self.wait_unstarted(request, now)
             retry: datetime | Literal[False] = now + timedelta(seconds=SECONDS_BEFORE_TAKING_UP_AGAIN)
             if park_committed:
@@ -2237,6 +2244,11 @@ class RequestStore:
                     "retry_at": retry,
                 }
             )
+
+    @staticmethod
+    def has_no_room(request: MoveRequest) -> bool:
+        given = fields.Domain([("attempt_id.request_id", "=", request.id), ("saved_did", "=", ROOM_GIVEN)])
+        return bool(PREVIEW.fullmatch(str(request.lane))) and not records(request.env, EventRecord).search_count(given, limit=1)
 
     @staticmethod
     def wait_unstarted(request: MoveRequest, now: datetime) -> None:

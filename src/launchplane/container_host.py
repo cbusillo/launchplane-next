@@ -594,6 +594,11 @@ class ContainerHost:
         sites = {lane: site_use(found) for lane, found in by_lane.items()}
         return ServerUse(unclaimed(room, [(limit, False) for limit in limits]), sites)
 
+    # A new proxy starts a new log, which says nothing about visits before it.
+    def log_began(self, container: str) -> datetime:
+        with attempting(f"Reading when {container} was made", self.address):
+            return datetime.fromisoformat(self.client.containers.get(container).attrs["Created"])
+
     # The previews with anything on this server, asleep or awake.
     def previews_kept(self) -> set[Lane]:
         with attempting("Reading the previews on this server", self.address):
@@ -602,8 +607,8 @@ class ContainerHost:
         lanes = {(str(each.labels.get(PRODUCT_LABEL)), str(each.labels.get(LANE_LABEL))) for each in (*containers, *volumes)}
         return {lane for lane in lanes if is_preview(lane)}
 
-    # The free bytes of the disk the sites' data is on, and what one more copy of each lane that is no preview takes.
-    def disk_use(self, server: ServerUse) -> tuple[int, dict[Lane, int]]:
+    # What one more copy of each lane that is no preview takes on disk, its data and its image.
+    def copies_on_disk(self, server: ServerUse) -> dict[Lane, int]:
         with attempting("Reading what each site keeps on disk", self.address):
             volumes = checked(DOCKER_VOLUME_LIST, self.list_marked("volumes", None), "volume list").volumes or []
             images = {
@@ -617,11 +622,11 @@ class ContainerHost:
             if DATA_SET_LABEL in volume.labels
         }
         kept = [data_set for data_set, lane in owners.items() if not is_preview(lane)]
-        free, sizes = self.lane_storage().room(kept)
+        _, sizes = self.lane_storage().room(kept)
         largest_data: dict[Lane, int] = {}
         for data_set, size in sizes.items():
             largest_data[owners[data_set]] = max(size, largest_data.get(owners[data_set], 0))
-        return free, {lane: images.get(lane, 0) + largest_data.get(lane, 0) for lane in images.keys() | largest_data.keys()}
+        return {lane: images.get(lane, 0) + largest_data.get(lane, 0) for lane in images.keys() | largest_data.keys()}
 
     def observed_sizing(self, names: Collection[str]) -> dict[str, Limit | None]:
         with attempting("Checking container sizing", self.address):

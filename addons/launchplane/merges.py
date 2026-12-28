@@ -15,7 +15,6 @@ from odoo.exceptions import AccessError
 from psycopg2 import OperationalError
 from pydantic import TypeAdapter
 
-from launchplane.act import SERVER_ROOM
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.docker_answers import ContainerHostError
 from launchplane.event_hint import WakeHint
@@ -46,10 +45,10 @@ from .controllers import browser_problem, current, json_response, prefers_html
 from .event_intake import keep_wake, wake_reason
 from .operations import OperationsUnavailable, Reply, call_operation
 from .people import has_group, is_director_client, visible_products
-from .preview_idle import PreviewReading, describe_preview, pending_idle_pause, preview_link, queue_wake
+from .preview_idle import PreviewReading, describe_preview, is_idle_pause, pending_idle_pause, preview_link, queue_wake
 from .reports import PRELAUNCH, Product
 from .requests import LaneRegistration, MoveRequest, records
-from .store import RequestStore, last_lane_request, preview_update_failed
+from .store import RequestStore, last_lane_request, preview_update_failed, waits_for_room
 
 _logger = logging.getLogger(__name__)
 MERGE_SETTLE_WAIT = timedelta(seconds=30)
@@ -352,7 +351,8 @@ def request_preview(
     if pending_idle_pause(env, row.ids[0], lane):
         return waiting("The preview is finishing its pause.", "Preview worker")
     last = last_lane_request(env, row.ids[0], lane)
-    if pending and pending.started:
+    fell_asleep = paused and is_idle_pause(last)
+    if pending and pending.started and not fell_asleep:
         return follow_start(env, source, publication, pending, last, lane)
     if paused:
         queue_wake(env, row, lane)
@@ -376,8 +376,8 @@ def follow_start(
     if ours and last.ids[0] != pending.ended:
         if last.stands in (Stands.CANCELLED, Stands.FAILED):
             return waiting(PREVIEW_CANCELLED if last.stands == Stands.CANCELLED else PREVIEW_FAILED)
-        if last.waiting_for == SERVER_ROOM:
-            return waiting(str(last.error), SERVER_ROOM)
+        if waits_for_room(last):
+            return waiting(str(last.error), str(last.waiting_for))
         return waiting(PREVIEW_STARTING, "Preview worker")
     held = wake_reason(env, source.repository)
     if held == f"Waiting for a readable host for {lane}.":

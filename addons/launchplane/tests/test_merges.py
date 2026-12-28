@@ -434,6 +434,19 @@ class TestMerges(MergeFixture):
         self.assertEqual(len(pending_wakes(self.env.registry)), 1)
         self.assertFalse(merges.in_flight(self.receipts, FIXTURE))
 
+    def test_a_pending_ask_wakes_a_preview_that_went_to_sleep_meanwhile(self) -> None:
+        self._assign_client()
+        registration = self._sleeping_preview(f"preview-{CHANGE.number}")
+        host = hosts.Host(None, "fixture", "tcp://fixture.example:2376", Path("/fixture"))
+        pending = merges.Pending(CHANGE.head, 0, started=True)
+        with (
+            patch.object(merges, "read_preview", return_value=PreviewReading("", paused=True)),
+            patch.object(preview_idle, "lane_host", return_value=host),
+        ):
+            merges.prepare_review(self.env(user=self.admin.ids[0], su=False), PRODUCT, CHANGE.number, pending)
+        wakes = records(self.env, MoveRequest).search([("lane_id", "=", registration.ids[0]), ("work", "=", Work.END_MAINTENANCE)])
+        self.assertEqual(len(wakes), 1)
+
     def test_only_approval_needs_to_wake_a_sleeping_preview(self) -> None:
         client = self._assign_client()
         review = self._open_review()
