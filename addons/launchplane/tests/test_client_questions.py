@@ -13,6 +13,7 @@ from launchplane.record import Stands
 from .. import client_questions, merges
 from ..merges import MergeReceipt
 from ..preview_idle import PreviewReading
+from ..recovery import version_date
 from ..reports import PRELAUNCH, Product
 from ..requests import records
 from ..signin import STARTS
@@ -53,10 +54,10 @@ class TestClientQuestions(ClientBarCase):
     def _site(self, person: models.BaseModel, product: Product | None = None) -> dict[str, list[tuple[str, str]]]:
         self.authenticate(person["login"], person["login"])  # pyright: ignore[reportUnknownMemberType]
         lists = ("site_waiting", "site_answers")
-        words: dict[str, dict[str, str]] = {"changes": {}, "state": {}}
+        words: dict[str, dict[str, str]] = {"headline": {}, "state": {}}
         asked = {name: {"fields": words} for name in lists}
         (shown,) = self._call("launchplane.product", "web_read", (product or self.product).ids, specification=asked)["result"]
-        return {name: [(row["changes"].splitlines()[0], row["state"]) for row in shown[name]] for name in lists}
+        return {name: [(row["headline"], row["state"]) for row in shown[name]] for name in lists}
 
     def test_a_client_starts_on_their_only_site_and_on_the_list_when_they_have_more(self) -> None:
         def landed(path: str) -> str:
@@ -75,12 +76,14 @@ class TestClientQuestions(ClientBarCase):
             [{"name": "bar-theirs", "client_id": self.other["partner_id"].id, "responsible_id": self.env.uid}]
         )
         self._ask_change(7, product_id=theirs.id, client_id=self.other["partner_id"].id, title="Someone else's change")
-        release = "• Each part shows which bikes it fits."
+        release = f"{self.product.display_name}, {version_date(self.review['testing_id'])}"
         self.assertEqual(self._site(self.client), {"site_waiting": [(release, "Asked"), (TITLE, "Asked")], "site_answers": []})
-        mine = self._call("launchplane.client.question", "search_read", [], ["changes"])["result"]
-        self.assertNotIn("Someone else's change", [row["changes"] for row in mine])
+        mine = self._call("launchplane.client.question", "search_read", [], ["headline"])["result"]
+        self.assertNotIn("Someone else's change", [row["headline"] for row in mine])
         self.assertIn("error", self._call("launchplane.merge.receipt", "search_read", [], ["head"]))
         self.assertEqual(self._site(self.other, theirs)["site_waiting"], [("Someone else's change", "Asked")])
+        (listed,) = self._call("launchplane.product", "read", theirs.ids, ["site_waits"])["result"]
+        self.assertEqual(listed["site_waits"], "Someone else's change")
         self.assertIn("error", self._call("launchplane.product", "web_read", self.product.ids, specification={"site_waiting": {}}))
 
     def test_a_question_that_no_longer_counts_does_not_wait(self) -> None:
@@ -107,7 +110,7 @@ class TestClientQuestions(ClientBarCase):
         self.review.write({"production_use": PRELAUNCH, "decision": "accept"})
         self.assertEqual(self._site(self.client)["site_answers"], [])
         read = self._call("launchplane.client.question", "search_read", [], ["headline"])["result"]
-        self.assertEqual([row["headline"] for row in read], ["New change"])
+        self.assertEqual([row["headline"] for row in read], [TITLE])
         self.product.sudo().production_use = PRELAUNCH
         self.assertEqual(self._call("launchplane.client.question", "search_count", [])["result"], 0)
 

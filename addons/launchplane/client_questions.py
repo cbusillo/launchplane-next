@@ -6,7 +6,7 @@ from odoo.exceptions import RedirectWarning, UserError
 from odoo.http import request
 from odoo.tools import SQL
 
-from launchplane.record import Stands
+from launchplane.record import Stands, Verdict
 from launchplane.secret_boundary import JsonValue
 
 from .client_bar import accepted_stage, can_look_on_testing
@@ -19,11 +19,13 @@ from .merges import (
     client_answer,
     client_review,
     decide_review,
+    note_title,
     review_note,
     undo_decline,
 )
 from .people import has_group
 from .preview_idle import preview_link
+from .recovery import version_date
 from .release_reviews import (
     REJECTION_OUTAGE_MESSAGE,
     accepting_means,
@@ -53,8 +55,7 @@ TITLES = {
     "release_now": {"release": "Why now?"},
 }
 STILL_GOING = "We can't reach your site. Your answer was not saved, so this release still goes ahead."
-KINDS = [("change", "Change"), ("release", "Release"), ("urgent", "Urgent fix")]
-ASKING = {"change": "New change", "release": "New version ready", "urgent": "Urgent fix, already live"}
+KINDS = [("change", "Change"), ("release", "New version"), ("urgent", "Urgent fix")]
 
 
 # A label for where a release stands, in the words of the Director's own page.
@@ -151,18 +152,21 @@ class ClientQuestion(models.Model):
         for question in self:
             asked = question.sudo()
             if release := cast(ReleaseReview, asked["release_id"]):
+                move = decision_request(release)
+                named = move if move.release_verdict == Verdict.COMMITTED else release["testing_id"]
+                question.headline = f"{release['product_id'].display_name}, {version_date(named)}"
                 question.changes = "\n".join(f"• {change.text}" for change in listed_changes(release))
                 asks = is_waiting(release)
                 asked_now = "Asked" if asks and open_answers(release).accept else "Waiting"
-                question.state = asked_now if asks else release_label(release, decision_request(release))
+                question.state = asked_now if asks else release_label(release, move)
                 question.can_undo = can_undo_rejection(release, self.env.uid)
             else:
                 change = cast(MergeReceipt, asked["change_id"])
-                question.changes = change.title or "No description"
+                question.headline = change.title or f"Change {change.change}"
+                question.changes = False
                 asks = not change.finished and not change["approved_by_id"]
                 question.state = "Asked" if asks else change_label(change) or ("Taken back" if change.withdrawn else "Changed")
                 question.can_undo = can_undo_decline(change, self.env.uid)
-            question.headline = (ASKING if asks else dict(KINDS))[str(question.kind)]
 
     def action_undo(self) -> dict[str, Any]:
         self.ensure_one()
@@ -184,8 +188,11 @@ class ClientQuestion(models.Model):
         active = not change.finished and not change["approved_by_id"]
         answerer = change["approved_by_id"] or change["declined_by_id"]
         facts = (("Answered by", answerer["name"]), ("Change", change.change), ("Exact version", change.preview_build))
+        title, _, rest = (review_note(change) or "").partition("\n")
+        # The form is already named after the note's first line.
+        told = rest if note_title(title) == change.title else f"{title}\n{rest}"
         return {
-            "told": review_note(change) or change.title or "No description",
+            "told": told.strip(),
             "look": preview_link(str(change["product_id"].name), change.change) if active else False,
             "said": change.declined_because,
             "details": "\n".join(f"{label}: {value}" for label, value in facts if value),
@@ -335,7 +342,10 @@ class AskedSite(models.Model):
             site.site_waiting = questions.browse(waiting)
             site.site_answers = questions.search([("id", "in", answered)])
             several = f"{len(waiting)} questions" if waiting else False
-            site.site_waits = site.site_waiting.headline if len(waiting) == 1 else several
+            one = site.site_waiting[:1]
+            # The list already names the site, and so does a release's title.
+            alone = one.headline if one.kind == "change" else dict(KINDS).get(str(one.kind))
+            site.site_waits = alone if len(waiting) == 1 else several
 
     def action_new_ticket(self) -> dict[str, Any]:
         self.ensure_one()
