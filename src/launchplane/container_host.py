@@ -352,6 +352,8 @@ def helper_options(helper: HelperContainer) -> RunOptions:
 
 
 async def run_check(host: ContainerHost, container: str, command: list[str], deadline: float) -> CommandResult:
+    # Nothing can stop the thread a check runs in, so Docker's client gives up on an answer that is not in by the deadline.
+    host.client.api.timeout = max(1, ceil(deadline - time.monotonic()))
     checker = ThreadPoolExecutor(max_workers=1)
     try:
         answer = await asyncio.get_running_loop().run_in_executor(checker, host.run_in, container, command)
@@ -2055,8 +2057,6 @@ class ContainerHost:
                 answers[address] = await check(address, execute)
 
         remaining = inventory_time_left(deadline, "checking web addresses")
-        # A check runs in a thread nothing can stop, so Docker's client drops one that is still unanswered at the deadline.
-        self.client.api.timeout = ceil(remaining)
 
         async def run(command: list[str]) -> CommandResult:
             return await run_check(self, container, command, deadline)
