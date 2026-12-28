@@ -160,7 +160,7 @@ from ..recovery import HotfixTarget, LaneRecovery, hotfix_target, maintenance_re
 from ..release_reviews import ReleaseReading, ReviewNotReady
 from ..reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
 from ..requests import AttemptRecord, EventRecord, MoveRequest, client_time, records
-from ..reviews import RELEASE_REJECTED, ReleaseReview
+from ..reviews import RELEASE_REJECTED, RELEASE_STARTED, RELEASE_SWITCHING, ReleaseReview, current_review
 from ..self_move import BedLanes, InvitationCheck, release_backup_check
 from ..snapshot_retention import prune_snapshots
 from ..store import (
@@ -862,6 +862,128 @@ class TestReleaseReviews(HttpCase):
             self.assertEqual(self._post("release_now", reason=reason).status_code, 200)
             self.assertEqual(self._post("release_now", reason="A different reason.").status_code, 409)
 
+    def _kept_acceptance(self, review: ReleaseReview) -> ReleaseReview:
+        return records(self.env, ReleaseReview).search([("reopened_review_id", "=", review.id)]).ensure_one()
+
+    def test_a_client_can_reject_a_scheduled_release_they_accepted(self) -> None:
+        self._sign_in(self.client)
+        review = records(self.env, ReleaseReview).browse(self.number)
+        with patch.object(release_reviews, "call_operation", self._socket):
+            row = self._accept_scheduled_release()
+            accepted_at, build = review["decided_at"], review.build
+            newer = review.copy({"build": f"fixture@sha256:{'d' * 64}", "decision": False, "decided_by_id": False})
+            rejected = self._post("reject", reason="The totals are wrong.")
+            self.assertEqual(rejected.status_code, 200, rejected.text)
+            self.assertEqual(self._post("reject", reason="The totals are wrong.").json(), rejected.json())
+        self.assertEqual((rejected.json()["decision"], rejected.json()["request"]), ("reject", row.id))
+        self.assertEqual((review.reason, review.build, review["decided_by_id"]), ("The totals are wrong.", build, self.client))
+        kept = self._kept_acceptance(review)
+        self.assertEqual((kept.decision, kept.build, kept["decided_by_id"]), ("accept", build, self.client))
+        self.assertEqual(kept["decided_at"], accepted_at)
+        self.assertEqual((row.stands, row["cancel_asked_by_id"]), (Stands.CANCELLED, self.client))
+        self.assertIsNone(self.store.take_up(row.ids[0]))
+        self.assertTrue(self.store.release_permission(str(row.generation)))
+        self.assertEqual(current_review(review, self.product, self.client["partner_id"]), newer)
+        opened = newer["testing_id"].with_user(self.client).action_review()
+        self.assertIn(f"review-{newer.id}", opened["url"])
+
+    def test_undoing_that_rejection_asks_again_and_never_revives_the_first_acceptance(self) -> None:
+        self._sign_in(self.client)
+        review = records(self.env, ReleaseReview).browse(self.number)
+        with (
+            patch.object(release_reviews, "call_operation", self._socket),
+            patch.object(release_reviews, "observe", return_value=self.reading),
+        ):
+            first = self._accept_scheduled_release()
+            self.assertEqual(self._post("release_now", reason="We closed early.").status_code, 200)
+            self.assertEqual(self._post("reject", reason="Not this week.").status_code, 200)
+            kept = self._kept_acceptance(review)
+            self.assertEqual((kept.release_now, kept.reason), (True, "We closed early."))
+            reopened = self._post("undo_rejection").json()["review"]
+            shown = current_review(records(self.env, ReleaseReview), self.product, self.client["partner_id"])
+            self.assertEqual((shown.id, shown.decision), (reopened, False))
+            self.assertTrue(self.store.release_permission(str(first.generation)))
+            second = self._post("accept", number=reopened)
+        self.assertEqual(second.status_code, 202, second.text)
+        self.assertNotEqual(second.json()["request"], first.id)
+        self.assertEqual(first.stands, Stands.CANCELLED)
+
+    def test_changing_an_answer_leaves_a_hotfix_of_the_same_build_alone(self) -> None:
+        row = self._accept_release()
+        review: ReleaseReview = row["release_review_id"]
+        urgent = review.copy({"decision": False, "decided_by_id": False, "decided_at": False, "temporary_hotfix": True})
+        shipped = row.copy(
+            {
+                "release_review_id": urgent.id,
+                "release_client_id": row["release_client_id"].id,
+                "generation": instance.new_generation(),
+                "hotfix_hold_revision": "held",
+                "stands": Stands.DONE,
+                "release_verdict": Verdict.COMMITTED,
+            }
+        )
+        with patch.object(release_reviews, "call_operation", self._socket):
+            self.assertEqual(self._post("reject", reason="Not this week.").json()["error"], RELEASE_SWITCHING)
+            self.assertEqual((review.decision, row.stands), ("accept", Stands.WAITING))
+            shipped.write({"stands": Stands.WAITING, "release_verdict": False})
+            self.assertEqual(self._post("reject", reason="Not this week.").status_code, 200)
+            self.assertEqual((row.stands, shipped.stands), (Stands.CANCELLED, Stands.WAITING))
+            self.assertEqual(self._post("undo_rejection").status_code, 200)
+        self.assertEqual(shipped.stands, Stands.WAITING)
+
+    def test_a_release_rejected_after_acceptance_needs_a_new_answer(self) -> None:
+        row = self._accept_release()
+        review: ReleaseReview = row["release_review_id"]
+        with patch.object(release_reviews, "call_operation", self._socket):
+            taken = self.store.take_up(row.ids[0])
+            if taken is None:
+                self.fail("The worker could not take the accepted release.")
+            self.store.end(taken.attempt, Stands.FAILED, None, "The production backup failed.", decided=Verdict.NONE)
+            again = self._request_release_again("second-request")
+            self._finish_testing(again, self.reading)
+            retry = records(self.env, MoveRequest).browse(again["saved_answer"]["release_review"]["request"])
+            self.assertEqual(self._post("reject", number=review.ids[0], reason="Not this week.").status_code, 200)
+            self.assertEqual((row.stands, retry.stands), (Stands.FAILED, Stands.CANCELLED))
+            status = release_reviews.review_status(self.env, again.ids[0], from_request=True)
+            with patch.object(release_reviews, "call_operation", return_value=status):
+                answer = release_reviews.project_review_answer(self.env, again.ids[0], again["saved_answer"]) or {}
+            self.assertEqual(cast(dict[str, JsonValue], answer["release_review"])["decision"], "reject")
+            third = self._request_release_again("third-request")
+            self._finish_testing(third, self.reading)
+            self.assertEqual(third["saved_answer"]["release_review"]["review"], review.id)
+        waiting = fields.Domain([("product_id", "=", self.product.id), ("lane", "=", "production"), ("stands", "=", Stands.WAITING)])
+        self.assertFalse(records(self.env, MoveRequest).search(waiting))
+
+    def test_a_started_release_keeps_its_acceptance_and_says_so(self) -> None:
+        row = self._accept_release()
+        review: ReleaseReview = row["release_review_id"]
+        said = release_reviews.client_release_message(RELEASE_STARTED, None)
+
+        def refused() -> None:
+            page = self._post("reject", reason="Too late.", accept="text/html")
+            self.assertEqual(page.status_code, 409)
+            text = " ".join(document_fromstring(page.content).text_content().split())
+            outcome = release_reviews.release_outcome(review, row)
+            self.assertTrue(said and outcome)
+            self.assertIn(said, text)
+            self.assertIn(outcome, text)
+            self.assertEqual((review.decision, row["release_review_id"]), ("accept", review))
+
+        def start_before_the_lock(rows: models.BaseModel) -> None:
+            self.store.take_up(row.ids[0])
+            lock_requests(rows)
+
+        with patch.object(release_reviews, "call_operation", self._socket):
+            with patch.object(release_reviews, "lock_requests", side_effect=start_before_the_lock):
+                refused()
+            taken = self.store.take_up(row.ids[0])
+            if taken is None:
+                self.fail("The worker could not take the accepted release.")
+            refused()
+            self.assertIsNone(self.store.release_permission(str(row.generation)))
+            self.store.end(taken.attempt, Stands.DONE, {"build": BUILD}, None, decided=Verdict.COMMITTED)
+            refused()
+
     def test_started_release_hides_release_now_and_refuses_a_stale_form(self) -> None:
         self._sign_in(self.client)
         with patch.object(release_reviews, "call_operation", self._socket):
@@ -1019,6 +1141,58 @@ class TestReleaseReviews(HttpCase):
         with cast(TestCase, self).assertRaises(ValidationError):
             self.product.with_user(director).write({"production_use": PRELAUNCH})
         self.assertIsNotNone(self.store.release_permission(str(release.generation)))
+
+    def test_only_the_director_can_put_a_wrong_stage_right(self) -> None:
+        director = self._director()
+        admin = self.env.ref("base.user_admin")
+        self.assertEqual(self.product.production_use, LIVE)
+        for stage in (FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, LIVE, FIRST_LIVE_RELEASE, PRELAUNCH, FIRST_LIVE_RELEASE):
+            with self.subTest(before=self.product.production_use, picked=stage):
+                with cast(TestCase, self).assertRaises(AccessError):
+                    self.product.with_user(admin).write({"production_use": stage})
+                self.product.with_user(director).write({"production_use": stage})
+                self.assertEqual(self.product.production_use, stage)
+
+    def test_a_client_accepted_release_waits_out_a_wrong_stage(self) -> None:
+        release = self._accept_release()
+        director = self._director()
+        generation = str(release.generation)
+        self.product.with_user(director).write({"production_use": FIRST_LIVE_RELEASE})
+        self.assertTrue(self.store.release_permission(generation))
+        with cast(TestCase, self).assertRaises(ValidationError):
+            self.product.with_user(director).write({"production_use": PRELAUNCH})
+        self.product.with_user(director).write({"production_use": LIVE})
+        self.assertIsNone(self.store.release_permission(generation))
+        self._finish_production(release)
+        self.product.with_user(director).write({"production_use": FIRST_LIVE_RELEASE})
+        with cast(TestCase, self).assertRaises(ValidationError):
+            self.product.with_user(director).write({"production_use": PRELAUNCH})
+
+    def test_a_review_opened_on_another_stage_cannot_be_accepted(self) -> None:
+        director = self._director()
+        self._sign_in(self.client)
+        review = records(self.env, ReleaseReview).browse(self.number)
+        releases = fields.Domain([("product_id", "=", self.product.id), ("lane", "=", "production")])
+        before = records(self.env, MoveRequest).search(releases)
+        with (
+            patch.object(release_reviews, "call_operation", self._socket),
+            patch.object(release_reviews, "observe", return_value=self.reading),
+        ):
+            for stage in (FIRST_LIVE_RELEASE, PRELAUNCH):
+                self.product.with_user(director).write({"production_use": stage})
+                self.assertIn(self._post("accept").status_code, (404, 409))
+                self.assertFalse(review.decision)
+                self.assertEqual(records(self.env, MoveRequest).search(releases), before)
+            self.product.with_user(director).write({"production_use": LIVE})
+            self.assertEqual(self._post("accept").status_code, 202)
+
+    def test_a_prelaunch_release_never_starts_on_a_site_set_live(self) -> None:
+        director = self._director()
+        self.product.with_user(director).write({"production_use": PRELAUNCH})
+        release = self._queue_prelaunch_release()
+        self.assertIsNone(self.store.release_permission(str(release.generation)))
+        self.product.with_user(director).write({"production_use": LIVE})
+        self.assertTrue(self.store.release_permission(str(release.generation)))
 
     def test_director_as_client_completes_the_first_live_release_from_testing(self) -> None:
         director = self._director()
@@ -1848,6 +2022,11 @@ class TestReleaseReviews(HttpCase):
 
         row, release = accept()
         self.assertEqual((release.invitation, release.old_site, release.first_production), (invitation, old_site, True))
+        director = self._director()
+        self.product.with_user(director).write({"production_use": FIRST_LIVE_RELEASE})
+        self.assertTrue(self.store.release_permission(str(row.generation)))
+        self.product.with_user(director).write({"production_use": LIVE})
+        self.assertIsNone(self.store.release_permission(str(row.generation)))
         with cast(TestCase, self).assertRaisesRegex(Stopped, "changed since the review"):
             worker_ends(row, release, Outcome.SWITCHED, old_site.model_copy(update={"port": 1}))
         self.assertFalse(row.release_switch_sent)
@@ -5393,7 +5572,6 @@ class TestReleaseReviews(HttpCase):
         ):
             first = self._post("accept")
             repeated = self._post("accept")
-            self.assertEqual(self._post("reject", reason="Different answer").status_code, 409)
         self.assertEqual(first.status_code, 202, first.text)
         self.assertEqual(repeated.status_code, 200, repeated.text)
         self.assertEqual(first.json()["request"], repeated.json()["request"])
@@ -7891,6 +8069,10 @@ class TestReleaseReviews(HttpCase):
             self.assertIsNotNone(self.store.accepted_release(str(request.generation)))
             self.assertTrue(self.store.release_permission(str(request.generation)))
             director_setting.write({"value": str(director.id)})
+            self.product.with_user(director).write({"production_use": FIRST_LIVE_RELEASE})
+            self.assertTrue(self.store.release_permission(str(request.generation)))
+            self.product.with_user(director).write({"production_use": LIVE})
+            self.assertIsNone(self.store.release_permission(str(request.generation)))
             accepted = self.store.accepted_release(str(request.generation))
             if accepted is None:
                 raise AssertionError("The worker cannot resolve the rollback.")

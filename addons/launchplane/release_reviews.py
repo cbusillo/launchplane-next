@@ -85,9 +85,11 @@ from .requests import (
     wait_fingerprint,
 )
 from .reviews import (
+    COUNTED,
     RELEASE_ALREADY_DECIDED,
     RELEASE_REJECTED,
     RELEASE_ROLLED_BACK,
+    RELEASE_STARTED,
     RELEASE_SWITCHING,
     RELEASE_USE_CHANGED,
     REVIEW_REPLACED,
@@ -450,6 +452,7 @@ def publish_review(
     if intent is not None:
         decided = reviews.search(
             [
+                *COUNTED,
                 ("product_id", "=", product.id),
                 ("build", "=", proof.build),
                 ("decision", "!=", False),
@@ -1098,12 +1101,13 @@ def decide(
         return decide_hotfix_review(env, review, decision, reason, release_now=release_now)
     if release_now and review.decision == "accept":
         return bring_release_forward(env, review, reason, scheduled)
-    if existing_decision(review, actor, decision, reason, release_now=release_now):
+    if not takes_back_acceptance(review, actor, decision) and existing_decision(
+        review, actor, decision, reason, release_now=release_now
+    ):
         return reply_for(review)
-    accepting = decision == "accept"
-    if refusal := review._refusal(accepting=accepting):  # pyright: ignore[reportPrivateUsage]
+    if refusal := decision_refusal(review, actor, decision):
         raise Refused(refusal)
-    if accepting:
+    if decision == "accept":
         check_review_age(review)
         reading = observe_review(review)
         return save_decision(reading.store, actor, number, decision, reason, reading, release_now=release_now)
@@ -1224,6 +1228,7 @@ def cancel_earlier_acceptance(store: RequestStore, review: ReleaseReview, actor:
                 ("release_client_id", "=", review["client_id"].id),
                 ("lane", "=", "production"),
                 ("build", "=", review.build),
+                ("release_review_id.temporary_hotfix", "!=", True),
                 "|",
                 ("release_review_id", "!=", False),
                 ("rollback_to_id", "!=", False),
@@ -1241,6 +1246,29 @@ def cancel_earlier_acceptance(store: RequestStore, review: ReleaseReview, actor:
                 raise ReviewNotReady("Wait for the previous release to finish cancelling.", "Lane worker")
 
 
+def takes_back_acceptance(review: ReleaseReview, actor: int, decision: str) -> bool:
+    return review.decision == "accept" and decision == "reject" and review["decided_by_id"].id == actor
+
+
+def decision_refusal(review: ReleaseReview, actor: int, decision: str) -> str | None:
+    if not takes_back_acceptance(review, actor, decision):
+        return review._refusal(accepting=decision == "accept")  # pyright: ignore[reportPrivateUsage]
+    move = decision_request(review)
+    if move.stands != Stands.WAITING:
+        return review._refusal(accepting=False) if can_retry_before_switch(move) else RELEASE_STARTED  # pyright: ignore[reportPrivateUsage]
+    # A newer review may be open by now, but this release still goes live, so it can still be stopped.
+    return RELEASE_SWITCHING if review._has_switched() else None  # pyright: ignore[reportPrivateUsage]
+
+
+def copy_review(review: ReleaseReview, changed: dict[str, object]) -> ReleaseReview:
+    return review.copy({name: review[name] for name in ("source_link", "addresses", "adoption")} | changed)
+
+
+def take_back_acceptance(store: RequestStore, review: ReleaseReview, actor: int) -> None:
+    store.cancel_locked(decision_request(review), actor)
+    copy_review(review, {"release_now": review.release_now, "reopened_review_id": review.id})
+
+
 def undo_rejection(env: api.Environment, number: int) -> Reply:
     store = RequestStore(env.registry, Gate(process_secrets))
     actor = env.uid
@@ -1252,18 +1280,7 @@ def undo_rejection(env: api.Environment, number: int) -> Reply:
         if not can_undo_rejection(review, actor):
             raise Refused(RELEASE_UNDO_ENDED)
         cancel_earlier_acceptance(store, review, actor)
-        reopened = review.copy(
-            {
-                "decision": False,
-                "reason": False,
-                "decided_by_id": False,
-                "decided_at": False,
-                "release_now": False,
-                "source_link": review.source_link,
-                "addresses": review["addresses"],
-                "adoption": review["adoption"],
-            }
-        )
+        reopened = copy_review(review, {"decision": False, "reason": False, "decided_by_id": False, "decided_at": False})
         review["reopened_review_id"] = reopened.id
         return Reply(status=200, body={"review": reopened.ids[0], "decision": None, "reopened": True, "next_actor": "Client"})
 
@@ -1284,11 +1301,16 @@ def save_decision(
         initial = review_for(env(user=actor, su=False), number)
         review_lock(initial["product_id"])
         review = review_for(env(user=actor, su=False), number)
-        if existing_decision(review, actor, decision, reason, release_now=release_now):
+        taking_back = takes_back_acceptance(review, actor, decision)
+        if taking_back:
+            lock_requests(decision_request(review))
+        elif existing_decision(review, actor, decision, reason, release_now=release_now):
             return reply_for(review)
-        if refusal := review._refusal(accepting=decision == "accept"):  # pyright: ignore[reportPrivateUsage]
+        if refusal := decision_refusal(review, actor, decision):
             raise Refused(refusal)
         store.gate.refuse(reason)
+        if taking_back:
+            take_back_acceptance(store, review, actor)
         if reading is not None:
             check_review_age(review)
             lock_lane(env, reading.proof.product, "testing")
@@ -1471,16 +1493,14 @@ def project_review_answer(env: api.Environment, number: int, answer: dict[str, J
     if not answer:
         return answer
     saved = answer.get("release_review")
-    if (
-        not isinstance(saved, dict)
-        or type(review_number := saved.get("review")) is not int
-        or saved.get("waiting") not in (None, CHECKING_REVIEW, "Awaiting approval")
-    ):
+    if not isinstance(saved, dict) or type(review_number := saved.get("review")) is not int:
         return answer
     if saved.get("decision"):
         review = records(env, ReleaseReview).sudo().browse(review_number).exists()
-        if not review["reopened_review_id"]:
+        if not review["reopened_review_id"] and review.decision == saved["decision"]:
             return answer
+    elif saved.get("waiting") not in (None, CHECKING_REVIEW, "Awaiting approval"):
+        return answer
     try:
         reply = call_operation(env, "release_status", {"number": number, "request": True}, seconds=45)
         status = reply.body if isinstance(reply.body, dict) else {}
@@ -1645,6 +1665,7 @@ def client_release_message(reason: JsonValue, actor: JsonValue, *, decision_stat
         REVIEW_CLIENT_CHANGED: "This review is out of date.",
         REVIEW_REPLACED: "A newer release replaced this one.",
         RELEASE_SWITCHING: "Too late to reject. It's going live. If something is wrong, tell us.",
+        RELEASE_STARTED: "Too late to reject. This release has started. This page shows how it goes. If it's wrong, tell us.",
         RELEASE_ROLLED_BACK: "We went back to an earlier version. This answer no longer counts.",
         RELEASE_REJECTED: "Already rejected.",
         RELEASE_ALREADY_DECIDED: "Already decided.",
