@@ -23,7 +23,7 @@ from odoo.orm.utils import SUPERUSER_ID
 from psycopg2 import ProgrammingError
 from psycopg2.errors import QueryCanceled
 
-from launchplane.act import HOST_OPERATOR
+from launchplane.act import HOST_OPERATOR, SERVER_ROOM
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.docker_answers import ContainerHostError
 from launchplane.down_alert import confirm_outcome, post_notice, production_notice
@@ -724,6 +724,8 @@ def move_surface(move: MoveRequest) -> Surface | None:
         return None
     if move.waiting_for == HOST_OPERATOR and executor_running():
         return Surface("Waiting", move.error or "", move.ids[0], HOST_OPERATOR, internal=True)
+    if move.waiting_for == SERVER_ROOM and executor_running():
+        return Surface("Waiting", move.error or "", move.ids[0], SERVER_ROOM)
     if move.error == RELEASE_HELD:
         return Surface("Waiting", "Updates are paused.", move.ids[0], "Director")
     if move.overdue or move.needs_operator:

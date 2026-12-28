@@ -4,6 +4,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from hmac import compare_digest
+from threading import Lock
 from typing import Any, NamedTuple, Never, override
 
 from docker.errors import APIError
@@ -11,6 +12,7 @@ from pydantic import AwareDatetime, TypeAdapter
 
 from launchplane.act import (
     ROUTES_ONLY,
+    SERVER_ROOM,
     Cancelled,
     CouldNotPutBack,
     Lanes,
@@ -79,6 +81,7 @@ from launchplane.legacy_import import IMPORT_DIRECTORY, LEGACY_SOURCE, LegacyImp
 from launchplane.legacy_load import StoppedPair, fence_loader, load_stopped_pair
 from launchplane.odoo import DestinationCheck, Odoo
 from launchplane.plan import Step, StepBack, decide_retire, own_part_step, put_back_or_what_is_left
+from launchplane.preview_room import NOTHING, ServerUse, added, named_previews
 from launchplane.product import MissingProductRegistration, Product, ProductError
 from launchplane.proxy import CheckFailed, ProxyError, TraefikProxy
 from launchplane.public_check import lane_public_host
@@ -87,6 +90,7 @@ from launchplane.refreshing import Decision
 from launchplane.refreshing import decide as decide_refresh
 from launchplane.restart import Restart, WebRestart
 from launchplane.running import unfit_to_serve
+from launchplane.sizing import Limit
 from launchplane.steps import (
     PUBLIC_ADDRESS_REQUIRED,
     Action,
@@ -111,7 +115,7 @@ from launchplane.steps import (
     VerifyReleaseBackup,
 )
 from launchplane.steps import Event as HostEvent
-from launchplane.telling import NOBODY, TO_PUT_BACK, Witness
+from launchplane.telling import CAPACITY_CHECK, NOBODY, TO_PUT_BACK, Witness
 
 from .backup_work import ProductionStorage, closed_release, current_production
 from .backups import (
@@ -162,6 +166,11 @@ class BedLanes(Lanes):
         super().__init__(host, proxy, store.product, read_move_product=store.product_for_move)
         self.store = store
         self.scratch = host
+        self.ingress = proxy
+        # Several previews can start at once, so each is chosen room for in turn and keeps it until it has started.
+        self.choosing_room = Lock()
+        self.starting: dict[tuple[str, str], Limit] = {}
+        self.disk_short: dict[tuple[str, str], int] = {}
 
     def retirement_permission(self, name: str, generation: str) -> None:
         try:
@@ -217,7 +226,7 @@ class BedLanes(Lanes):
     def begin_maintenance(self, product: str, lane: str, witness: Witness = NOBODY) -> MaintenanceResult:
         from .preview_idle import confirm_idle_pause
 
-        confirm_idle_pause(self.store, self.scratch, self.proxy, product, lane, witness)
+        confirm_idle_pause(self.store, self.scratch, self.ingress, product, lane, witness)
         return super().begin_maintenance(product, lane, witness)
 
     def restart(self, request: Request, witness: Witness) -> MaintenanceResult:
@@ -1377,6 +1386,68 @@ class BedLanes(Lanes):
             if isinstance(error, Cancelled):
                 error.put_back.data_sets_kept = [name for name in error.put_back.data_sets_kept if name not in removed]
             raise
+        finally:
+            self.starting.pop((target.product, target.lane), None)
+
+    @override
+    def check_deployment_room(
+        self,
+        product: str,
+        lane: str,
+        description: Product,
+        by: Witness,
+        *,
+        build: str | None = None,
+        protected: bool = False,
+        public_host: str | None = None,
+    ) -> None:
+        if not PREVIEW.fullmatch(lane):
+            super().check_deployment_room(product, lane, description, by, build=build, protected=protected, public_host=public_host)
+            return
+        found = self.read(Scope(lane=(product, lane), storage=False)).lane(product, lane)
+        if by.generation and found.route.installed_by.partition(" ")[0] == by.generation:
+            return
+        active = found.active
+        if active and active.build == build and active.settings_revision == description.settings_revision_for(lane):
+            return
+        self.take_preview_room((product, lane), description, by, copies=True)
+
+    def take_preview_room(self, lane: tuple[str, str], description: Product, by: Witness, *, copies: bool = False) -> None:
+        from .preview_idle import previews_in_the_way, put_to_sleep
+
+        checked = f"{CAPACITY_CHECK}a preview"
+        if by.cancel_asked() or lane in self.starting or checked in by.capacity_checks:
+            return
+        with self.choosing_room:
+            server = self.scratch.server_use()
+            need = server.size_of_preview(lane[0], description.sizing, database=description.database is not None)
+            asleep_first = previews_in_the_way(self.store, self.scratch, self.ingress, lane, need, server, self.starting)
+            if copies:
+                self.require_disk(lane, server)
+            if asleep_first:
+                put_to_sleep(self.store, asleep_first)
+                names = named_previews(lane[0], asleep_first)
+                raise RefreshWaiting(f"Making room on the server first. Going to sleep: {names}.", SERVER_ROOM)
+            running = server.sites[lane].total if lane in server.sites else NOTHING
+            self.starting[lane] = added((running, need))
+        by.tell(checked, None)
+
+    # A preview adds as much as its product's Testing site keeps. Sleeping frees no disk, so nothing goes to sleep for it.
+    def require_disk(self, lane: tuple[str, str], server: ServerUse) -> None:
+        if self.scratch.storage is None:
+            return
+        needed = self.disk_short.get(lane)
+        if needed is None or self.scratch.storage.room([])[0] >= needed:
+            free, kept = self.scratch.disk_use(server)
+            needed = kept.get((lane[0], "testing"), 0) + max(kept.values(), default=0)
+            if free >= needed:
+                self.disk_short.pop(lane, None)
+                return
+            self.disk_short[lane] = needed
+        why = "The server's disk has no room for this preview yet."
+        if held := self.scratch.previews_kept() - {lane}:
+            why += f" Previews keep their data until their change closes: {named_previews(lane[0], held)}."
+        raise RefreshWaiting(why, SERVER_ROOM)
 
     def discard_preview_restores(
         self, product: str, lane: str, generation: str, by: Witness, *, putting_back: bool = False
@@ -1815,9 +1886,14 @@ class BedLanes(Lanes):
         if lane == "production":
             raise Stopped("Reopen production through the gated release recovery.")
         self.store.check_writer_host(product)
-        if PREVIEW.fullmatch(lane):
-            self.preview_lane(LaneBuild(product=product, lane=lane, build=""), witness.generation, witness)
-        return super().end_maintenance(product, lane, witness)
+        if not PREVIEW.fullmatch(lane):
+            return super().end_maintenance(product, lane, witness)
+        try:
+            if self.preview_lane(LaneBuild(product=product, lane=lane, build=""), witness.generation, witness).route.in_maintenance:
+                self.take_preview_room((product, lane), self.operation_product(product, witness.generation), witness)
+            return super().end_maintenance(product, lane, witness)
+        finally:
+            self.starting.pop((product, lane), None)
 
     def put_back_preview(self, target: LaneBuild, generation: str, attempt: int, witness: Witness) -> MoveResult:
         product = Product()

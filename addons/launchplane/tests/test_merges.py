@@ -16,7 +16,7 @@ from odoo.tests import HttpCase, TransactionCase
 from odoo.tests.common import new_test_user  # pyright: ignore[reportUnknownVariableType]
 from psycopg2 import OperationalError
 
-from launchplane.act import run_update
+from launchplane.act import SERVER_ROOM, run_update
 from launchplane.docker_answers import CommandResult
 from launchplane.git_host import (
     Change,
@@ -39,7 +39,7 @@ from launchplane.telling import Witness, told
 from launchplane.updating import MODULE_UPDATE_SUFFIX
 from launchplane.workflow import Publisher
 
-from .. import hosts, inventory, merges, operations, preview_idle, store
+from .. import hosts, inventory, merges, operations, preview_idle
 from ..event_intake import pending_wakes
 from ..operations import Reply
 from ..preview_idle import PreviewReading, preview_link
@@ -383,64 +383,26 @@ class TestMerges(MergeFixture):
         [wake] = pending_wakes(self.env.registry)
         self.assertEqual((wake.repository, wake.repository_id), (SOURCE.repository, FIXTURE.repository_id))
 
-    def test_a_new_review_asks_to_close_a_preview_until_a_slot_frees_up(self) -> None:
+    def test_a_review_says_what_its_preview_waits_for_while_the_server_has_no_room(self) -> None:
         self._assign_client()
-        lanes = records(self.env, LaneRegistration).create(
-            [{"product_id": self.product.id, "name": f"preview-{number}"} for number in range(1, store.PREVIEW_LIMIT + 1)]
+        lane = f"preview-{CHANGE.number}"
+        registration = records(self.env, LaneRegistration).create({"product_id": self.product.id, "name": lane})
+        why = "There is no room for this preview on the server yet."
+        records(self.env, MoveRequest).create(
+            {
+                "product": self.product.name,
+                "product_id": self.product.id,
+                "lane": lane,
+                "lane_id": registration.id,
+                "work": Work.END_MAINTENANCE,
+                "waiting_for": SERVER_ROOM,
+                "error": why,
+            }
         )
-        admin = self.env(user=self.admin.ids[0], su=False)
-        with patch.object(merges, "read_preview", return_value=PreviewReading("")):
-            result = merges.prepare_client_review(admin, PRODUCT, CHANGE.number)
-            self.assertEqual(result.next_actor, "Administrator")
-            self.assertIn("close", result.reason)
-            self.assertIsNone(result.review)
-            self.assertFalse(merges.in_flight(self.receipts, FIXTURE))
-            self.assertTrue(pending_wakes(self.env.registry))
-
-            self.host.change.return_value = replace(CHANGE, number=1)
-            existing = merges.prepare_client_review(admin, PRODUCT, 1)
-            self.assertEqual(existing.next_actor, "Preview worker")
-
-            records(self.env, MoveRequest).create(
-                {
-                    "product": self.product.name,
-                    "product_id": self.product.id,
-                    "lane": lanes[0].name,
-                    "lane_id": lanes[0].id,
-                    "work": Work.RETIRE,
-                    "stands": Stands.DONE,
-                }
-            )
-            self.host.change.return_value = CHANGE
-            retry = merges.prepare_client_review(admin, PRODUCT, CHANGE.number)
-            self.assertEqual(retry.next_actor, "Preview worker")
-
-    def test_a_settings_only_preview_still_needs_a_slot_when_manual_moves_exceed_the_limit(self) -> None:
-        self._assign_client()
-        lanes = records(self.env, LaneRegistration).create(
-            [
-                {"product_id": self.product.id, "name": f"preview-{number}"}
-                for number in range(CHANGE.number, CHANGE.number + store.PREVIEW_LIMIT + 1)
-            ]
-        )
-        admin = self.env(user=self.admin.ids[0], su=False)
-        with patch.object(merges, "read_preview", return_value=PreviewReading("")):
-            result = merges.prepare_client_review(admin, PRODUCT, CHANGE.number)
-            self.assertEqual(result.next_actor, "Administrator")
-            self.assertIn("close", result.reason)
-
-            records(self.env, MoveRequest).create(
-                {
-                    "product": self.product.name,
-                    "product_id": self.product.id,
-                    "lane": lanes[0].name,
-                    "lane_id": lanes[0].id,
-                    "work": Work.MOVE,
-                    "stands": Stands.DONE,
-                }
-            )
-            retry = merges.prepare_client_review(admin, PRODUCT, CHANGE.number)
-            self.assertEqual(retry.next_actor, "Preview worker")
+        pending = merges.Pending(CHANGE.head, 0, started=True)
+        with patch.object(merges, "read_preview", return_value=PreviewReading("", paused=True)):
+            result = merges.prepare_review(self.env(user=self.admin.ids[0], su=False), PRODUCT, CHANGE.number, pending)
+        self.assertEqual((result.reason, result.next_actor), (why, SERVER_ROOM))
 
     def _sleeping_preview(self, lane: str) -> LaneRegistration:
         registration = records(self.env, LaneRegistration).create({"product_id": self.product.id, "name": lane})

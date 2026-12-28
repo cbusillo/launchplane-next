@@ -7,7 +7,7 @@ import time
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from html.parser import HTMLParser
 from importlib.resources import files
@@ -111,6 +111,7 @@ BACK_SOON_PAGE: Final = HelperContainer(
     quiet_networks=[LANE_NETWORK],
 )
 LOADED_ROUTES_URL: Final = "http://127.0.0.1:8080/api/rawdata"
+ENTRY_POINT_URL: Final = f"http://127.0.0.1:8080/api/entrypoints/{ENTRY_POINT}"
 BRIDGE_LISTENER_URL: Final = f"http://127.0.0.1:8080/api/entrypoints/{BRIDGE}"
 FROM_ROUTES_FILE: Final = "@file"
 HOST_RULE: Final = re.compile(r"Host\(`(?P<web_address>[^`]+)`\)")
@@ -126,6 +127,16 @@ HEARTBEAT_SECONDS: Final = 90
 
 class ProxyError(Exception):
     pass
+
+
+class EntryPoint(BaseModel):
+    idle: str = Field(validation_alias=AliasPath("transport", "respondingTimeouts", "idleTimeout"))
+
+    # The proxy writes a time as Go does, such as 3m0s.
+    @property
+    def keeps_visitors_for(self) -> timedelta:
+        units = {"h": 3600, "m": 60, "s": 1}
+        return timedelta(seconds=sum(float(number) * units[unit] for number, unit in re.findall(r"([\d.]+)(h|m|s)", self.idle)))
 
 
 class Heartbeat(BaseModel):
@@ -275,6 +286,12 @@ def lane_visits(log: str, public_hosts: Mapping[str, tuple[str, str]]) -> dict[t
         if lane and at.tzinfo is not None:
             visits[lane] = max(at.astimezone(UTC), visits.get(lane, at))
     return visits
+
+
+def holds_connection(table: str, port: int) -> bool:
+    established = "01"
+    rows = (line.split() for line in table.splitlines())
+    return any(len(row) > 3 and row[1].endswith(f":{port:04X}") and row[3] == established for row in rows)
 
 
 def route_body(
@@ -797,6 +814,26 @@ class TraefikProxy:
     # A proxy started before bots took bridge callers has no listener on their port and keeps none until it is recreated.
     def has_bridge_listener(self) -> bool:
         return self.host.run_in(PROXY_NAME, ["wget", "-q", "-O", "/dev/null", BRIDGE_LISTENER_URL]).succeeded
+
+    # How long the proxy itself keeps the connection of a visitor who asks for nothing.
+    def keeps_visitors_for(self) -> timedelta:
+        result = self.host.run_in(PROXY_NAME, ["wget", "-q", "-O", "-", ENTRY_POINT_URL])
+        try:
+            if result.succeeded:
+                return EntryPoint.model_validate_json(result.output).keeps_visitors_for
+        except ValidationError:
+            pass
+        raise ProxyError("The proxy could not say how long it keeps a visitor.")
+
+    # An open Odoo page holds a live connection, whether or not its reader clicks anything.
+    def has_open_page(self, web: str, web_address: str, routes: ProxySeen) -> bool:
+        route = routes.route_of(web_address)
+        if not route.events or not isinstance(route.file, WrittenRoute):
+            return False
+        result = self.host.run_in(web, ["cat", "/proc/net/tcp", "/proc/net/tcp6"])
+        if not result.succeeded:
+            raise ProxyError(f"The open pages of {web_address} could not be read: {result.output}")
+        return holds_connection(result.output, events_port_for(route.file.port))
 
     def start(self) -> None:
         self.host.ensure_helper(self.helper())

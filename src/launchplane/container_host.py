@@ -93,7 +93,14 @@ from launchplane.docker_answers import (
     sent,
     tar_of,
 )
-from launchplane.docker_sizing import HostCapacity, charged_for, configured_limit, observed_limit
+from launchplane.docker_sizing import (
+    HostCapacity,
+    UsageSample,
+    charged_for,
+    configured_limit,
+    held_by_container,
+    observed_limit,
+)
 from launchplane.guest_backup import GuestBackup, GuestBackupError, GuestBackupUnavailable
 from launchplane.host_images import HostImages, ImageUnreachable
 from launchplane.host_logins import AccessRulesMismatch, HostLogins
@@ -143,6 +150,7 @@ from launchplane.job_egress import (
 from launchplane.legacy_import import LEGACY_SOURCE
 from launchplane.odoo import SERVER
 from launchplane.overlay_copy import FolderRead
+from launchplane.preview_room import ServerUse, SiteUse, added, is_preview, largest
 from launchplane.secret_scan import CONFIG as SCANNER_CONFIG
 from launchplane.secret_scan import COPY_CONFIG, COPY_MODULE, COPY_SCANNER, GITLEAKS
 from launchplane.sizing import MIB, MILLICPU, SIZE_LABEL, Limit, room_after_reserve, unclaimed
@@ -402,6 +410,24 @@ def odoo_bundle_root() -> Path:
     return Path(os.getenv("LAUNCHPLANE_ODOO_SETTINGS_DIR", "/run/launchplane/odoo-private-settings")).resolve()
 
 
+def site_use(found: list[tuple[Container, Limit]]) -> SiteUse:
+    parts: dict[str, list[Limit]] = {}
+    for container, limit in found:
+        parts.setdefault(container.labels.get(PART_LABEL, "web"), []).append(limit)
+    webs = [container for container, _ in found if container.labels.get(PART_LABEL, "web") == "web"]
+    newest = max(webs, key=started_at, default=None)
+    return SiteUse(
+        total=added(limit for _, limit in found),
+        parts={part: largest(limits) for part, limits in parts.items() if part in ("web", "database", "background-service")},
+        web=str(newest.name) if newest else "",
+        started=max(started_at(container) for container, _ in found),
+    )
+
+
+def started_at(container: Container) -> datetime:
+    return datetime.fromisoformat(container.attrs["State"]["StartedAt"])
+
+
 def visible_log_tail(container: Container, *, lines: int = LOG_TAIL_LINES) -> str:
     if container.labels.get(ODOO_PRIVATE_VOLUME):
         return ""
@@ -547,6 +573,55 @@ class ContainerHost:
                 use = partial(charged_for, host)
                 observed = list(readers.map(use, (item for item in containers if item.id != replacing)))
         return room_after_reserve(host.cpu_count * MILLICPU, host.memory), observed
+
+    # What each lane holds on this server now, and what is left once every container has its share.
+    def server_use(self) -> ServerUse:
+        def held(container: Container) -> Limit:
+            stats = self.client.api.stats(str(container.id), stream=False, one_shot=True)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+            return held_by_container(host, container, UsageSample.model_validate(stats))
+
+        with attempting("Reading what each site uses", self.address):
+            host = HostCapacity.model_validate(self.system_information())
+            containers: list[Container] = self.client.containers.list(ignore_removed=True)
+            with ThreadPoolExecutor(max_workers=DATABASE_CHECKS_AT_ONCE) as readers:
+                limits = list(readers.map(held, containers))
+        by_lane: dict[Lane, list[tuple[Container, Limit]]] = {}
+        for container, limit in zip(containers, limits, strict=True):
+            product, lane = (container.labels.get(label) for label in (PRODUCT_LABEL, LANE_LABEL))
+            if product and lane:
+                by_lane.setdefault((product, lane), []).append((container, limit))
+        room = room_after_reserve(host.cpu_count * MILLICPU, host.memory)
+        sites = {lane: site_use(found) for lane, found in by_lane.items()}
+        return ServerUse(unclaimed(room, [(limit, False) for limit in limits]), sites)
+
+    # The previews with anything on this server, asleep or awake.
+    def previews_kept(self) -> set[Lane]:
+        with attempting("Reading the previews on this server", self.address):
+            containers = container_summaries(self.list_marked("containers", None))
+            volumes = checked(DOCKER_VOLUME_LIST, self.list_marked("volumes", None), "volume list").volumes or []
+        lanes = {(str(each.labels.get(PRODUCT_LABEL)), str(each.labels.get(LANE_LABEL))) for each in (*containers, *volumes)}
+        return {lane for lane in lanes if is_preview(lane)}
+
+    # The free bytes of the disk the sites' data is on, and what one more copy of each lane that is no preview takes.
+    def disk_use(self, server: ServerUse) -> tuple[int, dict[Lane, int]]:
+        with attempting("Reading what each site keeps on disk", self.address):
+            volumes = checked(DOCKER_VOLUME_LIST, self.list_marked("volumes", None), "volume list").volumes or []
+            images = {
+                lane: int(self.client.containers.get(use.web).image.attrs["Size"])  # pyright: ignore[reportOptionalMemberAccess]
+                for lane, use in server.sites.items()
+                if not is_preview(lane) and use.web
+            }
+        owners = {
+            str(volume.labels[DATA_SET_LABEL]): (str(volume.labels.get(PRODUCT_LABEL)), str(volume.labels.get(LANE_LABEL)))
+            for volume in volumes
+            if DATA_SET_LABEL in volume.labels
+        }
+        kept = [data_set for data_set, lane in owners.items() if not is_preview(lane)]
+        free, sizes = self.lane_storage().room(kept)
+        largest_data: dict[Lane, int] = {}
+        for data_set, size in sizes.items():
+            largest_data[owners[data_set]] = max(size, largest_data.get(owners[data_set], 0))
+        return free, {lane: images.get(lane, 0) + largest_data.get(lane, 0) for lane in images.keys() | largest_data.keys()}
 
     def observed_sizing(self, names: Collection[str]) -> dict[str, Limit | None]:
         with attempting("Checking container sizing", self.address):
@@ -2029,6 +2104,11 @@ class ContainerHost:
         with attempting(f"Reading which lane {container} says it is on", self.address):
             details = checked(DOCKER_CONTAINER_DETAILS, self.describe(container), f"description of {container}")
         return variable_value(details.config.environment or [], SITE_LANE_VARIABLE)
+
+    def read_log_since(self, container: str, since: datetime) -> str:
+        with attempting(f"Reading the log of {container}", self.address):
+            found = self.find_container(container)
+            return found.logs(since=since).decode(errors="replace") if found is not None else ""
 
     def read_log_tail(self, container: str, *, lines: int = LOG_TAIL_LINES) -> str:
         with attempting(f"Reading the log of {container}", self.address):

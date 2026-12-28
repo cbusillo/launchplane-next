@@ -445,15 +445,6 @@ class TestPublishing(TransactionCase):
         with self.raises(Refused):
             self.event_move(asked.lane)
 
-    def test_cancelled_first_starts_release_preview_slots_without_bypassing_the_limit_on_retry(self) -> None:
-        for number in range(1, store.PREVIEW_LIMIT + 1):
-            request = self.event_move(f"preview-{number}")
-            self.store.cancel(request.id, self.env.uid)
-        for number in range(1, store.PREVIEW_LIMIT + 1):
-            self.event_move(f"preview-{100 + number}")
-        with self.raises(Refused):
-            self.event_move("preview-1", run=8)
-
     def test_an_open_cancelled_preview_is_still_checked_for_closure_without_restarting_the_same_publication(self) -> None:
         first = self.event_move("preview-1")
         self.store.cancel(first.id, self.env.uid)
@@ -462,13 +453,13 @@ class TestPublishing(TransactionCase):
             self.event_move(first.lane)
         self.assertEqual(self.event_move(first.lane, run=8).run, 8)
 
-    def test_a_source_wake_admits_a_new_preview_before_retrying_unswitched_first_starts(self) -> None:
+    def test_every_open_change_gets_a_preview_and_a_failed_start_is_tried_again(self) -> None:
         from threading import Event
         from unittest.mock import MagicMock
 
         from .. import event_intake
 
-        numbers = range(1, store.PREVIEW_LIMIT + 1)
+        numbers = range(1, 8)
         for number in numbers:
             move = self.event_move(f"preview-{number}")
             records(self.env, store.MoveRequest).browse(move.id).record_end(Stands.FAILED, {"release_verdict": "none"})
@@ -489,38 +480,8 @@ class TestPublishing(TransactionCase):
             patch.object(event_intake, "admit_event", side_effect=deliver),
         ):
             reason = event_intake.reconcile(self.env.registry, event_intake.Wake(self.source["repository"], 1, "wake"), Event())
-        self.assertTrue(reason)
-        self.assertIn("preview-100", admitted)
-        self.assertEqual(len(admitted), store.PREVIEW_LIMIT)
-
-    def test_a_failed_switch_that_committed_still_occupies_its_preview_slot(self) -> None:
-        first = self.event_move("preview-1")
-        records(self.env, store.MoveRequest).browse(first.id).write({"stands": "failed", "release_verdict": "committed"})
-        for number in range(2, store.PREVIEW_LIMIT + 1):
-            self.event_move(f"preview-{number}")
-        with self.raises(Refused):
-            self.event_move("preview-100")
-
-    def test_cancelling_an_update_keeps_the_serving_previews_slot(self) -> None:
-        first = self.event_move("preview-1")
-        records(self.env, store.MoveRequest).browse(first.id).write({"stands": "done"})
-        update = self.event_move(first.lane, run=8)
-        self.store.cancel(update.id, self.env.uid)
-        for number in range(2, store.PREVIEW_LIMIT + 1):
-            self.event_move(f"preview-{number}")
-        with self.raises(Refused):
-            self.event_move("preview-100")
-
-    def test_source_preview_limit_counts_waiting_previews_and_releases_retired_slots(self) -> None:
-        from ..requests import MoveRequest
-
-        for number in range(1, store.PREVIEW_LIMIT + 1):
-            self.event_move(f"preview-{number}")
-        with self.raises(Refused):
-            self.event_move("preview-100")
-        retired = self.event_move("preview-1", work=Work.RETIRE)
-        records(self.env, MoveRequest).browse(retired.id).write({"stands": "done"})
-        self.assertEqual(self.event_move("preview-100").lane, "preview-100")
+        self.assertFalse(reason)
+        self.assertEqual(admitted, [f"preview-{number}" for number in (*numbers, 100)])
 
     def test_repository_wake_reconciles_all_open_or_registered_previews(self) -> None:
         from threading import Event

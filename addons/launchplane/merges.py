@@ -15,6 +15,7 @@ from odoo.exceptions import AccessError
 from psycopg2 import OperationalError
 from pydantic import TypeAdapter
 
+from launchplane.act import SERVER_ROOM
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.docker_answers import ContainerHostError
 from launchplane.event_hint import WakeHint
@@ -48,7 +49,7 @@ from .people import has_group, is_director_client, visible_products
 from .preview_idle import PreviewReading, describe_preview, pending_idle_pause, preview_link, queue_wake
 from .reports import PRELAUNCH, Product
 from .requests import LaneRegistration, MoveRequest, records
-from .store import RequestStore, check_preview_limit, last_lane_request, preview_update_failed
+from .store import RequestStore, last_lane_request, preview_update_failed
 
 _logger = logging.getLogger(__name__)
 MERGE_SETTLE_WAIT = timedelta(seconds=30)
@@ -357,12 +358,10 @@ def request_preview(
         queue_wake(env, row, lane)
     # A source event never repeats a start someone cancelled. A press does.
     if last.stands == Stands.CANCELLED and starts_build(last, publication):
-        check_preview_limit(env(su=True), row, lane)
         return waiting(PREVIEW_CANCELLED) if pending else restart_preview(env, row, publication, last)
     env = env(su=True)
     if not keep_wake(env, WakeHint(source.repository, repository, source.workflow)):
         return waiting("Check that the preview repository has one registered product.")
-    check_preview_limit(env, row, lane)
     return waiting(PREVIEW_STARTING, "Preview worker")
 
 
@@ -377,6 +376,8 @@ def follow_start(
     if ours and last.ids[0] != pending.ended:
         if last.stands in (Stands.CANCELLED, Stands.FAILED):
             return waiting(PREVIEW_CANCELLED if last.stands == Stands.CANCELLED else PREVIEW_FAILED)
+        if last.waiting_for == SERVER_ROOM:
+            return waiting(str(last.error), SERVER_ROOM)
         return waiting(PREVIEW_STARTING, "Preview worker")
     held = wake_reason(env, source.repository)
     if held == f"Waiting for a readable host for {lane}.":

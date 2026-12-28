@@ -17,7 +17,7 @@ from psycopg2.extensions import make_dsn  # pyright: ignore[reportMissingModuleS
 from pydantic import ValidationError as InvalidRequest
 
 import launchplane.git_host as git_host
-from launchplane.act import DATA_UPDATE_EXIT, NeedsOperator, ReleaseRecoveryWaiting, ReleaseWriteCheck, Stopped
+from launchplane.act import DATA_UPDATE_EXIT, SERVER_ROOM, NeedsOperator, ReleaseRecoveryWaiting, ReleaseWriteCheck, Stopped
 from launchplane.adoption import Adoption
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.container_host import position_at_switch
@@ -341,7 +341,6 @@ def next_on_lane(lane: MoveRequest) -> MoveRequest:
 _logger = logging.getLogger(__name__)
 EVENT_ACTOR = "Git host"
 Published = git_host.Publication | git_host.Update
-PREVIEW_LIMIT = 5
 CRASH_PAUSE = timedelta(minutes=1)
 MOST_CRASH_DOUBLINGS = 4
 
@@ -425,8 +424,6 @@ def lock_admission(env: api.Environment, product: ProductRecord, asked: Asked, *
         return
     if protect_testing:
         lock_testing_admission(env, product)
-    if PREVIEW.fullmatch(asked.lane):
-        lock_lane(env, asked.product, "preview-limit")
     if not protect_testing or asked.lane != "testing":
         lock_lane(env, asked.product, asked.lane)
 
@@ -630,10 +627,9 @@ def check_event(
         proof = requests.search(domain & fields.Domain("generation", "=", serving.generation), limit=1)
         if proof and (testing or str(proof.run) == str(publication.run)):
             raise EventUnchanged()
-    if PREVIEW.fullmatch(asked.lane):
-        if last.stands == Stands.CANCELLED and (last.run, last.build) == (str(publication.run), publication.build):
-            raise EventUnchanged()
-        check_preview_limit(env, product, asked.lane)
+    cancelled = last.stands == Stands.CANCELLED and (last.run, last.build) == (str(publication.run), publication.build)
+    if cancelled and PREVIEW.fullmatch(asked.lane):
+        raise EventUnchanged()
 
 
 def reopen_preview(env: api.Environment, product: str, product_id: int, source: Publisher, lane: str) -> None:
@@ -653,30 +649,14 @@ def reopen_preview(env: api.Environment, product: str, product_id: int, source: 
     )
 
 
-def affects_reservation(row: MoveRequest) -> bool:
-    if row.stands == Stands.FAILED:
-        return row.release_verdict not in (Verdict.NONE, Verdict.ABANDONED)
-    return row.stands not in (Stands.CANCELLED, Stands.REPLACED)
-
-
-def reserved_previews(env: api.Environment, product_id: int, *, slots: bool = False) -> set[str]:
+def reserved_previews(env: api.Environment, product_id: int) -> set[str]:
     registrations = records(env, LaneRegistration).search([("product_id", "=", product_id)])
     previews = {str(row.name) for row in registrations if PREVIEW.fullmatch(str(row.name)) and not row.placement_only}
     requests = records(env, MoveRequest).search([("product_id", "=", product_id), ("lane", "in", list(previews))], order="id desc")
     for name, history in requests.grouped("lane").items():
-        latest = next((row for row in history if not slots or affects_reservation(row)), None)
-        if not latest or (latest.work == Work.RETIRE and latest.stands == Stands.DONE):
+        if history[0].work == Work.RETIRE and history[0].stands == Stands.DONE:
             previews.discard(name)
     return previews
-
-
-def check_preview_limit(env: api.Environment, product: ProductRecord, lane: str) -> None:
-    reserved = reserved_previews(env, product.ids[0], slots=True)
-    if len(reserved - {lane}) < PREVIEW_LIMIT:
-        return
-    if lane in reserved and records(env, MoveRequest).search_count(lane_request_domain(product.ids[0], lane), limit=1):
-        return
-    raise Refused("All five preview slots are in use. One preview needs to close before this one can open.")
 
 
 class RequestStore:
@@ -2231,8 +2211,8 @@ class RequestStore:
             error = self.gate.clean(why)
             now = datetime.now(UTC).replace(tzinfo=None)
             since = request.waiting_since if request.error == error and request.waiting_since else now
-            if waiting_for and works_on_a_copy(str(request.work)):
-                self.wait_for_copy(request, now)
+            if waiting_for and (works_on_a_copy(str(request.work)) or waiting_for == SERVER_ROOM):
+                self.wait_unstarted(request, now)
             retry: datetime | Literal[False] = now + timedelta(seconds=SECONDS_BEFORE_TAKING_UP_AGAIN)
             if park_committed:
                 request.release_verdict = Verdict.COMMITTED
@@ -2259,19 +2239,14 @@ class RequestStore:
             )
 
     @staticmethod
-    def wait_for_copy(request: MoveRequest, now: datetime) -> None:
+    def wait_unstarted(request: MoveRequest, now: datetime) -> None:
         if request.cancel_asked_at:
             request.record_end(Stands.CANCELLED, {"answer": PutBack().model_dump()}, at=now)
             return
-        queued = request.search(
-            [
-                ("product", "=", request.product),
-                ("lane", "=", request.lane),
-                ("work", "=", request.work),
-                ("stands", "=", "waiting"),
-            ],
-            limit=1,
-        )
+        waiting = fields.Domain([("product", "=", request.product), ("lane", "=", request.lane), ("stands", "=", "waiting")])
+        if works_on_a_copy(str(request.work)):
+            waiting &= fields.Domain("work", "=", request.work)
+        queued = request.search(waiting, limit=1)
         if queued:
             request.record_end(Stands.REPLACED, {"replaced_by_id": queued.id}, at=now)
             return

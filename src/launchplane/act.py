@@ -103,6 +103,7 @@ from launchplane.telling import (
 from launchplane.test_settings import TestEndpoint
 
 HOST_OPERATOR: Final = "Host operator"
+SERVER_ROOM: Final = "Server room"
 MOST_STEPS: Final = 50
 PUBLIC_REREADS: Final = 4
 LOG_TAIL_LINES: Final = 20

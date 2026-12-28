@@ -8,7 +8,7 @@ import stat
 import subprocess
 import sys
 from collections.abc import Generator, Iterable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -672,6 +672,17 @@ def read_inventory_folder(directory: Path, source: str, destination: str | None)
         return FolderRead("", None, "", str(error))
 
 
+def bytes_kept(folder: Path) -> int:
+    kept: dict[tuple[int, int], int] = {}
+    for root, _, names in os.walk(folder):
+        for name in names:
+            # A serving database removes files while this reads them.
+            with suppress(FileNotFoundError):
+                found = (Path(root) / name).lstat()
+                kept[found.st_dev, found.st_ino] = found.st_blocks * 512
+    return sum(kept.values())
+
+
 def operate_adoption(command: str, folder: Path, details: list[str]) -> None:
     match command, details:
         case "adoption-profile" | "adoption-receipt", []:
@@ -745,6 +756,10 @@ def main(arguments: list[str]) -> None:
     if command == "inventory" and len(details) == 1:
         locations: list[tuple[str, str | None]] = json.loads(details[0])
         print(json.dumps([asdict(read_inventory_folder(directory, base, copy)) for base, copy in locations]))  # noqa: T201
+        return
+    if command == "room" and len(details) == 1:
+        sizes = {name: bytes_kept(directory / name) for name in json.loads(details[0]) if DATA_SET_NAME.fullmatch(name)}
+        print(json.dumps((shutil.disk_usage(directory).free, sizes)))  # noqa: T201
         return
     if command in ADOPTION_COMMANDS:
         operate_adoption(command, directory / source, details)

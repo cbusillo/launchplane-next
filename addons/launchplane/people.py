@@ -3,13 +3,15 @@ from urllib.parse import urlsplit
 
 from odoo import api, fields, models
 
+from launchplane.act import SERVER_ROOM
+
 from .reports import Product as ProductRecord
 from .requests import records
 
 SEAT = "launchplane.group_agent"
 SEAT_SCOPE = "launchplane"
 # These act by themselves, so nobody is needed.
-AUTOMATIC = {"Lane worker", "Preview worker", "Launchplane", "Git host", "Release window"}
+AUTOMATIC = {"Lane worker", "Preview worker", "Launchplane", "Git host", "Release window", SERVER_ROOM}
 
 
 class Configuration(Protocol):
