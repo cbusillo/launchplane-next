@@ -2,6 +2,7 @@ import json
 import signal
 import sys
 from collections.abc import Iterable
+from http import HTTPStatus
 from typing import Final
 
 from docker import APIClient
@@ -10,11 +11,12 @@ from docker.tls import TLSConfig
 from requests import RequestException
 
 NOT_OFFERED: Final = 3
+FINAL_ANSWERS: Final = (HTTPStatus.BAD_REQUEST, HTTPStatus.FORBIDDEN, HTTPStatus.NOT_FOUND)
 
 
 # Docker answers 404 for an image its registry does not have. Its containerd store reports a registry's denial as 500.
 def is_registry_refusal(failure: APIError) -> bool:
-    return failure.is_client_error() or "error from registry: denied" in str(failure)
+    return failure.status_code in FINAL_ANSWERS or "error from registry: denied" in str(failure)
 
 
 def pull() -> None:

@@ -19,6 +19,7 @@ from tests.recorded_git_host import RUN, build_of
 REPLIES = {
     "missing": (404, "failed to resolve reference: not found"),
     "denied": (500, "error from registry: denied\ndenied"),
+    "throttled": (429, "throttled"),
     "unreachable": (500, "failed to do request: unreachable"),
     "interrupted": (200, "interrupted"),
 }
@@ -145,7 +146,7 @@ def test_only_a_verified_request_to_its_registry_gets_the_private_login(
     assert registry.pulls == [(image, "")]
 
 
-@pytest.mark.parametrize("outage", ["unreachable", "interrupted"])
+@pytest.mark.parametrize("outage", ["unreachable", "throttled", "interrupted"])
 def test_a_build_waits_out_a_registry_outage_and_is_then_fetched(private_host: tuple[ContainerHost, Registry], outage: str) -> None:
     host, registry = private_host
     registry.failure = outage
@@ -169,7 +170,7 @@ def test_a_build_the_registry_will_not_give_ends_its_request(
         host.prepare_build(LaneBuild(product="site", lane="testing", build=build_of(RUN), published=True))
 
 
-def test_a_helper_image_that_cannot_be_fetched_still_lets_a_closed_site_reopen(
+def test_only_a_build_waits_for_the_registry_and_a_helper_image_is_still_refused(
     private_host: tuple[ContainerHost, Registry],
 ) -> None:
     host, registry = private_host
