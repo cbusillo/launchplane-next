@@ -3,6 +3,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Final, Literal
 from urllib.parse import urlsplit
 
+from launchplane.control_roles import BACKGROUND_ROLES, control_background_name
 from launchplane.gate import Answer as GateAnswer
 from launchplane.instance import (
     DEFAULT_HTTP_PORT,
@@ -549,6 +550,8 @@ def in_service(move: Move) -> Action | Stop | None:
 # The background service of the instance that serves: started where the product has one, watched while it comes up,
 # and replaced when it is anything else that is wrong.
 def background_service_step(judged: Judgement, start: StartBackgroundService, done: tuple[Event, ...]) -> Action | Stop | None:
+    if judged.control_roles is not None:
+        return control_background_step(judged, start, done)
     own = next((part for part in judged.lane.background_services if part.instance == start.instance), None)
     name = background_service_container_of(start.instance)
     for event in done:
@@ -561,16 +564,35 @@ def background_service_step(judged: Judgement, start: StartBackgroundService, do
         return Stop(f"Production scheduled jobs could not start. {event.report}")
     if own is None:
         return start if start.command else None
-    kinds = {finding.kind for finding in judged.about({own.container})}
+    return check_background_service(judged, own, started=start in done)
+
+
+def control_background_step(judged: Judgement, start: StartBackgroundService, done: tuple[Event, ...]) -> Action | Stop | None:
+    names = [control_background_name(start.instance, role) for role in BACKGROUND_ROLES]
+    for event in done:
+        if isinstance(event, BackgroundServiceRefused) and event.container in names:
+            return Stop(event.report)
+    by_name = {part.container: part for part in judged.lane.background_services if part.instance == start.instance}
+    for name in names:
+        part = by_name.get(name)
+        if part is None:
+            return start
+        if step := check_background_service(judged, part, started=start in done):
+            return step
+    return None
+
+
+def check_background_service(judged: Judgement, part: RunningBackgroundService, *, started: bool) -> Action | None:
+    kinds = {finding.kind for finding in judged.about({part.container})}
     if not kinds:
         return None
-    watched = kinds == {Kind.UNSTEADY} or (kinds <= WATCHED and start in done)
-    return AwaitBackgroundService(own.container) if watched else Retire(own.container)
+    watched = kinds == {Kind.UNSTEADY} or (kinds <= WATCHED and started)
+    return AwaitBackgroundService(part.container) if watched else Retire(part.container)
 
 
 def jobs_require_service(move: Move, serving: RunningInstance) -> bool:
     # Adoption can only reopen the same site. Its jobs stop with it even after an interrupted start.
-    if (move.first_production and move.placed_data) or not move.product.has_production_jobs(move.lane.lane):
+    if (move.first_production and move.placed_data) or not move.judged.requires_production_services(move.product):
         return False
     name = background_service_container_of(serving.container)
     return (
@@ -635,7 +657,7 @@ def finish(move: Move, serving: RunningInstance) -> Step[MoveResult] | CannotPut
     )
     step = background_service_step(judged, start, done)
     if isinstance(step, Stop):
-        if move.gate.verdict is Verdict.COMMITTED and not move.product.has_production_jobs(move.lane.lane):
+        if move.gate.verdict is Verdict.COMMITTED and not judged.requires_production_services(move.product):
             return Stop(f"The background service did not stay up: {step.reason}")
         return old_part_step(move, serving.container) or Done(
             move.answer(outcome=Outcome.BACKGROUND_SERVICE_FAILED, error=step.reason)
