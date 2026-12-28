@@ -82,6 +82,7 @@ class MergeReceipt(models.Model):
     approved_by_id = fields.Many2one("res.users", ondelete="restrict")
     declined_by_id = fields.Many2one("res.users", ondelete="restrict")
     declined_because = fields.Text()
+    withdrawn = fields.Boolean()
     review_id = fields.Many2one("launchplane.merge.receipt", ondelete="restrict")
     _one_in_flight = models.UniqueIndex("(repository) WHERE finished IS NOT TRUE AND tree IS NOT NULL")
 
@@ -905,6 +906,7 @@ def reopen_declined_review(env: api.Environment, number: int, repository: int, c
     review = client_review(env, number)
     if not review or not review.try_lock_for_update(allow_referencing=True) or not can_undo_decline(review, env.uid):
         return waiting(REVIEW_ENDED, "Client")
+    review.write({"withdrawn": True})
     reopened = keep_client_review(
         env,
         review["product_id"],
@@ -1036,15 +1038,14 @@ def note_title(note: str | None) -> str:
     return read_change(first_line(note or "")).text
 
 
-# What the Client said about this version, or nothing when they took it back.
 def change_answer(review: MergeReceipt) -> str:
     said = "You said it looks right." if review["approved_by_id"] else "You said it isn't right." if review["declined_by_id"] else ""
-    if not said or review.landed:
-        return f"{said} This change is in." if said else ""
+    if not said or review.withdrawn:
+        return ""
+    if review.landed:
+        return f"{said} This change is in."
     latest = current_review(review.env, review["product_id"], review.change, str(review.repository))
-    if latest == review:
-        return said
-    return "" if review["declined_by_id"] and latest.head == review.head else f"{said} We asked again since."
+    return said if latest == review else f"{said} We asked again since."
 
 
 def show_review(review: MergeReceipt, answer: str = "", result: Result | None = None) -> http.Response:

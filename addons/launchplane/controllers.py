@@ -114,7 +114,8 @@ def client_home(env: api.Environment) -> str:
 
 
 def render_answer(template: str, values: dict[str, Any], status: int = HTTPStatus.OK) -> http.Response:
-    response = request.render(f"launchplane.{template}", values | {"home": client_home(current.env)}, status=status)  # pyright: ignore[reportUnknownMemberType]
+    home = product_form_path(current.env, values["site"].id)
+    response = request.render(f"launchplane.{template}", values | {"home": home}, status=status)  # pyright: ignore[reportUnknownMemberType]
     response.headers["Cache-Control"] = "no-store"
     # A Testing site or a preview shares the Client's browser, so it must not be able to lay its own page over these buttons.
     response.headers["X-Frame-Options"] = "DENY"

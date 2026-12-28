@@ -9,7 +9,6 @@ from odoo.tools import SQL
 from .merges import MergeReceipt, can_undo_decline, change_answer, client_answer, client_review, undo_decline
 from .people import has_group
 from .release_reviews import decision_request, listed_changes, release_answer
-from .release_start import is_unchanged
 from .report_links import product_report_link
 from .requests import records
 from .reviews import ReleaseReview, client_reviews
@@ -84,15 +83,10 @@ class ClientQuestion(models.Model):
         return {"type": "ir.actions.act_url", "url": url if change or release.decision else f"{url}/testing", "target": "self"}
 
 
-# The same rule as the bar's: a question about a version Testing no longer runs has ended. An urgent fix is live already.
-def still_asks(release: ReleaseReview) -> bool:
-    current = actionable(release) and release._is_current()  # pyright: ignore[reportPrivateUsage]
-    return current and (bool(release.temporary_hotfix) or is_unchanged(release))
-
-
 def sort_releases(releases: ReleaseReview) -> tuple[list[int], list[int]]:
+    waiting = releases.filtered(lambda row: actionable(row) and row._is_current())  # pyright: ignore[reportPrivateUsage]
     decided = releases.filtered(lambda row: bool(row.decision) and not row["reopened_review_id"])
-    return [2 * number + 1 for number in releases.filtered(still_asks).ids], [2 * number + 1 for number in decided.ids]
+    return [2 * number + 1 for number in waiting.ids], [2 * number + 1 for number in decided.ids]
 
 
 def sort_changes(changes: MergeReceipt) -> tuple[list[int], list[int]]:

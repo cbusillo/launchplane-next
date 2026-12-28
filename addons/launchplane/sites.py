@@ -38,8 +38,8 @@ from .operations import OperationsUnavailable, Reply, call_operation
 from .people import is_director
 from .production_secrets import worker_settings
 from .release_box import failed_build, is_going
-from .release_reviews import bullets, review_expired
-from .release_start import RELEASE_LANES, read_release
+from .release_reviews import bullets
+from .release_start import RELEASE_LANES, is_unchanged, read_release
 from .reports import LIVE, Product
 from .requests import MoveRequest, records
 from .reviews import ReleaseReview, client_reviews, current_review
@@ -48,8 +48,9 @@ from .rollback import signed_in_director
 BACKUP_OVERDUE = timedelta(days=2)
 
 
+# The same rule as the bar's: a question about a version Testing no longer runs has ended. An urgent fix is live already.
 def actionable(review: ReleaseReview) -> bool:
-    return bool(review and not review.decision and (review.temporary_hotfix or not review_expired(review)))
+    return bool(review and not review.decision and (review.temporary_hotfix or is_unchanged(review)))
 
 
 def site_backups(env: api.Environment, number: JsonValue) -> Reply:
@@ -401,7 +402,10 @@ class SiteUpdate(models.Model):
                 row.site_note = "Resize" if plan.memory_mib else "Restart"
                 continue
             row.site_title = recovery.version_date(job.sudo())
-            note = release_title(recovery.version_source(job.sudo())) if director else note_title(str(job.release_changes or ""))
+            asked: ReleaseReview = job.sudo()["release_review_id"]
+            theirs = asked["client_id"] == self.env.user["partner_id"] and asked in client_reviews(self.env)
+            told = note_title(str((asked.changes if theirs else job.release_changes) or ""))
+            note = release_title(recovery.version_source(job.sudo())) if director else told
             if review := row._open_review():
                 note = note_title(str(review.changes)) or note
             if row["rollback_to_id"]:

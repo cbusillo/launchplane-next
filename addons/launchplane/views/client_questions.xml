@@ -31,8 +31,8 @@
                                 <field name="can_undo" invisible="1"/>
                                 <div class="lp_changes"><field name="changes" class="fw-bold"/></div>
                                 <field name="answer"/>
-                                <field name="asked_at" class="text-muted"/>
-                                <div class="mt-2">
+                                <div class="text-muted">Asked <field name="asked_at"/></div>
+                                <div class="d-flex gap-2 mt-2">
                                     <button name="action_undo" type="object" string="Undo" class="btn-secondary" invisible="not can_undo"/>
                                     <button name="action_open" type="object" string="Open" class="btn-secondary"/>
                                 </div>

@@ -145,6 +145,8 @@ class TestClientQuestions(ClientBarCase):
         shown = self._site(self.client)
         self.assertIn((TITLE, ""), shown["site_waiting"])
         self.assertEqual(shown["site_answers"], [])
+        self._ask_change(CHANGE.number, head=LANDED)
+        self.assertEqual(self._site(self.client)["site_answers"], [], "An answer they took back returned.")
 
     def test_looks_right_and_accept_stay_on_the_site_page_as_answers(self) -> None:
         with patch.object(merges, "read_preview", return_value=PreviewReading(BUILD)):
@@ -154,6 +156,19 @@ class TestClientQuestions(ClientBarCase):
         self.assertEqual(shown["site_waiting"], [])
         self.assertEqual(len(shown["site_answers"]), 2)
         self.assertTrue(all(answer for _title, answer in shown["site_answers"]))
+
+    def test_a_released_version_says_what_it_changed(self) -> None:
+        released = self._accept(Stands.DONE, release_verdict="committed", ended_at=self._ago(minutes=1))
+        self.authenticate(self.client["login"], self.client["login"])  # pyright: ignore[reportUnknownMemberType]
+        (row,) = self._call("launchplane.request", "read", released.ids, ["site_note"])["result"]
+        self.assertEqual(row["site_note"], "Each part shows which bikes it fits.")
+
+    def test_the_site_name_on_an_answer_leads_to_that_site(self) -> None:
+        second = {"name": "bar-second", "client_id": self.client["partner_id"].id, "responsible_id": self.env.uid}
+        records(self.env, Product).create([second])
+        for path in (f"/change-reviews/{self.change.id}", f"/release-reviews/{self.review.id}"):
+            links = [link.get("href") for link in document_fromstring(self._open(self.client, path).content).iter("a")]
+            self.assertIn(f"/odoo/launchplane-products/{self.product.id}", links)
 
     def test_no_other_site_can_lay_its_page_over_an_answer(self) -> None:
         for path in (f"/change-reviews/{self.change.id}", f"/change-reviews/{self.change.id}/approve"):
