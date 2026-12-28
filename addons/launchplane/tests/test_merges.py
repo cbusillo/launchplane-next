@@ -374,65 +374,6 @@ class TestMerges(MergeFixture):
         [wake] = pending_wakes(self.env.registry)
         self.assertEqual((wake.repository, wake.repository_id), (SOURCE.repository, FIXTURE.repository_id))
 
-    def test_a_new_review_asks_to_close_a_preview_until_a_slot_frees_up(self) -> None:
-        self._assign_client()
-        lanes = records(self.env, LaneRegistration).create(
-            [{"product_id": self.product.id, "name": f"preview-{number}"} for number in range(1, store.PREVIEW_LIMIT + 1)]
-        )
-        admin = self.env(user=self.admin.ids[0], su=False)
-        with patch.object(merges, "read_preview", return_value=PreviewReading("")):
-            result = merges.prepare_client_review(admin, PRODUCT, CHANGE.number)
-            self.assertEqual(result.next_actor, "Administrator")
-            self.assertIn("close", result.reason)
-            self.assertIsNone(result.review)
-            self.assertFalse(merges.in_flight(self.receipts, FIXTURE))
-            self.assertTrue(pending_wakes(self.env.registry))
-
-            self.host.change.return_value = replace(CHANGE, number=1)
-            existing = merges.prepare_client_review(admin, PRODUCT, 1)
-            self.assertEqual(existing.next_actor, "Preview worker")
-
-            records(self.env, MoveRequest).create(
-                {
-                    "product": self.product.name,
-                    "product_id": self.product.id,
-                    "lane": lanes[0].name,
-                    "lane_id": lanes[0].id,
-                    "work": Work.RETIRE,
-                    "stands": Stands.DONE,
-                }
-            )
-            self.host.change.return_value = CHANGE
-            retry = merges.prepare_client_review(admin, PRODUCT, CHANGE.number)
-            self.assertEqual(retry.next_actor, "Preview worker")
-
-    def test_a_settings_only_preview_still_needs_a_slot_when_manual_moves_exceed_the_limit(self) -> None:
-        self._assign_client()
-        lanes = records(self.env, LaneRegistration).create(
-            [
-                {"product_id": self.product.id, "name": f"preview-{number}"}
-                for number in range(CHANGE.number, CHANGE.number + store.PREVIEW_LIMIT + 1)
-            ]
-        )
-        admin = self.env(user=self.admin.ids[0], su=False)
-        with patch.object(merges, "read_preview", return_value=PreviewReading("")):
-            result = merges.prepare_client_review(admin, PRODUCT, CHANGE.number)
-            self.assertEqual(result.next_actor, "Administrator")
-            self.assertIn("close", result.reason)
-
-            records(self.env, MoveRequest).create(
-                {
-                    "product": self.product.name,
-                    "product_id": self.product.id,
-                    "lane": lanes[0].name,
-                    "lane_id": lanes[0].id,
-                    "work": Work.MOVE,
-                    "stands": Stands.DONE,
-                }
-            )
-            retry = merges.prepare_client_review(admin, PRODUCT, CHANGE.number)
-            self.assertEqual(retry.next_actor, "Preview worker")
-
     def _sleeping_preview(self, lane: str) -> LaneRegistration:
         registration = records(self.env, LaneRegistration).create({"product_id": self.product.id, "name": lane})
         records(self.env, MoveRequest).create(
@@ -462,6 +403,24 @@ class TestMerges(MergeFixture):
         self.assertEqual(len(wakes), 1)
         self.assertEqual(len(pending_wakes(self.env.registry)), 1)
         self.assertFalse(merges.in_flight(self.receipts, FIXTURE))
+
+    def test_a_pending_ask_wakes_a_preview_that_fell_asleep_and_says_when_it_waits_for_room(self) -> None:
+        self._assign_client()
+        registration = self._sleeping_preview(f"preview-{CHANGE.number}")
+        host = hosts.Host(None, "fixture", "tcp://fixture.example:2376", Path("/fixture"))
+        pending = merges.Pending(CHANGE.head, 0, started=True)
+        admin = self.env(user=self.admin.ids[0], su=False)
+        with (
+            patch.object(merges, "read_preview", return_value=PreviewReading("", paused=True)),
+            patch.object(preview_idle, "lane_host", return_value=host),
+        ):
+            merges.prepare_review(admin, PRODUCT, CHANGE.number, pending)
+            wake = records(self.env, MoveRequest).search(
+                [("lane_id", "=", registration.ids[0]), ("work", "=", Work.END_MAINTENANCE)]
+            )
+            self.assertEqual(len(wake), 1)
+            wake.error = store.ROOM_WAIT
+            self.assertEqual(merges.prepare_review(admin, PRODUCT, CHANGE.number, pending).reason, store.ROOM_WAIT)
 
     def test_only_approval_needs_to_wake_a_sleeping_preview(self) -> None:
         client = self._assign_client()

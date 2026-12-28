@@ -1,6 +1,9 @@
+import json
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest import TestCase
+from unittest.mock import patch
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -14,6 +17,10 @@ from requests import Response
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.down_alert import CONTROL_PRODUCT_PAGE
 from launchplane.public_check import Outcome
+from launchplane.record import Refused
+
+from .. import home, inventory
+from ..reports import product_named
 
 
 class TestReports(HttpCase):
@@ -504,6 +511,63 @@ class TestReports(HttpCase):
                 record.unlink()
                 site.with_user(director).unlink()
                 self.assertFalse(site.exists() or team.exists())
+
+    def test_an_archived_site_takes_no_work_and_comes_back_as_it_was(self) -> None:
+        director = self._make_user("reports.archiving-director", "base.group_system,launchplane.group_director")
+        client, site = self.accounts[0]
+        host = self.env["launchplane.host"].search([], limit=1)
+        site.write({"public_address": "https://archived.example.com"})
+        self.env["launchplane.lane.registration"].create([{"product_id": site.id, "name": "production", "host_id": host.id}])
+        work = {
+            "product_id": site.id,
+            "product": site["name"],
+            "lane": "testing",
+            "work": "moving",
+            "asked_by": "x",
+            "stands": "done",
+        }
+        requests = self.env["launchplane.request"]
+        self.assertIn(site.id, home.production_targets(self.env))
+        self.assertIn(site.display_name, cast(Any, site).with_user(director).archive_notice())
+
+        site.with_user(director).action_archive()
+        self.assertNotIn(site.id, home.production_targets(self.env))
+        with TestCase.assertRaises(self, Refused):
+            requests.create([work])
+        self.assertEqual(product_named(self.env, site["name"]), site)
+        self._sign_in(client)
+        self.assertEqual(self._rpc("launchplane.product", "search", [[]])["result"], [])
+        self.assertEqual(self._file_report(site)["launchplane_product_id"], site)
+        self.assertEqual(self._open(f"/new/ticket?product={site.id}").status_code, 200)
+        address = {"public_address": "https://archived.example.com"}
+        other = self.env["launchplane.product"].create(
+            [{"name": "Takes the address", "client_id": client["partner_id"].id, "responsible_id": self.staff.id} | address]
+        )
+        with TestCase.assertRaises(self, ValidationError), self.env.cr.savepoint():
+            site.with_user(director).action_unarchive()
+
+        other.write({"public_address": False})
+        site.with_user(director).action_unarchive()
+        self.assertIn(site.id, home.production_targets(self.env))
+        self.assertTrue(requests.create([work]))
+
+    def test_archiving_asks_plainly_unless_the_site_may_be_on_a_server(self) -> None:
+        site = cast(Any, self.accounts[0][1])
+        body: dict[str, object] = {"lanes": [], "instances": [], "web_addresses": [], "read_at": datetime.now(UTC).isoformat()}
+
+        def notice(*, seen: bool = False, unread: bool = False) -> str:
+            errors = {"host_errors": {"server": "No answer"}} if unread else {}
+            lanes = {(str(site.name), "testing"): site.id} if seen else {}
+            snapshot = inventory.Snapshot(json.dumps(body | errors).encode(), {}, lanes, {}, {}, {})
+            with patch.object(inventory, "read_snapshot", return_value=snapshot):
+                return site.archive_notice()
+
+        self.assertEqual(notice(), "")
+        self.assertEqual(notice(unread=True), "")
+        self.assertTrue(notice(seen=True))
+        self.env["launchplane.lane.registration"].create([{"product_id": site.id, "name": "testing"}])
+        self.assertEqual(notice(), "")
+        self.assertTrue(notice(unread=True))
 
     def test_product_removal_cannot_turn_a_private_ticket_into_an_ordinary_ticket(self) -> None:
         (client, product), _ = self.accounts

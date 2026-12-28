@@ -3,7 +3,7 @@ import re
 from collections.abc import Generator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from http import HTTPStatus
 from threading import Event
 from typing import cast
@@ -18,14 +18,16 @@ from psycopg2 import IntegrityError, OperationalError
 from pydantic import HttpUrl, ValidationError
 
 from launchplane.act import Proxy, Stopped
-from launchplane.container_host import ContainerHost
+from launchplane.container_host import ContainerHost, PreviewRoom
 from launchplane.docker_answers import ContainerHostError
 from launchplane.git_host import GitHostError, publish_preview_comment, published_build
 from launchplane.instance import BACK_SOON, InstanceState, LaneReading, Reading, RunningInstance, web_address_of
 from launchplane.judge import Work
+from launchplane.power import UNLIMITED_START_MIB
 from launchplane.product import ProductError
-from launchplane.proxy import PROXY_NAME, ProxyError, TraefikProxy, lane_visits, public_lane_url
+from launchplane.proxy import PROXY_NAME, VISITOR_GONE, ProxyError, TraefikProxy, has_open_page, lane_visits, public_lane_url
 from launchplane.record import Asked, CarriesASecret, Gate, RecordError, Refused, Stands
+from launchplane.sizing import MIB
 from launchplane.telling import Witness
 from launchplane.workflow import Publisher
 
@@ -34,12 +36,10 @@ from .boundary import process_secrets
 from .controllers import browser_problem, client_home, current, json_response, prefers_html
 from .hosts import Host, lane_host
 from .people import Configuration
-from .reports import Product
+from .reports import Product, product_named
 from .requests import PREVIEW, LaneRegistration, MoveRequest, records
-from .store import PreviewPaused, RequestStore, lock_lane, reserved_previews
+from .store import PreviewPaused, RequestStore, automatic_request, lock_lane, reserved_previews, waits_for_room
 
-IDLE_AGE = timedelta(minutes=15)
-VISIT_LOG_LINES = 2000
 _logger = logging.getLogger(__name__)
 type CommentReceipts = dict[tuple[str, int], tuple[str, datetime | None]]
 
@@ -110,7 +110,7 @@ def preview_journal(env: api.Environment, product: str, lane: str) -> Generator[
             yield env(cr=cursor)
 
 
-def queue_idle_pause(store: RequestStore, product: str, lane: str, cutoff: datetime) -> None:
+def queue_idle_pause(store: RequestStore, product: str, lane: str, cutoff: datetime) -> bool:
     if not PREVIEW.fullmatch(lane):
         raise Refused("Idle pauses apply to numbered previews.")
     asked = Asked(product=product, lane=lane, work=Work.BEGIN_MAINTENANCE)
@@ -120,13 +120,19 @@ def queue_idle_pause(store: RequestStore, product: str, lane: str, cutoff: datet
         latest = latest_preview_move(journal, product_id, lane)
         since = latest.ended_at
         if is_idle_pause(latest) or (isinstance(since, datetime) and since >= cutoff.replace(tzinfo=None)):
-            return
-        if pending_preview_move(journal, product_id, lane):
-            return
-        if not preview_product(journal, product, lane):
-            return
+            return False
+        pending = pending_preview_move(journal, product_id, lane)
+        if is_idle_pause(pending):
+            return True
+        # A newer version that waits for room does not keep the one that runs awake.
+        gives_way = waits_for_room(pending) and automatic_request(pending)
+        if (pending and not gives_way) or not preview_product(journal, product, lane):
+            return False
+        pending.record_end(Stands.REPLACED)
+        pending.flush_recordset(["stands"])
         request = store.new_request(journal, asked, row, store.description(row), SUPERUSER_ID, None, event=False, agent_move=False)
         request.write({"preview_idle_before": cutoff.replace(tzinfo=None), "asked_by": "Preview idle policy"})
+        return True
 
 
 def pending_preview_move(env: api.Environment, product: int, lane: str) -> MoveRequest:
@@ -141,7 +147,7 @@ def preview_hosts(registry: Registry) -> list[tuple[Host, set[tuple[str, str]]]]
     groups: dict[str, tuple[Host, set[tuple[str, str]]]] = {}
     with registry.cursor() as cursor:
         env = api.Environment(cursor, SUPERUSER_ID, {})
-        registrations = records(env, LaneRegistration).search([("name", "=like", "preview-%")])
+        registrations = records(env, LaneRegistration).search([("name", "=like", "preview-%"), ("product_id.active", "=", True)])
         owners = {row["product_id"].ids[0] for row in registrations if row["product_id"]}
         reserved = {owner: reserved_previews(env, owner) for owner in owners}
         for registration in registrations:
@@ -156,7 +162,6 @@ def preview_hosts(registry: Registry) -> list[tuple[Host, set[tuple[str, str]]]]
 
 
 def idle_previews(registry: Registry, stopped: Event, published: CommentReceipts) -> None:
-    cutoff = datetime.now(UTC) - IDLE_AGE
     comments: dict[tuple[str, int], PreviewComment] = {}
     for target, registered in preview_hosts(registry):
         if stopped.is_set():
@@ -166,7 +171,7 @@ def idle_previews(registry: Registry, stopped: Event, published: CommentReceipts
             with closing(host.client):
                 store = RequestStore(registry, Gate(host), host_id=target.id, default=target.is_default)
                 proxy = TraefikProxy(host, attached_address=None if target.is_default else target.address)
-                queue_host_pauses(stopped, host, proxy, store, registered, cutoff)
+                give_sites_their_room(store, host, proxy)
                 with registry.cursor() as cursor:
                     env = api.Environment(cursor, SUPERUSER_ID, {})
                     comments.update(preview_comments(env, host, proxy, registered))
@@ -175,21 +180,84 @@ def idle_previews(registry: Registry, stopped: Event, published: CommentReceipts
     send_preview_comments(stopped, published, comments)
 
 
-def queue_host_pauses(
-    stopped: Event, host: ContainerHost, proxy: Proxy, store: RequestStore, registered: set[tuple[str, str]], cutoff: datetime
-) -> None:
-    try:
-        visits = lane_visits(host.read_log_tail(PROXY_NAME, lines=VISIT_LOG_LINES), proxy.read().lanes_by_public_host())
-    except ContainerHostError, ProxyError:
-        _logger.info("A preview host could not confirm its visits.")
-        return
-    for (product, lane), visited in visits.items():
-        if not PREVIEW.fullmatch(lane) or (product, lane) not in registered or visited >= cutoff or stopped.is_set():
-            continue
+def preview_start(row: MoveRequest) -> bool:
+    return bool(row.stands == Stands.WAITING and PREVIEW.fullmatch(row.lane or "") and row.work in (Work.MOVE, Work.END_MAINTENANCE))
+
+
+# Whether this preview can start now. Where it cannot, the preview used longest ago goes to sleep, and the next try reads again.
+def has_room(store: RequestStore, host: ContainerHost, proxy: Proxy, request: int) -> bool:
+    with store.transaction() as env:
+        row = records(env, MoveRequest).browse(request)
+        key, wakes = (str(row.product), str(row.lane)), row.work == Work.END_MAINTENANCE
+        settings = row["lane_id"]["settings"] if wakes else row["applied_settings"]
         try:
-            queue_idle_pause(store, product, lane, cutoff)
-        except OperationalError, ProductError, RecordError, Refused, IntegrityError, OdooValidationError:
-            _logger.info("Could not queue an idle pause for %s/%s. The lane worker will retry.", product, lane)
+            size = store.description(row["product_id"]).with_lane_size(settings or {}).sizing
+        except ProductError:
+            return True  # The start itself says what is wrong with the description.
+        # What a start takes shows once it is done. One that ran into an error holds nobody up.
+        starting = [*store.on_host(), ("stands", "=", Stands.WORKING), ("lane", "=like", "preview-%"), ("saved_error", "=", False)]
+        if row.search_count([*starting, ("work", "in", [Work.MOVE, Work.END_MAINTENANCE])], limit=1):
+            return False
+    try:
+        room = host.room_for_previews()
+        if wakes and key in room.awake:
+            return True
+        others = {lane: use for lane, use in room.awake.items() if lane != key}
+        # Without a limit, a preview takes what its Testing site does. Where nothing says, it counts as the largest site here,
+        # and on an empty server as any site without a limit does.
+        known = [*room.sites.values(), *(held for held, _ in room.awake.values())]
+        need = (
+            size.memory_mib * MIB if size else room.sites.get((key[0], "testing")) or max(known, default=UNLIMITED_START_MIB * MIB)
+        )
+        if need <= room.free + sum(held for held, _ in others.values()):
+            # Sleeping frees no disk.
+            if not wakes and host.storage is not None and host.storage.is_nearly_full():
+                _logger.warning("%s/%s waits because the disk of its server is nearly full.", *key)
+                return False
+            if need <= room.free:
+                return True
+            sleep_longest_unused(store, host, proxy, room._replace(awake=others))
+        else:
+            _logger.warning("%s/%s needs %s MiB, and its server has %s MiB for previews.", *key, need // MIB, room.free // MIB)
+    except (ContainerHostError, DockerException, ProxyError, ValidationError) as error:
+        _logger.warning("Could not read the room for %s/%s: %s", *key, error)
+    return False
+
+
+# A site may have grown since the previews beside it started. While one of them is being changed, its two versions count for both.
+def give_sites_their_room(store: RequestStore, host: ContainerHost, proxy: Proxy) -> None:
+    try:
+        if all(PREVIEW.fullmatch(lane) for _, lane in store.working()) and (room := host.room_for_previews()).free < 0:
+            sleep_longest_unused(store, host, proxy, room)
+    except (ContainerHostError, DockerException, ProxyError, ValidationError) as error:
+        _logger.info("A preview host could not say how much room it has: %s", error)
+
+
+# Opening a preview, or having it started, is using it.
+def sleep_longest_unused(store: RequestStore, host: ContainerHost, proxy: Proxy, room: PreviewRoom) -> None:
+    if not room.awake:
+        return
+    now, routes = datetime.now(UTC), proxy.read()
+    log = host.read_log_since(PROXY_NAME, min(started for _, started in room.awake.values()))
+    visits = lane_visits(log, routes.lanes_by_public_host())
+    used = {lane: max(started, visits.get(lane, started)) for lane, (_, started) in room.awake.items()}
+    for lane in sorted(used, key=lambda each: (used[each], each)):
+        if used[lane] > now - VISITOR_GONE:
+            return
+        try:
+            if not has_open_page(host, web_address_of(*lane), routes) and queue_idle_pause(store, *lane, now):
+                return
+        except (
+            ContainerHostError,
+            OperationalError,
+            ProductError,
+            ProxyError,
+            RecordError,
+            Refused,
+            IntegrityError,
+            OdooValidationError,
+        ):
+            _logger.info("Could not queue an idle pause for %s/%s. The lane worker will retry.", *lane)
 
 
 def send_preview_comments(stopped: Event, published: CommentReceipts, comments: dict[tuple[str, int], PreviewComment]) -> None:
@@ -234,10 +302,9 @@ def confirm_idle_pause(store: RequestStore, host: ContainerHost, proxy: Proxy, p
     route = routes.route_of(web_address_of(product, lane))
     if route.written == BACK_SOON and route.installed_by.partition(" ")[0] == witness.generation:
         return
-    visits = lane_visits(host.read_log_tail(PROXY_NAME, lines=VISIT_LOG_LINES), routes.lanes_by_public_host())
-    last = visits.get((product, lane))
-    if last is None or last >= cutoff.replace(tzinfo=UTC):
-        raise Stopped("The preview's idle interval could not be confirmed. The pause did not start.")
+    visits = lane_visits(host.read_log_since(PROXY_NAME, cutoff.replace(tzinfo=UTC)), routes.lanes_by_public_host())
+    if (product, lane) in visits or has_open_page(host, web_address_of(product, lane), routes):
+        raise Stopped("Someone opened this preview, so it stays awake.")
 
 
 def preview_link(product: str, number: int) -> str:
@@ -311,7 +378,7 @@ def preview_part(env: api.Environment, product: int, lane: LaneReading) -> Runni
 
 def preview_product(env: api.Environment, product: str, lane: str) -> Product:
     rows = records(env, Product)
-    row = rows.search([("name", "=", product)], limit=1)
+    row = product_named(env, product)
     if not row or not records(env, LaneRegistration).sudo().search_count(
         [("product_id", "=", row.id), ("name", "=", lane)], limit=1
     ):
@@ -386,7 +453,7 @@ class PreviewEntry(http.Controller):
         from .merges import client_review, note_title, review_note
 
         review = client_review(current.env, preview=(row.ids[0], number))[:1]
-        working = bool(pending_preview_move(current.env, row.ids[0], lane))
+        pending = pending_preview_move(current.env, row.ids[0], lane)
         return http.request.render(  # pyright: ignore[reportUnknownMemberType]
             "launchplane.preview_entry",
             {
@@ -394,9 +461,10 @@ class PreviewEntry(http.Controller):
                 "title": note_title(review_note(review)) if review else "",
                 "preview": number,
                 "link": preview_link(product, number),
-                "paused": preview.paused and not working,
+                "paused": preview.paused and not pending,
                 "wake_on_visit": not waking,
-                "working": working,
+                "working": bool(pending),
+                "needs_room": waits_for_room(pending),
             },
         )
 

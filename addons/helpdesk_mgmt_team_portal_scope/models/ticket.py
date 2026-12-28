@@ -27,6 +27,7 @@ class Team(models.Model):
 class Ticket(models.Model):
     _inherit = "helpdesk.ticket"
 
+    notes = fields.Html(groups="helpdesk_mgmt.group_helpdesk_user_own,base.group_system")
     portal_filing_key = fields.Char(copy=False, groups=fields.NO_ACCESS)
     _portal_filing_once = models.Constraint("UNIQUE(create_uid, portal_filing_key)", "This filing already has a ticket.")
 
@@ -63,7 +64,11 @@ class Ticket(models.Model):
 
     def _get_thread_with_access(self, thread_id: int, **kwargs: object) -> models.BaseModel:
         ticket = self.browse(thread_id)
-        if ticket.sudo().exists() and ticket.sudo()["team_id"]["portal_partner_id"] and not ticket.sudo(False).has_access("read"):
+        if (
+            ticket.sudo().exists()
+            and ticket.sudo()["team_id"]["portal_partner_id"]
+            and not ticket.sudo(flag=False).has_access("read")
+        ):
             return self.browse()
         # noinspection PyProtectedMember,PyUnresolvedReferences
         return super()._get_thread_with_access(thread_id, **kwargs)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Any, Literal, Self
+from collections.abc import Callable
+from typing import Any, Literal, Self, cast
 from uuid import uuid4
 
 from odoo import api, fields, models
@@ -25,6 +26,16 @@ def release_hold_revision(product: Product) -> str:
     return str(product.sudo()["release_hold_marker"] or product.id)
 
 
+ARCHIVED_TOO = ("active", "in", [True, False])
+
+
+# A server and a running request know a site by its name, archived or not.
+def product_named(env: api.Environment, name: str) -> Product:
+    domain = fields.Domain([("name", "=", name), ARCHIVED_TOO])
+    # noinspection PyTypeChecker
+    return env["launchplane.product"].search(domain, limit=1)  # pyright: ignore[reportReturnType]
+
+
 class LaneAddress(models.Model):
     _name = "launchplane.lane.address"
     _description = "Reserved lane hostname"
@@ -40,6 +51,7 @@ class Product(models.Model):
     _description = "Launchplane Product"
     _order = "name, id"
 
+    active = fields.Boolean(default=True, copy=False)
     team_id = fields.Many2one("helpdesk.ticket.team", required=True, ondelete="restrict", copy=False)
     name = fields.Char(compute="_compute_name", inverse="_inverse_name", store=True, required=True, copy=True)
     label = fields.Char(string="Shown as")
@@ -72,7 +84,7 @@ class Product(models.Model):
         groups="base.group_system",
         copy=False,
     )
-    _unique_name = models.Constraint("unique(name)", "A product name identifies one product.")
+    _unique_name = models.Constraint("unique(name)", "Another site has this name. It may be archived.")
     client_id = fields.Many2one(
         related="team_id.portal_partner_id", string="Client", readonly=False, store=True, required=True, copy=True
     )
@@ -104,18 +116,18 @@ class Product(models.Model):
             raise ValueError("Each address needs its own name. A second address needs a website address.")
         return set(hosts)
 
-    @api.constrains("public_address", "testing_address", "preview_address", "description")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
+    @api.constrains("active", "public_address", "testing_address", "preview_address", "description")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
     def _check_public_addresses(self) -> None:
         for product in self:
             product._reserve_lane_hosts()
 
     def _reserve_lane_hosts(self) -> None:
         try:
-            hosts = self.sudo()._lane_hosts()
+            hosts = self.sudo()._lane_hosts() if self.active else set[str]()
         except ValueError as error:
             raise ValidationError(str(error)) from None
         if hosts:
-            other_products = self.sudo().search([("id", "!=", self.id)])
+            other_products = self.sudo().search([("id", "!=", self.id), ("active", "=", True)])
             if any(hosts & product._lane_hosts() for product in other_products):
                 # noinspection PyProtectedMember
                 raise ValidationError(self.env._("Another site already uses this address."))  # pyright: ignore[reportUnknownMemberType]
@@ -176,7 +188,7 @@ class Product(models.Model):
                 super().unlink()
         except ForeignKeyViolation:
             # noinspection PyProtectedMember
-            raise UserError(self.env._("A site with history can't be deleted.")) from None  # pyright: ignore[reportUnknownMemberType]
+            raise UserError(self.env._("A site with history can't be deleted. Archive it instead.")) from None  # pyright: ignore[reportUnknownMemberType]
         teams.unlink()
         return True
 
@@ -204,6 +216,34 @@ class Product(models.Model):
         if vals.get("production_use", LIVE) != LIVE:
             self.sudo().filtered("check_gap_notified").check_gap_notified = False
         return saved
+
+    @api.readonly
+    def archive_notice(self) -> str:
+        from .home import production_targets
+
+        self.ensure_one()
+        self.check_access("write")
+        # noinspection PyProtectedMember
+        say = cast(Callable[..., str], self.env._)  # pyright: ignore[reportUnknownMemberType]
+        notices: list[str] = []
+        if self.production_use == LIVE and self.ids[0] in production_targets(self.sudo().env):
+            live = "%s is live. It keeps running, but Launchplane stops checking it and won't tell you if it goes down."
+            notices.append(say(live, self.display_name))
+        if self._may_be_on_a_server():
+            notices.append(say("Anything running on our server keeps running there."))
+        return " ".join(notices)
+
+    def _may_be_on_a_server(self) -> bool:
+        from .inventory import InventoryUnavailable, LaneInventory, read_snapshot
+
+        try:
+            snapshot = read_snapshot(self.env)
+            if self.ids[0] in snapshot.lanes.values():
+                return True
+            unread = bool(LaneInventory.model_validate_json(snapshot.body).host_errors)
+        except InventoryUnavailable:
+            unread = True
+        return unread and bool(self.env["launchplane.lane.registration"].search_count([("product_id", "in", self.ids)], limit=1))
 
     def _check_production_use_change(self, target: object) -> None:
         from .people import is_director
@@ -248,7 +288,9 @@ def has_client_release(changed: Product) -> bool:
 class Team(models.Model):
     _inherit = "helpdesk.ticket.team"
 
-    launchplane_product_ids = fields.One2many("launchplane.product", "team_id", bypass_search_access=True)
+    launchplane_product_ids = fields.One2many(
+        "launchplane.product", "team_id", bypass_search_access=True, context={"active_test": False}
+    )
 
     def _lock_release(self) -> None:
         self.env.cr.execute("SELECT id FROM helpdesk_ticket_team WHERE id = ANY(%s) ORDER BY id FOR NO KEY UPDATE", [self.ids])  # pyright: ignore[reportUnknownMemberType]
