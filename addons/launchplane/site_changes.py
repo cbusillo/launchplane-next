@@ -65,7 +65,6 @@ class ListedChange:
     number: int
     title: str
     head: str
-    refused: bool = False
     wait: str = ""
     next_actor: str = ""
 
@@ -88,10 +87,9 @@ def read_wait(host: MergeHost, change: Change, *, merging: bool, no_merge: Merge
         return waiting("Still a draft.", "Change author")
     if merging and no_merge:
         return waiting(str(no_merge))
-    if wait := check_readiness(host, change, preview=not merging):
+    wait = check_readiness(host, change, preview=not merging)
+    if wait or merging or change.readiness == MergeReadiness.READY:
         return wait
-    if merging or change.readiness == MergeReadiness.READY:
-        return None
     if no_merge:
         return unread_checks(no_merge)
     return None if host.checks_passed(change) else waiting(CHECKS_WAIT, "CI or change author")
@@ -119,7 +117,7 @@ def list_changes(product: Product, host: MergeHost, no_merge: MergeRefused | Non
         change_source(product.env, str(product.name), internal=merges_without_client(product))
     except MergeRefused as error:
         refusal = waiting(str(error))
-        return Listing(tuple(replace(list_change(each, refusal), refused=True) for each in opened))
+        return Listing(tuple(list_change(each, refusal) for each in opened))
     listed: list[ListedChange] = []
     for each, change in zip(opened, read_changes(host, [each.number for each in opened]), strict=True):
         merging = merges_without_client(product) or is_approved(product, current_review(product.env, product, each.number))
@@ -135,9 +133,8 @@ def list_from_host(product: Product) -> Listing:
         with merge_host(source.repository, "inspect") as host:
             return list_changes(product, host)
     except MergeRefused as error:
-        no_merge = error
-    with review_host(source.repository) as host:
-        return list_changes(product, host, no_merge)
+        with review_host(source.repository) as host:
+            return list_changes(product, host, error)
 
 
 def read_open_changes(env: api.Environment, arguments: dict[str, JsonValue]) -> Reply:
@@ -163,7 +160,6 @@ class SiteChange(models.TransientModel):
     number = fields.Integer(required=True, readonly=True)
     title = fields.Char(readonly=True)
     head = fields.Char(readonly=True)
-    refused = fields.Boolean(readonly=True)
     wait = fields.Char(readonly=True)
     next_actor = fields.Char(readonly=True)
     merged = fields.Boolean(readonly=True)
@@ -171,6 +167,7 @@ class SiteChange(models.TransientModel):
     status = fields.Text(compute="_compute_status")
     who = fields.Char(compute="_compute_status")
     can_ask = fields.Boolean(compute="_compute_status")
+    can_ask_again = fields.Boolean(compute="_compute_status")
     can_merge = fields.Boolean(compute="_compute_status")
     preview = fields.Char(compute="_compute_preview")
     blocked = fields.Char(readonly=True)
@@ -179,18 +176,27 @@ class SiteChange(models.TransientModel):
     needs_server = fields.Boolean(readonly=True)
     host_id = fields.Many2one("launchplane.host", string="Server", ondelete="set null")
     reason = fields.Text()
+    _one_row = models.UniqueIndex("(create_uid, product_id, number)")
+
+    def _review(self) -> MergeReceipt:
+        product = cast(Product, self["product_id"])
+        review = current_review(self.env, product, int(self.number))
+        return review.filtered(lambda each: each["client_id"] == product["client_id"])
+
+    def _is_answered(self) -> bool:
+        review = self._review()
+        return review.head == self.head and (is_approved(cast(Product, self["product_id"]), review) or is_current_decline(review))
 
     def _compute_status(self) -> None:
         for row in self:
             product = cast(Product, row["product_id"])
             internal = merges_without_client(product)
-            review = current_review(self.env, product, int(row.number))
-            review = review.filtered(lambda each, client=product["client_id"]: each["client_id"] == client)
+            review = row._review()
             approved = not internal and is_approved(product, review)
             row.status, row.who = row._describe(review, internal=internal, approved=approved)
-            row.can_merge = not row.refused and (internal or approved)
-            answered = review.head == row.head and (approved or is_current_decline(review))
-            row.can_ask = not (row.refused or internal or row.asking or answered)
+            row.can_merge = not row.wait and (internal or approved)
+            can_ask = not (row.wait or internal or row._is_answered())
+            row.can_ask, row.can_ask_again = can_ask and not review, can_ask and bool(review)
 
     def _describe(self, review: MergeReceipt, *, internal: bool, approved: bool) -> tuple[str, str]:
         client = str(self["product_id"]["client_id"].display_name)
@@ -198,20 +204,22 @@ class SiteChange(models.TransientModel):
         if same and is_current_decline(review):
             return f"{client} said it isn't right.", "An agent"
         if self.asking:
-            return f"{self.wait} Keep this page open, then {client} is asked.", "Launchplane"
+            return f"{self.wait} Keep this page open, then {client} is asked.", NEXT.get(str(self.next_actor), "Launchplane")
         if self.wait:
             return str(self.wait), NEXT.get(str(self.next_actor), str(self.next_actor))
         if internal:
             return "Ready to merge.", "You"
         if approved:
-            return f"{client} said it looks right.", "You"
+            return f"{client} said {'it' if same else 'an earlier version'} looks right.", "You"
         if not review or (review.finished and not review["declined_by_id"]):
             return "Not asked yet.", "You"
         return (f"Waiting for {client}.", client) if same else ("Changed since you asked.", "You")
 
     def _compute_preview(self) -> None:
         for row in self:
-            lane = fields.Domain([("product_id", "=", row["product_id"].id), ("name", "=", f"preview-{row.number}")])
+            lane = fields.Domain(
+                [("product_id", "=", row["product_id"].id), ("name", "=", f"preview-{row.number}"), ("placement_only", "=", False)]
+            )
             served = records(self.env, LaneRegistration).search_count(lane, limit=1)
             row.preview = preview_link(str(row["product_id"].name), int(row.number)) if served else False
 
@@ -223,6 +231,7 @@ class SiteChange(models.TransientModel):
                 "blocked": False if ready else f"{result.reason} Next: {who}." if who not in ("", "You") else result.reason,
                 "ready_head": result.head if ready else False,
                 "asks_reason": ready and not result.review,
+                "reason": False,
                 "needs_server": result.outcome == NO_SERVER,
             }
         )
@@ -230,16 +239,25 @@ class SiteChange(models.TransientModel):
 
     def action_ask(self) -> dict[str, Any] | None:
         self.ensure_one()
+        if self._is_answered():
+            return None
         result = self._ask()
         return None if result.review or self.asking else self._open_window("Not asked", result)
 
     # Raising after this would undo the preview's wake-up.
-    def _ask(self) -> Result:
-        result = prepare_client_review(self.env, str(self["product_id"].name), int(self.number))
+    def _ask(self, head: str = "") -> Result:
+        result = prepare_client_review(self.env, str(self["product_id"].name), int(self.number), head)
         self.asking = not result.review and result.next_actor in AUTOMATIC
-        if not result.review:
-            self.write({"wait": result.reason, "next_actor": result.next_actor})
+        # A press that stops says why in its window. The list says why a later attempt stopped.
+        if self.asking or head:
+            self.write({"wait": not result.review and result.reason, "next_actor": not result.review and result.next_actor})
         return result
+
+    def _keep_asking(self) -> None:
+        for row in self.filtered("asking"):
+            # The next ask calls GitHub, so it must not hold what the last one locked.
+            self.env.cr.commit()  # pyright: ignore[reportUnknownMemberType]
+            row._ask(str(row.head))
 
     # The next reading of the list asks, because this transaction can't see the new server yet.
     def action_assign_server(self) -> None:
@@ -258,11 +276,13 @@ class SiteChange(models.TransientModel):
     def action_confirm_merge(self) -> dict[str, Any]:
         self.ensure_one()
         reason = str(self.reason or "").strip()
-        if not self.ready_head:
+        # The version this window showed, whatever another window has checked since.
+        head = str(self.env.context.get("head") or "")  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue, reportUnknownArgumentType]
+        if not head:
             raise UserError(self.env._("Close this and press Merge again."))  # pyright: ignore[reportUnknownMemberType]
         if len(reason) > REASON_LIMIT:
             raise UserError(self.env._("Keep the reason within %s characters.", f"{REASON_LIMIT:,}"))  # pyright: ignore[reportUnknownMemberType]
-        result = ask_worker(self.env, str(self["product_id"].name), int(self.number), str(self.ready_head), reason)
+        result = ask_worker(self.env, str(self["product_id"].name), int(self.number), head, reason)
         self.merged = result.outcome in LANDED
         if not self.merged or result.next_actor:
             return self._open_window("Merge", result)
@@ -300,7 +320,7 @@ class ChangedSite(models.Model):
         if listing.problem:
             return listing.problem
         self._keep_changes(listing.changes)
-        return "" if listing.changes else "No open changes"
+        return ""
 
     def _keep_changes(self, changes: tuple[ListedChange, ...]) -> None:
         rows = records(self.env, SiteChange).search([("product_id", "=", self.id)])
@@ -309,15 +329,15 @@ class ChangedSite(models.Model):
             values = {
                 "title": change.title,
                 "head": change.head,
-                "refused": change.refused,
                 "wait": change.wait,
                 "next_actor": change.next_actor,
             }
             if row := kept.pop(change.number, None):
-                asking = bool(row.asking and row.head == change.head)
-                row.write(values | {"asking": asking})
-                if asking:
-                    row._ask()  # pyright: ignore[reportPrivateUsage]
+                same = row.head == change.head
+                row.write(values)
+                row.asking = row.asking and same and not row._is_answered()  # pyright: ignore[reportPrivateUsage]
             else:
                 rows.create([{"product_id": self.id, "number": change.number, **values}])
-        rows.filtered(lambda row: row.number in kept).unlink()
+        closed = rows.filtered(lambda row: row.number in kept)
+        (rows - closed)._keep_asking()  # pyright: ignore[reportPrivateUsage]
+        closed.unlink()

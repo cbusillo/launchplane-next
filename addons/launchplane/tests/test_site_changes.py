@@ -49,14 +49,14 @@ class TestSiteChanges(MergeFixture):
 
     def _shown(self) -> tuple[str, str, bool, bool]:
         row = self._row()
-        return row.status, row.who, row.can_ask, row.can_merge
+        return row.status, row.who, row.can_ask or row.can_ask_again, row.can_merge
 
     def test_a_change_says_who_acts_next_from_asking_until_the_client_agrees(self) -> None:
         client = self._assign_client()
         name = self.product["client_id"].display_name
         row = self._row()
         self.assertEqual((row.title, row.status), ("Order totals include shipping.", "Not asked yet."))
-        self.assertEqual((row.who, row.can_ask, row.can_merge), ("You", True, False))
+        self.assertEqual((row.who, row.can_ask, row.can_ask_again, row.can_merge), ("You", True, False, False))
         with patch.object(merges, "read_preview", return_value=PreviewReading(BUILD)):
             self.assertIsNone(row.action_ask())
             review = self.receipts.search([("change", "=", CHANGE.number)], order="id desc", limit=1)
@@ -66,7 +66,12 @@ class TestSiteChanges(MergeFixture):
             self.host.open_changes.return_value = [replace(OPENED, head=LANDED)]
             self.assertEqual(self._shown(), ("Changed since you asked.", "You", True, False))
             self.host.open_changes.return_value = [OPENED]
+            self.assertIsNone(self._row().action_ask())
+            self.assertEqual(self._shown()[0], f"{name} said it isn't right.")
             self._decide(client, self._open_review())
+            self.host.open_changes.return_value = [replace(OPENED, head=LANDED)]
+            self.assertEqual(self._shown(), (f"{name} said an earlier version looks right.", "You", True, True))
+            self.host.open_changes.return_value = [OPENED]
         self.assertEqual(self._shown(), (f"{name} said it looks right.", "You", False, True))
 
     def test_a_refused_ask_keeps_its_wake_up_and_shows_the_same_reason_as_the_check(self) -> None:
@@ -74,7 +79,7 @@ class TestSiteChanges(MergeFixture):
         self.host.change.return_value = replace(CHANGE, readiness=MergeReadiness.REQUIREMENTS)
         self.host.checks_passed.return_value = False
         row = self._row()
-        self.assertEqual((row.status, row.who), (merges.CHECKS_WAIT, "CI or an agent"))
+        self.assertEqual((row.status, row.who, row.can_ask), (merges.CHECKS_WAIT, "CI or an agent", False))
         action = row.action_ask()
         self.assertEqual((action or {})["target"], "new")
         self.assertIn(merges.CHECKS_WAIT, str(row.blocked))
@@ -88,19 +93,22 @@ class TestSiteChanges(MergeFixture):
         self.assertEqual((row.status, row.can_ask, row.can_merge), ("Ready to merge.", False, True))
         row.action_merge()
         self.assertEqual((row.blocked, row.asks_reason, row.ready_head), (False, True, HEAD))
-        row.action_confirm_merge()
+        window = row.with_context(head=row.ready_head)
+        window.action_confirm_merge()
         self.assertIn("Give the reason", str(row.blocked))
-        row.reason = "Only agents use this page."
         self.host.change.return_value = replace(CHANGE, head=LANDED)
-        row.write({"ready_head": HEAD})
-        row.action_confirm_merge()
+        row.action_merge()
+        row.reason = "Only agents use this page."
+        window.action_confirm_merge()
         self.assertIn("Changed head", str(row.blocked))
         self.host.submit_merge.assert_not_called()
         self.host.change.return_value = CHANGE
         row.action_merge()
+        self.assertFalse(row.reason)
+        row.reason = "Only agents use this page."
         self.host.change.side_effect = [CHANGE, replace(CHANGE, merged=True, candidate=LANDED)]
         self.host.landed.return_value = Commit(LANDED, TREE, (BASE, HEAD))
-        self.assertEqual(row.action_confirm_merge()["tag"], "display_notification")
+        self.assertEqual(window.action_confirm_merge()["tag"], "display_notification")
         self.assertEqual(self.receipts.search([("landed", "=", LANDED)]).reason, "Only agents use this page.")
         self.site.invalidate_recordset()
         self.assertFalse(self.site["site_changes"])
@@ -121,6 +129,12 @@ class TestSiteChanges(MergeFixture):
             prepare.assert_not_called()
             self.host.open_changes.return_value = [OPENED]
             self._row().action_ask()
+        self.host.change.return_value = replace(CHANGE, head=LANDED)
+        self.assertEqual(self._shown()[0], "Changed head. Ask again about the current change.")
+        self.assertFalse(self.receipts.search_count([("change", "=", CHANGE.number)]))
+        self.host.change.return_value = CHANGE
+        with patch.object(site_changes, "prepare_client_review", return_value=starting):
+            row.action_ask()
         with patch.object(merges, "read_preview", return_value=PreviewReading(BUILD)):
             self.assertEqual(self._shown(), (f"Waiting for {name}.", name, True, False))
 
@@ -154,7 +168,7 @@ class TestSiteChanges(MergeFixture):
         self.assertEqual(self.site.read_changes(), "GitHub did not answer.")
         self.host.open_changes.side_effect = None
         self.host.open_changes.return_value = []
-        self.assertEqual(self.site.read_changes(), "No open changes")
+        self.assertEqual(self.site.read_changes(), "")
         self.site.invalidate_recordset()
         self.assertFalse(self.site["site_changes"])
 

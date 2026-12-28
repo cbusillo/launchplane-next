@@ -4,7 +4,6 @@
         <field name="model">launchplane.change</field>
         <field name="arch" type="xml">
             <form>
-                <field name="ready_head" invisible="1"/>
                 <field name="asks_reason" invisible="1"/>
                 <p class="fw-bold"><field name="title"/></p>
                 <p role="status" invisible="not blocked"><field name="blocked"/></p>
@@ -14,16 +13,18 @@
                 </group>
                 <p invisible="blocked">Puts this change in the site’s next version. The live site stays as it is.</p>
                 <group invisible="blocked or not asks_reason">
-                    <field name="reason" string="Internal reason" required="asks_reason and not blocked"/>
+                    <field name="reason" string="Internal reason" placeholder="Why no Client needs to see it"
+                           required="asks_reason and not blocked"/>
                 </group>
                 <details>
                     <summary>Details</summary>
                     <div>Change <field name="number" class="w-auto"/></div>
-                    <div>Exact version <field name="head" class="w-auto"/></div>
+                    <div invisible="not ready_head">Exact version <field name="ready_head" class="w-auto"/></div>
                 </details>
                 <footer>
                     <button name="action_assign_server" type="object" string="Use this server" class="btn-primary" invisible="not needs_server"/>
-                    <button name="action_confirm_merge" type="object" string="Merge" class="btn-primary" invisible="blocked"/>
+                    <button name="action_confirm_merge" type="object" string="Merge" class="btn-primary"
+                            context="{'head': ready_head}" invisible="blocked"/>
                     <button special="cancel" string="Cancel" class="btn-secondary" invisible="blocked"/>
                     <button special="cancel" string="Close" class="btn-secondary" invisible="not blocked"/>
                 </footer>
@@ -45,9 +46,13 @@
                             <field name="who" string="Next" width="130px"/>
                             <field name="preview" string="Preview" widget="url" text="Open preview" width="120px" invisible="not preview"/>
                             <field name="can_ask" column_invisible="1"/>
+                            <field name="can_ask_again" column_invisible="1"/>
                             <field name="can_merge" column_invisible="1"/>
                             <field name="asking" column_invisible="1"/>
                             <button name="action_ask" type="object" string="Ask Client" class="btn-secondary" invisible="not can_ask"
+                                    confirm-title="Ask the Client?" confirm="They try the preview and say whether it looks right."
+                                    confirm-label="Ask Client" cancel-label="Cancel"/>
+                            <button name="action_ask" type="object" string="Ask again" class="btn-secondary" invisible="not can_ask_again"
                                     confirm-title="Ask the Client?" confirm="They try the preview and say whether it looks right."
                                     confirm-label="Ask Client" cancel-label="Cancel"/>
                             <button name="action_merge" type="object" string="Merge" class="btn-primary" invisible="not can_merge"/>
@@ -55,6 +60,7 @@
                         <kanban create="0" edit="0" delete="0" can_open="0">
                             <templates><t t-name="card">
                                 <field name="can_ask" invisible="1"/>
+                                <field name="can_ask_again" invisible="1"/>
                                 <field name="can_merge" invisible="1"/>
                                 <field name="asking" invisible="1"/>
                                 <field name="title" class="fw-bold"/>
@@ -63,6 +69,9 @@
                                 <field name="preview" widget="url" text="Open preview" invisible="not preview"/>
                                 <div class="d-flex flex-wrap gap-2 mt-2">
                                     <button name="action_ask" type="object" string="Ask Client" class="btn-secondary" invisible="not can_ask"
+                                            confirm-title="Ask the Client?" confirm="They try the preview and say whether it looks right."
+                                            confirm-label="Ask Client" cancel-label="Cancel"/>
+                                    <button name="action_ask" type="object" string="Ask again" class="btn-secondary" invisible="not can_ask_again"
                                             confirm-title="Ask the Client?" confirm="They try the preview and say whether it looks right."
                                             confirm-label="Ask Client" cancel-label="Cancel"/>
                                     <button name="action_merge" type="object" string="Merge" class="btn-primary" invisible="not can_merge"/>

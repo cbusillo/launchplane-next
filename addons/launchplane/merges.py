@@ -317,7 +317,7 @@ def request_preview(env: api.Environment, row: Product, source: Publisher, repos
     return waiting("Waiting for the preview to serve the tested change.", "Preview worker")
 
 
-def prepare_client_review(env: api.Environment, product: str, number: int) -> Result:
+def prepare_client_review(env: api.Environment, product: str, number: int, head: str = "") -> Result:
     if not admin_session(env):
         return Result("refused", "Only a signed-in administrator can ask for final preview review.", status=HTTPStatus.FORBIDDEN)
     try:
@@ -325,7 +325,7 @@ def prepare_client_review(env: api.Environment, product: str, number: int) -> Re
         with review_host(source.repository) as host:
             repository = host.identity.repository_id
             change = host.change(number)
-            if wait := check_before_asking(env, host, product, change):
+            if wait := check_before_asking(env, host, product, change, head):
                 return wait
             publication = host.preview(source, change)
             if not publication:
@@ -377,7 +377,9 @@ def client_review(env: api.Environment, number: int | None = None, *, preview: t
     return receipts.search(fields.Domain(scope), order="id desc")
 
 
-def check_before_asking(env: api.Environment, host: MergeHost, product: str, change: Change) -> Result | None:
+def check_before_asking(env: api.Environment, host: MergeHost, product: str, change: Change, head: str) -> Result | None:
+    if head and change.head != head:
+        return waiting("Changed head. Ask again about the current change.")
     if wait := check_readiness(host, change, preview=True):
         return wait
     if host.changes_workflows(host.merge_base(change), change.head):

@@ -195,16 +195,19 @@ class WorkForm extends FormController {
             const same = changes.id === id;
             const { site_changes } = this.model.root.data;
             const every = site_changes?.records.some(({ data }) => data["asking"]) ? REFRESH_EVERY / 2 : READ_CHANGES_EVERY;
-            if (!site_changes || (same && (changes.note === null || Date.now() - changes.at < every))) {
+            // A reading drops a merged change, so it waits while a window or a button is still working on one.
+            const working = this.buttonWorking || document.querySelector(".o_dialog");
+            if (!site_changes || working || (same && (changes.reading || Date.now() - changes.at < every))) {
                 return;
             }
-            const asked = { id, at: Date.now(), note: same ? changes.note : null };
+            const asked = { id, at: Date.now(), note: same ? changes.note : null, reading: true };
             changes = asked;
             try {
                 asked.note = await orm.silent.call("launchplane.product", "read_changes", [[id]]);
             } catch {
                 asked.note = _t("Couldn't read the changes. Trying again.");
             }
+            asked.reading = false;
             if (changes === asked) {
                 refresh();
             }
@@ -264,7 +267,8 @@ class WorkForm extends FormController {
                 show(resId, update.values);
             }
             if (changes.id === resId && changes.note !== null) {
-                show(resId, { site_changes_note: changes.note });
+                const none = data["site_changes"]?.records.length ? "" : _t("No open changes");
+                show(resId, { site_changes_note: changes.note || none });
             }
         };
         const refreshSite = async (id) => {

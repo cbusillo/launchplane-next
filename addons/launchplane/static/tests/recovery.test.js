@@ -311,6 +311,11 @@ test("open changes arrive after the page, outlast its refreshes and give way to 
     await animationFrame();
     expect(queryAllTexts(".o_data_row .o_data_cell[name=site_state]")).toEqual(["Not asked yet."]);
     expect(asked).toBe(1);
+    MockServer.env["launchplane.product"].write([1], { site_changes: [[6, 0, []]] });
+    await advanceTime(31_000);
+    await advanceTime(1_000);
+    await animationFrame();
+    expect(".o_field_widget[name=site_changes_note]").toHaveText("No open changes");
     note = "GitHub did not answer.";
     await advanceTime(121_000);
     await advanceTime(1_000);
