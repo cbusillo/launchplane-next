@@ -550,7 +550,7 @@ These are requirements even though the finish-line test does not show them.
 The [Journey command](tests/journey.py) runs the following steps without intervention.
 
 - Set up a new website product and a new Odoo product from their descriptions.
-- Take a pull request through preview, merge, testing and production for each product in [one pass](DIRECTION.md#journey).
+- Take a pull request through preview, merge, testing and production for each product in [one pass](DIRECTION.md#journey). The default branch moves before the Client approves, so Launchplane has to update the change before it merges it.
 - Check the Odoo product on a private copy of fresh production data before each acceptance request, and keep what was entered on testing.
 - Roll back to the earlier build on current data.
 

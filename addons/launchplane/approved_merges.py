@@ -20,9 +20,11 @@ from .merges import (
     PREVIEW_CHECKING,
     MergeReceipt,
     Result,
+    Said,
     can_ask_client,
     changed_since_approval,
     check_approval,
+    client_says,
     matches_review,
     merge_change,
     merge_receipts,
@@ -38,7 +40,8 @@ _logger = logging.getLogger(__name__)
 
 def approved_reviews(env: api.Environment, product: Product, repository: int) -> MergeReceipt:
     scope = [("product_id", "=", product.id), ("repository", "=", str(repository)), ("tree", "=", False)]
-    return merge_receipts(env).search([*scope, ("approved_by_id", "!=", False), ("finished", "=", False)], order="id")
+    reviews = merge_receipts(env).search([*scope, ("finished", "=", False)], order="id")
+    return reviews.filtered(lambda review: client_says(review) == Said.APPROVED)
 
 
 # A closed change waits for nothing, except to learn whether a merge that was sent has landed.

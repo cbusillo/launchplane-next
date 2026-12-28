@@ -5,6 +5,7 @@ import time
 from contextlib import AbstractContextManager
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
+from enum import StrEnum
 from http import HTTPStatus
 from typing import NamedTuple
 
@@ -92,6 +93,7 @@ class MergeReceipt(models.Model):
     _one_in_flight = models.UniqueIndex("(repository) WHERE finished IS NOT TRUE AND tree IS NOT NULL")
 
 
+CLIENT_DECLINED = "The Client said this isn't right."
 ALREADY_MERGING = "This change is already being merged."
 REVIEW_CHANGED = "The review changed. Open the current review."
 REVIEW_ENDED = "This review has ended. Open the current review."
@@ -252,6 +254,31 @@ def current_review(env: api.Environment, product: Product, number: int, reposito
     return merge_receipts(env).search(scope, order="id desc", limit=1)
 
 
+# What this product's own Client was last asked or said, whoever else was its Client in between.
+def latest_from_client(env: api.Environment, product: Product, number: int, repository: str | int) -> MergeReceipt:
+    scope = [("product_id", "=", product.id), ("change", "=", number), ("repository", "=", str(repository))]
+    own = fields.Domain([*scope, ("client_id", "=", product["client_id"].id), ("tree", "=", False)])
+    return merge_receipts(env).search(own, order="id desc", limit=1)
+
+
+class Said(StrEnum):
+    NOTHING = ""
+    ASKED = "Asked"
+    APPROVED = "Approved"
+    DECLINED = "Declined"
+
+
+# The one reading of a Client's answer. "Not right" counts over the "Looks right" it took back.
+def client_says(review: MergeReceipt) -> Said:
+    if not review or review.withdrawn:
+        return Said.NOTHING
+    if review["declined_by_id"]:
+        return Said.DECLINED
+    if review["approved_by_id"]:
+        return Said.APPROVED
+    return Said.NOTHING if review.finished else Said.ASKED
+
+
 def lock_repository(env: api.Environment, repository: int | str) -> bool:
     env.cr.execute("SELECT pg_try_advisory_xact_lock(hashtextextended(%s, 0))", [f"merge/{repository}"])  # pyright: ignore[reportUnknownMemberType]
     return env.cr.fetchone() == (True,)
@@ -281,6 +308,14 @@ def changed_since_approval() -> Result:
 
 def matches_review(host: MergeHost, review: MergeReceipt, change: Change, base: str) -> bool:
     return review.target == change.target and host.same_change(str(review.base), str(review.head), base, change.head)
+
+
+# "Not right" stands until this Client takes it back or the change's own content changes, whoever asks and however.
+def standing_decline(env: api.Environment, host: MergeHost, product: Product, change: Change) -> Result | None:
+    review = latest_from_client(env, product, change.number, host.identity.repository_id)
+    if client_says(review) != Said.DECLINED or not matches_review(host, review, change, host.merge_base(change)):
+        return None
+    return waiting(CLIENT_DECLINED, "Change author")
 
 
 def read_preview(env: api.Environment, product: Product, number: int) -> PreviewReading:
@@ -320,7 +355,7 @@ def record_client_review(
         return waiting("The review changed. Refresh the change before asking again.")
     if review and not review.finished:
         if (review["product_id"], review["client_id"]) == (row, row["client_id"]) and unchanged:
-            if review["approved_by_id"]:
+            if client_says(review) == Said.APPROVED:
                 return approved(review)
             if (review.head, review.preview_build) == (change.head, build):
                 return waiting_on_review(review)
@@ -422,7 +457,7 @@ def prepare_review(env: api.Environment, product: str, number: int, pending: Pen
         with review_host(source.repository) as host:
             repository = host.identity.repository_id
             change = host.change(number)
-            if wait := check_before_asking(env, host, product, change, pending):
+            if wait := check_before_asking(env, host, product, change, pending) or standing_decline(env, host, row, change):
                 return wait
             publication = host.preview(source, change)
             if not publication:
@@ -687,7 +722,7 @@ def reserve_merge(
                 return waiting("The publisher changed. Check the change again.")
             # Read here, because the Client can take their answer back until this reservation is saved.
             standing = current_review(journal, product, change.number, identity.repository_id)
-            if review and (standing != review or standing.finished or not standing["approved_by_id"]):
+            if review and (standing != review or check_approval(product, standing)):
                 return waiting("The preview review changed. Check the change again.")
             if review and (product.id, product["client_id"].id) != (review["product_id"].id, review["client_id"].id):
                 return waiting("The Client changed. Prepare the current preview again.")
@@ -756,9 +791,12 @@ def evaluate_attempt(
 
 
 def check_approval(product: Product, review: MergeReceipt) -> Result | None:
-    if not review or (review.finished and not review.landed) or review["client_id"] != product["client_id"]:
+    said = client_says(review) if review["client_id"] == product["client_id"] else Said.NOTHING
+    if said == Said.DECLINED:
+        return waiting(CLIENT_DECLINED, "Change author")
+    if said == Said.NOTHING or (review.finished and not review.landed):
         return waiting("Prepare this change for Client review.")
-    return None if review["approved_by_id"] else waiting_on_review(review)
+    return None if said == Said.APPROVED else waiting_on_review(review)
 
 
 def merge_with_host(
@@ -881,7 +919,7 @@ def record_decision(env: api.Environment, number: int, reason: str, *, approve: 
     if review.finished:
         return waiting(REVIEW_ENDED, "Client")
     if approve:
-        if not review["approved_by_id"]:
+        if client_says(review) != Said.APPROVED:
             review.write({"approved_by_id": env.uid})
         return approved(review)
     if is_merge_sent(review):
@@ -939,10 +977,9 @@ def decide_review(env: api.Environment, number: int, head: str, build: str, reas
 
 def is_current_decline(review: MergeReceipt) -> bool:
     return bool(
-        review.finished
-        and review["declined_by_id"]
+        client_says(review) == Said.DECLINED
         and not review.landed
-        and review.ids == current_review(review.env, review["product_id"], review.change, str(review.repository)).ids
+        and review.ids == latest_from_client(review.env, review["product_id"], review.change, str(review.repository)).ids
     )
 
 
@@ -950,7 +987,7 @@ def can_undo_decline(review: MergeReceipt, actor: int) -> bool:
     return review["declined_by_id"].id == actor and is_current_decline(review)
 
 
-def reopen_declined_review(env: api.Environment, number: int, repository: int, change: Change) -> Result:
+def reopen_declined_review(env: api.Environment, number: int, repository: int, change: Change, base: str) -> Result:
     review = client_review(env, number)
     if not review or not review.try_lock_for_update(allow_referencing=True) or not can_undo_decline(review, env.uid):
         return waiting(REVIEW_ENDED, "Client")
@@ -960,7 +997,7 @@ def reopen_declined_review(env: api.Environment, number: int, repository: int, c
         review["product_id"],
         repository,
         change,
-        str(review.base),
+        base,
         str(review.preview_build),
         str(review.title or ""),
         "The Client withdrew their decline.",
@@ -987,13 +1024,15 @@ def undo_decline(env: api.Environment, number: int) -> Result:
         with reviewed_host(review) as host:
             repository = host.identity.repository_id
             change = host.change(review.change)
-        if change.state != "open" or change.merged or (change.head, change.target) != (review.head, review.target):
+            base = host.merge_base(change) if change.state == "open" else ""
+            same = bool(base) and matches_review(host, review, change, base)
+        if not same or change.merged:
             return waiting(DECLINE_ENDED, "Client")
         with env.registry.cursor() as guard:
             if not lock_repository(env(cr=guard), repository):
                 return waiting(REVIEW_CHANGED, "Client")
             with env.registry.cursor() as cursor:
-                return reopen_declined_review(env(cr=cursor), number, repository, change)
+                return reopen_declined_review(env(cr=cursor), number, repository, change, base)
     except GitHostError, ProductError, OperationalError:
         return unknown("Could not confirm that the change is still waiting.")
 
@@ -1088,11 +1127,9 @@ def note_title(note: str | None) -> str:
     return read_change(first_line(note or "")).text
 
 
-# What the Client said about this version, or nothing when they took it back.
 def change_label(review: MergeReceipt) -> str:
-    if review.withdrawn:
-        return ""
-    return "Approved" if review["approved_by_id"] else "Declined" if review["declined_by_id"] else ""
+    said = client_says(review)
+    return "" if said == Said.ASKED else str(said)
 
 
 REPLACED = "This changed. Reload the page."

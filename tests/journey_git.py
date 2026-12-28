@@ -152,10 +152,29 @@ class FixtureGit:
         self.revisions.add(tip)
         self.receipt.record("verified fixture landing", {"change": change, "head": commit, "default": tip})
 
-    # Launchplane merges by itself once the Client approved, so nothing before this asks it to.
-    def await_merge(self, change: int, commit: str) -> None:
-        wait_for("Launchplane's own merge", lambda: self.read(f"pulls/{change}")["merged"])
-        self.confirmed_merge(change, commit)
+    # Puts every open change behind, as someone else's merge would.
+    def move_main(self) -> None:
+        number, commit = self.change("main-moves", {"journey-main-moved.txt": f"{self.prefix}\n"})
+        self.publication(commit, "pull_request")
+        self.api(f"pulls/{number}/merge", method="PUT", body={"sha": commit, "merge_method": "merge"})
+        self.confirmed_merge(number, commit)
+
+    # Launchplane brings the approved change up to date and merges it by itself, so nothing before this asks it to.
+    def await_merge(self, change: int, commit: str) -> str:
+        moved, started = self.tip(), monotonic()
+
+        def merged() -> dict[str, Any] | None:
+            pull = self.read(f"pulls/{change}")
+            return pull if pull["merged"] else None
+
+        head = str(wait_for("Launchplane's own update and merge", merged, seconds=1500)["head"]["sha"])
+        parents = [parent["sha"] for parent in self.read(f"git/commits/{head}")["parents"]]
+        if parents != [commit, moved]:
+            raise RuntimeError("The merged head is not the approved change with only the default branch brought in.")
+        self.revisions.add(head)
+        self.confirmed_merge(change, head)
+        self.receipt.record("updated and merged by Launchplane", {"approved": commit, "landed": head}, started=started)
+        return head
 
     def restore_starting_files(self) -> None:
         tip = self.tip()

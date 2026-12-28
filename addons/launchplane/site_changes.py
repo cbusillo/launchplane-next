@@ -31,15 +31,18 @@ from .merges import (
     REASON_LIMIT,
     MergeReceipt,
     Result,
+    Said,
     admin_session,
     ask_worker,
     change_source,
     check_approval,
     check_readiness,
     client_note,
+    client_says,
     current_review,
     is_current_decline,
     manages_changes,
+    matches_review,
     merges_without_client,
     note_title,
     prepare_client_review,
@@ -71,6 +74,7 @@ class ListedChange:
     head: str
     wait: str = ""
     next_actor: str = ""
+    same_content: bool = False
 
 
 @dataclass(frozen=True)
@@ -115,6 +119,13 @@ def list_change(opened: OpenChange, wait: Result | None) -> ListedChange:
     return replace(listed, wait=wait.reason, next_actor=wait.next_actor) if wait else listed
 
 
+# An answer covers every version with the same content, such as one that only took in the default branch.
+def is_covered(host: MergeHost, review: MergeReceipt, change: Change) -> bool:
+    if change.state != "open" or client_says(review) not in (Said.APPROVED, Said.DECLINED):
+        return False
+    return review.head == change.head or matches_review(host, review, change, host.merge_base(change))
+
+
 def list_changes(product: Product, host: MergeHost, no_merge: MergeRefused | None = None) -> Listing:
     opened = host.open_changes()
     try:
@@ -125,8 +136,10 @@ def list_changes(product: Product, host: MergeHost, no_merge: MergeRefused | Non
     listed: list[ListedChange] = []
     for each, change in zip(opened, read_changes(host, [each.number for each in opened]), strict=True):
         review = current_review(product.env, product, each.number)
-        merging = merges_without_client(product) or (review.head == each.head and is_approved(product, review))
-        listed.append(list_change(each, read_wait(host, change, merging=merging, no_merge=no_merge)))
+        covered = is_covered(host, review, change)
+        merging = merges_without_client(product) or (covered and is_approved(product, review))
+        shown = list_change(each, read_wait(host, change, merging=merging, no_merge=no_merge))
+        listed.append(replace(shown, same_content=covered))
     return Listing(tuple(listed))
 
 
@@ -172,6 +185,7 @@ class SiteChange(models.TransientModel):
     head = fields.Char(readonly=True)
     wait = fields.Char(readonly=True)
     next_actor = fields.Char(readonly=True)
+    same_content = fields.Boolean(readonly=True)
     merged = fields.Boolean(readonly=True)
     status = fields.Text(compute="_compute_status")
     who = fields.Char(compute="_compute_status")
@@ -192,7 +206,7 @@ class SiteChange(models.TransientModel):
             product, number = cast(Product, row["product_id"]), int(row.number)
             internal = merges_without_client(product)
             review = current_review(self.env, product, number)
-            answered = is_answered(product, review, str(row.head))
+            answered = is_answered(product, review, str(row.head), same_content=bool(row.same_content))
             review = review.filtered(lambda each, client=product["client_id"]: each["client_id"] == client)
             approved = not internal and is_approved(product, review)
             ask = find_ask(self.env, product, number)
@@ -204,7 +218,7 @@ class SiteChange(models.TransientModel):
 
     def _describe(self, review: MergeReceipt, ask: ClientAsk, *, internal: bool, approved: bool) -> tuple[str, str]:
         client = str(self["product_id"]["client_id"].display_name)
-        same = review.head == self.head
+        same = review.head == self.head or bool(review and self.same_content)
         if same and is_current_decline(review):
             return f"{client} said it isn't right.", "An agent"
         if internal:
@@ -213,7 +227,7 @@ class SiteChange(models.TransientModel):
             answer, who = f"{client} said {'it' if same else 'an earlier version'} looks right.", "You"
         elif ask:
             answer, who = self._describe_ask(ask, client)
-        elif not review or (review.finished and not review["declined_by_id"]):
+        elif not review or (review.finished and client_says(review) != Said.DECLINED):
             answer, who = "Not asked yet." if self._has_server() else "Not asked yet. The preview has no server.", "You"
         else:
             answer, who = (f"Waiting for {client}.", client) if same else ("Changed since you asked.", "You")
@@ -260,7 +274,7 @@ class SiteChange(models.TransientModel):
         self.ensure_one()
         product, number = cast(Product, self["product_id"]), int(self.number)
         client, asked = product["client_id"], current_review(self.env, product, number)
-        if is_answered(product, asked, str(self.head)):
+        if is_answered(product, asked, str(self.head), same_content=bool(self.same_content)):
             return notify(str(self.status))
         ended = ended_start(self.env, product, number)
         result = prepare_client_review(self.env, str(product.name), number)
@@ -344,6 +358,7 @@ class ChangedSite(models.Model):
                 "head": change.head,
                 "wait": change.wait,
                 "next_actor": change.next_actor,
+                "same_content": change.same_content,
             }
             if row := kept.pop(change.number, None):
                 row.write(values)

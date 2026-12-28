@@ -123,6 +123,7 @@ When the Client says a change looks right, the worker merges it by itself, with 
 - **Checks still running, or GitHub not answering:** the worker looks again after each GitHub event for the repository, and every five minutes.
 - **A conflict, a failed check or a missing review:** the worker looks again at the next event and about once an hour.
 - **Taken back:** the Client can change the answer to "Not right" until the merge is sent.
+- **"Not right":** it stands for every version with the same content, also after an update from the default branch, until the Client takes it back or the content changes. Nobody can ask that Client about it before then.
 
 The merge record names the approval it rests on. To merge by hand, open the site and its **Changes** tab, and choose **Merge** beside the change. The window asks the worker, which alone holds the merge credential. A signed-in administrator can also send a CSRF-protected form POST to `/products/<product>/changes/<number>/merge` with `head` and `reason`. For an internal change, include the reason it is internal. For a Client change, supply only the current head. The reply reports the outcome, reason and next actor. After a dropped connection, an open change first shows **Merge outcome unknown**. Press **Merge** again after 30 seconds. If the change has left the list, it was merged or closed. Launchplane verifies a landing at the repository's next merge. An unchanged open change can be retried, and a verified landing reports **Already merged**.
 

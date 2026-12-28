@@ -72,8 +72,11 @@ class TestApprovedMerges(MergeFixture):
         self._work()
         self._decide(client, review, approve=False)
         self._work()
+        self.host.same_change.return_value = False
+        self.now[CHANGE.number] = replace(CHANGE, head=UPDATED)
+        fresh = self._open_review()
         with patch.object(merges, "read_preview", return_value=PreviewReading(BUILD)):
-            self._decide(client, self._open_review())
+            self._decide(client, fresh)
         self.product["client_id"] = self.env.ref("base.public_user")["partner_id"].id
         self._work()
         self.product["client_id"] = self.admin["partner_id"].id
@@ -247,6 +250,50 @@ class TestApprovedMerges(MergeFixture):
         self._approved()
         with patch.object(approved_merges, "publisher_for", side_effect=ProductError("The description can't be read.")):
             self.assertTrue(self._work())
+
+    def test_a_decline_stands_for_every_way_of_asking_until_it_is_undone_or_the_change_changes(self) -> None:
+        client = self._assign_client()
+        review = self._open_review()
+        self._decide(client, review, approve=False)
+        seat = self._seat(self.product.ids)
+        updated = replace(CHANGE, base=TREE, head=UPDATED)
+        for change in (CHANGE, updated):
+            self.now[CHANGE.number] = change
+            for actor in (self.admin, seat):
+                self.request.session.uid = self.admin.ids[0]
+                with patch.object(merges, "read_preview", return_value=PreviewReading(BUILD)):
+                    asked = merges.prepare_review(self.env(user=actor.ids[0], su=False), PRODUCT, CHANGE.number)
+                self.assertEqual((asked.review, asked.reason), (None, merges.CLIENT_DECLINED), (change.head, actor))
+        self.request.session.uid = client
+        self.assertEqual(merges.undo_decline(self.env(user=client, su=False), review.ids[0]).outcome, "review_reopened")
+        self._decide(client, merges.current_review(self.env, self.product, CHANGE.number), approve=False)
+        self.now[CHANGE.number] = replace(updated, head=LANDED)
+        self.host.same_change.return_value = False
+        self.assertTrue(self._open_review())
+        self.host.submit_merge.assert_not_called()
+
+    def test_a_client_in_between_never_wipes_out_the_first_clients_decline(self) -> None:
+        client = self._assign_client()
+        self._decide(client, self._open_review(), approve=False)
+        first = self.product["client_id"]
+        self.product["client_id"] = self.env.ref("base.public_user")["partner_id"].id
+        self.assertNotEqual(self._open_review()["client_id"], first)
+        self.product["client_id"] = first.id
+        with patch.object(merges, "read_preview", return_value=PreviewReading(BUILD)):
+            self.request.session.uid = self.admin.ids[0]
+            asked = merges.prepare_client_review(self.env(user=self.admin.ids[0], su=False), PRODUCT, CHANGE.number)
+        self.assertEqual((asked.review, asked.reason), (None, merges.CLIENT_DECLINED))
+
+    def test_an_approval_that_was_taken_back_reads_as_declined_everywhere(self) -> None:
+        review = self._approved()
+        client = review["approved_by_id"].id
+        self._decide(client, review, approve=False)
+        self.assertTrue(review["approved_by_id"] and review["declined_by_id"])
+        self.assertEqual(merges.change_label(review), "Declined")
+        review.finished = False
+        self.assertIsNotNone(merges.check_approval(self.product, review))
+        self._work()
+        self.host.submit_merge.assert_not_called()
 
     def test_a_new_versions_private_check_leaves_the_merge_to_the_serving_worker(self) -> None:
         self._approved()

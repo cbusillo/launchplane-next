@@ -54,6 +54,10 @@ class TestSiteChanges(MergeFixture):
         self.assertEqual(len(row), 1)
         return row
 
+    def _show_version(self, head: str) -> None:
+        self.host.open_changes.return_value = [replace(OPENED, head=head)]
+        self.host.change.return_value = replace(CHANGE, head=head)
+
     def _shown(self) -> tuple[str, str, bool, bool]:
         row = self._row()
         return row.status, row.who, row.can_ask or row.can_ask_again, row.can_merge
@@ -71,14 +75,20 @@ class TestSiteChanges(MergeFixture):
             self.assertEqual(self._shown(), (f"Waiting for {name}.", name, True, False))
             self._decide(client, review, approve=False)
             self.assertEqual(self._shown(), (f"{name} said it isn't right.", "An agent", False, False))
-            self.host.open_changes.return_value = [replace(OPENED, head=LANDED)]
+            self._show_version(LANDED)
+            self.assertEqual(self._shown(), (f"{name} said it isn't right.", "An agent", False, False))
+            self.host.same_change.return_value = False
             self.assertEqual(self._shown(), ("Changed since you asked.", "You", True, False))
-            self.host.open_changes.return_value = [OPENED]
+            fresh = self._open_review()
+            self._decide(client, fresh, approve=False)
             self.assertEqual(self._row().action_ask()["params"]["message"], f"{name} said it isn't right.")
+            self._show_version(HEAD)
             self._decide(client, self._open_review())
-            self.host.open_changes.return_value = [replace(OPENED, head=LANDED)]
+            self._show_version(LANDED)
             self.assertEqual(self._shown(), (f"{name} said an earlier version looks right.", "You", True, True))
-            self.host.open_changes.return_value = [OPENED]
+            self.host.same_change.return_value = True
+            self.assertEqual(self._shown(), (f"{name} said it looks right.", "You", False, True))
+            self._show_version(HEAD)
         self.assertEqual(self._shown(), (f"{name} said it looks right.", "You", False, True))
         self.host.change.return_value = replace(CHANGE, readiness=MergeReadiness.BEHIND)
         waits = f"{name} said it looks right. The change is behind the default branch."

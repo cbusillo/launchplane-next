@@ -24,9 +24,11 @@ from .merges import (
     MergeReceipt,
     Pending,
     Result,
+    Said,
     can_ask_client,
     change_source,
     check_approval,
+    client_says,
     current_review,
     is_current_decline,
     prepare_review,
@@ -88,8 +90,8 @@ def keep_ask(product: Product, client: models.BaseModel, change: int, head: str,
         records(env(su=True), ClientAsk).create([{"product_id": product.id, "change": change, **values}])
 
 
-def is_answered(product: Product, review: MergeReceipt, head: str) -> bool:
-    current = review.head == head and review["client_id"] == product["client_id"]
+def is_answered(product: Product, review: MergeReceipt, head: str, *, same_content: bool = False) -> bool:
+    current = (review.head == head or same_content) and review["client_id"] == product["client_id"]
     return current and (check_approval(product, review) is None or is_current_decline(review))
 
 
@@ -153,7 +155,7 @@ def describe_question(product: Product, change: int) -> dict[str, JsonValue]:
         did, waits, who = "The Client said it isn't right", "A newer version", "Change author"
     elif not review or review.finished:
         did, waits, who = "Not asked", None, None
-    elif review["approved_by_id"]:
+    elif client_says(review) == Said.APPROVED:
         who = str(review.merge_next_actor or "Launchplane")
         waits = reason_for_seat(str(review.merge_wait or "Launchplane merges it once every check passes"), who)
         did = "The Client approved it"

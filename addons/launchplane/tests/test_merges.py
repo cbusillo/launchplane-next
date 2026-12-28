@@ -594,7 +594,12 @@ class TestMerges(MergeFixture):
         with patch.object(merges, "read_preview", return_value=PreviewReading(BUILD)):
             self.assertEqual(self._decide(client, review, approve=False).outcome, "declined")
             self.assertEqual(self._decide(client, review).status, HTTPStatus.CONFLICT)
-        self.assertEqual(self._merge().status, HTTPStatus.CONFLICT)
+            self.request.session.uid = self.admin.ids[0]
+            again = merges.prepare_client_review(self.env(user=self.admin.ids[0], su=False), PRODUCT, CHANGE.number)
+            self.assertEqual((again.review, again.reason), (None, merges.CLIENT_DECLINED))
+        self.assertEqual(self._merge().reason, merges.CLIENT_DECLINED)
+        self.host.change.return_value = replace(CHANGE, head=LANDED)
+        self.host.same_change.return_value = False
         fresh = self._open_review()
         self.assertNotEqual(fresh, review)
         self.assertFalse(fresh["approved_by_id"])
@@ -1126,6 +1131,8 @@ class TestPreviewReview(HttpCase):
             declined = self.url_open(f"{path}/decline", data=form)  # pyright: ignore[reportUnknownMemberType]
             self.assertEqual(declined.status_code, HTTPStatus.OK)
             undo = {"csrf_token": self.csrf_token()}
+            host.merge_base.return_value = BASE
+            host.same_change.side_effect = lambda _base, head, _now, current: head == current  # pyright: ignore[reportUnknownLambdaType]
             for unavailable in (replace(CHANGE, state="closed"), replace(CHANGE, head=LANDED)):
                 host.change.return_value = unavailable
                 refused = self.url_open(f"{path}/undo-decline", data=undo)  # pyright: ignore[reportUnknownMemberType]
