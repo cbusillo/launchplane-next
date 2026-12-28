@@ -41,6 +41,33 @@ class TestTeamPortalScope(HttpCase):
         ordinary = teams.create({"name": "General support", "show_in_portal": True})
         self.assertIn(ordinary, teams.with_user(other).search([]))
 
+    def test_signed_in_customers_cannot_read_a_tickets_internal_notes(self) -> None:
+        customer = self._user("scope.noted", "base.group_user,helpdesk_mgmt_team_portal_scope.group_team_customer")
+        portal = self._user("scope.portal", "base.group_portal")
+        agent = self._user("scope.own", "helpdesk_mgmt.group_helpdesk_user_own")
+        administrator = self._user("scope.admin", "base.group_user,base.group_system")
+        teams = self.env["helpdesk.ticket.team"]
+        tickets: Any = self.env["helpdesk.ticket"]
+        for reader, sees_notes in ((customer, False), (portal, False), (agent, True), (administrator, True)):
+            partner = (portal if reader == portal else customer)["partner_id"]
+            team = teams.create({"name": "Noted", "portal_partner_id": partner.id, "user_ids": agent.ids})
+            ticket = tickets.create(
+                {"name": "Noted", "description": "Shared", "notes": "Staff only", "team_id": team.id, "user_id": agent.id}
+            )
+            self.authenticate(reader["login"], reader["login"])  # pyright: ignore[reportUnknownMemberType]
+            for field, text, readable in (("description", "Shared", True), ("notes", "Staff only", sees_notes)):
+                with self.subTest(reader=reader["login"], field=field):
+                    params: dict[str, Any] = {
+                        "model": "helpdesk.ticket",
+                        "method": "read",
+                        "args": [ticket.ids, [field]],
+                        "kwargs": {},
+                    }
+                    answer = self.url_open(  # pyright: ignore[reportUnknownMemberType]
+                        "/web/dataset/call_kw", json={"jsonrpc": "2.0", "method": "call", "id": 1, "params": params}
+                    )
+                    self.assertEqual(text in answer.text, readable)
+
     def test_new_from_ticket_list_offers_only_customer_teams_and_retries_one_ticket(self) -> None:
         customer = self._user("scope.filing", "base.group_user,helpdesk_mgmt_team_portal_scope.group_team_customer")
         other = self._user("scope.separate", "base.group_portal")
