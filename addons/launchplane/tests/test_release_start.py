@@ -391,7 +391,12 @@ class TestReleaseStart(HttpCase):
             self.assertFalse(self._open(self.bot)["lacks_hours"])
 
     def test_two_versions_of_one_day_are_told_apart_even_when_one_failed_or_waits(self) -> None:
-        noon = datetime.now(ZoneInfo("America/New_York")).replace(hour=12, minute=0, second=0, microsecond=0).astimezone(UTC).replace(tzinfo=None)
+        noon = (
+            datetime.now(ZoneInfo("America/New_York"))
+            .replace(hour=12, minute=0, second=0, microsecond=0)
+            .astimezone(UTC)
+            .replace(tzinfo=None)
+        )
         first = self._request(self.bot, "production", stands="failed", ended_at=noon)
         alone = version(first)
         for other in ({"stands": "failed", "ended_at": noon + timedelta(hours=1)}, {"stands": "waiting", "create_date": noon}):
