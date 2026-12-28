@@ -1,0 +1,352 @@
+import time
+from dataclasses import dataclass, replace
+from http import HTTPStatus
+from typing import Any, cast
+
+from odoo import api, fields, models
+from odoo.exceptions import AccessError, UserError
+from pydantic import TypeAdapter
+
+from launchplane.docker_answers import ContainerHostError
+from launchplane.git_host import (
+    Change,
+    GitHostError,
+    MergeHost,
+    MergeReadiness,
+    MergeRefused,
+    OpenChange,
+    merge_host,
+    review_host,
+)
+from launchplane.judge import Work
+from launchplane.product import ProductError
+from launchplane.secret_boundary import JsonValue
+
+from .client_asks import ClientAsk, ended_start, find_ask, is_answered, keep_ask
+from .hosts import lane_host
+from .merges import (
+    CHECKS_WAIT,
+    MERGEABILITY_RECHECK_DELAY,
+    NO_SERVER,
+    REASON_LIMIT,
+    MergeReceipt,
+    Result,
+    admin_session,
+    ask_worker,
+    change_source,
+    check_approval,
+    check_readiness,
+    client_note,
+    current_review,
+    is_current_decline,
+    manages_changes,
+    merges_without_client,
+    note_title,
+    prepare_client_review,
+    unread_checks,
+    waiting,
+)
+from .operations import OperationsUnavailable, Reply, call_operation
+from .people import AUTOMATIC
+from .preview_idle import latest_preview_move, preview_link
+from .recovery import open_form
+from .release_start import NOTHING_TO_TEST
+from .reports import Product
+from .requests import records
+from .store import RequestStore
+
+LANDED = ("merged", "already_merged")
+NEXT = {
+    "Administrator": "You",
+    "Change author": "An agent",
+    "CI or change author": "CI or an agent",
+    "Git host": "GitHub",
+}
+
+
+@dataclass(frozen=True)
+class ListedChange:
+    number: int
+    title: str
+    head: str
+    wait: str = ""
+    next_actor: str = ""
+
+
+@dataclass(frozen=True)
+class Listing:
+    changes: tuple[ListedChange, ...] = ()
+    problem: str = ""
+
+
+LISTING = TypeAdapter(Listing)
+
+
+def is_approved(product: Product, review: MergeReceipt) -> bool:
+    return check_approval(product, review) is None
+
+
+def read_wait(host: MergeHost, change: Change, *, merging: bool, no_merge: MergeRefused | None) -> Result | None:
+    if change.state == "draft":
+        return waiting("Still a draft.", "Change author")
+    if merging and no_merge:
+        return waiting(str(no_merge))
+    wait = check_readiness(host, change, preview=not merging)
+    if wait or merging or change.readiness == MergeReadiness.READY:
+        return wait
+    if no_merge:
+        return unread_checks(no_merge)
+    return None if host.checks_passed(change) else waiting(CHECKS_WAIT, "CI or change author")
+
+
+# GitHub works out whether a change can merge only after someone asks, so the first answer is often "unknown".
+def read_changes(host: MergeHost, numbers: list[int]) -> list[Change]:
+    changes = [host.change(number) for number in numbers]
+    if any(change.readiness == MergeReadiness.UNKNOWN for change in changes):
+        time.sleep(MERGEABILITY_RECHECK_DELAY)
+    return [host.change(change.number) if change.readiness == MergeReadiness.UNKNOWN else change for change in changes]
+
+
+def list_change(opened: OpenChange, wait: Result | None) -> ListedChange:
+    title = note_title(client_note(opened.body))
+    if not title or title.casefold().startswith(NOTHING_TO_TEST):
+        title = opened.title
+    listed = ListedChange(opened.number, title, opened.head)
+    return replace(listed, wait=wait.reason, next_actor=wait.next_actor) if wait else listed
+
+
+def list_changes(product: Product, host: MergeHost, no_merge: MergeRefused | None = None) -> Listing:
+    opened = host.open_changes()
+    try:
+        change_source(product.env, str(product.name), internal=merges_without_client(product))
+    except MergeRefused as error:
+        refusal = waiting(str(error))
+        return Listing(tuple(list_change(each, refusal) for each in opened))
+    listed: list[ListedChange] = []
+    for each, change in zip(opened, read_changes(host, [each.number for each in opened]), strict=True):
+        review = current_review(product.env, product, each.number)
+        merging = merges_without_client(product) or (review.head == each.head and is_approved(product, review))
+        listed.append(list_change(each, read_wait(host, change, merging=merging, no_merge=no_merge)))
+    return Listing(tuple(listed))
+
+
+def list_from_host(product: Product) -> Listing:
+    source = RequestStore.description(product).publishing_source
+    if source is None:
+        return Listing(problem="This site has no build workflow.")
+    try:
+        with merge_host(source.repository, "inspect") as host:
+            return list_changes(product, host)
+    except MergeRefused as error:
+        with review_host(source.repository) as host:
+            return list_changes(product, host, error)
+
+
+def read_open_changes(env: api.Environment, arguments: dict[str, JsonValue]) -> Reply:
+    name = arguments["product"]
+    if not isinstance(name, str):
+        raise ValueError("The operation needs a product.")
+    if not manages_changes(env):
+        return Reply(status=HTTPStatus.FORBIDDEN, body={"error": "Only a signed-in administrator can read changes."})
+    try:
+        listing = list_from_host(RequestStore.registration(env, name))
+    except (GitHostError, ProductError) as error:
+        listing = Listing(problem=str(error))
+    return Reply(status=HTTPStatus.OK, body=LISTING.dump_python(listing, mode="json"))
+
+
+def notify(message: str) -> dict[str, Any]:
+    done = {"type": "success", "message": message, "next": {"type": "ir.actions.act_window_close"}}
+    return {"type": "ir.actions.client", "tag": "display_notification", "params": done}
+
+
+class SiteChange(models.TransientModel):
+    _name = "launchplane.change"
+    _description = "Open change of a site"
+    _rec_name = "title"
+    _order = "number desc"
+
+    product_id = fields.Many2one("launchplane.product", required=True, readonly=True, ondelete="cascade")
+    number = fields.Integer(required=True, readonly=True)
+    title = fields.Char(readonly=True)
+    head = fields.Char(readonly=True)
+    wait = fields.Char(readonly=True)
+    next_actor = fields.Char(readonly=True)
+    merged = fields.Boolean(readonly=True)
+    status = fields.Text(compute="_compute_status")
+    who = fields.Char(compute="_compute_status")
+    can_ask = fields.Boolean(compute="_compute_status")
+    can_ask_again = fields.Boolean(compute="_compute_status")
+    can_merge = fields.Boolean(compute="_compute_status")
+    preview = fields.Char(compute="_compute_preview")
+    blocked = fields.Char(readonly=True)
+    ready_head = fields.Char(readonly=True)
+    asks_reason = fields.Boolean(readonly=True)
+    needs_server = fields.Boolean(readonly=True)
+    host_id = fields.Many2one("launchplane.host", string="Server", ondelete="set null")
+    reason = fields.Text()
+    _one_row = models.UniqueIndex("(create_uid, product_id, number)")
+
+    def _compute_status(self) -> None:
+        for row in self:
+            product, number = cast(Product, row["product_id"]), int(row.number)
+            internal = merges_without_client(product)
+            review = current_review(self.env, product, number)
+            answered = is_answered(product, review, str(row.head))
+            review = review.filtered(lambda each, client=product["client_id"]: each["client_id"] == client)
+            approved = not internal and is_approved(product, review)
+            ask = find_ask(self.env, product, number)
+            row.status, row.who = row._describe(review, ask, internal=internal, approved=approved)
+            row.can_merge = not row.wait and (internal or approved)
+            asking = ask.head == row.head and not ask.stopped
+            can_ask = not (row.wait or internal or asking or answered)
+            row.can_ask, row.can_ask_again = can_ask and not review, can_ask and bool(review)
+
+    def _describe(self, review: MergeReceipt, ask: ClientAsk, *, internal: bool, approved: bool) -> tuple[str, str]:
+        client = str(self["product_id"]["client_id"].display_name)
+        same = review.head == self.head
+        if same and is_current_decline(review):
+            return f"{client} said it isn't right.", "An agent"
+        if internal:
+            answer, who = "Ready to merge.", "You"
+        elif approved and (same or not ask):
+            answer, who = f"{client} said {'it' if same else 'an earlier version'} looks right.", "You"
+        elif ask:
+            answer, who = self._describe_ask(ask, client)
+        elif not review or (review.finished and not review["declined_by_id"]):
+            answer, who = "Not asked yet." if self._has_server() else "Not asked yet. The preview has no server.", "You"
+        else:
+            answer, who = (f"Waiting for {client}.", client) if same else ("Changed since you asked.", "You")
+        if not self.wait:
+            return answer, who
+        # What stands in the way never hides what the Client was asked or said.
+        waits = f"{answer} {self.wait}" if (review or ask) and not internal else str(self.wait)
+        return waits, NEXT.get(str(self.next_actor), str(self.next_actor))
+
+    def _describe_ask(self, ask: ClientAsk, client: str) -> tuple[str, str]:
+        if ask.head != self.head:
+            return "Not asked. The change got a newer version.", "You"
+        if ask.stopped:
+            return f"Not asked. {ask.reason}", "You"
+        return f"{ask.reason} {client} is asked when it's ready.", NEXT.get(str(ask.next_actor), "Launchplane")
+
+    def _has_server(self) -> bool:
+        try:
+            return lane_host(self.env, str(self["product_id"].name), f"preview-{self.number}") is not None
+        except ContainerHostError:
+            return True
+
+    def _compute_preview(self) -> None:
+        for row in self:
+            site, number = row["product_id"], int(row.number)
+            opened = latest_preview_move(self.env, site.id, f"preview-{number}")
+            row.preview = preview_link(str(site.name), number) if opened and opened.work != Work.RETIRE else False
+
+    def _open_window(self, title: str, result: Result) -> dict[str, Any]:
+        ready = result.outcome == "ready"
+        who = NEXT.get(result.next_actor, result.next_actor)
+        self.write(
+            {
+                "blocked": False if ready else f"{result.reason} Next: {who}." if who not in ("", "You") else result.reason,
+                "ready_head": result.head if ready else False,
+                "asks_reason": ready and not result.review,
+                "reason": False,
+                "needs_server": result.outcome == NO_SERVER,
+            }
+        )
+        return open_form("launchplane.change", self.ids[0], title) | {"target": "new"}
+
+    def action_ask(self) -> dict[str, Any] | None:
+        self.ensure_one()
+        product, number = cast(Product, self["product_id"]), int(self.number)
+        client, asked = product["client_id"], current_review(self.env, product, number)
+        if is_answered(product, asked, str(self.head)):
+            return notify(str(self.status))
+        ended = ended_start(self.env, product, number)
+        result = prepare_client_review(self.env, str(product.name), number)
+        self.head = result.head or self.head
+        if result.review:
+            find_ask(self.env, product, number).unlink()
+            return notify(f"{client.display_name} is {'already asked' if result.review in asked.ids else 'asked'}.")
+        # Raising from here on would undo the preview's wake-up.
+        if result.next_actor in AUTOMATIC:
+            keep_ask(product, client, number, str(self.head), ended, result)
+            return None
+        return self._open_window("Not asked", result)
+
+    def action_assign_server(self) -> dict[str, Any] | None:
+        self.ensure_one()
+        if not self["host_id"]:
+            raise UserError(self.env._("Choose a server."))  # pyright: ignore[reportUnknownMemberType]
+        self["product_id"].assign_lane_host(f"preview-{self.number}", self["host_id"].name)
+        # Another process recorded the server, so this one has to look again before it can ask.
+        self.env.cr.commit()  # pyright: ignore[reportUnknownMemberType]
+        self.env.invalidate_all()  # pyright: ignore[reportUnknownMemberType]
+        return self.action_ask()
+
+    def action_merge(self) -> dict[str, Any]:
+        self.ensure_one()
+        result = ask_worker(self.env, str(self["product_id"].name), int(self.number))
+        self.merged = result.outcome in LANDED
+        return self._open_window("Merge this change?" if result.outcome == "ready" else "Merge", result)
+
+    def action_confirm_merge(self) -> dict[str, Any]:
+        self.ensure_one()
+        reason = str(self.reason or "").strip()
+        # The version this window showed, whatever another window has checked since.
+        head = str(self.env.context.get("head") or "")  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue, reportUnknownArgumentType]
+        if not head:
+            raise UserError(self.env._("Close this and press Merge again."))  # pyright: ignore[reportUnknownMemberType]
+        if len(reason) > REASON_LIMIT:
+            raise UserError(self.env._("Keep the reason within %s characters.", f"{REASON_LIMIT:,}"))  # pyright: ignore[reportUnknownMemberType]
+        result = ask_worker(self.env, str(self["product_id"].name), int(self.number), head, reason)
+        self.merged = result.outcome in LANDED
+        if not self.merged or result.next_actor:
+            return self._open_window("Merge", result)
+        return notify(result.reason)
+
+
+class ChangedSite(models.Model):
+    _inherit = "launchplane.product"
+
+    site_changes = fields.Many2many("launchplane.change", compute="_compute_changes", groups="base.group_system")
+    site_changes_note = fields.Char(compute="_compute_changes", groups="base.group_system")
+
+    def _compute_changes(self) -> None:
+        for site in self:
+            site.site_changes = records(self.env, SiteChange).search([("product_id", "=", site.id), ("merged", "=", False)])
+            site.site_changes_note = "Checking…"
+
+    # Answers with the line to show in place of the list, or nothing when the list can show.
+    def read_changes(self) -> str:
+        self.ensure_one()
+        self.check_access("read")
+        if not admin_session(self.env):
+            raise AccessError(self.env._("Only a signed-in administrator can read changes."))  # pyright: ignore[reportUnknownMemberType]
+        try:
+            reply = call_operation(self.env, "open_changes", {"product": str(self["name"])}, seconds=60)
+        except OperationsUnavailable:
+            return "Launchplane's worker did not answer. Trying again."
+        if reply.status != HTTPStatus.OK:
+            return "Launchplane's worker could not read the changes. Trying again."
+        listing = LISTING.validate_python(reply.body)
+        if listing.problem:
+            return listing.problem
+        self._keep_changes(listing.changes)
+        return ""
+
+    def _keep_changes(self, changes: tuple[ListedChange, ...]) -> None:
+        rows = records(self.env, SiteChange).search([("product_id", "=", self.id)])
+        kept = {int(row.number): row for row in rows}
+        for change in changes:
+            values = {
+                "title": change.title,
+                "head": change.head,
+                "wait": change.wait,
+                "next_actor": change.next_actor,
+            }
+            if row := kept.pop(change.number, None):
+                row.write(values)
+            else:
+                rows.create([{"product_id": self.id, "number": change.number, **values}])
+        rows.filtered(lambda row: row.number in kept).unlink()

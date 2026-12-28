@@ -16,6 +16,7 @@ from launchplane.record import Asked, Gate, Refused, Stands
 from launchplane.secret_boundary import Secrets
 from launchplane.workflow import Publisher
 
+from .. import requests as request_model
 from .. import store
 from ..reports import Product as ProductRecord
 from ..requests import applied_to_lane, records
@@ -741,6 +742,85 @@ class TestPublishing(TransactionCase):
         )
         self.assertEqual(self.store.next_up()[0].id, check.id, "A refresh that waits holds up the check.")
 
+    def _cut_off(self, lane: str, *, times: int, ago: timedelta) -> store.MoveRequest:
+        request = records(self.env, store.MoveRequest).create(
+            {
+                "product": "site",
+                "product_id": self.site.id,
+                "lane": lane,
+                "work": Work.MOVE,
+                "build": self.image,
+                "stands": Stands.WORKING,
+            }
+        )
+        for number in range(times, 0, -1):
+            attempt = records(self.env, store.AttemptRecord).create(
+                {"request_id": request.id, "ended": "interrupted" if number > 1 else False}
+            )
+            self._began(attempt, ago)
+        return request
+
+    def _began(self, attempt: store.AttemptRecord, ago: timedelta) -> None:
+        attempt.flush_recordset()
+        self.env.cr.execute("UPDATE launchplane_attempt SET create_date = %s WHERE id = %s", [self.now - ago, attempt.id])  # pyright: ignore[reportUnknownMemberType]
+        attempt.invalidate_recordset(["create_date"])
+
+    def _taken_next(self) -> list[int]:
+        return [request.id for request in self.store.next_up()]
+
+    def test_a_request_that_keeps_crashing_the_worker_leaves_time_for_the_others(self) -> None:
+        crashing = self._cut_off("preview-1", times=2, ago=timedelta(seconds=5))
+        ordinary = self._cut_off("preview-2", times=1, ago=timedelta(seconds=5))
+        self.assertEqual(self._taken_next(), [crashing.id, ordinary.id], "A crash or two is retried at once.")
+        self.assertIsNotNone(self.store.take_up(crashing.ids[0]))
+        self.assertEqual(self._taken_next(), [ordinary.id])
+        self.assertIsNone(self.store.take_up(crashing.ids[0]))
+        self._began(crashing["attempt_ids"][-1:], store.CRASH_PAUSE)
+        self.assertIsNotNone(self.store.take_up(crashing.ids[0]))
+        self._began(crashing["attempt_ids"][-1:], store.CRASH_PAUSE)
+        self.assertIsNone(self.store.take_up(crashing.ids[0]), "Each crash in a row makes the pause longer.")
+        self._began(crashing["attempt_ids"][-1:], 2 * store.CRASH_PAUSE)
+        self.assertIsNotNone(self.store.take_up(crashing.ids[0]))
+
+    def test_a_request_caught_in_anothers_crashes_gets_a_turn_without_it(self) -> None:
+        first = self._cut_off("preview-1", times=3, ago=timedelta(minutes=3))
+        second = self._cut_off("preview-2", times=3, ago=timedelta(seconds=90))
+        self.assertEqual(self._taken_next(), [first.id])
+        self.assertIsNotNone(self.store.take_up(first.ids[0]))
+        self.assertFalse(self._taken_next())
+        self._began(first["attempt_ids"][-1:], store.CRASH_PAUSE)
+        self.assertEqual(self._taken_next(), [second.id])
+
+    def test_a_crashing_request_that_nobody_can_take_does_not_hold_back_the_next(self) -> None:
+        stuck = self._cut_off("preview-1", times=3, ago=timedelta(minutes=3))
+        waiting = self._cut_off("preview-2", times=3, ago=store.CRASH_PAUSE)
+        self.assertEqual(self._taken_next(), [stuck.id])
+        self._began(waiting["attempt_ids"][-1:], 2 * store.CRASH_PAUSE)
+        self.assertEqual(self._taken_next(), [stuck.id, waiting.id])
+
+    def test_a_request_that_keeps_crashing_the_worker_says_so(self) -> None:
+        crashing = self._cut_off("preview-1", times=3, ago=timedelta(minutes=3))
+        with patch.object(request_model, "executor_running", return_value=True):
+            self.assertEqual((crashing.wait_reason, crashing.next_actor), (request_model.KEEPS_CRASHING, "Control administrator"))
+
+    def test_a_request_that_cannot_be_read_is_passed_over(self) -> None:
+        unreadable = self._cut_off("preview-1", times=1, ago=store.CRASH_PAUSE)
+        readable = self._cut_off("preview-2", times=1, ago=store.CRASH_PAUSE)
+        unreadable.flush_recordset()
+        self.env.cr.execute("UPDATE launchplane_request SET work = 'work of a later version' WHERE id = %s", [unreadable.id])  # pyright: ignore[reportUnknownMemberType]
+        unreadable.invalidate_recordset()
+        self.assertEqual(self._taken_next(), [readable.id])
+
+    def test_a_check_whose_product_cannot_be_read_waits_and_says_why(self) -> None:
+        _live, version = self._start_checking()
+        self._switch("testing", version)
+        check = self._checks().ensure_one()
+        self.env.cr.execute("UPDATE launchplane_product SET description = '{\"publisher\": 1}' WHERE id = %s", [self.site.id])  # pyright: ignore[reportUnknownMemberType]
+        self.site.invalidate_recordset()
+        self.assertIsNone(self.store.take_up(check.ids[0]))
+        self.assertEqual((check.stands, check.waiting_for), (Stands.WAITING, "Control administrator"))
+        self.assertIn("description", str(check.error))
+
     def test_a_hotfix_that_ships_the_version_ends_its_waiting_check(self) -> None:
         _live, fix = self._start_checking()
         self._switch("testing", fix)
@@ -804,6 +884,31 @@ class TestPublishing(TransactionCase):
             self.assertEqual(refused.testing_refused, "GitHub did not answer.")
             event_intake.keep_testing_newest(self.env.registry, Event())
         self.assertFalse(refused.testing_refused)
+
+    def test_a_preview_event_that_never_arrived_is_made_up_for_after_a_restart_and_again_later(self) -> None:
+        from threading import Event
+
+        from .. import event_intake
+
+        wakes = records(self.env, event_intake.SourceWake)
+        stopped, woken = Event(), list[bool]()
+
+        def next_look(_seconds: float) -> None:
+            woken.append(bool(wakes.search([("repository", "=", self.source["repository"])])))
+            wakes.search([]).unlink()
+            if len(woken) == event_intake.LOOKS_PER_PREVIEW_WAKE + 3:
+                stopped.set()
+
+        with (
+            patch.object(self.env.registry, "cursor", return_value=nullcontext(self.env.cr)),
+            patch.object(git_host, "has_reader", return_value=True),
+            patch.object(git_host, "newest_update", return_value=None),
+            patch.object(git_host, "reader"),
+            patch.object(git_host, "repository_id", return_value=12),
+            patch.object(stopped, "wait", side_effect=next_look),
+        ):
+            event_intake.run_testing_updates(self.env.registry, stopped)
+        self.assertEqual([look for look, found in enumerate(woken) if found], [1, event_intake.LOOKS_PER_PREVIEW_WAKE + 1])
 
     def test_a_product_deleted_during_the_look_does_not_stop_the_worker(self) -> None:
         from .. import event_intake

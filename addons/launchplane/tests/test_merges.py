@@ -67,7 +67,7 @@ def read_numbers(names: Iterable[str]) -> dict[str, int]:
     return {name: numbers.get(name, FIXTURE.repository_id) for name in names}
 
 
-class TestMerges(TransactionCase):
+class MergeFixture(TransactionCase):
     def setUp(self) -> None:
         super().setUp()
         self.admin = self.env.ref("base.user_admin")
@@ -154,6 +154,8 @@ class TestMerges(TransactionCase):
             self.assertEqual(self._decide(client, review).outcome, "approved")
         return review
 
+
+class TestMerges(MergeFixture):
     def test_behind_change_needs_green_head_checks_but_no_test_merge_for_review(self) -> None:
         self._assign_client()
         self.host.change.return_value = replace(CHANGE, base=LANDED, readiness=MergeReadiness.BEHIND, candidate="")

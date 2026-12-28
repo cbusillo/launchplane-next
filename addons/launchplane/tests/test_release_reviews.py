@@ -1214,7 +1214,7 @@ class TestReleaseReviews(HttpCase):
         attempt = self.store.take_up(failed.ids[0])
         if attempt is None:
             raise AssertionError("The worker could not take the accepted production request.")
-        self.assertIsNotNone(self.store.give_up(failed.ids[0], attempt.attempt, interrupted=True))
+        self.assertIsNotNone(self.store.give_up(failed.ids[0], attempt.attempt))
         intent = self._request_release_again("unknown-switch")
         self._finish_testing(intent, self.reading)
         result = intent["saved_answer"]["release_review"]
