@@ -9,6 +9,7 @@ from urllib.parse import urlencode
 from odoo import api, http, models
 from odoo.http import request
 from odoo.tools.misc import hash_sign, verify_hash_signed  # pyright: ignore[reportUnknownVariableType]
+from requests import RequestException, get
 from werkzeug.exceptions import NotFound
 
 from launchplane.instance import Verdict
@@ -39,6 +40,8 @@ PASS_LIFE: Final = timedelta(days=16)
 ANSWER_VERSION: Final = 1
 # The public check runs every 30 seconds, so a finished release gets a few chances to be seen answering.
 CONFIRMING: Final = timedelta(minutes=2)
+BAR_PAGE: Final = "/environment_banner/review"
+BAR_SECONDS: Final = 3
 ENDED: Final[tuple[str, None]] = ("ended", None)
 SAYS: Final = {
     "ready": "New version ready",
@@ -153,6 +156,26 @@ def can_answer_on_testing(review: ReleaseReview) -> bool:
     return bool(reader_origin(review)) and release_stage(review)[0] == "ready"
 
 
+def is_odoo_site(review: ReleaseReview) -> bool:
+    return bool(RequestStore.description(review["product_id"].sudo()).odoo)
+
+
+# An Odoo site brings its own bar, and a version built before the bar has none. Launchplane shows it over any other site.
+def shows_bar(review: ReleaseReview) -> bool:
+    if not is_odoo_site(review):
+        return True
+    try:
+        with get(f"{reader_origin(review)}{BAR_PAGE}", timeout=BAR_SECONDS, allow_redirects=False, stream=True) as page:
+            return page.status_code == HTTPStatus.OK
+    except RequestException:
+        return False
+
+
+def first_page(review: ReleaseReview) -> str:
+    changed = next((change.path for change in listed_changes(review) if change.path), "")
+    return changed or ("/odoo" if is_odoo_site(review) else "/")
+
+
 def render_site(review: ReleaseReview, release: dict[str, Any], origin: str, landing: str) -> http.Response:
     shown = {"review": review, "release": release, "site": origin, "start": f"{origin}{landing}", "signed": sign_pass(review)}
     response = request.render("launchplane.release_site_page", shown)  # pyright: ignore[reportUnknownMemberType]
@@ -202,15 +225,17 @@ class ClientBar(http.Controller):
         if latest != review and latest.build == review.build:
             return http.Response(status=HTTPStatus.SEE_OTHER, headers={"Location": f"/release-reviews/{latest.ids[0]}/testing"})
         origin, release = reader_origin(review), describe_release(review, own_origin(review.env))
-        is_odoo = bool(RequestStore.description(review["product_id"].sudo()).odoo)
+        is_odoo = is_odoo_site(review)
         # An Odoo site can move on once the release is answered, and its bar already follows in the open tab.
-        if not origin or release["stage"] in ("ended", "rejected") or (is_odoo and release["stage"] != "ready"):
+        answered = release["stage"] in ("ended", "rejected") or (is_odoo and release["stage"] != "ready")
+        if not origin or answered or not shows_bar(review):
             return http.Response(status=HTTPStatus.SEE_OTHER, headers={"Location": f"/release-reviews/{number}"})
-        landing = next((change["path"] for change in release["changes"] if change["path"]), "")
+        # Testing can move on after the answer, so a changed page may be gone.
+        landing = first_page(review) if release["stage"] == "ready" else "/"
         if not is_odoo:
-            return render_site(review, release, origin, landing or "/")
+            return render_site(review, release, origin, landing)
         # The part after # stays in the browser, so the pass reaches no server log.
-        passed = urlencode({"pass": sign_pass(review), "to": landing or "/odoo"})
-        response = http.Response(status=HTTPStatus.SEE_OTHER, headers={"Location": f"{origin}/environment_banner/review#{passed}"})
+        passed = urlencode({"pass": sign_pass(review), "to": landing})
+        response = http.Response(status=HTTPStatus.SEE_OTHER, headers={"Location": f"{origin}{BAR_PAGE}#{passed}"})
         response.headers["Cache-Control"] = "no-store"
         return response

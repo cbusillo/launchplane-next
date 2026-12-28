@@ -116,6 +116,7 @@
                 <t t-else="">
                     <p t-if="refusal" role="alert" t-out="refusal"/>
                     <p t-if="reject_refusal and reject_refusal != refusal" role="alert" t-out="reject_refusal"/>
+                    <p t-if="testing"><a class="btn btn-secondary" target="_blank" t-att-href="testing">Open testing</a></p>
                     <a t-if="on_testing" class="btn btn-primary" t-attf-href="#{path}/testing">Open testing</a>
                     <div t-else="" class="d-flex flex-wrap gap-2">
                         <a t-if="not contact and not refusal" class="btn btn-primary" t-attf-href="#{path}/accept"
