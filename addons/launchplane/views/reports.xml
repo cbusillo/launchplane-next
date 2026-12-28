@@ -225,6 +225,9 @@
                 <span t-field="move_request.display_name"/> · <span t-field="move_request.lane"/>
             </div>
         </xpath>
+        <xpath expr="//select[@name='team']//t[@t-out='team.name']" position="attributes">
+            <attribute name="t-out">team.sudo().launchplane_product_ids.display_name or team.name</attribute>
+        </xpath>
     </template>
     <record id="ticket_reported_request_form" model="ir.ui.view">
         <field name="name">helpdesk.ticket.reported.request</field>

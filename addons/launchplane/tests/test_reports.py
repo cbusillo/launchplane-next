@@ -4,6 +4,7 @@ from unittest import TestCase
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+from lxml.html import document_fromstring
 from odoo import fields, models
 from odoo.exceptions import ValidationError
 from odoo.tests import Form, HttpCase
@@ -286,6 +287,20 @@ class TestReports(HttpCase):
         self._sign_in(caller)
         self.assertEqual(self._rpc("launchplane.product", "search", [[]])["result"], product.ids)
         self.assertCountEqual(self._rpc("res.users", "search", [[]])["result"], (caller | self.staff).ids)
+
+    def test_the_ticket_form_lists_a_site_under_the_name_the_client_sees(self) -> None:
+        for (user, product), label in zip(self.accounts, (False, "Corner Shop"), strict=True):
+            product["label"] = label
+            self._sign_in(user)
+            choices = document_fromstring(self._open("/new/ticket").text).xpath("//select[@name='team']/option[@value!='']")
+            self.assertEqual([choice.text_content().strip() for choice in choices], [product["display_name"]])
+
+    def test_the_directors_menu_leaves_releases_to_the_site_page(self) -> None:
+        self._sign_in(self._make_user("reports.director", "base.group_system,launchplane.group_director"))
+        menus = self._rpc("ir.ui.menu", "load_menus", [False])["result"]
+        shown = menus[str(self.env.ref("launchplane.menu_launchplane").id)]["children"]
+        self.assertIn(self.env.ref("launchplane.menu_products").id, shown)
+        self.assertNotIn(self.env.ref("launchplane.menu_release_reviews").id, shown)
 
     def test_clients_only_see_and_file_against_their_named_products(self) -> None:
         for user, product in self.accounts:
