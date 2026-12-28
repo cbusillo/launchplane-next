@@ -110,7 +110,7 @@
                                     <button name="action_back" type="object" string="Go back" class="btn-primary" invisible="id != parent.site_return"/>
                                     <button name="action_see_copy" type="object" string="Open testing" groups="base.group_system"
                                             invisible="id != parent.site_review or not parent.testing_address"/>
-                                    <button name="action_review" type="object" string="Review" class="btn-primary"
+                                    <button name="action_review" type="object" string="Review" class="btn-primary" groups="!launchplane.group_client"
                                             invisible="id != parent.site_review or not parent.site_decide"/>
                                 </list>
                                 <kanban create="0" edit="0" delete="0">
@@ -124,7 +124,7 @@
                                             <button name="action_back" type="object" string="Go back" class="btn-primary" invisible="id != parent.site_return"/>
                                             <button name="action_see_copy" type="object" string="Open testing" groups="base.group_system"
                                                     invisible="id != parent.site_review or not parent.testing_address"/>
-                                            <button name="action_review" type="object" string="Review" class="btn-primary"
+                                            <button name="action_review" type="object" string="Review" class="btn-primary" groups="!launchplane.group_client"
                                                     invisible="id != parent.site_review or not parent.site_decide"/>
                                         </div>
                                     </t></templates>
