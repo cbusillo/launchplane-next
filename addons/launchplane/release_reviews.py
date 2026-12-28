@@ -1855,7 +1855,7 @@ def hotfix_without_fallback(review: ReleaseReview) -> bool:
 # `to` is where on their own site a bar sent the Client from. Without one they came from this release's page and go back to it.
 def render_review(number: int, *, reply: Reply | None = None, answer: str = "", to: str | None = None) -> http.Response:
     browser_session()
-    from .client_bar import can_answer_on_testing, first_page, reader_origin, shows_bar, way_back
+    from .client_bar import can_answer_on_testing, front_page, reader_origin, way_back
     from .rollback import can_retry_rejection
 
     env, now = current.env, datetime.now(UTC)
@@ -1879,8 +1879,6 @@ def render_review(number: int, *, reply: Reply | None = None, answer: str = "", 
     note, adoption = release_note(row), row.sudo()["adoption"]
     moving = Adoption.model_validate(adoption).pause_seconds if adoption and "pause_seconds" in adoption else None
     can_refresh = row["baseline_id"] and not row.temporary_hotfix and RequestStore.description(product.sudo()).odoo
-    can_try = pending and not answer and can_answer_on_testing(row)
-    on_testing = can_try and shows_bar(row)
     values = {
         "row": row,
         "site": product,
@@ -1890,8 +1888,7 @@ def render_review(number: int, *, reply: Reply | None = None, answer: str = "", 
         "kept": "" if to is None else f"?{urlencode({'to': to})}",
         "back": page if to is None else way_back(row, to),
         "recorded": reply is not None and reply.status < HTTPStatus.BAD_REQUEST,
-        "on_testing": on_testing,
-        "testing": f"{reader_origin(row)}{first_page(row)}" if can_try and not on_testing else "",
+        "testing": f"{reader_origin(row)}{front_page(row)}" if pending and can_answer_on_testing(row) else "",
         "early": early,
         "changes": bullets(f"{note.title}\n{note.summary}"),
         "moving": round(moving, 1) if moving is not None else None,

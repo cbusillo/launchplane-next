@@ -41,6 +41,7 @@ ANSWER_VERSION: Final = 1
 # The public check runs every 30 seconds, so a finished release gets a few chances to be seen answering.
 CONFIRMING: Final = timedelta(minutes=2)
 BAR_PAGE: Final = "/environment_banner/review"
+BAR_SCRIPT: Final = "/environment_banner/static/review_arrival.js"
 BAR_SECONDS: Final = 3
 ENDED: Final[tuple[str, None]] = ("ended", None)
 SAYS: Final = {
@@ -160,20 +161,17 @@ def is_odoo_site(review: ReleaseReview) -> bool:
     return bool(RequestStore.description(review["product_id"].sudo()).odoo)
 
 
-# An Odoo site brings its own bar, and a version built before the bar has none. Launchplane shows it over any other site.
-def shows_bar(review: ReleaseReview) -> bool:
-    if not is_odoo_site(review):
-        return True
+def front_page(review: ReleaseReview) -> str:
+    return "/odoo" if is_odoo_site(review) else "/"
+
+
+# An Odoo site brings its own bar, and a version built before the bar has none. Another page can answer in its place.
+def has_bar(review: ReleaseReview) -> bool:
     try:
-        with get(f"{reader_origin(review)}{BAR_PAGE}", timeout=BAR_SECONDS, allow_redirects=False, stream=True) as page:
-            return page.status_code == HTTPStatus.OK
+        page = get(f"{reader_origin(review)}{BAR_PAGE}", timeout=BAR_SECONDS, allow_redirects=False)
     except RequestException:
         return False
-
-
-def first_page(review: ReleaseReview) -> str:
-    changed = next((change.path for change in listed_changes(review) if change.path), "")
-    return changed or ("/odoo" if is_odoo_site(review) else "/")
+    return page.status_code == HTTPStatus.OK and BAR_SCRIPT in page.text
 
 
 def render_site(review: ReleaseReview, release: dict[str, Any], origin: str, landing: str) -> http.Response:
@@ -228,10 +226,9 @@ class ClientBar(http.Controller):
         is_odoo = is_odoo_site(review)
         # An Odoo site can move on once the release is answered, and its bar already follows in the open tab.
         answered = release["stage"] in ("ended", "rejected") or (is_odoo and release["stage"] != "ready")
-        if not origin or answered or not shows_bar(review):
+        if not origin or answered or (is_odoo and not has_bar(review)):
             return http.Response(status=HTTPStatus.SEE_OTHER, headers={"Location": f"/release-reviews/{number}"})
-        # Testing can move on after the answer, so a changed page may be gone.
-        landing = first_page(review) if release["stage"] == "ready" else "/"
+        landing = next((change["path"] for change in release["changes"] if change["path"]), "") or front_page(review)
         if not is_odoo:
             return render_site(review, release, origin, landing)
         # The part after # stays in the browser, so the pass reaches no server log.

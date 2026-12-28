@@ -3,7 +3,7 @@ from http import HTTPStatus
 from threading import Event
 from typing import Any, cast
 from unittest import TestCase
-from unittest.mock import MagicMock, patch
+from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 from lxml.html import document_fromstring
@@ -69,14 +69,13 @@ class ClientBarCase(HttpCase):
         running = patch.object(requests, "executor_running", return_value=True)
         running.start()
         cast(TestCase, self).addCleanup(running.stop)
-        self.bar = patch.object(client_bar, "get", return_value=self._answers(HTTPStatus.OK)).start()
-        cast(TestCase, self).addCleanup(patch.stopall)
+        site = patch.object(client_bar, "get", return_value=self._answers(HTTPStatus.OK, client_bar.BAR_SCRIPT))
+        self.bar = site.start()
+        cast(TestCase, self).addCleanup(site.stop)
 
     @staticmethod
-    def _answers(status: HTTPStatus) -> MagicMock:
-        page = MagicMock(status_code=status)
-        page.__enter__.return_value = page
-        return page
+    def _answers(status: HTTPStatus, text: str = "") -> Mock:
+        return Mock(status_code=status, text=text)
 
     @staticmethod
     def _ago(**passed: int) -> datetime:
@@ -353,8 +352,8 @@ class TestClientBar(ClientBarCase):
         page = document_fromstring(self._open(self.client, f"/release-reviews/{self.review.id}").content)
         return [str(link.get("href")).rpartition("/")[2] for link in page.findall(".//section//a[@class]")]
 
-    def test_the_release_page_sends_a_client_to_testing_only_while_they_can_answer_there(self) -> None:
-        self.assertEqual(self._offered(), ["testing"])
+    def test_the_release_page_leads_to_testing_only_while_the_version_is_there(self) -> None:
+        self.assertEqual(self._offered(), ["odoo", "accept", "reject"])
         self.review.invited_at = self._ago(hours=25)
         self.assertEqual(self._offered(), ["reject"], "An expired question led nowhere.")
         self.review.invited_at = self._ago(hours=1)
@@ -367,13 +366,15 @@ class TestClientBar(ClientBarCase):
         missing: tuple[dict[str, Any], ...] = (
             {"return_value": self._answers(HTTPStatus.NOT_FOUND)},
             {"return_value": self._answers(HTTPStatus.SEE_OTHER)},
+            {"return_value": self._answers(HTTPStatus.OK, "Sign in")},
             {"side_effect": RequestException("No answer")},
         )
         for answer in missing:
             with self.subTest(answer=answer), patch.object(client_bar, "get", **answer) as asked:
                 self.assertEqual(self._open(self.client, f"{page}/testing").headers["Location"], page)
-                self.assertEqual(self._offered(), ["parts", "accept", "reject"])
-                self.assertEqual({call.args[0] for call in asked.call_args_list}, {f"{TESTING}/environment_banner/review"})
+                asked.assert_called_once()
+                self.assertEqual(self._offered(), ["odoo", "accept", "reject"])
+                asked.assert_called_once()
         self.product.sudo().description = {"database": {"image": "postgres:18"}}
         self.bar.reset_mock()
         self.assertEqual(self._open(self.client, f"{page}/testing").status_code, HTTPStatus.OK)

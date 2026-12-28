@@ -402,10 +402,7 @@ class SiteUpdate(models.Model):
                 row.site_note = "Resize" if plan.memory_mib else "Restart"
                 continue
             row.site_title = recovery.version_date(job.sudo())
-            asked: ReleaseReview = job.sudo()["release_review_id"]
-            theirs = asked["client_id"] == self.env.user["partner_id"] and asked in client_reviews(self.env)
-            told = note_title(str((asked.changes if theirs else job.release_changes) or ""))
-            note = release_title(recovery.version_source(job.sudo())) if director else told
+            note = release_title(recovery.version_source(job.sudo())) if director else row._told_client()
             if review := row._open_review():
                 note = note_title(str(review.changes)) or note
             if row["rollback_to_id"]:
@@ -428,6 +425,11 @@ class SiteUpdate(models.Model):
             elif row._open_review():
                 approver = site["client_id"]
                 row.site_state = "Needs you" if approver == self.env.user["partner_id"] else f"Waiting for {approver.name}"
+
+    def _told_client(self) -> str:
+        asked: ReleaseReview = self.sudo()["release_review_id"]
+        theirs = asked["client_id"] == self.env.user["partner_id"] and asked in client_reviews(self.env)
+        return note_title(str((asked.changes if theirs else cast(MoveRequest, self).release_changes) or ""))
 
     def _open_review(self) -> ReleaseReview:
         reviews = records(self.env, ReleaseReview)
