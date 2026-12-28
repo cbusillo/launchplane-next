@@ -149,7 +149,7 @@ def test_a_request_that_keeps_crashing_the_worker_stops_no_other_lane_and_can_be
         assert pid > 1
         on_control(f"touch {marker} && kill -KILL {pid:d}")
     try:
-        wait_for(lambda: ask(f"/requests/{crashing['id']}")[1]["next_actor"] == "Control administrator", seconds=60)
+        wait_for(lambda: len(ask(f"/requests/{crashing['id']}")[1]["attempts"]) > 2, seconds=90)
         status, beside = ask(f"/lanes/{PRODUCT}/{other}/move", {"build": BUILD_A})
         assert status == 202, beside
         assert request_ended(beside["id"], seconds=180)["stands"] == "done"

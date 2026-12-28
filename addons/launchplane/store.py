@@ -475,7 +475,9 @@ def readable_request(row: MoveRequest) -> Request | None:
     try:
         return as_request(row)
     except InvalidRequest as error:
-        _logger.error("Request %s could not be read, so it was passed over: %s", row.id, error)
+        _logger.error(
+            "Request %s could not be read, so it was passed over: %s", row.id, error.errors(include_input=False, include_url=False)
+        )
         return None
 
 
