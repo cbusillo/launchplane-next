@@ -7,6 +7,7 @@ from odoo import api, fields, models
 from odoo.exceptions import AccessError, UserError
 from pydantic import TypeAdapter
 
+from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.docker_answers import ContainerHostError
 from launchplane.git_host import (
     Change,
@@ -75,7 +76,8 @@ LANDED = ("merged", "already_merged")
 NEXT = {
     "Administrator": "You",
     "Change author": "An agent",
-    "CI or change author": "CI or an agent",
+    "CI or change author": "An agent",
+    "CI": "GitHub",
     "Git host": "GitHub",
     "Preview worker": "Launchplane",
 }
@@ -165,7 +167,8 @@ def list_changes(product: Product, host: MergeHost, no_merge: MergeRefused | Non
     try:
         change_source(product.env, str(product.name), internal=merges_without_client(product))
     except MergeRefused as error:
-        refusal = waiting(str(error))
+        # Agents land Launchplane's own changes on GitHub, so nothing there waits for a person here.
+        refusal = waiting(str(error), "Change author" if product.name == CONTROL_PRODUCT else "Administrator")
         return Listing(tuple(list_change(each, refusal) for each in opened))
     listed: list[ListedChange] = []
     for each, change in zip(opened, read_changes(host, [each.number for each in opened]), strict=True):

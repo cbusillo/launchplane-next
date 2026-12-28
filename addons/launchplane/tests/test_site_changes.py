@@ -98,7 +98,7 @@ class TestSiteChanges(MergeFixture):
         self.host.change.return_value = replace(CHANGE, readiness=MergeReadiness.REQUIREMENTS)
         self.host.checks_passed.return_value = False
         row = self._row()
-        self.assertEqual((row.status, row.who, row.can_ask), ("in_progress", "CI or an agent", False))
+        self.assertEqual((row.status, row.who, row.can_ask), ("in_progress", "An agent", False))
         action = row.action_ask()
         self.assertEqual((action or {})["target"], "new")
         self.assertIn(row.who, str(row.blocked))
@@ -312,7 +312,8 @@ class TestSiteChanges(MergeFixture):
         for actor, shown in (
             ("Administrator", ("stuck", "You")),
             ("Change author", ("in_progress", "An agent")),
-            ("CI", ("in_progress", "CI")),
+            ("CI", ("in_progress", "GitHub")),
+            ("CI or change author", ("in_progress", "An agent")),
             ("Reviewer", ("in_progress", "Reviewer")),
             ("Git host", ("in_progress", "GitHub")),
         ):
@@ -329,7 +330,7 @@ class TestSiteChanges(MergeFixture):
             (merges.HOST_CHECKING, "Git host", False, ("in_progress", "GitHub")),
             ("Something new.", "Administrator", True, ("stuck", "You")),
             ("Something new.", "Change author", True, ("in_progress", "An agent")),
-            (merges.BUILD_WAIT, "CI", True, ("in_progress", "CI")),
+            (merges.BUILD_WAIT, "CI", True, ("in_progress", "GitHub")),
             (merges.CHECKS_WAIT, "CI or change author", True, ("ready_to_show", "You")),
             (merges.QUESTION_CHANGED, "Administrator", True, ("ready_to_show", "You")),
             (merges.NEEDS_SERVER, "Administrator", True, ("ready_to_show", "You")),
@@ -357,6 +358,13 @@ class TestSiteChanges(MergeFixture):
         self.assertEqual(status, "stuck")
         self.assertIn("no preview for a Client to review", self._row().detail)
         self.assertEqual((who, can_ask, can_merge), ("You", False, False))
+
+    def test_launchplanes_own_changes_wait_for_an_agent_and_offer_no_buttons(self) -> None:
+        for module in (merges, site_changes):
+            TestCase.enterContext(self, patch.object(module, "CONTROL_PRODUCT", PRODUCT))
+        self.assertEqual(self._shown(), ("in_progress", "An agent", False, False))
+        self._assign_client()
+        self.assertEqual(self._shown(), ("in_progress", "An agent", False, False))
 
     def test_opening_a_change_shows_it_and_only_the_merge_window_can_merge(self) -> None:
         self.product.production_use = PRELAUNCH
