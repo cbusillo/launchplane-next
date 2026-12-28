@@ -156,8 +156,8 @@ WRITE_POSITION: Final = re.compile(r"(\S+ \d+)\|(\d+\.\d+)\|(\d+)")
 DOCKER_API_VERSION: Final = "1.47"
 ADDRESS_CHECKS_AT_ONCE: Final = 4
 DATABASE_CHECKS_AT_ONCE: Final = 6
-# Docker's client keeps this many connections open for the next question.
-DESCRIPTIONS_AT_ONCE: Final = 10
+# Docker's client keeps ten connections, and the proxy is read beside these.
+DESCRIPTIONS_AT_ONCE: Final = 8
 ADDRESS_CHECK_RESERVE_SECONDS: Final = 5
 ANSWER_TIMEOUT_SECONDS: Final = 5
 RETIRE_GRACE_SECONDS: Final = 30
