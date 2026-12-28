@@ -14,6 +14,7 @@ from launchplane.backup import BackupFacts, Snapshot
 from launchplane.container_host import ContainerHost, PartStopped
 from launchplane.control_barrier import BarrierBusy, BarrierReceipt, BarrierUnproven, ControlDoor, ControlWriteBarrier, DoorNotOpen
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
+from launchplane.control_roles import ControlScopes
 from launchplane.data_set import Ask, psql_command
 from launchplane.docker_answers import CommandResult, ContainerHostError, ContainerHostRefused, observing
 from launchplane.gate import ALREADY, LOST, GateAddressTaken, GateRouteChanged
@@ -882,7 +883,8 @@ class Lanes:
 
         def observed_lane(product: str, lane: str) -> Judgement:
             description = describe_lane(product, lane).product if describe_lane else by_name(product)
-            return judge(reading.lane(product, lane), description, at_work.get((product, lane)))
+            roles = self.control_roles_for(product, lane)
+            return judge(reading.lane(product, lane), description, at_work.get((product, lane)), control_roles=roles)
 
         judgements = [observed_lane(product, lane) for product, lane in observed]
         return Status(reading, judgements, web_addresses_judged(reading), requests, cancels)
@@ -1073,7 +1075,7 @@ class Lanes:
                 earlier=original,
                 write_barrier=write_barrier,
                 previous_release=(original_instance, original)
-                if (replacing_unhealthy or requested_rollback) and original_instance and original
+                if (write_barrier is not None or replacing_unhealthy or requested_rollback) and original_instance and original
                 else None,
                 requested_rollback=requested_rollback,
                 judged_work=Work.END_MAINTENANCE if placed_data else None,
@@ -1261,6 +1263,11 @@ class Lanes:
             earlier is None or (result.container_receiving_visitors, result.data_set) != (earlier.container, earlier.data_set)
         ):
             raise BarrierUnproven("The release did not put the earlier control build back on current data.")
+        if result.container_receiving_visitors is not None:
+            try:
+                barrier.host.prove_control_roles(result.container_receiving_visitors, earlier=earlier)
+            except ContainerHostError as error:
+                raise RefreshWaiting(str(error), "Control administrator") from error
         barrier.open_door(returned=returned)
 
     @contextmanager
@@ -2042,7 +2049,18 @@ class Lanes:
             return found
 
         normal = judged_work or work
-        return read_lane, lambda read, back: judge(read, description, (turned_back or normal) if back else normal)
+        roles = self.control_roles_for(product, lane, previous[0] if previous is not None else None)
+
+        return (
+            read_lane,
+            lambda read, back: judge(read, description, (turned_back or normal) if back else normal, control_roles=roles),
+        )
+
+    def control_roles_for(self, product: str, lane: str, earlier: RunningInstance | None = None) -> ControlScopes | None:
+        if (product, lane) == (CONTROL_PRODUCT, "production") and isinstance(self.host, ContainerHost):
+            roles = self.host.control_roles
+            return roles.scopes(earlier) if roles is not None else None
+        return None
 
     @staticmethod
     def observe_release_pause(lane: LaneReading, witness: Witness) -> None:

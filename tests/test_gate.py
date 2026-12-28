@@ -91,6 +91,18 @@ def test_a_switch_renames_the_routes_file_to_its_candidate_and_the_generation_is
     assert (lane.route.read_text(), lane.gate.verdict(WEB, GENERATION), lane.renames) == ("to b", committed("b"), 1)
 
 
+def test_missing_host_state_can_read_the_current_gate_fence_without_changing_it(lane: Lane) -> None:
+    assert lane.gate.recovery_attempt(WEB, GENERATION) == 0
+    assert not (lane.host.folder / GATE_FOLDER_NAME).exists()
+    last_attempt = 7
+    assert lane.gate.fence(WEB, GENERATION, last_attempt) == NONE
+
+    assert lane.gate.recovery_attempt(WEB, GENERATION) == last_attempt
+    assert lane.gate.verdict(WEB, GENERATION) == NONE
+    assert lane.edit(BACK_SOON, GENERATION, last_attempt) == LOST
+    assert lane.edit(BACK_SOON, GENERATION, last_attempt + 1) == DONE
+
+
 def test_a_rename_proves_itself_with_nothing_written_after_it(lane: Lane) -> None:
     lane.switch("b")
     evidence = sorted(each.name for each in (lane.host.folder / GATE_FOLDER_NAME).iterdir())
