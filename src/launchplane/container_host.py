@@ -71,6 +71,7 @@ from launchplane.docker_answers import (
     ContainerHostError,
     ContainerHostRefused,
     DockerContainerDetails,
+    DockerContainerSummary,
     DockerVolumeSummary,
     InventoryDeadline,
     Listed,
@@ -155,6 +156,8 @@ WRITE_POSITION: Final = re.compile(r"(\S+ \d+)\|(\d+\.\d+)\|(\d+)")
 DOCKER_API_VERSION: Final = "1.47"
 ADDRESS_CHECKS_AT_ONCE: Final = 4
 DATABASE_CHECKS_AT_ONCE: Final = 6
+# Docker's client keeps this many connections open for the next question.
+DESCRIPTIONS_AT_ONCE: Final = 10
 ADDRESS_CHECK_RESERVE_SECONDS: Final = 5
 ANSWER_TIMEOUT_SECONDS: Final = 5
 RETIRE_GRACE_SECONDS: Final = 30
@@ -581,12 +584,14 @@ class ContainerHost:
         instances = [
             self.held_to_its_build(each, images[each.container]) if needs_details(each) else each for each in on_host.instances
         ]
-        if storage and selected:
-            self.require_inventory_time()
-            checked_sets = self.read_storage([data_sets[index] for index in selected], volumes)
-            for index, checked_pair in zip(selected, checked_sets, strict=True):
-                data_sets[index] = checked_pair
-        self.probe_databases(data_sets, selected, held)
+        found_sets = [data_sets[index] for index in selected]
+        with ThreadPoolExecutor(max_workers=1) as beside:
+            folders = beside.submit(self.read_storage, found_sets, volumes) if storage and selected else None
+            self.probe_databases(data_sets, selected, held)
+        if folders:
+            for index, stored in zip(selected, folders.result(), strict=True):
+                probed = data_sets[index]
+                data_sets[index] = stored.model_copy(update={"databases": probed.databases, "commit_seen": probed.commit_seen})
         return replace(on_host, data_sets=data_sets, instances=instances)
 
     def probe_databases(self, pairs: list[DataSet], selected: list[int], held: Mapping[tuple[str | None, str], set[str]]) -> None:
@@ -677,13 +682,18 @@ class ContainerHost:
     def described(self, lane: Lane | str | None, *, secrets_only: bool = False) -> Listed:
         listed = self.list_marked("containers", lane, secrets_only=secrets_only)
         summaries = container_summaries(listed)
-        details: dict[str, DockerContainerDetails] = {}
-        for summary in summaries:
+
+        def describe(summary: DockerContainerSummary) -> tuple[str, DockerContainerDetails]:
             self.require_inventory_time()
             answer = self.describe_listed(summary.name)
-            details[summary.name] = checked(DOCKER_CONTAINER_DETAILS, answer, f"description of {summary.name}")
-            self.secrets.note(secrets_of(summary, details[summary.name]))
-        return Listed(summaries, details)
+            details = checked(DOCKER_CONTAINER_DETAILS, answer, f"description of {summary.name}")
+            self.secrets.note(secrets_of(summary, details))
+            return summary.name, details
+
+        # Leaving the block waits for every description, so a failed one still leaves the others' secrets noted.
+        with ThreadPoolExecutor(max_workers=DESCRIPTIONS_AT_ONCE) as readers:
+            reads = [readers.submit(describe, summary) for summary in summaries]
+        return Listed(summaries, dict(read.result() for read in reads))
 
     # Asked before an answer is made that reads nothing else, so that answer too is cleaned of what every container holds.
     @observing()

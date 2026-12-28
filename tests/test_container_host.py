@@ -10,7 +10,7 @@ from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
 from typing import NoReturn, cast
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 from docker.errors import APIError, NotFound
@@ -1102,6 +1102,22 @@ def test_a_secret_is_noted_before_the_reading_fails_over_the_container_that_hold
     docker.containers.create("shop:a", name="odd", labels=labels, environment=LOGIN, volumes={}, restart_policy={"Name": ""})
     host = ContainerHost(docker.as_client(), "test")
     with pytest.raises(ContainerHostError, match="part cache"):
+        host.read()
+    assert host.secrets_seen() == {LOGIN["PGPASSWORD"]}
+
+
+def test_one_container_docker_will_not_describe_leaves_the_others_secrets_known() -> None:
+    docker = RecordingDocker()
+    docker.containers.create("shop:a", name="gone", labels=DATA_SET_LABELS, environment={})
+    holding_a_login(docker, WEB)
+    host = ContainerHost(docker.as_client(), "test")
+
+    def describe(container: str) -> object:
+        if container == "gone":
+            raise APIError("No such container")
+        return docker.api.inspect_container(container)
+
+    with patch.object(host, "describe", side_effect=describe), pytest.raises(ContainerHostError, match="refused to describe"):
         host.read()
     assert host.secrets_seen() == {LOGIN["PGPASSWORD"]}
 
