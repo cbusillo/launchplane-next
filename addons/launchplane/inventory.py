@@ -1,5 +1,9 @@
 import json
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+
+# noinspection PyPackageRequirements
+from contextvars import copy_context
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -291,11 +295,22 @@ def read_hosts(env: api.Environment, products: set[int] | None) -> Snapshot:
             .encode()
         )
         return Snapshot(empty, {}, {}, {}, {}, {})
+    targets: dict[str, Host] = {}
     for row in rows:
         try:
-            answers.append(read_from_host(env, products, host_connection(row)))
-        except (ContainerHostError, InventoryUnavailable) as failure:
+            targets[str(row.name)] = host_connection(row)
+        except ContainerHostError as failure:
             failures[str(row.name)] = str(failure)
+    with ThreadPoolExecutor(max_workers=len(rows) or 1) as readers:
+        # Each reader thread needs the caller's request, which carries their sign-in to the control host reader.
+        reads = {
+            name: readers.submit(copy_context().run, partial(read_from_host, env, products, host)) for name, host in targets.items()
+        }
+    for name, read in reads.items():
+        try:
+            answers.append(read.result())
+        except (ContainerHostError, InventoryUnavailable) as failure:
+            failures[name] = str(failure)
     if not answers:
         raise InventoryUnavailable(next(iter(failures.values()), "Launchplane has no configured host."))
     if len(answers) == 1 and not failures:
