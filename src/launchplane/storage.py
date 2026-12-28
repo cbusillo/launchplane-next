@@ -217,6 +217,9 @@ class Storage:
     def filesystem(self) -> str:
         return self.overlay("filesystem", "source", "record").strip()
 
+    def free_bytes(self) -> int:
+        return self.room([])[0]
+
     def room(self, data_sets: list[str]) -> tuple[int, dict[str, int]]:
         raw = self.overlay("room", "source", "record", json.dumps(data_sets))
         try:

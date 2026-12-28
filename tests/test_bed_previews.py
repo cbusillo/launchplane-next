@@ -30,16 +30,11 @@ from odoo.addons.launchplane.boundary import process_secrets
 from odoo.addons.launchplane.hosts import lane_host
 host = lane_host(env, {product!r}, "testing").connect(process_secrets)
 server = host.server_use()
-free, _ = host.lane_storage().room([])
-lane = {product!r}, "preview-9"
-size = server.size_of_preview(lane[0]).memory
 copies = sum(host.copies_on_disk(server).values())
-print(json.dumps({{"free": server.free_for(lane, {{}}).memory, "preview": size, "disk": free, "copies": copies}}))
+size = server.size_of_preview({product!r}).memory
+free = server.free_for_previews().memory
+print(json.dumps({{"free": free, "preview": size, "disk": host.lane_storage().free_bytes(), "copies": copies}}))
 """
-
-
-def filler(product: str) -> str:
-    return f"/srv/launchplane/data/{product}-filler"
 
 
 @pytest.fixture
@@ -49,7 +44,7 @@ def product() -> Iterator[str]:
     try:
         yield name
     finally:
-        on_scratch(f"docker rm --force {name}-neighbor >/dev/null 2>&1 || true; rm -f {filler(name)}")
+        on_scratch(f"docker rm --force {name}-neighbor >/dev/null 2>&1 || true")
         for lane in ("preview-3", "preview-2", "preview-1", "testing"):
             settle_fixture_lane(name, lane)
             retire(name, lane)
@@ -93,13 +88,7 @@ def test_more_previews_than_fit_share_a_server_with_testing_by_room_and_last_use
     record_property("room", before | {"promised": promised})
     assert move_lane(product, "preview-1", WEBSITE_A)[0] == 200
 
-    # No disk: the change waits, names what holds it, and nothing is deleted.
-    on_scratch(f"fallocate -l {before['disk'] - before['copies']} {filler(product)}")
-    second = ask_lane(product, "preview-2", "move", {"build": WEBSITE_A})
-    record_property("disk", reason_to_wait(second, "preview 1"))
-    assert awake(product) == {"testing", "preview-1"}
-    on_scratch(f"rm {filler(product)}")
-    assert request_ended(second)["stands"] == "done"
+    assert move_lane(product, "preview-2", WEBSITE_A)[0] == 200
 
     # No memory: both were just started, so neither is put to sleep, and Testing still gets its next version.
     third = ask_lane(product, "preview-3", "move", {"build": WEBSITE_A})

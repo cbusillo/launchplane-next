@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import Mock
@@ -10,7 +11,7 @@ from launchplane.docker_sizing import HostCapacity, UsageSample, held_by_contain
 from launchplane.overlay_copy import main
 from launchplane.preview_room import NOTHING, ServerUse, SiteUse, longest_unused, named_previews
 from launchplane.proxy import EntryPoint, holds_connection
-from launchplane.sizing import MIB, Limit, Size
+from launchplane.sizing import MIB, Limit
 
 NOW = datetime(2026, 12, 28, 12, tzinfo=UTC)
 TESTING = ("shop", "testing")
@@ -34,26 +35,21 @@ def test_each_site_keeps_room_for_one_more_copy_of_itself() -> None:
 def test_a_site_that_already_runs_its_second_copy_does_not_need_that_room_again() -> None:
     alone = ServerUse(mib(1000), {TESTING: site(400, 200)})
     moving = ServerUse(mib(400), {TESTING: site(400, 200, extra=600)})
-    assert alone.free_for(OPEN, {}) == moving.free_for(OPEN, {}) == mib(400)
+    assert alone.free_for_previews() == moving.free_for_previews() == mib(400)
 
 
-def test_a_preview_that_has_not_grown_yet_still_counts_as_its_testing_site() -> None:
-    server = ServerUse(mib(2000), {TESTING: site(400, 200), OPEN: site(100)})
-    assert server.free_for(OLDER, {}) == mib(2000 - 600 - 500)
-    assert server.free_for(OPEN, {}) == mib(2000 - 600)
+def test_a_preview_that_has_not_grown_yet_counts_as_its_testing_site_unless_its_limit_is_lower() -> None:
+    small = site(100)
+    server = ServerUse(mib(2000), {TESTING: site(400, 200), OPEN: small})
+    assert server.free_for_previews() == mib(2000 - 600 - 500)
+    server = ServerUse(mib(2000), {TESTING: site(400, 200), OPEN: replace(small, capped=True)})
+    assert server.free_for_previews() == mib(2000 - 600)
 
 
-def test_two_previews_that_start_together_are_not_given_the_same_room() -> None:
+def test_a_preview_that_is_starting_has_its_room_already() -> None:
     server = ServerUse(mib(1300), {TESTING: site(400, 200)})
-    assert server.free_for(OLDER, {OPEN: mib(600)}) == mib(100)
-    assert server.free_for(OPEN, {OPEN: mib(600)}) == mib(700)
-
-
-def test_a_sized_preview_needs_its_size_and_an_unsized_one_what_testing_uses() -> None:
-    server = ServerUse(mib(0), {TESTING: site(400, 200)})
     assert server.size_of_preview("shop") == mib(600)
-    size = Size(cpu_millis=1000, memory_mib=2048)
-    assert server.size_of_preview("shop", size, database=True) == Limit(1000, 2048 * MIB)
+    assert server.free_for_previews([mib(600)]) == mib(100)
 
 
 def test_the_preview_used_longest_ago_sleeps_first_and_only_as_many_as_needed() -> None:
@@ -102,7 +98,7 @@ def test_disk_counts_what_a_site_keeps_once_and_says_what_is_free(tmp_path: Path
     assert MIB <= sizes["site-data"] < 2 * MIB
 
 
-def container(product: str, lane: str, part: str, usage: int, started: str) -> Mock:
+def running_container(product: str, lane: str, part: str, usage: int, started: str) -> Mock:
     labels = {"launchplane.product": product, "launchplane.lane": lane, "launchplane.part": part}
     found = Mock(labels=labels, attrs={"HostConfig": {}, "State": {"StartedAt": started}}, id=f"{lane}-{part}")
     found.name = f"{lane}-{part}"
@@ -112,18 +108,30 @@ def container(product: str, lane: str, part: str, usage: int, started: str) -> M
 
 def test_a_server_reports_each_site_from_its_running_containers() -> None:
     running = [
-        container("shop", "testing", "web", 400, "2026-12-28T10:00:00.123456789Z"),
-        container("shop", "testing", "database", 200, "2026-12-28T09:00:00Z"),
-        container("shop", "preview-1", "web", 200, "2026-12-28T11:00:00Z"),
+        running_container("shop", "testing", "web", 400, "2026-12-28T10:00:00.123456789Z"),
+        running_container("shop", "testing", "database", 200, "2026-12-28T09:00:00Z"),
+        running_container("shop", "preview-1", "web", 200, "2026-12-28T11:00:00Z"),
     ]
     client = Mock()
     client.containers.list.return_value = running
     usage = {each.id: {"memory_stats": {"usage": each.usage * MIB}} for each in running}
     client.api.stats.side_effect = lambda name, stream, one_shot: usage[name]  # pyright: ignore[reportUnknownLambdaType]
     client.api.info.return_value = {"NCPU": 4, "MemTotal": 8192 * MIB, "MemoryLimit": True}
-    server = ContainerHost(client, "fixture").server_use()
+    host = ContainerHost(client, "fixture")
+    server = host.server_use()
     assert set(server.sites) == {TESTING, OPEN}
     assert server.sites[TESTING].web == "testing-web"
     assert server.sites[TESTING].started == datetime(2026, 12, 28, 10, 0, 0, 123456, tzinfo=UTC)
     assert server.kept_for_sites == mib(500 + 250)
     assert NOTHING.memory < server.room.memory < 8192 * MIB - server.kept_for_sites.memory
+
+
+def test_a_sleeping_preview_needs_the_limits_it_has_and_an_unlimited_one_says_nothing() -> None:
+    asleep = [running_container("shop", "preview-1", part, 0, "2026-12-28T11:00:00Z") for part in ("web", "database")]
+    client = Mock()
+    client.containers.list.return_value = asleep
+    host = ContainerHost(client, "fixture")
+    assert host.limits_of(OPEN) is None
+    for each in asleep:
+        each.attrs["HostConfig"] = {"Memory": 300 * MIB}
+    assert host.limits_of(OPEN) == mib(600)

@@ -1,7 +1,7 @@
 import logging
 from contextlib import closing, suppress
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from http import HTTPStatus
 from itertools import count
 from pathlib import Path
@@ -25,29 +25,27 @@ from launchplane.instance import LaneReading, Reading
 from launchplane.judge import Work
 from launchplane.product import ProductError
 from launchplane.proxy import ProxyError, TraefikProxy
-from launchplane.record import Asked, CarriesASecret, Gate, RecordError, Refused, Stands
+from launchplane.record import Asked, CarriesASecret, Gate, RecordError, Refused
 from launchplane.workflow import Publisher
 
 from .boundary import process_secrets
 from .controllers import current, json_response
 from .hosts import lane_host
+from .preview_idle import WAKE_RETRY
 from .reports import Product
 from .requests import PREVIEW, MoveRequest, records
 from .store import (
     EventAdmission,
     EventUnchanged,
-    PreviewPaused,
     Published,
     RequestStore,
     build_due_for_check,
-    last_lane_request,
     reopen_preview,
     reserved_previews,
 )
 
 SECRET = Path("/run/secrets/launchplane-events/webhook")
 WAKE_INTERVAL = 30
-WAKE_RETRY = timedelta(minutes=5)
 TESTING_INTERVAL = 120
 LOOKS_PER_PREVIEW_WAKE = 30
 SLEEPING_PREVIEW = "Waiting for a preview to open."
@@ -263,16 +261,12 @@ def reconcile_publications(
     waiting: list[str] = []
     changes = listed_previews(git, registered, waiting) if previews else PreviewChanges([], set(), set())
     waiting.extend(f"Waiting to confirm whether preview-{number} closed." for number in sorted(changes.unconfirmed))
-    sleeping = False
 
     def deliver(lane: str, publication: Publication | None) -> None:
-        nonlocal sleeping
         if stopped.is_set():
             raise Refused("Waiting for the lane worker to restart.")
         try:
             admit_event(registry, product, product_id, git.source, lane, publication)
-        except PreviewPaused as paused:
-            sleeping |= paused.newer_build
         except EventUnchanged:
             return
         except (ContainerHostError, DockerException, ProxyError, OSError, Refused) as error:
@@ -283,7 +277,8 @@ def reconcile_publications(
     for change in (row for row in changes.opened if row.same_repository):
         if build := open_preview_publication(registry, product, product_id, git, change, waiting):
             deliver(f"preview-{change.number}", build)
-    return next(iter(waiting), SLEEPING_PREVIEW if sleeping else "")
+    # A newer version can give way to its preview's sleep at any time, so opening a preview always looks here again.
+    return next(iter(waiting), SLEEPING_PREVIEW if changes.opened else "")
 
 
 def run_wakes(registry: Registry, stopped: Event) -> None:
@@ -324,16 +319,6 @@ def follow_main(registry: Registry, number: int) -> None:
         return
     with suppress(EventUnchanged):
         admit_event(registry, name, number, source, "testing", newest)
-
-
-# A newer version gave way when its preview was to sleep. It is due again once the preview is open, or stayed awake after all.
-def owes_newer_version(env: api.Environment, product: int) -> bool:
-    gave_way = records(env, MoveRequest).search(
-        [("product_id", "=", product), ("work", "=", Work.MOVE), ("replaced_by_id.preview_idle_before", "!=", False)]
-    )
-    latest = [last_lane_request(env, product, lane) for lane in {str(row.lane) for row in gave_way}]
-    opened = any(row.work == Work.END_MAINTENANCE and row.stands == Stands.DONE for row in latest)
-    return opened or any(row.preview_idle_before and row.stands == Stands.FAILED for row in latest)
 
 
 # An event sent while Launchplane was closed never arrives, so previews are also looked at without one.
@@ -394,9 +379,7 @@ def keep_testing_newest(registry: Registry, stopped: Event, *, previews: bool = 
         except (ContainerHostError, ProductError, RecordError, Refused) as error:
             _logger.warning("Could not ask for a check of the version on Testing of product %s. %s", number, error)
         try:
-            with registry.cursor() as cr:
-                owed = owes_newer_version(api.Environment(cr, SUPERUSER_ID, {}), number)
-            if previews or owed:
+            if previews:
                 wake_previews(registry, number)
         except (GitHostError, IntegrityError, ProductError) as error:
             _logger.warning("Could not look at the previews of product %s. %s", number, error)

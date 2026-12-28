@@ -21,7 +21,7 @@ from launchplane.record import Gate, Stands
 from .. import event_intake
 from ..reports import Product
 from ..requests import MoveRequest, records
-from ..store import PreviewPaused, RequestStore
+from ..store import EventUnchanged, RequestStore
 
 
 @tagged("post_install", "-at_install")  # pyright: ignore[reportUntypedClassDecorator]
@@ -177,7 +177,7 @@ class TestSourceEvents(HttpCase):
                         patch.object(event_intake.git_host, "reader", return_value=nullcontext(client)),
                         patch.object(event_intake.EventSource, "previews", return_value=previews),
                         patch.object(event_intake, "open_preview_publication", return_value=changed),
-                        patch.object(event_intake, "admit_event", side_effect=PreviewPaused(True)),
+                        patch.object(event_intake, "admit_event", side_effect=EventUnchanged()),
                         patch.object(event_intake, "WAKE_RETRY", timedelta()),
                     ):
                         reason = event_intake.reconcile(self.env.registry, second, Event())

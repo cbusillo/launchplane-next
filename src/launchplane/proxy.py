@@ -825,10 +825,10 @@ class TraefikProxy:
             pass
         raise ProxyError("The proxy could not say how long it keeps a visitor.")
 
-    # An open Odoo page holds a live connection, whether or not its reader clicks anything.
-    def has_open_page(self, web: str, web_address: str, routes: ProxySeen) -> bool:
-        route = routes.route_of(web_address)
-        if not route.events or not isinstance(route.file, WrittenRoute):
+    # An open Odoo page holds a live connection, even while its reader clicks nothing.
+    def has_open_page(self, web_address: str, routes: ProxySeen) -> bool:
+        route, web = routes.route_of(web_address), routes.sends_visitors_to().get(web_address)
+        if web in (None, BACK_SOON) or not route.events or not isinstance(route.file, WrittenRoute):
             return False
         result = self.host.run_in(web, ["cat", "/proc/net/tcp", "/proc/net/tcp6"])
         if not result.succeeded:

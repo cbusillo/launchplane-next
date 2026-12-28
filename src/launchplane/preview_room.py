@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from launchplane.instance import PREVIEW
-from launchplane.sizing import Limit, Size, WebSize
+from launchplane.sizing import Limit
 
 type Lane = tuple[str, str]
 NOTHING = Limit(0, 0)
@@ -35,6 +35,7 @@ class SiteUse:
     parts: Mapping[str, Limit]
     web: str
     started: datetime
+    capped: bool = False
 
     @property
     def one_copy(self) -> Limit:
@@ -57,25 +58,20 @@ class ServerUse:
         return added(beyond(added((use.one_copy, use.one_copy)), use.total) for use in others)
 
     # Launchplane has no size for an uncapped preview, so its product's Testing site says what one grows to.
-    def size_of_preview(self, product: str, size: Size | WebSize | None = None, *, database: bool = False) -> Limit:
-        if size is not None:
-            return added(part for part in size.parts(database=database) if part is not None)
+    def size_of_preview(self, product: str, *, background: bool = False) -> Limit:
         if testing := self.sites.get((product, "testing")):
-            return added(limit for part, limit in testing.parts.items() if part != "background-service")
+            return added(limit for part, limit in testing.parts.items() if background or part != "background-service")
         return largest(use.one_copy for lane, use in self.awake.items() if lane[0] == product)
 
     def held_by(self, lane: Lane) -> Limit:
-        return largest((self.sites[lane].total, self.size_of_preview(lane[0])))
+        use = self.sites[lane]
+        return use.total if use.capped else largest((use.total, self.size_of_preview(lane[0])))
 
-    # `starting` is what each preview now starting was given. What another preview has not taken up yet is not free.
-    def free_for(self, preview: Lane, starting: Mapping[Lane, Limit]) -> Limit:
-        wanted = {lane: self.held_by(lane) for lane in self.awake} | dict(starting)
-        growing = added(beyond(limit, self.running(lane)) for lane, limit in wanted.items() if lane != preview)
-        taken = added((growing, self.kept_for_sites))
+    # `starting` is what each other preview now at work still brings. An awake one may not have grown to its size yet.
+    def free_for_previews(self, starting: Iterable[Limit] = ()) -> Limit:
+        growing = added(beyond(self.held_by(lane), use.total) for lane, use in self.awake.items())
+        taken = added((growing, self.kept_for_sites, *starting))
         return Limit(self.room.cpu_millis - taken.cpu_millis, self.room.memory - taken.memory)
-
-    def running(self, lane: Lane) -> Limit:
-        return self.sites[lane].total if lane in self.sites else NOTHING
 
 
 def fits(need: Limit, free: Limit) -> bool:

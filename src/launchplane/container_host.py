@@ -410,6 +410,9 @@ def odoo_bundle_root() -> Path:
     return Path(os.getenv("LAUNCHPLANE_ODOO_SETTINGS_DIR", "/run/launchplane/odoo-private-settings")).resolve()
 
 
+LANE_PARTS: Final = ("web", "database", "background-service")
+
+
 def site_use(found: list[tuple[Container, Limit]]) -> SiteUse:
     parts: dict[str, list[Limit]] = {}
     for container, limit in found:
@@ -418,9 +421,10 @@ def site_use(found: list[tuple[Container, Limit]]) -> SiteUse:
     newest = max(webs, key=started_at, default=None)
     return SiteUse(
         total=added(limit for _, limit in found),
-        parts={part: largest(limits) for part, limits in parts.items() if part in ("web", "database", "background-service")},
+        parts={part: largest(limits) for part, limits in parts.items() if part in LANE_PARTS},
         web=str(newest.name) if newest else "",
         started=max(started_at(container) for container, _ in found),
+        capped=all(configured_limit(container).memory for container, _ in found),
     )
 
 
@@ -593,6 +597,14 @@ class ContainerHost:
         room = room_after_reserve(host.cpu_count * MILLICPU, host.memory)
         sites = {lane: site_use(found) for lane, found in by_lane.items()}
         return ServerUse(unclaimed(room, [(limit, False) for limit in limits]), sites)
+
+    # A sleeping preview starts the containers it has, with the limits they have. Without a limit nothing is known.
+    def limits_of(self, lane: Lane) -> Limit | None:
+        marks = [f"{PRODUCT_LABEL}={lane[0]}", f"{LANE_LABEL}={lane[1]}"]
+        with attempting("Reading a preview's limits", self.address):
+            found: list[Container] = self.client.containers.list(all=True, filters={"label": marks})
+        caps = [configured_limit(each) for each in found if each.labels.get(PART_LABEL, "web") in LANE_PARTS]
+        return added(Limit(each.cpu, each.memory) for each in caps) if caps and all(each.memory for each in caps) else None
 
     # A new proxy starts a new log, which says nothing about visits before it.
     def log_began(self, container: str) -> datetime:

@@ -419,12 +419,12 @@ class TestPublishing(TransactionCase):
             patch.object(event_intake, "EventSource", return_value=git),
             patch.object(event_intake, "admit_event") as admit,
         ):
-            self.assertFalse(event_intake.reconcile(self.env.registry, wake, Event()))
+            self.assertEqual(event_intake.reconcile(self.env.registry, wake, Event()), event_intake.SLEEPING_PREVIEW)
             admit.assert_not_called()
             self.assertEqual(records(self.env, MoveRequest).browse(retired.id).stands, "cancelled")
             self.assertIsNone(self.store.take_up(retired.id))
             git.publication.return_value = Publication(9, 1, self.image)
-            self.assertFalse(event_intake.reconcile(self.env.registry, wake, Event()))
+            self.assertEqual(event_intake.reconcile(self.env.registry, wake, Event()), event_intake.SLEEPING_PREVIEW)
             admit.assert_called_once()
         moved = self.event_move(first.lane, run=9)
         self.assertNotEqual(moved.id, retired.id)
@@ -480,7 +480,7 @@ class TestPublishing(TransactionCase):
             patch.object(event_intake, "admit_event", side_effect=deliver),
         ):
             reason = event_intake.reconcile(self.env.registry, event_intake.Wake(self.source["repository"], 1, "wake"), Event())
-        self.assertFalse(reason)
+        self.assertEqual(reason, event_intake.SLEEPING_PREVIEW)
         self.assertEqual(admitted, [f"preview-{number}" for number in (*numbers, 100)])
 
     def test_repository_wake_reconciles_all_open_or_registered_previews(self) -> None:

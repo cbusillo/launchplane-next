@@ -3,10 +3,10 @@ import re
 from collections.abc import Collection, Generator, Mapping
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
 from threading import Event
-from typing import cast
+from typing import NamedTuple, cast
 
 from docker.errors import DockerException
 from githubkit.exception import GitHubException
@@ -17,7 +17,7 @@ from odoo.orm.utils import SUPERUSER_ID
 from psycopg2 import IntegrityError, OperationalError
 from pydantic import HttpUrl, ValidationError
 
-from launchplane.act import SERVER_ROOM, Proxy, RefreshWaiting, Stopped
+from launchplane.act import SERVER_OPERATOR, SERVER_ROOM, Proxy, Stopped
 from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import ContainerHostError
 from launchplane.git_host import GitHostError, publish_preview_comment, published_build
@@ -40,8 +40,9 @@ from .people import Configuration
 from .reports import Product
 from .requests import PREVIEW, LaneRegistration, MoveRequest, records
 from .store import (
-    PreviewPaused,
+    EventUnchanged,
     RequestStore,
+    RoomWait,
     active_lane_request_domain,
     automatic_request,
     lock_lane,
@@ -50,6 +51,8 @@ from .store import (
     waits_for_room,
 )
 
+# How long work waits for something only an event or a person changes.
+WAKE_RETRY = timedelta(minutes=5)
 _logger = logging.getLogger(__name__)
 type CommentReceipts = dict[tuple[str, int], tuple[str, datetime | None]]
 
@@ -105,11 +108,11 @@ def is_paused_preview(env: api.Environment, product: int, lane: str) -> bool:
     return bool(PREVIEW.fullmatch(lane) and is_idle_pause(latest_preview_move(env, product, lane)))
 
 
-def check_paused_preview(env: api.Environment, product: int, lane: LaneReading, build: str) -> None:
+def check_paused_preview(env: api.Environment, product: int, lane: LaneReading) -> None:
     if lane.route.in_maintenance and lane.instances and is_paused_preview(env, product, lane.lane):
         parts = [part for part in lane.instances if not part.is_update]
         if len(parts) == 1 and not parts[0].other_image:
-            raise PreviewPaused(parts[0].build != build)
+            raise EventUnchanged()
 
 
 @contextmanager
@@ -167,39 +170,87 @@ def last_uses(host: ContainerHost, proxy: TraefikProxy, server: ServerUse, lanes
     for lane in lanes:
         use = server.sites[lane]
         last = max(use.started, began, visits.get(lane, began))
-        if last < left_before and not (use.web and proxy.has_open_page(use.web, web_address_of(*lane), routes)):
+        if last < left_before and not proxy.has_open_page(web_address_of(*lane), routes):
             found[lane] = last
     return found
 
 
-# The previews that have to sleep before this one can start, with when each was last used.
+class PreviewStart(NamedTuple):
+    lane: Lane
+    work: Work
+    size: Limit | None
+    background: bool
+
+
+# What a request brings to its server once it starts. Every other kind of work brings nothing, or is not a preview's.
+def starts_preview(row: MoveRequest) -> PreviewStart | None:
+    if not PREVIEW.fullmatch(str(row.lane)) or row.work not in (Work.MOVE, Work.END_MAINTENANCE):
+        return None
+    try:
+        description = RequestStore.description(row["product_id"]).with_lane_size(row["applied_settings"] or {})
+    except ProductError:
+        return None
+    parts = description.sizing.parts(database=description.database is not None) if description.sizing else ()
+    size = added(part for part in parts if part is not None) if parts else None
+    return PreviewStart((str(row.product), str(row.lane)), Work(row.work), size, description.background_service is not None)
+
+
+def previews_at_work(store: RequestStore) -> list[PreviewStart]:
+    with store.transaction() as env:
+        rows = records(env, MoveRequest).search([*store.on_host(), ("stands", "=", Stands.WORKING), ("lane", "=like", "preview-%")])
+        return [start for row in rows if (start := starts_preview(row))]
+
+
+def size_of(host: ContainerHost, server: ServerUse, start: PreviewStart) -> Limit:
+    own = host.limits_of(start.lane) if start.work == Work.END_MAINTENANCE else start.size
+    return own or server.size_of_preview(start.lane[0], background=start.background)
+
+
+# Why this preview cannot start yet. Other previews go to sleep first where that makes the room it needs.
+def wait_for_room(store: RequestStore, host: ContainerHost, proxy: TraefikProxy, start: PreviewStart) -> RoomWait | None:
+    try:
+        at_work = [other for other in previews_at_work(store) if other.lane != start.lane]
+        server = host.server_use()
+        if start.work == Work.END_MAINTENANCE and start.lane in server.sites:
+            return None
+        unused = previews_in_the_way(store, host, proxy, start, server, at_work)
+        if isinstance(unused, RoomWait):
+            return unused
+        if start.work == Work.MOVE and (wait := wait_for_disk(host, server, start.lane, at_work)):
+            return wait
+    except (ContainerHostError, ProxyError, DockerException) as error:
+        # The error can name another product, and this product's Client can read the reason.
+        _logger.warning("Could not read the room for %s/%s: %s", *start.lane, error)
+        return RoomWait("The server did not say how much room it has. Trying again.", SERVER_ROOM)
+    if not unused:
+        return None
+    put_to_sleep(store, unused)
+    return RoomWait(f"Making room on the server first. Going to sleep: {named_previews(start.lane[0], unused)}.", SERVER_ROOM)
+
+
 def previews_in_the_way(
     store: RequestStore,
     host: ContainerHost,
     proxy: TraefikProxy,
-    lane: Lane,
-    need: Limit,
+    start: PreviewStart,
     server: ServerUse,
-    starting: Mapping[Lane, Limit],
-) -> dict[Lane, datetime]:
-    free = server.free_for(lane, starting)
+    at_work: list[PreviewStart],
+) -> dict[Lane, datetime] | RoomWait:
+    lane, need = start.lane, size_of(host, server, start)
+    starting = {other.lane: size_of(host, server, other) for other in at_work}
+    free = server.free_for_previews(starting.values())
     if fits(need, free):
         return {}
-    held = {other: limit for other, limit in starting.items() if other != lane}
-    held |= {other: server.held_by(other) for other in server.awake if other not in (lane, *starting)}
-    try:
-        unused = last_uses(host, proxy, server, [other for other in held if other not in starting and can_sleep(store, *other)])
-    except (ContainerHostError, ProxyError) as error:
-        # The error can name another product, and this product's Client can read the reason.
-        _logger.warning("Could not read which previews are in use: %s", error)
-        raise RefreshWaiting("The server did not say which previews are in use. Trying again.", SERVER_ROOM) from None
+    held = starting | {other: server.held_by(other) for other in server.awake if other != lane and other not in starting}
+    unused = last_uses(host, proxy, server, [other for other in held if other not in starting and can_sleep(store, *other)])
     chosen, enough = longest_unused(need, free, held, unused)
     if enough:
         return {other: unused[other] for other in chosen}
-    if held and fits(need, added((free, *held.values()))):
+    most = added((free, *held.values()))
+    if held and fits(need, most):
         why = f"There is no room for this preview on the server yet. The room is held by {named_previews(lane[0], held)}."
-        raise RefreshWaiting(f"{why} It starts when enough of them close or are no longer in use.", SERVER_ROOM)
-    raise RefreshWaiting(too_large(need, added((free, *held.values())), updates=lane in server.awake), "Control administrator")
+        return RoomWait(f"{why} It starts when enough of them close or are no longer in use.", SERVER_ROOM)
+    return RoomWait(too_large(need, most, updates=lane in server.awake), SERVER_OPERATOR)
 
 
 def too_large(need: Limit, left: Limit, *, updates: bool) -> str:
@@ -207,7 +258,23 @@ def too_large(need: Limit, left: Limit, *, updates: bool) -> str:
     needs, has = plain_memory(need.memory // MIB), plain_memory(max(0, left.memory) // MIB)
     if need.memory <= left.memory:
         needs, has = (f"{max(0, each.cpu_millis) / MILLICPU:g} CPU" for each in (need, left))
-    return f"{what}. It needs about {needs}, and the other sites leave {has}. Give the server more, or the site less."
+    return f"{what}. It needs about {needs}, and the other sites leave {has}."
+
+
+# A preview adds as much as its product's Testing site keeps. Sleeping frees no disk, so nothing goes to sleep for it.
+def wait_for_disk(host: ContainerHost, server: ServerUse, lane: Lane, at_work: list[PreviewStart]) -> RoomWait | None:
+    if host.storage is None:
+        return None
+    copies = host.copies_on_disk(server)
+    starting = [lane, *(other.lane for other in at_work if other.work == Work.MOVE)]
+    needed = sum(copies.values()) + sum(copies.get((product, "testing"), 0) for product, _ in starting)
+    if host.storage.free_bytes() >= needed:
+        return None
+    why, held = "The server's disk has no room for this preview yet.", host.previews_kept() - {lane}
+    if held:
+        why += f" Previews keep their data until their change closes: {named_previews(lane[0], held)}."
+    # Reading every file is slow on a large site, and only a closed change or a person frees disk.
+    return RoomWait(why, SERVER_ROOM if held else SERVER_OPERATOR, WAKE_RETRY)
 
 
 def put_to_sleep(store: RequestStore, unused: Mapping[Lane, datetime]) -> None:
@@ -266,7 +333,10 @@ def idle_previews(registry: Registry, stopped: Event, published: CommentReceipts
             with closing(host.client):
                 store = RequestStore(registry, Gate(host), host_id=target.id, default=target.is_default)
                 proxy = TraefikProxy(host, attached_address=None if target.is_default else target.address)
-                give_sites_their_room(store, host, proxy)
+                try:
+                    give_sites_their_room(store, host, proxy)
+                except ContainerHostError, ProxyError:
+                    _logger.info("A preview host could not say how much room it has.")
                 with registry.cursor() as cursor:
                     env = api.Environment(cursor, SUPERUSER_ID, {})
                     comments.update(preview_comments(env, host, proxy, registered))
@@ -276,8 +346,6 @@ def idle_previews(registry: Registry, stopped: Event, published: CommentReceipts
 
 
 def send_preview_comments(stopped: Event, published: CommentReceipts, comments: dict[tuple[str, int], PreviewComment]) -> None:
-    from .event_intake import WAKE_RETRY
-
     now = datetime.now(UTC)
     for key, observed in comments.items():
         if stopped.is_set():

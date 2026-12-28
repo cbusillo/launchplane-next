@@ -757,7 +757,7 @@ def address_down(check: LaneCheck | None) -> bool:
 
 
 def lane_surface(check: LaneCheck | None, unread: bool, move: MoveRequest, data: DataHealth, failed: MoveRequest | None) -> Surface:
-    if check and check.paused and not failed:
+    if check and check.paused and not failed and move.waiting_for != SERVER_ROOM:
         return Surface("Paused")
     if address_down(check):
         return Surface("Down", SITE_UNREACHABLE)

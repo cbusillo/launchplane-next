@@ -4,7 +4,7 @@ from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from math import ceil
-from typing import Any, Literal, cast
+from typing import Any, Literal, NamedTuple, cast
 
 from odoo import api, fields, models
 from odoo.orm.registry import Registry
@@ -17,10 +17,18 @@ from psycopg2.extensions import make_dsn  # pyright: ignore[reportMissingModuleS
 from pydantic import ValidationError as InvalidRequest
 
 import launchplane.git_host as git_host
-from launchplane.act import DATA_UPDATE_EXIT, NeedsOperator, ReleaseRecoveryWaiting, ReleaseWriteCheck, Stopped
+from launchplane.act import (
+    DATA_UPDATE_EXIT,
+    SERVER_OPERATOR,
+    SERVER_ROOM,
+    NeedsOperator,
+    ReleaseRecoveryWaiting,
+    ReleaseWriteCheck,
+    Stopped,
+)
 from launchplane.adoption import Adoption
 from launchplane.backup import BackupFacts, Snapshot
-from launchplane.container_host import position_at_switch
+from launchplane.container_host import ContainerHost, position_at_switch
 from launchplane.control_release import CONTROL_ACTOR, RELEASES_ITSELF, is_control
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.docker_answers import inventory_time_left
@@ -42,6 +50,7 @@ from launchplane.instance import (
 )
 from launchplane.judge import Work
 from launchplane.product import MissingProductRegistration, Product, ProductError
+from launchplane.proxy import TraefikProxy
 from launchplane.public_check import lane_public_host, public_preview_host
 from launchplane.record import (
     ENDED,
@@ -68,7 +77,7 @@ from launchplane.record import (
 from launchplane.secret_boundary import JsonValue
 from launchplane.sizing import SIZE_SETTING, Size
 from launchplane.steps import Command, Initialize, Outcome, PutBack, Sent, Stop
-from launchplane.telling import PREVIOUS_RESTART_EXHAUSTED, ROOM_GIVEN, UPDATE_DATA_LINE, named
+from launchplane.telling import PREVIOUS_RESTART_EXHAUSTED, UPDATE_DATA_LINE, named
 from launchplane.updating import MODULE_UPDATE_SUFFIX, NOT_FINISHED
 from launchplane.worker import SECONDS_BEFORE_TAKING_UP_AGAIN
 from launchplane.workflow import Publisher
@@ -349,11 +358,6 @@ class EventUnchanged(Exception):
     pass
 
 
-class PreviewPaused(EventUnchanged):
-    def __init__(self, newer_build: bool) -> None:
-        self.newer_build = newer_build
-
-
 class PreviewMoveNeedsWake(Refused):
     def __init__(self, product_id: int) -> None:
         self.product_id = product_id
@@ -575,9 +579,14 @@ def is_host_control_request(row: MoveRequest) -> bool:
     return (row.product, row.lane, row.work, row.asked_by) == (CONTROL_PRODUCT, "production", Work.MOVE, CONTROL_ACTOR)
 
 
-# A preview that waits for room has changed nothing on its server yet.
+class RoomWait(NamedTuple):
+    reason: str
+    actor: str
+    retry: timedelta = timedelta(seconds=SECONDS_BEFORE_TAKING_UP_AGAIN)
+
+
 def waits_for_room(row: MoveRequest) -> bool:
-    return bool(PREVIEW.fullmatch(row.lane or "") and row.stands == Stands.WAITING and row.waiting_for)
+    return row.stands == Stands.WAITING and row.waiting_for in (SERVER_ROOM, SERVER_OPERATOR)
 
 
 # Nothing waits for room any longer once its change has closed, whoever asked.
@@ -621,7 +630,7 @@ def check_event(
     testing = asked.lane == "testing"
     if testing:
         check_testing_update(env, product.ids[0], publication.build, observed)
-    check_paused_preview(env, product.ids[0], observed, publication.build)
+    check_paused_preview(env, product.ids[0], observed)
     serving = observed.active
     if (
         not active.filtered(lambda row: row.work != Work.CHECK)
@@ -682,6 +691,8 @@ class RequestStore:
         self.inventory_deadline = inventory_deadline
         self.host_id = host_id
         self.default = default
+        # The lane worker names the server whose previews have to find room before they start.
+        self.server: tuple[ContainerHost, TraefikProxy] | None = None
 
     def on_host(self) -> fields.Domain:
         unassigned = fields.Domain("host_id", "=", False)
@@ -2058,7 +2069,38 @@ class RequestStore:
             if not all(self.matches_host(host) for host in writer_hosts(product)):
                 raise ProductError("Keep all of a bot's lanes on one host so its identity guard sees every copy.")
 
+    # One start is considered at a time, and the next one sees this one at work. The server is read before any record is locked.
+    @contextmanager
+    def room_to_start(self, request: int) -> Generator[bool]:
+        from .preview_idle import starts_preview, wait_for_room
+
+        with self.transaction() as env:
+            starting = starts_preview(records(env, MoveRequest).browse(request))
+        if self.server is None or starting is None:
+            yield True
+            return
+        with self.turn("preview room", self.server[0].address) as held:
+            wait = wait_for_room(self, *self.server, starting) if held else None
+            if held is None or wait:
+                self.put_off(request, wait)
+            yield held is not None and wait is None
+
+    def put_off(self, request: int, wait: RoomWait | None) -> None:
+        with self.transaction() as env:
+            row = records(env, MoveRequest).browse(request)
+            lock_requests(row)
+            now = datetime.now(UTC).replace(tzinfo=None)
+            if row.stands == Stands.WAITING and wait:
+                self.wait_on_routine_move(row, now, wait.reason, wait.actor)
+                row.retry_at = now + wait.retry
+            elif row.stands == Stands.WAITING:
+                row.retry_at = now + timedelta(seconds=SECONDS_BEFORE_TAKING_UP_AGAIN)
+
     def take_up(self, request: int) -> Taken | None:
+        with self.room_to_start(request) as ready:
+            return self.start_attempt(request) if ready else None
+
+    def start_attempt(self, request: int) -> Taken | None:
         with self.transaction() as env:
             row = records(env, MoveRequest).browse(request)
             if self.passes_over(row):
@@ -2082,7 +2124,7 @@ class RequestStore:
                 except Refused as error:
                     self.wait_for_administrator(row, str(error))
                     return None
-            if not again and (row.agent_move or waits_for_room(row)):
+            if not again and row.agent_move:
                 if waiting_for:
                     self.wait_on_routine_move(row, now, *waiting_for)
                     return None
@@ -2091,7 +2133,7 @@ class RequestStore:
             history.filtered(lambda a: not a.ended).write(
                 {"ended": "interrupted", "ended_at": datetime.now(UTC).replace(tzinfo=None)}
             )
-            waiting = CLEAR_RELEASE_WINDOW if waits_for_release_window(row) else {}
+            waiting = CLEAR_RELEASE_WINDOW if waits_for_release_window(row) or waits_for_room(row) else {}
             row.write({"stands": "working", "retry_at": False} | waiting)
             attempt = records(env, AttemptRecord).create({"request_id": request})
             return Taken(attempt["id"], again)
@@ -2218,8 +2260,8 @@ class RequestStore:
             error = self.gate.clean(why)
             now = datetime.now(UTC).replace(tzinfo=None)
             since = request.waiting_since if request.error == error and request.waiting_since else now
-            if waiting_for and (works_on_a_copy(str(request.work)) or self.has_no_room(request)):
-                self.wait_unstarted(request, now)
+            if waiting_for and works_on_a_copy(str(request.work)):
+                self.wait_for_copy(request, now)
             retry: datetime | Literal[False] = now + timedelta(seconds=SECONDS_BEFORE_TAKING_UP_AGAIN)
             if park_committed:
                 request.release_verdict = Verdict.COMMITTED
@@ -2246,19 +2288,19 @@ class RequestStore:
             )
 
     @staticmethod
-    def has_no_room(request: MoveRequest) -> bool:
-        given = fields.Domain([("attempt_id.request_id", "=", request.id), ("saved_did", "=", ROOM_GIVEN)])
-        return bool(PREVIEW.fullmatch(str(request.lane))) and not records(request.env, EventRecord).search_count(given, limit=1)
-
-    @staticmethod
-    def wait_unstarted(request: MoveRequest, now: datetime) -> None:
+    def wait_for_copy(request: MoveRequest, now: datetime) -> None:
         if request.cancel_asked_at:
             request.record_end(Stands.CANCELLED, {"answer": PutBack().model_dump()}, at=now)
             return
-        waiting = fields.Domain([("product", "=", request.product), ("lane", "=", request.lane), ("stands", "=", "waiting")])
-        if works_on_a_copy(str(request.work)):
-            waiting &= fields.Domain("work", "=", request.work)
-        queued = request.search(waiting, limit=1)
+        queued = request.search(
+            [
+                ("product", "=", request.product),
+                ("lane", "=", request.lane),
+                ("work", "=", request.work),
+                ("stands", "=", "waiting"),
+            ],
+            limit=1,
+        )
         if queued:
             request.record_end(Stands.REPLACED, {"replaced_by_id": queued.id}, at=now)
             return
@@ -2504,7 +2546,8 @@ class RequestStore:
                     lane["settings"] = (lane["settings"] or {}) | selected
                 tell_hotfix_client(request)
                 self.mark_first_live_release(request)
-            if stands == Stands.DONE and request.work == Work.END_MAINTENANCE:
+            stayed_awake = request.preview_idle_before and stands != Stands.DONE
+            if stayed_awake or (stands == Stands.DONE and request.work == Work.END_MAINTENANCE):
                 revisit_preview_source(request)
             if stands == Stands.FAILED and decided == Verdict.NONE and answer:
                 self.retry_interrupted_release(request, answer)

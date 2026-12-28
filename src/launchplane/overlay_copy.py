@@ -674,7 +674,12 @@ def read_inventory_folder(directory: Path, source: str, destination: str | None)
 
 def bytes_kept(folder: Path) -> int:
     kept: dict[tuple[int, int], int] = {}
-    for root, _, names in os.walk(folder):
+
+    def unread(error: OSError) -> None:
+        if not isinstance(error, FileNotFoundError):
+            raise error
+
+    for root, _, names in os.walk(folder, onerror=unread):
         for name in names:
             # A serving database removes files while this reads them.
             with suppress(FileNotFoundError):
