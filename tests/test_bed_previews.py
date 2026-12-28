@@ -1,4 +1,5 @@
 import json
+import shlex
 import time
 from collections.abc import Callable, Iterator
 from typing import Any
@@ -24,6 +25,9 @@ from tests.bed import (
 from tests.website_builds import WEBSITE_A, WEBSITE_B
 
 pytestmark = [needs_test_bed, pytest.mark.usefixtures("website_builds")]
+# Each site really holds this much, so the proxy and the back soon page cannot tip the balance.
+SITE_MEMORY = "256m"
+HOLD_MEMORY = f"{{ head -c {SITE_MEMORY} /dev/zero; sleep infinity; }} | tail -c {SITE_MEMORY} > /dev/null &"
 READ_ROOM = """
 import json
 from odoo.addons.launchplane.boundary import process_secrets
@@ -48,6 +52,14 @@ def product() -> Iterator[str]:
         for lane in ("preview-3", "preview-2", "preview-1", "testing"):
             settle_fixture_lane(name, lane)
             retire(name, lane)
+
+
+def heavy(website: str) -> str:
+    image = f"{website}-heavy"
+    script = "/docker-entrypoint.d/90-hold-memory.sh"
+    recipe = f"FROM {website}\nRUN echo {shlex.quote(HOLD_MEMORY)} > {script} && chmod +x {script}\n"
+    on_scratch(f"docker image inspect {image} >/dev/null 2>&1 || docker build -q -t {image} -", given=recipe)
+    return image
 
 
 def room(product: str) -> dict[str, int]:
@@ -80,20 +92,21 @@ def awake(product: str) -> set[str]:
 def test_more_previews_than_fit_share_a_server_with_testing_by_room_and_last_use(
     product: str, record_property: Callable[[str, object], None]
 ) -> None:
-    assert move_lane(product, "testing", WEBSITE_A)[0] == 200
+    first, second = heavy(WEBSITE_A), heavy(WEBSITE_B)
+    assert move_lane(product, "testing", first)[0] == 200
     before = room(product)
     # A neighbor with a promised size takes the rest, so the server fits this Testing site and two of its previews.
     promised = before["free"] - before["preview"] * 5 // 2
     on_scratch(f"docker run -d --name {product}-neighbor --memory {promised} --memory-swap {promised} {WEBSITE_A}")
     record_property("room", before | {"promised": promised})
-    assert move_lane(product, "preview-1", WEBSITE_A)[0] == 200
+    assert move_lane(product, "preview-1", first)[0] == 200
 
-    assert move_lane(product, "preview-2", WEBSITE_A)[0] == 200
+    assert move_lane(product, "preview-2", first)[0] == 200
 
     # No memory: both were just started, so neither is put to sleep, and Testing still gets its next version.
-    third = ask_lane(product, "preview-3", "move", {"build": WEBSITE_A})
+    third = ask_lane(product, "preview-3", "move", {"build": first})
     record_property("memory", reason_to_wait(third, "preview 1 and preview 2"))
-    assert move_lane(product, "testing", WEBSITE_B)[0] == 200
+    assert move_lane(product, "testing", second)[0] == 200
     assert awake(product) == {"testing", "preview-1", "preview-2"}
 
     # The older preview has a visitor, so the other one makes room once its own visitors would have left.

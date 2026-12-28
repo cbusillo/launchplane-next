@@ -23,7 +23,6 @@ from launchplane.docker_answers import ContainerHostError
 from launchplane.git_host import GitHostError, publish_preview_comment, published_build
 from launchplane.instance import BACK_SOON, InstanceState, LaneReading, Reading, RunningInstance, web_address_of
 from launchplane.judge import Work
-from launchplane.power import plain_memory
 from launchplane.preview_room import NOTHING, Lane, ServerUse, added, fits, longest_unused, named_previews
 from launchplane.product import ProductError
 from launchplane.proxy import PROXY_NAME, ProxyError, TraefikProxy, lane_visits, public_lane_url
@@ -255,7 +254,9 @@ def previews_in_the_way(
 
 def too_large(need: Limit, left: Limit, *, updates: bool) -> str:
     what = "The new version does not fit beside the one that runs" if updates else "This preview does not fit on the server"
-    needs, has = plain_memory(need.memory // MIB), plain_memory(max(0, left.memory) // MIB)
+    needs, has = (f"{max(0, each.memory) / 1024**3:.1f} GB" for each in (need, left))
+    if need.memory < 1024**3:
+        needs, has = (f"{max(0, each.memory) // MIB} MB" for each in (need, left))
     if need.memory <= left.memory:
         needs, has = (f"{max(0, each.cpu_millis) / MILLICPU:g} CPU" for each in (need, left))
     return f"{what}. It needs about {needs}, and the other sites leave {has}."

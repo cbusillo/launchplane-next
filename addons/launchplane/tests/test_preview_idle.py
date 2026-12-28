@@ -211,7 +211,7 @@ class TestPreviewIdle(TransactionCase):
     def test_a_wake_needs_the_limits_its_own_containers_have(self) -> None:
         host, proxy = self._server(2000)
         host.limits_of.return_value = Limit(0, 1700 * MIB)
-        self.assertIn("needs about 1.66 GB", self._wait(host, proxy, actor=SERVER_OPERATOR))
+        self.assertIn("needs about 1.7 GB", self._wait(host, proxy, actor=SERVER_OPERATOR))
 
     def test_an_unreadable_neighbor_is_not_named_to_this_products_client(self) -> None:
         host, proxy = self._server(500, preview_7=timedelta(days=3))

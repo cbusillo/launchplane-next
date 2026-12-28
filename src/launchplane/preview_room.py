@@ -1,12 +1,13 @@
 from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Final
 
 from launchplane.instance import PREVIEW
 from launchplane.sizing import Limit
 
 type Lane = tuple[str, str]
-NOTHING = Limit(0, 0)
+NOTHING: Final = Limit(0, 0)
 
 
 def added(limits: Iterable[Limit]) -> Limit:

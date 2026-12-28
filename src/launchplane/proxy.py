@@ -136,7 +136,7 @@ class EntryPoint(BaseModel):
     @property
     def keeps_visitors_for(self) -> timedelta:
         units = {"h": 3600, "m": 60, "s": 1}
-        return timedelta(seconds=sum(float(number) * units[unit] for number, unit in re.findall(r"([\d.]+)(h|m|s)", self.idle)))
+        return timedelta(seconds=sum(float(number) * units[unit] for number, unit in re.findall(r"([\d.]+)([hms])", self.idle)))
 
 
 class Heartbeat(BaseModel):

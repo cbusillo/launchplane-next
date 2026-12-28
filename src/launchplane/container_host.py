@@ -624,7 +624,7 @@ class ContainerHost:
         with attempting("Reading what each site keeps on disk", self.address):
             volumes = checked(DOCKER_VOLUME_LIST, self.list_marked("volumes", None), "volume list").volumes or []
             images = {
-                lane: int(self.client.containers.get(use.web).image.attrs["Size"])  # pyright: ignore[reportOptionalMemberAccess]
+                lane: int(self.client.images.get(self.client.containers.get(use.web).attrs["Image"]).attrs["Size"])
                 for lane, use in server.sites.items()
                 if not is_preview(lane) and use.web
             }
