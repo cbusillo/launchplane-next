@@ -105,7 +105,33 @@ def product_form_path(env: api.Environment, number: int) -> str:
     return f"/odoo/{action['path']}/{number}"
 
 
+# A Client with one site starts on it. With more, the list says which one waits for them.
+def client_home(env: api.Environment) -> str:
+    sites = env["launchplane.product"].search([], limit=2)
+    if len(sites) == 1:
+        return product_form_path(env, sites.ids[0])
+    return f"/odoo/{env.ref('launchplane.action_products').sudo()['path']}"
+
+
+def render_answer(template: str, values: dict[str, Any], status: int = HTTPStatus.OK) -> http.Response:
+    response = request.render(f"launchplane.{template}", values | {"home": client_home(current.env)}, status=status)  # pyright: ignore[reportUnknownMemberType]
+    response.headers["Cache-Control"] = "no-store"
+    # A Testing site or a preview shares the Client's browser, so it must not be able to lay its own page over these buttons.
+    response.headers["X-Frame-Options"] = "DENY"
+    return response
+
+
+def unavailable_question() -> http.Response:
+    home = client_home(current.env)
+    return browser_problem("Nothing to answer here", "", HTTPStatus.NOT_FOUND, link=home, label="Your site")
+
+
 class Launchplane(http.Controller):
+    # Links to the lists that were here before are still in people's messages.
+    @http.route(["/release-reviews", "/change-reviews"], type="http", auth="user", methods=["GET"])
+    def open_home(self) -> http.Response:
+        return http.Response(status=HTTPStatus.SEE_OTHER, headers={"Location": client_home(current.env)})
+
     @http.route(CONTROL_PRODUCT_PAGE, type="http", auth="user", methods=["GET"], readonly=True)
     def control_product(self) -> http.Response:
         env = current.env

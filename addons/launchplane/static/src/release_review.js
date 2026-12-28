@@ -24,15 +24,11 @@ if (document.querySelector("[data-answered]")) {
     window.close();
 }
 
-// The page may answer a form, so it opens the list again instead of reloading itself.
-function openListAgain() {
-    if (!document.hidden && !document.querySelector("details[open], [role=alert]")) {
-        location.assign("/release-reviews");
-    }
+// An error stays until it is read, and an open part stays open.
+if (card && document.querySelector("[data-under-way]")) {
+    setInterval(() => {
+        if (!document.hidden && !document.querySelector("details[open], [role=alert]")) {
+            location.replace(card.dataset.again);
+        }
+    }, 10_000);
 }
-if (document.querySelector("[data-under-way]")) {
-    setInterval(openListAgain, 10_000);
-}
-document.querySelectorAll("section a[target=_blank]").forEach((link) =>
-    link.addEventListener("click", () => window.addEventListener("focus", openListAgain))
-);

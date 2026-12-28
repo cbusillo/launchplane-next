@@ -28,7 +28,7 @@ from .test_release_reviews import BASELINE, BUILD, ODOO_DESCRIPTION
 TESTING = "https://testing.bikes.example"
 
 
-class TestClientBar(HttpCase):
+class ClientBarCase(HttpCase):
     @classmethod
     def _user(cls, login: str) -> models.BaseModel:
         return new_test_user(cls.env, login=login, groups="launchplane.group_client")  # pyright: ignore[reportUnknownVariableType]
@@ -99,6 +99,8 @@ class TestClientBar(HttpCase):
         self.authenticate(person["login"], person["login"])  # pyright: ignore[reportUnknownMemberType]
         return self.url_open(path, allow_redirects=False)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
 
+
+class TestClientBar(ClientBarCase):
     def test_only_the_asked_client_gets_a_pass_and_it_never_reaches_a_server(self) -> None:
         sent = self._open(self.client, f"/release-reviews/{self.review.id}/testing")
         landing = urlsplit(sent.headers["Location"])
@@ -340,7 +342,7 @@ class TestClientBar(HttpCase):
         self.assertTrue(sent.headers["Location"].startswith(f"{TESTING}/environment_banner/review#"))
 
     def _offered(self) -> list[str]:
-        page = document_fromstring(self._open(self.client, "/release-reviews").content)
+        page = document_fromstring(self._open(self.client, f"/release-reviews/{self.review.id}").content)
         return [str(link.get("href")).rpartition("/")[2] for link in page.findall(".//section//a[@class]")]
 
     def test_the_release_page_sends_a_client_to_testing_only_while_they_can_answer_there(self) -> None:

@@ -1,0 +1,74 @@
+<odoo>
+    <record id="product_client_form" model="ir.ui.view">
+        <field name="name">launchplane.product.client.form</field>
+        <field name="model">launchplane.product</field>
+        <field name="inherit_id" ref="product_form"/>
+        <field name="arch" type="xml">
+            <xpath expr="//field[@name='site_live']/ancestor::p" position="before">
+                <field name="site_waiting" mode="kanban" class="lp_waiting mb-3" groups="launchplane.group_client" invisible="not site_waiting">
+                    <kanban create="0" edit="0" delete="0" can_open="0">
+                        <templates><t t-name="card">
+                            <strong><field name="headline"/></strong>
+                            <div class="lp_changes text-break mb-2"><field name="changes"/></div>
+                            <div><button name="action_open" type="object" string="Review" class="btn-primary"/></div>
+                        </t></templates>
+                    </kanban>
+                </field>
+            </xpath>
+            <page name="activity" position="after">
+                <page class="px-1 px-md-3 text-wrap" string="Answers" name="answers" groups="launchplane.group_client" invisible="not site_answers">
+                    <field name="site_answers" mode="list,kanban">
+                        <list create="0" edit="0" delete="0" no_open="1">
+                            <field name="asked_at" string="Asked" width="140px"/>
+                            <field name="changes" string="Changes"/>
+                            <field name="answer" string="Your answer"/>
+                            <field name="can_undo" column_invisible="1"/>
+                            <button name="action_undo" type="object" string="Undo" class="btn-secondary" invisible="not can_undo"/>
+                            <button name="action_open" type="object" string="Open" class="btn-link"/>
+                        </list>
+                        <kanban create="0" edit="0" delete="0" can_open="0">
+                            <templates><t t-name="card">
+                                <field name="can_undo" invisible="1"/>
+                                <div class="lp_changes"><field name="changes" class="fw-bold"/></div>
+                                <field name="answer"/>
+                                <field name="asked_at" class="text-muted"/>
+                                <div class="mt-2">
+                                    <button name="action_undo" type="object" string="Undo" class="btn-secondary" invisible="not can_undo"/>
+                                    <button name="action_open" type="object" string="Open" class="btn-secondary"/>
+                                </div>
+                            </t></templates>
+                        </kanban>
+                    </field>
+                </page>
+                <page class="px-1 px-md-3 text-wrap" string="Tickets" name="tickets" groups="launchplane.group_client">
+                    <button name="action_new_ticket" type="object" string="New ticket" class="btn-secondary mb-2"/>
+                    <field name="site_tickets" mode="list,kanban" invisible="not site_tickets">
+                        <list create="0" edit="0" delete="0" no_open="1" default_order="id desc" limit="20">
+                            <field name="number" width="110px"/>
+                            <field name="name"/>
+                            <field name="stage_id" string="Status" options="{'no_open': True}"/>
+                            <button name="action_open_ticket" type="object" string="Open" class="btn-link"/>
+                        </list>
+                        <kanban create="0" edit="0" delete="0" can_open="0" default_order="id desc" limit="20">
+                            <templates><t t-name="card">
+                                <field name="name" class="fw-bold"/>
+                                <div><field name="number"/> · <field name="stage_id"/></div>
+                                <div class="mt-2"><button name="action_open_ticket" type="object" string="Open" class="btn-secondary"/></div>
+                            </t></templates>
+                        </kanban>
+                    </field>
+                </page>
+            </page>
+        </field>
+    </record>
+    <record id="product_client_list" model="ir.ui.view">
+        <field name="name">launchplane.product.client.list</field>
+        <field name="model">launchplane.product</field>
+        <field name="inherit_id" ref="product_list"/>
+        <field name="arch" type="xml">
+            <field name="display_name" position="after">
+                <field name="site_waits" groups="launchplane.group_client"/>
+            </field>
+        </field>
+    </record>
+</odoo>

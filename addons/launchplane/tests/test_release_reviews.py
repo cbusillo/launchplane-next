@@ -20,6 +20,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 from unittest import TestCase
 from unittest.mock import ANY, Mock, PropertyMock, patch
+from urllib.parse import urlsplit
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -361,11 +362,12 @@ class TestReleaseReviews(HttpCase):
                         refused = document_fromstring(self._answer_in_window(answer, " ").content)
                         self.assertFalse(refused.findall(".//*[@data-answered]"))
                         self.assertTrue(refused.findall(".//form//textarea"))
-                    answered = document_fromstring(self._answer_in_window(answer, reason).content)
+                    answered = self._answer_in_window(answer, reason)
                     self.env.invalidate_all()
                     self.assertEqual(review.decision, answer)
-                    self.assertTrue(answered.findall(".//*[@data-answered]"))
-                    self.assertFalse(answered.findall(".//form"))
+                    self.assertEqual(urlsplit(answered.url).path, f"/release-reviews/{self.number}")
+                    offered = [str(link.get("href")) for link in document_fromstring(answered.content).iter("a")]
+                    self.assertFalse([link for link in offered if link.endswith(("/accept", "/reject"))])
                 review.write({"decision": False, "reason": False})
 
     def test_missing_hours_notice_follows_the_contact_and_leaves_accept_available(self) -> None:
@@ -395,8 +397,8 @@ class TestReleaseReviews(HttpCase):
             self.assertFalse(review.findall(".//form//p/a"))
             (button,) = review.findall(".//button[@value='accept']")
             self.assertNotIn("disabled", button.attrib)
-            card = document_fromstring(self.url_open("/release-reviews").content)  # pyright: ignore[reportUnknownMemberType]
-            (exact_version,) = (part for part in card.findall(".//section/details") if part.find(".//code") is not None)
+            card = document_fromstring(self.url_open(f"/release-reviews/{self.number}").content)  # pyright: ignore[reportUnknownMemberType]
+            (exact_version,) = (part for part in card.findall(".//main/details") if part.find(".//code") is not None)
             self.assertNotIn("open", exact_version.attrib)
             self.assertEqual(exact_version.findtext(".//code"), BUILD)
             self._accept_immediate_release()
@@ -871,7 +873,7 @@ class TestReleaseReviews(HttpCase):
             opening = datetime.now(UTC).replace(microsecond=0) + timedelta(hours=1)
             with patch.object(self.store, "next_release_at", return_value=opening):
                 self.store.leave_open(taken.attempt, "Wait for business hours.", waiting_for="Release window")
-            page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+            page = self.url_open(f"/release-reviews/{self.number}")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
             offered = [str(link.get("href")) for link in document_fromstring(page.content).iter("a")]
             self.assertFalse([link for link in offered if link.endswith("/release_now")])
             self.assertEqual(self._post("release_now", reason="Stale form.").status_code, 409)
@@ -1715,10 +1717,10 @@ class TestReleaseReviews(HttpCase):
         with cast(TestCase, self).assertRaises(NotFound):
             release_reviews.review_for(self.env(user=self.other.ids[0], su=False), review.ids[0])
         self._sign_in(self.client)
-        page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+        page = self.url_open(f"/release-reviews/{review.ids[0]}")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
         self.assertEqual(page.status_code, 200)
         document = document_fromstring(page.content)
-        review_section = document.find(".//section")
+        review_section = document.find(".//main")
         if review_section is None:
             raise AssertionError("The Client page did not render a release review.")
         text = review_section.text_content()
@@ -1732,7 +1734,7 @@ class TestReleaseReviews(HttpCase):
         ):
             rejected = self._post("reject", reason="Leave the old site serving.", number=review.ids[0])
             self.assertEqual(rejected.status_code, 200, rejected.text)
-            page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+            page = self.url_open(f"/release-reviews/{review.ids[0]}")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
             self.assertNotIn("Going back works", page.text)
             undone = self._post("undo_rejection", number=review.ids[0])
             self.assertEqual(undone.status_code, 200, undone.text)
@@ -2860,7 +2862,7 @@ class TestReleaseReviews(HttpCase):
         self.assertFalse(older._is_current())  # pyright: ignore[reportPrivateUsage]
 
         self._sign_in(self.client)
-        page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType]
+        page = self.url_open(f"/release-reviews/{current_review.id}")  # pyright: ignore[reportUnknownMemberType]
         self.assertIn("Tested on a copy of your data", page.text)
 
     def test_a_failed_or_waiting_check_never_opens_the_review(self) -> None:
@@ -3149,7 +3151,7 @@ class TestReleaseReviews(HttpCase):
         self._sign_in(self.client)
         with patch.object(requests, "executor_running", return_value=True):
             window = document_fromstring(self._window("accept").content)
-            page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]
+            page = self.url_open(f"/release-reviews/{self.number}")  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]
         review = document_fromstring(page.content)
         self.assertTrue(review.findall(".//section//p[@role='alert']"))
         self.assertFalse([link for link in review.iter("a") if str(link.get("href")).endswith("/accept")])
@@ -4041,7 +4043,7 @@ class TestReleaseReviews(HttpCase):
                 patch.object(release_reviews, "call_operation", self._socket),
                 patch.object(release_reviews, "observe", return_value=replace(self.reading, proof=proof)) as observe,
             ):
-                page = document_fromstring(self.url_open("/release-reviews").content)  # pyright: ignore[reportUnknownMemberType]
+                page = document_fromstring(self.url_open(f"/release-reviews/{self.number}").content)  # pyright: ignore[reportUnknownMemberType]
                 self.assertEqual(page.findtext(".//section//p[@role='alert']"), release_reviews.REVIEW_EXPIRED)
                 answer = self._post("accept")
                 self.assertEqual(answer.status_code, 409, answer.text)
@@ -5772,7 +5774,7 @@ class TestReleaseReviews(HttpCase):
         operation.assert_called_once()
         self.assertEqual(reported.status_code, 503)
         pending = document_fromstring(reported.content)
-        sent = pending.find(".//section/details/p/time")
+        sent = pending.find(".//main/details/p/time")
         created = review["create_date"]
         if sent is None or not isinstance(created, datetime):
             raise AssertionError("The release card did not show when it was sent.")
@@ -5780,7 +5782,7 @@ class TestReleaseReviews(HttpCase):
         alert = pending.find(".//*[@role='alert']")
         if alert is None:
             raise AssertionError("The rejection page had no alert.")
-        (contact,) = (href for link in alert.findall(".//a") if (href := link.get("href")) and href != "/release-reviews")
+        (contact,) = (href for link in alert.findall(".//a") if (href := link.get("href")) and link.get("data-lp-dialog") is None)
         self.assertNotIn(contact, unconfirmed.text)
         form = self.url_open(contact)  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]
         self.assertEqual(form.status_code, 200)
@@ -5805,13 +5807,13 @@ class TestReleaseReviews(HttpCase):
 
     def test_standing_product_is_absent_from_review_page_and_refuses_decision(self) -> None:
         self._sign_in(self.client)
-        page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+        page = self.url_open(f"/release-reviews/{self.number}")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
         self.assertIn("New invoice layout", page.text)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]
         director = self._director()
         self.product.write({"client_id": director["partner_id"].id})
         records(self.env, ReleaseReview).browse(self.number).write({"client_id": director["partner_id"].id})
         self._sign_in(director)
-        hidden = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+        hidden = self.url_open(f"/release-reviews/{self.number}")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
         self.assertNotIn("New invoice layout", hidden.text)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]
         with patch.object(release_reviews, "call_operation", self._socket):
             self.assertEqual(self._post("accept").status_code, 404)
@@ -6061,7 +6063,7 @@ class TestReleaseReviews(HttpCase):
                 lanes.switch_with_write_position(switch, NOBODY, writes, forward=partial(self.store.release_permission, generation))
             refused = self._post("reject", number=another, reason="Keep the current build")
         self.assertEqual(refused.status_code, 409)
-        page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+        page = self.url_open(f"/release-reviews/{another}")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
         review = document_fromstring(page.content)
         self.assertTrue(review.findall(".//section//p[@role='alert']"))
         self.assertFalse([link for link in review.iter("a") if str(link.get("href")).endswith("/reject")])
@@ -6074,7 +6076,7 @@ class TestReleaseReviews(HttpCase):
         self.assertEqual(page.status_code, 404)
         self.assertTrue(page.headers["Content-Type"].startswith("text/html"))
         document = document_fromstring(page.content)
-        self.assertTrue(document.findall(".//main//a[@href='/release-reviews']"))
+        self.assertTrue(document.findall(".//main//a[@href]"))
         self.assertFalse(document.findall(".//form[@action]//button[@value='accept']"))
         self.assertEqual(response.status_code, 404)
         self.assertIn("error", response.json())
@@ -6094,11 +6096,11 @@ class TestReleaseReviews(HttpCase):
         with patch.object(git_host, "reader", reader), patch.object(release_reviews, "call_operation", self._socket):
             title = "Order totals now include shipping"
             change.body = f"Private heading\n## Client test notes\n{title}\nOur idea"
-            page = document_fromstring(self.url_open("/release-reviews").content)  # pyright: ignore[reportUnknownMemberType]
+            page = document_fromstring(self.url_open(f"/release-reviews/{self.number}").content)  # pyright: ignore[reportUnknownMemberType]
             self.assertIn(f"• {title}\n", page.text_content())
             self.assertTrue(all(line in page.text_content() for line in str(review.changes).splitlines()))
             client.rest.pulls.get.assert_called_once_with(*source.repository.split("/"), change.number)
-            detail = next((part for part in page.findall(".//section/details") if part.find(".//code") is not None), None)
+            detail = next((part for part in page.findall(".//main/details") if part.find(".//code") is not None), None)
             if detail is None:
                 raise AssertionError("The release lost its technical details.")
             self.assertIsNone(detail.get("open"))
@@ -6111,34 +6113,34 @@ class TestReleaseReviews(HttpCase):
             updated_summary = "The checkout recap shows each charge."
             review.changes = f"{updated_title}\n{updated_summary}"
             change.body = f"## Client test notes\n{updated_title}\nOur idea"
-            updated = document_fromstring(self.url_open("/release-reviews").content)  # pyright: ignore[reportUnknownMemberType]
+            updated = document_fromstring(self.url_open(f"/release-reviews/{self.number}").content)  # pyright: ignore[reportUnknownMemberType]
             self.assertIn(f"• {updated_title}\n", updated.text_content())
             self.assertEqual(updated.text_content().count(updated_title), 1)
             self.assertIn(updated_summary, updated.text_content())
 
             review.changes = f"{updated_title}\n{updated_summary}"
             change.body = f"## Client test notes\n[{updated_title}](/odoo/repairs)"
-            linked = document_fromstring(self.url_open("/release-reviews").content)  # pyright: ignore[reportUnknownMemberType]
+            linked = document_fromstring(self.url_open(f"/release-reviews/{self.number}").content)  # pyright: ignore[reportUnknownMemberType]
             self.assertEqual(linked.text_content().count(updated_title), 1)
             self.assertNotIn("/odoo/repairs", linked.text_content())
 
             stored_title = "The repair form adds a pickup field."
             review.changes = stored_title
             change.body = "## Engineering\nPrivate heading"
-            missing = document_fromstring(self.url_open("/release-reviews").content)  # pyright: ignore[reportUnknownMemberType]
+            missing = document_fromstring(self.url_open(f"/release-reviews/{self.number}").content)  # pyright: ignore[reportUnknownMemberType]
             self.assertIn(f"• {stored_title}", missing.text_content())
             self.assertEqual(missing.text_content().count(stored_title), 1)
             self.assertNotIn("Private heading", missing.text_content())
             self.assertTrue(missing.findall(f".//a[@href='/release-reviews/{self.number}/accept']"))
 
             client.rest.pulls.get.side_effect = PayloadError.from_exception_data("Unreadable change response", [])
-            unavailable = document_fromstring(self.url_open("/release-reviews").content)  # pyright: ignore[reportUnknownMemberType]
+            unavailable = document_fromstring(self.url_open(f"/release-reviews/{self.number}").content)  # pyright: ignore[reportUnknownMemberType]
             self.assertIn(f"• {stored_title}", unavailable.text_content())
             self.assertTrue(unavailable.findall(f".//a[@href='/release-reviews/{self.number}/accept']"))
 
             reader.reset_mock()
             review.source_link = "https://github.com/other/site/pull/37"
-            self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType]
+            self.url_open(f"/release-reviews/{self.number}")  # pyright: ignore[reportUnknownMemberType]
             reader.assert_not_called()
 
     def test_release_summary_omits_the_first_line_used_as_its_heading(self) -> None:
@@ -6149,7 +6151,7 @@ class TestReleaseReviews(HttpCase):
         review.changes = f"{title}\n{summary}"
         self._sign_in(self.client)
         with patch.object(release_reviews, "call_operation", self._socket):
-            page = document_fromstring(self.url_open("/release-reviews").content)  # pyright: ignore[reportUnknownMemberType]
+            page = document_fromstring(self.url_open(f"/release-reviews/{self.number}").content)  # pyright: ignore[reportUnknownMemberType]
         self.assertIn(f"• {title}\n", page.text_content())
         self.assertEqual(page.text_content().count(title), 1)
         self.assertIn(summary, page.text_content())
@@ -6173,12 +6175,12 @@ class TestReleaseReviews(HttpCase):
             patch.object(release_reviews, "call_operation", self._socket),
             patch.object(fields.Datetime, "now", return_value=sent.replace(tzinfo=None)),
         ):
-            page = document_fromstring(self.url_open("/release-reviews").content)  # pyright: ignore[reportUnknownMemberType]
-            card = page.find(".//section")
+            page = document_fromstring(self.url_open(f"/release-reviews/{number}").content)  # pyright: ignore[reportUnknownMemberType]
+            card = page.find(".//main")
             if card is None:
                 raise AssertionError("The release card is missing.")
             self.assertIn(opener["name"], card.text_content())
-            time = page.find(".//section//time")
+            time = page.find(".//main//time")
             if time is None:
                 raise AssertionError("The card has no sent time.")
             self.assertEqual(" ".join(time.text_content().split()), "Dec 15, 1:33 AM")
@@ -6189,9 +6191,9 @@ class TestReleaseReviews(HttpCase):
             agent = cast(models.BaseModel, new_test_user(self.env, login="release-card-agent", groups="launchplane.group_agent"))  # pyright: ignore[reportUnknownArgumentType]
             for actor in (self.env.ref("base.user_root"), agent):
                 review.write({"asked_by_id": actor.id, "relayed_by_id": actor.id})
-                page = document_fromstring(self.url_open("/release-reviews").content)  # pyright: ignore[reportUnknownMemberType]
+                page = document_fromstring(self.url_open(f"/release-reviews/{number}").content)  # pyright: ignore[reportUnknownMemberType]
                 self.assertNotIn(actor["name"], page.text_content())
-                local_time = page.findtext(".//section//time", default="")
+                local_time = page.findtext(".//main//time", default="")
                 self.assertEqual(" ".join(local_time.split()), "Dec 14, 10:33 PM")
 
         contact.tz = False
@@ -6199,8 +6201,8 @@ class TestReleaseReviews(HttpCase):
             patch.object(release_reviews, "call_operation", self._socket),
             patch.object(fields.Datetime, "now", return_value=sent.replace(year=2027, tzinfo=None)),
         ):
-            page = document_fromstring(self.url_open("/release-reviews").content)  # pyright: ignore[reportUnknownMemberType]
-        local_time = page.findtext(".//section//time", default="")
+            page = document_fromstring(self.url_open(f"/release-reviews/{number}").content)  # pyright: ignore[reportUnknownMemberType]
+        local_time = page.findtext(".//main//time", default="")
         self.assertEqual(" ".join(local_time.split()), "Dec 15, 2026, 1:33 AM EST")
 
     def test_a_new_build_replaces_the_only_open_invitation(self) -> None:
@@ -6210,9 +6212,10 @@ class TestReleaseReviews(HttpCase):
         with patch.object(release_reviews, "observe", return_value=reading):
             replacement = release_reviews.prepare_review(self.env, self.product, newer, "Replaces the old invitation")
         self._sign_in(self.client)
-        page = self.url_open("/release-reviews").text  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+        page = self.url_open(f"/release-reviews/{replacement}").text  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
         self.assertIn(f"/release-reviews/{replacement}/accept", page)  # pyright: ignore[reportUnknownArgumentType]
-        self.assertNotIn(f"/release-reviews/{self.number}/accept", page)  # pyright: ignore[reportUnknownArgumentType]
+        old = self.url_open(f"/release-reviews/{self.number}").text  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+        self.assertNotIn(f"/release-reviews/{self.number}/accept", old)  # pyright: ignore[reportUnknownArgumentType]
         with patch.object(release_reviews, "call_operation", self._socket):
             refused = self._post("accept")
         self.assertEqual(refused.status_code, 409)
@@ -6947,7 +6950,7 @@ class TestReleaseReviews(HttpCase):
                     decided=Verdict.COMMITTED,
                 )
                 notice.assert_called_once()
-                page = document_fromstring(self.url_open("/release-reviews").content)  # pyright: ignore[reportUnknownMemberType]
+                page = document_fromstring(self.url_open(f"/release-reviews/{review_number}").content)  # pyright: ignore[reportUnknownMemberType]
                 self.assertIn(f"• {values['reason']}", page.text_content())
                 active = source.model_copy(update={"build": BASELINE, "generation": row.generation, "data_set": "hotfix-data"})
 
@@ -7601,9 +7604,8 @@ class TestReleaseReviews(HttpCase):
         original = fixture.original
         review: ReleaseReview = original["release_review_id"]
         self._sign_in(self.client)
-        page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
-        self.assertIn(str(followup.changes), page.text)
-        self.assertIn(str(review.changes), page.text)
+        for asked in (followup, review):
+            self.assertIn(str(asked.changes), self.url_open(f"/release-reviews/{asked.ids[0]}").text)  # pyright: ignore[reportUnknownMemberType]
         row = self._reject_hotfix(review, fixture.active)
         self.assertEqual((row.build, row["rollback_to_id"], row["rollback_of_id"]), (fixture.target.build, fixture.target, original))
         self.assertIsNone(self.store.release_permission(str(row.generation)))
@@ -7697,7 +7699,7 @@ class TestReleaseReviews(HttpCase):
                 "stands": Stands.CANCELLED,
             }
         )
-        before = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+        before = self.url_open(f"/release-reviews/{review.ids[0]}")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
         self.assertTrue(document_fromstring(before.content).xpath("//form[not(ancestor::dialog)]/button[@value='reject']"))
         with (
             patch.object(release_reviews, "call_operation", self._socket),
@@ -7722,7 +7724,7 @@ class TestReleaseReviews(HttpCase):
             second.write({"cancel_asked_at": False, "release_switch_sent": True})
             after_switch = self._post("reject", number=review.ids[0], reason=reason.replace("\n", "\r\n"))
             self.assertEqual(after_switch.json()["request"], second.id)
-        after = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+        after = self.url_open(f"/release-reviews/{review.ids[0]}")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
         self.assertFalse(document_fromstring(after.content).xpath("//form[not(ancestor::dialog)]/button[@value='reject']"))
 
     def test_second_hotfix_can_follow_an_unreviewed_one_and_keeps_the_accepted_fallback(self) -> None:

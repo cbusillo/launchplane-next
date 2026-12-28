@@ -463,4 +463,4 @@ class SiteUpdate(models.Model):
         if not actionable(review) or not review._is_current():  # pyright: ignore[reportPrivateUsage]
             message = "No longer waiting for a decision."
             raise UserError(message)
-        return {"type": "ir.actions.act_url", "url": f"/release-reviews#review-{review.id}", "target": "self"}
+        return {"type": "ir.actions.act_url", "url": f"/release-reviews/{review.id}/testing", "target": "self"}

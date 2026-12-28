@@ -174,13 +174,13 @@ body:has(.lp_preview_entry, .lp_production_secrets, .lp_release_review) {
         color: var(--lp-strong);
     }
 
+    a:not(.btn) { color: var(--lp-link) !important; }
     .text-body-secondary { color: var(--lp-muted) !important; }
     .form-control, .form-control:focus {
         background: var(--lp-card);
         color: var(--lp-text);
         border-color: var(--lp-border);
     }
-    .lp_box { background: var(--lp-card); }
     .border { border-color: var(--lp-border) !important; }
     .border-primary { border-color: var(--lp-brand) !important; }
 

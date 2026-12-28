@@ -32,6 +32,7 @@ class TestSiteChanges(MergeFixture):
         self.reader = Mock(spec=MergeHost)
         self.reader.open_changes.return_value = [OPENED]
         self.reader.change.return_value = CHANGE
+        self.reader.review_body.return_value = OPENED.body
         for target, value in (
             ("merge_host", Mock(return_value=nullcontext(self.host))),
             ("review_host", Mock(return_value=nullcontext(self.reader))),

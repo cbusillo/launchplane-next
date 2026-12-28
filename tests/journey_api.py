@@ -172,9 +172,8 @@ class JourneyAPI:
         raise TimeoutError("Launchplane did not finish preparing the change review.")
 
     def approve_change(self, review: int, build: str, head: str) -> None:
-        page = f"/change-reviews/{review}"
-        action = f"{page}/approve"
-        values = form(self.client, page, action)
+        action = f"/change-reviews/{review}/approve"
+        values = form(self.client, action, action)
         if values.get("build") != build or values.get("head") != head:
             raise RuntimeError("The Client's preview form did not bind the verified build and head.")
         status, reply = self.post(action, values, client=True)

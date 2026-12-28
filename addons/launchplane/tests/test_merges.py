@@ -87,6 +87,7 @@ class MergeFixture(TransactionCase):
         self.host.commit.return_value = Commit(CANDIDATE, TREE, (BASE, HEAD))
         self.host.preview.return_value = Publication(1, 1, BUILD)
         self.host.merge_base.return_value = BASE
+        self.host.review_body.return_value = ""
         self.host.same_change.return_value = True
         self.host.checks_passed.return_value = True
         self.host.waiting_for_review.return_value = False
@@ -168,7 +169,7 @@ class TestMerges(MergeFixture):
 
     def _read_without_checks(self, change: Change) -> None:
         reader = Mock(spec=MergeHost, identity=FIXTURE)
-        for answer in ("preview", "merge_base", "same_change", "changes_workflows"):
+        for answer in ("preview", "merge_base", "same_change", "changes_workflows", "review_body"):
             setattr(reader, answer, getattr(self.host, answer))
         reader.change.return_value = change
         reader.waiting_for_review.return_value = False
@@ -226,7 +227,7 @@ class TestMerges(MergeFixture):
         other = replace(SOURCE, repository="fixture/shop")
         shop = self.product.copy({"name": "shop", "description": {"publisher": asdict(other)}})
         shop_host = Mock(spec=MergeHost, identity=RepositoryIdentity(repository=other.repository, repository_id=43))
-        for answer in ("change", "preview", "merge_base", "same_change", "changes_workflows"):
+        for answer in ("change", "preview", "merge_base", "same_change", "changes_workflows", "review_body"):
             getattr(shop_host, answer).return_value = getattr(self.host, answer).return_value
         hosts_by_name = {SOURCE.repository: self.host, other.repository: shop_host}
 
@@ -1074,9 +1075,7 @@ class TestPreviewReview(HttpCase):
                 "## Engineering\nInternal checks\n\n[link]: /internal-only"
             )
             page = self._page(path)
-            self.assertEqual(page.findtext(".//h1"), note)
-            listed = self._page("/change-reviews")
-            self.assertEqual([link.text_content().strip() for link in listed.iter("a") if link.get("href") == path], [note])
+            self.assertEqual(page.findtext(".//section//strong"), note)
             number_label = f"Change {CHANGE.number}"
             details = page.find(".//details")
             if details is None:
@@ -1085,7 +1084,6 @@ class TestPreviewReview(HttpCase):
             self.assertIn(number_label, details.text_content())
             details.drop_tree()
             self.assertNotIn(number_label, page.text_content())
-            self.assertNotIn(number_label, listed.text_content())
             self.assertNotIn("Internal summary", page.text_content())
             self.assertNotIn("Internal checks", page.text_content())
             self.assertNotIn("/internal-only", page.text_content())
@@ -1095,7 +1093,7 @@ class TestPreviewReview(HttpCase):
                 f"## Client test notes\n{updated}\n\n1. Open [Orders](/orders).\n2. Add shipping.\n\n```\n## Shipping\n```"
             )
             edited_page = self._page(path)
-            self.assertEqual(edited_page.findtext(".//h1"), updated)
+            self.assertEqual(edited_page.findtext(".//section//strong"), updated)
             edited = edited_page.text_content()
             self.assertIn("/orders", edited)
             self.assertIn("2. Add shipping.", edited)
@@ -1105,14 +1103,11 @@ class TestPreviewReview(HttpCase):
             pull["head"] = {"sha": HEAD}
             pull["body"] = None
             missing = self._page(path)
-            self.assertTrue(missing.findtext(".//section/p"))
             read.side_effect = GitHostError("Host unavailable")
-            unavailable = self._page(path)
-            self.assertNotEqual(missing.findtext(".//section/p"), unavailable.findtext(".//section/p"))
-            for fallback in (missing, unavailable):
-                actions = [form.action for form in fallback.forms]
-                self.assertIn(f"{path}/approve", actions)
-                self.assertIn(f"{path}/decline", actions)
+            for fallback in (missing, self._page(path)):
+                offered = [link.get("href") for link in fallback.iter("a")]
+                self.assertIn(f"{path}/approve", offered)
+                self.assertIn(f"{path}/decline", offered)
 
     def test_the_client_can_withdraw_a_decline_without_approving_the_change(self) -> None:
         login = "preview-undo"
@@ -1151,7 +1146,7 @@ class TestPreviewReview(HttpCase):
         script = self.url_open(path, headers={"Accept": "application/json"})  # pyright: ignore[reportUnknownMemberType]
         self.assertEqual(browser.status_code, 404)
         self.assertTrue(browser.headers["Content-Type"].startswith("text/html"))
-        self.assertIn("/change-reviews", [link.get("href") for link in html.fromstring(browser.content).iter("a")])
+        self.assertIn("/odoo/launchplane-products", [link.get("href") for link in html.fromstring(browser.content).iter("a")])
         self.assertEqual(script.status_code, 404)
         self.assertIn("error", script.json())
 

@@ -13,7 +13,6 @@ from docker.errors import DockerException
 from markupsafe import Markup
 from odoo import api, fields, http, models
 from odoo.exceptions import AccessError
-from odoo.http import request
 from odoo.orm.registry import Registry
 from odoo.orm.utils import SUPERUSER_ID
 from psycopg2 import Error as DatabaseError
@@ -66,7 +65,7 @@ from .backups import (
 )
 from .boundary import process_secrets
 from .client import is_client
-from .controllers import browser_problem, current, has_browser_session, json_response
+from .controllers import current, has_browser_session, json_response, render_answer, unavailable_question
 from .description import goes_offline, product_description, site_or_bot
 from .hosts import default_host_record, lane_host
 from .merges import ReleaseChange, client_note, note_title, read_changes, without_form_words
@@ -1674,8 +1673,8 @@ def client_release_message(reason: JsonValue, actor: JsonValue, *, decision_stat
             "Launchplane": "Still being checked.",
         }.get(actor, "Waiting for us.")
     if decision_status is not None:
-        return "Your answer was not recorded. Go back to Releases."
-    return "Couldn't check this release. Go back to Releases."
+        return "Your answer was not recorded. Open your site and try again."
+    return "Couldn't check this release. Open your site and try again."
 
 
 def linked_release_title(row: ReleaseReview) -> str:
@@ -1819,13 +1818,6 @@ def release_outcome(review: ReleaseReview, move: MoveRequest) -> str:
     return "Replaced by a newer one." if move.stands == Stands.REPLACED else ended_line(review, move)
 
 
-# A rejected urgent fix stops being current once the site goes back. Its answer stays for a day.
-def went_back_lately(review: ReleaseReview, now: datetime) -> bool:
-    decided = review["decided_at"]
-    recent = isinstance(decided, datetime) and now.replace(tzinfo=None) - decided < timedelta(days=1)
-    return bool(review.temporary_hotfix and review.decision == "reject" and recent)
-
-
 def human_name(user: models.BaseModel) -> str:
     if not user or user.id == SUPERUSER_ID or is_seat(user.env(user=user, su=False)):
         return ""
@@ -1855,130 +1847,78 @@ def hotfix_without_fallback(review: ReleaseReview) -> bool:
         return False
 
 
-def render_review(*, number: int | None = None, reply: Reply | None = None, answer: str = "", to: str = "") -> http.Response:
+# `to` is where on their own site a bar sent the Client from. Without one they came from this release's page and go back to it.
+def render_review(number: int, *, reply: Reply | None = None, answer: str = "", to: str | None = None) -> http.Response:
     browser_session()
-    answer = answer if answer in ANSWERS else ""
-    reviews = review_for(current.env, number) if number is not None else client_reviews(current.env)
-    body = reply.body if reply and isinstance(reply.body, dict) else {}
-    now = datetime.now(UTC)
-    shown = [
-        row
-        for row in reviews
-        if answer or (number is not None and row.decision) or row._is_current() or went_back_lately(row, now)  # pyright: ignore[reportPrivateUsage]
-    ]
-    pending = [row for row in shown if not row.decision]
-    contact = product_report_link(pending[0]["product_id"]) if pending and body.get("incident_reported") is True else ""
-    release_now_times = releases_to_bring_forward(reviews, current.env.uid, now.replace(tzinfo=None))
-    shown.extend(row for row in reviews if row.id in release_now_times and row not in shown)
-    schedules = {row.id: release_schedule(row, now) for row in pending}
-    # The answer itself reads the servers before it counts.
-    readiness = {} if contact else {row.id: review_wait(row, current.env) or {} for row in pending}
-    refusals = {
-        number: client_release_message(reading.get("error"), reading.get("next_actor")) for number, reading in readiness.items()
-    }
-    release_times: dict[int, str] = {}
-    for row in pending:
-        at = schedules[row.id]
-        if at is not None and at > now:
-            release_times[row.ids[0]] = client_time(row["client_id"], at)
-    early = {
-        row.id
-        for row in pending
-        if not row.temporary_hotfix
-        and (row.id in release_times or (row["client_id"]["launchplane_release_calendar_id"] and schedules[row.id] is None))
-    }
-    if answer == "release_now" and number not in early | release_now_times.keys():
-        answer = "accept"
     from .client_bar import can_answer_on_testing, way_back
     from .rollback import can_retry_rejection
 
-    decided = {row.id: decision_request(row) for row in shown if row.decision}
-    context = {
-        "reviews": shown,
+    env, now = current.env, datetime.now(UTC)
+    row, answer = review_for(env, number), answer if answer in ANSWERS else ""
+    body = reply.body if reply and isinstance(reply.body, dict) else {}
+    pending, product, client = not row.decision, row["product_id"], row["client_id"]
+    page = f"/release-reviews/{number}"
+    contact = product_report_link(product) if pending and body.get("incident_reported") is True else ""
+    sooner_at = releases_to_bring_forward(row, env.uid, now.replace(tzinfo=None)).get(number)
+    schedule = release_schedule(row, now) if pending else None
+    # The answer itself reads the servers before it counts.
+    readiness = (review_wait(row, env) or {}) if pending and not contact else {}
+    refusal = client_release_message(readiness.get("error"), readiness.get("next_actor"))
+    reject_refusal = client_release_message(row._refusal(accepting=False), None) if pending else ""  # pyright: ignore[reportPrivateUsage]
+    release_time = client_time(client, schedule) if schedule and schedule > now else ""
+    has_hours = bool(client["launchplane_release_calendar_id"])
+    early = pending and not row.temporary_hotfix and bool(release_time or (has_hours and schedule is None))
+    if answer == "release_now" and not (early or sooner_at):
+        answer = "accept"
+    move = decision_request(row) if row.decision else records(env, MoveRequest).browse()
+    note, adoption = release_note(row), row.sudo()["adoption"]
+    moving = Adoption.model_validate(adoption).pause_seconds if adoption and "pause_seconds" in adoption else None
+    can_refresh = row["baseline_id"] and not row.temporary_hotfix and RequestStore.description(product.sudo()).odoo
+    values = {
+        "row": row,
+        "site": product,
+        "path": page,
         "answer": answer,
         "to": to,
-        "kept": f"?{urlencode({'to': to})}" if to else "",
-        "back": way_back(shown[0], to) if answer and shown else "",
-        "answered": reply is not None and reply.status < HTTPStatus.BAD_REQUEST,
-        "on_testing": {row.id for row in pending if can_answer_on_testing(row)},
+        "kept": "" if to is None else f"?{urlencode({'to': to})}",
+        "back": page if to is None else way_back(row, to),
+        "recorded": reply is not None and reply.status < HTTPStatus.BAD_REQUEST,
+        "on_testing": pending and can_answer_on_testing(row),
         "early": early,
-        "changes": {row.ids[0]: bullets(f"{note.title}\n{note.summary}") for row in shown if (note := release_note(row))},
-        "adoption_pauses": {
-            row.id: round(Adoption.model_validate(raw).pause_seconds, 1)
-            for row in shown
-            if (raw := row.sudo()["adoption"]) and "pause_seconds" in raw
-        },
-        "requesters": {row.ids[0]: human_name(row["asked_by_id"]) for row in shown},
-        "senders": {row.ids[0]: human_name(row["relayed_by_id"]) for row in shown},
+        "changes": bullets(f"{note.title}\n{note.summary}"),
+        "moving": round(moving, 1) if moving is not None else None,
+        "requester": human_name(row["asked_by_id"]),
+        "sender": human_name(row["relayed_by_id"]),
         "client_time": client_time,
         "error": REJECTION_OUTAGE_MESSAGE
         if contact
         else client_release_message(body.get("error"), body.get("next_actor"), decision_status=reply.status if reply else None),
         "contact": contact,
-        "requests": {number: move.id for number, move in decided.items()},
-        "retry_rejections": {row.id for row in shown if can_retry_rejection(row, current.env.uid)},
-        "hotfixes_without_fallback": {row.id for row in pending if row.temporary_hotfix and hotfix_without_fallback(row)},
-        "hotfix_without_fallback_note": HOTFIX_WITHOUT_FALLBACK,
-        "undo_rejections": {row.id for row in shown if can_undo_rejection(row, current.env.uid)},
-        "refusals": refusals,
-        "reject_refusals": {
-            row.id: client_release_message(row._refusal(accepting=False), None)  # pyright: ignore[reportPrivateUsage]
-            for row in pending
-        },
-        "release_schedules": schedules,
-        "release_times": release_times,
-        "release_now_times": release_now_times,
-        "refresh_checks": {
-            row.id: checked_at(row)
-            for row in shown
-            if row["baseline_id"] and not row.temporary_hotfix and RequestStore.description(row["product_id"].sudo()).odoo
-        },
-        "release_pauses": {row.id: row._last_release_pause() for row in shown},  # pyright: ignore[reportPrivateUsage]
-        "outcomes": {
-            row.id: release_outcome(row, decided[row.id]) for row in shown if row.decision and row.id not in release_now_times
-        },
-        "under_way": any(
-            move.stands in (Stands.WAITING, Stands.WORKING) and not waits_for_release_window(move) for move in decided.values()
-        ),
-        "offline_lines": {row.id: offline_line(row) for row in shown},
-        "bots": {row.id for row in shown if site_or_bot(row["product_id"]) == "bot"},
-        "with_data": {row.id for row in shown if product_description(row["product_id"].sudo()["description"]).database},
-        "review_limit": REVIEW_LIMIT,
+        "scheduled": move.id,
+        "can_retry": can_retry_rejection(row, env.uid),
+        "can_undo": can_undo_rejection(row, env.uid),
+        "no_fallback": HOTFIX_WITHOUT_FALLBACK if pending and row.temporary_hotfix and hotfix_without_fallback(row) else "",
+        "refusal": refusal,
+        "reject_refusal": reject_refusal,
+        "has_hours": has_hours,
+        "schedule": schedule,
+        "release_time": release_time,
+        "sooner_at": sooner_at,
+        "tested_at": checked_at(row) if can_refresh else None,
+        "pause": row._last_release_pause(),  # pyright: ignore[reportPrivateUsage]
+        "outcome": release_outcome(row, move) if row.decision and not sooner_at else "",
+        "under_way": move.stands in (Stands.WAITING, Stands.WORKING) and not waits_for_release_window(move),
+        "offline_line": offline_line(row),
+        "is_bot": site_or_bot(product) == "bot",
+        "with_data": bool(product_description(product.sudo()["description"]).database),
+        "limit": REVIEW_LIMIT,
     }
-    page = "launchplane.release_window" if answer else "launchplane.release_review_page"
-    response = request.render(page, context, status=reply.status if reply else 200)  # pyright: ignore[reportUnknownMemberType]
-    response.headers["Cache-Control"] = "no-store"
-    # A Testing site shares the Client's browser, so it must not be able to lay its own page over these buttons.
-    response.headers["X-Frame-Options"] = "DENY"
-    return response
-
-
-def unavailable_release() -> http.Response:
-    return browser_problem(
-        "No release here",
-        "",
-        HTTPStatus.NOT_FOUND,
-        link="/release-reviews",
-        label="Releases",
-    )
+    return render_answer("release_card" if answer else "release_page", values, reply.status if reply else HTTPStatus.OK)
 
 
 class ReleaseReviews(http.Controller):
-    @http.route("/release-reviews", type="http", auth="user", methods=["GET"])
-    def review(self) -> http.Response:
-        try:
-            return render_review()
-        except Forbidden, AccessError:
-            return browser_problem(
-                "Releases",
-                "Sign in with the account that reviews this site.",
-                HTTPStatus.FORBIDDEN,
-                link="/web/login",
-                label="Sign in",
-            )
-
     @http.route("/release-reviews/<int:number>/decision", type="http", auth="user", methods=["POST"], csrf=True)
-    def decision(self, number: int, window: str = "", to: str = "", **values: JsonValue) -> http.Response:
+    def decision(self, number: int, window: str = "", to: str | None = None, **values: JsonValue) -> http.Response:
         browser_session()
         try:
             reply = call_operation(current.env, "release_decision", values | {"number": number}, seconds=45)
@@ -1986,17 +1926,17 @@ class ReleaseReviews(http.Controller):
             reply = Reply(status=503, body={"error": DECISION_UNAVAILABLE})
         body = reply.body if isinstance(reply.body, dict) else {}
         if "application/json" not in current.httprequest.headers.get("Accept", ""):
-            if body.get("reopened") is True:
-                return request.redirect("/release-reviews", code=303)  # pyright: ignore[reportUnknownMemberType]
             current.env.cr.rollback()
             from .client_bar import way_back
 
             try:
-                if reply.status < HTTPStatus.BAD_REQUEST and (back := way_back(review_for(current.env, number), to)):
+                review = review_for(current.env, number)
+                back = way_back(review, to) if to is not None else f"/release-reviews/{body.get('review', number)}"
+                if reply.status < HTTPStatus.BAD_REQUEST and back:
                     return http.Response(status=HTTPStatus.SEE_OTHER, headers={"Location": back, "Cache-Control": "no-store"})
-                return render_review(number=number, reply=reply, answer=window, to=to)
+                return render_review(number, reply=reply, answer=window, to=to)
             except NotFound:
-                return unavailable_release()
+                return unavailable_question()
         response = json_response(body, HTTPStatus(reply.status))
         if reply.location:
             response.headers["Location"] = reply.location

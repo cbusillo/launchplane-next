@@ -16,7 +16,7 @@ from launchplane.public_check import Outcome, lane_public_host
 from launchplane.record import Stands
 
 from .backup_work import never_switched
-from .controllers import allow_reader, current, json_response
+from .controllers import allow_reader, current, json_response, unavailable_question
 from .home import fresh_observation, latest_public_checks, production_targets, same_target
 from .release_reviews import (
     ANSWERS,
@@ -26,7 +26,6 @@ from .release_reviews import (
     own_origin,
     render_review,
     review_for,
-    unavailable_release,
     waits_for_us,
 )
 from .release_start import is_unchanged
@@ -184,12 +183,12 @@ class ClientBar(http.Controller):
         auth="user",
         methods=["GET"],
     )
-    def window(self, number: int, answer: str = "", to: str = "") -> http.Response:
+    def window(self, number: int, answer: str = "", to: str | None = None) -> http.Response:
         browser_session()
         try:
-            return render_review(number=number, answer=answer, to=to)
+            return render_review(number, answer=answer, to=to)
         except NotFound:
-            return unavailable_release()
+            return unavailable_question()
 
     @http.route("/release-reviews/<int:number>/testing", type="http", auth="user", methods=["GET"])
     def open_testing(self, number: int) -> http.Response:
@@ -197,7 +196,7 @@ class ClientBar(http.Controller):
         try:
             review = review_for(current.env, number)
         except NotFound:
-            return unavailable_release()
+            return unavailable_question()
         latest = current_review(review, review["product_id"], review["client_id"])
         # A refresh of Testing asks again about the same build, and the email still leads here.
         if latest != review and latest.build == review.build:
