@@ -76,6 +76,7 @@ def app_client(repository: str | None, access: Access) -> GitHub[AppInstallation
         "merge": {
             "contents": "write",
             "pull_requests": "write",
+            "workflows": "write",
             "actions": "read",
             "administration": "read",
             "checks": "read",
@@ -1003,9 +1004,6 @@ class MergeHost:
         return {
             name: (before.get(name), after.get(name)) for name in before.keys() | after.keys() if before.get(name) != after.get(name)
         }
-
-    def changes_workflows(self, base: str, head: str) -> bool:
-        return any(name.startswith(".github/workflows/") for name in self.contribution(base, head))
 
     def lines(self, sha: str) -> list[bytes]:
         blob = self.read(f"{self.path}/git/blobs/{sha}")

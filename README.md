@@ -332,7 +332,19 @@ Between rehearsals, Data Sets still lists the retained data. When the assigned h
 
 When the product is ready for real use, the Director sets **Stage** to **Going live** and requests the tested build through the same testing move. That release needs the Client's acceptance of the exact build even if it already serves the Prelaunch site.
 
-Recovery from a failed First live switch can reopen the earlier Prelaunch site. The product stays in Going live until a production switch succeeds.
+Recovery from a failed First live switch can reopen the earlier Prelaunch site. The product stays in Going live until a production switch succeeds, unless the Director picks another stage.
+
+The Director can put a wrong **Stage** right from the same place. Picking a stage releases nothing by itself. A release starts only when its acceptance fits the stage:
+
+| Accepted while the site was | Can start while it is |
+| --- | --- |
+| Prelaunch, by standing acceptance | Prelaunch |
+| Going live | Going live or Live |
+| Live | Live |
+
+A waiting release goes ahead as accepted if the stage is put back before its turn. If its turn comes first, it ends without changing the site, and the build has to be requested again. A takeover and a hotfix need Live. A rollback follows the table for the release it returns to. If a release that already switched stops because of the stage, put the stage back and choose **Try again**.
+
+Setting **Live** straight from Prelaunch doesn't open the site to search engines or its Live connections. To do that, set **Going live** and release the build that is already there.
 
 To roll back to an earlier Prelaunch release before going live, finish canceling any pending Client release and have the Director set **Stage** back to **Prelaunch**. A committed Client release keeps the Client acceptance requirement.
 
@@ -439,7 +451,7 @@ Launchplane uses Gitleaks to check every question, every message on a question, 
 - **Web part and background service:** a lane instance has a web part, which answers visitors at the lane's web address, and may have a background service, which does the work that runs by itself, such as scheduled tasks and outgoing mail. Only one background service of a lane runs at a time. Always written in full, never as "service" alone.
 - **Active:** the lane instance a web address currently sends visitors to.
 - **Maintenance:** a lane is in maintenance when its web address shows the back soon page and its serving data is closed to writes. A release enters maintenance before copying the data and leaves it after the candidate or the original is checked and ready.
-- **Live:** the Director declares that the Client uses production for real business by registering a product already in use or by requesting its [first live release](#go-live). In the second case the product becomes Live only when that release succeeds. Registration defaults to Live. The production lane of a Live product is a Live site and is never disposable.
+- **Live:** the Director declares that the Client uses production for real business by registering a product already in use, by setting **Stage** to **Live**, or by requesting its [first live release](#go-live). In the last case the product becomes Live only when that release succeeds. Registration defaults to Live. The production lane of a Live product is a Live site and is never disposable.
 - **Prelaunch:** before real use, only the Director can set **Stage** to **Prelaunch**. A committed Client release keeps the Client acceptance requirement.
 - **Preview approval:** the Client confirms that the change delivers what they asked for. Launchplane checks that the click matches the serving preview and records the pull request, commit and build the Client saw. Approval holds when the default branch moves if the change's own diff stays the same. Any edit to that diff requires another [review](docs/odoo.md#merge-a-change). A decline never counts as approval.
 - **Acceptance:** the decision to ship one exact build. A retry of that release can reuse its acceptance.

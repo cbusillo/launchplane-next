@@ -1,6 +1,5 @@
 import logging
 import os
-import signal
 import sys
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
@@ -29,6 +28,8 @@ _logger = logging.getLogger(__name__)
 admitting = ContextVar("admitting", default="")
 working = ContextVar("working", default="")
 delayed = ContextVar("delayed", default=False)
+# The worker is its container's first process, and Linux ignores a kill that process sends itself.
+CRASHED = 137
 
 
 def track_lane(admit: Callable[..., Any], scope: ContextVar[str]) -> Callable[..., Any]:
@@ -166,7 +167,7 @@ def crash_on_request(carry: Callable[..., Any]) -> Callable[..., Any]:
     @wraps(carry)
     def carried(lanes: Any, request: Any, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
         if (HOLDS / f"crash-on-{request.id}").exists():
-            os.kill(os.getpid(), signal.SIGKILL)
+            os._exit(CRASHED)
         return carry(lanes, request, *args, **kwargs)
 
     return carried
