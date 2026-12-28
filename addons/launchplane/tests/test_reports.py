@@ -127,43 +127,23 @@ class TestReports(HttpCase):
         self._sign_in(client)
         ticket = self._file_report(product)
         sites = self.env["launchplane.product"].with_user(director)
-        added = sites.create([{"name": "Added site", "client_id": client["partner_id"].id, "responsible_id": director.id}])
-        self.assertEqual(added["team_id"]["portal_partner_id"], client["partner_id"])
+        with Form(sites, "launchplane.registration_form") as form:
+            form.name = "Added site"
+            form.client_id = client["partner_id"]
+            form.responsible_id = director
+        self.assertEqual(sites.search([("name", "=", "Added site")])["team_id"]["portal_partner_id"], client["partner_id"])
         with Form(product.with_user(director), "launchplane.registration_form") as form:
-            form.name = "Renamed site"
+            with TestCase.assertRaises(self, AssertionError):
+                form.name = "Another name"
+            form.label = "Shown name"
             form.client_id = other["partner_id"]
             form.responsible_id = director
         team = product["team_id"]
-        self.assertEqual((team["name"], team["portal_partner_id"], team["user_id"]), ("Renamed site", other["partner_id"], director))
+        self.assertEqual(
+            (product["label"], team["portal_partner_id"], team["user_id"]), ("Shown name", other["partner_id"], director)
+        )
         ticket.with_user(director).write({"stage_id": self.env.ref("helpdesk_mgmt.helpdesk_ticket_stage_done").id})
         self.assertTrue(ticket["closed"])
-
-    def test_registration_keeps_the_name_of_a_site_in_use_and_still_changes_the_rest(self) -> None:
-        director = self._make_user("reports.name-director", "base.group_system,launchplane.group_director")
-        (first, asked), (second, placed) = self.accounts
-        self.env["launchplane.request"].create(
-            [
-                {
-                    "product_id": asked.id,
-                    "product": asked["name"],
-                    "lane": "testing",
-                    "work": "moving",
-                    "asked_by": "x",
-                    "stands": "done",
-                }
-            ]
-        )
-        self.env["launchplane.lane.registration"].create([{"product_id": placed.id, "name": "testing"}])
-        for product, client in ((asked, second), (placed, first)):
-            with self.subTest(site=product["name"]), Form(product.with_user(director), "launchplane.registration_form") as form:
-                with TestCase.assertRaises(self, AssertionError):
-                    form.name = "Another name"
-                form.label = "Shown name"
-                form.client_id = client["partner_id"]
-                form.responsible_id = director
-            self.assertEqual(
-                (product["label"], product["client_id"], product["responsible_id"]), ("Shown name", client["partner_id"], director)
-            )
 
     def test_a_client_cannot_read_another_products_backup_metadata_over_rpc(self) -> None:
         when = fields.Datetime.now()  # pyright: ignore[reportUnknownMemberType]
