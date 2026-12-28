@@ -98,6 +98,27 @@ class TestSeats(HttpCase):
             f"/json/2/{model}/{method}", headers=headers or self.headers, json=args, method="POST"
         )
 
+    def test_a_seats_key_asks_only_the_client_of_a_product_it_holds(self) -> None:
+        client = self.env["res.partner"].create({"name": "Client"})
+        repository = {"repository": "owner/seat", "workflow": ".github/workflows/build.yml", "image": "example.com/seat"}
+        for product in (self.first, self.second):
+            product.write({"client_id": client.id, "description": {"publisher": repository}})
+        for name, headers, body, status in (
+            ("sample-one", self.headers, {"head": "a" * 40}, HTTPStatus.ACCEPTED),
+            ("sample-one", self.headers, {"head": "main"}, HTTPStatus.UNPROCESSABLE_ENTITY),
+            ("sample-two", self.headers, {"head": "a" * 40}, HTTPStatus.FORBIDDEN),
+            ("sample-one", self.empty_headers, {"head": "a" * 40}, HTTPStatus.FORBIDDEN),
+            ("sample-one", {}, {"head": "a" * 40}, HTTPStatus.UNAUTHORIZED),
+        ):
+            answer = self.url_open(  # pyright: ignore[reportUnknownMemberType]
+                f"/lanes/{name}/changes/7/ask", headers=headers, json=body, method="POST"
+            )
+            self.assertEqual(answer.status_code, status, answer.text)
+        ask = self.env["launchplane.client.ask"].search([]).ensure_one()
+        self.assertEqual((ask["product_id"], ask["actor_id"], ask["change"]), (self.first, self.seat, 7))
+        shown = self.url_open("/lanes/sample-one/changes/7/ask", headers=self.headers).json()  # pyright: ignore[reportUnknownMemberType]
+        self.assertEqual((shown["did"], shown["next_actor"], shown["head"]), ("Not asked yet", "Launchplane", "a" * 40))
+
     def test_one_key_reads_only_the_seats_products_and_related_records(self) -> None:
         held, outside = (self._related(product) for product in (self.first, self.second))
         for model, hidden in outside.items():

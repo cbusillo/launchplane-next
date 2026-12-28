@@ -11,13 +11,14 @@ from launchplane.docker_answers import LANE_LABEL, PRODUCT_LABEL, ContainerHostE
 from launchplane.instance import web_address_of
 from launchplane.product import ProductError
 from launchplane.proxy import ProxyError, TraefikProxy
+from launchplane.record import SITE_ARCHIVED
 from launchplane.secret_boundary import JsonValue
 
 from .boundary import process_secrets
 from .hosts import Host, HostRecord, default_host_record, host_connection, lane_host
 from .operations import Reply
 from .people import can_work_on, is_seat, visible_products
-from .reports import LIVE, Product
+from .reports import ARCHIVED_TOO, LIVE, Product, product_named
 from .requests import LaneRegistration, MoveRequest, is_routine_lane, records
 from .store import RequestStore, active_lane_request_domain, lock_lane, try_lane_turn, writer_hosts
 
@@ -47,9 +48,11 @@ def placement(env: api.Environment, arguments: dict[str, JsonValue]) -> Reply:
     if not is_routine_lane(lane):
         return Reply(status=422, body={"error": "Only testing and numbered preview lanes can change hosts."})
 
-    product = records(env, Product).search([("name" if isinstance(subject, str) else "id", "=", subject)], limit=1)
+    product = product_named(env, subject) if isinstance(subject, str) else records(env, Product).browse(subject).exists()
     if not product or not can_work_on(env, product.ids[0]):
         return Reply(status=403, body={"error": "This account cannot assign a host for that product."})
+    if not product.active:
+        return Reply(status=409, body={"error": SITE_ARCHIVED})
     name = str(product.name)
     if is_control(name, lane):
         return Reply(status=422, body={"error": "Launchplane's own lanes use its release path."})
@@ -151,4 +154,7 @@ def agent_host_is_live(env: api.Environment, destination: HostRecord, host: Cont
         if PRODUCT_LABEL in part.labels and part.labels.get(LANE_LABEL) == "production"
     }
     products = records(env(su=True), Product)
-    return bool(production and products.search_count([("name", "in", sorted(production)), ("production_use", "=", LIVE)], limit=1))
+    return bool(
+        production
+        and products.search_count([("name", "in", sorted(production)), ("production_use", "=", LIVE), ARCHIVED_TOO], limit=1)
+    )
