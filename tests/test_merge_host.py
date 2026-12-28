@@ -381,7 +381,7 @@ def answer_checks(
         ("APPROVED", 0, [], ["owner"], False),
         ("REVIEW_REQUIRED", 0, [], [], True),
         ("CHANGES_REQUESTED", 0, [], [], True),
-        (None, 1, ["Requested"], [], True),
+        (None, 1, [], [], True),
         (None, 0, ["Requested"], ["owner"], False),
         (None, 0, ["Requested"], [], True),
         (None, 0, ["Requested"], ["someone-else"], True),

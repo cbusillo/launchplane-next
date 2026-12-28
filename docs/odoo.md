@@ -106,7 +106,7 @@ For artifact lookups, previews and event intake, mount the existing GitHub App i
 
 ### Ask a Client about a change
 
-Open `/products/changes`, enter the product and change number, and choose **Ask Client**. This works on production for every registered product with a publisher and a separate Client. Launchplane reads the change with its read-only GitHub App and takes the repository from the product's description. That App can't read the tests of a change that is behind the default branch, so the worker reads them with the merge App below. Without that App, update the change before asking. A change that edits files in `.github/workflows` is refused before the Client is asked, because Launchplane isn't allowed to merge it. If the repository was renamed, correct the publisher first.
+Open `/products/changes`, enter the product and change number, and choose **Ask Client**. This works on production for every registered product with a publisher and a separate Client. Launchplane reads the change with its read-only GitHub App and takes the repository from the product's description. That App can't read a change's checks, so the worker reads them with the merge App below when the change is behind the default branch or GitHub calls it blocked. Without that App, updating the change helps only if it is just behind. A change that edits files in `.github/workflows` is refused before the Client is asked, because Launchplane isn't allowed to merge it. If the repository was renamed, correct the publisher first.
 
 ### Merge a change
 
