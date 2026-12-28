@@ -30,6 +30,25 @@ class TestObservationViews(TransactionCase):
                     model.search_count([])
                     read.assert_called_once()
 
+    def test_only_a_clients_activity_rows_stay_closed(self) -> None:
+        client = self.env["res.users"].create(
+            {
+                "name": "Rows",
+                "login": "rows-client",
+                "group_ids": [fields.Command.set(self.env.ref("launchplane.group_client").ids)],
+            }
+        )
+        form = self.env.ref("launchplane.product_form").id
+
+        def closed(user: models.BaseModel) -> bool:
+            sent = cast(Any, self.env["launchplane.product"].with_user(user)).get_views([(form, "form")])
+            rows = etree.fromstring(sent["views"]["form"]["arch"]).xpath("//field[@name='site_updates']/*")
+            return bool(rows) and all(row.get("no_open") == "1" or row.get("can_open") == "0" for row in rows)
+
+        # Odoo remembers the form it built last, so neither may get the other's.
+        admin = self.env.ref("base.user_admin")
+        self.assertEqual([closed(user) for user in (client, admin, client, admin)], [True, False, True, False])
+
     def test_a_site_page_opens_for_people_who_are_not_administrators(self) -> None:
         for group in ("launchplane.group_client", "launchplane.group_staff"):
             user = self.env["res.users"].create(

@@ -1,7 +1,8 @@
 from http import HTTPStatus
 from typing import Any, ClassVar, cast
 
-from odoo import fields, models
+from lxml.etree import _Element as Element  # pyright: ignore[reportPrivateUsage]
+from odoo import api, fields, models
 from odoo.exceptions import RedirectWarning, UserError
 from odoo.http import request
 from odoo.tools import SQL
@@ -9,6 +10,7 @@ from odoo.tools import SQL
 from launchplane.record import Stands
 from launchplane.secret_boundary import JsonValue
 
+from .client import is_client
 from .client_bar import accepted_stage, can_look_on_testing
 from .controllers import question_path
 from .merges import (
@@ -336,6 +338,26 @@ class AskedSite(models.Model):
             site.site_answers = questions.search([("id", "in", answered)])
             several = f"{len(waiting)} questions" if waiting else False
             site.site_waits = site.site_waiting.headline if len(waiting) == 1 else several
+
+    # A row under Activity opens the request behind it, which is nothing a Client can use.
+    @api.model
+    def _get_view(self, view_id: int | None = None, view_type: str = "form", **options: object) -> tuple[Element, models.Model]:
+        # noinspection PyUnresolvedReferences
+        architecture, view = cast(
+            tuple[Element, models.Model],
+            super()._get_view(view_id, view_type, **options),  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+        )
+        if is_client(self.env):
+            for rows in architecture.iterfind(".//field[@name='site_updates']/*"):
+                rows.set(*(("no_open", "1") if rows.tag == "list" else ("can_open", "0")))
+        return architecture, view
+
+    # Odoo keeps one copy of a form for everybody with the same key.
+    @api.model
+    def _get_view_cache_key(self, view_id: int | None = None, view_type: str = "form", **options: object) -> tuple[object, ...]:
+        # noinspection PyUnresolvedReferences
+        key = super()._get_view_cache_key(view_id, view_type, **options)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
+        return (*cast(tuple[object, ...], key), is_client(self.env))
 
     def action_new_ticket(self) -> dict[str, Any]:
         self.ensure_one()
