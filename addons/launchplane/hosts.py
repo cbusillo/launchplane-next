@@ -18,6 +18,7 @@ from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import ContainerHostError
 from launchplane.guest_backup import GuestBackup, GuestBackupError, GuestBinding
 from launchplane.host_secrets import HostSecrets
+from launchplane.instance import PREVIEW
 
 from .people import visible_products
 
@@ -229,10 +230,16 @@ def waiting_hosts(env: api.Environment, started: set[int | None], warned: set[in
     return pending
 
 
+def assigned_host(product: models.BaseModel, lane: str) -> HostRecord:
+    product = product.sudo()
+    registrations = product.env["launchplane.lane.registration"]
+    registration = registrations.search([("product_id", "=", product.id), ("name", "=", lane)], limit=1)
+    if PREVIEW.fullmatch(lane) and not registration["host_id"]:
+        return assigned_host(product, "testing") or product["host_id"]
+    return registration["host_id"] if registration else product["host_id"]
+
+
 def lane_host(env: api.Environment, product: str, lane: str) -> Host | None:
     registered = env["launchplane.product"].sudo().search([("name", "=", product)], limit=1)
-    registration = (
-        env["launchplane.lane.registration"].sudo().search([("product_id", "=", registered.id), ("name", "=", lane)], limit=1)
-    )
-    host: HostRecord = registration["host_id"] if registration else registered["host_id"]
+    host = assigned_host(registered, lane)
     return host_connection(host) if host else default_host(env)
