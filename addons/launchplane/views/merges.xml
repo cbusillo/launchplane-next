@@ -13,47 +13,6 @@
         <field name="operation">r</field>
         <field name="domain" eval="&quot;[('id', 'in', [%d, %d, %d, %d])]&quot; % (ref('menu_launchplane'), ref('menu_products'), ref('menu_release_reviews'), ref('menu_change_reviews'))"/>
     </record>
-    <template id="merge_change" name="Merge a change">
-        <t t-call="portal.portal_layout">
-            <div class="container py-4">
-                <h1 t-if="not change">Merge a change</h1>
-                <h1 t-else="">Change <t t-out="change"/></h1>
-                <form t-if="not change" method="get" action="/products/changes">
-                    <label for="product">Product</label>
-                    <input id="product" name="product" t-att-value="product" required="required"/>
-                    <label for="number">Change</label>
-                    <input id="number" name="number" type="number" min="1" required="required"/>
-                    <button class="btn btn-primary" type="submit">Open</button>
-                </form>
-                <t t-if="result">
-                    <p t-if="result.title" t-out="result.title"/>
-                    <p><strong t-out="result.reason"/><t t-if="result.next_actor"> · <t t-out="result.next_actor"/></t></p>
-                    <form t-if="result.outcome == 'ready'" method="post"
-                          t-attf-action="/products/#{product}/changes/#{change}/merge">
-                        <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
-                        <input type="hidden" name="head" t-att-value="result.head"/>
-                        <input type="hidden" name="screen" value="1"/>
-                        <label t-if="not result.review" for="reason">Internal reason</label>
-                        <textarea t-if="not result.review" id="reason" name="reason" class="form-control" required="required" maxlength="2000"/>
-                        <button class="btn btn-primary mt-2" type="submit">Merge</button>
-                    </form>
-                    <form t-if="result.outcome not in ('ready', 'approved', 'merged', 'already_merged')" method="post"
-                          t-attf-action="/products/#{product}/changes/#{change}/review">
-                        <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
-                        <input type="hidden" name="screen" value="1"/>
-                        <button class="btn btn-primary mt-2" type="submit">Ask Client</button>
-                    </form>
-                    <a t-if="result.outcome == 'client_review'" t-attf-href="/change-reviews/#{result.review}">Client page</a>
-                    <details t-if="result.head or result.landed">
-                        <summary>Details</summary>
-                        <p t-if="result.head" t-out="result.head"/>
-                        <p t-if="result.landed" t-out="result.landed"/>
-                    </details>
-                    <a t-attf-href="/products/#{product}/changes/#{change}">Refresh</a>
-                </t>
-            </div>
-        </t>
-    </template>
     <template id="client_problem" name="Page unavailable">
         <t t-call="portal.portal_layout">
             <main class="container py-4">

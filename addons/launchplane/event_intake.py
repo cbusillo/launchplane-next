@@ -144,6 +144,10 @@ def pending_wakes(registry: Registry) -> list[Wake]:
         return [Wake(str(row.repository), int(row.repository_number), str(row.version)) for row in due]
 
 
+def wake_reason(env: api.Environment, repository: str) -> str:
+    return str(records(env(su=True), SourceWake).search([("repository", "=", repository)], limit=1).reason or "")
+
+
 def oldest_wake(env: api.Environment) -> datetime | None:
     found = records(env, SourceWake).sudo().search([("reason", "!=", SLEEPING_PREVIEW)], order="create_date, id", limit=1)
     return found["create_date"] if found else None
@@ -398,6 +402,7 @@ def run_testing_updates(registry: Registry, stopped: Event) -> None:
 
 
 def run_housekeeping(registry: Registry, stopped: Event) -> None:
+    from .client_asks import continue_asks
     from .client_email import send_waiting_emails
     from .home import report_check_gaps
     from .preview_idle import CommentReceipts, refresh_idle_previews
@@ -414,6 +419,8 @@ def run_housekeeping(registry: Registry, stopped: Event) -> None:
             refresh_idle_previews(registry, stopped, published)
             prune_snapshots(registry, stopped, finished)
             clear_recovered_rejections(registry, stopped)
+            # These wait for GitHub and the preview's server, so they come after the other chores.
+            continue_asks(registry, stopped)
         except OperationalError:
             _logger.warning("Could not read housekeeping records. The lane worker will retry.")
         stopped.wait(WAKE_INTERVAL)

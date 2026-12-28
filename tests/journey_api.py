@@ -153,9 +153,8 @@ class JourneyAPI:
         raise TimeoutError("The version did not pass on fresh data in time for its review.")
 
     def prepare_change(self, product: str, number: int) -> int:
-        page = f"/products/{product}/changes/{number}"
-        action = f"{page}/review"
-        values = form(self.operator, page, action)
+        action = f"/products/{product}/changes/{number}/review"
+        values = {"csrf_token": self.csrf()}
         deadline = monotonic() + 300
         while monotonic() < deadline:
             status, reply = self.post(action, values)
