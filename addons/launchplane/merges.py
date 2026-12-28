@@ -47,10 +47,10 @@ from .controllers import current, json_response, open_question
 from .event_intake import keep_wake, wake_reason
 from .operations import OperationsUnavailable, Reply, call_operation
 from .people import can_work_on, has_group, is_director_client, is_seat, visible_products
-from .preview_idle import PreviewReading, describe_preview, pending_idle_pause, queue_wake
+from .preview_idle import PreviewReading, describe_preview, is_idle_pause, pending_idle_pause, queue_wake
 from .reports import PRELAUNCH, Product
 from .requests import MoveRequest, records
-from .store import RequestStore, check_preview_limit, last_lane_request, preview_update_failed
+from .store import ROOM_WAIT, RequestStore, last_lane_request, preview_update_failed, waits_for_room
 
 _logger = logging.getLogger(__name__)
 MERGE_SETTLE_WAIT = timedelta(seconds=30)
@@ -409,18 +409,17 @@ def request_preview(
     if pending_idle_pause(env, row.ids[0], lane):
         return waiting("The preview is finishing its pause.", "Preview worker")
     last = last_lane_request(env, row.ids[0], lane)
-    if pending and pending.started:
+    # A preview that fell asleep while the Client waited to be asked has to be woken again.
+    if pending and pending.started and not (paused and is_idle_pause(last)):
         return follow_start(env, source, publication, pending, last, lane)
     if paused:
         queue_wake(env, row, lane)
     # A source event never repeats a start someone cancelled. A press does.
     if last.stands == Stands.CANCELLED and starts_build(last, publication):
-        check_preview_limit(env(su=True), row, lane)
         return waiting(PREVIEW_CANCELLED) if pending else restart_preview(env, row, publication, last)
     env = env(su=True)
     if not keep_wake(env, WakeHint(source.repository, repository, source.workflow)):
         return waiting("Check that the preview repository has one registered product.")
-    check_preview_limit(env, row, lane)
     return waiting(PREVIEW_STARTING, "Preview worker")
 
 
@@ -435,7 +434,7 @@ def follow_start(
     if ours and last.ids[0] != pending.ended:
         if last.stands in (Stands.CANCELLED, Stands.FAILED):
             return waiting(PREVIEW_CANCELLED if last.stands == Stands.CANCELLED else PREVIEW_FAILED)
-        return waiting(PREVIEW_STARTING, "Preview worker")
+        return waiting(ROOM_WAIT if waits_for_room(last) else PREVIEW_STARTING, "Preview worker")
     held = wake_reason(env, source.repository)
     if held == f"Waiting for a readable host for {lane}.":
         return waiting("The preview's server isn't answering.", "Preview worker")

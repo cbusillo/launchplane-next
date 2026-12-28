@@ -150,6 +150,8 @@ When GitHub has no verified image yet, the timer logs the reason and checks agai
 
 Before closing the site, the guest rechecks the container revision, queries the control database and locates both data mounts. If PostgreSQL cannot answer, the release waits without stopping services or starting a migration. When the control PBS binding is installed, a disposable container from the serving image takes and checks a fresh PBS backup and LXC snapshot of both mounted data volumes before closing the site. The check can run while the lane worker is down. The guest checks the database again after that backup. Without the binding, the checked offline archive remains the backup during the transition. While the host is busy the site stays open and the timer retries. A failed backup check leaves the site open and reports that the release needs a person.
 
+While the site is closed, the door stays up and shows a Back soon page that opens Launchplane again by itself. A door that doesn't refuse a write is stopped instead, and people see the proxy's error until it reopens.
+
 After stopping writes the release makes and checks the paired database and filestore archive, updates Odoo and the sign-in setup, and checks the web and worker before opening. The private worker check leaves public site checks and alerts to the serving worker. A failed private check reopens the previous release and waits for a newer passed commit. An interruption before opening reopens the previous release and retries the same commit. Recovery after opening finishes the selected release on its current data.
 
 The launcher's terminal `FAILED` line points to the run evidence and follows the attempt to retire its beds. The allocator makes the pairs in a Proxmox pool that holds only test servers, with a key that reaches only that pool. Each test server number has its own fixed IPv4 address and card address, so runs take none from the test network. The allocator accepts SSH only from the host key Proxmox created. The checks keep their bed names for TLS and use the assigned addresses, so a cached DNS answer from an earlier allocation cannot hold up a fresh pair.
@@ -403,7 +405,7 @@ A fresh bed gets its paired scratch attachment through `./scripts/setup-bed-test
 
 Open **Helpdesk → My tickets** (or `/my/tickets`) and click **New**. Choose your product in **Team**, enter a subject and description, attach any screenshots and submit. Retrying the same form opens the same ticket. Return to the Helpdesk ticket list to read replies or continue the conversation.
 
-From a lane request, **Report a problem** opens the Helpdesk form for that registered product and links the ticket to the request. **Reports** opens Helpdesk filtered to that request.
+From a lane request, **Report a problem** opens the Helpdesk form for that registered product and links the ticket to the request. **Reports** opens Helpdesk filtered to that request. A Client finds **Report a problem** on a release's own form, under **Answers**, once that release is on its way. Rows under **Activity** open the request only for staff and administrators.
 
 Each product has one Helpdesk team. Its team leader owns new reports and receives a to-do. Staff open **Helpdesk → Tickets** to handle reports. Use **External** in chatter to reply to the Client, or add an internal note for staff. Staff can drop files into chatter. Clients can attach files in the ticket form or with the paperclip beside a reply. A ticket and its screenshots require a signed-in viewer with access to the product. A file on an internal note also requires access to that note.
 
@@ -455,7 +457,7 @@ Launchplane uses Gitleaks to check every question, every message on a question, 
 - **Lane:** one place a product runs. There are three kinds.
   - **Production:** the lane where the Client runs the business once the product is Live.
   - **Testing:** always up, except while a bot hands testing to its next build ([decision 12](#decisions-for-the-rebuild)). It is built from production's data, with private details removed and keys for outside services removed or replaced with testing keys.
-  - **Preview:** a short-lived lane serving one pull request's own build. Include a plain note about what changed so the Client knows what to check. The preview clones data from testing, shares unchanged data and pauses when idle.
+  - **Preview:** a short-lived lane serving one pull request's own build. Include a plain note about what changed so the Client knows what to check. The preview clones data from testing, shares unchanged data and [sleeps when its server needs the room](docs/maintenance.md#sleeping-previews).
 - **Web address:** what a person types to reach a lane, such as `testing.cellmechanic.com`. A lane has one. The proxy sends visits for it to one lane instance.
 - **Data set:** a lane's database server, its data and its files. Each product keeps its database in its own LXC.
 - **Lane instance:** a build running against one data set. A lane normally has one. During a release it briefly has two, except for [single-instance products](#decisions-for-the-rebuild).
