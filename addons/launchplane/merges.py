@@ -511,6 +511,7 @@ def client_review(env: api.Environment, number: int | None = None, *, preview: t
         ("tree", "=", False),
         ("client_id", "=", partner),
         ("product_id.client_id", "=", partner),
+        ("product_id.active", "=", True),
         ("product_id.production_use", "!=", PRELAUNCH),
     ]
     if number is not None:
