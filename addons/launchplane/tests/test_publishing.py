@@ -496,7 +496,7 @@ class TestPublishing(TransactionCase):
 
         self.event_move("preview-5")
         server = default_host_record(self.env).id
-        holds, silent = MagicMock(id=server), MagicMock(id=server)
+        holds, silent = MagicMock(id=server), MagicMock(id=0)
         holds.connect.return_value.previews_of.return_value = {5, 41, 42}
         silent.connect.side_effect = ContainerHostError("Fixture")
         git = MagicMock()
@@ -522,14 +522,19 @@ class TestPublishing(TransactionCase):
         found = records(self.env, LaneRegistration).search(lanes)
         self.assertEqual((found.name, found["host_id"].id), ("preview-41", server))
 
-    def test_data_left_without_its_preview_is_not_taken_for_an_empty_lane(self) -> None:
+    def test_data_left_without_its_preview_is_asked_to_go_once(self) -> None:
         asked = Asked(product="site", lane="preview-41", work=Work.RETIRE)
         nothing = LaneReading("site", asked.lane, LaneRoute(None, None))
         requests = records(self.env, store.MoveRequest)
         with self.raises(store.EventUnchanged):
             store.check_event(self.env, self.site, asked, None, nothing, requests.browse())
         left = DataSet(product="site", lane=asked.lane, data_set="d1", networks=(), volumes=("d1",), databases=())
-        store.check_event(self.env, self.site, asked, None, replace(nothing, data_sets=(left,)), requests.browse())
+        holding = replace(nothing, data_sets=(left,))
+        store.check_event(self.env, self.site, asked, None, holding, requests.browse())
+        place = {"product_id": self.site.id, "product": "site", "lane": asked.lane, "work": Work.RETIRE, "stands": Stands.DONE}
+        requests.create(place | {"host_id": self.site["host_id"].id, "asked_by": store.EVENT_ACTOR})
+        with self.raises(store.EventUnchanged):
+            store.check_event(self.env, self.site, asked, None, holding, requests.browse())
 
     def test_repository_wake_reconciles_all_open_or_registered_previews(self) -> None:
         from threading import Event

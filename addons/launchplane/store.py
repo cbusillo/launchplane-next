@@ -610,13 +610,16 @@ def check_event(
         raise Refused("Waiting for the preview or testing route to be read.")
     requests = records(env, MoveRequest)
     domain = lane_request_domain(product.ids[0], asked.lane)
-    last = requests.search(domain, order="id desc", limit=1)
     if asked.work == Work.RETIRE:
+        here = fields.Domain("host_id", "=", assigned_host(product, asked.lane).id)
+        last = requests.search(domain & here, order="id desc", limit=1)
         vacant = not active and not observed.route.names and not observed.instances and not observed.background_services
-        vacant = vacant and all(observed.keeps_data(found) for found in observed.data_sets)
-        if vacant and (not last or (last.work == Work.RETIRE and last.stands == Stands.DONE)):
+        retired = last.work == Work.RETIRE and last.stands == Stands.DONE
+        # What an automatic retirement left on this server, it kept on purpose.
+        if vacant and ((retired and automatic_request(last)) or ((retired or not last) and not observed.data_sets)):
             raise EventUnchanged()
         return
+    last = requests.search(domain, order="id desc", limit=1)
     if publication is None or publication.run != asked.run:
         raise Refused("A source event move needs its verified publishing attempt.")
     from .preview_idle import check_paused_preview

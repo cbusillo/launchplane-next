@@ -4,7 +4,7 @@ from uuid import uuid4
 import pytest
 
 from tests.bed import describe_bed_product, move_lane, needs_test_bed, odoo_shell, on_scratch, settle_fixture_lane, wait_for
-from tests.test_bed_data_set import BUILD_A, DESCRIPTION, build_pretend_product
+from tests.test_bed_data_set import BUILD_A, DESCRIPTION, build_pretend_product, request
 
 pytestmark = needs_test_bed
 FORGET = """
@@ -80,3 +80,4 @@ def test_a_running_preview_without_a_record_goes_with_its_data_once_its_change_c
     look(product, {41})
     wait_for(lambda: not any(part.endswith("preview-41") for part in parts(product)), seconds=120)
     assert parts(product) == {part for part in running if part.endswith("preview-42")}
+    assert request("preview-42", "GET", "/health", product=product)[0] == 200

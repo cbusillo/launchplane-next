@@ -76,5 +76,6 @@ def test_a_server_names_every_preview_that_left_anything_there() -> None:
     client.api.containers.return_value = [container, container | {"Labels": labels | {"launchplane.lane": "testing"}}]
     volume = {"Name": "data", "Labels": labels | {"launchplane.lane": "preview-12"}}
     client.api.volumes.return_value = {"Volumes": [volume]}
-    assert ContainerHost(client, "fixture").previews_of("shop") == {3, 12}
-    assert client.api.containers.call_args.kwargs == {"all": True, "filters": {"label": "launchplane.product=shop"}}
+    networks = [labels | {"launchplane.lane": "preview-15"}, labels | {"launchplane.product": "other"}, None]
+    client.api.networks.return_value = [{"Name": "net", "Internal": True, "Options": None, "Labels": each} for each in networks]
+    assert ContainerHost(client, "fixture").previews_of("shop") == {3, 12, 15}
