@@ -707,6 +707,28 @@ def same_text_edits(old: list[bytes], reviewed: list[bytes], new: list[bytes], c
     return True
 
 
+def workflow_run(check: dict[str, Any]) -> dict[str, Any]:
+    suite: dict[str, Any] = check.get("checkSuite") or {}
+    return suite.get("workflowRun") or {}
+
+
+# GitHub keeps listing a run that a newer one replaced, such as one cancelled when the description was edited.
+def newest_runs(reported: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    newest: dict[tuple[int, str], int] = {}
+    for run in filter(None, map(workflow_run, reported)):
+        source = run["workflow"]["databaseId"], run["event"]
+        newest[source] = max(newest.get(source, 0), run["runNumber"])
+    return [
+        check
+        for check in reported
+        if not (run := workflow_run(check)) or run["runNumber"] == newest[run["workflow"]["databaseId"], run["event"]]
+    ]
+
+
+def is_failing_or_pending(check: dict[str, Any]) -> bool:
+    return (check.get("conclusion") or check.get("state")) not in ("SUCCESS", "SKIPPED", "NEUTRAL")
+
+
 # GitHub counts a skipped required check as passed. Here it has to have run.
 def has_passed(reported: list[dict[str, Any]], name: str, app: int | None) -> bool:
     results: set[str | None] = set()
@@ -922,10 +944,12 @@ class MergeHost:
         pages = self.client.graphql.paginate(
             """query ($owner: String!, $name: String!, $head: GitObjectID!, $cursor: String) {
                 repository(owner: $owner, name: $name) {
-                    object(oid: $head) { ... on Commit { statusCheckRollup { state contexts(first: 100, after: $cursor) {
+                    object(oid: $head) { ... on Commit { statusCheckRollup { contexts(first: 100, after: $cursor) {
                         pageInfo { hasNextPage endCursor }
                         nodes {
-                            ... on CheckRun { name conclusion checkSuite { app { databaseId } } }
+                            ... on CheckRun { name conclusion checkSuite {
+                                app { databaseId } workflowRun { runNumber event workflow { databaseId } }
+                            } }
                             ... on StatusContext { name: context state }
                         }
                     } } } }
@@ -937,9 +961,9 @@ class MergeHost:
             checks = [page["repository"]["object"]["statusCheckRollup"] for page in pages]
         except GraphQLMissingPageInfo:
             return False  # Nothing has reported on this head yet.
-        if any(page["state"] != "SUCCESS" for page in checks):
+        reported = newest_runs([check for page in checks for check in page["contexts"]["nodes"]])
+        if any(is_failing_or_pending(check) for check in reported):
             return False
-        reported = [check for page in checks for check in page["contexts"]["nodes"]]
         return all(has_passed(reported, name, app) for name, app in self.required_checks(change.target))
 
     # The summary of all checks leaves out a required check that never reported.

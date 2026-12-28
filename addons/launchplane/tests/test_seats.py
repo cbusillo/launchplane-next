@@ -297,7 +297,7 @@ class TestSeats(HttpCase):
             patch.object(RequestStore, "transaction", self._copy_transaction),
             patch.object(moves, "can_leave_lane", return_value=True) as can_leave,
         ):
-            for lane, work in (("testing", Work.REFRESH), ("preview-7", Work.RETIRE)):
+            for lane, work, ended in (("testing", Work.REFRESH, "unfinished"), ("preview-7", Work.RETIRE, False)):
                 cancelling = self._copy_request(self.first, self.seat, work, lane)
                 response = self._copy_request_action(cancelling.ids[0], "cancel")
                 self.assertEqual(response.status_code, HTTPStatus.OK, response.text)
@@ -306,7 +306,7 @@ class TestSeats(HttpCase):
                 ending = self._copy_request(self.first, self.seat, work, lane)
                 ending.stands = Stands.WORKING
                 ending.flush_recordset(["stands"])
-                records(self.env, AttemptRecord).create({"request_id": ending.id, "ended": "Stopped before changing the lane."})
+                records(self.env, AttemptRecord).create({"request_id": ending.id, "ended": ended})
                 response = self._copy_request_action(ending.ids[0], "give-up")
                 self.assertEqual(response.status_code, HTTPStatus.OK, response.text)
                 self.assertEqual(response.json()["stands"], Stands.FAILED)

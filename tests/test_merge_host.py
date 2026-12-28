@@ -296,47 +296,95 @@ def test_classic_protection_requires_strict_checks_and_no_pull_request_bypass(
 ACTIONS = 15368
 
 
-def check(name: str, conclusion: str | None = "SUCCESS", app: int | None = ACTIONS) -> dict[str, object]:
-    return {"name": name, "conclusion": conclusion, "checkSuite": {"app": {"databaseId": app} if app else None}}
+def check(
+    name: str,
+    conclusion: str | None = "SUCCESS",
+    app: int | None = ACTIONS,
+    *,
+    run: int = 1,
+    workflow: int = 1,
+    event: str = "pull_request",
+) -> dict[str, object]:
+    source = {"runNumber": run, "event": event, "workflow": {"databaseId": workflow}}
+    suite = {"app": {"databaseId": app} if app else None, "workflowRun": source if app == ACTIONS else None}
+    return {"name": name, "conclusion": conclusion, "checkSuite": suite}
 
 
 @pytest.mark.parametrize(
-    ("reported", "summary", "passed"),
+    ("reported", "passed"),
     (
-        ([check("build"), check("security"), check("optional", "SKIPPED")], "SUCCESS", True),
-        ([check("build"), {"name": "security", "state": "SUCCESS"}], "SUCCESS", False),
-        ([check("build")], "SUCCESS", False),
-        ([check("security")], "SUCCESS", False),
-        ([], "SUCCESS", False),
-        ([check("build"), check("security", None)], "SUCCESS", False),
-        ([check("build"), check("security", "FAILURE")], "SUCCESS", False),
-        ([check("build"), check("security", "SKIPPED")], "SUCCESS", False),
-        ([check("build"), check("security", "NEUTRAL")], "SUCCESS", False),
-        ([check("build"), check("build", "SKIPPED"), check("security")], "SUCCESS", False),
-        ([check("build"), check("security", app=7)], "SUCCESS", False),
-        ([check("build"), check("security", app=None)], "SUCCESS", False),
-        ([check("build"), check("security"), check("optional", "FAILURE")], "FAILURE", False),
-        ([check("build"), check("security"), check("optional", None)], "PENDING", False),
-        (None, "", False),
+        ([check("build"), check("security"), check("optional", "SKIPPED")], True),
+        ([check("build"), {"name": "security", "state": "SUCCESS"}], False),
+        ([check("build")], False),
+        ([check("security")], False),
+        ([], False),
+        ([check("build"), check("security", None)], False),
+        ([check("build"), check("security", "FAILURE")], False),
+        ([check("build"), check("security", "SKIPPED")], False),
+        ([check("build"), check("security", "NEUTRAL")], False),
+        ([check("build"), check("build", "SKIPPED"), check("security")], False),
+        ([check("build"), check("security", app=7)], False),
+        ([check("build"), check("security", app=None)], False),
+        ([check("build"), check("security"), check("optional", "FAILURE")], False),
+        ([check("build"), check("security"), check("optional", None)], False),
+        (None, False),
     ),
 )
-def test_a_green_summary_passes_only_when_every_required_check_ran_and_succeeded(
-    reported: list[dict[str, object]] | None, summary: str, passed: bool
+def test_checks_pass_only_when_every_required_check_ran_and_succeeded_and_none_fails_or_waits(
+    reported: list[dict[str, object]] | None, passed: bool
 ) -> None:
-    with GitHub(transport=httpx2.MockTransport(partial(answer_checks, reported, summary))) as client:
+    with GitHub(transport=httpx2.MockTransport(partial(answer_checks, reported))) as client:
+        assert MergeHost(client, FIXTURE).checks_passed(BLOCKED) is passed
+
+
+@pytest.mark.parametrize(
+    ("reported", "passed"),
+    (
+        ([check("build", "FAILURE"), check("build", run=2)], True),
+        ([check("build", run=2), check("build", "CANCELLED")], True),
+        ([check("build", "FAILURE"), check("build", "CANCELLED", run=2), check("build", run=3)], True),
+        ([check("build"), check("optional", "CANCELLED", workflow=2), check("optional", run=2, workflow=2)], True),
+        ([check("build"), check("build", "FAILURE", run=2)], False),
+        ([check("build"), check("build", None, run=2)], False),
+        ([check("build"), check("build", "SKIPPED", run=2)], False),
+        ([check("build"), check("optional", workflow=2), check("optional", None, run=2, workflow=2)], False),
+        ([check("build", "FAILURE", run=2), check("build", run=2)], False),
+        ([check("build", "FAILURE"), check("build", run=2, workflow=2)], False),
+        ([check("build", "FAILURE", event="push"), check("build", run=2)], False),
+        ([check("build"), check("optional", run=2)], False),
+        ([check("build"), check("optional", "FAILURE", app=7), check("optional", app=7)], False),
+    ),
+    ids=(
+        "failed run replaced",
+        "newest listed first",
+        "two runs replaced",
+        "optional check replaced",
+        "newest run failed",
+        "newest run still going",
+        "newest run skipped",
+        "optional check still going",
+        "same name twice in the newest run",
+        "another workflow passed later",
+        "another event passed later",
+        "newest run has not reported it",
+        "outside a workflow nothing is replaced",
+    ),
+)
+def test_a_check_counts_by_its_newest_run(reported: list[dict[str, object]], passed: bool) -> None:
+    with GitHub(transport=httpx2.MockTransport(partial(answer_checks, [*reported, check("security", workflow=9)]))) as client:
         assert MergeHost(client, FIXTURE).checks_passed(BLOCKED) is passed
 
 
 @pytest.mark.parametrize("last", ["SUCCESS", "SKIPPED"])
 def test_a_required_check_on_a_later_page_is_read(last: str) -> None:
-    respond = partial(answer_checks, [check("build")], "SUCCESS", later=[check("security", last)])
+    respond = partial(answer_checks, [check("build")], later=[check("security", last)])
     with GitHub(transport=httpx2.MockTransport(respond)) as client:
         assert MergeHost(client, FIXTURE).checks_passed(BLOCKED) is (last == "SUCCESS")
 
 
 @pytest.mark.parametrize("app", [None, -1])
 def test_a_required_check_from_any_source_can_be_a_commit_status(app: int | None) -> None:
-    respond = partial(answer_checks, [check("build"), {"name": "security", "state": "SUCCESS"}], "SUCCESS", app=app)
+    respond = partial(answer_checks, [check("build"), {"name": "security", "state": "SUCCESS"}], app=app)
     with GitHub(transport=httpx2.MockTransport(respond)) as client:
         assert MergeHost(client, FIXTURE).checks_passed(BLOCKED)
 
@@ -347,7 +395,6 @@ BLOCKED = Change(42, "Fixture", "main", BASE, "b" * 40, "open", MergeReadiness.R
 # Classic protection requires "build" and a ruleset requires "security".
 def answer_checks(
     reported: list[dict[str, object]] | None,
-    summary: str,
     request: httpx2.Request,
     *,
     later: list[dict[str, object]] | None = None,
@@ -359,7 +406,7 @@ def answer_checks(
         first = "cursor" not in asked
         page = {"hasNextPage": bool(first and later), "endCursor": "next"}
         contexts = {"pageInfo": page, "nodes": reported if first else later}
-        rollup = None if reported is None else {"state": summary, "contexts": contexts}
+        rollup = None if reported is None else {"contexts": contexts}
         return httpx2.Response(200, json={"data": {"repository": {"object": {"statusCheckRollup": rollup}}}})
     answers: dict[str, object] = {
         "/branches/main": {"protection": {"required_status_checks": {"checks": [{"context": "build", "app_id": ACTIONS}]}}},

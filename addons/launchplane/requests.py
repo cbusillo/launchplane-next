@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
+from itertools import takewhile
 from typing import Any, ClassVar, Literal, Self, cast
 
 from odoo import api, fields, http, models
@@ -10,6 +11,7 @@ from odoo.addons.helpdesk_mgmt_team_portal_scope.models.mail import document_lin
 from odoo.exceptions import AccessError, UserError
 from odoo.tools.misc import format_datetime
 
+from launchplane.down_alert import EASTERN
 from launchplane.instance import PREVIEW as PREVIEW
 from launchplane.instance import Verdict, new_generation
 from launchplane.judge import Work
@@ -17,13 +19,16 @@ from launchplane.record import Kept, Request, Stands
 from launchplane.secret_boundary import SECRET_REMOVED, JsonValue
 
 from .client import is_client
-from .executor import executor_running, executor_stop
+from .executor import executor_running
+
+
+def client_zone(client: models.BaseModel) -> str:
+    return client.sudo()["tz"] or EASTERN
 
 
 def client_time(client: models.BaseModel, value: datetime, *, compact: bool = False) -> str:
     utc = value.astimezone(UTC).replace(tzinfo=None) if value.tzinfo else value
-    timezone = client.sudo()["tz"]
-    zone = timezone or "UTC"
+    zone = client_zone(client)
     pattern = "EEEE, MMM d 'at' h:mm a z"
     if compact:
         local = client.with_env(client.env(context={"tz": zone}))
@@ -31,7 +36,7 @@ def client_time(client: models.BaseModel, value: datetime, *, compact: bool = Fa
         current_year = fields.Datetime.context_timestamp(local, now).year
         year = fields.Datetime.context_timestamp(local, utc).year
         pattern = "MMM d, h:mm a" if year == current_year else "MMM d, y, h:mm a"
-        if not timezone:
+        if not client.sudo()["tz"]:
             pattern += " z"
     return format_datetime(client.env, utc, tz=zone, dt_format=pattern)
 
@@ -56,6 +61,7 @@ def wait_fingerprint(error: str) -> str:
 
 
 EXPECTED_WORK_SECONDS = 60
+KEEPS_CRASHING = "The worker keeps stopping during this request. It tries again, with longer pauses. Check the worker's log."
 EXPECTED_WORK_SETTING = "launchplane.expected_work_seconds"
 ACTOR_GROUPS = "base.group_system,launchplane.group_director,launchplane.group_staff,launchplane.group_agent"
 ACTOR_LINKS = ("asked_by_id", "cancel_asked_by_id")
@@ -357,9 +363,6 @@ class MoveRequest(models.Model):
         )
         blocking = {(row.product, row.lane): row for row in active}
         running = executor_running() if any(row.stands in ("working", "waiting") for row in self) else False
-        stopped = None if running else executor_stop()
-        responsible = stopped.request() if stopped else None
-        crashed = self.search([("id", "=", responsible)], limit=1) if responsible else self.browse()
         now = datetime.now(UTC).replace(tzinfo=None)
         # noinspection PyUnnecessaryCast,PyUnresolvedReferences
         seconds = cast(str, self.env["ir.config_parameter"].sudo().get_str(EXPECTED_WORK_SETTING, str(EXPECTED_WORK_SECONDS)))  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
@@ -371,19 +374,13 @@ class MoveRequest(models.Model):
             if row.stands in ("working", "waiting"):
                 actor = "Lane worker"
                 if not running:
-                    if crashed:
-                        reason = (
-                            f"Launchplane's worker keeps crashing on request {crashed.id}. "
-                            "Give up that request, then restart the worker."
-                        )
-                    elif stopped:
-                        reason = "Launchplane's worker keeps crashing. Check its log."
-                    else:
-                        reason = "Launchplane's worker is stopped."
+                    reason = "Launchplane's worker is stopped."
                     actor = "Control administrator"
                 elif row.stands == "waiting" and not row.waiting_for:
                     previous = blocking.get((row.product, row.lane))
                     reason = f"Waiting for request {previous.id}." if previous else "Waiting to start."
+                elif keeps_crashing(row):
+                    reason, actor = KEEPS_CRASHING, "Control administrator"
                 else:
                     reason, actor = row._retry_reason()
                 if reason:
@@ -476,6 +473,15 @@ class RequestKey(models.Model):
     digest = fields.Char(required=True)
     request_id = fields.Many2one("launchplane.request", required=True, ondelete="cascade")
     _unique_digest = models.Constraint("unique(digest)", "This key already identifies a request.")
+
+
+def crashes_in_a_row(request: MoveRequest) -> int:
+    ended = [attempt for attempt in reversed(request["attempt_ids"]) if attempt.ended]
+    return len(list(takewhile(lambda attempt: attempt.ended == "interrupted", ended)))
+
+
+def keeps_crashing(request: MoveRequest) -> bool:
+    return request.stands == Stands.WORKING and crashes_in_a_row(request) > 1
 
 
 class AttemptRecord(models.Model):
