@@ -31,6 +31,7 @@ from .merges import (
     client_says,
     current_review,
     is_current_decline,
+    merge_receipts,
     prepare_review,
     waiting,
 )
@@ -88,6 +89,21 @@ def keep_ask(product: Product, client: models.BaseModel, change: int, head: str,
         ask.write(values)
     else:
         records(env(su=True), ClientAsk).create([{"product_id": product.id, "change": change, **values}])
+
+
+# A Client who undid their "Not right" reopened the question, but it was not theirs to ask.
+def last_asker(review: MergeReceipt) -> models.BaseModel:
+    env, name = review.env, str(review["product_id"].name)
+    scope = [("product_id", "=", review["product_id"].id), ("change", "=", review.change), ("tree", "=", False)]
+    askers = [each["actor_id"] for each in merge_receipts(env).search(fields.Domain(scope), order="id desc")]
+    return next((each for each in askers if can_ask_client(env(user=each.id, su=False), name)), review["actor_id"])
+
+
+# In the name of whoever asked before, once the worker finds the change ready.
+def ask_again(review: MergeReceipt, head: str) -> None:
+    product, number = cast(Product, review["product_id"]), int(review.change)
+    ended, starts = ended_start(review.env, product, number), waiting(PREVIEW_CHECKING, "Launchplane")
+    keep_ask(product.with_user(last_asker(review)), product["client_id"], number, head, ended, starts)
 
 
 def is_answered(product: Product, review: MergeReceipt, head: str, *, same_content: bool = False) -> bool:
@@ -148,7 +164,7 @@ def describe_question(product: Product, change: int) -> dict[str, JsonValue]:
     review, ask = current_review(product.env, product, change), find_ask(product.env, product, change)
     if review.landed:
         did, waits, who = "Merged", None, None
-    elif ask:
+    elif ask and not (ask.stopped and is_answered(product, review, str(ask.head))):
         who = str(ask.next_actor or "")
         did, waits = "Not asked" if ask.stopped else "Not asked yet", reason_for_seat(str(ask.reason), who)
     elif is_current_decline(review):

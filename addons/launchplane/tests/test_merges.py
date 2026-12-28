@@ -1132,7 +1132,7 @@ class TestPreviewReview(HttpCase):
             self.assertEqual(declined.status_code, HTTPStatus.OK)
             undo = {"csrf_token": self.csrf_token()}
             host.merge_base.return_value = BASE
-            host.same_change.side_effect = lambda _base, head, _now, current: head == current  # pyright: ignore[reportUnknownLambdaType]
+            host.same_change.side_effect = lambda _base, head, _now, current, strict: head == current  # pyright: ignore[reportUnknownLambdaType]
             for unavailable in (replace(CHANGE, state="closed"), replace(CHANGE, head=LANDED)):
                 host.change.return_value = unavailable
                 refused = self.url_open(f"{path}/undo-decline", data=undo)  # pyright: ignore[reportUnknownMemberType]

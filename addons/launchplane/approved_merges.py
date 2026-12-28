@@ -4,7 +4,7 @@ from os import environ
 from threading import Event
 from typing import cast
 
-from odoo import api, fields, models
+from odoo import api
 from odoo.orm.registry import Registry
 from odoo.orm.utils import SUPERUSER_ID
 from psycopg2 import IntegrityError, OperationalError
@@ -13,15 +13,13 @@ from launchplane.git_host import GitHostError, MergeHost, MergeRefused, merge_ho
 from launchplane.product import ProductError
 from launchplane.workflow import Publisher
 
-from .client_asks import ended_start, find_ask, keep_ask
+from .client_asks import ask_again, find_ask
 from .event_intake import publisher_for
 from .merges import (
     APPROVED_HEAD,
-    PREVIEW_CHECKING,
     MergeReceipt,
     Result,
     Said,
-    can_ask_client,
     changed_since_approval,
     check_approval,
     client_says,
@@ -52,26 +50,15 @@ def still_open(reviews: MergeReceipt, source: Publisher) -> MergeReceipt:
     return reviews.filtered(lambda review: review.change in numbers or review in sent)
 
 
-# A Client who undid their "Not right" reopened the question, but it was not theirs to ask.
-def last_asker(review: MergeReceipt) -> models.BaseModel:
-    env, name = review.env, str(review["product_id"].name)
-    scope = [("product_id", "=", review["product_id"].id), ("change", "=", review.change), ("tree", "=", False)]
-    askers = [each["actor_id"] for each in merge_receipts(env).search(fields.Domain(scope), order="id desc")]
-    return next((each for each in askers if can_ask_client(env(user=each.id, su=False), name)), review["actor_id"])
-
-
 # Someone who pushed says when their change is ready for the Client. A plain update is ready already.
 def ask_again_after_update(host: MergeHost, review: MergeReceipt, head: str) -> None:
     product, number = cast(Product, review["product_id"]), int(review.change)
     ask = find_ask(review.env, product, number)
     # What it stopped for has passed since, or this would not be reached.
     passed = ask.stopped and ask.next_actor in ("CI", "CI or change author", "Reviewer")
-    if (ask.head == head and not passed) or not host.was_only_updated(str(review.head), head):
+    if (ask.head == head and not passed) or not host.was_only_updated(str(review.head), head, str(review.target)):
         return
-    ended = ended_start(review.env, product, number)
-    keep_ask(
-        product.with_user(last_asker(review)), product["client_id"], number, head, ended, waiting(PREVIEW_CHECKING, "Launchplane")
-    )
+    ask_again(review, head)
 
 
 def bring_up_to_date(review: MergeReceipt, source: Publisher) -> Result:
@@ -80,7 +67,7 @@ def bring_up_to_date(review: MergeReceipt, source: Publisher) -> Result:
             change = host.change(int(review.change))
             same = matches_review(host, review, change, host.merge_base(change))
             if (change.state, change.target) != ("open", review.target) or not (
-                same or host.was_only_updated(str(review.head), change.head)
+                same or host.was_only_updated(str(review.head), change.head, change.target)
             ):
                 return changed_since_approval()
             host.update_branch(change)

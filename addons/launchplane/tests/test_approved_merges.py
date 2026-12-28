@@ -141,7 +141,7 @@ class TestApprovedMerges(MergeFixture):
         self.host.landed.return_value = Commit(LANDED, TREE, (TREE, UPDATED))
         self.assertFalse(self._work())
         self.host.submit_merge.assert_called_once_with(ready)
-        self.host.same_change.assert_called_with(BASE, HEAD, TREE, UPDATED)
+        self.host.same_change.assert_called_with(BASE, HEAD, TREE, UPDATED, strict=False)
         self.assertEqual(review.landed, LANDED)
 
     def test_the_client_is_asked_again_when_only_the_update_changed_the_content(self) -> None:
@@ -175,11 +175,11 @@ class TestApprovedMerges(MergeFixture):
         merges.undo_decline(self.env(user=client, su=False), review.ids[0])
         reopened = merges.current_review(self.env, self.product, CHANGE.number)
         self.assertEqual(reopened["actor_id"].id, client)
-        self.assertEqual(approved_merges.last_asker(reopened), self.admin)
+        self.assertEqual(client_asks.last_asker(reopened), self.admin)
         left = new_test_user(self.env, login="left-admin", groups="base.group_system")  # pyright: ignore[reportUnknownVariableType]
         reopened["actor_id"] = left
         left["active"] = False
-        self.assertEqual(approved_merges.last_asker(reopened), self.admin)
+        self.assertEqual(client_asks.last_asker(reopened), self.admin)
 
     def test_a_push_after_the_approval_is_neither_updated_nor_merged(self) -> None:
         self._approved()
@@ -264,13 +264,61 @@ class TestApprovedMerges(MergeFixture):
                 with patch.object(merges, "read_preview", return_value=PreviewReading(BUILD)):
                     asked = merges.prepare_review(self.env(user=actor.ids[0], su=False), PRODUCT, CHANGE.number)
                 self.assertEqual((asked.review, asked.reason), (None, merges.CLIENT_DECLINED), (change.head, actor))
-        self.request.session.uid = client
-        self.assertEqual(merges.undo_decline(self.env(user=client, su=False), review.ids[0]).outcome, "review_reopened")
-        self._decide(client, merges.current_review(self.env, self.product, CHANGE.number), approve=False)
         self.now[CHANGE.number] = replace(updated, head=LANDED)
         self.host.same_change.return_value = False
         self.assertTrue(self._open_review())
         self.host.submit_merge.assert_not_called()
+
+    def test_a_decline_undone_after_an_update_asks_again_about_the_updated_version(self) -> None:
+        client = self._assign_client()
+        review = self._open_review()
+        self._decide(client, review, approve=False)
+        self.now[CHANGE.number] = replace(CHANGE, base=TREE, head=UPDATED)
+        self.request.session.uid = client
+        undone = merges.undo_decline(self.env(user=client, su=False), review.ids[0])
+        self.assertEqual((undone.outcome, undone.next_actor), ("review_reopened", "Launchplane"))
+        self.assertIsNone(merges.standing_decline(self.env, self.host, self.product, self.now[CHANGE.number]))
+        ask = records(self.env, client_asks.ClientAsk).search([]).ensure_one()
+        self.assertEqual((ask.head, ask["actor_id"]), (UPDATED, self.admin))
+        with (
+            patch.object(merges, "http", SimpleNamespace(request=None)),
+            patch.object(merges, "read_preview", return_value=PreviewReading(BUILD)),
+        ):
+            client_asks.continue_asks(self.env.registry, Event())
+        self.assertEqual(merges.client_says(merges.current_review(self.env, self.product, CHANGE.number)), merges.Said.ASKED)
+
+    def test_a_comparison_that_cannot_be_made_never_lifts_a_decline(self) -> None:
+        client = self._assign_client()
+        self._decide(client, self._open_review(), approve=False)
+        self.host.same_change.side_effect = GitHostError("Could not compare the two versions of this change.")
+        self.request.session.uid = self.admin.ids[0]
+        asked = merges.prepare_client_review(self.env(user=self.admin.ids[0], su=False), PRODUCT, CHANGE.number)
+        self.assertEqual((asked.review, asked.status), (None, HTTPStatus.SERVICE_UNAVAILABLE))
+
+    def test_a_second_caller_at_the_same_moment_never_sends_the_merge_again(self) -> None:
+        self._approved()
+        landed_meanwhile: list[merges.Result] = []
+
+        def land_first(_change: Change) -> None:
+            self.host.confirm_change.side_effect = None
+            landed_meanwhile.append(self._merge())
+
+        self.host.confirm_change.side_effect = land_first
+        self.request.session.uid = self.admin.ids[0]
+        self.assertEqual(self._merge().status, HTTPStatus.CONFLICT)
+        self.assertEqual([each.landed for each in landed_meanwhile], [LANDED])
+        self.host.submit_merge.assert_called_once()
+
+    def test_only_the_newest_question_can_be_answered(self) -> None:
+        client = self._assign_client()
+        old = self._open_review()
+        first = self.product["client_id"]
+        self.product["client_id"] = self.env.ref("base.public_user")["partner_id"].id
+        self._open_review()
+        self.product["client_id"] = first.id
+        self.assertEqual(self._decide(client, old, approve=False).reason, merges.REVIEW_ENDED)
+        fresh = self._open_review()
+        self.assertEqual(self.receipts.search([("finished", "=", False)]), fresh)
 
     def test_a_client_in_between_never_wipes_out_the_first_clients_decline(self) -> None:
         client = self._assign_client()

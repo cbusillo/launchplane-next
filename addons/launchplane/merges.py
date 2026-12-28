@@ -247,18 +247,13 @@ def in_flight(receipts: MergeReceipt, identity: RepositoryIdentity) -> MergeRece
     )
 
 
+# What this product's own Client was last asked or said. Another Client's answer is not theirs.
 def current_review(env: api.Environment, product: Product, number: int, repository: str | int = "") -> MergeReceipt:
-    scope = fields.Domain([("product_id", "=", product.id), ("change", "=", number), ("tree", "=", False)])
+    own = [("product_id", "=", product.id), ("client_id", "=", product["client_id"].id)]
+    scope = fields.Domain([*own, ("change", "=", number), ("tree", "=", False)])
     if repository:
         scope &= fields.Domain("repository", "=", str(repository))
     return merge_receipts(env).search(scope, order="id desc", limit=1)
-
-
-# What this product's own Client was last asked or said, whoever else was its Client in between.
-def latest_from_client(env: api.Environment, product: Product, number: int, repository: str | int) -> MergeReceipt:
-    scope = [("product_id", "=", product.id), ("change", "=", number), ("repository", "=", str(repository))]
-    own = fields.Domain([*scope, ("client_id", "=", product["client_id"].id), ("tree", "=", False)])
-    return merge_receipts(env).search(own, order="id desc", limit=1)
 
 
 class Said(StrEnum):
@@ -306,14 +301,16 @@ def changed_since_approval() -> Result:
     return Result("changed", "The approved change differs or could not be compared. Ask the Client again.", "Change author")
 
 
-def matches_review(host: MergeHost, review: MergeReceipt, change: Change, base: str) -> bool:
-    return review.target == change.target and host.same_change(str(review.base), str(review.head), base, change.head)
+# With `strict`, a comparison that can't be made is an error instead of a difference.
+def matches_review(host: MergeHost, review: MergeReceipt, change: Change, base: str, *, strict: bool = False) -> bool:
+    versions = str(review.base), str(review.head), base, change.head
+    return review.target == change.target and host.same_change(*versions, strict=strict)
 
 
 # "Not right" stands until this Client takes it back or the change's own content changes, whoever asks and however.
 def standing_decline(env: api.Environment, host: MergeHost, product: Product, change: Change) -> Result | None:
-    review = latest_from_client(env, product, change.number, host.identity.repository_id)
-    if client_says(review) != Said.DECLINED or not matches_review(host, review, change, host.merge_base(change)):
+    review = current_review(env, product, change.number, host.identity.repository_id)
+    if client_says(review) != Said.DECLINED or not matches_review(host, review, change, host.merge_base(change), strict=True):
         return None
     return waiting(CLIENT_DECLINED, "Change author")
 
@@ -353,13 +350,11 @@ def record_client_review(
     review = current_review(env, row, change.number, repository)
     if review != existing or (review.finished and was_open):
         return waiting("The review changed. Refresh the change before asking again.")
-    if review and not review.finished:
-        if (review["product_id"], review["client_id"]) == (row, row["client_id"]) and unchanged:
-            if client_says(review) == Said.APPROVED:
-                return approved(review)
-            if (review.head, review.preview_build) == (change.head, build):
-                return waiting_on_review(review)
-        review.write({"finished": True})
+    if unchanged:
+        if client_says(review) == Said.APPROVED:
+            return approved(review)
+        if (review.head, review.preview_build) == (change.head, build):
+            return waiting_on_review(review)
     review = keep_client_review(env, row, repository, change, base, build, title, "Review the tested preview before merging.")
     return waiting_on_review(review)
 
@@ -367,7 +362,11 @@ def record_client_review(
 def keep_client_review(
     env: api.Environment, product: Product, repository: int, change: Change, base: str, build: str, title: str, reason: str
 ) -> MergeReceipt:
-    return merge_receipts(env).create(
+    receipts = merge_receipts(env)
+    # Only the newest question can be answered, whoever was asked before.
+    earlier = [("product_id", "=", product.id), ("repository", "=", str(repository)), ("change", "=", change.number)]
+    receipts.search([*earlier, ("tree", "=", False), ("finished", "=", False)]).write({"finished": True})
+    return receipts.create(
         {
             "repository": str(repository),
             "product_id": product.id,
@@ -722,7 +721,7 @@ def reserve_merge(
                 return waiting("The publisher changed. Check the change again.")
             # Read here, because the Client can take their answer back until this reservation is saved.
             standing = current_review(journal, product, change.number, identity.repository_id)
-            if review and (standing != review or check_approval(product, standing)):
+            if review and (standing != review or standing.finished or check_approval(product, standing)):
                 return waiting("The preview review changed. Check the change again.")
             if review and (product.id, product["client_id"].id) != (review["product_id"].id, review["client_id"].id):
                 return waiting("The Client changed. Prepare the current preview again.")
@@ -979,7 +978,7 @@ def is_current_decline(review: MergeReceipt) -> bool:
     return bool(
         client_says(review) == Said.DECLINED
         and not review.landed
-        and review.ids == latest_from_client(review.env, review["product_id"], review.change, str(review.repository)).ids
+        and review.ids == current_review(review.env, review["product_id"], review.change, str(review.repository)).ids
     )
 
 
@@ -992,6 +991,12 @@ def reopen_declined_review(env: api.Environment, number: int, repository: int, c
     if not review or not review.try_lock_for_update(allow_referencing=True) or not can_undo_decline(review, env.uid):
         return waiting(REVIEW_ENDED, "Client")
     review.write({"withdrawn": True})
+    if change.head != review.head:
+        from .client_asks import ask_again
+
+        # The preview they saw is gone, so the worker asks once the updated one is ready.
+        ask_again(review, change.head)
+        return Result("review_reopened", "The Client is asked again about the updated change.", "Launchplane", status=HTTPStatus.OK)
     reopened = keep_client_review(
         env,
         review["product_id"],
@@ -1025,7 +1030,7 @@ def undo_decline(env: api.Environment, number: int) -> Result:
             repository = host.identity.repository_id
             change = host.change(review.change)
             base = host.merge_base(change) if change.state == "open" else ""
-            same = bool(base) and matches_review(host, review, change, base)
+            same = bool(base) and matches_review(host, review, change, base, strict=True)
         if not same or change.merged:
             return waiting(DECLINE_ENDED, "Client")
         with env.registry.cursor() as guard:

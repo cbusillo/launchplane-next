@@ -1037,7 +1037,7 @@ class MergeHost:
             return False
         return same_text_edits(self.lines(old[1]), self.lines(reviewed[1]), self.lines(new[1]), self.lines(current[1]))
 
-    def same_change(self, base: str, head: str, current_base: str, current_head: str) -> bool:
+    def same_change(self, base: str, head: str, current_base: str, current_head: str, *, strict: bool = False) -> bool:
         if (base, head) == (current_base, current_head):
             return True
         try:
@@ -1045,15 +1045,20 @@ class MergeHost:
             updated = self.contribution(current_base, current_head)
             return original.keys() == updated.keys() and all(self.same_edit(edit, updated[name]) for name, edit in original.items())
         except GitHostError, GitHubException, AttributeError, KeyError, TypeError, ValueError:
+            if strict:
+                raise GitHostError("Could not compare the two versions of this change.") from None
             return False
+
+    def is_on(self, branch: str, revision: str) -> bool:
+        path = f"{self.path}/compare/{revision}...{quote(branch, safe='')}"
+        return self.read(path, per_page=1)["status"] in ("ahead", "identical")
 
     def landed(self, change: Change) -> Commit | None:
         if not change.merged or change.target != change.default_branch or not change.candidate:
             return None
         try:
             landed = self.commit(change.candidate)
-            path = f"{self.path}/compare/{landed.revision}...{quote(change.target, safe='')}"
-            return landed if self.read(path, per_page=1)["status"] in ("ahead", "identical") else None
+            return landed if self.is_on(change.target, landed.revision) else None
         except GitHubException, AttributeError, KeyError, TypeError, ValueError:
             raise GitHostError("Could not verify the merge with the git host.") from None
 
@@ -1087,13 +1092,13 @@ class MergeHost:
                 raise MergeRefused("The git host couldn't bring this change up to date with the default branch.") from None
             raise
 
-    # Whether every commit since `reviewed` only merged another branch in.
-    def was_only_updated(self, reviewed: str, head: str) -> bool:
+    # Whether every commit since `reviewed` only merged the default branch in.
+    def was_only_updated(self, reviewed: str, head: str, target: str) -> bool:
         for _ in range(UPDATES_FOLLOWED):
             if head == reviewed:
                 return True
             parents = self.commit(head).parents
-            if len(parents) != 2:
+            if len(parents) != 2 or not self.is_on(target, parents[1]):
                 return False
             head = parents[0]
         return False

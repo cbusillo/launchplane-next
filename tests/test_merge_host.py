@@ -408,19 +408,23 @@ def test_a_branch_update_names_the_exact_head_and_a_refusal_is_told(status: int)
     assert sent == [("PUT", f"{REPOSITORY}/pulls/42/update-branch", {"expected_head_sha": BLOCKED.head})]
 
 
-def test_only_commits_that_merged_another_branch_in_count_as_an_update() -> None:
-    reviewed, updated, twice, pushed = (letter * 40 for letter in "1234")
-    parents = {updated: [reviewed, BASE], twice: [updated, BASE], pushed: [updated], reviewed: [BASE]}
+def test_only_commits_that_merged_the_default_branch_in_count_as_an_update() -> None:
+    reviewed, updated, twice, pushed, other = (letter * 40 for letter in "12345")
+    parents = {updated: [reviewed, BASE], twice: [updated, BASE], pushed: [updated], reviewed: [BASE], other: [reviewed, pushed]}
 
     def respond(request: httpx2.Request) -> httpx2.Response:
+        if "/compare/" in request.url.path:
+            on_main = f"{BASE}..." in request.url.path
+            return httpx2.Response(200, json={"status": "ahead" if on_main else "diverged"})
         revision = request.url.path.rsplit("/", 1)[-1]
         commit = {"sha": revision, "tree": {"sha": BASE}, "parents": [{"sha": parent} for parent in parents[revision]]}
         return httpx2.Response(200, json=commit)
 
     with GitHub(transport=httpx2.MockTransport(respond)) as client:
         host = MergeHost(client, FIXTURE)
-        assert [host.was_only_updated(reviewed, head) for head in (updated, twice, pushed)] == [True, True, False]
-        assert not host.was_only_updated(pushed, twice)
+        answers = [host.was_only_updated(reviewed, head, "main") for head in (updated, twice, pushed, other)]
+        assert answers == [True, True, False, False]
+        assert not host.was_only_updated(pushed, twice, "main")
 
 
 @pytest.mark.parametrize("last", ["SUCCESS", "SKIPPED"])
@@ -625,6 +629,8 @@ def test_only_the_prs_own_file_changes_survive_a_base_update() -> None:
         assert host.same_change(BASE, head, newer, rebased)
         truncated = True
         assert not host.same_change(BASE, head, newer, rebased)
+        with pytest.raises(GitHostError):
+            host.same_change(BASE, head, newer, rebased, strict=True)
         truncated = False
         files[BASE] = [blob("file", b"A\nB\nA\n")]
         files[head] = [blob("file", b"C\nB\nA\n")]
