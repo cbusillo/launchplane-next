@@ -40,8 +40,8 @@ class TestObservationViews(TransactionCase):
         )
         form = self.env.ref("launchplane.product_form").id
 
-        def opens(user: models.BaseModel) -> dict[str, bool]:
-            sent = cast(Any, self.env["launchplane.product"].with_user(user)).get_views([(form, "form")])
+        def opens(person: models.BaseModel) -> dict[str, bool]:
+            sent = cast(Any, self.env["launchplane.product"].with_user(person)).get_views([(form, "form")])
             (rows,) = etree.fromstring(sent["views"]["form"]["arch"]).xpath("//field[@name='site_updates']")
             (table,), (cards,) = rows.xpath("list"), rows.xpath("kanban")
             return {"computer": table.get("no_open") != "1", "phone": cards.get("can_open") != "0"}

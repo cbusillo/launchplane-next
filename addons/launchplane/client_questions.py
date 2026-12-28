@@ -255,7 +255,7 @@ class ClientQuestion(models.Model):
         sent = release._request() if release else None  # pyright: ignore[reportPrivateUsage]
         if not sent:
             raise UserError(REPLACED)
-        return sent.sudo(False).action_file_issue()
+        return sent.sudo(flag=False).action_file_issue()
 
     def _ask(self, decision: str) -> dict[str, Any]:
         self.ensure_one()
