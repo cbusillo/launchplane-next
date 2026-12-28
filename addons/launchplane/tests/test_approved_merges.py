@@ -153,7 +153,7 @@ class TestApprovedMerges(MergeFixture):
         self.host.same_change.assert_called_with(BASE, HEAD, TREE, UPDATED, strict=False)
         self.assertEqual(review.landed, LANDED)
 
-    def test_an_approved_change_merges_and_closes_while_its_preview_makes_way_for_the_updated_version(self) -> None:
+    def test_an_approved_change_merges_while_its_preview_makes_way_for_the_updated_version(self) -> None:
         name, lane = str(self.product.name), f"preview-{CHANGE.number}"
         registration = records(self.env, LaneRegistration).create({"product_id": self.product.id, "name": lane})
         base = {"product": name, "product_id": self.product.id, "lane": lane, "lane_id": registration.id, "asked_by": EVENT_ACTOR}
@@ -172,7 +172,7 @@ class TestApprovedMerges(MergeFixture):
         self.assertFalse(self._work())
         self.assertEqual(review.landed, LANDED)
         self.assertEqual(update.stands, Stands.WORKING, "The merge leaves the preview's own work alone.")
-        check_event_requests(update, Work.RETIRE)
+        check_event_requests(update, Work.RETIRE)  # Closing the change is not refused either.
 
     def test_the_client_is_asked_again_when_only_the_update_changed_the_content(self) -> None:
         review = self._approved()

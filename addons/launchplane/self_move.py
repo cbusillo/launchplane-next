@@ -1381,6 +1381,9 @@ class BedLanes(Lanes):
                 if lane.is_unopened(generation) and (result := self.new_preview(target, generation, attempt, witness)):
                     return result
             return super().move(target, generation, attempt, witness, recover_first=target.published)
+        except LoginRemovalRefused as error:
+            problems = self.start_old_copy(target.product, target.lane, witness)
+            raise LoginRemovalRefused(" ".join((str(error), *problems))) from error
         except (Cancelled, CouldNotPutBack) as error:
             removed, _ = self.discard_preview_restores(target.product, target.lane, generation, witness, putting_back=True)
             if isinstance(error, Cancelled):

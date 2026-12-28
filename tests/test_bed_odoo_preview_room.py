@@ -88,6 +88,7 @@ def builds() -> Iterator[dict[int, str]]:
         retire_with_its_data(PRODUCT, LANE)
         remove_product_copies(PRODUCT)
         stop_recorded_git_host()
+        on_scratch(f"docker image rm --force {IMAGE}:{BROKEN_RUN} >/dev/null 2>&1 || true")
         remove_builds()
 
 

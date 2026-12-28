@@ -9,9 +9,9 @@ from unittest.mock import Mock, patch
 
 from odoo.tests import TransactionCase
 
-from launchplane.act import Lanes, Scope, Stopped
+from launchplane.act import Cancelled, CouldNotPutBack, Lanes, Scope, Stopped
 from launchplane.container_host import PreviewRoom
-from launchplane.docker_answers import ContainerHostError
+from launchplane.docker_answers import ContainerHostError, LoginRemovalRefused
 from launchplane.git_host import Publication
 from launchplane.host_secrets import HostSecrets
 from launchplane.instance import (
@@ -35,7 +35,7 @@ from launchplane.product import ProductError
 from launchplane.proxy import ProxyError
 from launchplane.record import Asked, Gate, RecordError, Refused, Stands
 from launchplane.sizing import MIB
-from launchplane.steps import StartInstance
+from launchplane.steps import PutBack, StartInstance
 from launchplane.telling import Witness
 from launchplane.workflow import Publisher
 
@@ -201,6 +201,27 @@ class TestPreviewIdle(TransactionCase):
             old = old.model_copy(update={"state": InstanceState.STOPPED})
             lanes.clean_up(name, self.lane, "generation", 1, witness, logins=True)
         host.start_part.assert_called_once_with("old", witness)
+
+    def test_the_old_copy_starts_again_whichever_way_a_move_ends_without_a_new_one(self) -> None:
+        lanes = BedLanes(Mock(), Mock(), self.store)
+        target = LaneBuild(product=str(self.product.name), lane=self.lane, build="b")
+        endings = (
+            (Cancelled(PutBack()), CouldNotPutBack),
+            (CouldNotPutBack("Kept"), CouldNotPutBack),
+            (LoginRemovalRefused("In use"), LoginRemovalRefused),
+        )
+        for ending, answer in endings:
+            with (
+                self.subTest(ending=type(ending).__name__),
+                patch.object(lanes, "preview_lane"),
+                patch.object(lanes, "new_preview", return_value=None),
+                patch.object(lanes, "discard_preview_restores", return_value=(set(), [])),
+                patch.object(Lanes, "move", side_effect=ending),
+                patch.object(lanes, "start_old_copy", return_value=["It did not start."]) as start,
+                cast(TestCase, self).assertRaisesRegex(answer, "It did not start."),
+            ):
+                lanes.move(target, "generation", 1)
+            start.assert_called_once()
 
     def test_a_queued_move_needs_the_size_it_was_asked_with(self) -> None:
         host, proxy = self._server(600)
