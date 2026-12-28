@@ -82,7 +82,7 @@ class RecordingContainer:
             "Mounts": self.mounts,
         }
 
-    def logs(self, tail: int) -> bytes:
+    def logs(self, tail: int | None = None) -> bytes:
         self.calls.append(f"logs {tail}")
         return b""
 
