@@ -120,4 +120,14 @@ def test_more_previews_than_fit_share_a_server_with_testing_by_room_and_last_use
         record_property("seconds from a closed change to an open preview", round(time.monotonic() - closed))
     assert not visitor.failures and len(set(visitor.answers_in_order())) == 1
     assert awake(product) == {"testing", "preview-1", "preview-2"}
+    record_property("room with two previews", room(product))
+
+    # With room for one copy, the old one stops before the new one starts.
+    assert retire(product, "preview-1")[0] == 200
+    promised += before["preview"]
+    on_scratch(f"docker update --memory {promised} --memory-swap {promised} {product}-neighbor")
+    updated = time.monotonic()
+    assert move_lane(product, "preview-2", second)[0] == 200
+    record_property("seconds to update where one copy fits", round(time.monotonic() - updated))
+    assert awake(product) == {"testing", "preview-2"}
     record_property("room at the end", room(product))

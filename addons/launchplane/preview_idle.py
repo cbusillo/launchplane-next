@@ -209,19 +209,33 @@ def has_room(store: RequestStore, host: ContainerHost, proxy: Proxy, request: in
         need = (
             size.memory_mib * MIB if size else room.sites.get((key[0], "testing")) or max(known, default=UNLIMITED_START_MIB * MIB)
         )
-        if need <= room.free + sum(held for held, _ in others.values()):
+        asleep = room.free + sum(held for held, _ in others.values())
+        own = room.awake[key][0] if key in room.awake else 0
+        if need <= asleep + own:
             # Sleeping frees no disk.
             if not wakes and host.storage is not None and host.storage.is_nearly_full():
                 _logger.warning("%s/%s waits because the disk of its server is nearly full.", *key)
                 return False
             if need <= room.free:
                 return True
+            if asleep < need <= room.free + own:
+                return stop_old_copy(host, proxy, key)
             sleep_longest_unused(store, host, proxy, room._replace(awake=others))
         else:
             _logger.warning("%s/%s needs %s MiB, and its server has %s MiB for previews.", *key, need // MIB, room.free // MIB)
     except (ContainerHostError, DockerException, ProxyError, ValidationError) as error:
         _logger.warning("Could not read the room for %s/%s: %s", *key, error)
     return False
+
+
+# Where a server never holds both copies of a preview, the old one stops before the new one starts, once nobody looks at it.
+def stop_old_copy(host: ContainerHost, proxy: Proxy, lane: tuple[str, str]) -> bool:
+    routes = proxy.read()
+    log = host.read_log_since(PROXY_NAME, datetime.now(UTC) - VISITOR_GONE)
+    if lane in lane_visits(log, routes.lanes_by_public_host()) or has_open_page(host, web_address_of(*lane), routes):
+        return False
+    host.stop_web(*lane)
+    return True
 
 
 # A site may have grown since the previews beside it started. While one of them is being changed, its two versions count for both.
