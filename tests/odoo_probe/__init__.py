@@ -1,5 +1,6 @@
 import logging
 import os
+import signal
 import sys
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
@@ -161,10 +162,18 @@ def use_recorded_publisher(reader: Callable[..., Any]) -> Callable[..., Any]:
     return open_reader
 
 
+def crash_on_request(carry: Callable[..., Any]) -> Callable[..., Any]:
+    @wraps(carry)
+    def carried(lanes: Any, request: Any, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        if (HOLDS / f"crash-on-{request.id}").exists():
+            os.kill(os.getpid(), signal.SIGKILL)
+        return carry(lanes, request, *args, **kwargs)
+
+    return carried
+
+
 def install() -> None:
     running_worker = "lane_worker" in sys.argv and "--host-operations" not in sys.argv
-    if running_worker and (HOLDS / "crash-worker").exists():
-        raise SystemExit(71)
     git_host.reader = use_recorded_publisher(git_host.reader)
     git_host.public_reader = use_recorded_publisher(git_host.public_reader)
     HostLogins.read_logins = refuse_login_read(HostLogins.read_logins)  # pyright: ignore[reportAttributeAccessIssue]
@@ -178,7 +187,7 @@ def install() -> None:
     api = import_module("docker").APIClient
     api._get_raw_response_socket = record_switch_port(api._get_raw_response_socket)
     host.read_folder_data = lose_inventory(host.read_folder_data)
-    worker.carried_out = track_lane(worker.carried_out, working)
+    worker.carried_out = track_lane(crash_on_request(worker.carried_out), working)
     lanes = import_module("launchplane.act").Lanes
     lanes.take = hold_step(lanes.take)
     if os.getenv("LAUNCHPLANE_FIRST_START_PROBE"):

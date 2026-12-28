@@ -184,7 +184,7 @@ def admit_event(
         env = api.Environment(cr, SUPERUSER_ID, {})
         target = lane_host(env, product, lane)
     if target is None:
-        raise Refused("Waiting for an attached product host.")
+        raise Refused(f"No server is chosen for {lane}.")
     host = target.connect(process_secrets)
     with closing(host.client):
         host.read_secrets()

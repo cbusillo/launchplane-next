@@ -156,13 +156,13 @@ class ReleasedProduct(models.Model):
     _inherit = "launchplane.product"
 
     site_release = fields.Char(compute="_compute_release", groups="base.group_system")
-    site_release_line = fields.Char(compute="_compute_release", groups="base.group_system")
+    site_release_line = fields.Char(compute="_compute_release")
     site_release_kept = fields.Boolean(compute="_compute_release", groups="base.group_system")
     site_release_changes = fields.Text(compute="_compute_release", groups="base.group_system")
-    site_release_request = fields.Integer(compute="_compute_release", groups="base.group_system")
+    site_release_request = fields.Integer(compute="_compute_release")
     site_release_cancel = fields.Boolean(compute="_compute_release", groups="base.group_system")
     site_release_state = fields.Char(compute="_compute_release", groups="base.group_system")
-    site_release_busy = fields.Boolean(compute="_compute_release", groups="base.group_system")
+    site_release_busy = fields.Boolean(compute="_compute_release")
 
     def _compute_release(self) -> None:
         director = bool(request and signed_in_director())

@@ -122,7 +122,6 @@ def configure_watch(slot: str, variables: dict[str, str], nginx: str) -> str:
     base = int(slot) * 10000
     variables.update(
         COMPOSE_PROJECT_NAME=f"launchplane-watch-{slot}",
-        LAUNCHPLANE_WORKER_RESTART="unless-stopped",
         LAUNCHPLANE_WATCH_BRIDGE=f"lp-watch-{slot}",
         LAUNCHPLANE_WATCH_WEB_PORT=str(base + 8701),
         LAUNCHPLANE_WATCH_SOCKET_PORT=str(base + 8702),

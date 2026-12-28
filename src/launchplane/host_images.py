@@ -13,9 +13,14 @@ from docker.errors import ImageNotFound
 
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, attempting
 from launchplane.host_secrets import HostSecrets
+from launchplane.pull import NOT_OFFERED
 from launchplane.secret_boundary import cleaned
 
 PULL_SECONDS: Final = 180.0
+
+
+class ImageUnreachable(ContainerHostRefused):
+    pass
 
 
 class HostImages:
@@ -49,9 +54,10 @@ class HostImages:
             with attempting(f"Verifying fetched image {image}", self.address):
                 self.client.images.get(image)
         except subprocess.TimeoutExpired:
-            raise ContainerHostRefused(f"{action} exceeded its {PULL_SECONDS:g} s deadline.") from None
+            raise ImageUnreachable(f"{action} exceeded its {PULL_SECONDS:g} s deadline.") from None
         except (ContainerHostError, OSError) as error:
-            raise ContainerHostRefused(f"{action} failed: {cleaned(str(error), self.secrets.seen)}") from None
+            failure = ContainerHostRefused if isinstance(error, ContainerHostRefused) else ImageUnreachable
+            raise failure(f"{action} failed: {cleaned(str(error), self.secrets.seen)}") from None
         logging.getLogger(__name__).info("Fetched %s in %.2f s", image, time.monotonic() - started)
 
     def pull(self, image: str, *, published: bool) -> None:
@@ -77,4 +83,5 @@ class HostImages:
         if result.returncode == -signal.SIGALRM:
             raise subprocess.TimeoutExpired("image pull", PULL_SECONDS)
         if result.returncode:
-            raise ContainerHostRefused(result.stderr.strip() or f"Image pull exited with status {result.returncode}.")
+            failure = ContainerHostRefused if result.returncode == NOT_OFFERED else ContainerHostError
+            raise failure(result.stderr.strip() or f"Image pull exited with status {result.returncode}.")

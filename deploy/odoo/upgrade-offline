@@ -386,12 +386,8 @@ upgrade_data() {
 
 select_compose_image() {
     settings=$(mktemp .env.upgrade-XXXXXXXX)
-    if [[ -f .env ]]; then sed '/^LAUNCHPLANE_ODOO_IMAGE=/d; /^LAUNCHPLANE_WORKER_RESTART=/d' .env > "$settings"; fi
-    worker_restart=on-failure:10
-    if [[ $(docker image inspect -f '{{index .Config.Labels "launchplane.executor.crash-window"}}' "$image") == enabled ]]; then
-        worker_restart=on-failure
-    fi
-    printf '\nLAUNCHPLANE_ODOO_IMAGE=%s\nLAUNCHPLANE_WORKER_RESTART=%s\n' "$image" "$worker_restart" >> "$settings"
+    if [[ -f .env ]]; then sed '/^LAUNCHPLANE_ODOO_IMAGE=/d' .env > "$settings"; fi
+    printf '\nLAUNCHPLANE_ODOO_IMAGE=%s\n' "$image" >> "$settings"
     mv "$settings" .env
 }
 
