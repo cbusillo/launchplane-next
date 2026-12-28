@@ -76,6 +76,7 @@ def app_client(repository: str | None, access: Access) -> GitHub[AppInstallation
         "merge": {
             "contents": "write",
             "pull_requests": "write",
+            "workflows": "write",
             "actions": "read",
             "administration": "read",
             "checks": "read",
@@ -607,6 +608,14 @@ class CheckedChange:
     publication: Publication
 
 
+@dataclass(frozen=True)
+class OpenChange:
+    number: int
+    title: str
+    body: str
+    head: str
+
+
 def merge_client(repository: str, access: Access) -> GitHub[Any]:
     if os.environ.get("PLATFORM_INSTANCE") == "prod":
         if not (MERGE_CREDENTIAL / "private-key.pem").exists():
@@ -767,6 +776,10 @@ class MergeHost:
         if not isinstance(body, list) or 'rel="next"' in response.headers.get("link", ""):
             raise GitHostError("The git host returned incomplete merge evidence.")
         return cast(list[dict[str, Any]], body)
+
+    def open_changes(self) -> list[OpenChange]:
+        changes = self.read_list(f"{self.path}/pulls", state="open", per_page=100)
+        return [OpenChange(row["number"], row["title"], row["body"] or "", row["head"]["sha"]) for row in changes]
 
     def rules(self, base: str) -> None:
         target = quote(self.target, safe="")
@@ -991,9 +1004,6 @@ class MergeHost:
         return {
             name: (before.get(name), after.get(name)) for name in before.keys() | after.keys() if before.get(name) != after.get(name)
         }
-
-    def changes_workflows(self, base: str, head: str) -> bool:
-        return any(name.startswith(".github/workflows/") for name in self.contribution(base, head))
 
     def lines(self, sha: str) -> list[bytes]:
         blob = self.read(f"{self.path}/git/blobs/{sha}")

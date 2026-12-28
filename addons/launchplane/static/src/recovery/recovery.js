@@ -125,6 +125,8 @@ function recoveryAction(env, { params }) {
 
 const REFRESH_EVERY = 30_000;
 const LOOK_AGAIN_AFTER = 30 * 60_000;
+// Just under four refreshes, so the fourth one reads again.
+const READ_CHANGES_EVERY = 3.5 * REFRESH_EVERY;
 const RELEASE_FIELDS = ["site_release", "site_release_line", "site_release_kept", "site_release_changes", "site_release_request", "site_release_cancel", "site_release_state", "site_release_busy"];
 
 function siteState({ site_running, site_review, site_work }) {
@@ -188,6 +190,27 @@ class WorkForm extends FormController {
                 show(id, values);
             }
         };
+        let changes = {};
+        const lookForChanges = async (id) => {
+            const same = changes.id === id;
+            const { site_changes } = this.model.root.data;
+            // A reading drops a merged change, so it waits while a window or a button is still working on one.
+            const working = this.buttonWorking || document.querySelector(".o_dialog");
+            if (!site_changes || working || (same && (changes.reading || Date.now() - changes.at < READ_CHANGES_EVERY))) {
+                return;
+            }
+            const asked = { id, at: Date.now(), note: same ? changes.note : null, reading: true };
+            changes = asked;
+            try {
+                asked.note = await orm.silent.call("launchplane.product", "read_changes", [[id]]);
+            } catch {
+                asked.note = _t("Couldn't read the changes. Trying again.");
+            }
+            asked.reading = false;
+            if (changes === asked) {
+                refresh();
+            }
+        };
         let releaseReads = 0;
         let closing;
         // While a window is open the box and the list hold still. Both are read again as soon as it closes.
@@ -242,9 +265,14 @@ class WorkForm extends FormController {
             if (update.id === resId && (update.state === null || update.state === siteState(data))) {
                 show(resId, update.values);
             }
+            if (changes.id === resId && changes.note !== null) {
+                const none = data["site_changes"]?.records.length ? "" : _t("No open changes");
+                show(resId, { site_changes_note: changes.note || none });
+            }
         };
         const refreshSite = async (id) => {
             const asked = this.model.root;
+            void lookForChanges(id);
             try {
                 if ("site_check" in asked.data) {
                     const [{ site_check }] = await orm.silent.read("launchplane.product", [id], ["site_check"]);

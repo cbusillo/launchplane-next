@@ -64,6 +64,7 @@ class PreviewReading:
     build: str | None
     paused: bool = False
     address: str = ""
+    has_server: bool = True
 
 
 def pending_idle_pause(env: api.Environment, product: int, lane: str) -> bool:

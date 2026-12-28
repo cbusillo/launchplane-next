@@ -44,9 +44,10 @@ type Operation = Literal[
     "site_slow",
     "house_assistant",
     "change",
+    "open_changes",
 ]
 SOCKET = Path("/run/launchplane-operations/reader.sock")
-WORKER_OPERATIONS = ("store_odoo_secrets", "site_backups", "change")
+WORKER_OPERATIONS = ("store_odoo_secrets", "site_backups", "change", "open_changes")
 PRIVATE_SETTINGS_SOCKET = SOCKET.with_name("private-settings.sock")
 DATABASE_ATTEMPTS = 3
 
@@ -198,12 +199,13 @@ def gate_operation(env: api.Environment, call: Call) -> Reply:
         if call.bearer:
             return Reply(status=403, body={"error": "A signed-in Client session is required."})
         return decide_from_session(env, call.arguments)
-    if call.operation == "change":
+    if call.operation in ("change", "open_changes"):
         from .merges import change_operation
+        from .site_changes import read_open_changes
 
         if call.bearer:
             return Reply(status=403, body={"error": "A signed-in administrator session is required."})
-        return change_operation(env, call.arguments)
+        return (change_operation if call.operation == "change" else read_open_changes)(env, call.arguments)
     if call.operation in ("hotfix", "rollback", "site_power", "site_slow", *WORKER_OPERATIONS):
         return director_operation(env, call)
     return request_operation(env, call)

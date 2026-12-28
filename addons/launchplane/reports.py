@@ -207,14 +207,9 @@ class Product(models.Model):
         changed = self.filtered(lambda product: product.production_use != target)
         if not changed or self.env.su:
             return
-        if not is_director(self.env) or target == LIVE:
+        if not is_director(self.env):
             # noinspection PyProtectedMember
-            message = self.env._("Launchplane sets Live after the first live release.")  # pyright: ignore[reportUnknownMemberType]
-            raise AccessError(message)
-        if target == FIRST_LIVE_RELEASE and any(product.production_use == LIVE for product in changed):
-            # noinspection PyProtectedMember
-            message = self.env._("A Live site can't go back to Going live.")  # pyright: ignore[reportUnknownMemberType]
-            raise ValidationError(message)
+            raise AccessError(self.env._("Only the Director can do this."))  # pyright: ignore[reportUnknownMemberType]
         if target == PRELAUNCH and has_client_release(changed):
             # noinspection PyProtectedMember
             message = self.env._(  # pyright: ignore[reportUnknownMemberType]
