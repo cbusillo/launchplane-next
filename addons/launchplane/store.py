@@ -1284,11 +1284,17 @@ class RequestStore:
 
     @staticmethod
     def hold_refusal(product: ProductRecord, hold_revision: str = "") -> str | None:
-        if not product._stops_releases():  # pyright: ignore[reportPrivateUsage]
+        if not product["releases_held"]:
             return None
         if not hold_revision:
             return RELEASE_HELD
         return None if hold_revision == release_hold_revision(product) else RELEASE_HOLD_CHANGED
+
+    # A hotfix or a rollback mends a site people may still use, so only an ordinary release stops.
+    @staticmethod
+    def is_archived_release(row: MoveRequest) -> bool:
+        review = row["release_review_id"]
+        return bool(review and not review.temporary_hotfix and not row["rollback_of_id"] and not row["product_id"].active)
 
     # A hotfix owns the closed site from the moment the switched release it replaces names it. A hold cannot stop it then.
     @classmethod
@@ -1312,6 +1318,8 @@ class RequestStore:
                 refusal = self.check_release(row)
             if refusal or not starting or self.owns_closed_site(row):
                 return refusal
+            if self.is_archived_release(row):
+                return RELEASE_HELD
             hotfix = not row["rollback_of_id"] and row["release_review_id"].temporary_hotfix
             return self.hold_refusal(row["product_id"], row["hotfix_hold_revision"] if hotfix else "")
 
@@ -2144,7 +2152,7 @@ class RequestStore:
             row.lane != "production"
             or not (row["release_review_id"] or row["rollback_to_id"] or row["settings_source_id"])
             or row["hotfix_hold_revision"]
-            or not row["product_id"]._stops_releases()
+            or not (row["product_id"].releases_held or RequestStore.is_archived_release(row))
             or RequestStore.owns_closed_site(row)
         ):
             return False

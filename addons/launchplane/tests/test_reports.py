@@ -1,3 +1,5 @@
+import json
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
 from unittest import TestCase
@@ -17,8 +19,7 @@ from launchplane.down_alert import CONTROL_PRODUCT_PAGE
 from launchplane.public_check import Outcome
 from launchplane.record import Refused
 
-from .. import home
-from .. import models as observed
+from .. import home, inventory
 from ..reports import product_named
 
 
@@ -559,19 +560,23 @@ class TestReports(HttpCase):
         self.assertIn(site.id, home.production_targets(self.env))
         self.assertTrue(requests.create([work]))
 
-    def test_archiving_a_site_with_nothing_live_or_running_needs_no_warning(self) -> None:
+    def test_archiving_asks_plainly_unless_the_site_may_be_on_a_server(self) -> None:
         site = cast(Any, self.accounts[0][1])
-        self.assertEqual(site.archive_notice(), "")
-        running = {
-            "product": site.name,
-            "lane": "testing",
-            "container": "x",
-            "build": "x",
-            "state": "running",
-            "product_id": site.id,
-        }
-        with patch.object(observed, "read_inventory", return_value={"instances": [running]}):
-            self.assertTrue(site.archive_notice())
+        body: dict[str, object] = {"lanes": [], "instances": [], "web_addresses": [], "read_at": datetime.now(UTC).isoformat()}
+
+        def notice(*, seen: bool = False, unread: bool = False) -> str:
+            errors = {"host_errors": {"server": "No answer"}} if unread else {}
+            lanes = {(str(site.name), "testing"): site.id} if seen else {}
+            snapshot = inventory.Snapshot(json.dumps(body | errors).encode(), {}, lanes, {}, {}, {})
+            with patch.object(inventory, "read_snapshot", return_value=snapshot):
+                return site.archive_notice()
+
+        self.assertEqual(notice(), "")
+        self.assertEqual(notice(unread=True), "")
+        self.assertTrue(notice(seen=True))
+        self.env["launchplane.lane.registration"].create([{"product_id": site.id, "name": "testing"}])
+        self.assertEqual(notice(), "")
+        self.assertTrue(notice(unread=True))
 
     def test_product_removal_cannot_turn_a_private_ticket_into_an_ordinary_ticket(self) -> None:
         (client, product), _ = self.accounts

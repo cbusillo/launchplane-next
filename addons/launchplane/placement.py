@@ -17,7 +17,7 @@ from .boundary import process_secrets
 from .hosts import Host, HostRecord, default_host_record, host_connection, lane_host
 from .operations import Reply
 from .people import can_work_on, is_seat, visible_products
-from .reports import LIVE, Product, product_named
+from .reports import ARCHIVED_TOO, LIVE, Product, product_named
 from .requests import LaneRegistration, MoveRequest, is_routine_lane, records
 from .store import RequestStore, active_lane_request_domain, lock_lane, try_lane_turn, writer_hosts
 
@@ -151,4 +151,7 @@ def agent_host_is_live(env: api.Environment, destination: HostRecord, host: Cont
         if PRODUCT_LABEL in part.labels and part.labels.get(LANE_LABEL) == "production"
     }
     products = records(env(su=True), Product)
-    return bool(production and products.search_count([("name", "in", sorted(production)), ("production_use", "=", LIVE)], limit=1))
+    return bool(
+        production
+        and products.search_count([("name", "in", sorted(production)), ("production_use", "=", LIVE), ARCHIVED_TOO], limit=1)
+    )

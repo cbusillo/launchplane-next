@@ -402,7 +402,7 @@ The Authentik groups `Launchplane Clients` and `Launchplane Staff` map to Odoo b
 
 Both are in the menu on a site's registration. **Delete** is for a site added by mistake. Odoo refuses once the site has a lane, a request, a check, a ticket or any other history.
 
-**Archive** is for a site that is finished. The site itself is not touched. Launchplane stops checking it, stops alerting, stops updating Testing and refuses new work, and the confirmation says so when the site is live or still running. Work already running finishes, except that a release stops before it switches. A release waiting for its Client can't be accepted. The site's Client no longer sees it, but can still read and send reports about it.
+**Archive** is for a site that is finished. The site itself is not touched. Launchplane stops checking it, stops alerting, stops updating Testing and refuses new work, and the confirmation says so when the site is live or still running. Work already running finishes. A release that has not started waits until the site is back, and its Client can't accept it before then. The Client can still answer a hotfix that is already live. The site's Client no longer sees it, but can still read and send reports about it.
 
 An archived site keeps its name and gives up its addresses. To bring it back, filter registration by **Archived**, open the site and choose **Unarchive**. Checks start again by themselves. If another site has taken an address, Odoo says so and the site stays archived.
 

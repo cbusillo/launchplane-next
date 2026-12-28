@@ -118,7 +118,7 @@ class ReleaseReview(models.Model):
             return RELEASE_ROLLED_BACK
         if accepting and self._was_rejected():
             return RELEASE_REJECTED
-        if accepting and self["product_id"]._stops_releases():
+        if accepting and self["product_id"]["releases_held"]:
             return RELEASE_HELD
         return None
 
@@ -199,6 +199,8 @@ def client_reviews(env: api.Environment) -> ReleaseReview:
             *COUNTED,
             ("client_id", "=", partner),
             ("product_id.client_id", "=", partner),
+            "|",
+            ("temporary_hotfix", "=", True),
             ("product_id.active", "=", True),
             ("production_use", "!=", PRELAUNCH),
             ("product_id.production_use", "!=", PRELAUNCH),

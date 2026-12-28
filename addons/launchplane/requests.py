@@ -285,7 +285,9 @@ class MoveRequest(models.Model):
 
     @api.model_create_multi
     def create(self, vals_list: list[dict[str, Any]]) -> Self:
-        numbers = [vals["product_id"] for vals in vals_list if vals.get("product_id")]
+        # A retry or a rollback finishes work the site already has.
+        new = [vals for vals in vals_list if not (vals.get("release_retry") or vals.get("rollback_of_id"))]
+        numbers = [vals["product_id"] for vals in new if vals.get("product_id")]
         if self.env["launchplane.product"].sudo().search_count([("id", "in", numbers), ("active", "=", False)], limit=1):
             raise Refused(SITE_ARCHIVED)
         # noinspection PyTypeChecker

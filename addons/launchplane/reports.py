@@ -8,7 +8,6 @@ from odoo import api, fields, models
 from odoo.exceptions import AccessError, UserError, ValidationError
 from psycopg2.errors import ForeignKeyViolation
 
-from launchplane.instance import InstanceState
 from launchplane.judge import Work
 from launchplane.public_check import lane_public_host
 from launchplane.record import Stands
@@ -128,7 +127,7 @@ class Product(models.Model):
         except ValueError as error:
             raise ValidationError(str(error)) from None
         if hosts:
-            other_products = self.sudo().search([("id", "!=", self.id)])
+            other_products = self.sudo().search([("id", "!=", self.id), ("active", "=", True)])
             if any(hosts & product._lane_hosts() for product in other_products):
                 # noinspection PyProtectedMember
                 raise ValidationError(self.env._("Another site already uses this address."))  # pyright: ignore[reportUnknownMemberType]
@@ -218,9 +217,6 @@ class Product(models.Model):
             self.sudo().filtered("check_gap_notified").check_gap_notified = False
         return saved
 
-    def _stops_releases(self) -> bool:
-        return bool(self.releases_held or not self.active)
-
     @api.readonly
     def archive_notice(self) -> str:
         from .home import production_targets
@@ -231,26 +227,23 @@ class Product(models.Model):
         say = cast(Callable[..., str], self.env._)  # pyright: ignore[reportUnknownMemberType]
         notices: list[str] = []
         if self.production_use == LIVE and self.ids[0] in production_targets(self.sudo().env):
-            notices.append(
-                say(
-                    "%s is live. It keeps running, but Launchplane stops checking it and won't tell you if it goes down.",
-                    self.display_name,
-                )
-            )
-        scope = fields.Domain("product_id", "in", self.ids)
-        try:
-            if self.env["launchplane.instance"].search_count(
-                scope & fields.Domain("state", "=", InstanceState.RUNNING.value), limit=1
-            ):
-                notices.append(
-                    say("It also keeps using our server.")
-                    if notices
-                    else say("%s keeps running and keeps using our server.", self.display_name)
-                )
-        except UserError:
-            if self.env["launchplane.lane.registration"].search_count(scope, limit=1):
-                notices.append(say("Its server can't be read now. Anything running there keeps running."))
+            live = "%s is live. It keeps running, but Launchplane stops checking it and won't tell you if it goes down."
+            notices.append(say(live, self.display_name))
+        if self._may_be_on_a_server():
+            notices.append(say("Anything it has on our server stays there and keeps running."))
         return " ".join(notices)
+
+    def _may_be_on_a_server(self) -> bool:
+        from .inventory import InventoryUnavailable, LaneInventory, read_snapshot
+
+        try:
+            snapshot = read_snapshot(self.env)
+            if self.ids[0] in snapshot.lanes.values():
+                return True
+            unread = bool(LaneInventory.model_validate_json(snapshot.body).host_errors)
+        except InventoryUnavailable:
+            unread = True
+        return unread and bool(self.env["launchplane.lane.registration"].search_count([("product_id", "in", self.ids)], limit=1))
 
     def _check_production_use_change(self, target: object) -> None:
         from .people import is_director

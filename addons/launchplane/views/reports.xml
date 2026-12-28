@@ -220,7 +220,7 @@
         <field name="arch" type="xml">
             <search>
                 <field name="name" string="Site" filter_domain="['|', ('name', 'ilike', self), ('label', 'ilike', self)]"/>
-                <filter name="archived" string="Archived" domain="[('active', '=', False)]"/>
+                <filter name="archived" string="Archived" domain="[('active', '=', False)]" groups="base.group_system"/>
             </search>
         </field>
     </record>

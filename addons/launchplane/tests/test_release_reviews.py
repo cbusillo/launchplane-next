@@ -88,6 +88,7 @@ from launchplane.proxy import TraefikProxy, route_text
 from launchplane.record import (
     RELEASE_HELD,
     RELEASE_HOLD_CHANGED,
+    SITE_ARCHIVED,
     Asked,
     Gate,
     Held,
@@ -823,12 +824,38 @@ class TestReleaseReviews(HttpCase):
         with patch.object(release_reviews, "call_operation", self._socket):
             self.product.active = False
             self.assertEqual(self._post("accept").status_code, 404)
+            asked = Asked(product=str(self.product.name), lane="testing", work=Work.MOVE, build=BUILD)
+            with cast(TestCase, self).assertRaisesRegex(Refused, escape(SITE_ARCHIVED)):
+                self.store.admit(asked, self.env.uid, "archived")
             self.product.active = True
             row = self._accept_scheduled_release()
+        row.retry_at = False
         self.product.active = False
+        self.assertIsNone(self.store.take_up(row.ids[0]))
         self.assertEqual(self.store.release_permission(str(row.generation)), RELEASE_HELD)
         self.product.active = True
         self.assertIsNone(self.store.release_permission(str(row.generation)))
+
+    def test_archiving_during_a_release_still_lets_it_end_and_keep_its_retry(self) -> None:
+        self._sign_in(self.client)
+        with patch.object(release_reviews, "call_operation", self._socket):
+            row = self._accept_scheduled_release()
+        row.retry_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=1)
+        taken = self.store.take_up(row.ids[0])
+        if taken is None:
+            raise AssertionError("The worker did not take the release.")
+        row.release_original = self.production_source.container
+        self.product.active = False
+        answer = {"outcome": Outcome.NOT_UPDATED, "container_receiving_visitors": row.release_original, "error": NOT_FINISHED}
+        self.store.end(taken.attempt, Stands.FAILED, answer, NOT_FINISHED, decided=Verdict.NONE)
+        self.assertEqual((row.stands, row["replaced_by_id"].stands), (Stands.FAILED, Stands.WAITING))
+
+    def test_a_client_can_still_reject_a_live_hotfix_after_its_site_is_archived(self) -> None:
+        fixture, _followup, _proof = self._hotfix_with_followup()
+        self.product.active = False
+        row = self._reject_hotfix(fixture.original["release_review_id"], fixture.active)
+        self.assertEqual(row["rollback_to_id"], fixture.target)
+        self.assertIsNotNone(self.store.take_up(row.ids[0]))
 
     def test_client_can_bring_forward_the_same_accepted_release_with_a_saved_reason(self) -> None:
         self._sign_in(self.client)

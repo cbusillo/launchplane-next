@@ -184,7 +184,7 @@ def lacks_release_hours(product: Product) -> bool:
 
 def is_unchanged(review: ReleaseReview) -> bool:
     changed = was_review_testing_replaced(review) or last_switch(review["product_id"]) > (review["baseline_id"].id or 0)
-    return not review.decision and not review_expired(review) and not changed
+    return bool(review["product_id"].active) and not review.decision and not review_expired(review) and not changed
 
 
 def can_still_answer(review: ReleaseReview) -> bool:

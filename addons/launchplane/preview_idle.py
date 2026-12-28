@@ -141,7 +141,7 @@ def preview_hosts(registry: Registry) -> list[tuple[Host, set[tuple[str, str]]]]
     groups: dict[str, tuple[Host, set[tuple[str, str]]]] = {}
     with registry.cursor() as cursor:
         env = api.Environment(cursor, SUPERUSER_ID, {})
-        registrations = records(env, LaneRegistration).search([("name", "=like", "preview-%")])
+        registrations = records(env, LaneRegistration).search([("name", "=like", "preview-%"), ("product_id.active", "=", True)])
         owners = {row["product_id"].ids[0] for row in registrations if row["product_id"]}
         reserved = {owner: reserved_previews(env, owner) for owner in owners}
         for registration in registrations:
