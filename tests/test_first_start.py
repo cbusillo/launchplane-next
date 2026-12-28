@@ -148,7 +148,7 @@ def test_only_an_install_that_ended_by_itself_counts_as_failed(
 @pytest.mark.parametrize("log", [None, "", "The files volume contains an entry.", f"{FOUND_EMPTY}\nKeyError"])
 def test_only_a_pair_the_install_found_empty_may_be_deleted_later(log: str | None, monkeypatch: pytest.MonkeyPatch) -> None:
     host = ContainerHost(RecordingDocker().as_client(), "bed")
-    writer = None if log is None else Mock(**{"logs.return_value": log.encode()})
+    writer = None if log is None else Mock(logs=Mock(return_value=log.encode()))
     monkeypatch.setattr(host, "find_container", Mock(side_effect=[None, writer, writer]))
     monkeypatch.setattr(host, "retire_container", Mock())
     monkeypatch.setattr(host, "await_database", Mock())
