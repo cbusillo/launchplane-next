@@ -88,6 +88,7 @@ from launchplane.refreshing import Decision
 from launchplane.refreshing import decide as decide_refresh
 from launchplane.restart import Restart, WebRestart
 from launchplane.running import unfit_to_serve
+from launchplane.sizing import Limit
 from launchplane.steps import (
     PUBLIC_ADDRESS_REQUIRED,
     Action,
@@ -1393,14 +1394,17 @@ class BedLanes(Lanes):
         protected: bool = False,
         public_host: str | None = None,
     ) -> None:
+        if not PREVIEW.fullmatch(lane):
+            super().check_deployment_room(product, lane, description, by, build=build, protected=protected, public_host=public_host)
+
+    @override
+    def take_room(self, demand: Limit, by: Witness, *, first: bool) -> None:
         from .preview_idle import make_way
 
-        if PREVIEW.fullmatch(lane):
-            return
         try:
-            super().check_deployment_room(product, lane, description, by, build=build, protected=protected, public_host=public_host)
+            super().take_room(demand, by, first=first)
         except ContainerHostRefused:
-            if not make_way(self.store, self.scratch, self.ingress):
+            if not make_way(self.store, self.scratch, self.ingress, demand):
                 raise
             raise RefreshWaiting("Making room on the server first. An unused preview goes to sleep.", SERVER_ROOM) from None
 

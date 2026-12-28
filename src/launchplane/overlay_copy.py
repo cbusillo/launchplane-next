@@ -764,7 +764,9 @@ def main(arguments: list[str]) -> None:
         return
     if command == "room" and len(details) == 1:
         names = [name for name in json.loads(details[0]) if DATA_SET_NAME.fullmatch(name)]
-        sizes = {name: (bytes_kept(directory / name), bytes_kept(directory / name / "plain")) for name in names}
+        saved = {name: directory / name / "preview" / "plain" for name in names}
+        sources = {name: folder if folder.is_dir() else directory / name / "plain" for name, folder in saved.items()}
+        sizes = {name: (bytes_kept(directory / name), bytes_kept(sources[name])) for name in names}
         print(json.dumps((shutil.disk_usage(directory).free, sizes)))  # noqa: T201
         return
     if command in ADOPTION_COMMANDS:

@@ -27,7 +27,7 @@ from launchplane.preview_room import NOTHING, Lane, ServerUse, added, fits, long
 from launchplane.product import ProductError
 from launchplane.proxy import PROXY_NAME, ProxyError, TraefikProxy, lane_visits, public_lane_url
 from launchplane.record import Asked, CarriesASecret, Gate, RecordError, Refused, Stands
-from launchplane.sizing import MIB, MILLICPU, Limit
+from launchplane.sizing import MIB, MILLICPU, Limit, unclaimed
 from launchplane.telling import Witness
 from launchplane.workflow import Publisher
 
@@ -152,8 +152,12 @@ def gives_way(row: MoveRequest) -> bool:
 
 def can_sleep(store: RequestStore, product: str, lane: str) -> bool:
     with store.transaction() as env:
-        active = active_preview_work(env, product, lane)
-        return bool(preview_product(env, product, lane)) and all(is_idle_pause(row) or gives_way(row) for row in active)
+        row, active = preview_product(env, product, lane), active_preview_work(env, product, lane)
+        try:
+            described = bool(row and store.description(row))
+        except ProductError:
+            return False
+        return described and all(is_idle_pause(each) or gives_way(each) for each in active)
 
 
 # When each preview nobody uses now was last used, read from the server. Opening one, or having it started, is using it.
@@ -255,16 +259,16 @@ def find_room(store: RequestStore, host: ContainerHost, proxy: TraefikProxy, sta
     return RoomWait(f"Making room on the server first. Going to sleep: {named_previews(start.lane[0], unused)}.")
 
 
-# A Testing deploy that was refused for want of room takes it from the preview used longest ago, one at a time.
-def make_way(store: RequestStore, host: ContainerHost, proxy: TraefikProxy) -> bool:
+# A deploy of another site was refused for want of room. Unused previews go to sleep only where that lets it fit.
+def make_way(store: RequestStore, host: ContainerHost, proxy: TraefikProxy, demand: Limit) -> bool:
     with kept_from_clients("Reading the room on the server"):
-        server = host.server_use()
+        server, left = host.server_use(), unclaimed(*host.deployment_capacity())
         unused = last_uses(host, proxy, server, [lane for lane in server.awake if can_sleep(store, *lane)])
-    if not unused:
-        return False
-    first = min(unused, key=lambda lane: (unused[lane], lane))
-    put_to_sleep(store, {first: unused[first]})
-    return True
+    held = {lane: server.sites[lane].total for lane in unused}
+    chosen, enough = longest_unused(demand, left, held, unused)
+    if enough:
+        put_to_sleep(store, {lane: unused[lane] for lane in chosen})
+    return enough
 
 
 def previews_in_the_way(

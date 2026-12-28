@@ -33,7 +33,7 @@ from launchplane.instance import (
 )
 from launchplane.judge import Work
 from launchplane.preview_room import ServerUse, SiteUse
-from launchplane.product import Product as LaunchplaneProduct
+from launchplane.product import ProductError
 from launchplane.record import Asked, Gate, RecordError, Refused, Stands
 from launchplane.sizing import MIB, Limit
 from launchplane.telling import Witness
@@ -230,26 +230,34 @@ class TestPreviewIdle(TransactionCase):
         host.server_use.return_value = replace(host.server_use.return_value, stopped=stopped)
         self.assertIn("stopped", self._wait(host, proxy))
 
-    def test_a_testing_deploy_without_room_takes_it_from_an_unused_preview(self) -> None:
+    def test_a_testing_deploy_takes_room_from_unused_previews_only_when_that_is_enough(self) -> None:
         host, proxy = self._server(5000, preview_7=timedelta(days=3), preview_8=timedelta(days=2))
+        host.deployment_room.side_effect = ContainerHostRefused("Deployment needs more.")
+        host.deployment_capacity.return_value = Limit(4000, 250 * MIB), []
         lanes = BedLanes(host, proxy, self.store)
-        refused = patch.object(Lanes, "check_deployment_room", side_effect=ContainerHostRefused("Deployment needs more."))
 
-        def deploy() -> str:
+        def deploy(mib: int) -> str:
             try:
-                lanes.check_deployment_room(str(self.product.name), "testing", LaunchplaneProduct(), Witness())
+                lanes.take_room(Limit(0, mib * MIB), Witness(), first=False)
             except (RefreshWaiting, ContainerHostRefused) as error:
                 return type(error).__name__
             return ""
 
-        with refused:
-            self.assertEqual(deploy(), "RefreshWaiting")
-            self.assertEqual(self._asleep(), [self.lane])
-            proxy.has_open_page.return_value = True
-            self.assertEqual(deploy(), "ContainerHostRefused", "Someone uses every preview, so the refusal stands.")
-        with refused as asked:
-            lanes.check_deployment_room(str(self.product.name), "preview-9", LaunchplaneProduct(), Witness())
-            asked.assert_not_called()
+        self.assertEqual(deploy(2000), "ContainerHostRefused")
+        self.assertFalse(self._asleep(), "Sleeping both would not let it fit, so neither is disturbed.")
+        self.assertEqual(deploy(700), "RefreshWaiting")
+        self.assertEqual(self._asleep(), [self.lane])
+        proxy.has_open_page.return_value = True
+        self.assertEqual(deploy(700), "ContainerHostRefused", "Someone uses every preview, so the refusal stands.")
+        host.deployment_room.side_effect = None
+        self.assertEqual(deploy(700), "")
+
+    def test_a_preview_that_cannot_be_put_to_sleep_is_not_counted_on(self) -> None:
+        host, proxy = self._server(500, preview_7=timedelta(days=3))
+        with patch.object(self.store, "description", side_effect=ProductError("Fixture")):
+            self.assertFalse(preview_idle.can_sleep(self.store, str(self.product.name), self.lane))
+            self.assertIn("preview 7", self._wait(host, proxy))
+        self.assertFalse(self._asleep())
 
     def test_an_unreadable_neighbor_is_not_named_to_this_products_client(self) -> None:
         host, proxy = self._server(500, preview_7=timedelta(days=3))
@@ -284,7 +292,7 @@ class TestPreviewIdle(TransactionCase):
     def test_a_preview_that_stayed_awake_asks_for_the_version_that_gave_way(self) -> None:
         source = {"repository": "fixture/idle", "workflow": ".github/workflows/build.yml", "image": "example.com/idle"}
         self.product["description"] = {"publisher": source}
-        records(self.env, event_intake.SourceWake).create(
+        old = records(self.env, event_intake.SourceWake).create(
             {
                 "repository": source["repository"],
                 "repository_number": "1",
@@ -292,12 +300,15 @@ class TestPreviewIdle(TransactionCase):
                 "reason": event_intake.SLEEPING_PREVIEW,
             }
         )
+        self.env.cr.execute("UPDATE launchplane_source_wake SET create_date = '2026-01-01' WHERE id = %s", [old.id])  # pyright: ignore[reportUnknownMemberType]
+        old.invalidate_recordset()
         pause = self._request_pause()
         pause.stands = Stands.WORKING
         attempt = records(self.env, AttemptRecord).create({"request_id": pause.id})
         self.store.end(attempt.ids[0], Stands.FAILED, None, "Someone used it.", decided=None)
         wake = records(self.env, event_intake.SourceWake).search([("repository", "=", source["repository"])])
         self.assertEqual((wake.repository_number, wake.reason), ("1", False))
+        self.assertNotEqual(str(event_intake.oldest_wake(self.env)), "2026-01-01 00:00:00", "This event is new.")
 
     def test_a_closed_change_ends_a_wake_that_waits_for_room(self) -> None:
         wake = records(self.env, MoveRequest).create(

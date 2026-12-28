@@ -1690,8 +1690,11 @@ class Lanes:
             and active.size_mark == size.mark
         ):
             demand = database or Limit(0, 0)
-        self.host.deployment_room(demand, by, first=found.route.file is None and found.route.loaded is None)
+        self.take_room(demand, by, first=found.route.file is None and found.route.loaded is None)
         by.tell(checked, None)
+
+    def take_room(self, demand: Limit, by: Witness, *, first: bool) -> None:
+        self.host.deployment_room(demand, by, first=first)
 
     def take_release(
         self,

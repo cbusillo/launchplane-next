@@ -609,7 +609,7 @@ class ContainerHost:
         room = room_after_reserve(host.cpu_count * MILLICPU, host.memory)
         sites = {lane: site_use(found) for lane, found in by_lane.items()}
         webs = {lane for each in found if (lane := lane_of(each)) and each.labels.get(PART_LABEL, "web") == "web"}
-        stopped = frozenset(lane for lane in webs - sites.keys() if not is_preview(lane))
+        stopped = frozenset(lane for lane in webs if not is_preview(lane) and not (lane in sites and sites[lane].web))
         return ServerUse(unclaimed(room, [(limit, False) for limit in limits]), sites, stopped)
 
     # A sleeping preview starts the containers it has, with the limits they have. Without a limit nothing is known.
