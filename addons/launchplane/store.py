@@ -727,6 +727,18 @@ class RequestStore:
             row = records(env, MoveRequest).search([("generation", "=", generation)], limit=1)
             return bool(row.saved_release_changes)
 
+    def is_closed_preview(self, generation: str) -> bool:
+        with self.transaction() as env:
+            row = records(env, MoveRequest).search([("generation", "=", generation), ("work", "=", Work.RETIRE)], limit=1)
+            return bool(row and PREVIEW.fullmatch(str(row.lane)) and automatic_request(row))
+
+    def owns_lane(self, generation: str, reading: Reading) -> bool:
+        with self.transaction() as env:
+            row = records(env, MoveRequest).search([("generation", "=", generation)], limit=1)
+            resolved = resolve(env, reading, None)
+            owners = lane_owners(resolved.reading, resolved.owners)
+            return bool(row["product_id"] and owners.get((str(row.product), str(row.lane))) == row["product_id"].id)
+
     def passed_on_testing(self, name: str, generation: str) -> bool:
         from .release_reviews import completed
 

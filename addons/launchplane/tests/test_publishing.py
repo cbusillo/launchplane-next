@@ -429,6 +429,13 @@ class TestPublishing(TransactionCase):
         self.assertNotEqual(moved.id, retired.id)
         self.assertEqual(moved.stands, "waiting")
 
+    def test_only_a_closed_pull_request_deletes_its_previews_data(self) -> None:
+        self.event_move("preview-7")
+        closed = self.event_move("preview-7", work=Work.RETIRE)
+        asked = self.store.admit(Asked(product="site", lane="preview-8", work=Work.RETIRE), self.env.uid, "asked-retire")
+        self.assertTrue(self.store.is_closed_preview(closed.generation))
+        self.assertFalse(self.store.is_closed_preview(asked.generation))
+
     def test_reopening_leaves_a_human_retirement_alone(self) -> None:
         asked = Asked(product="site", lane="preview-7", work=Work.RETIRE)
         retired = self.store.admit(asked, self.env.uid, "human-retire")

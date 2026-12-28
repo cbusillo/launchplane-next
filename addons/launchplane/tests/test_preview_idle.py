@@ -9,11 +9,12 @@ from unittest.mock import Mock, patch
 
 from odoo.tests import TransactionCase
 
-from launchplane.act import Stopped
+from launchplane.act import Lanes, Stopped
 from launchplane.git_host import Publication
 from launchplane.host_secrets import HostSecrets
 from launchplane.instance import (
     BACK_SOON,
+    DataSet,
     InstanceState,
     LaneBuild,
     LaneReading,
@@ -21,6 +22,7 @@ from launchplane.instance import (
     LoadedRoute,
     OnHost,
     ProxySeen,
+    Reading,
     RouteStatus,
     RunningInstance,
     WrittenRoute,
@@ -36,7 +38,7 @@ from ..hosts import Host
 from ..reports import Product
 from ..requests import LaneRegistration, MoveRequest, records
 from ..self_move import BedLanes
-from ..store import PreviewPaused, RequestStore, check_event
+from ..store import EVENT_ACTOR, PreviewPaused, RequestStore, check_event
 
 
 class TestPreviewIdle(TransactionCase):
@@ -101,6 +103,26 @@ class TestPreviewIdle(TransactionCase):
         with patch.object(lanes, "preview_lane"), patch.object(lanes, "new_preview") as opened:
             lanes.move(target, "generation", 1)
         self.assertEqual(opened.call_args.args[0].public_host, "pr-7.idle-preview.example")
+
+    def test_closing_a_change_deletes_only_data_this_product_made(self) -> None:
+        product = str(self.product.name)
+        requests = records(self.env, MoveRequest)
+        base = {"product": product, "product_id": self.product.id, "lane": self.lane}
+        moved = requests.create(base | {"work": Work.MOVE, "stands": Stands.DONE})
+        closed = requests.create(base | {"work": Work.RETIRE, "asked_by": EVENT_ACTOR})
+        asked = requests.create(base | {"work": Work.RETIRE, "asked_by_id": self.env.uid, "stands": Stands.DONE})
+        lanes = BedLanes(Mock(), Mock(), self.store)
+
+        def deletes(retirement: MoveRequest, made_by: str) -> bool:
+            data = DataSet(product=product, lane=self.lane, data_set="d1", networks=(), volumes=(), databases=(), generation=made_by)
+            reading = Reading(self.cutoff, ProxySeen(True, True), OnHost([], [], [data]))
+            with patch.object(lanes, "read", return_value=reading), patch.object(Lanes, "retire") as retire:
+                lanes.retire(product, self.lane, witness=Witness(generation=str(retirement.generation)))
+            return bool(retire.call_args.kwargs["delete_all_data"])
+
+        self.assertTrue(deletes(closed, str(moved.generation)))
+        self.assertFalse(deletes(closed, "made-by-another-registration"))
+        self.assertFalse(deletes(asked, str(moved.generation)), "A retire someone asks for keeps the data.")
 
     def test_one_unavailable_pause_admission_leaves_other_previews_working(self) -> None:
         host, proxy = Mock(), Mock()

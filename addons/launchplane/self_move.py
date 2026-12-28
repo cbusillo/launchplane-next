@@ -176,9 +176,19 @@ class BedLanes(Lanes):
         except Refused as error:
             raise Stopped(str(error)) from error
 
-    def retire(self, product: str, lane: str, delete_data_set: str | None = None, witness: Witness = NOBODY) -> RetireResult:
+    def retire(
+        self,
+        product: str,
+        lane: str,
+        delete_data_set: str | None = None,
+        witness: Witness = NOBODY,
+        *,
+        delete_all_data: bool = False,
+    ) -> RetireResult:
         if lane != "production":
-            return super().retire(product, lane, delete_data_set, witness)
+            if self.store.is_closed_preview(witness.generation):
+                delete_all_data = self.store.owns_lane(witness.generation, self.read(Scope(lane=(product, lane))))
+            return super().retire(product, lane, delete_data_set, witness, delete_all_data=delete_all_data)
         if delete_data_set is not None:
             raise Stopped("Production retirement always keeps the data.")
         self.retirement_permission(product, witness.generation)
