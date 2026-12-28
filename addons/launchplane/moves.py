@@ -526,7 +526,7 @@ def cancel_on_host(env: api.Environment, visible: MoveRequest, *, unless_started
             row = store.cancel(number, actor, unless_started=unless_started)
             if row is None:
                 return error_response(f"Launchplane's record holds no request {number}.", HTTPStatus.NOT_FOUND)
-            if unless_started and row.stands != Stands.CANCELLED:
+            if unless_started and row.stands in (Stands.WAITING, Stands.WORKING):
                 return error_response(ALREADY_STARTED, HTTPStatus.CONFLICT)
             host.read_secrets()
             if Work(row.work).switches_route and row.stands == Stands.WORKING and not row.cancel_refused:

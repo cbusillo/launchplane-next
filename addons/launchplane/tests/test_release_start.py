@@ -873,6 +873,8 @@ class TestReleaseStart(HttpCase):
         refresh = self._request(self.site, "testing", work=Work.REFRESH, stands="working", build=False)
         with patch.object(moves, "forward_operation", side_effect=self._cancel_on_server):
             self.assertEqual(self._cancel_testing(refresh), moves.ALREADY_STARTED)
+            refresh.record_end(Stands.REPLACED)
+            self.assertNotIn(self._cancel_testing(refresh), ("", moves.ALREADY_STARTED))
         self.assertFalse(refresh.cancel_asked_at)
 
     def test_the_testing_cancel_never_reaches_production(self) -> None:
