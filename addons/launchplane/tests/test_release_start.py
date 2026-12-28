@@ -864,6 +864,41 @@ class TestReleaseStart(HttpCase):
             refused = self._cancel(release)
         self.assertEqual(refused["error"]["data"]["message"], moves.ALREADY_STARTED)
 
+    def _cancel_testing(self, row: MoveRequest) -> str:
+        reply = self._call("launchplane.request", "action_cancel", row.ids[0])
+        self.env.invalidate_all()
+        return str(reply["result"]["params"]["message"]) if reply["result"] else ""
+
+    def test_testing_work_that_started_after_the_page_opened_goes_on_and_says_so(self) -> None:
+        refresh = self._request(self.site, "testing", work=Work.REFRESH, stands="working", build=False)
+        with patch.object(moves, "forward_operation", side_effect=self._cancel_on_server):
+            self.assertEqual(self._cancel_testing(refresh), moves.ALREADY_STARTED)
+            refresh.record_end(Stands.REPLACED)
+            self.assertNotIn(self._cancel_testing(refresh), ("", moves.ALREADY_STARTED))
+        self.assertFalse(refresh.cancel_asked_at)
+
+    def test_the_testing_cancel_never_reaches_production(self) -> None:
+        release = self._request(self.bot, "production", build=BUILD, stands="waiting", saved_release_changes="Next")
+        with patch.object(moves, "forward_operation", side_effect=self._cancel_on_server) as forward:
+            self.assertIn("error", self._call("launchplane.request", "action_cancel", release.ids[0]))
+            forward.assert_not_called()
+        self.env.invalidate_all()
+        self.assertEqual(release.stands, Stands.WAITING)
+
+    def test_waiting_testing_work_is_cancelled_from_its_page_only_by_someone_who_already_may(self) -> None:
+        waiting = {"stands": "waiting", "waiting_for": "Storage operator", "build": False}
+        refresh = self._request(self.site, "testing", work=Work.REFRESH, **waiting)
+        with patch.object(moves, "forward_operation", side_effect=self._cancel_on_server):
+            for role in ("client", "staff"):
+                self._sign_in(role)
+                self.assertTrue(self._cancel_testing(refresh))
+                self.assertEqual(refresh.stands, Stands.WAITING)
+            self._sign_in("admin")
+            self.assertFalse(self._cancel_testing(refresh))
+        self.env.invalidate_all()
+        self.assertEqual(refresh.stands, Stands.CANCELLED)
+        self.assertEqual(refresh["cancel_asked_by_id"], self.people["admin"])
+
     def test_an_old_page_never_cancels_a_newer_release(self) -> None:
         with self._live(self.bot):
             self._press(self._open(self.bot))
