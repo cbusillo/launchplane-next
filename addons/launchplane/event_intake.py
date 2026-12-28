@@ -392,10 +392,11 @@ def run_housekeeping(registry: Registry, stopped: Event) -> None:
         try:
             report_check_gaps(registry, stopped, started, datetime.now(UTC))
             send_waiting_emails(registry, stopped)
-            continue_asks(registry, stopped)
             refresh_idle_previews(registry, stopped, published)
             prune_snapshots(registry, stopped, finished)
             clear_recovered_rejections(registry, stopped)
+            # These wait for GitHub and the preview's server, so they come after the other chores.
+            continue_asks(registry, stopped)
         except OperationalError:
             _logger.warning("Could not read housekeeping records. The lane worker will retry.")
         stopped.wait(WAKE_INTERVAL)
