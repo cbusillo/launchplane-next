@@ -75,7 +75,7 @@ case "$1:$*" in
         fi
         exit "${BACKUP_EXIT:-75}" ;;
     compose:*"ps -aq odoo worker reader") echo roles ;;
-    compose:*"exec -T door test"*) [[ -n ${DOOR_SHOWS_CLOSED:-} ]] ;;
+    compose:*"restart door") ;;
     update:*) ;;
     stop:*) exit 91 ;;
     *) exit 92 ;;
@@ -158,11 +158,8 @@ def test_manual_production_upgrade_cannot_select_another_image(installed_control
 
 
 @pytest.mark.parametrize("shows_closed", [True, False])
-def test_the_door_stays_up_during_an_update_only_if_it_shows_it_is_closed(
-    *, shows_closed: bool, installed_control: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    if shows_closed:
-        monkeypatch.setenv("DOOR_SHOWS_CLOSED", "1")
+def test_the_door_stays_up_during_an_update_only_if_it_refuses_a_write(*, shows_closed: bool, installed_control: Path) -> None:
+    executable(installed_control / "bin/curl", f"echo {503 if shows_closed else 401}")
     assert upgrade(os.environ["SERVING"]).returncode != 0
     assert (installed_control / "private/release-status/closed").exists()
     calls = (installed_control / "calls").read_text().splitlines()
