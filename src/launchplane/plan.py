@@ -754,7 +754,7 @@ def prepare_instance(move: Move) -> Action | Stop:
         return data_set
     found = lane.data_set(data_set)
     if interrupted := interrupted_first_start(move, found, odoo):
-        return interrupted
+        return broken_pair_step(move) or interrupted
     if found is None and tried >= MOST_FIRST_INSTALLS:
         return Stop(f"The first install was interrupted {tried} times. Check the server, then ask again.")
     use = prepared(move.judged, data_set, fresh, move.product, move.done, move.generation)
@@ -818,14 +818,16 @@ def pairs_tried(move: Move) -> int:
     return max((int(number) for number in numbers if number.isdecimal()), default=0)
 
 
-def first_install_step(move: Move, found: DataSet | None, odoo: Odoo | None) -> Action | Stop | Wait | None:
-    step = resolve_first_start(found, move.target, selected=True, odoo=odoo)
-    if not isinstance(step, Initialize) or not step.command:
-        return step
+def broken_pair_step(move: Move) -> DeleteDataSet | None:
     kept = {event.container for event in move.done if isinstance(event, DeletionRefused)}
-    if broken := next((each for each in move.lane.data_sets if each.unfinished and each.data_set not in kept), None):
-        return DeleteDataSet(broken, automatic=True)
-    return step
+    broken = next((each for each in move.lane.data_sets if each.unfinished and each.data_set not in kept), None)
+    return DeleteDataSet(broken, automatic=True) if broken else None
+
+
+def first_install_step(move: Move, found: DataSet | None, odoo: Odoo | None) -> Action | Wait | None:
+    step = resolve_first_start(found, move.target, selected=True, odoo=odoo)
+    installs = isinstance(step, Initialize) and step.command
+    return (broken_pair_step(move) if installs else None) or step
 
 
 def resolve_first_start(

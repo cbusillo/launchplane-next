@@ -203,7 +203,7 @@ type RestartPolicy = Literal["always", "unless-stopped", "on-failure", "no"]
 # Docker starts a container with this policy again when it crashes, and not one that was stopped through Docker.
 STAYS_STOPPED_WHEN_STOPPED: Final[RestartPolicy] = "unless-stopped"
 STOPPED: Final = ("created", "exited", "dead")
-DATABASE_LOST: Final = ("OperationalError", "InterfaceError")
+DATABASE_LOST: Final = ("OperationalError", "InterfaceError", "server closed the connection", "terminating connection")
 ALWAYS_RUNS: Final[RestartPolicy] = "always"
 # Docker never starts a container with this policy again, whatever becomes of it or of the host.
 RUNS_ONCE: Final[RestartPolicy] = "no"
@@ -1385,8 +1385,11 @@ class ContainerHost:
             writer.reload()
             if writer.status in STOPPED:
                 code = writer.wait()["StatusCode"]
-                log = writer.logs(tail=LOG_TAIL_LINES).decode(errors="replace")
-                return None if was_interrupted(code, log) else log or f"Initializer exited {code}."
+                log = writer.logs().decode(errors="replace")
+                said = "\n".join(log.splitlines()[-LOG_TAIL_LINES:]) or f"Initializer exited {code}."
+                if code and was_interrupted(code, log):
+                    by.tell(f"The first install in {found.data_set} was interrupted", said)
+                return None if was_interrupted(code, log) else said
             by.hold()
             if by.cancel_asked():
                 writer.stop(timeout=RETIRE_GRACE_SECONDS)
