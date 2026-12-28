@@ -945,13 +945,19 @@ def approval_wait(env: api.Environment, review: MergeReceipt) -> Result | None:
     return waiting(CHANGED_PREVIEW) if observed.build != review.preview_build else None
 
 
-# Looks at GitHub, because a landing Launchplane could not verify leaves no record. If GitHub can't be read, the Client's word counts.
+# Asks GitHub, because a landing Launchplane could not verify leaves no record. If GitHub is silent, the Client's word counts.
 def has_landed(review: MergeReceipt) -> bool:
     try:
         with reviewed_host(review) as host:
             return host.change(review.change).merged
     except GitHostError, ProductError:
         return False
+
+
+def take_back_wait(review: MergeReceipt) -> Result | None:
+    if client_says(review) != Said.APPROVED or not has_landed(review):
+        return None
+    return waiting(ALREADY_MERGING, "Launchplane")
 
 
 def decide_review(env: api.Environment, number: int, head: str, build: str, reason: str = "", *, approve: bool) -> Result:
@@ -965,10 +971,8 @@ def decide_review(env: api.Environment, number: int, head: str, build: str, reas
     try:
         if review.finished:
             return waiting(REVIEW_ENDED, "Client")
-        if approve and (wait := approval_wait(env, review)):
+        if wait := approval_wait(env, review) if approve else take_back_wait(review):
             return wait
-        if not approve and client_says(review) == Said.APPROVED and has_landed(review):
-            return waiting(ALREADY_MERGING, "Launchplane")
         Gate(process_secrets).refuse(reason)
         # A merge reserves under the same lock, so an answer is either in time or too late.
         with env.registry.cursor() as guard:

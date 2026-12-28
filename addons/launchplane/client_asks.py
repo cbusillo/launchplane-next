@@ -162,9 +162,11 @@ def reason_for_seat(reason: str, actor: str) -> str:
 
 def describe_question(product: Product, change: int) -> dict[str, JsonValue]:
     review, ask = current_review(product.env, product, change), find_ask(product.env, product, change)
+    answered = client_says(review) in (Said.APPROVED, Said.DECLINED)
+    shows_ask = ask and not review.landed and not (ask.stopped and answered)
     if review.landed:
         did, waits, who = "Merged", None, None
-    elif ask and not (ask.stopped and client_says(review) in (Said.APPROVED, Said.DECLINED)):
+    elif shows_ask:
         who = str(ask.next_actor or "")
         did, waits = "Not asked" if ask.stopped else "Not asked yet", reason_for_seat(str(ask.reason), who)
     elif is_current_decline(review):
@@ -177,7 +179,7 @@ def describe_question(product: Product, change: int) -> dict[str, JsonValue]:
         did = "The Client approved it"
     else:
         did, waits, who = "The Client was asked", "The Client's answer", "Client"
-    head = str(ask.head if ask and not review.landed else review.head) if ask or review else None
+    head = str(ask.head if shows_ask else review.head) if ask or review else None
     return {"did": did, "waiting": waits, "next_actor": who, "head": head}
 
 
