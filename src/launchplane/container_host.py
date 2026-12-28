@@ -3,7 +3,6 @@ import hmac
 import json
 import os
 import re
-import sys
 import time
 from collections.abc import Awaitable, Callable, Collection, Generator, Iterable, Iterator, Mapping, Set
 from concurrent.futures import ThreadPoolExecutor, wait
@@ -349,40 +348,13 @@ def helper_options(helper: HelperContainer) -> RunOptions:
 
 
 async def run_check(host: ContainerHost, container: str, command: list[str], deadline: float) -> CommandResult:
-    api = host.client.api
-    options = {
-        "address": host.address,
-        "version": api.api_version,
-        "cert": api.cert,
-        "verify": api.verify,
-        "container": container,
-        "command": command,
-        "restricted": host.restricted,
-    }
-    starting = asyncio.create_task(
-        asyncio.create_subprocess_exec(
-            sys.executable,
-            "-m",
-            "launchplane.address_check",
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-    )
+    checker = ThreadPoolExecutor(max_workers=1)
     try:
-        child = await asyncio.shield(starting)
-        output, error = await child.communicate(json.dumps(options).encode())
-    except asyncio.CancelledError:
-        child = await starting
-        with suppress(ProcessLookupError):
-            child.kill()
-        await child.wait()
-        raise
+        answer = await asyncio.get_running_loop().run_in_executor(checker, host.run_in, container, command)
+    finally:
+        checker.shutdown(wait=False, cancel_futures=True)
     inventory_time_left(deadline, "checking web addresses")
-    if child.returncode:
-        raise ContainerHostError(error.decode(errors="replace").strip() or "Docker did not finish checking the web address.")
-    code, page = json.loads(output)
-    return CommandResult(code, page)
+    return answer
 
 
 type RunCheck = Callable[[list[str]], Awaitable[CommandResult]]
@@ -2072,6 +2044,8 @@ class ContainerHost:
                 answers[address] = await check(address, execute)
 
         remaining = inventory_time_left(deadline, "checking web addresses")
+        # A check runs in a thread nothing can stop, so Docker's client drops one that is still unanswered at the deadline.
+        self.client.api.timeout = min(ANSWER_TIMEOUT_SECONDS, remaining)
 
         async def run(command: list[str]) -> CommandResult:
             return await run_check(self, container, command, deadline)
