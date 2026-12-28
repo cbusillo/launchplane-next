@@ -175,9 +175,9 @@ class TestReports(HttpCase):
         move = self.env["launchplane.request"].create(
             {"product": product["name"], "product_id": product.id, "lane": "testing", "work": Work.MOVE.value, "asked_by": "Staff"}
         )
-        with_to_dos: tuple[Any, ...] = (ticket, move, client["partner_id"])
-        for record in with_to_dos:
-            record.activity_schedule(
+        with_to_dos: tuple[Any, ...] = (ticket, move, cards)
+        for records in with_to_dos:
+            records.activity_schedule(
                 "mail.mail_activity_data_todo", summary="Staff title", note="Staff detail", user_id=self.staff.id
             )
         administrator = self._make_user("reports.administrator", "base.group_system")
@@ -187,23 +187,25 @@ class TestReports(HttpCase):
                 with self.subTest(reader=reader["login"], model=model):
                     for answer in (
                         self._rpc(model, "read", [people.ids, ["comment"]]),
-                        self._rpc(model, "search_read", [[["comment", "ilike", "Staff note"]], ["name"]]),
+                        self._rpc(model, "search_read", [[["comment", "ilike", "Staff note"]], ["comment"]]),
                     ):
                         if is_staff:
-                            self.assertEqual(len(answer["result"]), 2)
+                            self.assertEqual([row["comment"] for row in answer["result"]], ["<p>Staff note</p>"] * 2)
                         else:
                             self.assertEqual(answer["error"]["data"]["name"], "odoo.exceptions.AccessError")
-            for record in with_to_dos:
-                with self.subTest(reader=reader["login"], model=record._name):
-                    to_do = self._rpc(record._name, "read", [record.ids, ["activity_summary", "activity_state"]])["result"][0]
-                    self.assertEqual(to_do["activity_summary"], is_staff and "Staff title")
+            for records in with_to_dos:
+                with self.subTest(reader=reader["login"], model=records._name):
+                    shown = ["activity_summary", "activity_type_id", "activity_type_icon", "activity_state"]
+                    for to_do in self._rpc(records._name, "read", [records.ids, shown])["result"]:
+                        self.assertEqual(to_do["activity_summary"], is_staff and "Staff title")
+                        self.assertEqual([bool(to_do[name]) for name in shown], [is_staff] * len(shown))
                     for field, text in (
                         ("activity_summary", "Staff title"),
                         ("activity_ids.summary", "Staff title"),
                         ("activity_ids.note", "Staff detail"),
                     ):
-                        found = self._rpc(record._name, "search", [[[field, "ilike", text]]])["result"]
-                        self.assertEqual(found, record.ids if is_staff else [])
+                        found = self._rpc(records._name, "search", [[[field, "ilike", text]]])["result"]
+                        self.assertCountEqual(found, records.ids if is_staff else [])
 
     def test_client_cannot_replace_its_products_backup_binding(self) -> None:
         client, product = self.accounts[0]

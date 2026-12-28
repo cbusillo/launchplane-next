@@ -50,6 +50,8 @@ class Activities(models.AbstractModel):
 
     activity_ids = fields.One2many(bypass_search_access=False)
     activity_summary = fields.Char(related_sudo=False)
+    activity_type_id = fields.Many2one(related_sudo=False)
+    activity_type_icon = fields.Char(related_sudo=False)
 
 
 class Users(models.Model):
