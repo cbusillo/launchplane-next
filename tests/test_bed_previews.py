@@ -21,7 +21,7 @@ from tests.bed import (
     server_answering,
     settle_fixture_lane,
 )
-from tests.website_builds import WEBSITE_A, WEBSITE_B
+from tests.website_builds import WEBSITE_A, WEBSITE_B, website_without_listener
 
 pytestmark = [needs_test_bed, pytest.mark.usefixtures("website_builds")]
 ROOM_WAIT = "Waiting for room on the server."
@@ -126,8 +126,13 @@ def test_more_previews_than_fit_share_a_server_with_testing_by_room_and_last_use
     assert retire(product, "preview-1")[0] == 200
     promised += before["preview"]
     on_scratch(f"docker update --memory {promised} --memory-swap {promised} {product}-neighbor")
+    assert 0 <= room(product)["free"] < before["preview"]
     updated = time.monotonic()
     assert move_lane(product, "preview-2", second)[0] == 200
     record_property("seconds to update where one copy fits", round(time.monotonic() - updated))
+    # A version that fails its check leaves the one before it in place.
+    status, failed = move_lane(product, "preview-2", website_without_listener())
+    assert (status, failed["outcome"]) == (422, "check failed"), failed
+    assert server_answering(web_address_of(product, "preview-2")) == server_answering(web_address_of(product, "testing"))
     assert awake(product) == {"testing", "preview-2"}
     record_property("room at the end", room(product))

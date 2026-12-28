@@ -97,7 +97,7 @@ A preview stays awake until its server needs the room. When one has to start or 
 - **Use** is a visit or a start. A preview visited in the last 3 minutes, or with an Odoo page open, stays awake. Launchplane's own checks don't count.
 - **Disk:** no new preview starts with less than 15% of the server's disk free. Sleeping frees no disk, and nothing is deleted until a change closes.
 
-One preview starts at a time on a server. The others say **Waiting for room on the server** and start by themselves. The worker's log says when a preview needs more than its server can give. A new version starts beside the old one. Where a server has room for only one copy, the old one stops first, once nobody is looking at it, and the preview is away for about a minute. If the new version doesn't start, the preview stays away until its next one.
+One preview starts at a time on a server. The others say **Waiting for room on the server** and start by themselves. The worker's log says when a preview needs more than its server can give. A new version starts beside the old one. Where both don't fit, the old one stops just before the new one starts, once nobody is looking at the preview. If the new version doesn't pass its checks, the old one starts again.
 
 If a production or Testing site grows into its room, an unused preview goes to sleep within about half a minute. Someone who reads a page that isn't Odoo for more than 3 minutes can find it asleep on the next click.
 

@@ -105,6 +105,7 @@ from launchplane.steps import (
     RetireResult,
     SavePreviewSource,
     SetAside,
+    StartInstance,
     Switch,
     Update,
     UpdateRefused,
@@ -122,6 +123,7 @@ from .backups import (
     RollbackProof,
     WebsiteInvitation,
 )
+from .preview_idle import stop_old_copy
 from .reports import PRELAUNCH
 from .requests import PREVIEW, MoveRequest, records
 from .store import RequestStore, check_retirement
@@ -1371,12 +1373,31 @@ class BedLanes(Lanes):
                 lane = self.preview_lane(target, generation, witness)
                 if lane.is_unopened(generation) and (result := self.new_preview(target, generation, attempt, witness)):
                     return result
-            return super().move(target, generation, attempt, witness, recover_first=target.published)
+            try:
+                result = super().move(target, generation, attempt, witness, recover_first=target.published)
+            except Cancelled, CouldNotPutBack, Stopped:
+                self.start_old_copy(target, witness)
+                raise
+            self.start_old_copy(target, witness)
+            return result
         except (Cancelled, CouldNotPutBack) as error:
             removed, _ = self.discard_preview_restores(target.product, target.lane, generation, witness, putting_back=True)
             if isinstance(error, Cancelled):
                 error.put_back.data_sets_kept = [name for name in error.put_back.data_sets_kept if name not in removed]
             raise
+
+    def take(self, action: Action, witness: Witness, *, behind_back_soon: bool = False) -> HostEvent:
+        if isinstance(action, StartInstance) and PREVIEW.fullmatch(action.target.lane):
+            stop_old_copy(self.store, self.scratch, witness)
+        return super().take(action, witness, behind_back_soon=behind_back_soon)
+
+    # An old copy that stopped for a new one serves again when the new one did not take its place.
+    def start_old_copy(self, target: LaneBuild, witness: Witness) -> None:
+        lane = self.read(Scope(lane=(target.product, target.lane), storage=False)).lane(target.product, target.lane)
+        old = next((part for part in lane.instances if part.container == lane.route.written), None)
+        if old and old.state == InstanceState.STOPPED and all(part.state == InstanceState.STOPPED for part in lane.instances):
+            witness.hold()
+            self.scratch.start_part(old.container, witness)
 
     def discard_preview_restores(
         self, product: str, lane: str, generation: str, by: Witness, *, putting_back: bool = False

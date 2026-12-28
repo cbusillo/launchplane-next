@@ -184,58 +184,70 @@ def preview_start(row: MoveRequest) -> bool:
     return bool(row.stands == Stands.WAITING and PREVIEW.fullmatch(row.lane or "") and row.work in (Work.MOVE, Work.END_MAINTENANCE))
 
 
+# Without a limit, a preview takes what its Testing site does. Where nothing says, it counts as the largest site here,
+# and on an empty server as any site without a limit does.
+def memory_needed(store: RequestStore, row: MoveRequest, room: PreviewRoom) -> int:
+    settings = row["lane_id"]["settings"] if row.work == Work.END_MAINTENANCE else row["applied_settings"]
+    if size := store.description(row["product_id"]).with_lane_size(settings or {}).sizing:
+        return size.memory_mib * MIB
+    known = [*room.sites.values(), *(held for held, _ in room.awake.values())]
+    return room.sites.get((str(row.product), "testing")) or max(known, default=UNLIMITED_START_MIB * MIB)
+
+
 # Whether this preview can start now. Where it cannot, the preview used longest ago goes to sleep, and the next try reads again.
 def has_room(store: RequestStore, host: ContainerHost, proxy: Proxy, request: int) -> bool:
-    with store.transaction() as env:
-        row = records(env, MoveRequest).browse(request)
-        key, wakes = (str(row.product), str(row.lane)), row.work == Work.END_MAINTENANCE
-        settings = row["lane_id"]["settings"] if wakes else row["applied_settings"]
-        try:
-            size = store.description(row["product_id"]).with_lane_size(settings or {}).sizing
-        except ProductError:
-            return True  # The start itself says what is wrong with the description.
-        # What a start takes shows once it is done. One that ran into an error holds nobody up.
-        starting = [*store.on_host(), ("stands", "=", Stands.WORKING), ("lane", "=like", "preview-%"), ("saved_error", "=", False)]
-        if row.search_count([*starting, ("work", "in", [Work.MOVE, Work.END_MAINTENANCE])], limit=1):
-            return False
     try:
         room = host.room_for_previews()
+        with store.transaction() as env:
+            row = records(env, MoveRequest).browse(request)
+            key, wakes = (str(row.product), str(row.lane)), row.work == Work.END_MAINTENANCE
+            # What a start takes shows once it is done. One that ran into an error holds nobody up.
+            starting = [
+                *store.on_host(),
+                ("stands", "=", Stands.WORKING),
+                ("lane", "=like", "preview-%"),
+                ("saved_error", "=", False),
+            ]
+            if row.search_count([*starting, ("work", "in", [Work.MOVE, Work.END_MAINTENANCE])], limit=1):
+                return False
+            need = memory_needed(store, row, room)
         if wakes and key in room.awake:
             return True
         others = {lane: use for lane, use in room.awake.items() if lane != key}
-        # Without a limit, a preview takes what its Testing site does. Where nothing says, it counts as the largest site here,
-        # and on an empty server as any site without a limit does.
-        known = [*room.sites.values(), *(held for held, _ in room.awake.values())]
-        need = (
-            size.memory_mib * MIB if size else room.sites.get((key[0], "testing")) or max(known, default=UNLIMITED_START_MIB * MIB)
-        )
-        asleep = room.free + sum(held for held, _ in others.values())
         own = room.awake[key][0] if key in room.awake else 0
-        if need <= asleep + own:
+        if need <= room.free + own + sum(held for held, _ in others.values()):
             # Sleeping frees no disk.
             if not wakes and host.storage is not None and host.storage.is_nearly_full():
                 _logger.warning("%s/%s waits because the disk of its server is nearly full.", *key)
                 return False
             if need <= room.free:
                 return True
-            if asleep < need <= room.free + own:
-                return stop_old_copy(host, proxy, key)
+            if room.free >= 0 and need <= room.free + own:
+                return not is_looked_at(host, proxy, key)
             sleep_longest_unused(store, host, proxy, room._replace(awake=others))
         else:
             _logger.warning("%s/%s needs %s MiB, and its server has %s MiB for previews.", *key, need // MIB, room.free // MIB)
+    except ProductError:
+        return True  # The start itself says what is wrong with the description.
     except (ContainerHostError, DockerException, ProxyError, ValidationError) as error:
-        _logger.warning("Could not read the room for %s/%s: %s", *key, error)
+        _logger.warning("Could not read the room for request %s: %s", request, error)
     return False
 
 
-# Where a server never holds both copies of a preview, the old one stops before the new one starts, once nobody looks at it.
-def stop_old_copy(host: ContainerHost, proxy: Proxy, lane: tuple[str, str]) -> bool:
+def is_looked_at(host: ContainerHost, proxy: Proxy, lane: tuple[str, str]) -> bool:
     routes = proxy.read()
     log = host.read_log_since(PROXY_NAME, datetime.now(UTC) - VISITOR_GONE)
-    if lane in lane_visits(log, routes.lanes_by_public_host()) or has_open_page(host, web_address_of(*lane), routes):
-        return False
-    host.stop_web(*lane)
-    return True
+    return lane in lane_visits(log, routes.lanes_by_public_host()) or has_open_page(host, web_address_of(*lane), routes)
+
+
+# A new version takes the place of the old one where both do not fit.
+def stop_old_copy(store: RequestStore, host: ContainerHost, witness: Witness) -> None:
+    room = host.room_for_previews()
+    with store.transaction() as env:
+        row = records(env, MoveRequest).search([("generation", "=", witness.generation)], limit=1)
+        lane, need = (str(row.product), str(row.lane)), memory_needed(store, row, room)
+    if lane in room.awake and need > room.free:
+        host.stop_web(*lane, witness)
 
 
 # A site may have grown since the previews beside it started. While one of them is being changed, its two versions count for both.
