@@ -173,12 +173,12 @@ class Product(models.Model):
         teams = self["team_id"]
         try:
             with self.env.cr.savepoint():
-                result = super().unlink()
-                teams.unlink()
+                super().unlink()
         except ForeignKeyViolation:
             # noinspection PyProtectedMember
             raise UserError(self.env._("A site with history can't be deleted.")) from None  # pyright: ignore[reportUnknownMemberType]
-        return result
+        teams.unlink()
+        return True
 
     def write(self, vals: dict[str, Any]) -> Literal[True]:
         if "team_id" in vals and self.filtered_domain([("team_id", "!=", vals["team_id"])]):

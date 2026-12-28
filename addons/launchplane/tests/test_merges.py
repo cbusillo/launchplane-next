@@ -1003,9 +1003,7 @@ class TestOwnerRace(TransactionCase):
     @staticmethod
     def _forget(product: Product) -> None:
         records(product.env, merges.MergeReceipt).search([("repository", "=", str(FIXTURE.repository_id))]).unlink()
-        team = product["team_id"]
         product.unlink()
-        team.unlink()
         product.env.cr.commit()  # pyright: ignore[reportUnknownMemberType]
 
     def test_a_product_saved_just_before_the_lock_stops_the_reservation(self) -> None:
