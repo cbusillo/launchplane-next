@@ -297,9 +297,11 @@ class TestApprovedMerges(MergeFixture):
         ask.write({"stopped": True})
         shown = client_asks.describe_question(self.product, CHANGE.number)
         self.assertEqual((shown["did"], shown["waiting"], shown["head"]), ("Not asked", wait.reason, UPDATED))
-        for left_over in ({"head": HEAD}, {"head": UPDATED, "reason": merges.CLIENT_DECLINED}):
-            ask.write(left_over)
-            self.assertEqual(client_asks.describe_question(self.product, CHANGE.number)["head"], review.head, left_over)
+        ask.write({"head": HEAD})
+        self.assertEqual(client_asks.describe_question(self.product, CHANGE.number)["did"], "The Client approved it")
+        ask.write({"head": UPDATED})
+        self._decide(review["approved_by_id"].id, review, approve=False)
+        self.assertEqual(client_asks.describe_question(self.product, CHANGE.number)["did"], "The Client said it isn't right")
 
     def test_a_comparison_that_cannot_be_made_never_lifts_a_decline(self) -> None:
         client = self._assign_client()
