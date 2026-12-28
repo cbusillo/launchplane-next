@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from hashlib import sha256
+from ipaddress import IPv4Interface
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import FrameType
@@ -27,6 +28,8 @@ from tests.bed_dns import write_guest_wrapper
 
 TEST_GUESTS = range(410, 500)
 PAIR_NUMBERS = TEST_GUESTS[::2]
+# The test network hands out host numbers 50 to 199 itself.
+HOST_NUMBERS = dict(zip(TEST_GUESTS, (*range(10, 50), *range(200, 250)), strict=True))
 BED_TAG = "lp-throwaway"
 OWNER = "Launchplane bed "
 ACTIVE_PAIRS = 8
@@ -55,6 +58,7 @@ class PoolSettings(BaseModel, extra="forbid", frozen=True):
     storage: str
     image: str
     network: str
+    gateway: IPv4Interface
     ca: Path
     token_command: list[str]
 
@@ -139,14 +143,14 @@ class Pool:
         )
 
     def address(self, guest: int) -> str:
-        deadline = time.monotonic() + 60
-        while time.monotonic() < deadline:
-            cards: list[dict[str, Any]] = self.ask("GET", f"{self.node}/lxc/{guest}/interfaces") or []
-            for card in cards:
-                if card["name"] == "eth0" and card.get("inet"):
-                    return str(card["inet"]).partition("/")[0]
-            time.sleep(0.5)
-        raise RuntimeError(f"CT {guest} did not acquire an address.")
+        return str(self.settings.gateway.network[HOST_NUMBERS[guest]])
+
+    # Proxmox gives a guest without a name server the host's own, which the test network cannot reach.
+    def network(self, guest: int) -> dict[str, str]:
+        gateway = self.settings.gateway
+        card = f"{self.settings.network},hwaddr=02:00:00:00:{guest // 100:02}:{guest % 100:02}"
+        address = f"ip={self.address(guest)}/{gateway.network.prefixlen},gw={gateway.ip}"
+        return {"net0": f"{card},{address}", "nameserver": str(gateway.ip)}
 
     def ready_guest(self, number: int, hostname: str, key: str) -> Guest:
         guest = Guest(number, hostname, self.address(number), key)
@@ -214,7 +218,6 @@ class Pair:
                 pool=settings.pool,
                 ostemplate=settings.image,
                 rootfs=f"{settings.storage}:60",
-                net0=settings.network,
                 **self.identity(guest),
                 **GUEST_SETTINGS,
                 **size,
@@ -223,9 +226,6 @@ class Pair:
             for guest, size in zip(self.guests, (CONTROL_SIZE, SCRATCH_SIZE), strict=True)
         ]
         pool.finish(*jobs)
-        # Proxmox allows the tag only once the guest is a pool member.
-        for guest in self.guests:
-            pool.ask("PUT", f"{pool.node}/lxc/{guest}/config", tags=BED_TAG)
         self.start(pool)
         guests = [
             pool.ready_guest(guest, self.hostname(guest), created_key(pool.address(guest), pool.log(job)))
@@ -255,6 +255,9 @@ class Pair:
         return self.configure(pool, *ready)
 
     def start(self, pool: Pool) -> None:
+        # Proxmox allows the tag only once the guest is a pool member.
+        for guest in self.guests:
+            pool.ask("PUT", f"{pool.node}/lxc/{guest}/config", tags=BED_TAG, **pool.network(guest))
         pool.finish(*(pool.ask("POST", f"{pool.node}/lxc/{guest}/status/start") for guest in self.guests))
 
     def configure(self, pool: Pool, control: Guest, scratch: Guest) -> dict[str, object]:
@@ -277,7 +280,6 @@ test ! -e /opt/launchplane-odoo/deploy/odoo/.env
 test ! -e /root/.docker/config.json
 systemctl stop docker.socket docker.service containerd.service
 rm -f {ALLOCATION} /var/lib/dbus/machine-id /var/lib/systemd/random-seed /var/lib/docker/engine-id
-rm -f /var/lib/dhcp/*.leases /var/lib/dhcp/*.leases~
 truncate -s 0 /etc/machine-id
 """,
             )
