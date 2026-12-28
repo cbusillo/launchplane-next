@@ -195,7 +195,7 @@ def check_rollback_turn(review: ReleaseReview, original: MoveRequest, *, rejecte
     if not try_lane_turn(original.env, str(review["product_id"].name), "production"):
         raise ReviewNotReady("Waiting for the production lane worker to finish.", "Lane worker")
     pending = release_work(review, lock=True, lanes=("production",))
-    if rejected_hotfix and original["hotfix_hold_revision"]:
+    if rejected_hotfix and (original["hotfix_hold_revision"] or not review["product_id"].active):
         pending = keep_held_releases(pending)
     if pending:
         raise lane_work_wait(pending[:1], original.env)

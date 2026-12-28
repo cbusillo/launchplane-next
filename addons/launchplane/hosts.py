@@ -21,6 +21,7 @@ from launchplane.host_secrets import HostSecrets
 from launchplane.instance import PREVIEW
 
 from .people import visible_products
+from .reports import product_named
 
 GUEST_CREDENTIALS = Path("/run/launchplane/guest-access")
 HOST_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
@@ -242,6 +243,6 @@ def assigned_host(product: models.BaseModel, lane: str) -> HostRecord:
 
 
 def lane_host(env: api.Environment, product: str, lane: str) -> Host | None:
-    registered = env["launchplane.product"].sudo().search([("name", "=", product)], limit=1)
+    registered = product_named(env(su=True), product)
     host = assigned_host(registered, lane)
     return host_connection(host) if host else default_host(env)

@@ -150,6 +150,8 @@ When GitHub has no verified image yet, the timer logs the reason and checks agai
 
 Before closing the site, the guest rechecks the container revision, queries the control database and locates both data mounts. If PostgreSQL cannot answer, the release waits without stopping services or starting a migration. When the control PBS binding is installed, a disposable container from the serving image takes and checks a fresh PBS backup and LXC snapshot of both mounted data volumes before closing the site. The check can run while the lane worker is down. The guest checks the database again after that backup. Without the binding, the checked offline archive remains the backup during the transition. While the host is busy the site stays open and the timer retries. A failed backup check leaves the site open and reports that the release needs a person.
 
+While the site is closed, the door stays up and shows a Back soon page that opens Launchplane again by itself. A door that doesn't refuse a write is stopped instead, and people see the proxy's error until it reopens.
+
 After stopping writes the release makes and checks the paired database and filestore archive, updates Odoo and the sign-in setup, and checks the web and worker before opening. The private worker check leaves public site checks and alerts to the serving worker. A failed private check reopens the previous release and waits for a newer passed commit. An interruption before opening reopens the previous release and retries the same commit. Recovery after opening finishes the selected release on its current data.
 
 The launcher's terminal `FAILED` line points to the run evidence and follows the attempt to retire its beds. The allocator makes the pairs in a Proxmox pool that holds only test servers, with a key that reaches only that pool. Each test server number has its own fixed IPv4 address and card address, so runs take none from the test network. The allocator accepts SSH only from the host key Proxmox created. The checks keep their bed names for TLS and use the assigned addresses, so a cached DNS answer from an earlier allocation cannot hold up a fresh pair.
@@ -409,6 +411,14 @@ Each product has one Helpdesk team. Its team leader owns new reports and receive
 
 The Authentik groups `Launchplane Clients` and `Launchplane Staff` map to Odoo backend groups. Client model permissions must be explicitly assigned to `launchplane.group_client`. On production, the sign-in links accounts that already exist. Only someone in the `Launchplane Clients` group whose verified email is a product's Client gets a new one, on the first visit. Someone who is also in another Launchplane group doesn't get in this way. A Client signs in again each day, so taking them out of the group shuts them out within a day. To do it at once, archive their user in Launchplane too. Clients see their own products and reports and the people on them. Staff and administrators who are also Clients keep their staff access. On first company sign-in as a Client, including when the company assigns the Client group after an earlier sign-in, Authentik must supply a verified email matching exactly one existing contact named on a product. The same account uses that contact. Later sign-ins keep the established link. A fallback contact created by Launchplane is removed after relinking only if it has no other references. If the match is missing or ambiguous, sign-in stops without creating a user or contact and staff resolve the link.
 
+## Archive or delete a site
+
+Both are in the menu on a site's registration. **Delete** is for a site added by mistake. Odoo refuses once the site has a lane, a request, a check, a ticket or any other history.
+
+**Archive** is for a site that is finished. The site itself is not touched. Launchplane stops checking it, stops alerting, stops updating Testing and refuses new work, and the confirmation says so when the site is live or still running. Work already running finishes. A release that has not started waits until the site is back, and its Client can't accept it before then. The Client can still answer a hotfix that is already live. The site's Client no longer sees it, but can still read and send reports about it.
+
+An archived site keeps its name and gives up its addresses. To bring it back, filter registration by **Archived**, open the site and choose **Unarchive**. Checks start again by themselves. If another site has taken an address, Odoo says so and the site stays archived.
+
 ## Questions and decisions
 
 A Launchplane Seat is an Odoo user with API access. In Odoo Users, clear the Internal Users filter to find a Seat. Assign **Held products** on its **Access Rights** tab. Leave the list empty for a seat that only asks questions. The same scoped key works on the Launchplane bearer routes and JSON-2 at the control API address. Seats own their questions and conversations, and their name appears on moves and release requests.
@@ -455,7 +465,7 @@ Launchplane uses Gitleaks to check every question, every message on a question, 
 - **Lane:** one place a product runs. There are three kinds.
   - **Production:** the lane where the Client runs the business once the product is Live.
   - **Testing:** always up, except while a bot hands testing to its next build ([decision 12](#decisions-for-the-rebuild)). It is built from production's data, with private details removed and keys for outside services removed or replaced with testing keys.
-  - **Preview:** a short-lived lane serving one pull request's own build. Include a plain note about what changed so the Client knows what to check. The preview clones data from testing, shares unchanged data and pauses when idle.
+  - **Preview:** a short-lived lane serving one pull request's own build. Include a plain note about what changed so the Client knows what to check. The preview clones data from testing, shares unchanged data and [sleeps when its server needs the room](docs/maintenance.md#sleeping-previews).
 - **Web address:** what a person types to reach a lane, such as `testing.cellmechanic.com`. A lane has one. The proxy sends visits for it to one lane instance.
 - **Data set:** a lane's database server, its data and its files. Each product keeps its database in its own LXC.
 - **Lane instance:** a build running against one data set. A lane normally has one. During a release it briefly has two, except for [single-instance products](#decisions-for-the-rebuild).
@@ -464,7 +474,7 @@ Launchplane uses Gitleaks to check every question, every message on a question, 
 - **Maintenance:** a lane is in maintenance when its web address shows the back soon page and its serving data is closed to writes. A release enters maintenance before copying the data and leaves it after the candidate or the original is checked and ready.
 - **Live:** the Director declares that the Client uses production for real business by registering a product already in use, by setting **Stage** to **Live**, or by requesting its [first live release](#go-live). In the last case the product becomes Live only when that release succeeds. Registration defaults to Live. The production lane of a Live product is a Live site and is never disposable.
 - **Prelaunch:** before real use, only the Director can set **Stage** to **Prelaunch**. A committed Client release keeps the Client acceptance requirement.
-- **Preview approval:** the Client confirms that the change delivers what they asked for. Launchplane checks that the click matches the serving preview and records the pull request, commit and build the Client saw. Approval holds when the default branch moves if the change's own diff stays the same. Any edit to that diff requires another [review](docs/odoo.md#merge-a-change). A decline never counts as approval.
+- **Preview approval:** the Client confirms that the change delivers what they asked for. Launchplane checks that the click matches the serving preview and records the pull request, commit and build the Client saw. Approval holds when the default branch moves if the change's own diff stays the same. Any edit to that diff requires another [review](docs/odoo.md#merge-a-change). A decline never counts as approval. Launchplane merges the approved change [by itself](docs/odoo.md#merge-a-change).
 - **Acceptance:** the decision to ship one exact build. A retry of that release can reuse its acceptance.
 - **Release:** puts a build into production. It requires [acceptance](#what-cannot-be-undone-and-what-guards-it) before the switch unless the Director starts a temporary hotfix.
 - **Setting:** something that differs between lanes of the same build: addresses, secrets, sizes. A settings change keeps the same build, goes through the same move, and needs no acceptance. Anything that changes what the product does belongs in the build.
@@ -550,7 +560,7 @@ These are requirements even though the finish-line test does not show them.
 The [Journey command](tests/journey.py) runs the following steps without intervention.
 
 - Set up a new website product and a new Odoo product from their descriptions.
-- Take a pull request through preview, merge, testing and production for each product in [one pass](DIRECTION.md#journey).
+- Take a pull request through preview, merge, testing and production for each product in [one pass](DIRECTION.md#journey). The default branch moves before the Client approves, so Launchplane has to update the change before it merges it.
 - Check the Odoo product on a private copy of fresh production data before each acceptance request, and keep what was entered on testing.
 - Roll back to the earlier build on current data.
 

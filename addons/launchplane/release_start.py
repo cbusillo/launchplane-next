@@ -184,7 +184,7 @@ def lacks_release_hours(product: Product) -> bool:
 
 def is_unchanged(review: ReleaseReview) -> bool:
     changed = was_review_testing_replaced(review) or last_switch(review["product_id"]) > (review["baseline_id"].id or 0)
-    return not review.decision and not review_expired(review) and not changed
+    return bool(review["product_id"].active) and not review.decision and not review_expired(review) and not changed
 
 
 def can_still_answer(review: ReleaseReview) -> bool:
@@ -381,6 +381,8 @@ class ReleaseStart(models.TransientModel):
         if self.blocked or not self.run or not self.key:
             raise UserError(self.blocked or self.env._("Reload the page and press Release."))  # pyright: ignore[reportUnknownMemberType]
         product = records(self.env, Product).browse(self["product_id"].id)
+        if product.releases_held:
+            raise UserError(self.env._("Updates are paused."))  # pyright: ignore[reportUnknownMemberType]
         if any(self[name] != value for name, value in press_terms(product, str(self.build)).items()):
             raise UserError(self.env._("This changed while the window was open. Press Release again."))  # pyright: ignore[reportUnknownMemberType]
         try:

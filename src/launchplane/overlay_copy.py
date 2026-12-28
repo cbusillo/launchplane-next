@@ -746,6 +746,10 @@ def main(arguments: list[str]) -> None:
         locations: list[tuple[str, str | None]] = json.loads(details[0])
         print(json.dumps([asdict(read_inventory_folder(directory, base, copy)) for base, copy in locations]))  # noqa: T201
         return
+    if command == "room" and not details:
+        disk = shutil.disk_usage(directory)
+        print(disk.free, disk.total)  # noqa: T201
+        return
     if command in ADOPTION_COMMANDS:
         operate_adoption(command, directory / source, details)
         return
