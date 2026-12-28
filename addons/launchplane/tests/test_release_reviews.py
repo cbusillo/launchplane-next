@@ -910,7 +910,7 @@ class TestReleaseReviews(HttpCase):
         row = self._accept_release()
         review: ReleaseReview = row["release_review_id"]
         urgent = review.copy({"decision": False, "decided_by_id": False, "decided_at": False, "temporary_hotfix": True})
-        hotfix = row.copy(
+        shipped = row.copy(
             {
                 "release_review_id": urgent.id,
                 "release_client_id": row["release_client_id"].id,
@@ -923,11 +923,11 @@ class TestReleaseReviews(HttpCase):
         with patch.object(release_reviews, "call_operation", self._socket):
             self.assertEqual(self._post("reject", reason="Not this week.").json()["error"], RELEASE_SWITCHING)
             self.assertEqual((review.decision, row.stands), ("accept", Stands.WAITING))
-            hotfix.write({"stands": Stands.WAITING, "release_verdict": False})
+            shipped.write({"stands": Stands.WAITING, "release_verdict": False})
             self.assertEqual(self._post("reject", reason="Not this week.").status_code, 200)
-            self.assertEqual((row.stands, hotfix.stands), (Stands.CANCELLED, Stands.WAITING))
+            self.assertEqual((row.stands, shipped.stands), (Stands.CANCELLED, Stands.WAITING))
             self.assertEqual(self._post("undo_rejection").status_code, 200)
-        self.assertEqual(hotfix.stands, Stands.WAITING)
+        self.assertEqual(shipped.stands, Stands.WAITING)
 
     def test_a_release_rejected_after_acceptance_needs_a_new_answer(self) -> None:
         row = self._accept_release()
@@ -935,7 +935,7 @@ class TestReleaseReviews(HttpCase):
         with patch.object(release_reviews, "call_operation", self._socket):
             taken = self.store.take_up(row.ids[0])
             if taken is None:
-                raise AssertionError("The worker could not take the accepted release.")
+                self.fail("The worker could not take the accepted release.")
             self.store.end(taken.attempt, Stands.FAILED, None, "The production backup failed.", decided=Verdict.NONE)
             again = self._request_release_again("second-request")
             self._finish_testing(again, self.reading)
@@ -949,7 +949,7 @@ class TestReleaseReviews(HttpCase):
             third = self._request_release_again("third-request")
             self._finish_testing(third, self.reading)
             self.assertEqual(third["saved_answer"]["release_review"]["review"], review.id)
-        waiting = [("product_id", "=", self.product.id), ("lane", "=", "production"), ("stands", "=", Stands.WAITING)]
+        waiting = fields.Domain([("product_id", "=", self.product.id), ("lane", "=", "production"), ("stands", "=", Stands.WAITING)])
         self.assertFalse(records(self.env, MoveRequest).search(waiting))
 
     def test_a_started_release_keeps_its_acceptance_and_says_so(self) -> None:
@@ -976,7 +976,7 @@ class TestReleaseReviews(HttpCase):
                 refused()
             taken = self.store.take_up(row.ids[0])
             if taken is None:
-                raise AssertionError("The worker could not take the accepted release.")
+                self.fail("The worker could not take the accepted release.")
             refused()
             self.assertIsNone(self.store.release_permission(str(row.generation)))
             self.store.end(taken.attempt, Stands.DONE, {"build": BUILD}, None, decided=Verdict.COMMITTED)
