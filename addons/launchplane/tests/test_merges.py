@@ -1177,7 +1177,7 @@ class TestPreviewReview(HttpCase):
             body = inventory.LaneInventory(read_at=datetime.now(UTC), lanes=[], instances=[], web_addresses=[address])
             snapshot = inventory.Snapshot(body.model_dump_json().encode(), {}, {key: product.ids[0]}, {key: BUILD}, {}, {})
             with (
-                patch.object(preview_idle, "lane_host", return_value=Mock()),
+                patch.object(hosts, "lane_host", return_value=Mock()),
                 patch.object(inventory, "read_from_host", return_value=snapshot),
             ):
                 opened = self.url_open(preview_link(PRODUCT, CHANGE.number), allow_redirects=False)  # pyright: ignore[reportUnknownMemberType]
@@ -1194,7 +1194,7 @@ class TestPreviewReview(HttpCase):
         path = preview_link(PRODUCT, CHANGE.number)
         form = {"csrf_token": self.csrf_token()}
         with (
-            patch.object(preview_idle, "lane_host", return_value=Mock()),
+            patch.object(hosts, "lane_host", return_value=Mock()),
             patch.object(inventory, "read_from_host", side_effect=inventory.InventoryUnavailable("Fixture read failed")),
         ):
             browser = self.url_open(f"{path}/wake", data=form, headers={"Accept": "text/html"})  # pyright: ignore[reportUnknownMemberType]

@@ -17,7 +17,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from aiohttp import ClientSession
 from cryptography import x509
-from odoo import fields, models, sql_db
+from odoo import api, fields, models, sql_db
 from odoo.exceptions import AccessError, ValidationError
 from odoo.orm.registry import Registry
 from odoo.tests import TransactionCase
@@ -457,23 +457,41 @@ class TestHome(TransactionCase):
             return self.env["launchplane.host"].create({"name": name})
 
     def test_a_sites_page_asks_only_its_own_servers_and_none_its_reader_may_not_see(self) -> None:
-        live, testing, elsewhere = (self._external_host(name) for name in ("own-live", "own-testing", "elsewhere"))
+        live, testing, former, elsewhere = (self._external_host(name) for name in ("live", "testing", "former", "elsewhere"))
         site, other, unplaced = (self._product(name) for name in ("own-site", "other-site", "unplaced-site"))
         records(self.env, LaneRegistration).create(
             [
                 {"product_id": site.id, "name": "production", "host_id": live.id},
                 {"product_id": site.id, "name": "testing", "host_id": testing.id},
                 {"product_id": other.id, "name": "production", "host_id": elsewhere.id},
+                {"product_id": other.id, "name": "testing", "host_id": live.id},
             ]
         )
+        self._move(site)["host_id"] = former
 
         def asked(page: models.BaseModel, products: set[int] | None) -> set[str]:
             return {str(host.name) for host in inventory.inventory_hosts(self.env(context={"site_reading": page.id}), products)}
 
-        everything = {str(host.name) for host in inventory.inventory_hosts(self.env, None)}
-        self.assertEqual(asked(site, None), {"own-live", "own-testing"})
-        self.assertEqual(asked(other, {site.ids[0]}), {"own-live", "own-testing"})
-        self.assertEqual(asked(unplaced, None), everything)
+        self.assertEqual(asked(site, None), {"live", "testing", "former"})
+        self.assertEqual(asked(other, {site.ids[0]}), {"live", "testing"})
+        self.assertEqual(asked(unplaced, None), set())
+
+    def test_a_sites_page_still_reads_its_records_while_its_servers_are_down(self) -> None:
+        site = self._product("down-site")
+        down = inventory.InventoryUnavailable("No answer.")
+        read_hosts = inventory.read_hosts
+
+        def read(env: api.Environment, products: set[int] | None) -> Snapshot:
+            if products is None:
+                raise down
+            return read_hosts(env, products)
+
+        page = SimpleNamespace(httprequest=SimpleNamespace(environ={}))
+        with patch.object(inventory, "request", page), patch.object(inventory, "read_hosts", side_effect=read):
+            with cast(TestCase, self).assertRaises(inventory.InventoryUnavailable):
+                inventory.read_snapshot(self.env)
+            shown = inventory.read_snapshot(self.env(context={"site_reading": site.id}))
+        self.assertFalse(shown.lanes)
 
     def test_failed_first_move_suppresses_warnings_only_on_a_confirmed_empty_host(self) -> None:
         product = self._product("failed-start")

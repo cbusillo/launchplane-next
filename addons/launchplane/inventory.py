@@ -267,7 +267,13 @@ def read_snapshot(env: api.Environment) -> Snapshot:
     )
     key = (env, frozenset(products) if products is not None else None)
     if key not in readings:
-        readings[key] = read_hosts(env, products)
+        try:
+            readings[key] = read_hosts(env, products)
+        except InventoryUnavailable:
+            if site_being_read(env, products) is None:
+                raise
+            # A site's page still offers what Launchplane's own records allow while its servers don't answer.
+            readings[key] = read_hosts(env, set())
     return readings[key]
 
 
@@ -327,12 +333,18 @@ def read_hosts(env: api.Environment, products: set[int] | None) -> Snapshot:
 
 def inventory_hosts(env: api.Environment, products: set[int] | None) -> list[HostRecord]:
     hosts = with_unrecorded_host(env, attached_hosts(env, products), products)
-    site = cast(Mapping[str, object], env.context).get("site_reading")  # pyright: ignore[reportUnknownMemberType]
-    if not isinstance(site, int):
+    if (site := site_being_read(env, products)) is None:
         return hosts
-    placed = records(env(su=True), Product).browse(site).exists()["host_id"]
+    everything = env(su=True)
+    placed = records(everything, Product).browse(site)["host_id"]
+    placed |= records(everything, MoveRequest).search([("product_id", "=", site)])["host_id"]
     own = with_unrecorded_host(env, [*attached_hosts(env, {site}), *placed], {site})
-    return [host for host in hosts if host in own] or hosts
+    return [host for host in hosts if host in own]
+
+
+def site_being_read(env: api.Environment, products: set[int] | None) -> int | None:
+    site = cast(Mapping[str, object], env.context).get("site_reading")  # pyright: ignore[reportUnknownMemberType]
+    return site if isinstance(site, int) and (products is None or site in products) else None
 
 
 def with_unrecorded_host(env: api.Environment, hosts: list[HostRecord], products: set[int] | None) -> list[HostRecord]:

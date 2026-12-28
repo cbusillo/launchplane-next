@@ -33,7 +33,7 @@ from . import inventory
 from .boundary import process_secrets
 from .controllers import browser_problem, client_home, current, json_response, prefers_html
 from .hosts import Host, lane_host
-from .people import Configuration, visible_products
+from .people import Configuration
 from .reports import Product
 from .requests import PREVIEW, LaneRegistration, MoveRequest, records
 from .store import PreviewPaused, RequestStore, lock_lane, reserved_previews
@@ -329,13 +329,6 @@ def describe_preview(env: api.Environment, product: Product, lane: str, snapshot
     return PreviewReading("", paused_preview(env, reading, product.ids[0], key))
 
 
-def read_own_server(env: api.Environment, product: Product, lane: str) -> PreviewReading:
-    target = lane_host(env, str(product.name), lane)
-    if target is None:
-        return PreviewReading("")
-    return describe_preview(env, product, lane, inventory.read_from_host(env, visible_products(env), target))
-
-
 def serving_address(reading: inventory.LaneInventory, web_address: str) -> str:
     named = (each.public_host for each in reading.web_addresses if each.web_address == web_address)
     return next(named, None) or web_address
@@ -384,14 +377,11 @@ class PreviewEntry(http.Controller):
         lane = f"preview-{number}"
         if not (row := preview_product(current.env, product, lane)):
             return preview_problem(HTTPStatus.NOT_FOUND, {"error": "Preview unavailable."})
-        try:
-            preview = read_own_server(current.env, row, lane)
-        except ContainerHostError, inventory.InventoryUnavailable:
-            preview = PreviewReading(None)
+        from .merges import client_review, note_title, read_preview, review_note
+
+        preview = read_preview(current.env, row, number)
         if preview.build:
             return http.request.redirect(public_lane_url(preview.address), local=False)  # pyright: ignore[reportUnknownMemberType]
-        from .merges import client_review, note_title, review_note
-
         review = client_review(current.env, preview=(row.ids[0], number))[:1]
         working = bool(pending_preview_move(current.env, row.ids[0], lane))
         return http.request.render(  # pyright: ignore[reportUnknownMemberType]
@@ -412,10 +402,17 @@ class PreviewEntry(http.Controller):
         lane = f"preview-{number}"
         if not (row := preview_product(current.env, product, lane)):
             return preview_problem(HTTPStatus.NOT_FOUND, {"error": "Preview unavailable."})
+        from .merges import read_preview
+
         try:
-            if read_own_server(current.env, row, lane).paused:
+            preview = read_preview(current.env, row, number)
+            if preview.build is None:
+                raise ContainerHostError(
+                    "The preview's server could not be read." if preview.has_server else "The preview needs a server."
+                )
+            if preview.paused:
                 queue_wake(current.env, row, lane)
-        except (Refused, ContainerHostError, inventory.InventoryUnavailable) as error:
+        except (Refused, ContainerHostError) as error:
             return preview_problem(
                 HTTPStatus.SERVICE_UNAVAILABLE,
                 {"waiting": str(error), "next_actor": "Control administrator"},
