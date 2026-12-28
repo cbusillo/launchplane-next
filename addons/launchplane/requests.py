@@ -81,7 +81,7 @@ class LaneRegistration(models.Model):
     _name = "launchplane.lane.registration"
     _description = "Registered lane"
 
-    product_id = fields.Many2one("launchplane.product", required=True, ondelete="cascade", index=True)
+    product_id = fields.Many2one("launchplane.product", required=True, ondelete="restrict", index=True)
     host_id = fields.Many2one("launchplane.host", readonly=True, ondelete="restrict", index=True)
     name = fields.Char(required=True)
     purpose = fields.Char(compute="_compute_purpose")
@@ -187,7 +187,7 @@ class MoveRequest(models.Model):
     )
 
     product = fields.Char(string="Product name", required=True)
-    product_id = fields.Many2one("launchplane.product", readonly=True, index=True)
+    product_id = fields.Many2one("launchplane.product", readonly=True, ondelete="restrict", index=True)
     lane = fields.Char(string="Lane name", required=True)
     build = fields.Char()
     delete_data_set = fields.Char()

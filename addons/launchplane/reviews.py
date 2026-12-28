@@ -85,6 +85,26 @@ class ReleaseReview(models.Model):
             self.production_use == FIRST_LIVE_RELEASE and current == LIVE and self.decision == "accept"
         )
 
+    def _has_switched(self) -> bool:
+        return bool(
+            records(self.env, MoveRequest).search_count(
+                [
+                    ("product_id", "=", self["product_id"].id),
+                    ("id", ">", self["baseline_id"].id or 0),
+                    ("build", "=", self.build),
+                    "|",
+                    ("release_review_id.production_use", "in", [FIRST_LIVE_RELEASE, LIVE]),
+                    ("rollback_to_id", "!=", False),
+                    ("release_verdict", "not in", [Verdict.ABANDONED, Verdict.NONE]),
+                    ("release_rollback_verified", "=", False),
+                    "|",
+                    ("release_switch_sent", "=", True),
+                    ("release_verdict", "=", "committed"),
+                ],
+                limit=1,
+            )
+        )
+
     def _refusal(self, *, accepting: bool) -> str | None:
         if not self._matches_production_use():
             return RELEASE_USE_CHANGED
@@ -92,22 +112,7 @@ class ReleaseReview(models.Model):
             return REVIEW_REPLACED
         if self.temporary_hotfix:
             return None
-        if not accepting and records(self.env, MoveRequest).search_count(
-            [
-                ("product_id", "=", self["product_id"].id),
-                ("id", ">", self["baseline_id"].id or 0),
-                ("build", "=", self.build),
-                "|",
-                ("release_review_id.production_use", "in", [FIRST_LIVE_RELEASE, LIVE]),
-                ("rollback_to_id", "!=", False),
-                ("release_verdict", "not in", [Verdict.ABANDONED, Verdict.NONE]),
-                ("release_rollback_verified", "=", False),
-                "|",
-                ("release_switch_sent", "=", True),
-                ("release_verdict", "=", "committed"),
-            ],
-            limit=1,
-        ):
+        if not accepting and self._has_switched():
             return RELEASE_SWITCHING
         if accepting and self._superseded():
             return RELEASE_ROLLED_BACK
@@ -162,6 +167,20 @@ def uses_standing_acceptance(review: ReleaseReview) -> bool:
     return has_standing_acceptance(review) and (not review.temporary_hotfix or review.production_use == PRELAUNCH)
 
 
+# A refresh of Testing opens a new review of the same build. The Client already has the email about it.
+def was_emailed(review: ReleaseReview) -> bool:
+    same = fields.Domain([("product_id", "=", review["product_id"].id), ("client_id", "=", review["client_id"].id)])
+    return bool(review.search_count(same & fields.Domain([("build", "=", review.build), ("emailed_at", "!=", False)]), limit=1))
+
+
+# Someone's first sign-in has no inbox notice waiting, but it opens their release or the page that lists it.
+# A review reopened after an undo was reopened by the Client.
+def was_told(review: ReleaseReview) -> bool:
+    signed_in = any(user["login_date"] and user["login_date"] >= review["create_date"] for user in review["client_id"]["user_ids"])
+    reopened = review.search_count([("reopened_review_id", "=", review.id)], limit=1)
+    return bool(review["notice_id"] or signed_in or reopened) or was_emailed(review)
+
+
 def open_rejection_incidents(env: api.Environment, products: list[int] | None = None) -> list[ReleaseReview]:
     leaves: list[tuple[str, str, bool | list[int]]] = [("rejection_host_failed_at", "!=", False), ("decision", "=", False)]
     if products is not None:
@@ -174,8 +193,12 @@ def open_rejection_incidents(env: api.Environment, products: list[int] | None = 
     ]
 
 
+# An acceptance the Client took back is only history. An undone rejection still ends the older answers.
+COUNTED = ("|", ("reopened_review_id", "=", False), ("decision", "=", "reject"))
+
+
 def current_review(reviews: ReleaseReview, product: models.BaseModel, client: models.BaseModel) -> ReleaseReview:
-    candidates = reviews.search([("product_id", "=", product.id), ("client_id", "=", client.id)])
+    candidates = reviews.search([("product_id", "=", product.id), ("client_id", "=", client.id), *COUNTED])
     return next((row for row in candidates if row._eligible()), reviews.browse())  # pyright: ignore[reportPrivateUsage]
 
 
@@ -187,6 +210,7 @@ def client_reviews(env: api.Environment) -> ReleaseReview:
     partner = user["partner_id"].id
     scope = fields.Domain(
         [
+            *COUNTED,
             ("client_id", "=", partner),
             ("product_id.client_id", "=", partner),
             ("production_use", "!=", PRELAUNCH),
@@ -223,6 +247,7 @@ RELEASE_REJECTED = "The Client rejected this build."
 RELEASE_USE_CHANGED = "The product's production use changed. Request a new release."
 REVIEW_REPLACED = "A newer invitation replaced this release review."
 RELEASE_SWITCHING = "This release is already switching."
+RELEASE_STARTED = "This release has already started."
 RELEASE_ROLLED_BACK = "This acceptance was superseded by a rollback. Request a new release review."
 NO_RELEASE_WINDOW = "The Client calendar has no after-hours release window in the next 15 days."
 RELEASE_ALREADY_DECIDED = "This release review already has a decision."

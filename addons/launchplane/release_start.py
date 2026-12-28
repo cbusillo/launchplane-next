@@ -36,7 +36,7 @@ from .recovery import (
 from .release_reviews import can_retry_before_switch, decision_request, last_switch, review_expired
 from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
 from .requests import MoveRequest, is_unopened_release, records
-from .reviews import RELEASE_REJECTED, ReleaseReview, current_review, has_standing_acceptance
+from .reviews import RELEASE_REJECTED, ReleaseReview, current_review, has_standing_acceptance, was_told
 from .store import (
     RequestStore,
     automatic_request,
@@ -114,7 +114,8 @@ def standing_answer(product: Product, build: str) -> ReleaseReview:
     reviews = records(product.env(su=True), ReleaseReview)
     review = current_review(reviews, product, product["client_id"])
     move = decision_request(review) if review else records(reviews.env, MoveRequest)
-    answered = review.decision == "accept" and review.build == build and not review.temporary_hotfix
+    fits = review.build == build and review.production_use == product.production_use
+    answered = fits and review.decision == "accept" and not review.temporary_hotfix
     if has_standing_acceptance(product) or not answered or not can_retry_before_switch(move):
         return reviews.browse()
     try:
@@ -187,7 +188,7 @@ def is_unchanged(review: ReleaseReview) -> bool:
 
 
 def can_still_answer(review: ReleaseReview) -> bool:
-    return bool(review["notice_id"]) and is_unchanged(review)
+    return was_told(review) and is_unchanged(review)
 
 
 def was_rejected(product: Product, build: str) -> bool:

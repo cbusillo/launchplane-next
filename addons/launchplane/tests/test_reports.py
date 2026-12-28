@@ -4,15 +4,16 @@ from unittest import TestCase
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+from lxml.html import document_fromstring
 from odoo import fields, models
-from odoo.exceptions import ValidationError
-from odoo.tests import HttpCase
+from odoo.exceptions import UserError, ValidationError
+from odoo.tests import Form, HttpCase
 from odoo.tests.common import new_test_user  # pyright: ignore[reportUnknownVariableType]
-from psycopg2 import errorcodes, errors
 from requests import Response
 
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.down_alert import CONTROL_PRODUCT_PAGE
+from launchplane.public_check import Outcome
 
 
 class TestReports(HttpCase):
@@ -120,6 +121,30 @@ class TestReports(HttpCase):
                 self.assertIn("error", self._rpc("helpdesk.ticket.team", "write", [team.ids, {name: value}]))
         team.invalidate_recordset()
         self.assertEqual((team["name"], team["portal_partner_id"], team["user_id"]), original)
+
+    def test_the_director_adds_and_changes_sites_and_finishes_a_clients_ticket(self) -> None:
+        director = self._make_user("reports.site-director", "base.group_system,launchplane.group_director")
+        (client, product), (other, _) = self.accounts
+        self._sign_in(client)
+        ticket = self._file_report(product)
+        sites = self.env["launchplane.product"].with_user(director)
+        with Form(sites, "launchplane.registration_form") as form:
+            form.name = "Added site"
+            form.client_id = client["partner_id"]
+            form.responsible_id = director
+        self.assertEqual(sites.search([("name", "=", "Added site")])["team_id"]["portal_partner_id"], client["partner_id"])
+        with Form(product.with_user(director), "launchplane.registration_form") as form:
+            with TestCase.assertRaises(self, AssertionError):
+                form.name = "Another name"
+            form.label = "Shown name"
+            form.client_id = other["partner_id"]
+            form.responsible_id = director
+        team = product["team_id"]
+        self.assertEqual(
+            (product["label"], team["portal_partner_id"], team["user_id"]), ("Shown name", other["partner_id"], director)
+        )
+        ticket.with_user(director).write({"stage_id": self.env.ref("helpdesk_mgmt.helpdesk_ticket_stage_done").id})
+        self.assertTrue(ticket["closed"])
 
     def test_a_client_cannot_read_another_products_backup_metadata_over_rpc(self) -> None:
         when = fields.Datetime.now()  # pyright: ignore[reportUnknownMemberType]
@@ -263,6 +288,13 @@ class TestReports(HttpCase):
         self.assertEqual(self._rpc("launchplane.product", "search", [[]])["result"], product.ids)
         self.assertCountEqual(self._rpc("res.users", "search", [[]])["result"], (caller | self.staff).ids)
 
+    def test_the_ticket_form_lists_a_site_under_the_name_the_client_sees(self) -> None:
+        for (user, product), label in zip(self.accounts, (False, "Corner Shop"), strict=True):
+            product["label"] = label
+            self._sign_in(user)
+            choices = document_fromstring(self._open("/new/ticket").text).xpath("//select[@name='team']/option[@value!='']")
+            self.assertEqual([choice.text_content().strip() for choice in choices], [product["display_name"]])
+
     def test_clients_only_see_and_file_against_their_named_products(self) -> None:
         for user, product in self.accounts:
             self._sign_in(user)
@@ -297,10 +329,7 @@ class TestReports(HttpCase):
             self.assertCountEqual(
                 menus["root"]["children"], (launchplane | self.env.ref("helpdesk_mgmt.helpdesk_ticket_main_menu")).ids
             )
-            reviews = self.env.ref("launchplane.menu_change_reviews")
-            allowed = self.env.ref("launchplane.menu_release_reviews") | reviews | self.env.ref("launchplane.menu_products")
-            self.assertCountEqual(menus[str(launchplane.id)]["children"], allowed.ids)
-            self.assertEqual(self._open("/change-reviews").status_code, 200)
+            self.assertEqual(menus[str(launchplane.id)]["children"], self.env.ref("launchplane.menu_products").ids)
         observer = self._make_user("reports.unassigned", "base.group_user")
         self._sign_in(observer)
         team_ids = [product["team_id"].id for _, product in self.accounts]
@@ -448,6 +477,34 @@ class TestReports(HttpCase):
         for url in urls:
             self.assertEqual(self._open(url).content, b"staff fixture")
 
+    def test_a_site_goes_with_its_team_only_while_nothing_belongs_to_it(self) -> None:
+        director = self._make_user("reports.deleting-director", "base.group_system,launchplane.group_director")
+        client = self.accounts[0][0]["partner_id"]
+        now = fields.Datetime.now()  # pyright: ignore[reportUnknownMemberType]
+        history: dict[str, dict[str, Any]] = {
+            "launchplane.request": {"product": "x", "lane": "testing", "work": "moving", "asked_by": "x", "stands": "done"},
+            "launchplane.lane.registration": {"name": "testing"},
+            "launchplane.public.check": {
+                "address": "https://x.example.com",
+                "health_path": "/",
+                "outcome": Outcome.HEALTHY.value,
+                "observed": now,
+            },
+        }
+        for model, values in history.items():
+            with self.subTest(model=model):
+                site = self.env["launchplane.product"].create(
+                    [{"name": "Mistake", "client_id": client.id, "responsible_id": director.id}]
+                )
+                team = site["team_id"]
+                record = self.env[model].create([values | {"product_id": site.id}])
+                with TestCase.assertRaises(self, UserError):
+                    site.with_user(director).unlink()
+                self.assertEqual(record["product_id"], site)
+                record.unlink()
+                site.with_user(director).unlink()
+                self.assertFalse(site.exists() or team.exists())
+
     def test_product_removal_cannot_turn_a_private_ticket_into_an_ordinary_ticket(self) -> None:
         (client, product), _ = self.accounts
         self._sign_in(client)
@@ -455,7 +512,7 @@ class TestReports(HttpCase):
         self.assertEqual(ticket["launchplane_product_id"], product)
         with TestCase.assertRaises(self, ValidationError):
             ticket.write({"team_id": False})
-        with TestCase.assertRaises(self, errors.lookup(errorcodes.FOREIGN_KEY_VIOLATION)), self.env.cr.savepoint():
+        with TestCase.assertRaises(self, UserError):
             product.unlink()
         self.assertTrue(product.exists())
         self.assertEqual(ticket["launchplane_product_id"], product)

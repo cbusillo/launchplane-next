@@ -189,6 +189,17 @@ For the adoption rehearsal, run `sudo ./production/control-move MAIN_COMMIT` on 
 
 Put a sending-only Resend key in `deploy/odoo/private/mail/resend-key` as plain text. Give the worker user read access to the file and keep it private. Only the worker reads it, and it sends only the email that a release waits for a Client. Launchplane has no other mail server, so Odoo's own mail stays off. The email comes from the company's name and address in Odoo's company settings, so that address needs a domain verified in Resend. A missing file sends nothing. A failed delivery is tried again while the release still waits. Remove the file to stop these emails.
 
+A product's recorded Client gets the email even before their first sign-in, so recording a Client on a live product is enough to email them once the key is there. Before a first sign-in, the email goes only to an address that belongs to one such Client, and never to one whose account was archived. Launchplane can't see the `Launchplane Clients` group, so add them to it first, or the link leads to a refused sign-in. Before adding the key, list who could be emailed in the Odoo shell:
+
+```python
+from odoo.addons.launchplane.client import client_address
+
+for product in env["launchplane.product"].search([]):
+    print(product.name, "|", product.client_id.name, "|", client_address(product.client_id) or "no email")
+```
+
+Add the key only when the Director has named every Client on that list and each address is right.
+
 ### Send Down and recovery alerts
 
 Place the existing Discord webhook URL in `deploy/odoo/private/alerts/discord-webhook` as plain text. Give the worker user read access to the file and keep it private. The worker mounts the directory read-only. A missing file leaves delivery disabled. Remove the old `private/alerts.env` after moving its URL. With a public Launchplane origin, managed notices open the product's row on Home and public checks link to the product's form. Production uses its configured origin; on a bed, set `LAUNCHPLANE_NOTICE_ORIGIN` to the control site's public origin to include links. Otherwise notices have no link. The worker retries failed delivery while fresh checks still support the notice. An interruption after Discord accepts a notice can repeat it on the next run.
@@ -290,15 +301,17 @@ The review reads the contact card when it opens. The same rules apply to website
 
 - With a calendar, the review shows the planned time. Accepting schedules the exact build for outside business hours or starts it right away when outside those hours. Choose **Release now** and give a reason to start sooner. The Client who accepted the release can also do this while it waits for its scheduled time, including an unstarted replacement after a safe interruption. Reopen the page to act on the current request. The site goes offline briefly and Launchplane saves the reason.
 - With **Any time**, **Accept** starts the release immediately.
-- With neither choice set, the Accept window says the release starts immediately, even during the workday. Administrators can open the contact card from **Set hours**. This never blocks acceptance. To change it, set the calendar or choose **Any time** on the card.
+- With neither choice set, the Accept window says the release goes live right away. This never blocks acceptance. To change it, set the calendar or choose **Any time** on the card.
 
 The Accept window shows how long the last successful release paused the site. It records who decided, their choice and any reason. The same release checks apply in every case.
 
-A normal testing move has no release intent. When the Client must decide, a passing requested build opens the release review once it has passed on fresh data. The request answer's `release_review` gives the review number, wait and next actor. The Client receives one Odoo inbox notice, regardless of email preference. Once Launchplane has [its mail key](#send-the-release-email), a Client who can sign in also gets one short email for each version, with what's new and a link to [their Testing site](docs/odoo.md#show-a-release-on-the-clients-testing-site). If the assigned Client changes, request the release again for the new Client. Each Client can see only their own release-related requests. The worker releases an accepted build through the production gate. Refreshing Testing continues a release request that is still waiting or under review. It never starts a new one, so after a release or an expired review, request the release again.
+A normal testing move has no release intent. When the Client must decide, a passing requested build opens the release review once it has passed on fresh data. The request answer's `release_review` gives the review number, wait and next actor. A Client who has signed in before receives one Odoo inbox notice, regardless of email preference. Once Launchplane has [its mail key](#send-the-release-email), a Client also gets one short email for each version, with what's new and a link to [their Testing site](docs/odoo.md#show-a-release-on-the-clients-testing-site). A Client who has never signed in gets it too, and their first sign-in opens that release. Until the Client has the notice, the email or a sign-in since, the request says they have not been told. If the assigned Client changes, request the release again for the new Client. Each Client can see only their own release-related requests. The worker releases an accepted build through the production gate. Refreshing Testing continues a release request that is still waiting or under review. It never starts a new one, so after a release or an expired review, request the release again.
 
 If a Client-accepted release fails or is cancelled before sending the switch, request the same build again from testing. Launchplane keeps the Client's decision and runs the production checks again. If production changed or Launchplane cannot confirm where the earlier attempt stopped, the Client gets a new review once Launchplane verifies what is serving production.
 
 An unanswered review expires 24 hours after the original invitation. Testing can move on and the release requester can send a fresh review. The Client can undo a rejection during the original review window.
+
+The Client can change **Accept** to **Reject** until the accepted release starts, or if it ended before the switch. Rejecting cancels a waiting release. Launchplane keeps both answers with their words, times and exact build. While the release runs and after it is live, the page says it is too late to reject.
 
 Until a Client release is committed, an explicit [Prelaunch](#words) release uses the Director's standing acceptance and the same production checks. Launchplane records the build and releases it without asking the Client. If a hold stopped the request before standing acceptance was recorded, the request ends and says so. Clear the hold and request the release again.
 
@@ -330,7 +343,19 @@ Between rehearsals, Data Sets still lists the retained data. When the assigned h
 
 When the product is ready for real use, the Director sets **Stage** to **Going live** and requests the tested build through the same testing move. That release needs the Client's acceptance of the exact build even if it already serves the Prelaunch site.
 
-Recovery from a failed First live switch can reopen the earlier Prelaunch site. The product stays in Going live until a production switch succeeds.
+Recovery from a failed First live switch can reopen the earlier Prelaunch site. The product stays in Going live until a production switch succeeds, unless the Director picks another stage.
+
+The Director can put a wrong **Stage** right from the same place. Picking a stage releases nothing by itself. A release starts only when its acceptance fits the stage:
+
+| Accepted while the site was | Can start while it is |
+| --- | --- |
+| Prelaunch, by standing acceptance | Prelaunch |
+| Going live | Going live or Live |
+| Live | Live |
+
+A waiting release goes ahead as accepted if the stage is put back before its turn. If its turn comes first, it ends without changing the site, and the build has to be requested again. A takeover and a hotfix need Live. A rollback follows the table for the release it returns to. If a release that already switched stops because of the stage, put the stage back and choose **Try again**.
+
+Setting **Live** straight from Prelaunch doesn't open the site to search engines or its Live connections. To do that, set **Going live** and release the build that is already there.
 
 To roll back to an earlier Prelaunch release before going live, finish canceling any pending Client release and have the Director set **Stage** back to **Prelaunch**. A committed Client release keeps the Client acceptance requirement.
 
@@ -437,7 +462,7 @@ Launchplane uses Gitleaks to check every question, every message on a question, 
 - **Web part and background service:** a lane instance has a web part, which answers visitors at the lane's web address, and may have a background service, which does the work that runs by itself, such as scheduled tasks and outgoing mail. Only one background service of a lane runs at a time. Always written in full, never as "service" alone.
 - **Active:** the lane instance a web address currently sends visitors to.
 - **Maintenance:** a lane is in maintenance when its web address shows the back soon page and its serving data is closed to writes. A release enters maintenance before copying the data and leaves it after the candidate or the original is checked and ready.
-- **Live:** the Director declares that the Client uses production for real business by registering a product already in use or by requesting its [first live release](#go-live). In the second case the product becomes Live only when that release succeeds. Registration defaults to Live. The production lane of a Live product is a Live site and is never disposable.
+- **Live:** the Director declares that the Client uses production for real business by registering a product already in use, by setting **Stage** to **Live**, or by requesting its [first live release](#go-live). In the last case the product becomes Live only when that release succeeds. Registration defaults to Live. The production lane of a Live product is a Live site and is never disposable.
 - **Prelaunch:** before real use, only the Director can set **Stage** to **Prelaunch**. A committed Client release keeps the Client acceptance requirement.
 - **Preview approval:** the Client confirms that the change delivers what they asked for. Launchplane checks that the click matches the serving preview and records the pull request, commit and build the Client saw. Approval holds when the default branch moves if the change's own diff stays the same. Any edit to that diff requires another [review](docs/odoo.md#merge-a-change). A decline never counts as approval.
 - **Acceptance:** the decision to ship one exact build. A retry of that release can reuse its acceptance.
