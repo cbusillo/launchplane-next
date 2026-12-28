@@ -864,6 +864,21 @@ class TestReleaseStart(HttpCase):
             refused = self._cancel(release)
         self.assertEqual(refused["error"]["data"]["message"], moves.ALREADY_STARTED)
 
+    def test_waiting_testing_work_is_cancelled_from_its_page_only_by_someone_who_already_may(self) -> None:
+        waiting = {"stands": "waiting", "waiting_for": "Storage operator", "build": False}
+        refresh = self._request(self.site, "testing", work=Work.REFRESH, **waiting)
+        with patch.object(moves, "forward_operation", side_effect=self._cancel_on_server):
+            for role in ("client", "staff"):
+                self._sign_in(role)
+                self.assertIn("error", self._call("launchplane.request", "action_cancel", refresh.ids[0]))
+                self.env.invalidate_all()
+                self.assertEqual(refresh.stands, Stands.WAITING)
+            self._sign_in("admin")
+            self.assertNotIn("error", self._call("launchplane.request", "action_cancel", refresh.ids[0]))
+        self.env.invalidate_all()
+        self.assertEqual(refresh.stands, Stands.CANCELLED)
+        self.assertEqual(refresh["cancel_asked_by_id"], self.people["admin"])
+
     def test_an_old_page_never_cancels_a_newer_release(self) -> None:
         with self._live(self.bot):
             self._press(self._open(self.bot))

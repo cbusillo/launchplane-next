@@ -45,6 +45,7 @@ from ..operations import Reply
 from ..preview_idle import PreviewReading, preview_link
 from ..reports import FIRST_LIVE_RELEASE, PRELAUNCH, Product
 from ..requests import AttemptRecord, EventRecord, LaneRegistration, MoveRequest, records, with_history
+from ..signin import CLIENT_HOME
 
 BASE = "a" * 40
 HEAD = "b" * 40
@@ -1111,6 +1112,18 @@ class TestPreviewReview(HttpCase):
                 actions = [form.action for form in fallback.forms]
                 self.assertIn(f"{path}/approve", actions)
                 self.assertIn(f"{path}/decline", actions)
+
+    def test_a_waiting_change_is_on_the_page_a_client_signs_in_to(self) -> None:
+        login = "preview-landing"
+        review = self._review_fixture(login)
+        path = f"/change-reviews/{review.id}"
+        self.authenticate(login, login)  # pyright: ignore[reportUnknownMemberType]
+        with patch.object(merges, "review_host", side_effect=GitHostError("Host unavailable")):
+            landing = self._page(CLIENT_HOME)
+            self.assertIn(path, [link.get("href") for link in landing.iter("a")])
+            review["approved_by_id"] = self.env.uid
+            answered = self._page(CLIENT_HOME)
+        self.assertNotIn(path, [link.get("href") for link in answered.iter("a")])
 
     def test_the_client_can_withdraw_a_decline_without_approving_the_change(self) -> None:
         login = "preview-undo"

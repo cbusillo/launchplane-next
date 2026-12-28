@@ -370,6 +370,11 @@ def client_review(env: api.Environment, number: int | None = None, *, preview: t
     return receipts.search(fields.Domain(scope), order="id desc")
 
 
+def waiting_changes(env: api.Environment) -> dict[MergeReceipt, str]:
+    pending = client_review(env).filtered_domain([("finished", "=", False), ("approved_by_id", "=", False)])
+    return {review: note_title(review_note(review)) for review in pending}
+
+
 def check_before_asking(env: api.Environment, host: MergeHost, product: str, change: Change) -> Result | None:
     if wait := check_readiness(host, change, preview=True):
         return wait
@@ -1007,9 +1012,7 @@ class Changes(http.Controller):
 
     @http.route("/change-reviews", type="http", auth="user", methods=["GET"])
     def reviews(self) -> http.Response:
-        pending = client_review(current.env).filtered_domain([("finished", "=", False), ("approved_by_id", "=", False)])
-        titles = {review.ids[0]: note_title(review_note(review)) for review in pending}
-        return http.request.render("launchplane.client_change_reviews", {"reviews": pending, "titles": titles})  # pyright: ignore[reportUnknownMemberType]
+        return http.request.render("launchplane.client_change_reviews", {"changes": waiting_changes(current.env)})  # pyright: ignore[reportUnknownMemberType]
 
     @http.route("/change-reviews/<int:number>/approve", type="http", auth="user", methods=["POST"], csrf=True)
     def approve(self, number: int, head: str = "", build: str = "", screen: str = "", **_other: str) -> http.Response:

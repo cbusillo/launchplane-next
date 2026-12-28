@@ -141,7 +141,7 @@ Put the change's name in everyday words on the first line under `## Client test 
 
 When a release request names a pull request in its `release_source`, link directly to the pull request in the product's publishing repository. The release screen reads the same first line live. If the linked note is missing or unavailable, it uses the release note's first line. A line appears only once.
 
-The Client opens **Changes**. When the preview has a web page, **Open preview** also wakes it after an idle pause.
+The Client opens the change from **Releases**, where they sign in, or from **Changes**. When the preview has a web page, **Open preview** also wakes it after an idle pause.
 
 Approving records the change number, reviewed head and serving build. A stale tab cannot approve a different build. Approval has no deadline. Declining the reviewed change needs no running preview. Approval still requires the reviewed build to serve. An administrator can prepare the current preview again.
 

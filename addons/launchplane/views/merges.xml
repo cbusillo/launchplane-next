@@ -114,11 +114,11 @@
         <t t-call="portal.portal_layout">
             <div class="container py-4">
                 <h1>Changes</h1>
-                <p t-if="not reviews">Nothing waiting</p>
+                <p t-if="not changes">Nothing waiting</p>
                 <ul t-else="">
-                    <li t-foreach="reviews" t-as="review">
+                    <li t-foreach="changes" t-as="review">
                         <a t-attf-href="/change-reviews/#{review.id}">
-                            <t t-if="titles[review.id]" t-out="titles[review.id]"/>
+                            <t t-if="changes[review]" t-out="changes[review]"/>
                             <t t-else="">New change</t>
                         </a>
                         <span class="text-body-secondary" t-out="review.product_id.display_name"/>

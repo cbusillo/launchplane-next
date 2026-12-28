@@ -13,7 +13,7 @@ The home screen is a dashboard, not a to-do list.
 - A row opens its site. The issue, failed update and question links stay on Home.
 - A person who waits for an answer from a test site's House Assistant shows under the site's row, with who, where and since when. It appears and goes as soon as Launchplane knows, on every open Home. It adds **No seat is listening** while that is so. That goes as soon as a seat starts, and comes back within three minutes after one stops. Only the Director sees it.
 - On a phone, products needing a look come first, worst first, as cards. Everything else is one line each under Calm.
-- Odoo’s app menu opens Sites, Releases, Helpdesk and Administration. Administration holds registration, people, placement, lanes, instances, data sets and hosts.
+- Odoo’s app menu opens Sites, Helpdesk and Administration. A Client’s has Releases and Changes too. Administration holds registration, people, placement, lanes, instances, data sets and hosts.
 
 ## Sites
 
@@ -35,7 +35,7 @@ A hold means: leave this alone until someone ends it. Home and the site page sho
 
 Beside the version, the page gives the time of the newest backup kept for the product's server, whether or not the backup server has verified it yet. It says so when that check failed. **Last backup** in amber means the newest is more than two days old. For a site on the main server it uses the host's backup report and that report's own limit. Home leaves the main server’s backup warning out of other live servers. The **Keys** tab lists names and opens the page that replaces them. **Refresh** on the **Testing** tab replaces changes made there.
 
-A Client decides on their own Testing site, from [the bar](odoo.md#show-a-release-on-the-clients-testing-site). Their **Releases** page shows a waiting version in the same box, with one button, **Open testing**. An urgent fix that is already live, and a product with no Testing address such as a bot, get **Keep** or **Accept** and **Reject** there instead. Each opens a window, and the first press decides nothing. The Accept window says when it goes live and, for a site that goes offline, how long it was offline last time. After an answer the card says what the release recorded: going live now, live since, or that it failed. It says the old version is still running only when the release recorded that.
+A Client decides on their own Testing site, from [the bar](odoo.md#show-a-release-on-the-clients-testing-site). They sign in to **Releases**, which first lists each change that waits for them, with **Review**. It shows a waiting version in the same box, with one button, **Open testing**. An urgent fix that is already live, and a product with no Testing address such as a bot, get **Keep** or **Accept** and **Reject** there instead. Each opens a window, and the first press decides nothing. The Accept window says when it goes live and, for a site that goes offline, how long it was offline last time. After an answer the card says what the release recorded: going live now, live since, or that it failed. It says the old version is still running only when the release recorded that.
 
 The Client can see their own updates and the running version when it can be verified. The public check, private settings and administrative controls stay restricted.
 

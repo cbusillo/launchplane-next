@@ -5,7 +5,7 @@
         <field name="target">self</field>
     </record>
     <menuitem id="menu_release_reviews" parent="menu_launchplane" action="action_release_reviews"
-              groups="group_client,group_director,base.group_system" sequence="3"/>
+              groups="group_client,-group_director,-base.group_system" sequence="3"/>
 
     <template id="release_answer" name="Answer a release">
         <t t-set="moving" t-value="row.id in adoption_pauses"/>
@@ -155,8 +155,18 @@
                         <a href="/release-reviews">Releases</a>
                     </div>
                 </div>
-                <p t-if="not reviews and not error">Nothing waiting</p>
+                <p t-if="not reviews and not waiting_changes and not error">Nothing waiting</p>
                 <noscript t-if="under_way"><a href="/release-reviews">Check again</a></noscript>
+                <section t-foreach="waiting_changes" t-as="change" t-attf-id="change-#{change.id}" class="mb-4">
+                    <h2 class="h4" t-field="change.product_id.display_name"/>
+                    <div class="lp_box border rounded overflow-hidden mb-2">
+                        <div class="border-start border-3 border-primary p-3">
+                            <strong>New change</strong>
+                            <div class="text-break mb-2" t-out="waiting_changes[change]"/>
+                            <a class="btn btn-primary" t-attf-href="/change-reviews/#{change.id}">Review</a>
+                        </div>
+                    </div>
+                </section>
                 <section t-foreach="reviews" t-as="row" t-attf-id="review-#{row.id}" class="mb-4">
                     <t t-set="moving" t-value="row.id in adoption_pauses"/>
                     <h2 class="h4" t-field="row.product_id.display_name"/>

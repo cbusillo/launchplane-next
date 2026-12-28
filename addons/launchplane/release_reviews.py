@@ -69,7 +69,7 @@ from .client import is_client
 from .controllers import browser_problem, current, has_browser_session, json_response
 from .description import goes_offline, product_description, site_or_bot
 from .hosts import default_host_record, lane_host
-from .merges import ReleaseChange, client_note, note_title, read_changes, without_form_words
+from .merges import ReleaseChange, client_note, note_title, read_changes, waiting_changes, without_form_words
 from .moves import SLUG, admit_accepted, release_blocker, review_work
 from .operations import OperationsUnavailable, Reply, call_operation
 from .people import has_group, is_director, is_director_client, is_seat, production_id, who_acts
@@ -1895,6 +1895,7 @@ def render_review(*, number: int | None = None, reply: Reply | None = None, answ
     decided = {row.id: decision_request(row) for row in shown if row.decision}
     context = {
         "reviews": shown,
+        "waiting_changes": waiting_changes(current.env) if number is None else {},
         "answer": answer,
         "to": to,
         "kept": f"?{urlencode({'to': to})}" if to else "",

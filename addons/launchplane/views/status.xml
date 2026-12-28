@@ -75,6 +75,8 @@
                     <button name="action_file_issue" string="Report a problem" type="object" invisible="not product_id"
                             groups="launchplane.group_client"/>
                     <button name="action_issues" string="Reports" type="object" invisible="not product_id"/>
+                    <button name="action_cancel" string="Cancel" type="object" groups="base.group_system"
+                            invisible="lane != 'testing' or not wait_reason or cancel_asked_by"/>
                 </header>
                 <sheet>
                 <h1 groups="launchplane.group_client">

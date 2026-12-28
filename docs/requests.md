@@ -96,7 +96,7 @@ A login the server answered as made or removed, and a making read back, are the 
 
 `POST /requests/<id>/cancel` cancels one request, and nothing else cancels one: a newer request for the lane waits behind the request at work, and [replaces](#asking) only one that waits. What a cancel means depends only on where the request is:
 
-- **Waiting:** it ends as `cancelled`. Nothing was done.
+- **Waiting:** it ends as `cancelled`. Nothing was done. For Testing, an administrator can also press **Cancel** on the request in Odoo while it waits.
 - **A move being worked:** the call itself carries the cancel to [the gate](the-move.md#the-gate) on the container host before it answers, and there either the cancel or the rename of the routes file wins, never both. A cancel counts from the moment it passes the gate, not from the moment it is written to the record: one that is on record and has not reached the gate when the switch passes it is told too late.
   - **The cancel wins** when the gate has no verdict for the request's generation. The gate then says `abandoned` for good, no switch of it can rename, and the worker puts the lane back: it removes what the generation made and nothing else. The request ends as `cancelled`. A Launchplane killed just after the cancel won, also before the call was answered, puts the lane back when it takes the request up again.
   - **The cancel is too late** once the gate says `committed`, also while the proxy has not loaded the renamed file and the old build still answers. The call answers `409` at once, `cancel_refused` says the rename was the boundary, and the release is finished as asked, also after a kill.
